@@ -118,7 +118,6 @@ class _Clock:      # kept as the card helpers' calling shape; nothing reads a cl
 def world(monkeypatch):
     monkeypatch.setattr(panel_form_state, "_ACTIVE_FORMS", {})
     monkeypatch.setattr(pec, "_RECENT", {})
-    monkeypatch.setattr(pec, "_CANCELLED", {})
     monkeypatch.setattr(pec, "_INFLIGHT", {})
     monkeypatch.setenv(pec.ENV, "1")
     write_receipts.reset()
@@ -635,7 +634,7 @@ def test_flag_off_member_confirm_does_no_active_form_lookup(world, monkeypatch):
 def test_forget_and_member_delete_drop_an_open_card_and_its_fields(world, monkeypatch):
     """P1-2, through the real hooks: ``forget_redact.on_forget`` (the entity forget) and ``forget_redact.clear_turn_caches`` (what
     ``memory_service.delete_user`` calls). The member's open card - owner and verbatim fields - leaves ``panel_form_state`` and
-    can no longer be saved, their cancel marks go; another member's card stays. Red control: the open-card clearing removed
+    can no longer be saved; another member's card stays. Red control: the open-card clearing removed
     from ``panel_event_card.forget_member`` -> the fields stay and a Confirm saves the card."""
     import forget_redact
 
@@ -644,11 +643,10 @@ def test_forget_and_member_delete_drop_an_open_card_and_its_fields(world, monkey
         clock = _Clock()
         fid = _open(clock)
         panel_form_state.set_active_form("panel-two", pec.PANEL_TYPE, {"title": "Other"}, owner_user_id="member-other")
-        pec.mark_cancelled("panel-three", "f-old", OWNER)
         hook()
         assert panel_form_state.get_active_form(PANEL) is None
         assert not any("Quiz" in str(v) for v in panel_form_state._ACTIVE_FORMS.values())
-        assert panel_form_state.get_active_form("panel-two") is not None and not pec.is_cancelled("panel-three", "f-old")
+        assert panel_form_state.get_active_form("panel-two") is not None
         assert asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER)).already and world.made == []
         panel_form_state.clear_active_form("panel-two")
 
@@ -685,44 +683,42 @@ def test_the_server_decides_the_confirm_path_from_its_own_active_form(world, mon
     assert gone["gone"] is True and gone["already"] is False       # a dropped card is never reported as saved
 
 
-# ── round 8: Cancel versus a save (no deadline: tap/voice Cancel against tap Confirm / spoken yes) ─────────────────────────
-def test_cancel_then_confirm_writes_nothing(world):
-    """A Cancel accepted first: the card is gone, a Confirm for it writes nothing. Red control: the cancel mark ignored by the
-    save (``is_cancelled`` check removed) together with a card re-registered by a late open -> it writes."""
+# ── round 9: once a save has STARTED the card cannot be cancelled ───────────────────────────────────────────────────────
+def _aclose(form_id, who=OWNER, role="user"):
     import routers.ui_actions as ui
 
-    fid = _open()
-    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}, db=None))
-    assert pec.is_cancelled(PANEL, fid)
-    pec.register(PANEL, {"title": "Quiz night", "card": {"form_id": fid}}, owner_user_id=OWNER)     # a late re-open of it
-    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    assert out.cancelled and not out.saved and world.made == []
+    return ui.close_action_form(_Req({"panel_id": PANEL, "form_id": form_id}), user={"user_id": who, "role": role}, db=None)
 
 
-def test_a_cancel_accepted_while_the_save_is_in_flight_is_undone_and_said(world, monkeypatch):
-    """Tap Confirm, then a Cancel accepted while the write is awaited (the card is out of the active forms; the close route
-    finds the save in flight and applies the owner rule to it). The written row is deleted by id and the person told. Red
-    control: the after-write cancel check removed -> the event stays."""
+def _close(form_id, who=OWNER, role="user"):
+    return asyncio.run(_aclose(form_id, who, role))
+
+
+def test_a_cancel_during_the_save_is_refused_and_undo_is_the_way_back(world, monkeypatch):
+    """Cancel while the write is awaited: refused truthfully, nothing marked or cleared, the save completes once, and Undo then
+    removes it. Red control: the close route treating a saving card as open (clearing / marking) -> the answer is not the
+    refusal."""
     import intent_router
     import routers.ui_actions as ui
 
     deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
     fid = _open()
+    answers: list = []
 
     async def _execute_intent(intent, user_id):
+        answers.append(await ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}, db=None))
         world.made.append((user_id, intent.name, dict(intent.slots)))
         write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
-        await ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}, db=None)
         return "Added Quiz night to your calendar."
 
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
     out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    assert out.cancelled and not out.saved and out.line == pec.CANCELLED_LINE
-    assert deleted == [("ev-1", OWNER)] and pec.recent(PANEL) is None
-    assert any(a["payload"].get("cancelled") for a in world.sent)
+    assert answers == [{"status": "not_cancelled", "card": "saving", "line": pec.ALREADY_ADDING_LINE}]
+    assert out.saved and len(world.made) == 1 and deleted == []
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER, form_id=fid)) is True and deleted == [("ev-1", OWNER)]
 
 
-def test_a_guest_cannot_cancel_a_members_save_in_flight(world, monkeypatch):
+def test_a_guest_cancel_during_a_members_save_learns_nothing_and_changes_nothing(world, monkeypatch):
     from fastapi import HTTPException
 
     import intent_router
@@ -735,13 +731,98 @@ def test_a_guest_cannot_cancel_a_members_save_in_flight(world, monkeypatch):
         try:
             await ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": "guest", "role": "guest"}, db=None)
         except HTTPException as e:
-            refused.append(e.status_code)
+            refused.append((e.status_code, e.detail))
         write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
         return "Added."
 
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
     out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    assert refused == [403] and out.saved and not pec.is_cancelled(PANEL, fid)
+    assert refused == [(403, "Sign in on the panel to cancel this")] and out.saved
+
+
+def test_two_cards_on_one_panel_each_under_its_own_owner_rule(world, monkeypatch):
+    """B (a member's) is being saved while A (a guest's) is open on the same panel. A Cancel naming A acts on A only, by A's
+    owner rule; one naming B is the truthful refusal; a guest naming B is refused. Red control: the in-flight record keyed by
+    panel (not card) -> the answer for B is the one for A."""
+    from fastapi import HTTPException
+
+    import intent_router
+
+    fid_b = _open(title="Piano night")
+    seen: dict = {}
+
+    async def _execute_intent(intent, user_id):
+        data_a = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
+        pec.register(PANEL, data_a, owner_user_id="guest")
+        fid_a = data_a["card"]["form_id"]
+        seen["b"] = await _aclose(fid_b)
+        try:
+            await _aclose(fid_b, "guest", "guest")
+        except HTTPException as e:
+            seen["guest_b"] = e.status_code
+        seen["a"] = await _aclose(fid_a, "guest", "guest")              # A is the guest's: the guest may cancel it
+        seen["a_gone"] = panel_form_state.get_active_form(PANEL) is None
+        write_receipts.record(user_id, "calendar", "ev-b", "create_event_record")
+        return "Added."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid_b, user_id=OWNER))
+    assert out.saved and seen["b"]["card"] == "saving" and seen["guest_b"] == 403
+    assert seen["a"] == {"status": "ok", "panel_id": PANEL} and seen["a_gone"]
+
+
+def test_confirm_without_the_card_id_or_with_a_stale_one_saves_nothing(world, monkeypatch):
+    """Red control: the id requirement dropped from the server-side guard -> the card is saved without naming it."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    async def _noop(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(ui.broadcaster, "broadcast", _noop)
+    fid = _open()
+    data = {"title": "Quiz night"}
+    for body in ({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "data": data},
+                 {"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": "f-stale", "data": data}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.confirm_action_form(_Req(body), user={"user_id": OWNER}, db=None))
+        assert e.value.status_code == 409 and world.made == []
+    assert asyncio.run(pec.save_card(PANEL, form_id=None, user_id=OWNER)).already and world.made == []
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == fid
+
+
+def test_a_late_cancel_for_a_saved_card_says_it_is_already_added_and_deletes_nothing(world, monkeypatch):
+    """Red control: the close route answering a saved card as cancelled (status ok) -> this fails."""
+    from fastapi import HTTPException
+
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+    fid = _open()
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert _close(fid) == {"status": "not_cancelled", "card": "saved", "line": pec.ALREADY_ADDED_LINE} and deleted == []
+    with pytest.raises(HTTPException) as e:                         # anyone else: the ordinary refusal
+        _close(fid, "member-other")
+    assert e.value.status_code == 403
+    assert _close("f-never") == {"status": "not_cancelled", "card": "gone", "line": pec.NOTHING_TO_CANCEL_LINE}
+
+
+def test_no_line_claims_the_event_is_off_the_calendar_unless_a_delete_succeeded(world, monkeypatch):
+    """Scan: no spoken line of the module says "not on your calendar". Behaviour: the only "taken it off" line is said after an
+    Undo whose delete succeeded; a failed Undo says it is still on. Red control: the old cancel line restored."""
+    lines = {k: v for k, v in vars(pec).items() if k.endswith("_LINE") and isinstance(v, str)}
+    assert lines and not any("not on your calendar" in v.lower() for v in lines.values()), lines
+    import calendar_service
+
+    fid = _open()
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+
+    async def _fails(db, **kw):
+        raise ConnectionError("blip")
+
+    monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _fails)
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is False and pec.recent(PANEL) is not None
+    assert "still on your calendar" in pec.NOT_UNDONE_LINE
 
 
 def test_one_save_per_card(world):

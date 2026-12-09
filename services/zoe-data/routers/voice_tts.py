@@ -4460,7 +4460,7 @@ async def voice_command(
 
     # ── The new-event card's undo window: "undo that" right after it added an event (ZOE_PANEL_EVENT_CARD; off = no read past
     # the flag) takes back THAT event only.
-    _card_flag = _pec.enabled()      # ONE flag read per turn for the card's undo and in-flight cancel
+    _card_flag = _pec.enabled()      # ONE flag read per turn for the card's undo and its late-cancel answer
     _undo_says = _pec.undo_decision(panel_id, text, effective_user) if _card_flag else None
     if _undo_says:      # "undo": the one who added it; "refuse": anyone else hears so, and nothing is deleted
         _undo_ok = _undo_says == "undo" and await _pec.undo_recent(panel_id, effective_user)
@@ -4472,20 +4472,28 @@ async def voice_command(
             "content_type": _undo_audio.media_type,
         }
 
-    # ── The new-event card being SAVED right now (no open form: the save took it): a spoken cancel from someone the owner rule
-    # allows is accepted for that card id, so the save does not stand (ZOE_PANEL_EVENT_CARD; off = no read past the flag).
-    _card_saving = _pec.inflight(panel_id) if _card_flag else None
-    if _card_saving and (_is_form_cancel_command(text.lower().strip().rstrip(".!?")) or _pec.is_extra_cancel(text)):
-        if _pec.speaker_may_act(_card_saving, effective_user):
-            _pec.mark_cancelled(panel_id, _card_saving.get("form_id"), _card_saving.get("owner_user_id"))
-            _inflight_reply = _pec.CANCELLED_LINE
-        else:
-            _inflight_reply = _pec.CARD_NOT_YOURS_LINE
-        _inflight_audio = await synthesize({"text": _inflight_reply}, caller=caller)
+    # ── A spoken cancel for a new-event card that is no longer open (ZOE_PANEL_EVENT_CARD; off = no read past the flag): once a
+    # save has STARTED the card cannot be cancelled, and a saved one is not "cancelled" either. Answered truthfully to someone
+    # the owner rule allows (Undo is the way back); anyone else hears the ordinary refusal. Nothing is marked or deleted here.
+    _card_late = None
+    if _card_flag and (_is_form_cancel_command(text.lower().strip().rstrip(".!?")) or _pec.is_extra_cancel(text)):
+        from panel_form_state import get_active_form as _gaf_late
+
+        if not _gaf_late(panel_id):
+            _saving = _pec.inflight_on(panel_id)
+            _last = _pec.recent(panel_id)
+            if _saving:
+                _card_late = (_pec.ALREADY_ADDING_LINE if any(_pec.speaker_may_act(r, effective_user) for _f, r in _saving)
+                              else _pec.CARD_NOT_YOURS_LINE)
+            elif _last:
+                _card_late = (_pec.ALREADY_ADDED_LINE if _pec.undo_owner_ok(_last.get("user_id"), effective_user)
+                              else _pec.CARD_NOT_YOURS_LINE)
+    if _card_late:
+        _late_audio = await synthesize({"text": _card_late}, caller=caller)
         return {
-            "ok": True, "panel_id": panel_id, "reply": _inflight_reply,
-            "audio_base64": base64.b64encode(_inflight_audio.body).decode("ascii"),
-            "content_type": _inflight_audio.media_type,
+            "ok": True, "panel_id": panel_id, "reply": _card_late,
+            "audio_base64": base64.b64encode(_late_audio.body).decode("ascii"),
+            "content_type": _late_audio.media_type,
         }
 
     # ── Active action-form panel: route voice to field-filling ─────────────
@@ -4518,8 +4526,6 @@ async def voice_command(
                 }
             if _is_form_cancel_command(_lc_voice) or (_card_form and _pec.is_extra_cancel(text)):
                 # User said cancel — dismiss the panel
-                if _card_form:      # an accepted Cancel for this card id: no save of it may stand
-                    _pec.mark_cancelled(panel_id, _active_form.get("form_id"), _active_form.get("owner_user_id"))
                 clear_active_form(panel_id)
                 _close_payload = {"panel_id": panel_id}
                 if _card_form and _active_form.get("form_id"):

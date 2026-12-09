@@ -677,17 +677,27 @@ async def close_action_form(
             from panel_form_state import get_active_form
 
             active = get_active_form(panel_id)
-            if active is not None and active.get("form_id") != form_id:
-                raise HTTPException(status_code=409, detail="That card is not the open one")
-            # The card is open, or being saved right now (its save took it out of the active forms before writing).
-            target = active if active is not None else (
-                _pec.inflight(panel_id) if (_pec.inflight(panel_id) or {}).get("form_id") == form_id else None)
-            if target is not None and not _pec.speaker_may_act(target, user.get("user_id")):
-                # the rule Confirm uses: a guest holding the card's id may not discard a member's card. A refused close
-                # changes NOTHING.
-                raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
-            # An accepted Cancel for this card id: a save of it that has not written does not write, one that has is taken back.
-            _pec.mark_cancelled(panel_id, form_id, (target or {}).get("owner_user_id"))
+            state = _pec.card_state(panel_id, form_id)
+            caller = user.get("user_id")
+            if state == "open":
+                if not _pec.speaker_may_act(active, caller):
+                    # the rule Confirm uses: a guest holding the card's id may not discard a member's card. A refused close
+                    # changes NOTHING.
+                    raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
+            elif state == "saving":
+                # Once Confirm has STARTED a save, the card can no longer be cancelled: refused truthfully, nothing marked,
+                # nothing cleared; Undo (owner-only) is the way back.
+                if not _pec.speaker_may_act(_pec.inflight(panel_id, form_id), caller):
+                    raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
+                return {"status": "not_cancelled", "card": "saving", "line": _pec.ALREADY_ADDING_LINE}
+            elif state == "saved":
+                if not _pec.undo_owner_ok((_pec.recent(panel_id) or {}).get("user_id"), caller):
+                    raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
+                return {"status": "not_cancelled", "card": "saved", "line": _pec.ALREADY_ADDED_LINE}
+            else:
+                if active is not None:      # a NEWER card is open: a late close for an older one never clears it
+                    raise HTTPException(status_code=409, detail="That card is not the open one")
+                return {"status": "not_cancelled", "card": "gone", "line": _pec.NOTHING_TO_CANCEL_LINE}
 
     if panel_id:
         try:
@@ -754,7 +764,7 @@ async def confirm_action_form(
         _af = _get_af(panel_id) if panel_id else None
         if _af is not None and _af.get("panel_type") == _pec.PANEL_TYPE:
             _claimed_id = str(body.get("form_id") or "").strip()
-            if panel_type != _pec.PANEL_TYPE or (_claimed_id and _claimed_id != _af.get("form_id")):
+            if panel_type != _pec.PANEL_TYPE or _claimed_id != _af.get("form_id"):      # the card's id is REQUIRED
                 raise HTTPException(status_code=409, detail="That is not the open card")
 
     if panel_type == _pec.PANEL_TYPE and _pec.enabled():
@@ -762,17 +772,14 @@ async def confirm_action_form(
         # through the same calendar_create executor; what is on the card wins over what the server last heard.
         saved = await _pec.save_card(panel_id, form_id=str(body.get("form_id") or "") or None, user_id=user_id,
                                      overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, via="tap")
-        if saved.cancelled:      # a Cancel for this card was accepted: nothing of it stands, and the panel says so
-            return {"status": "ok", "panel_type": panel_type, "saved": False, "already": False, "cancelled": True,
-                    "result": saved.line, "undo_ms": 0}
         if not saved.saved and not saved.already and not saved.line:
             raise HTTPException(status_code=502, detail="Could not save the event")
         if saved.already:
-            # Already saved (this card is the panel's most recent save) or gone unsaved (cancelled, closed): never "Saved" for that.
-            _r = _pec.recent(panel_id)
-            _was = bool(_r and _r.get("form_id") and _r.get("form_id") == str(body.get("form_id") or ""))
-            return {"status": "ok", "panel_type": panel_type, "saved": False, "already": _was, "gone": not _was,
-                    "result": "", "undo_ms": 0}
+            # Its save is running (``adding``: the saved push follows), it is already saved (the panel's most recent save), or it
+            # is gone unsaved (cancelled, closed, no card id): never "Saved" for anything but a save that happened.
+            _state = _pec.card_state(panel_id, str(body.get("form_id") or ""))
+            return {"status": "ok", "panel_type": panel_type, "saved": False, "adding": _state == "saving",
+                    "already": _state == "saved", "gone": _state == "gone", "result": "", "undo_ms": 0}
         logger.info("form/confirm event card saved=%s already=%s", saved.saved, saved.already)
         return {"status": "ok", "panel_type": panel_type, "saved": saved.saved, "already": saved.already,
                 "result": saved.line, "undo_ms": int(_pec.UNDO_WINDOW_S * 1000) if saved.event_id else 0}

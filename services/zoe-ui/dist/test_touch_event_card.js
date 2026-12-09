@@ -351,13 +351,21 @@ async function check(name, fn) {
         tapOn(b, btnX(b, 'add')); await settle();           // the server says the card is gone: never "Saved"
         assert(/Nothing was added/.test(b.modal.querySelector('.evcstat').textContent));
     });
-    await check('a save the server took back because of a Cancel says so in the card', async () => {
-        const b = panel((m, url) => (url.endsWith('/form/confirm') ? { status: 'ok', saved: false, cancelled: true,
-            result: "Okay, cancelled. It's not on your calendar." } : { status: 'ok' }));
+    await check('once Add is pressed the card cannot be cancelled from the page; a late close the server refused shows its line', async () => {
+        let release;
+        const b = panel((m, url) => {
+            if (url.endsWith('/form/confirm')) return new Promise((r) => { release = () => r({ status: 'ok', saved: true, undo_ms: 8000 }); });
+            if (url.endsWith('/form/close')) return { status: 'not_cancelled', card: 'saving', line: "I'm already adding that one. Say undo to take it off." };
+            return { status: 'ok' };
+        });
+        b.toasts = []; vm.runInContext('toast=function(t){__toasts.push(t)}', Object.assign(b, { __toasts: b.toasts }));
         b.card.open(PAYLOAD());
         tapOn(b, btnX(b, 'add')); await settle();
-        assert(/cancelled/.test(b.modal.querySelector('.evcstat').textContent));
-        assert(!b.stage.querySelector('.evcstrip'), 'no Undo strip for a cancelled save');
+        tapOn(b, b.modal); await settle();                       // the backdrop while saving: ignored
+        assert(!b.sent.some((s) => s[1] === '/api/ui/panel/form/close'), 'a close was sent while saving');
+        release(); await settle();
+        vm.runInContext('evcCloseSend("panel-test","f1",0)', b); await settle();
+        assert(b.toasts.some((t) => /already adding/.test(t)), JSON.stringify(b.toasts));
     });
 
     await check('every card control is at least 48 px tall in the stylesheet', () => {

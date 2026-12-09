@@ -5181,11 +5181,13 @@
     evcRender();}
   function evcFade(then){var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
     if(!c||RM){then();return;}c.classList.remove('in');c.classList.add('out');setTimeout(then,EVC_FADE_MS);}
-  // A Cancel is told to the server (it marks the card id cancelled, so a save in flight does not stand), retried with backoff
-  // until it answers. The close names the card (form_id): a late retry can never clear a newer one (the server answers 409).
+  // A Cancel is told to the server, retried with backoff until it answers. The close names the card (form_id): a late retry can
+  // never clear a newer one (409). A card whose save already started (or finished) is NOT cancelled: the server says so
+  // (``not_cancelled``) and the page shows that line - Undo is the way back.
   var EVC_CLOSE_TRIES=8;
   function evcCloseSend(pid,fid,n){n=n||0;
-    return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid,form_id:fid}).catch(function(err){
+    return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid,form_id:fid}).then(function(r){
+      if(r&&r.status==='not_cancelled'&&r.card!=='gone'&&r.line)toast(r.line);}).catch(function(err){
       if(/40[39]/.test(String(err&&err.message)))return;      // not the open card, or not theirs: nothing to retry
       if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,fid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
   function evcCancel(){var e=_evc;if(!e)return;evcStop();
@@ -5197,7 +5199,8 @@
     Promise.resolve(wait).then(function(){return apiJson('POST','/api/ui/panel/form/confirm',{panel_type:'calendar_event_card',panel_id:e.pid,
       form_id:e.fid,data:e.draft});}).then(function(r){if(_evc!==e)return;
         if(r&&(r.saved||r.already))evcSaved(r.saved?(+r.undo_ms||0):0);
-        else if(r&&(r.gone||r.cancelled)){e.st='error';e.line=(r.cancelled&&r.result)||'This card has closed. Nothing was added.';evcRender();}
+        else if(r&&r.adding){return;}      // its save is running: the saved push follows
+        else if(r&&r.gone){e.st='error';e.line='This card has closed. Nothing was added.';evcRender();}
         else{e.st='error';e.line=(r&&r.result)||'';evcRender();}})
       .catch(function(err){if(_evc!==e)return;e.st='error';
         e.line=/auth/.test(String(err&&err.message))?'Sign in on the panel to save this.':'Couldn’t save it. Nothing was added.';evcRender();});}
@@ -5213,9 +5216,9 @@
       .catch(function(){if(_evcStrip===s)evcShowStrip('late',2500);});};
     return s;}
   function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e)return;
+    if(e.st==='saving'||e.st==='saved')return;      // a save has started: no Cancel from here (Undo is the way back)
     if(ev.target===m){evcCancel();return;}
     evcIdle();
-    if(e.st==='saving'||e.st==='saved')return;
     var chip=ev.target.closest('.evchip');
     if(chip){evcSet('category',chip.getAttribute('data-cat'));evcRender();return;}
     var len=ev.target.closest('.evlen');

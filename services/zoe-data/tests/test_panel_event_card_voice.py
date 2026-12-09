@@ -281,19 +281,35 @@ def test_a_card_superseded_while_its_line_is_made_is_never_pushed(card_world, mo
     assert (e or {}).get("form_id") == newer["id"]
 
 
-def test_a_spoken_cancel_reaches_a_card_being_saved(card_world, monkeypatch):
-    """No open form (the save took it): a spoken "cancel" from someone the owner rule allows is accepted for the card being
-    saved, so that save does not stand; a guest's is refused aloud and marks nothing. Red control: the in-flight branch removed
-    -> the cancel is not recorded."""
+def test_a_spoken_cancel_for_a_card_being_saved_or_saved_is_answered_truthfully(card_world, monkeypatch):
+    """A card whose save has started (no open form) or that is saved cannot be cancelled: the owner hears it is already being
+    added / already added (Undo is the way back); a guest hears the ordinary refusal; nothing is marked or deleted. Red
+    control: the late-cancel block removed -> "cancel" goes on to ordinary chat."""
     import asyncio
 
     monkeypatch.setenv(pec.ENV, "1")
-    pec._INFLIGHT[PANEL] = {"form_id": "f-saving", "owner_user_id": OWNER}
+    pec._INFLIGHT["f-saving"] = {"panel_id": PANEL, "owner_user_id": OWNER}
     try:
-        guest = asyncio.run(say_as_guest("cancel"))
-        assert guest.get("reply") == pec.CARD_NOT_YOURS_LINE and not pec.is_cancelled(PANEL, "f-saving")
-        out = asyncio.run(_turn("cancel"))
-        assert out["reply"] == pec.CANCELLED_LINE and pec.is_cancelled(PANEL, "f-saving")
+        assert asyncio.run(say_as_guest("cancel")).get("reply") == pec.CARD_NOT_YOURS_LINE
+        assert asyncio.run(_turn("cancel"))["reply"] == pec.ALREADY_ADDING_LINE
     finally:
-        pec._INFLIGHT.pop(PANEL, None)
-        pec._CANCELLED.clear()
+        pec._INFLIGHT.pop("f-saving", None)
+    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "form_id": "f-9", "until": 1e18}
+    assert asyncio.run(_turn("cancel"))["reply"] == pec.ALREADY_ADDED_LINE
+    assert pec._RECENT.get(PANEL) is not None
+
+
+def test_a_failed_spoken_undo_says_so(card_world, monkeypatch):
+    import asyncio
+
+    import calendar_service
+
+    monkeypatch.setenv(pec.ENV, "1")
+    _undo_db(monkeypatch)
+
+    async def _fails(db, **kw):
+        raise ConnectionError("blip")
+
+    monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _fails)
+    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "form_id": "f-9", "until": 1e18}
+    assert asyncio.run(_turn("undo that"))["reply"] == pec.NOT_UNDONE_LINE

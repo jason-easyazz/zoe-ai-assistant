@@ -9,7 +9,7 @@ What this module owns (``docs/knowledge/panel-event-card.md``):
 - the card's data (``build_card``): the event fields and which of them Zoe GUESSED (``defaulted``). The card waits for a tap
   on "Add to calendar" or a spoken yes; nothing adds it by itself;
 - ONE save per card (``save_card``): the form is taken out of the active-form table before the write, so a tap and a spoken
-  yes save once; a Cancel accepted for the card id stops a save that has not written and takes back one that has;
+  yes save once; once a save has started the card can no longer be cancelled (Undo is the way back);
 - the spoken edits while a card is open (``parse_card_utterance``): spelling fixes ("change the spelling of X to Y", "it's
   spelled Y", letter by letter), "make it Friday", "change the time to 4", "make it an hour and a half", "it's at <place>",
   "call it X" - capitals kept as heard, matching case-insensitive; dates and times through the repo's own parsers;
@@ -223,42 +223,35 @@ def still_current(panel_id: Optional[str], form_id: Optional[str], gen: int) -> 
 
 
 # ── Cancel versus a save in flight ───────────────────────────────────────────────────────────────────────────────────────────
-# A save takes the card out of the active forms before it writes, so a Cancel that lands while the write is awaited finds no
-# open card. The rule: once a Cancel is ACCEPTED for a card id (``mark_cancelled``: the close route, a spoken cancel), a save for
-# that id that has not yet written does not write, and one that has written is taken back (deleted by id) and the person told.
-# panel_id -> {card id: (owner, until)}; swept at the form TTL on every access; cleared by member on a forget.
-_CANCELLED: dict[str, dict] = {}
-_CANCELLED_TTL_S = 600.0
-# panel_id -> the card being saved right now: {form_id, owner_user_id} (the owner rule for a Cancel that finds no open card).
+# ONE rule: once Confirm has STARTED a save for a card id, that card can no longer be cancelled. A Cancel for it is refused with
+# a truthful line and marks nothing; Undo by card id (owner-only) is the only way back. A Cancel accepted BEFORE Confirm needs no
+# mark: it clears the card, so a later Confirm finds no card and saves nothing ("gone").
+# card id -> {panel_id, owner_user_id}: the saves running right now, keyed by CARD (two cards on one panel never hide each other).
 _INFLIGHT: dict[str, dict] = {}
 
 
-def _sweep_cancelled(now: Optional[float] = None) -> None:
-    t = time.monotonic() if now is None else now
-    for pid in list(_CANCELLED):
-        cards = _CANCELLED[pid]
-        for fid in [f for f, (_o, until) in cards.items() if t > until]:
-            cards.pop(fid, None)
-        if not cards:
-            _CANCELLED.pop(pid, None)
+def inflight(panel_id: Optional[str], form_id: Optional[str]) -> Optional[dict]:
+    """THIS card's save, when it is running right now on this panel (its owner, for the owner rule), else None."""
+    r = _INFLIGHT.get(form_id or "")
+    return r if r and r.get("panel_id") == panel_id else None
 
 
-def mark_cancelled(panel_id: Optional[str], form_id: Optional[str], owner_user_id: Optional[str] = None) -> None:
-    """A Cancel for THIS card was accepted: no save of it may stand."""
-    if not panel_id or not form_id:
-        return
-    _sweep_cancelled()
-    _CANCELLED.setdefault(panel_id, {})[form_id] = (str(owner_user_id or ""), time.monotonic() + _CANCELLED_TTL_S)
+def inflight_on(panel_id: Optional[str]) -> list:
+    """Every card being saved on this panel right now: [(card id, {panel_id, owner_user_id})]."""
+    return [(fid, r) for fid, r in list(_INFLIGHT.items()) if r.get("panel_id") == panel_id]
 
 
-def is_cancelled(panel_id: Optional[str], form_id: Optional[str]) -> bool:
-    _sweep_cancelled()
-    return bool(form_id) and form_id in _CANCELLED.get(panel_id or "", {})
-
-
-def inflight(panel_id: Optional[str]) -> Optional[dict]:
-    """The card being saved on this panel right now (its id and owner), or None."""
-    return _INFLIGHT.get(panel_id or "")
+def card_state(panel_id: Optional[str], form_id: Optional[str]) -> str:
+    """What became of THIS card id on this panel: ``open`` (the active form), ``saving`` (its save is running), ``saved`` (the
+    panel's most recent save, inside its undo window) or ``gone`` (cancelled, closed, replaced, expired, or never known)."""
+    if not form_id:
+        return "gone"
+    if _entry(panel_id, form_id) is not None:
+        return "open"
+    if inflight(panel_id, form_id) is not None:
+        return "saving"
+    r = recent(panel_id)
+    return "saved" if r and r.get("form_id") == form_id else "gone"
 
 
 # ── save + undo ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -273,7 +266,6 @@ class SaveResult:
     line: str
     event_id: str = ""
     already: bool = False
-    cancelled: bool = False
 
 
 def _take(panel_id: Optional[str], form_id: Optional[str]) -> Optional[dict]:
@@ -314,6 +306,8 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
     from panel_form_state import generation, get_active_form
 
     taken_at = time.monotonic()
+    if not form_id:
+        return SaveResult(saved=False, line="", already=True)      # a save names its card; it never saves "whichever is open"
     e = _take(panel_id, form_id)
     if e is None:
         return SaveResult(saved=False, line="", already=True)
@@ -322,9 +316,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
     uid = str(user_id or e.get("owner_user_id") or "").strip()
     slots = _slots_for_save(e, overrides)
     line, event_id = "", ""
-    if is_cancelled(panel_id, fid):      # a Cancel accepted before the write: it does not write
-        return SaveResult(saved=False, line=CANCELLED_LINE, cancelled=True)
-    _INFLIGHT[panel_id] = {"form_id": fid, "owner_user_id": e.get("owner_user_id")}
+    _INFLIGHT[fid] = {"panel_id": panel_id, "owner_user_id": e.get("owner_user_id")}      # from here it cannot be cancelled
     try:
         import write_receipts
         from intent_router import execute_intent
@@ -351,16 +343,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         logger.warning("event card save failed: %s via=%s", type(exc).__name__, via)
         saved = False
     finally:
-        if (_INFLIGHT.get(panel_id) or {}).get("form_id") == fid:
-            _INFLIGHT.pop(panel_id, None)
-    if is_cancelled(panel_id, fid):
-        # A Cancel was accepted while the write was awaited: what was written is taken back, by id, and the person is told.
-        undone = bool(event_id) and await _delete_by_id(event_id, uid)
-        if saved and not undone:
-            logger.warning("event card: cancelled during its save, but the written row could not be taken back")
-        await _broadcast(panel_id, "panel_close_action_form", {"form_id": fid, "cancelled": True}, "cancelled")
-        logger.info("event card cancelled during its save: wrote=%s undone=%s", saved, undone)
-        return SaveResult(saved=False, line=CANCELLED_LINE if (undone or not saved) else CANCEL_TOO_LATE_LINE, cancelled=True)
+        _INFLIGHT.pop(fid, None)
     if not saved:
         # Nothing was written (a bare title, the kernel said no, the store failed). The card comes back ONLY if nothing has
         # changed which form is open since the take (no cancel, no newer card, no forget);
@@ -419,13 +402,13 @@ def forgotten_since(user_id: Optional[str], since: float) -> bool:
 
 def forget_member(user_id: Optional[str]) -> int:
     """A forget or a member delete (``forget_redact.clear_calendar_memo``): everything of theirs the card keeps in process goes -
-    their recent-save records, their cancel marks, and any OPEN card they own on any panel (its owner and verbatim event fields
+    their recent-save records and any OPEN card they own on any panel (its owner and verbatim event fields
     leave ``panel_form_state``; every panel's generation moves, so a save in flight for them restores nothing; the panel is told
     to close it). Synchronous; the close push is scheduled when a loop is running."""
     uid = str(user_id or "").strip()
     if not uid:
         return 0
-    if not enabled() and not _RECENT and not _CANCELLED and not _INFLIGHT and not _any_open_card():
+    if not enabled() and not _RECENT and not _INFLIGHT and not _any_open_card():
         return 0      # flag off and nothing of the card's in process: main's forget, nothing more runs
     _FORGOTTEN[uid] = time.monotonic()
     try:   # EVERY panel's generation moves: a save in flight for them (its card already taken) can never restore what it held
@@ -438,9 +421,6 @@ def forget_member(user_id: Optional[str]) -> int:
     gone = [k for k, r in _RECENT.items() if r.get("user_id") == uid]
     for k in gone:
         _RECENT.pop(k, None)
-    for pid in list(_CANCELLED):
-        for fid in [f for f, (o, _u) in _CANCELLED[pid].items() if o == uid]:
-            _CANCELLED[pid].pop(fid, None)
     n = len(gone)
     try:
         from panel_form_state import _ACTIVE_FORMS, clear_active_form
@@ -855,7 +835,6 @@ async def apply_spoken(panel_id: str, entry: dict, text: str, turn_key: str = ""
 
 def _reset_for_tests() -> None:
     _RECENT.clear()
-    _CANCELLED.clear()
     _INFLIGHT.clear()
 
 
@@ -872,5 +851,6 @@ NOT_UNDONE_LINE = "I couldn't take that one off, so it's still on your calendar.
 CARD_NOT_YOURS_LINE = "I can't change that card for you. Sign in on the panel, or ask the person it's for."
 UNDO_NOT_YOURS_LINE = "Only the person who added it can take it off."
 CARD_SUPERSEDED_LINE = "Okay, I've left that one."
-CANCELLED_LINE = "Okay, cancelled. It's not on your calendar."
-CANCEL_TOO_LATE_LINE = "That one was already added, and I couldn't take it off. It's still on your calendar."
+ALREADY_ADDING_LINE = "I'm already adding that one. Say undo to take it off."
+ALREADY_ADDED_LINE = "That one's already on your calendar. Say undo to take it off."
+NOTHING_TO_CANCEL_LINE = "There's nothing to cancel."

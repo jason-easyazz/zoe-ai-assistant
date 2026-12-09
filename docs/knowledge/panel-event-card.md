@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: The panel's new-event card - the event sheet before it is saved, spoken spelling fixes, one save, cancel and undo
-description: Flag-dark ZOE_PANEL_EVENT_CARD (default OFF; off = main's calendar action form, byte for byte). A spoken calendar create shows the event sheet filled with what Zoe understood; every row changes by touch (steppers, chips) or voice ("change the spelling of X to Y", "make it Friday"); it is added on a tap or a spoken yes (nothing adds it by itself); one save per card; an accepted Cancel stops or takes back a save in flight; an 8 s "Added to your calendar - Undo" strip.
+description: Flag-dark ZOE_PANEL_EVENT_CARD (default OFF; off = main's calendar action form, byte for byte). A spoken calendar create shows the event sheet filled with what Zoe understood; every row changes by touch (steppers, chips) or voice ("change the spelling of X to Y", "make it Friday"); it is added on a tap or a spoken yes (nothing adds it by itself); one save per card; once a save has started the card cannot be cancelled (Undo is the way back); an 8 s "Added to your calendar - Undo" strip.
 tags: [calendar, touch-ui, voice-path, flag-dark, panel]
 timestamp: 2026-12-10T00:00:00+08:00
 ---
@@ -11,7 +11,7 @@ timestamp: 2026-12-10T00:00:00+08:00
 Owner, 2026-12-08: "rather than a box where you confirm the new calendar event, you should just have a card with all the
 details and the option to edit it"; "I would want to ask Zoe to change the spelling and see it change". Owner, 2026-12-10:
 drop the 5-second automatic add for now; the card waits for a tap or a spoken yes (an automatic add may return later as its
-own change).
+own change). Once a save has started, the card cannot be cancelled: Undo is the way back.
 
 ## Flow
 
@@ -27,10 +27,16 @@ own change).
    cannot double-save; the second is a no-op ("already"). The write is the same `calendar_create` executor the old Confirm
    used (create executor, kernel door, write receipt). A refused write (a bare title, the kernel said no) puts the card back
    with the reason on its status line, if nothing else changed meanwhile.
-4. Cancel versus a save in flight: once a Cancel is ACCEPTED for a card id (the close route, after the owner rule; a spoken
-   cancel, also while the card is being saved and so no longer open: `inflight`), `mark_cancelled` records it. A save for that
-   id that has not yet written does not write; one that has written is deleted by id and the person is told ("Okay,
-   cancelled. It's not on your calendar."; if the delete fails, they hear that it is still on the calendar).
+4. Cancel versus a save: once Confirm has STARTED a save for a card id, that card can no longer be cancelled. A Cancel for it
+   (tap, the backdrop - ignored by the page while saving - or voice) is refused with a truthful line ("I'm already adding that
+   one. Say undo to take it off."), marks nothing and changes nothing; Undo by card id is the only way back. A Cancel for a
+   card already saved hears "That one's already on your calendar. Say undo to take it off." (only someone the owner rule
+   allows; anyone else gets the ordinary refusal); one for an unknown or gone card hears "There's nothing to cancel." On
+   touch these come back as `status: not_cancelled` with `card: saving | saved | gone`, never as a success. A Cancel accepted
+   BEFORE Confirm clears the card, so a later Confirm finds no card and saves nothing. Saves in progress are tracked by CARD
+   id (`_INFLIGHT`), so two cards on one panel never hide each other, each under its own owner rule. No spoken line says the
+   event is not on the calendar unless a delete has actually succeeded (that only happens through Undo; a failed Undo says
+   it is still on).
 5. After a save the panel shows "Added to your calendar" with **Undo** for `UNDO_WINDOW_S` (8 s; the server holds 4 s of
    grace). Undo (`POST /api/ui/panel/form/undo` naming the card, or "undo that" while no other card is open) deletes the event
    THIS save created - identified by the write receipt of the save's own turn (exactly one, or no undo is offered), by id,
@@ -61,9 +67,10 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   its Cancel with backoff until the server answers.
 - Confirm is decided by the SERVER's active form, never the client's claimed `panel_type`: with a card open, a Confirm naming
   another type or another card id gets 409 and changes nothing. A card Confirm for a card that is gone answers `gone` (never
-  "saved") unless that card is the panel's most recent save (`already`), and `cancelled` when a Cancel took it back.
+  "saved") unless that card is the panel's most recent save (`already`), and `adding` while its save is running. A card
+  Confirm with no card id, or a stale one, while a card is open gets 409 and saves nothing.
 - A forget or a member delete (`forget_redact.clear_calendar_memo`) drops any OPEN card that member owns on any panel (its
-  fields leave `panel_form_state`, the panel is told to close it), their cancel marks and undo records; it moves EVERY panel's
+  fields leave `panel_form_state`, the panel is told to close it) and their undo records; it moves EVERY panel's
   generation and stamps the member forgotten, so a save in flight for them restores and records nothing.
 - A touch edit the server did not accept (anything but 409): the card says the change did not reach Zoe, marks the row "Check
   this", and keeps Add (which sends what is on screen).
