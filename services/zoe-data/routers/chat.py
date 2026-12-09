@@ -523,20 +523,45 @@ def _form_needs(intent_name: str, slots: dict, said: str = "") -> str:
     return ""
 
 
+_DAY_WORDS = (r"today|tonight|this (?:morning|afternoon|evening)|"
+              r"(?:on )?(?:the )?\d{1,2}(?:st|nd|rd|th)\b|"
+              r"(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+              r"january|february|march|april|may|june|july|august|september|october|november|december")
+
+
 def _said_today(said: str, title: str = "") -> bool:
-    """Did the member say the reminder is for today? "today" (not the possessive "today's") outside the reminder's own title."""
+    """Did the member SAY a day that turned out to be today? "today" / "tonight" / "this evening", or a day named another way
+    ("on the 21st", "on Friday", a month) that the parser resolved to today's date (review 2026-12-08: "remind me to pay rent
+    on the 21st", said on the 21st, must not be asked when). Never the possessive "today's", and never a word inside the
+    reminder's own title."""
     words = str(said or "")
     title = str(title or "").strip()
     if title:
         words = re.sub(re.escape(title), " ", words, flags=re.IGNORECASE)
-    return bool(re.search(r"\btoday\b(?!['\u2019]s)", words, flags=re.IGNORECASE))
+    if not _typed_direct_writes_on():
+        # Flag off: the form's wording is exactly what it was before the wider day words (only the word "today" counts).
+        return bool(re.search(r"\btoday\b(?!['\u2019]s)", words, flags=re.IGNORECASE))
+    words = re.sub(r"\btoday['\u2019]s\b", " ", words, flags=re.IGNORECASE)
+    return bool(re.search(r"\b(?:" + _DAY_WORDS + r")\b", words, flags=re.IGNORECASE))
+
+
+_LENGTH_UNITS = r"(?:minutes?|mins?|hours?|hrs?|seconds?|secs?)"
 
 
 def _said_a_length(said: str) -> bool:
-    """Did the member say how long (a number, or one of the spoken number words the timer parser reads)?"""
+    """Did the member say how long? A number (digits, or a spoken number word the timer parser reads) NEXT TO a unit
+    ("5 minutes", "a twenty five minute timer"), or a bare number closing a "for ..." ("set a timer for ten"). A number that is
+    part of a name ("a timer called room 2") is not a length (review 2026-12-08)."""
     from intent_router import _TIMER_MINUTES_PAT
 
-    return bool(re.search(r"(?<![A-Za-z])" + _TIMER_MINUTES_PAT + r"(?![A-Za-z])", str(said or ""), flags=re.IGNORECASE))
+    words = str(said or "")
+    num = r"(?<![A-Za-z])" + _TIMER_MINUTES_PAT
+    if not _typed_direct_writes_on():
+        # Flag off: the form's wording is exactly what it was before the unit rule (any number counts as a length).
+        return bool(re.search(num + r"(?![A-Za-z])", words, flags=re.IGNORECASE))
+    if re.search(num + r"[\s-]*" + _LENGTH_UNITS + r"\b", words, flags=re.IGNORECASE):
+        return True
+    return bool(re.search(r"\bfor\s+" + _TIMER_MINUTES_PAT + r"\s*[.!?]?\s*$", words, flags=re.IGNORECASE))
 
 
 def _today_iso() -> str:
