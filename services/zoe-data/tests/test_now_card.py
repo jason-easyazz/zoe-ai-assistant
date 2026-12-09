@@ -94,6 +94,7 @@ def lab(monkeypatch):
               "ZOE_RECALL_EVERY_TURN", "ZOE_RISK_CUES", "ZOE_SEAM_RECALL_INJECT", "ZOE_TRAFFIC_CLASS", "ZOE_RESTRAINT"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("ZOE_NIGHT_MIND", "serve")
+    monkeypatch.setenv("ZOE_COMMITMENTS", "enforce")        # promise lines are listed (and served) only while a check-back can fire
     monkeypatch.setenv("ZOE_SEAM_CONTINUITY_INJECT", "0")
     monkeypatch.setenv("ZOE_IDENTITY_BLOCK", "0")
     st = DictStore()
@@ -807,7 +808,7 @@ def test_a_kept_promise_drops_its_line_at_serve(lab, monkeypatch):
     _seed_promises(monkeypatch)
     open_ids = {"c1"}
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: "check back about the car service" for i in ids if i in open_ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -825,10 +826,10 @@ def test_an_unreadable_promise_status_drops_the_promise_line(lab, monkeypatch):
 
     _seed_promises(monkeypatch)
 
-    async def broken(_uid, _ids):
+    async def broken(_uid, _ids, **_k):
         raise RuntimeError("db down")
 
-    async def fine(_uid, ids):
+    async def fine(_uid, ids, **_k):
         return {i: "check back about the car service" for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", fine)        # readable while the card is BUILT
@@ -845,7 +846,7 @@ def test_a_promise_about_a_private_subject_never_enters(lab, monkeypatch):
     """Every line obeys the card's class rule: a promise whose subject is health (or money, grief ...) is left out."""
     import commitments
 
-    async def rows(_uid, _limit=2):
+    async def rows(_uid, _limit=2, **_k):
         return [("c1", "remind", "2026-11-05T17:00:00Z", "check back about your blood pressure medication"),
                 ("c2", "remind", "2026-11-05T18:00:00Z", "remind you to call the plumber")]
 
@@ -863,7 +864,7 @@ def test_serve_checks_a_promise_mute_and_forget_against_the_whole_subject_not_th
     long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: long_about for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -886,7 +887,7 @@ def test_a_promise_muted_by_its_commitments_source_is_not_served_again(lab, monk
 
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "remind you about the plumber"),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: "remind you about the plumber" for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -909,7 +910,7 @@ def test_forgetting_a_name_past_the_promise_cut_still_erases_the_card(lab, monke
     long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: long_about for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -939,7 +940,7 @@ def test_a_promise_whose_full_subject_is_now_unspeakable_is_not_served(lab, monk
     long_about = "check back about the car service and also " + "x " * 30 + "the PRIVATEWORD parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: long_about for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -960,7 +961,7 @@ def test_with_the_card_off_a_forget_drops_a_card_with_promises_without_reading_t
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
     calls = []
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         calls.append(ids)
         return {i: long_about for i in ids}
 
@@ -981,7 +982,7 @@ def test_a_rebuild_that_gathered_a_promise_before_its_forget_does_not_keep_it_st
 
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "call the plumber"),))
 
-    async def gone(_uid, ids):
+    async def gone(_uid, ids, **_k):
         return {}
 
     monkeypatch.setattr(commitments, "still_open", gone)
@@ -1004,3 +1005,31 @@ def test_the_card_says_what_zoe_promised_to_do_not_just_the_subject():
     texts = [t for k, t, _r in lines if k == "promise"]
     assert "You said you would: remind them about the plumber" in texts
     assert "You said you would: check back about the plumber" in texts
+
+
+def test_drain_returns_when_a_finished_task_was_never_removed():
+    """CI hang 2026-12-09: a task finished but its removal callback never ran (its loop closed first); ``drain`` re-gathered it forever."""
+    import asyncio
+    import threading
+
+    async def finished():
+        return None
+
+    loop = asyncio.new_event_loop()
+    task = loop.create_task(finished())
+    loop.run_until_complete(asyncio.sleep(0))         # the task runs to the end ...
+    loop.close()                                       # ... and its loop is gone
+    assert task.done()
+    nc._PENDING.add(task)                              # listed with no callback left to remove it
+    done = threading.Event()
+
+    def go():
+        asyncio.run(nc.drain())
+        done.set()
+
+    threading.Thread(target=go, daemon=True).start()
+    try:
+        assert done.wait(5), "drain spun on a finished task"
+        assert task not in nc._PENDING
+    finally:
+        nc._PENDING.discard(task)

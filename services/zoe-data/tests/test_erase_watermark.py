@@ -288,9 +288,62 @@ def test_delete_user_records_the_watermark_and_fails_closed_without_it(env):
     assert before <= asyncio.run(ew.watermark(UID)) <= _now() and list(be.rows) == [UID]
 
 
+@pytest.mark.parametrize("flag,rows", [("shadow", True), ("enforce", True), ("off", False)])
+def test_delete_user_writes_the_state_row_only_while_commitments_are_on_and_never_touches_the_actor(env, monkeypatch, flag, rows):
+    """The real ``delete_user``: the watermark row is exactly what it always was (time and actor intact, two writes); with commitments on a
+    SEPARATE state row goes in_progress then done; with commitments off there is no state row at all (byte-identical to main)."""
+    svc, _col = env
+    monkeypatch.setenv("ZOE_COMMITMENTS", flag)
+    puts, states = [], []
+
+    class Spy(ew.MemoryBackend):
+        async def put(self, user_id, at, actor):
+            puts.append(actor)
+            await super().put(user_id, at, actor)
+
+        async def put_state(self, user_id, at, state):
+            states.append(state)
+            await super().put_state(user_id, at, state)
+    ew.set_backend(Spy())
+    asyncio.run(_erase(svc))
+    assert len(puts) == 2 and not any(a.startswith("in_progress") for a in puts)          # the actor is never overloaded or prefixed
+    assert states == (["in_progress", "done"] if rows else [])
+    assert asyncio.run(ew.mark_state(UID))[1] is False
+
+
+@pytest.mark.parametrize("raw", ["off", "OFF", "0", "false", "no", "none", " none ", "shadow", "enforce", "1", "on", "garbled", None])
+def test_the_delete_flag_read_has_the_same_off_spellings_as_commitments_mode(monkeypatch, raw):
+    import commitments
+
+    monkeypatch.delenv("ZOE_COMMITMENTS", raising=False) if raw is None else monkeypatch.setenv("ZOE_COMMITMENTS", raw)
+    assert ew.commitments_on() is (commitments.mode() != "off")
+
+
+def test_delete_user_with_commitments_off_reads_the_flag_once_and_imports_nothing(env, monkeypatch):
+    """Off: ONE plain flag read for the whole delete, handed to both marks; the start mark is written before ``commitments`` is even loaded."""
+    import sys
+
+    svc, _col = env
+    monkeypatch.setenv("ZOE_COMMITMENTS", "off")
+    reads = []
+    real = ew._flag_raw
+    monkeypatch.setattr(ew, "_flag_raw", lambda: reads.append(1) or real())
+    monkeypatch.delitem(sys.modules, "commitments", raising=False)
+    at_first_put = []
+
+    class Spy(ew.MemoryBackend):
+        async def put(self, user_id, at, actor):
+            at_first_put.append("commitments" in sys.modules)
+            await super().put(user_id, at, actor)
+    ew.set_backend(Spy())
+    asyncio.run(_erase(svc))
+    assert len(reads) == 1 and at_first_put[0] is False                                  # one read; nothing imported before the first mark
+
+
 # ── durable: survives a restart, and a second, independent reader (the night process) sees it ───────────────────────────────
 
 def test_the_mark_survives_a_restart_is_seen_by_a_second_reader_and_is_invisible_to_the_forget_ledger(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_COMMITMENTS", "off")                      # off: exactly the one row main always wrote (the state row is written only while on)
     path = str(tmp_path / "ledger.db")
 
     def use(db):

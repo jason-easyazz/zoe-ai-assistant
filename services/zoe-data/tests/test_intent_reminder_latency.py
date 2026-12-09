@@ -284,7 +284,8 @@ async def test_standalone_day_reminder_still_uses_existing_extractor(monkeypatch
 @pytest.mark.parametrize(
     "text",
     [
-        "remind me to pick up the package on the 15th",
+        # ("on the 15th" is read deterministically since 2026-12-07: tests/test_typed_chat_writes.py)
+        "remind me to pick up the package on 15",
         "remind me to call mum on her birthday",
     ],
 )
