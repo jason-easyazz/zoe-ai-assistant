@@ -534,8 +534,10 @@ def _said_today(said: str, title: str = "") -> bool:
     ("on the 21st", "on Friday", a month) that the parser resolved to today's date (review 2026-12-08: "remind me to pay rent
     on the 21st", said on the 21st, must not be asked when). Never the possessive "today's", and never a word inside the
     reminder's own title."""
-    words = str(said or "")
-    title = str(title or "").strip()
+    # The parser collapses runs of spaces inside the title; the utterance may still hold them ("ring  May"). Both are
+    # brought to single spaces first, or the title would not be found and its own words would count as a said day.
+    words = re.sub(r"\s+", " ", str(said or "")).strip()
+    title = re.sub(r"\s+", " ", str(title or "")).strip()
     if title:
         words = re.sub(re.escape(title), " ", words, flags=re.IGNORECASE)
     if not _typed_direct_writes_on():
