@@ -618,7 +618,7 @@
     return '<div class="estmc evd evcard' + (o.first ? ' in' : '') + (o.editor ? ' editing' : '') + '" role="dialog" aria-modal="true" aria-label="New event: ' +
       esc(title || 'untitled') + '" style="--c:' + n.color + '">' + head +
       '<div class="evbody">' + (o.editor ? editor + rows : rows) + '</div>' +
-      '<div class="evstick"><div class="evqr" id="evqr" hidden></div><div class="evcbar" aria-hidden="true"><i></i></div>' +
+      '<div class="evstick"><div class="evqr" id="evqr" hidden></div>' +
       '<div class="evfoot"><div class="evcstat st-' + st + '" role="status" aria-live="polite">' + esc(newCardStatus(o)) + '</div>' +
       '<div class="evacts"><button type="button" class="evbtn" data-x="cancel"' + dis + '>Cancel</button><span class="evsp"></span>' +
       '<button type="button" class="evbtn pri" data-x="add"' + dis + '>' + (st === 'saving' ? 'Saving…' : st === 'saved' ? 'Saved' : 'Add to calendar') + '</button></div></div>' +

@@ -64,15 +64,14 @@ def set_active_form(
         "expire_at": now + _FORM_TTL_S,
         "owner_user_id": owner_user_id,
     }
-    # The new-event card (panel_event_card, flag-dark) binds its id + auto-add deadline to the live form; a re-registration of
-    # the SAME live card (the panel's own /panel/form/open) keeps them. Only card entries carry these keys.
-    # ONLY the same card (its id in the new slots): a NEW card of the same type starts clean, so an old deadline cannot bleed in.
+    # The new-event card (panel_event_card, flag-dark) binds its id to the live form; a re-registration of the SAME live card
+    # (its id in the new slots: the panel's own /panel/form/open) keeps it and does not move the generation. A NEW card starts
+    # clean. Only card entries carry ``form_id``.
     new_card = (slots or {}).get("card") if isinstance(slots, dict) else None
     new_id = new_card.get("form_id") if isinstance(new_card, dict) else None
     if (prev is not None and prev.get("panel_type") == panel_type and now <= prev["expire_at"] and prev.get("form_id")
             and new_id == prev.get("form_id")):
-        for k in ("form_id", "auto_ok", "save_at", "paused", "dismissed", "beat_seq_max", "showing_seq_max", "deadline_token", "token_ok"):
-            entry[k] = prev.get(k)
+        entry["form_id"] = prev.get("form_id")
     else:
         _bump(panel_id)
     _ACTIVE_FORMS[panel_id] = entry

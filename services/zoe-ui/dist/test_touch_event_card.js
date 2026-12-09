@@ -206,37 +206,25 @@ async function check(name, fn) {
     });
 
     // ── the block ──
-    await check('open: the card draws, the server wait is shown only after Zoe has spoken', async () => {
+    await check('open: the card draws and waits for a person: no countdown, nothing adds it by itself', async () => {
         const b = panel();
         assert.strictEqual(b.card.open(PAYLOAD()), true);
         assert(b.modal.classList.contains('on') && b.modal.querySelector('.evcard.in'));
-        b.runTimers(0);
-        vm.runInContext('evcPaint()', b);
-        assert.strictEqual(b.modal.querySelector('.evcstat').textContent, 'Not saved yet');
-        b.now += 3000; vm.runInContext('evcPaint()', b);
-        assert(/adding in 4 s/.test(b.modal.querySelector('.evcstat').textContent), b.modal.querySelector('.evcstat').textContent);
-        assert(/scaleX\(0\.[0-9]+\)/.test(b.modal.querySelector('.evcbar i').style.transform));
+        b.runTimers(60000); await settle();
+        assert.strictEqual(b.modal.querySelector('.evcstat').textContent, 'Not saved yet · tap Add or say yes');
+        assert(!b.modal.querySelector('.evcbar') && !b.sent.some((s) => s[1] === '/api/ui/panel/form/confirm'), 'nothing saved by itself');
     });
-    await check('reduced motion: no bar, the seconds in words', async () => {
-        const b = panel(); b.RM = true; vm.runInContext('RM=true', b);
-        b.card.open(PAYLOAD()); b.now += 3000; vm.runInContext('evcPaint()', b);
-        assert.strictEqual(b.modal.querySelector('.evcbar').style.visibility, 'hidden');
-        assert(/adding in 4 s/.test(b.modal.querySelector('.evcstat').textContent));
-    });
-    await check('a guessed card says it waits for a person and shows no countdown', async () => {
+    await check('a guessed row carries its mark on the open card', async () => {
         const b = panel();
-        b.card.open(PAYLOAD({ card: { form_id: 'f2', defaulted: ['time'], auto_ok: false } }));
-        b.now += 10000; vm.runInContext('evcPaint()', b);
-        assert(/check it, then tap Add or say yes/.test(b.modal.querySelector('.evcstat').textContent));
+        b.card.open(PAYLOAD({ card: { form_id: 'f2', defaulted: ['time'] } }));
         assert(b.modal.querySelector('.evcrow[data-row="time"] .evchk'));
     });
-    await check('Change opens the steppers inline, pauses the server wait, a step sends the new day at once', async () => {
+    await check('Change opens the steppers inline, a step sends the new day at once', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
         tapOn(b, btnX(b, 'when')); await settle();
         assert(b.modal.querySelector('.evced .dtp'), 'no steppers');
-        const pause = b.sent.find((s) => s[1] === '/api/ui/panel/form/card');
-        assert(pause && pause[2].paused === true && !pause[2].field, JSON.stringify(b.sent));
+        assert(!b.sent.some((s) => s[1] === '/api/ui/panel/form/card'), 'opening a picker sends nothing');
         b.modal.querySelector('.dtp button[data-s="d,1"]').click(); await settle();
         const day = b.sent.find((s) => s[2] && s[2].field === 'date');
         assert(day && day[2].value === '2026-12-11' && day[2].form_id === 'f1');
@@ -244,7 +232,7 @@ async function check(name, fn) {
         tapOn(b, b.modal.querySelector('.evlen[data-min="90"]')); await settle();
         assert(b.sent.find((s) => s[2] && s[2].field === 'duration' && s[2].value === '90'));
         tapOn(b, btnX(b, 'done')); await settle();
-        assert.strictEqual(b.sent[b.sent.length - 1][2].paused, false);
+        assert(!b.modal.querySelector('.evced'));
     });
     await check('category chips: the chip sends the field and the guessed mark goes', async () => {
         const b = panel();
@@ -255,22 +243,19 @@ async function check(name, fn) {
         assert(b.sent.find((s) => s[2] && s[2].field === 'category' && s[2].value === 'work'));
         assert(!b.modal.querySelector('.evcrow[data-row="category"] .evchk'));
     });
-    await check('Say it opens the listen path and holds the wait; the phone shows the QR', async () => {
+    await check('Say it opens the listen path; the phone shows the QR', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
         tapOn(b, b.modal.querySelector('[data-x="say"][data-f="title"]')); await settle();
         assert(/call it/.test(b.voice[0]));
-        assert.strictEqual(b.sent[b.sent.length - 1][2].paused, true);
         tapOn(b, btnX(b, 'phone')); await settle();
         assert.strictEqual(b.qr[0][0], 'new');
     });
-    await check('a spoken change from the server updates the row and restarts the shown wait', async () => {
+    await check('a spoken change from the server updates the row', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
-        b.now += 6000;
-        assert.strictEqual(b.card.update({ field: 'title', value: 'Kwiz night', save_in_ms: 5000 }), true);
+        assert.strictEqual(b.card.update({ field: 'title', value: 'Kwiz night', form_id: 'f1' }), true);
         assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Kwiz night');
-        assert(/adding in 5 s/.test(b.modal.querySelector('.evcstat').textContent));
         assert.strictEqual(b.card.update({ field: 'nonsense', value: 'x' }), false);
     });
     await check('Add sends what is on screen; the saved close shows "Added to your calendar" with Undo, which asks the server', async () => {
@@ -288,7 +273,7 @@ async function check(name, fn) {
         assert(u && u[2].panel_id === 'panel-test' && u[2].form_id === 'f1', 'Undo names the card its strip was shown for');
         assert(/Taken off your calendar/.test(b.stage.querySelector('.evcstrip').textContent));
     });
-    await check('the server saved it (deadline or spoken yes): the strip appears; a refused undo says it stays', async () => {
+    await check('the server saved it (a spoken yes): the strip appears; a refused undo says it stays', async () => {
         const b = panel((m, url) => { if (url.endsWith('/undo')) throw new Error('http 409'); return { status: 'ok' }; });
         b.card.open(PAYLOAD());
         assert.strictEqual(b.card.close({ saved: true, form_id: 'f1', undo_ms: 8000 }), true);
@@ -319,7 +304,7 @@ async function check(name, fn) {
         assert(c.sent.find((s) => s[1] === '/api/ui/panel/form/close'));
     });
 
-    await check('Cancel is retried until the server hears it (or its auto-add would save the card)', async () => {
+    await check('Cancel is retried until the server hears it (it marks the card cancelled there)', async () => {
         let fails = 2;
         const b = panel((m, url) => { if (url.endsWith('/form/close') && fails-- > 0) throw new Error('http 502'); return { status: 'ok' }; });
         b.card.open(PAYLOAD());
@@ -331,19 +316,6 @@ async function check(name, fn) {
         assert.strictEqual(b.sent.filter((s) => s[1] === '/api/ui/panel/form/close').length, 3, 'kept sending after it was heard');
     });
 
-    await check('while the card is on screen it beats for ITS id about once a second; after Cancel it stops', async () => {
-        const b = panel();
-        b.card.open(PAYLOAD());
-        const beats = () => b.sent.filter((s) => s[2] && s[2].beat === true && s[2].state === 'showing');
-        for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
-        assert(beats().length >= 3 && beats().length <= 4, 'beats in 3 s: ' + beats().length);
-        assert(beats().every((s) => s[2].form_id === 'f1' && s[1] === '/api/ui/panel/form/card' && !s[2].field && s[2].paused === undefined));
-        assert(beats().every((s, k) => s[2].seq === k + 1), 'beats are numbered 1, 2, 3...');
-        const n = beats().length;
-        tapOn(b, btnX(b, 'cancel')); await settle(); b.runTimers(500);
-        for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
-        assert.strictEqual(beats().length, n, 'kept beating after Cancel');
-    });
     await check('Cancel names the card; a 409 (no longer the open card) is final, never retried', async () => {
         const b = panel((m, url) => { if (url.endsWith('/form/close')) throw new Error('http 409'); return { status: 'ok' }; });
         b.card.open(PAYLOAD());
@@ -354,53 +326,40 @@ async function check(name, fn) {
         assert.strictEqual(closes[0][2].form_id, 'f1');
     });
 
-    await check('Cancel sends the close FIRST, then "dismissed" for THIS card; a push about another card is ignored', async () => {
+    await check('Cancel sends one close naming THIS card, and nothing else; a push about another card is ignored', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
         assert.strictEqual(b.card.update({ field: 'title', value: 'Older card', form_id: 'f-older' }), false);
         assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Quiz night');
         tapOn(b, btnX(b, 'cancel')); await settle();
-        const i = b.sent.findIndex((s) => s[2] && s[2].state === 'dismissed');
-        const j = b.sent.findIndex((s) => s[1] === '/api/ui/panel/form/close');
-        assert(i >= 0 && j >= 0 && b.sent[i][2].form_id === 'f1' && b.sent[i][2].beat === true && j < i, JSON.stringify(b.sent));
-        assert(b.sent[i][2].seq > Math.max(0, ...b.sent.filter((x) => x[2] && x[2].state === 'showing').map((x) => x[2].seq)), 'dismissed is numbered after every showing beat');
+        assert.deepStrictEqual(b.sent.map((s) => s[1]), ['/api/ui/panel/form/close']);
+        assert.strictEqual(b.sent[0][2].form_id, 'f1');
     });
 
-    await check('a failed edit never lets the card add itself: it stops beating, says so, marks the row, and keeps Add', async () => {
+    await check('a failed edit says so, marks the row, keeps Add; a card that closed is never reported as saved', async () => {
         const b = panel((m, url, body) => {
             if (url.endsWith('/form/card') && body && body.field) throw new Error('http 502');
             if (url.endsWith('/form/confirm')) return { status: 'ok', saved: false, already: false, gone: true };
             return { status: 'ok' };
         });
-        b.card.open(PAYLOAD({ card: { form_id: 'f1', defaulted: [], auto_ok: true, wait_ms: 5000, undo_ms: 8000, speak_ms: 0 } }));
+        b.card.open(PAYLOAD({ card: { form_id: 'f1', defaulted: [], undo_ms: 8000 } }));
         tapOn(b, btnX(b, 'cat')); await settle();
         tapOn(b, b.modal.querySelector('.evchip[data-cat="work"]')); await settle(); await settle();
         const st = b.modal.querySelector('.evcstat');
         assert(/didn.t reach Zoe/.test(st.textContent) && /st-error/.test(st.className), st.textContent);
-        assert(b.modal.querySelector('.evcrow[data-row="category"] .evchk') || b.modal.querySelector('.evced'), 'row not marked');
-        const n = b.sent.filter((x) => x[2] && x[2].state === 'showing').length;
-        for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
-        assert.strictEqual(b.sent.filter((x) => x[2] && x[2].state === 'showing').length, n, 'kept beating after a failed edit');
         assert(!btnX(b, 'add').disabled, 'Add must stay usable');
         tapOn(b, btnX(b, 'add')); await settle();           // the server says the card is gone: never "Saved"
         assert(/Nothing was added/.test(b.modal.querySelector('.evcstat').textContent));
     });
-
-    await check('the deadline token is echoed only while this card is showing; never after Cancel or for another card', async () => {
-        const b = panel();
+    await check('a save the server took back because of a Cancel says so in the card', async () => {
+        const b = panel((m, url) => (url.endsWith('/form/confirm') ? { status: 'ok', saved: false, cancelled: true,
+            result: "Okay, cancelled. It's not on your calendar." } : { status: 'ok' }));
         b.card.open(PAYLOAD());
-        const echoes = () => b.sent.filter((x) => x[2] && x[2].token);
-        assert.strictEqual(b.card.update({ field: '_confirm_showing', value: 'tok-1', form_id: 'f1' }), true); await settle();
-        assert.strictEqual(echoes().length, 1);
-        assert(echoes()[0][2].token === 'tok-1' && echoes()[0][2].form_id === 'f1' && echoes()[0][2].state === 'showing');
-        assert.strictEqual(b.card.update({ field: '_confirm_showing', value: 'tok-x', form_id: 'f-other' }), false); await settle();
-        assert.strictEqual(echoes().length, 1, 'echoed a token for another card');
-        tapOn(b, btnX(b, 'cancel')); await settle(); b.runTimers(500);
-        b.card.update({ field: '_confirm_showing', value: 'tok-2', form_id: 'f1' }); await settle();
-        assert.strictEqual(echoes().length, 1, 'echoed after Cancel');
+        tapOn(b, btnX(b, 'add')); await settle();
+        assert(/cancelled/.test(b.modal.querySelector('.evcstat').textContent));
+        assert(!b.stage.querySelector('.evcstrip'), 'no Undo strip for a cancelled save');
     });
 
-    // ── whole-page rules ──
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
         assert(css.length >= 4, 'card control rules not found');

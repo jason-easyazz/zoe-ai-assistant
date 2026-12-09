@@ -57,7 +57,7 @@ RECORDED = {
     (_SKY, "_resolve_calendar_create", "spoken_create_event_record"): ("spoken_create", "spoken_create_all_day"),
     (_SKY, "_resolve_calendar_update_time", "spoken_move_event_record"): ("spoken_move_own", "spoken_move_own_from_the_card"),
     (_SKY, "_resolve_calendar_delete_event", "spoken_delete_event_record"): ("spoken_delete_own", "spoken_delete_the_households_event"),
-    ("panel_event_card.py", "undo_recent", "spoken_delete_event_record"): ("event_card_undo_own", "event_card_undo_by_a_guest"),
+    ("panel_event_card.py", "_delete_by_id", "spoken_delete_event_record"): ("event_card_undo_own", "event_card_undo_by_a_guest"),
     ("intent_router.py", "_execute_calendar_create_direct", "create_event_record"): ("spoken_quick_add", "spoken_quick_add_today"),
     ("pending_suggestions.py", "_execute_action", "suggested_create_event_record"): ("suggestion_accepted",),
     ("omi_review_apply.py", "write_calendar_event", "create_event_record"): ("day_review_event",),

@@ -518,8 +518,6 @@
   .evcard .evchip{display:inline-flex;align-items:center;gap:8px;min-height:56px;padding:0 20px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:19px;cursor:pointer}
   .evcard .evchip.on{box-shadow:0 0 0 3px color-mix(in srgb,var(--cc) 40%,transparent);font-weight:700}
   .evcard .evck{font-style:normal;width:16px}
-  .evcard .evcbar{height:4px;background:rgba(255,255,255,.08);overflow:hidden}
-  .evcard .evcbar i{display:block;height:100%;background:var(--accent);transform-origin:left center;transform:scaleX(0)}
   .evcard .evcstat{font-size:19px;color:var(--ink-soft);padding:12px 0 0}
   .evcard .evcstat.st-saved{color:#66d6a3;font-weight:600}
   .evcard .evcstat.st-error{color:#ff9db0}
@@ -5134,25 +5132,19 @@
 
   // EVCARD-BEGIN ---- The NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD; the executor hands it a panel_show_action_form of
   // panel_type "calendar_event_card" through window.__zoeEventCard). The event sheet before it is saved: rows change by touch
-  // (steppers, chips) or by voice (the server pushes panel_update_field); every touch goes to the server at once
-  // (POST /api/ui/panel/form/card) so a spoken yes or the server's auto-add saves what is on screen. The SERVER owns the
-  // auto-add deadline; this card only shows it (a thin bar, the seconds in words) and pauses it while a picker is open.
+  // (steppers, chips) or by voice (the server pushes panel_update_field); every touch edit goes to the server at once
+  // (POST /api/ui/panel/form/card) so a spoken yes saves what is on screen. It waits for a tap on "Add to calendar" or a
+  // spoken yes: nothing adds it by itself.
   var EVC_SAVED_MS=900,EVC_IDLE_MS=600000,EVC_FADE_MS=200;
   var _evc=null,_evcStrip=null;
   function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
   function evcDraft(d){d=d||{};return {title:String(d.title||''),date:String(d.date||''),time:String(d.time||''),duration:String(d.duration||''),
     category:String(d.category||'general'),location:String(d.location||''),notes:String(d.notes||''),recurring:String(d.recurring||'')};}
   function evcStatusLine(){var e=_evc;if(!e)return '';if(e.st==='saving'||e.st==='saved'||e.st==='error')return e.line||'';
-    if(!e.auto)return 'Not saved yet · check it, then tap Add or say yes';
-    if(e.editor||e.paused||e.hold)return 'Not saved yet · waiting while you change it';
-    var now=Date.now();if(!e.dueAt||now<e.startAt)return 'Not saved yet';
-    var s=Math.max(0,Math.ceil((e.dueAt-now)/1000));return s>0?'Not saved yet · adding in '+s+' s':'Adding to your calendar…';}
+    return 'Not saved yet · tap Add or say yes';}
   function evcPaint(){var e=_evc,m=document.getElementById('estModal');if(!e||!m)return;
     var st=m.querySelector('.evcstat');if(st){st.textContent=EVD.newCardStatus({status:e.st,statusLine:evcStatusLine()});
-      st.className='evcstat st-'+(e.st==='idle'&&!e.auto?'wait':e.st);}
-    var bar=m.querySelector('.evcbar i');if(bar){var now=Date.now(),f=0;
-      if(!RM&&e.auto&&e.st==='idle'&&e.dueAt){f=(e.editor||e.paused||e.hold)?(e.frozen||0):now<e.startAt?1:Math.max(0,(e.dueAt-now)/e.wait);if(!(e.editor||e.paused||e.hold))e.frozen=f;}
-      bar.style.transform='scaleX('+f.toFixed(3)+')';bar.parentNode.style.visibility=RM?'hidden':'';}}
+      st.className='evcstat st-'+(e.st==='idle'?'wait':e.st);}}
   function evcRender(first){var e=_evc,m=document.getElementById('estModal');if(!e||!m)return;
     m.innerHTML=EVD.renderNewCard(e.draft,{defaulted:e.def,editor:e.editor,dtHtml:e.editor==='when'?_dtHtml():'',status:e.st,
       statusLine:evcStatusLine(),first:!!first});
@@ -5160,39 +5152,26 @@
     if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}
     if(e.flash){var r=m.querySelector('.evcrow[data-row="'+e.flash+'"]');if(r)r.classList.add('chg');e.flash='';}
     evcPaint();}
-  // "Still showing this card", about once a second while it is on screen: the server's auto-add needs a fresh beat for THIS
-  // card's id, so a card that is no longer shown (a dismissal whose close was lost) can never be saved by the deadline.
-  var EVC_BEAT_MS=1000;
-  function evcBeat(){var e=_evc;if(!e||e.beating||!e.fid||e.noAuto)return;var now=Date.now();if(e.lastBeat&&now-e.lastBeat<EVC_BEAT_MS)return;
-    e.lastBeat=now;e.beating=true;e.seq=(e.seq||0)+1;      // numbered: order on the wire cannot matter to the server
-    apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'showing'}).catch(function(){}).then(function(){e.beating=false;});}
-  function evcTick(){if(!evcLive()){evcStop();return;}evcPaint();if(_evc&&(_evc.st==='idle'||(_evc.st==='error'&&!_evc.noAuto)))evcBeat();}
   function evcIdle(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);e.idle=setTimeout(function(){if(_evc===e)evcCancel();},EVC_IDLE_MS);}
-  function evcStop(){var e=_evc;if(!e)return;if(e.tick)clearInterval(e.tick);if(e.idle)clearTimeout(e.idle);_evc=null;}
-  function evcArm(delayMs,waitMs){var e=_evc;if(!e)return;var now=Date.now();e.startAt=now+Math.max(0,delayMs||0);e.dueAt=e.startAt+(waitMs||e.wait);}
-  function evcServerState(r){var e=_evc;if(!e||!r)return;if(typeof r.paused==='boolean')e.paused=r.paused;
-    if(r.save_in_ms!=null&&e.auto){var now=Date.now();e.dueAt=now+r.save_in_ms;e.startAt=e.dueAt-e.wait;}evcPaint();}
+  function evcStop(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);_evc=null;}
   function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderNewCard)return false;
     var d=(p&&p.data)||{},c=d.card||{};
     if(_evc)evcStop();
     if(evdLive())evdClose();
-    _evc={pid:p.panel_id||'',fid:String(c.form_id||''),draft:evcDraft(d),def:(c.defaulted||[]).slice(),auto:!!c.auto_ok,
-      wait:+c.wait_ms||5000,undo:+c.undo_ms||8000,editor:null,st:'idle',line:'',q:{},busy:false,pf:null,paused:false};
-    if(_evc.auto)evcArm(+c.speak_ms||0,_evc.wait);
-    evcRender(true);_evc.tick=setInterval(evcTick,100);evcIdle();return true;}
-  // One request in flight at a time, newest value wins: a field change or a bare touch (restart the server's wait / pause it).
-  function evcSend(field,value){var e=_evc;if(!e)return Promise.resolve();if(field)e.q[field]=value;else e.q._touch=1;return evcFlush();}
+    _evc={pid:p.panel_id||'',fid:String(c.form_id||''),draft:evcDraft(d),def:(c.defaulted||[]).slice(),
+      undo:+c.undo_ms||8000,editor:null,st:'idle',line:'',q:{},busy:false,pf:null};
+    evcRender(true);evcIdle();return true;}
+  // One request in flight at a time, newest value wins per field.
+  function evcSend(field,value){var e=_evc;if(!e||!field)return Promise.resolve();e.q[field]=value;return evcFlush();}
   function evcFlush(){var e=_evc;if(!e)return Promise.resolve();if(e.busy)return e.pf;var k=Object.keys(e.q);if(!k.length)return Promise.resolve();
-    var f=k.filter(function(x){return x!=='_touch';})[0],body={panel_id:e.pid,form_id:e.fid,paused:!!(e.editor||e.hold)};
-    if(f){body.field=f;body.value=e.q[f];delete e.q[f];}else delete e.q._touch;
+    var f=k[0],body={panel_id:e.pid,form_id:e.fid,field:f,value:e.q[f]};delete e.q[f];
     e.busy=true;
-    e.pf=apiJson('POST','/api/ui/panel/form/card',body).then(function(r){if(_evc===e)evcServerState(r);})
+    e.pf=apiJson('POST','/api/ui/panel/form/card',body)
       .catch(function(err){if(_evc!==e)return;
         if(/409/.test(String(err&&err.message))){e.st='error';e.line='This card has closed. Ask Zoe again.';evcRender();return;}
-        // Any other failure: the server may still hold the OLD value, so this card must never add itself. It stops beating
-        // (the server then never auto-saves it), marks the row to check, and waits for a tap on Add (which sends what is shown).
-        e.noAuto=true;e.auto=false;if(f&&e.def.indexOf(f)<0)e.def.push(f);
-        e.st='error';e.line='That change didn\u2019t reach Zoe. Check it, then tap Add to calendar.';evcRender();})
+        // The server may still hold the OLD value: say so, mark the row, and keep Add (which sends what is on screen).
+        if(e.def.indexOf(f)<0)e.def.push(f);
+        e.st='error';e.line='That change didn’t reach Zoe. Check it, then tap Add to calendar.';evcRender();})
       .then(function(){e.busy=false;e.pf=null;if(_evc===e&&Object.keys(e.q).length)return evcFlush();});
     return e.pf;}
   function evcSet(field,value){var e=_evc;if(!e)return;e.draft[field]=String(value);e.def=e.def.filter(function(x){return x!==field;});evcSend(field,String(value));}
@@ -5202,19 +5181,15 @@
     evcRender();}
   function evcFade(then){var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
     if(!c||RM){then();return;}c.classList.remove('in');c.classList.add('out');setTimeout(then,EVC_FADE_MS);}
-  // A Cancel is told to the server, retried with backoff until it answers; even if it never lands, the card stops beating,
-  // so the server's auto-add cannot save it.
+  // A Cancel is told to the server (it marks the card id cancelled, so a save in flight does not stand), retried with backoff
+  // until it answers. The close names the card (form_id): a late retry can never clear a newer one (the server answers 409).
   var EVC_CLOSE_TRIES=8;
-  // The close names the card (form_id): a late retry for this card can never clear a newer one (the server answers 409).
   function evcCloseSend(pid,fid,n){n=n||0;
     return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid,form_id:fid}).catch(function(err){
-      if(/409/.test(String(err&&err.message)))return;      // this card is no longer the open one: nothing to close
+      if(/40[39]/.test(String(err&&err.message)))return;      // not the open card, or not theirs: nothing to retry
       if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,fid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
-  function evcCancel(){var e=_evc;if(!e)return;evcStop();      // evcStop: no further beats for this card
-    // The close FIRST (it marks the card dismissed-final on the server), then a dismissed beat for the same id (best effort).
+  function evcCancel(){var e=_evc;if(!e)return;evcStop();
     evcCloseSend(e.pid,e.fid,0);
-    e.seq=(e.seq||0)+1;
-    if(e.fid)apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'dismissed'}).catch(function(){});
     evcFade(function(){if(!_evc)estClose();});}
   function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
     e.st='saving';e.line='';evcRender();
@@ -5222,9 +5197,9 @@
     Promise.resolve(wait).then(function(){return apiJson('POST','/api/ui/panel/form/confirm',{panel_type:'calendar_event_card',panel_id:e.pid,
       form_id:e.fid,data:e.draft});}).then(function(r){if(_evc!==e)return;
         if(r&&(r.saved||r.already))evcSaved(r.saved?(+r.undo_ms||0):0);
-        else if(r&&r.gone){e.st='error';e.line='This card has closed. Nothing was added.';e.auto=false;evcRender();}
-        else{e.st='error';e.line=(r&&r.result)||'';e.auto=false;evcRender();}})
-      .catch(function(err){if(_evc!==e)return;e.st='error';e.auto=false;
+        else if(r&&(r.gone||r.cancelled)){e.st='error';e.line=(r.cancelled&&r.result)||'This card has closed. Nothing was added.';evcRender();}
+        else{e.st='error';e.line=(r&&r.result)||'';evcRender();}})
+      .catch(function(err){if(_evc!==e)return;e.st='error';
         e.line=/auth/.test(String(err&&err.message))?'Sign in on the panel to save this.':'Couldn’t save it. Nothing was added.';evcRender();});}
   function evcSaved(undoMs){var e=_evc;if(!e)return;e.st='saved';e.line='';evcRender();
     setTimeout(function(){if(_evc!==e)return;evcStop();evcFade(function(){if(!_evc)estClose();if(undoMs>0)evcShowStrip('added',undoMs,e.pid,e.fid);});},EVC_SAVED_MS);}
@@ -5246,32 +5221,24 @@
     var len=ev.target.closest('.evlen');
     if(len){evcSet('duration',len.getAttribute('data-min'));evcRender();return;}
     var b=ev.target.closest('[data-x]');
-    if(ev.target.closest('.dtp')){return;}          // a stepper: evcDtChanged sends it
-    if(!b){e.hold=false;evcSend();return;}                         // any other touch on the card restarts the wait
+    if(!b||ev.target.closest('.dtp'))return;          // a stepper: evcDtChanged sends it
     var x=b.getAttribute('data-x');
     if(e.st==='error'&&x!=='cancel'&&x!=='add'){e.st='idle';e.line='';}
-    e.hold=(x==='say');          // listening for a spoken change: the server holds the wait until it is heard
     if(x==='cancel')evcCancel();
     else if(x==='add')evcAdd();
-    else if(x==='when'){e.editor='when';_dtInit(e.draft.date,e.draft.time||null);evcSend();evcRender();}
-    else if(x==='cat'){e.editor='cat';evcSend();evcRender();}
-    else if(x==='done'){e.editor=null;evcSend();evcRender();}
-    else if(x==='say'){evcSend();panelVoice(b.getAttribute('data-f')==='location'?'Listening — say “it’s at …”':'Listening — say “call it …” or “change the spelling of …”');}
-    else if(x==='phone'){evcSend();evdQr('new',EVD.phoneEditUrl(location.origin,''));}
-    else evcSend();}
-  // Server pushes for the card: one field (a spoken edit), "_status" (a save that did not happen), and the close (saved / undone).
+    else if(x==='when'){e.editor='when';_dtInit(e.draft.date,e.draft.time||null);evcRender();}
+    else if(x==='cat'){e.editor='cat';evcRender();}
+    else if(x==='done'){e.editor=null;evcRender();}
+    else if(x==='say'){panelVoice(b.getAttribute('data-f')==='location'?'Listening — say “it’s at …”':'Listening — say “call it …” or “change the spelling of …”');}
+    else if(x==='phone'){evdQr('new',EVD.phoneEditUrl(location.origin,''));}}
+  // Server pushes for the card: one field (a spoken edit), "_status" (a save that did not happen), and the close (saved,
+  // cancelled during its save, undone).
   function evcUpdate(p){var e=_evc;if(!e||!evcLive())return false;p=p||{};var f=String(p.field||'');
     if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;      // a push about another card (an older one) never touches this one
-    if(f==='_status'){e.st=p.value==='error'?'error':e.st;e.line=String(p.line||'');e.auto=false;evcRender();return true;}
-    if(f==='_confirm_showing'){   // the server's deadline token: echoed ONLY while this card is on screen and may still add itself
-      if(e.noAuto||e.st==='saving'||e.st==='saved'||!e.fid)return true;
-      e.seq=(e.seq||0)+1;
-      apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'showing',token:String(p.value||'')}).catch(function(){});
-      return true;}
+    if(f==='_status'){e.st=p.value==='error'?'error':e.st;e.line=String(p.line||'');evcRender();return true;}
     if(!(f in e.draft))return false;
-    e.hold=false;e.paused=false;e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;
+    e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;
     if(e.st==='error'){e.st='idle';e.line='';}
-    if(p.save_in_ms!=null)evcServerState({save_in_ms:p.save_in_ms});
     evcRender();evcIdle();return true;}
   function evcServerClose(p){p=p||{};
     if(p.undone){if(_evcStrip)evcShowStrip('undone',1800);return true;}
@@ -6160,7 +6127,7 @@
     }).catch(function(){});}catch(e){}
 })();
 </script>
-<script src="/js/touch-event-detail.js?v=ed-4"></script>
+<script src="/js/touch-event-detail.js?v=ed-5"></script>
 <script src="/js/touch-voice-session.js?v=vs-7"></script>
 <script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>

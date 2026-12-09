@@ -93,32 +93,22 @@ def test_card_yes_no_and_undo_words():
 
 
 # ── the card's data ──────────────────────────────────────────────────────────────────────────────────────────────────────────
-def test_auto_add_only_when_day_and_time_were_said():
-    said = pec.build_card({"title": "Quiz night", "time": "4pm"}, "2026-12-10", "16:00", date_said=True, time_said=True)
-    assert said["card"]["auto_ok"] is True and said["card"]["defaulted"] == ["category"]
-    no_day = pec.build_card({"title": "Quiz night"}, "2026-12-08", "16:00", date_said=False, time_said=True)
-    no_time = pec.build_card({"title": "Quiz night"}, "2026-12-10", "", date_said=True, time_said=False)
-    bare = pec.build_card({"title": "Friday"}, "2026-12-11", "16:00", date_said=True, time_said=True)
-    assert [c["card"]["auto_ok"] for c in (no_day, no_time, bare)] == [False, False, False]
-    assert "date" in no_day["card"]["defaulted"] and "time" in no_time["card"]["defaulted"]
-
-
-def test_spoken_line_says_what_happens_and_never_added(monkeypatch):
+def test_spoken_line_asks_and_never_promises_to_add(monkeypatch):
     import intent_router
 
     monkeypatch.setattr(intent_router, "_spoken_day", lambda iso: "Thursday")
-    auto = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
+    said = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
     wait = pec.build_card({"title": "Quiz night"}, "2026-12-10", "", date_said=True, time_said=False)
-    assert pec.card_reply(auto) == "Quiz night, Thursday at 4 PM. I'll add that unless you change it."
+    assert pec.card_reply(said) == "Quiz night, Thursday at 4 PM. Shall I add it?"
     assert "say yes" in pec.card_reply(wait)
-    for line in (pec.card_reply(auto), pec.card_reply(wait), pec.NOT_SAVED_LINE):
-        assert "added" not in line.lower().replace("haven't added", "")
+    assert set(said["card"]) == {"form_id", "defaulted", "undo_ms"}          # nothing about adding itself
+    for line in (pec.card_reply(said), pec.card_reply(wait), pec.NOT_SAVED_LINE):
+        assert "added" not in line.lower().replace("haven't added", "") and "unless" not in line
 
 
-# ── deadline, saves, undo ────────────────────────────────────────────────────────────────────────────────────────────────────
-class _Clock:
-    def __init__(self, t=1000.0):
-        self.t = t
+# ── saves, cancel, undo ──────────────────────────────────────────────────────────────────────────────────────────────────────
+class _Clock:      # kept as the card helpers' calling shape; nothing reads a clock now that nothing adds a card by itself
+    t = 1000.0
 
     def __call__(self):
         return self.t
@@ -128,20 +118,16 @@ class _Clock:
 def world(monkeypatch):
     monkeypatch.setattr(panel_form_state, "_ACTIVE_FORMS", {})
     monkeypatch.setattr(pec, "_RECENT", {})
-    monkeypatch.setattr(pec, "schedule", lambda *_a, **_k: None)     # the tests drive the deadline loop themselves
+    monkeypatch.setattr(pec, "_CANCELLED", {})
+    monkeypatch.setattr(pec, "_INFLIGHT", {})
     monkeypatch.setenv(pec.ENV, "1")
     write_receipts.reset()
     sent: list = []
     made: list = []
 
-    connected: dict = {}
-
     class _B:
         async def broadcast(self, channel, event, data):
             sent.append(data["action"])
-
-        def panel_subscriber_count(self, panel_id):
-            return connected.get(panel_id, 1)
 
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_B(), panel_channel=lambda p: f"panel_{p}"))
 
@@ -156,112 +142,25 @@ def world(monkeypatch):
     import intent_router
 
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
-    return types.SimpleNamespace(sent=sent, made=made, connected=connected)
+    return types.SimpleNamespace(sent=sent, made=made)
 
 
-def _open(clock, *, auto=True, title="Quiz night", speak_s=2.0):
-    data = pec.build_card({"title": title}, "2026-12-10", "16:00" if auto else "", date_said=True, time_said=auto)
-    slots = {k: v for k, v in data.items() if k != "card"}
-    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, slots, owner_user_id=OWNER)
-    pec.arm(PANEL, data, speak_s=speak_s, now=clock())
+def _open(clock=None, *, title="Quiz night", **_unused):
+    """A card registered for OWNER on PANEL, as the spoken create does (``register``). Returns its id."""
+    data = pec.build_card({"title": title}, "2026-12-10", "16:00", date_said=True, time_said=True)
+    pec.register(PANEL, data, owner_user_id=OWNER)
     return data["card"]["form_id"]
 
 
-_SEQ: dict = {}
 
 
-def _show(fid, seq=None, echo=True):
-    """The page's next numbered "showing" beat for the card (or one with a given number). A page that is showing the card
-    echoes the deadline token the server pushed (``echo``), exactly as the estate does when the token arrives."""
-    _SEQ[fid] = _SEQ.get(fid, 0) + 1 if seq is None else seq
-    e = panel_form_state.get_active_form(PANEL) or {}
-    token = e.get("deadline_token") if echo and e.get("form_id") == fid else None
-    return pec.beat(PANEL, fid, _SEQ[fid], "showing", token=token)
-
-
-async def _run_until(fid, clock, until, showing=True):
-    """Drive the card's deadline on a fake clock. ``showing``: the page beats for the card ("still showing") as it runs."""
-    if showing:
-        _show(fid)
-
-    async def _sleep(dt):
-        clock.t += dt
-        if showing:
-            _show(fid)
-        if clock.t > until:
-            raise TimeoutError
-    try:
-        await pec._deadline(PANEL, fid, sleep=_sleep, clock=clock)
-    except TimeoutError:
-        return False
-    return True
-
-
-def test_deadline_saves_once_through_the_confirm_path(world):
-    clock = _Clock()
-    fid = _open(clock)
-    start = clock.t
-    assert asyncio.run(_run_until(fid, clock, start + 30)) is True
-    assert len(world.made) == 1 and world.made[0][:2] == (OWNER, "calendar_create")
-    # not before the line was said + the margin + the wait (2 + 1 + 5 s)
-    assert clock.t - start >= 2.0 + pec.SPEECH_MARGIN_S + pec.AUTO_ADD_WAIT_S - 0.01
-    assert panel_form_state.get_active_form(PANEL) is None
-    closes = [a for a in world.sent if a["action_type"] == "panel_close_action_form"]
-    assert closes and closes[-1]["payload"]["saved"] is True and closes[-1]["payload"]["undo_ms"] == 8000
-    # a second confirm (a late tap, a spoken yes) is a no-op
-    again = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    assert again.already and len(world.made) == 1
-
-
-def test_an_edit_restarts_the_wait_and_the_edited_value_is_saved(world, monkeypatch):
-    clock = _Clock()
-    monkeypatch.setattr(pec, "time", types.SimpleNamespace(monotonic=clock))
-    fid = _open(clock, speak_s=0.0)
-    clock.t += pec.SPEECH_MARGIN_S + pec.AUTO_ADD_WAIT_S - 1.0       # one second before it would add itself
-    entry = panel_form_state.get_active_form(PANEL)
-    reply = asyncio.run(pec.apply_spoken(PANEL, entry, "call it Piano Night"))
-    assert reply == "Title is now Piano Night."
-    assert not pec.due(entry, clock.t + 1.5)                           # control: without the restart it would be due now
-    assert pec.due(entry, clock.t + pec.AUTO_ADD_WAIT_S)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 30)) is True
-    assert world.made[-1][2]["title"] == "Piano Night"
-
-
-def test_a_pause_holds_the_deadline(world):
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    pec.touch(PANEL, fid, paused=True, now=clock.t)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is False and world.made == []
-    pec.touch(PANEL, fid, paused=False, now=clock.t)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 30)) is True and len(world.made) == 1
-
-
-def test_cancel_discards(world):
-    clock = _Clock()
-    fid = _open(clock)
-    panel_form_state.clear_active_form(PANEL)      # what a spoken cancel, the Cancel button and the backdrop all do
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True and world.made == []
-    assert asyncio.run(pec.save_card(PANEL, form_id=fid)).already
-
-
-def test_a_guessed_field_blocks_auto_add(world):
-    clock = _Clock()
-    fid = _open(clock, auto=False)
-    assert panel_form_state.get_active_form(PANEL)["save_at"] is None
-    assert asyncio.run(_run_until(fid, clock, clock.t + 120)) is True and world.made == []
-    # a person can still add it
-    assert asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER)).saved
-
-
-def test_a_refused_save_keeps_the_card_and_never_retries_by_itself(world):
+def test_a_refused_save_keeps_the_card_open_with_the_reason(world):
     clock = _Clock()
     fid = _open(clock, title="Friday")
-    entry = panel_form_state.get_active_form(PANEL)
-    entry["auto_ok"], entry["save_at"] = True, clock.t      # force the deadline to try (a bare title never auto-adds anyway)
-    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER, via="auto"))
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
     assert not out.saved and out.line == "What should I call it?"
     back = panel_form_state.get_active_form(PANEL)
-    assert back is not None and back["auto_ok"] is False and back["form_id"] == fid
+    assert back is not None and back["form_id"] == fid
     assert any(a["payload"].get("field") == "_status" for a in world.sent)
 
 
@@ -427,9 +326,7 @@ def test_undo_on_the_real_sqlite_schema_soft_deletes_only_the_cards_row(world, m
             await calendar_service.create_event_record(db, user_id=cs.ANN, title="Quiz night", start_date="2099-06-16",
                                                        start_time="16:00", actor=cs.ANN, stamps_at=None)
         data = pec.build_card({"title": "Quiz night"}, "2099-06-16", "16:00", date_said=True, time_said=True)
-        panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, {k: v for k, v in data.items() if k != "card"},
-                                         owner_user_id=cs.ANN)
-        pec.arm(PANEL, data, speak_s=0.0)
+        pec.register(PANEL, data, owner_user_id=cs.ANN)
         out = await pec.save_card(PANEL, form_id=data["card"]["form_id"], user_id=cs.ANN)
         assert out.saved and out.event_id
         assert await pec.undo_recent(PANEL, cs.ANN) is True
@@ -442,66 +339,7 @@ def test_undo_on_the_real_sqlite_schema_soft_deletes_only_the_cards_row(world, m
 
 
 # ── blocker 3: no orphan save when the panel is gone ────────────────────────────────────────────────────────────────────────
-def test_a_disconnected_panel_drops_the_card_and_saves_nothing(world):
-    """Red control: ``panel_connected`` made to answer True -> the card is saved with nobody watching."""
-    world.connected[PANEL] = 0
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True
-    assert world.made == [] and panel_form_state.get_active_form(PANEL) is None
-
-
-def test_a_short_reconnect_blip_still_saves_once(world):
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    world.connected[PANEL] = 0
-
-    async def scene():
-        async def _sleep(dt):
-            clock.t += dt
-            _show(fid)
-            if clock.t > 1001.0:
-                world.connected[PANEL] = 1          # back inside the grace
-            if clock.t > 1100:
-                raise TimeoutError
-        await pec._deadline(PANEL, fid, sleep=_sleep, clock=clock)
-
-    asyncio.run(scene())
-    assert len(world.made) == 1
-
-
 # ── blocker 4: a new card never inherits the old card's id or deadline ──────────────────────────────────────────────────────
-def test_a_second_card_starts_clean_and_the_first_deadline_never_fires_on_it(world):
-    """Red control: ``set_active_form`` carrying the card keys over whenever the type matches (or ``_entry`` accepting an
-    unarmed card) -> the old deadline saves the new card."""
-    clock = _Clock()
-    fid_a = _open(clock, speak_s=0.0)
-    data_b = pec.build_card({"title": "Piano night"}, "2026-12-11", "17:00", date_said=True, time_said=True)
-    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, data_b, owner_user_id=OWNER)     # pushed, not yet armed
-    e = panel_form_state.get_active_form(PANEL)
-    assert "form_id" not in e and "save_at" not in e
-    assert asyncio.run(_run_until(fid_a, clock, clock.t + 60)) is True and world.made == []
-    # the same card re-registered (an old build's /panel/form/open) keeps its own id and deadline
-    pec.arm(PANEL, data_b, speak_s=0.0, now=clock.t)
-    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, data_b)
-    assert panel_form_state.get_active_form(PANEL)["form_id"] == data_b["card"]["form_id"]
-
-
-def test_registering_a_new_card_cancels_the_old_task(world, monkeypatch):
-    cancelled: list = []
-
-    class _T:
-        def done(self):
-            return False
-
-        def cancel(self):
-            cancelled.append(1)
-
-    monkeypatch.setitem(pec._TASKS, PANEL, _T())
-    _open(_Clock())
-    assert cancelled == [1] and PANEL not in pec._TASKS
-
-
 def test_undo_never_while_another_card_is_open(world):
     clock = _Clock()
     fid = _open(clock)
@@ -509,19 +347,6 @@ def test_undo_never_while_another_card_is_open(world):
     assert pec.undo_applies(PANEL, "no, cancel that", OWNER)
     _open(clock)
     assert not pec.undo_applies(PANEL, "no, cancel that", OWNER)
-
-
-def test_open_route_re_registration_keeps_the_deadline(world):
-    clock = _Clock()
-    fid = _open(clock)
-    save_at = panel_form_state.get_active_form(PANEL)["save_at"]
-    # the panel's own /panel/form/open posts the card's data back, its id included
-    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, {"title": "Quiz night", "card": {"form_id": fid}})
-    e = panel_form_state.get_active_form(PANEL)
-    assert e["form_id"] == fid and e["save_at"] == save_at and e["owner_user_id"] == OWNER
-    # control: an ordinary form carries no card keys at all
-    panel_form_state.set_active_form("panel-other", "calendar_event", {})
-    assert "form_id" not in panel_form_state.get_active_form("panel-other")
 
 
 # ── routes ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -571,27 +396,6 @@ def test_confirm_route_saves_the_card_once_with_what_is_on_screen(world, monkeyp
     assert again["already"] is True and len(world.made) == 1
 
 
-def test_touch_route_changes_one_field_and_restarts(world):
-    from fastapi import HTTPException
-
-    import routers.ui_actions as ui
-
-    clock = _Clock()
-    fid = _open(clock)
-    out = asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "field": "duration", "value": "90"}),
-                                          user={"user_id": OWNER}))
-    assert out["auto_ok"] is True and 4000 <= out["save_in_ms"] <= 5000
-    assert panel_form_state.get_active_form(PANEL)["slots"]["duration"] == "90"
-    with pytest.raises(HTTPException) as e:          # title is said or done on the phone, never typed on the panel
-        asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "field": "title", "value": "x"}),
-                                        user={"user_id": OWNER}))
-    assert e.value.status_code == 400
-    panel_form_state.clear_active_form(PANEL)
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}))
-    assert e.value.status_code == 409
-
-
 # ── blocker 5: a touch edit needs the card's id and the Confirm owner rule ──────────────────────────────────────────────────
 def test_touch_edits_need_the_card_id_and_the_owner_rule(world):
     """Red control: the ``owner_allows`` check dropped from ``event_card_touch`` -> the guest changes the member's card."""
@@ -618,37 +422,6 @@ def test_touch_edits_need_the_card_id_and_the_owner_rule(world):
 
 
 # ── round 3, blocker 2: the deadline needs the page to be showing THAT card ───────────────────────────────────────────────
-def test_a_late_showing_beat_after_a_dismissal_never_saves(world):
-    """Round 5 P1-1: showing(5) sent, Cancel, dismissed(6) arrives FIRST, then the late showing(5) arrives after the deadline
-    began waiting: no save. Red control: a dismissal not final (``_beat_counts`` ignoring ``dismissed``) -> saved."""
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    assert pec.beat(PANEL, fid, 6, "dismissed")             # the dismissal overtakes the showing beat sent before it
-    asyncio.run(_run_until(fid, clock, clock.t + pec.AUTO_ADD_WAIT_S + pec.SPEECH_MARGIN_S + 0.2, showing=False))
-    assert pec.beat(PANEL, fid, 5, "showing") is True        # the late one lands after the deadline began waiting
-    pec.beat(PANEL, fid, 7, "showing")                       # whatever arrives later
-    asyncio.run(_run_until(fid, clock, clock.t + 60, showing=False))
-    assert world.made == []
-
-
-def test_a_lost_dismissal_and_no_further_beats_never_saves(world):
-    """Round 5 P1-1: the dismissal is lost and the page beats no more: no save (dropped). Red control: any showing beat counts
-    (no ``wait_from_seq`` comparison) -> the beat sent before Cancel saves it."""
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    _show(fid, 5)                                            # shown, then Cancel; the dismissed beat never arrives
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60, showing=False)) is True
-    assert world.made == [] and panel_form_state.get_active_form(PANEL) is None
-
-
-def test_a_card_still_showing_saves_once(world):
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True
-    assert len(world.made) == 1
-    assert pec.beat(PANEL, "f-other", 1, "showing") is False  # a beat for another card id counts for nothing
-
-
 # ── round 5 P1-2 / P1-3: the undo record ───────────────────────────────────────────────────────────────────────────────
 def test_an_old_strip_cannot_undo_a_newer_cards_event(world, monkeypatch):
     """Card A saves, card B saves, A's strip is tapped. Only the panel's MOST RECENT save is undoable (one record per panel), so
@@ -746,7 +519,7 @@ def test_a_failed_save_never_resurrects_a_cancelled_card_or_replaces_a_newer_one
     _failing_save(world, monkeypatch, lambda: None)
     asyncio.run(pec.save_card(PANEL, form_id=fid_b, user_id=OWNER))
     e = panel_form_state.get_active_form(PANEL)
-    assert e["form_id"] == fid_b and e["auto_ok"] is False
+    assert e["form_id"] == fid_b
 
 
 def test_a_guest_cannot_cancel_a_members_card_by_its_id(world):
@@ -791,19 +564,6 @@ def test_a_failed_undo_keeps_the_window_for_a_retry(world, monkeypatch):
     assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is True and deleted == [("ev-1", OWNER)] and pec.recent(PANEL) is None
 
 
-def test_beat_route_is_presence_only(world):
-    import routers.ui_actions as ui
-
-    clock = _Clock()
-    fid = _open(clock)
-    save_at = panel_form_state.get_active_form(PANEL)["save_at"]
-    out = asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "beat": True, "seq": 1, "state": "showing"}),
-                                          user={"user_id": "guest", "role": "guest"}))     # a guest panel shows a member's card
-    assert out == {"status": "ok", "beat": True}
-    e = panel_form_state.get_active_form(PANEL)
-    assert e["showing_seq_max"] == 1 and e["save_at"] == save_at                 # not a touch: the wait is not restarted
-
-
 # ── round 3, blocker 3: a close names its card ──────────────────────────────────────────────────────────────────────────
 def test_a_late_close_for_an_older_card_never_clears_a_newer_one(world, monkeypatch):
     """Red control: the id check dropped from ``close_action_form`` -> the newer card is cleared."""
@@ -830,29 +590,6 @@ def test_a_late_close_for_an_older_card_never_clears_a_newer_one(world, monkeypa
 
 
 # ── round 3, blocker 4: bound to its id before anything is awaited ───────────────────────────────────────────────────────
-def test_register_binds_the_new_card_and_an_older_card_can_never_arm_on_it(world, monkeypatch):
-    cancelled: list = []
-
-    class _T:
-        def done(self):
-            return False
-
-        def cancel(self):
-            cancelled.append(1)
-
-    clock = _Clock()
-    data_a = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
-    data_b = pec.build_card({"title": "Piano night"}, "2026-12-11", "17:00", date_said=True, time_said=True)
-    pec.register(PANEL, data_a, owner_user_id=OWNER)
-    monkeypatch.setitem(pec._TASKS, PANEL, _T())
-    pec.register(PANEL, data_b, owner_user_id=OWNER)
-    e = panel_form_state.get_active_form(PANEL)
-    assert cancelled == [1] and e["form_id"] == data_b["card"]["form_id"] and e["save_at"] is None
-    assert pec.arm(PANEL, data_a, speak_s=0.0, now=clock.t) is None                # A cannot arm on B
-    assert panel_form_state.get_active_form(PANEL)["form_id"] == data_b["card"]["form_id"]
-    assert pec.arm(PANEL, data_b, speak_s=0.0, now=clock.t) is not None
-
-
 def test_the_owner_rule_is_the_confirm_rule():
     from panel_form_state import caller_may_act
 
@@ -860,96 +597,8 @@ def test_the_owner_rule_is_the_confirm_rule():
     assert not caller_may_act(OWNER, "guest") and not caller_may_act(None, "") and not caller_may_act(OWNER, None)
 
 
-def test_speech_seconds_reads_the_wav_length():
-    import io
-    import wave
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(24000)
-        w.writeframes(b"\0\0" * 24000 * 3)
-    assert abs(pec.speech_seconds(buf.getvalue(), "audio/wav", "x") - 3.0) < 0.01
-    assert pec.speech_seconds(b"", "audio/mpeg", "one two three four five") == 2.0
-
-
 # ── round 6 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
-def test_a_refused_close_changes_nothing_and_an_accepted_close_is_final(world):
-    """Round 7 blocker 3: a guest's close of a member's card is refused (403) and changes NOTHING - no dismissed mark, the card
-    still adds itself normally. A member's accepted close is final: a late showing beat after it saves nothing. Red control:
-    the dismissed mark made before the caller check -> the refused guest disables the member's auto-add."""
-    from fastapi import HTTPException
-
-    import routers.ui_actions as ui
-
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": "guest", "role": "guest"}, db=None))
-    assert e.value.status_code == 403 and not pec.is_dismissed(PANEL, fid)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True and len(world.made) == 1
-    fid2 = _open(clock, speak_s=0.0)
-    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid2}), user={"user_id": OWNER}, db=None))
-    assert pec.is_dismissed(PANEL, fid2) and _show(fid2) is False and len(world.made) == 1
-    fid3 = _open(clock, speak_s=0.0)                         # a new card after a dismissed one saves normally
-    assert asyncio.run(_run_until(fid3, clock, clock.t + 60)) is True and len(world.made) == 2
-
-
 # ── round 7 blocker 1: the deadline token ────────────────────────────────────────────────────────────────────────────────
-def test_a_late_pre_cancel_beat_without_the_token_never_saves(world):
-    """Close and dismissed beat both LOST; a pre-Cancel showing beat (seq 9, sent before the page knew any token) arrives late,
-    after the deadline minted its token: no save. Red control: any showing beat newer than before counts (no token) -> saved."""
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    _show(fid, 1)
-
-    async def scene():
-        async def _sleep(dt):
-            clock.t += dt
-            e = panel_form_state.get_active_form(PANEL)
-            if e and e.get("deadline_token") and not e.get("_late_sent"):
-                e["_late_sent"] = True
-                pec.beat(PANEL, fid, 9, "showing")             # the late beat: no token
-            if clock.t > 2000:
-                raise TimeoutError
-        try:
-            await pec._deadline(PANEL, fid, sleep=_sleep, clock=clock)
-        except TimeoutError:
-            pass
-
-    asyncio.run(scene())
-    assert world.made == [] and panel_form_state.get_active_form(PANEL) is None
-    pushes = [a for a in world.sent if a["payload"].get("field") == "_confirm_showing"]
-    assert pushes and pushes[-1]["payload"]["form_id"] == fid
-
-
-def test_the_echoed_token_saves_once_and_a_wrong_or_old_token_never_counts(world):
-    clock = _Clock()
-    fid = _open(clock, speak_s=0.0)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True and len(world.made) == 1   # the showing page echoes it
-    # a page that dismissed the card never echoes: no save
-    fid2 = _open(clock, speak_s=0.0)
-    assert asyncio.run(_run_until(fid2, clock, clock.t + 60, showing=False)) is True and len(world.made) == 1
-    # an old token (an earlier card's) for this card id never counts
-    fid3 = _open(clock, speak_s=0.0)
-    old = "0123456789abcdef"
-
-    async def scene():
-        async def _sleep(dt):
-            clock.t += dt
-            pec.beat(PANEL, fid3, int(clock.t * 10), "showing", token=old)
-            if clock.t > 3000:
-                raise TimeoutError
-        try:
-            await pec._deadline(PANEL, fid3, sleep=_sleep, clock=clock)
-        except TimeoutError:
-            pass
-
-    asyncio.run(scene())
-    assert len(world.made) == 1
-
-
 # ── round 7 blocker 2: a forget during the save's await ──────────────────────────────────────────────────────────────────
 def test_a_forget_during_the_save_await_then_a_failed_save_restores_nothing(world, monkeypatch):
     """Red control: the failed-save restore without the forget checks (generation + forgotten-at) -> the forgotten card's
@@ -985,22 +634,22 @@ def test_flag_off_member_confirm_does_no_active_form_lookup(world, monkeypatch):
 
 def test_forget_and_member_delete_drop_an_open_card_and_its_fields(world, monkeypatch):
     """P1-2, through the real hooks: ``forget_redact.on_forget`` (the entity forget) and ``forget_redact.clear_turn_caches`` (what
-    ``memory_service.delete_user`` calls). The member's open card - owner and verbatim fields - leaves ``panel_form_state``, its
-    deadline can never save it, their dismissed marks go; another member's card stays. Red control: the open-card clearing
-    removed from ``panel_event_card.forget_member`` -> the fields stay and the deadline saves the card."""
+    ``memory_service.delete_user`` calls). The member's open card - owner and verbatim fields - leaves ``panel_form_state`` and
+    can no longer be saved, their cancel marks go; another member's card stays. Red control: the open-card clearing removed
+    from ``panel_event_card.forget_member`` -> the fields stay and a Confirm saves the card."""
     import forget_redact
 
     monkeypatch.delenv("ZOE_FORGET_REDACT", raising=False)
     for hook in (lambda: asyncio.run(forget_redact.on_forget(OWNER, "Quiz")), lambda: forget_redact.clear_turn_caches(OWNER)):
         clock = _Clock()
-        fid = _open(clock, speak_s=0.0)
+        fid = _open(clock)
         panel_form_state.set_active_form("panel-two", pec.PANEL_TYPE, {"title": "Other"}, owner_user_id="member-other")
-        pec.mark_dismissed("panel-three", "f-old", OWNER)
+        pec.mark_cancelled("panel-three", "f-old", OWNER)
         hook()
         assert panel_form_state.get_active_form(PANEL) is None
         assert not any("Quiz" in str(v) for v in panel_form_state._ACTIVE_FORMS.values())
-        assert panel_form_state.get_active_form("panel-two") is not None and not pec.is_dismissed("panel-three", "f-old")
-        assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True and world.made == []
+        assert panel_form_state.get_active_form("panel-two") is not None and not pec.is_cancelled("panel-three", "f-old")
+        assert asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER)).already and world.made == []
         panel_form_state.clear_active_form("panel-two")
 
 
@@ -1034,3 +683,75 @@ def test_the_server_decides_the_confirm_path_from_its_own_active_form(world, mon
     gone = asyncio.run(ui.confirm_action_form(_Req({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": "f-dropped",
                                                      "data": data}), user={"user_id": OWNER}, db=None))
     assert gone["gone"] is True and gone["already"] is False       # a dropped card is never reported as saved
+
+
+# ── round 8: Cancel versus a save (no deadline: tap/voice Cancel against tap Confirm / spoken yes) ─────────────────────────
+def test_cancel_then_confirm_writes_nothing(world):
+    """A Cancel accepted first: the card is gone, a Confirm for it writes nothing. Red control: the cancel mark ignored by the
+    save (``is_cancelled`` check removed) together with a card re-registered by a late open -> it writes."""
+    import routers.ui_actions as ui
+
+    fid = _open()
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}, db=None))
+    assert pec.is_cancelled(PANEL, fid)
+    pec.register(PANEL, {"title": "Quiz night", "card": {"form_id": fid}}, owner_user_id=OWNER)     # a late re-open of it
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert out.cancelled and not out.saved and world.made == []
+
+
+def test_a_cancel_accepted_while_the_save_is_in_flight_is_undone_and_said(world, monkeypatch):
+    """Tap Confirm, then a Cancel accepted while the write is awaited (the card is out of the active forms; the close route
+    finds the save in flight and applies the owner rule to it). The written row is deleted by id and the person told. Red
+    control: the after-write cancel check removed -> the event stays."""
+    import intent_router
+    import routers.ui_actions as ui
+
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+    fid = _open()
+
+    async def _execute_intent(intent, user_id):
+        world.made.append((user_id, intent.name, dict(intent.slots)))
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
+        await ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}, db=None)
+        return "Added Quiz night to your calendar."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert out.cancelled and not out.saved and out.line == pec.CANCELLED_LINE
+    assert deleted == [("ev-1", OWNER)] and pec.recent(PANEL) is None
+    assert any(a["payload"].get("cancelled") for a in world.sent)
+
+
+def test_a_guest_cannot_cancel_a_members_save_in_flight(world, monkeypatch):
+    from fastapi import HTTPException
+
+    import intent_router
+    import routers.ui_actions as ui
+
+    fid = _open()
+    refused: list = []
+
+    async def _execute_intent(intent, user_id):
+        try:
+            await ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": "guest", "role": "guest"}, db=None)
+        except HTTPException as e:
+            refused.append(e.status_code)
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
+        return "Added."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert refused == [403] and out.saved and not pec.is_cancelled(PANEL, fid)
+
+
+def test_one_save_per_card(world):
+    """A tap Confirm and a spoken yes (or two taps) for one card: one write. Red control: the take removed (the form left in
+    place) -> two writes."""
+    fid = _open()
+
+    async def both():
+        return await asyncio.gather(pec.save_card(PANEL, form_id=fid, user_id=OWNER, via="tap"),
+                                    pec.save_card(PANEL, form_id=fid, user_id=OWNER, via="voice"))
+
+    a, b = asyncio.run(both())
+    assert len(world.made) == 1 and sorted([a.saved, b.already]) == [True, True]

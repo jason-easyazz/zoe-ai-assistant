@@ -750,7 +750,7 @@ _ENTRIES = (
     _f('ZOE_OWN_FACT_PRECEDENCE', 'str', '', doc='docs/knowledge/conversation-quality-classes.md'),
     _f('ZOE_PANEL_AGENT_PORT', 'int', 8765),
     _f('ZOE_PANEL_ALLOWED_HOSTS', 'str', ''),
-    _f('ZOE_PANEL_EVENT_CARD', 'bool', False, doc='docs/knowledge/panel-event-card.md', note='new-event card instead of the calendar action form: spoken spelling/field edits, server-owned 5 s auto-add when day+time were said, 8 s undo; off = main'),
+    _f('ZOE_PANEL_EVENT_CARD', 'bool', False, doc='docs/knowledge/panel-event-card.md', note='new-event card instead of the calendar action form: spoken spelling/field edits, added on a tap or a spoken yes, 8 s owner-only undo; off = main'),
     _f('ZOE_PANEL_ID', 'str', 'zoe-touch-pi', note='live: unset (code default in force)', divergent_ok={'scripts/maintenance/zoe_latency_probe.py': 'the probe deliberately uses its own identity so probes never pose as the real panel'}),
     _f('ZOE_PANEL_KIOSK_CREDENTIAL', 'str', '', doc='docs/knowledge/panel-away-p1.md'),
     _f('ZOE_PANEL_KIOSK_CREDENTIAL_TTL_S', 'str', '', doc='docs/knowledge/panel-away-p1.md'),

@@ -1,6 +1,6 @@
 """The new-event card through the REAL ``voice_command`` (SIMULATION, no panel, no store): with ``ZOE_PANEL_EVENT_CARD`` off
 a spoken calendar create pushes main's ``calendar_event`` form and NO deadline task is ever created; on, it pushes the card,
-arms the server's deadline and speaks a read-back; a spelling fix said to an open card changes the field, keeps the
+speaks a read-back that asks; a spelling fix said to an open card changes the field, keeps the
 capitals and is said back; a spoken yes saves through the card's one save; "undo that" in the window takes it back.
 
 Stand-ins as in ``test_no_friday_scene`` (its ``scene`` fixture): TTS, push, the speaker claim, everything after the turn's
@@ -31,7 +31,6 @@ def card_world(scene, monkeypatch):  # noqa: F811
     monkeypatch.setattr(pec, "_RECENT", {})
     write_receipts.reset()
     pushed: list = []
-    scheduled: list = []
     sent: list = []
     made: list = []
 
@@ -46,7 +45,6 @@ def card_world(scene, monkeypatch):  # noqa: F811
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_B(), panel_channel=lambda p: f"panel_{p}"))
     monkeypatch.setattr(voice_tts, "_broadcast_action_form_panel", _broadcast_form)
     monkeypatch.setattr(voice_tts, "_panel_can_see", lambda _p: True)
-    monkeypatch.setattr(pec, "schedule", lambda p, f: scheduled.append((p, f)))
 
     real_detect = intent_router.detect_and_extract_intent
 
@@ -66,7 +64,7 @@ def card_world(scene, monkeypatch):  # noqa: F811
         return f"Added {intent.slots['title']} to your calendar."
 
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
-    return types.SimpleNamespace(pushed=pushed, scheduled=scheduled, sent=sent, made=made)
+    return types.SimpleNamespace(pushed=pushed, sent=sent, made=made)
 
 
 async def _turn(text):
@@ -76,7 +74,7 @@ async def _turn(text):
         return {"lane": "past", "reply": None, "exc": type(exc).__name__}
 
 
-def test_flag_off_pushes_mains_form_and_never_creates_a_deadline(card_world, monkeypatch):
+def test_flag_off_pushes_mains_form(card_world, monkeypatch):
     import asyncio
 
     monkeypatch.delenv(pec.ENV, raising=False)
@@ -84,22 +82,20 @@ def test_flag_off_pushes_mains_form_and_never_creates_a_deadline(card_world, mon
     assert card_world.pushed and card_world.pushed[0]["panel_type"] == "calendar_event"
     assert card_world.pushed[0]["title"] == "New Calendar Event" and card_world.pushed[0]["fields"] is None
     assert out["reply"] == "Here's your calendar event — check the details and tap Confirm to save."
-    assert card_world.scheduled == []
     assert "form_id" not in panel_form_state.get_active_form(PANEL)
 
 
-def test_flag_on_pushes_the_card_and_arms_the_deadline(card_world, monkeypatch):
+def test_flag_on_pushes_the_card_and_asks(card_world, monkeypatch):
     import asyncio
 
     monkeypatch.setenv(pec.ENV, "1")
     out = asyncio.run(_turn(f"{TRIGGER} please"))
     assert card_world.pushed and card_world.pushed[0]["panel_type"] == pec.PANEL_TYPE
     card = card_world.pushed[0]["data"]["card"]
-    assert card["auto_ok"] is True and card["speak_ms"] >= int(pec.SPEECH_MARGIN_S * 1000)
+    assert set(card) == {"form_id", "defaulted", "undo_ms"}
     assert card_world.pushed[0]["fields"]                      # what an old panel build draws instead
-    assert out["reply"].endswith("I'll add that unless you change it.") and "added" not in out["reply"].lower().replace("add that", "")
-    assert card_world.scheduled == [(PANEL, card["form_id"])]
-    assert panel_form_state.get_active_form(PANEL)["save_at"] is not None
+    assert out["reply"].endswith("Shall I add it?") and "added" not in out["reply"].lower()
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == card["form_id"]
 
 
 def test_spelling_fix_spoken_to_the_open_card(card_world, monkeypatch):
@@ -225,7 +221,7 @@ def test_the_card_is_bound_to_its_id_before_zoe_speaks(card_world, monkeypatch):
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     asyncio.run(_turn(f"{TRIGGER} please"))
     card_id = card_world.pushed[-1]["data"]["card"]["form_id"]
-    spoken = [fid for text, fid in seen if text and text.endswith("unless you change it.")]
+    spoken = [fid for text, fid in seen if text and text.endswith("Shall I add it?")]
     assert spoken == [card_id]
 
 
@@ -258,7 +254,7 @@ def test_a_spoken_title_keeps_its_capitals(card_world, monkeypatch):
 @pytest.mark.parametrize("during", ["newer_card", "cancel"])
 def test_a_card_superseded_while_its_line_is_made_is_never_pushed(card_world, monkeypatch, during):
     """Round 4 blocker 2: a newer card registered, or a cancel, while the first card's line is being synthesised. The first card
-    is not armed, not re-registered and not pushed, and its line is not said. Red control: the ``still_current`` check after
+    is not re-registered and not pushed, and its line is not said. Red control: the ``still_current`` check after
     the synthesis removed -> the old card is pushed over the newer one / after the cancel."""
     import asyncio
 
@@ -267,7 +263,7 @@ def test_a_card_superseded_while_its_line_is_made_is_never_pushed(card_world, mo
     newer = {}
 
     async def _synth(payload, caller=None):
-        if str(payload.get("text") or "").endswith("unless you change it.") and not newer:
+        if str(payload.get("text") or "").endswith("Shall I add it?") and not newer:
             if during == "newer_card":
                 data = pec.build_card({"title": "Piano night"}, "2026-12-11", "17:00", date_said=True, time_said=True)
                 pec.register(PANEL, data, owner_user_id=OWNER)
@@ -279,7 +275,25 @@ def test_a_card_superseded_while_its_line_is_made_is_never_pushed(card_world, mo
 
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     out = asyncio.run(_turn(f"{TRIGGER} please"))
-    assert card_world.pushed == [] and card_world.scheduled == []
+    assert card_world.pushed == []
     assert out["reply"] == pec.CARD_SUPERSEDED_LINE
     e = panel_form_state.get_active_form(PANEL)
     assert (e or {}).get("form_id") == newer["id"]
+
+
+def test_a_spoken_cancel_reaches_a_card_being_saved(card_world, monkeypatch):
+    """No open form (the save took it): a spoken "cancel" from someone the owner rule allows is accepted for the card being
+    saved, so that save does not stand; a guest's is refused aloud and marks nothing. Red control: the in-flight branch removed
+    -> the cancel is not recorded."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    pec._INFLIGHT[PANEL] = {"form_id": "f-saving", "owner_user_id": OWNER}
+    try:
+        guest = asyncio.run(say_as_guest("cancel"))
+        assert guest.get("reply") == pec.CARD_NOT_YOURS_LINE and not pec.is_cancelled(PANEL, "f-saving")
+        out = asyncio.run(_turn("cancel"))
+        assert out["reply"] == pec.CANCELLED_LINE and pec.is_cancelled(PANEL, "f-saving")
+    finally:
+        pec._INFLIGHT.pop(PANEL, None)
+        pec._CANCELLED.clear()

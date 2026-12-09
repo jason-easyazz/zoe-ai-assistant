@@ -4460,7 +4460,8 @@ async def voice_command(
 
     # ── The new-event card's undo window: "undo that" right after it added an event (ZOE_PANEL_EVENT_CARD; off = no read past
     # the flag) takes back THAT event only.
-    _undo_says = _pec.undo_decision(panel_id, text, effective_user) if _pec.enabled() else None
+    _card_flag = _pec.enabled()      # ONE flag read per turn for the card's undo and in-flight cancel
+    _undo_says = _pec.undo_decision(panel_id, text, effective_user) if _card_flag else None
     if _undo_says:      # "undo": the one who added it; "refuse": anyone else hears so, and nothing is deleted
         _undo_ok = _undo_says == "undo" and await _pec.undo_recent(panel_id, effective_user)
         _undo_reply = (_pec.UNDONE_LINE if _undo_ok else _pec.NOT_UNDONE_LINE) if _undo_says == "undo" else _pec.UNDO_NOT_YOURS_LINE
@@ -4469,6 +4470,22 @@ async def voice_command(
             "ok": True, "panel_id": panel_id, "reply": _undo_reply,
             "audio_base64": base64.b64encode(_undo_audio.body).decode("ascii"),
             "content_type": _undo_audio.media_type,
+        }
+
+    # ── The new-event card being SAVED right now (no open form: the save took it): a spoken cancel from someone the owner rule
+    # allows is accepted for that card id, so the save does not stand (ZOE_PANEL_EVENT_CARD; off = no read past the flag).
+    _card_saving = _pec.inflight(panel_id) if _card_flag else None
+    if _card_saving and (_is_form_cancel_command(text.lower().strip().rstrip(".!?")) or _pec.is_extra_cancel(text)):
+        if _pec.speaker_may_act(_card_saving, effective_user):
+            _pec.mark_cancelled(panel_id, _card_saving.get("form_id"), _card_saving.get("owner_user_id"))
+            _inflight_reply = _pec.CANCELLED_LINE
+        else:
+            _inflight_reply = _pec.CARD_NOT_YOURS_LINE
+        _inflight_audio = await synthesize({"text": _inflight_reply}, caller=caller)
+        return {
+            "ok": True, "panel_id": panel_id, "reply": _inflight_reply,
+            "audio_base64": base64.b64encode(_inflight_audio.body).decode("ascii"),
+            "content_type": _inflight_audio.media_type,
         }
 
     # ── Active action-form panel: route voice to field-filling ─────────────
@@ -4501,6 +4518,8 @@ async def voice_command(
                 }
             if _is_form_cancel_command(_lc_voice) or (_card_form and _pec.is_extra_cancel(text)):
                 # User said cancel — dismiss the panel
+                if _card_form:      # an accepted Cancel for this card id: no save of it may stand
+                    _pec.mark_cancelled(panel_id, _active_form.get("form_id"), _active_form.get("owner_user_id"))
                 clear_active_form(panel_id)
                 _close_payload = {"panel_id": panel_id}
                 if _card_form and _active_form.get("form_id"):
@@ -4528,8 +4547,8 @@ async def voice_command(
             if _card_form and not _is_form_confirm:
                 _is_form_confirm = _pec.is_extra_confirm(text)
             if _is_form_confirm and _card_form:
-                # Saved ONCE through the card's save (the same calendar_create executor); the deadline or a tap may have got there
-                # first, and then this is a no-op that says so.
+                # Saved ONCE through the card's save (the same calendar_create executor); a tap may have got there first, and
+                # then this is a no-op that says so.
                 _card_saved = await _pec.save_card(panel_id, form_id=_active_form.get("form_id"), user_id=effective_user,
                                                    via="voice")
                 _card_reply = _card_saved.line or ("It's already on your calendar." if _card_saved.already else _pec.NOT_SAVED_LINE)
@@ -5499,23 +5518,20 @@ async def voice_command(
                     )
                     if _form_live and _pec.enabled():
                         # The new-event card: the event sheet filled with what Zoe understood. Its line is a read-back that says
-                        # what happens next; the audio is made FIRST so the server's auto-add deadline starts after it is said.
+                        # what happens next.
                         _card_data = _pec.build_card(
                             slots, str(_parsed_date), str(_parsed_time or ""),
                             date_said=bool(_date_raw and _parse_date(_date_raw)), time_said=bool(_parsed_time),
                         )
                         reply_text = _pec.card_reply(_card_data)
-                        # Bound to THIS card's id before anything is awaited: an earlier card's deadline can never act on it.
+                        # Bound to THIS card's id before anything is awaited: nothing that awaited on an earlier card can act on it.
                         _pec.register(panel_id, _card_data, owner_user_id=effective_user)
                         from panel_form_state import generation as _card_generation
 
                         _card_gen = _card_generation(panel_id)      # taken before the first await
                         _card_id = _card_data["card"]["form_id"]
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        _card_speak_s = _pec.speech_seconds(_cal_audio.body, _cal_audio.media_type, reply_text)
-                        _card_data["card"]["speak_ms"] = int((_card_speak_s + _pec.SPEECH_MARGIN_S) * 1000)
                         if _pec.still_current(panel_id, _card_id, _card_gen):
-                            _pec.arm(panel_id, _card_data, speak_s=_card_speak_s)
                             await _broadcast_action_form_panel(
                                 panel_id=panel_id,
                                 panel_type=_pec.PANEL_TYPE,
@@ -5526,8 +5542,8 @@ async def voice_command(
                                 fields=_pec.old_panel_fields(),
                             )
                         else:
-                            # A newer card, a cancel or a close arrived while the line was being made: this card is NOT armed,
-                            # NOT re-registered and NOT pushed, and the line about it is not said.
+                            # A newer card, a cancel or a close arrived while the line was being made: this card is NOT
+                            # re-registered and NOT pushed, and the line about it is not said.
                             reply_text = _pec.CARD_SUPERSEDED_LINE
                             _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                     else:

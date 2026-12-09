@@ -679,12 +679,15 @@ async def close_action_form(
             active = get_active_form(panel_id)
             if active is not None and active.get("form_id") != form_id:
                 raise HTTPException(status_code=409, detail="That card is not the open one")
-            if active is not None and not _pec.speaker_may_act(active, user.get("user_id")):
+            # The card is open, or being saved right now (its save took it out of the active forms before writing).
+            target = active if active is not None else (
+                _pec.inflight(panel_id) if (_pec.inflight(panel_id) or {}).get("form_id") == form_id else None)
+            if target is not None and not _pec.speaker_may_act(target, user.get("user_id")):
                 # the rule Confirm uses: a guest holding the card's id may not discard a member's card. A refused close
-                # changes NOTHING (no dismissed mark: the member's card still adds itself as it would have).
+                # changes NOTHING.
                 raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
-            # An accepted close: this card is dismissed-final on the server, whatever late beat arrives.
-            _pec.mark_dismissed(panel_id, form_id, (active or {}).get("owner_user_id"))
+            # An accepted Cancel for this card id: a save of it that has not written does not write, one that has is taken back.
+            _pec.mark_cancelled(panel_id, form_id, (target or {}).get("owner_user_id"))
 
     if panel_id:
         try:
@@ -755,14 +758,17 @@ async def confirm_action_form(
                 raise HTTPException(status_code=409, detail="That is not the open card")
 
     if panel_type == _pec.PANEL_TYPE and _pec.enabled():
-        # The new-event card: saved ONCE (the tap, a spoken yes and the auto-add deadline share one save; the second is a no-op),
+        # The new-event card: saved ONCE (a tap and a spoken yes share one save; the second is a no-op),
         # through the same calendar_create executor; what is on the card wins over what the server last heard.
         saved = await _pec.save_card(panel_id, form_id=str(body.get("form_id") or "") or None, user_id=user_id,
                                      overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, via="tap")
+        if saved.cancelled:      # a Cancel for this card was accepted: nothing of it stands, and the panel says so
+            return {"status": "ok", "panel_type": panel_type, "saved": False, "already": False, "cancelled": True,
+                    "result": saved.line, "undo_ms": 0}
         if not saved.saved and not saved.already and not saved.line:
             raise HTTPException(status_code=502, detail="Could not save the event")
         if saved.already:
-            # Already saved (this card is the panel's most recent save) or gone unsaved (dropped, cancelled): never "Saved" for that.
+            # Already saved (this card is the panel's most recent save) or gone unsaved (cancelled, closed): never "Saved" for that.
             _r = _pec.recent(panel_id)
             _was = bool(_r and _r.get("form_id") and _r.get("form_id") == str(body.get("form_id") or ""))
             return {"status": "ok", "panel_type": panel_type, "saved": False, "already": _was, "gone": not _was,
@@ -880,9 +886,9 @@ async def event_card_touch(
     request: Request,
     user: dict = Depends(require_member_or_panel),
 ):
-    """A touch on the open new-event card: optionally ONE changed field (day, time, length, category - title, place and notes
-    are said or done on the phone), and whether a stepper or chip row is open (``paused``). The server's auto-add wait starts
-    again from now, so a spoken yes or the deadline saves what is on screen. Body: {panel_id, form_id, field?, value?, paused?}."""
+    """A touch edit on the open new-event card: ONE changed field (day, time, length, category - title, place and notes are said
+    or done on the phone), written to the server's active form at once, so a spoken yes saves what is on screen.
+    Body: {panel_id, form_id, field, value}."""
     import panel_event_card as _pec
 
     if not _pec.enabled():
@@ -893,33 +899,17 @@ async def event_card_touch(
     field = str(body.get("field") or "").strip()
     if not form_id:
         raise HTTPException(status_code=400, detail="form_id is required")
-    if body.get("beat") and not field and body.get("paused") is None:
-        # A page beat for THIS card: its sequence number and state ("showing" | "dismissed"). Presence, not an action on it (no
-        # owner rule, the wait is not restarted). A dismissal is final; the auto-add counts only a newer "showing" beat.
-        try:
-            seq = int(body.get("seq"))
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="seq is required") from None
-        state = "dismissed" if str(body.get("state") or "") == "dismissed" else "showing"
-        if not _pec.beat(panel_id, form_id, seq, state, token=str(body.get("token") or "") or None):
-            raise HTTPException(status_code=409, detail="The card is no longer open")
-        return {"status": "ok", "beat": True}
     allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))
     if allowed is None:
         raise HTTPException(status_code=409, detail="The card is no longer open")
     if not allowed:      # the rule Confirm uses (panel_form_state.caller_may_act): a guest may not change a member's card
         raise HTTPException(status_code=403, detail="Sign in on the panel to change this")
-    if field:
-        if field not in _pec.TOUCH_FIELDS:
-            raise HTTPException(status_code=400, detail="That field is not changed by touch")
-        if not _pec.set_field(panel_id, field, str(body.get("value") if body.get("value") is not None else ""), form_id):
-            raise HTTPException(status_code=409, detail="The card is no longer open")
-    paused = body.get("paused")
-    st = _pec.touch(panel_id, form_id, paused=None if paused is None else bool(paused))
-    if st is None:
+    if field not in _pec.TOUCH_FIELDS:
+        raise HTTPException(status_code=400, detail="That field is not changed by touch")
+    if not _pec.set_field(panel_id, field, str(body.get("value") if body.get("value") is not None else ""), form_id):
         raise HTTPException(status_code=409, detail="The card is no longer open")
-    logger.info("panel/form/card field=%s paused=%s", field or "-", st.get("paused"))
-    return {"status": "ok", **st}
+    logger.info("panel/form/card field=%s", field)
+    return {"status": "ok"}
 
 
 @router.post("/panel/form/undo")
