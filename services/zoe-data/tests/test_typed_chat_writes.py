@@ -723,3 +723,60 @@ def test_with_the_flag_off_the_form_wording_is_exactly_mains(monkeypatch, flag):
     slots = {"minutes": 5, "label": "Room 2"}
     assert chat._form_reply("timer_create", slots, renders_forms=True, said="set a timer called room 2") == \
         chat._form_reply("timer_create", slots, renders_forms=True, said="set a timer for 5 minutes")
+
+
+@pytest.mark.parametrize("said,title", [
+    ("remind me to ring  May", "ring May"),
+    ("remind me to book  the   Friday table", "book the Friday table"),
+    ("remind me to ring\tMay", "ring May"),
+    ("remind me to book\tthe Friday table", "book the Friday table"),
+])
+def test_extra_spaces_inside_the_title_do_not_turn_its_words_into_a_day(monkeypatch, said, title):
+    """Review of #2907: the parser collapses spaces in the title but the utterance keeps them, so the title was not removed
+    and "May" / "Friday" counted as a said day; with the flag on that wrote a reminder for today without asking when. Every
+    case here has a day word INSIDE the title, so each fails against the code before the fix."""
+    import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
+    assert chat._form_needs("reminder_create", {"title": title, "date": chat._today_iso()}, said) == "when to remind you"
+
+
+def test_a_day_said_outside_a_spaced_title_still_counts(monkeypatch):
+    import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
+    t = chat._today_iso()
+    assert chat._form_needs("reminder_create", {"title": "ring Kit", "date": t}, "remind me to ring  Kit   on   Friday") == ""
+    assert chat._form_needs("reminder_create", {"title": "ring Kit", "date": t}, "remind me to ring  Kit") == "when to remind you"
+
+
+def test_the_real_parser_with_a_double_spaced_title_still_asks_when(monkeypatch):
+    """Through the real reminder parser, with no skipped assertion: first the slots it returns are pinned (a title with single
+    spaces, today's date, no time), then the form requirement is asserted unconditionally."""
+    import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
+    said = "remind me to ring  May"
+    slots = intent_router._extract_simple_reminder_slots(said)
+    assert slots, slots
+    assert slots.get("title", "").lower() == "ring may", slots
+    assert slots.get("date") == chat._today_iso() and not slots.get("time"), slots
+    assert chat._form_needs("reminder_create", slots, said) == "when to remind you"
+
+
+@pytest.mark.parametrize("flag", [None, "0"])
+def test_with_the_flag_off_a_double_spaced_title_reads_exactly_as_on_main(monkeypatch, flag):
+    """The space folding applies with the flag ON only. Off, the title is set aside as typed, as on main: a double-spaced
+    title is not found in the utterance, so a "today" inside it still counts as said (main's answer, kept byte for byte)."""
+    import routers.chat as chat
+
+    if flag is None:
+        monkeypatch.delenv("ZOE_CHAT_TYPED_DIRECT_WRITES", raising=False)
+    else:
+        monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", flag)
+    t = chat._today_iso()
+    assert chat._form_needs("reminder_create", {"title": "plan today", "date": t}, "remind me to plan  today") == ""
+    assert chat._form_needs("reminder_create", {"title": "ring May", "date": t}, "remind me to ring  May") == "when to remind you"
+    slots = {"title": "plan today", "date": t}
+    assert chat._form_reply("reminder_create", slots, renders_forms=True, said="remind me to plan  today") == \
+        chat._form_reply("reminder_create", slots, renders_forms=True, said="remind me today to plan  today")
