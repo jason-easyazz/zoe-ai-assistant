@@ -43,9 +43,10 @@ from typing import Deque, Dict, Iterable, Optional
 # "device".
 KINDS = ("list", "calendar", "reminder", "note", "timer", "memory", "forget",
          "list_removed", "calendar_removed", "reminder_removed", "timer_removed", "device",
-         "journal", "calendar_changed", "reminder_changed", "timer_changed", "note_changed", "music", "message")
-#: kinds that are an ACTION, not a stored write: they back only a claim of their own kind
-NOT_A_WRITE = frozenset({"device", "music", "message"})
+         "journal", "calendar_changed", "reminder_changed", "timer_changed", "note_changed", "music", "message", "promise")
+#: kinds that are an ACTION, not a stored write: they back only a claim of their own kind. "promise" = a check-back ARMED in the pull queue
+#: (``commitments.record``, enforce only): it backs a promise claim, never "I've saved it"
+NOT_A_WRITE = frozenset({"device", "music", "message", "promise"})
 _COMPATIBLE = {"calendar": {"calendar", "reminder"}, "reminder": {"calendar", "reminder"},
                "note": {"note", "memory"}, "memory": {"note", "memory"},
                "calendar_removed": {"calendar_removed", "reminder_removed"},
@@ -83,6 +84,11 @@ def _uid(user_id: Optional[str]) -> str:
 def now() -> float:
     """The clock a turn's start is taken on (``begin``) - the same one ``record`` stamps with."""
     return time.monotonic()
+
+
+def current_turn() -> str:
+    """The id of the turn this context is in ("" = none): what a reader binds a receipt lookup to (``has(..., turn=current_turn())``)."""
+    return _CURRENT_TURN.get()
 
 
 def begin() -> TurnStart:

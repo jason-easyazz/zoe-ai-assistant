@@ -35,6 +35,10 @@ from memory_forgotten import LedgerUnavailable
 logger = logging.getLogger(__name__)
 
 KEY = "erase|watermark"
+#: the mark's STATE lives in its OWN row of the same table (key below, ``actor`` column = ``in_progress`` | ``done``), written only while
+#: ``ZOE_COMMITMENTS`` is on: the watermark row itself - time AND actor - is exactly what it always was. An absent state reads as DONE.
+STATE_KEY = "erase|watermark_state"
+IN_PROGRESS, DONE = "in_progress", "done"
 SCOPE = "erase"
 NEVER = "0000-01-01T00:00:00Z"
 _FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -90,12 +94,19 @@ class MemoryBackend:
 
     def __init__(self):
         self.rows: dict = {}
+        self.states: dict = {}
 
     async def put(self, user_id: str, at: str, actor: str) -> None:
         self.rows[user_id] = max(at, self.rows.get(user_id, ""))
 
+    async def put_state(self, user_id: str, at: str, state: str) -> None:
+        self.states[user_id] = state
+
     async def get(self, user_id: str) -> Optional[str]:
         return self.rows.get(user_id)
+
+    async def get_state(self, user_id: str) -> Optional[str]:
+        return self.states.get(user_id)
 
 
 class SqlBackend:
@@ -129,6 +140,23 @@ class SqlBackend:
             row = await cur.fetchone()
         return str(row[0]) if row and row[0] else None
 
+    async def put_state(self, user_id: str, at: str, state: str) -> None:
+        async with self._db() as db:
+            await db.execute(
+                """INSERT INTO memory_forgotten (user_id, key_hash, scope, actor, forgotten_at, shield_until)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (user_id, key_hash) DO UPDATE
+                   SET forgotten_at = excluded.forgotten_at, actor = excluded.actor, scope = excluded.scope,
+                       shield_until = excluded.shield_until""",
+                (user_id, STATE_KEY, SCOPE, state, at, NEVER))
+            await db.commit()
+
+    async def get_state(self, user_id: str) -> Optional[str]:
+        async with self._db() as db:
+            cur = await db.execute("SELECT actor FROM memory_forgotten WHERE user_id = ? AND key_hash = ?", (user_id, STATE_KEY))
+            row = await cur.fetchone()
+        return str(row[0] or "") if row else None
+
 
 _backend: Optional[Any] = None
 
@@ -146,12 +174,35 @@ def set_backend(backend) -> None:
     _backend = backend
 
 
-async def record(user_id: str, *, actor: str = "") -> datetime:
-    """Mark ``user_id`` erased NOW (called by ``MemoryService.delete_user`` before it erases anything). RAISES ``Unavailable`` when
-    the mark cannot be made durable: the caller erases nothing (an erase without its mark would let the transcript re-mine it)."""
+_COMMITMENTS_OFF = ("0", "false", "no", "none", "off")      # the spellings ``commitments.mode()`` reads as OFF (a test pins the two together)
+
+
+def _flag_raw() -> str:
+    from typed_env import env_str
+
+    return env_str("ZOE_COMMITMENTS", "shadow").strip().lower()
+
+
+def commitments_on() -> bool:
+    """``ZOE_COMMITMENTS`` is not off - a plain flag read with NO import of ``commitments`` (``delete_user`` calls it ONCE at its start and
+    hands the answer to both its marks). Never raises: an unreadable flag is ON, the fail-closed side for a deleted member."""
+    try:
+        return _flag_raw() not in _COMMITMENTS_OFF
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def record(user_id: str, *, actor: str = "", state: Optional[str] = None) -> datetime:
+    """Mark ``user_id`` erased NOW (called by ``MemoryService.delete_user`` before it erases anything, ``state=IN_PROGRESS``; and again at the END
+    of the erase, the same row moved forward, ``state=DONE``). ``state=None`` (commitments off, or any other caller) writes ONLY the watermark
+    row, exactly what it always was. RAISES ``Unavailable`` when the mark cannot be made durable: the caller erases nothing (an erase without
+    its mark would let the transcript re-mine it)."""
     at = _now()
     try:
-        await get_backend().put(str(user_id), _iso(at), str(actor or "")[:64])
+        be = get_backend()
+        await be.put(str(user_id), _iso(at), str(actor or "")[:64])         # exactly what it always was
+        if state is not None and hasattr(be, "put_state"):                   # the state row only while the background card rebuild can read it
+            await be.put_state(str(user_id), _iso(at), state)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ERASE_WATERMARK_WRITE_FAILED code=%s", type(exc).__name__)
         raise Unavailable(f"erase watermark not recorded ({type(exc).__name__})") from exc
@@ -170,6 +221,23 @@ async def watermark(user_id: str, *, backend=None) -> Optional[datetime]:
     if at is None:
         raise Unavailable("erase watermark unparseable")
     return at
+
+
+async def mark_state(user_id: str) -> "Optional[tuple]":
+    """``(erased_at, in_progress)`` for ``user_id``, or None (never erased). ``in_progress`` is True while a ``delete_user`` has written its
+    START state and not yet its END state - whatever the mark's age. An absent state row (written before states existed, or with
+    ``ZOE_COMMITMENTS`` off) is DONE, so turning the flag on later is safe. If ``delete_user`` crashes and leaves IN_PROGRESS, the member's
+    derived cards stay suppressed until a delete is re-run: fail closed, the right default for a deleted member. RAISES ``Unavailable``
+    when the store cannot be read."""
+    at = await watermark(user_id)
+    if at is None:
+        return None
+    be = get_backend()
+    try:
+        state = await be.get_state(str(user_id)) if hasattr(be, "get_state") else None
+    except Exception as exc:  # noqa: BLE001
+        raise Unavailable(f"erase watermark state unreadable ({type(exc).__name__})") from exc
+    return at, state == IN_PROGRESS
 
 
 _UNREADABLE = object()
