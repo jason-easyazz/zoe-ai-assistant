@@ -728,21 +728,40 @@ def test_with_the_flag_off_the_form_wording_is_exactly_mains(monkeypatch, flag):
 @pytest.mark.parametrize("said,title", [
     ("remind me to ring  May", "ring May"),
     ("remind me to book  the   Friday table", "book the Friday table"),
-    ("remind me to review\ttoday's  notes", "review today's notes"),
+    ("remind me to ring\tMay", "ring May"),
+    ("remind me to book\tthe Friday table", "book the Friday table"),
 ])
 def test_extra_spaces_inside_the_title_do_not_turn_its_words_into_a_day(monkeypatch, said, title):
     """Review of #2907: the parser collapses spaces in the title but the utterance keeps them, so the title was not removed
-    and "May" / "Friday" counted as a said day; with the flag on that wrote a reminder for today without asking when."""
+    and "May" / "Friday" counted as a said day; with the flag on that wrote a reminder for today without asking when. Every
+    case here has a day word INSIDE the title, so each fails against the code before the fix."""
     import routers.chat as chat
 
     monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
     assert chat._form_needs("reminder_create", {"title": title, "date": chat._today_iso()}, said) == "when to remind you"
-    # through the real parser as well: whatever title it extracts, the reminder still needs a day
+
+
+def test_a_day_said_outside_a_spaced_title_still_counts(monkeypatch):
+    import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
+    t = chat._today_iso()
+    assert chat._form_needs("reminder_create", {"title": "ring Kit", "date": t}, "remind me to ring  Kit   on   Friday") == ""
+    assert chat._form_needs("reminder_create", {"title": "ring Kit", "date": t}, "remind me to ring  Kit") == "when to remind you"
+
+
+def test_the_real_parser_with_a_double_spaced_title_still_asks_when(monkeypatch):
+    """Through the real reminder parser, with no skipped assertion: first the slots it returns are pinned (a title with single
+    spaces, today's date, no time), then the form requirement is asserted unconditionally."""
+    import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
+    said = "remind me to ring  May"
     slots = intent_router._extract_simple_reminder_slots(said)
-    if slots and slots.get("date") == chat._today_iso() and not slots.get("time"):
-        assert chat._form_needs("reminder_create", slots, said) == "when to remind you"
-    # a day said OUTSIDE the title still counts, extra spaces or not
-    assert chat._form_needs("reminder_create", {"title": title, "date": chat._today_iso()}, said + "  on   Friday") == ""
+    assert slots, slots
+    assert slots.get("title", "").lower() == "ring may", slots
+    assert slots.get("date") == chat._today_iso() and not slots.get("time"), slots
+    assert chat._form_needs("reminder_create", slots, said) == "when to remind you"
 
 
 @pytest.mark.parametrize("flag", [None, "0"])
