@@ -1005,3 +1005,31 @@ def test_the_card_says_what_zoe_promised_to_do_not_just_the_subject():
     texts = [t for k, t, _r in lines if k == "promise"]
     assert "You said you would: remind them about the plumber" in texts
     assert "You said you would: check back about the plumber" in texts
+
+
+def test_drain_returns_when_a_finished_task_was_never_removed():
+    """CI hang 2026-12-09: a task finished but its removal callback never ran (its loop closed first); ``drain`` re-gathered it forever."""
+    import asyncio
+    import threading
+
+    async def finished():
+        return None
+
+    loop = asyncio.new_event_loop()
+    task = loop.create_task(finished())
+    loop.run_until_complete(asyncio.sleep(0))         # the task runs to the end ...
+    loop.close()                                       # ... and its loop is gone
+    assert task.done()
+    nc._PENDING.add(task)                              # listed with no callback left to remove it
+    done = threading.Event()
+
+    def go():
+        asyncio.run(nc.drain())
+        done.set()
+
+    threading.Thread(target=go, daemon=True).start()
+    try:
+        assert done.wait(5), "drain spun on a finished task"
+        assert task not in nc._PENDING
+    finally:
+        nc._PENDING.discard(task)

@@ -712,9 +712,26 @@ def _spawn(coro: Any) -> None:
     task.add_done_callback(_PENDING.discard)
 
 
+def _waitable(pending: set) -> list:
+    """The unfinished tasks of ``pending`` this loop can await. A FINISHED task is dropped here, not left to its done-callback (that
+    callback never runs when the task's loop closed first, and ``drain`` then spun forever: the CI hang of 2026-12-09); so is a
+    task whose loop has closed (it can never finish). Another live loop's task is skipped."""
+    loop = asyncio.get_running_loop()
+    mine = []
+    for t in list(pending):
+        if t.done() or (t.get_loop() is not loop and t.get_loop().is_closed()):
+            pending.discard(t)
+        elif t.get_loop() is loop:
+            mine.append(t)
+    return mine
+
+
 async def drain() -> None:
-    while _PENDING:
-        await asyncio.gather(*list(_PENDING), return_exceptions=True)
+    while True:
+        mine = _waitable(_PENDING)
+        if not mine:
+            return
+        await asyncio.gather(*mine, return_exceptions=True)
 
 
 async def _measure(uid: str, m: str, svc: Any = None) -> str:
