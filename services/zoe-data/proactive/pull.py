@@ -55,6 +55,50 @@ def pull_enabled() -> bool:
     return env_str("ZOE_PULL_NOT_PUSH", "").lower() not in _OFF
 
 
+def pull_deliverable() -> bool:
+    """Can ANYTHING be pulled right now: the proactive selector is on AND pull-not-push is on (the "what's up?" path answers None
+    otherwise). The one flag predicate the now card and the "ask me what's up" wording share with the pull path."""
+    from proactive.selector import selector_enabled
+
+    return bool(selector_enabled() and pull_enabled())
+
+
+#: a candidate the pull still raises: not expired, and raised fewer than ``MAX_SURFACED`` times. Cooldown is NOT part of it (a check-back
+#: waits out its due-time cooldown and is still armed). The SQL form and ``is_pullable`` are the same rule.
+PULLABLE_SQL = "c.expires_at > ? AND c.surfaced_count < ?"
+
+
+def pullable_params(now: datetime) -> tuple:
+    from proactive.selector import MAX_SURFACED
+
+    return (_iso(now), MAX_SURFACED)
+
+
+async def muted_now(uid: str, text: object, source_ref: str) -> bool:
+    """Would the pull path drop this candidate as MUTED ("don't mention the dentist again")? The pull removes it only under
+    ``ZOE_RESTRAINT=enforce`` (shadow logs, off keeps) and keeps it when the mute list cannot be read - the same three rules, here."""
+    try:
+        import restraint
+
+        if restraint.mode() != "enforce":
+            return False
+        mutes = await restraint.list_mutes(uid)
+        return bool(mutes) and restraint.muted(text, source_ref, mutes)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def pullable_for(uid: str, expires_at: object, surfaced_count: object, stamp: str, text: object, source_ref: str) -> bool:
+    """``is_pullable`` AND not muted: the whole "can the pull raise this candidate" rule (cooldown aside) for a surface that has the row's text."""
+    return is_pullable(expires_at, surfaced_count, stamp) and not await muted_now(uid, text, source_ref)
+
+
+def is_pullable(expires_at: object, surfaced_count: object, stamp: str) -> bool:
+    from proactive.selector import MAX_SURFACED
+
+    return str(expires_at) > stamp and int(surfaced_count or 0) < MAX_SURFACED
+
+
 # ── what counts as a pull (whole-utterance, deterministic, no model) ──────────────────────
 PULL_PHRASES = frozenset({
     "whats up", "whats up zoe",
@@ -194,7 +238,7 @@ async def pending_items(db, uid: str, now: datetime | None = None) -> list[Item]
     commitments_live = _commitments_enforced()
     for r in rows:
         if str(r[7]) <= stamp or (r[8] and str(r[8]) > stamp) or int(r[9] or 0) >= MAX_SURFACED:
-            continue
+            continue            # main's own check, inline (``is_pullable`` is this same rule for the armed reads; a test pins the two together)
         if str(r[1]) == "commitment" and not commitments_live:
             continue        # the kill switch (ZOE_COMMITMENTS off | shadow) reaches sentences already queued: nothing is delivered or counted
         try:
