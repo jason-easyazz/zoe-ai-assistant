@@ -510,8 +510,11 @@ def schedule_record(user_id: str, session_id: str, reply_id: str, reply: str, me
 
 async def flush() -> None:
     """Await the recordings in flight (tests; a clean shutdown)."""
-    if _pending:
-        await asyncio.gather(*list(_pending), return_exceptions=True)
+    import now_card
+
+    mine = now_card._waitable(_pending)      # never a closed loop's task (it cannot finish) nor another loop's
+    if mine:
+        await asyncio.gather(*mine, return_exceptions=True)
 
 
 def _say(lang: str, key: str, about: str) -> str:
