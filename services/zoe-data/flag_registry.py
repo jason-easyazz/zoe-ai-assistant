@@ -899,6 +899,7 @@ _ENTRIES = (
     _f('ZOE_RIG_VNC_PORT', 'int', 5900),
     _f('ZOE_RISK_CUES', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/risk-cue-tier.md', note='live: unset (code default in force)'),
     _f('ZOE_ROLE_GUESS_GUARD', 'str', '', doc='docs/knowledge/samantha-bar.md'),
+    _f('ZOE_ROOM_VOICE', 'bool', False, doc='docs/knowledge/zoe-os-music-home-door.md', note='on = a spoken home command is scoped to the room of the panel that heard it ("the light" = the light in this room), as a typed one already is; off = a spoken turn has no room'),
     _f('ZOE_ROSTER_NEUTRAL_ASK', 'bool', False, doc='docs/knowledge/contacts-people-memory.md'),
     _f('ZOE_ROUTER_ARCHIVE_KEEP', 'int', 3, doc='docs/knowledge/router-selftrain-loop.md'),
     _f('ZOE_ROUTER_BASE_HF', 'str', '/home/zoe/models/lab/functiongemma-270m-it-hf'),
