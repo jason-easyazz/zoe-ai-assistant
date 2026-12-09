@@ -365,10 +365,36 @@ def _room_lookup(monkeypatch, *, flag, context, surface):
 
 def test_a_spoken_turn_has_no_room_while_the_switch_is_off(monkeypatch):
     """Flag off (the default): the voice lane's stored context has no panel id, so the room set is empty and nothing is looked
-    up, exactly as before; the turn's surface is NOT read."""
+    up, exactly as before; and the turn's surface is NOT READ AT ALL: the accessor itself is replaced by one that counts every
+    read, and the count must stay zero."""
+    import list_service
+    import routers.rooms as rooms_router
+    import skybridge_service
+
+    asked, reads = [], []
+
+    async def fake(db, panel_id):
+        asked.append(panel_id)
+        return {"light.bed_ceiling"}
+
+    class _CountingSurface:
+        def get(self, *a, **k):
+            reads.append("get")
+            return "panel-bed"
+
+    monkeypatch.setattr(rooms_router, "room_entity_ids_for_panel", fake)
+    monkeypatch.setattr(list_service, "current_surface", _CountingSurface())
     for flag in (None, "0"):
-        got, asked = _room_lookup(monkeypatch, flag=flag, context={"intent": "x", "cards": []}, surface="panel-bed")
-        assert got == set() and asked == []
+        if flag is None:
+            monkeypatch.delenv("ZOE_ROOM_VOICE", raising=False)
+        else:
+            monkeypatch.setenv("ZOE_ROOM_VOICE", flag)
+        got = _run(skybridge_service._room_eids_for_context({"intent": "x", "cards": []}, object()))
+        assert got == set() and asked == [] and reads == [], (flag, got, asked, reads)
+    # the same counting accessor IS read once the switch is on (so the count above is a real zero, not a dead spy)
+    monkeypatch.setenv("ZOE_ROOM_VOICE", "1")
+    assert _run(skybridge_service._room_eids_for_context({"intent": "x"}, object())) == {"light.bed_ceiling"}
+    assert reads == ["get"] and asked == ["panel-bed"]
 
 
 def test_a_spoken_turn_uses_the_panel_that_heard_it_when_the_switch_is_on(monkeypatch):
