@@ -649,6 +649,9 @@ async def open_action_form(
 
             if _pec.inflight_on(panel_id):
                 raise HTTPException(status_code=409, detail="A card on this panel is being saved")
+            if (panel_type == _pec.PANEL_TYPE or (get_active_form(panel_id) or {}).get("panel_type") == _pec.PANEL_TYPE) \
+                    and not await _card_caller_on(request, user, panel_id):
+                raise HTTPException(status_code=403, detail="Sign in on the panel to change this")
             _cur = get_active_form(panel_id)
             _cur_card = _cur is not None and _cur.get("panel_type") == _pec.PANEL_TYPE
             _claimed = str(((data or {}).get("card") or {}).get("form_id") or "") if isinstance(data, dict) else ""
@@ -714,6 +717,8 @@ async def close_action_form(
         if _pec.enabled():
             from panel_form_state import get_active_form
 
+            if not await _card_caller_on(request, user, panel_id):
+                raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
             active = get_active_form(panel_id)
             state = _pec.card_state(panel_id, form_id)
             caller = user.get("user_id")
@@ -800,6 +805,15 @@ async def confirm_action_form(
         from panel_form_state import get_active_form as _get_af
 
         _af = _get_af(panel_id) if panel_id else None
+        _claim = str(body.get("form_id") or "").strip()
+        _card_here = ((_af is not None and _af.get("panel_type") == _pec.PANEL_TYPE)
+                      or panel_type == _pec.PANEL_TYPE or bool(_pec.inflight_on(panel_id)) or bool(_pec.recent(panel_id)))
+        if _card_here and not await _card_caller_on(request, user, panel_id):
+            raise HTTPException(status_code=403, detail="Sign in on the panel to save this")
+        if panel_type != _pec.PANEL_TYPE and (
+                (_claim and (_af is None or _claim != _af.get("form_id")))       # a card id that is not the open form's
+                or (panel_type == "calendar_event" and (_pec.inflight_on(panel_id) or _pec.recent(panel_id)))):
+            raise HTTPException(status_code=409, detail="That is not the open card")
         if _af is not None and _af.get("panel_type") == _pec.PANEL_TYPE:
             _claimed_id = str(body.get("form_id") or "").strip()
             if panel_type != _pec.PANEL_TYPE or _claimed_id != _af.get("form_id"):      # the card's id is REQUIRED
@@ -810,6 +824,8 @@ async def confirm_action_form(
         # through the same calendar_create executor; what is on the card wins over what the server last heard.
         saved = await _pec.save_card(panel_id, form_id=str(body.get("form_id") or "") or None, user_id=user_id,
                                      overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, via="tap")
+        if saved.forgotten:      # forgotten during its save: nothing kept and nothing said about it
+            return {"status": "ok", "panel_type": panel_type, "saved": False, "gone": True, "result": "", "undo_ms": 0}
         if not saved.saved and not saved.already and not saved.line:
             raise HTTPException(status_code=502, detail="Could not save the event")
         if saved.already:
@@ -921,6 +937,19 @@ async def confirm_action_form(
     return {"status": "ok", "panel_type": panel_type, "result": result_text}
 
 
+async def _card_caller_on(request: Request, user: dict, panel_id) -> bool:
+    """Is this caller allowed to name ``panel_id`` for a new-event card? A signed-in member: yes (the owner rules decide the
+    rest). A guest or a panel: ONLY its own panel, from its authenticated identity (``panel_principal.panel_of``), never the
+    panel id the request carries."""
+    import panel_event_card as _pec
+    import panel_principal
+
+    u = user or {}
+    if not _pec._is_guest(u.get("user_id")) and not u.get("panel_id") and "device_token_role" not in u:
+        return True
+    return bool(panel_id) and await panel_principal.panel_of(request, u) == panel_id
+
+
 from panel_principal import require_member_or_panel  # noqa: E402 - the card's routes: a member or the panel, then the owner rule
 
 
@@ -944,6 +973,8 @@ async def event_card_touch(
     field = str(body.get("field") or "").strip()
     if not form_id:
         raise HTTPException(status_code=400, detail="form_id is required")
+    if not await _card_caller_on(request, user, panel_id):
+        raise HTTPException(status_code=403, detail="Sign in on the panel to change this")
     allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))
     if allowed is None:
         raise HTTPException(status_code=409, detail="The card is no longer open")
@@ -959,6 +990,7 @@ async def event_card_touch(
 
 @router.get("/panel/form/card")
 async def event_card_read(
+    request: Request,
     panel_id: str = Query(...),
     form_id: str = Query(...),
     user: dict = Depends(require_member_or_panel),
@@ -971,12 +1003,14 @@ async def event_card_read(
     if not _pec.enabled():
         raise HTTPException(status_code=404, detail="Not found")
     panel_id, form_id = str(panel_id or "").strip(), str(form_id or "").strip()
+    if not await _card_caller_on(request, user, panel_id):
+        raise HTTPException(status_code=403, detail="Sign in on the panel to see this")
     state = _pec.card_state(panel_id, form_id)
     if state == "gone":
         return {"status": "ok", "state": "gone"}
     from panel_form_state import caller_may_act
 
-    is_panel = str(user.get("panel_id") or "") == panel_id
+    is_panel = bool(user.get("panel_id")) and str(user.get("panel_id")) == panel_id      # bound above to its own panel
     owner = _pec.card_owner(panel_id, form_id)
     if not is_panel and not caller_may_act(owner, "guest" if _pec._is_guest(user.get("user_id")) else user.get("user_id")):
         raise HTTPException(status_code=403, detail="Sign in on the panel to see this")
@@ -1000,6 +1034,8 @@ async def event_card_undo(
     body = await request.json()
     panel_id = str(body.get("panel_id") or "").strip() or None
     form_id = str(body.get("form_id") or "").strip() or None
+    if not await _card_caller_on(request, user, panel_id):      # a guest undoes only on ITS OWN panel
+        raise HTTPException(status_code=403, detail="Only the person who added it can undo it")
     if not _pec.undo_target_ok(panel_id, form_id):
         # the strip names the card it was shown for: only the panel's most recent save, inside its window, is undone
         raise HTTPException(status_code=409, detail="Too late to undo")

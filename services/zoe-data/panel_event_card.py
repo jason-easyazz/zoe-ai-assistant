@@ -295,6 +295,7 @@ class SaveResult:
     line: str
     event_id: str = ""
     already: bool = False
+    forgotten: bool = False      # a forget landed during the save: nothing kept, nothing to say about the event
 
 
 def _take(panel_id: Optional[str], form_id: Optional[str]) -> Optional[dict]:
@@ -331,8 +332,9 @@ async def _broadcast(panel_id: str, action_type: str, payload: dict, key: str) -
 async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, user_id: Optional[str] = None,
                     overrides: Optional[dict] = None, via: str = "tap") -> SaveResult:
     """Save the open card ONCE, through the same calendar_create executor the Confirm button and the spoken yes use (the create
-    executor, the kernel door, the write receipt). A card already saved or discarded is a no-op (``already``)."""
-    from panel_form_state import generation, get_active_form
+    executor, the kernel door, the write receipt). A card already saved or discarded is a no-op (``already``). The card reads as
+    ``saving`` from the take until its outcome is recorded."""
+    from panel_form_state import generation
 
     taken_at = time.monotonic()
     if not form_id:
@@ -342,11 +344,39 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         return SaveResult(saved=False, line="", already=True)
     gen = generation(panel_id)      # after the take: anything that changes which form is open from here on moves it
     fid = e.get("form_id")
+    _INFLIGHT[fid] = {"panel_id": panel_id, "owner_user_id": e.get("owner_user_id")}      # from here it cannot be cancelled
+    try:
+        return await _save_taken(panel_id, e, gen, taken_at, user_id, overrides, via)
+    finally:
+        _INFLIGHT.pop(fid, None)      # only once the outcome is recorded (a save, a restore, or nothing)
+
+
+def _erased_since(uid: str, owner: Optional[str], erase_gen: int, taken_at: float) -> bool:
+    """A forget or member delete of the person this save is for landed since it began (the erase gate, as the voice path's
+    writers use it, plus the card's own forget stamp for an entity forget)."""
+    try:
+        import user_erase_gate as gate
+
+        moved = gate.generation(uid) != erase_gen or gate.in_progress(uid)
+    except Exception:  # noqa: BLE001
+        moved = False
+    return moved or forgotten_since(uid, taken_at) or forgotten_since(owner, taken_at)
+
+
+async def _save_taken(panel_id, e: dict, gen: int, taken_at: float, user_id, overrides, via: str) -> SaveResult:
+    from panel_form_state import generation, get_active_form
+
+    fid = e.get("form_id")
     uid = str(user_id or e.get("owner_user_id") or "").strip()
     slots = _slots_for_save(e, overrides)
     line, event_id = "", ""
     started = None
-    _INFLIGHT[fid] = {"panel_id": panel_id, "owner_user_id": e.get("owner_user_id")}      # from here it cannot be cancelled
+    try:
+        import user_erase_gate as gate
+
+        erase_gen = gate.generation(uid)      # taken BEFORE the write, re-checked after it
+    except Exception:  # noqa: BLE001
+        erase_gen = 0
     try:
         import write_receipts
         from intent_router import execute_intent
@@ -366,8 +396,6 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
             write_receipts._CURRENT_TURN.set(was_turn)
     except Exception as exc:  # noqa: BLE001
         logger.warning("event card save failed: %s via=%s", type(exc).__name__, via)
-    finally:
-        _INFLIGHT.pop(fid, None)
     made = []
     if started is not None:
         # What THIS save's turn wrote - read whether or not the executor returned (a failure after the write is a save).
@@ -377,6 +405,13 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
                 if r.turn == started.turn and r.source == "create_event_record"]
     if len(made) == 1:      # exactly the one row this save wrote; anything else and Undo is not offered
         event_id = made[0].row_id
+    if _erased_since(uid, e.get("owner_user_id"), erase_gen, taken_at):
+        # A forget / member delete landed while the write was awaited: what was written is removed by its id, nothing is kept,
+        # no Undo is offered and nothing about the event is said or shown.
+        for r in made:
+            await _delete_by_id(r.row_id, uid)
+        logger.info("event card: forgotten during its save; written=%s", len(made))
+        return SaveResult(saved=False, line="", forgotten=True)
     saved = bool(made)
     if saved and event_id and not await _row_exists(event_id):
         # The receipt is recorded before the calendar's commit: a row that is not there was not added (rolled back).
@@ -384,8 +419,8 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         saved, event_id = False, ""
     if not saved:
         # Nothing was written (a bare title, the kernel said no, the store failed). The card comes back ONLY if nothing has
-        # changed which form is open since the take (no cancel, no newer card, no forget);
-        # otherwise it stays gone. The panel is told either way, for THIS card id.
+        # changed which form is open since the take (no cancel, no newer card, no forget); otherwise it stays gone. The panel is
+        # told either way, for THIS card id.
         from panel_form_state import set_active_form
 
         if (get_active_form(panel_id) is None and generation(panel_id) == gen
@@ -393,18 +428,16 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
             set_active_form(panel_id, PANEL_TYPE, dict(e.get("slots") or {}), owner_user_id=e.get("owner_user_id"))
             back = _entry(panel_id)
             if back is not None:
-                back["form_id"] = e.get("form_id")
-        await _broadcast(panel_id, "panel_update_field",
-                         {"field": "_status", "value": "error", "line": line, "form_id": e.get("form_id")}, "err")
+                back["form_id"] = fid
+        await _broadcast(panel_id, "panel_update_field", {"field": "_status", "value": "error", "line": line, "form_id": fid}, "err")
         logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
         return SaveResult(saved=False, line=line)
-    if event_id and not forgotten_since(uid, taken_at):      # a forget during the save: no record of theirs is kept
+    if event_id:
         _sweep()
-        _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "form_id": e.get("form_id"),
+        _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "form_id": fid,
                              "until": time.monotonic() + UNDO_WINDOW_S + _UNDO_GRACE_S}
     await _broadcast(panel_id, "panel_close_action_form",
-                     {"saved": True, "form_id": e.get("form_id"), "undo_ms": int(UNDO_WINDOW_S * 1000) if event_id else 0},
-                     "saved")
+                     {"saved": True, "form_id": fid, "undo_ms": int(UNDO_WINDOW_S * 1000) if event_id else 0}, "saved")
     logger.info("event card saved: via=%s undo=%s", via, bool(event_id))
     return SaveResult(saved=True, line=line, event_id=event_id)
 
@@ -902,3 +935,4 @@ CARD_SUPERSEDED_LINE = "Okay, I've left that one."
 ALREADY_ADDING_LINE = "I'm already adding that one. Say undo to take it off."
 ALREADY_ADDED_LINE = "That one's already on your calendar. Say undo to take it off."
 NOTHING_TO_CANCEL_LINE = "There's nothing to cancel."
+FORGOTTEN_LINE = "Okay, I've let that go."

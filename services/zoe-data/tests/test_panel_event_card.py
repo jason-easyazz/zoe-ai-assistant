@@ -124,6 +124,13 @@ def world(monkeypatch):
         return True
 
     monkeypatch.setattr(pec, "_row_exists", _row_there, raising=False)
+
+    import panel_principal
+
+    async def _panel_of(request, user, db=None):      # the panel a guest/panel caller authenticated as (here: its own panel_id)
+        return str((user or {}).get("panel_id") or "")
+
+    monkeypatch.setattr(panel_principal, "panel_of", _panel_of)
     monkeypatch.setenv(pec.ENV, "1")
     write_receipts.reset()
     sent: list = []
@@ -752,6 +759,7 @@ def test_two_cards_on_one_panel_each_under_its_own_owner_rule(world, monkeypatch
     from fastapi import HTTPException
 
     import intent_router
+    import routers.ui_actions as ui
 
     fid_b = _open(title="Piano night")
     seen: dict = {}
@@ -765,7 +773,8 @@ def test_two_cards_on_one_panel_each_under_its_own_owner_rule(world, monkeypatch
             await _aclose(fid_b, "guest", "guest")
         except HTTPException as e:
             seen["guest_b"] = e.status_code
-        seen["a"] = await _aclose(fid_a, "guest", "guest")              # A is the guest's: the guest may cancel it
+        seen["a"] = await ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid_a}),       # A is the guest's: the guest
+                                               user={"user_id": "guest", "role": "guest", "panel_id": PANEL}, db=None)   # on THIS panel may cancel it
         seen["a_gone"] = panel_form_state.get_active_form(PANEL) is None
         write_receipts.record(user_id, "calendar", "ev-b", "create_event_record")
         return "Added."
@@ -900,13 +909,13 @@ def test_the_card_content_read_and_state_read(world):
 
     fid = _open(title="Zorbleton night")
     panel_user = {"user_id": "guest", "role": "guest", "panel_id": PANEL}
-    out = asyncio.run(ui.event_card_read(panel_id=PANEL, form_id=fid, user=panel_user))
+    out = asyncio.run(ui.event_card_read(_Req({}), panel_id=PANEL, form_id=fid, user=panel_user))
     assert out["state"] == "open" and out["data"]["title"] == "Zorbleton night"
     with pytest.raises(HTTPException) as e:                          # a guest elsewhere, not the panel: the owner rule
-        asyncio.run(ui.event_card_read(panel_id=PANEL, form_id=fid, user={"user_id": "guest", "role": "guest"}))
+        asyncio.run(ui.event_card_read(_Req({}), panel_id=PANEL, form_id=fid, user={"user_id": "guest", "role": "guest"}))
     assert e.value.status_code == 403
     forget_redact.clear_calendar_memo(OWNER)
-    gone = asyncio.run(ui.event_card_read(panel_id=PANEL, form_id=fid, user=panel_user))
+    gone = asyncio.run(ui.event_card_read(_Req({}), panel_id=PANEL, form_id=fid, user=panel_user))
     assert gone == {"status": "ok", "state": "gone"}
 
 
@@ -1011,3 +1020,98 @@ def test_a_receipt_whose_row_is_not_there_is_not_added(world, monkeypatch):
     fid = _open()
     out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
     assert not out.saved and pec.recent(PANEL) is None
+
+
+# ── round 12 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_a_forget_during_a_successful_write_leaves_no_row_and_says_nothing(world, monkeypatch):
+    """Item 1: the forget lands while the executor awaits and the INSERT still completes. The row is deleted by its receipt id,
+    no recent save is kept, no Undo is offered and nothing about the event is announced. Red control: the after-write erase
+    check removed."""
+    import forget_redact
+    import intent_router
+
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+    fid = _open()
+
+    async def _execute_intent(intent, user_id):
+        forget_redact.clear_calendar_memo(OWNER)               # the forget completes during the await ...
+        await asyncio.sleep(0)
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")      # ... and the INSERT lands after it
+        return "Added Quiz night to your calendar."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    before = len(world.sent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert not out.saved and out.line == "" and deleted == [("ev-1", OWNER)] and pec.recent(PANEL) is None
+    assert world.sent[before:] == []                            # nothing announced about the event
+
+
+def test_card_routes_bind_a_guest_or_panel_caller_to_its_own_panel(world, monkeypatch):
+    """Item 4: a guest admitted on ANOTHER panel, holding this panel's card id, can do nothing to it (the panel comes from the
+    caller's authenticated identity, never the request). Checked: undo, read, touch, close, confirm, open. Red control: the
+    panel binding removed."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    elsewhere = {"user_id": "guest", "role": "guest", "panel_id": "panel-elsewhere"}
+    data = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
+    pec.register(PANEL, data, owner_user_id="guest")              # a GUEST's card on PANEL
+    fid = data["card"]["form_id"]
+    calls = [
+        lambda: ui.event_card_read(_Req({}), panel_id=PANEL, form_id=fid, user=elsewhere),
+        lambda: ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "field": "duration", "value": "90"}), user=elsewhere),
+        lambda: ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user=elsewhere, db=None),
+        lambda: ui.confirm_action_form(_Req({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": fid, "data": {}}),
+                                       user=elsewhere, db=None),
+        lambda: ui.open_action_form(_Req({"panel_id": PANEL, "panel_type": pec.PANEL_TYPE, "data": {"card": {"form_id": fid}}}),
+                                    user=elsewhere, db=None),
+    ]
+    for call in calls:
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(call())
+        assert e.value.status_code == 403
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == fid and world.made == []
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id="guest"))
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": "guest", "visibility": "family"}})
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL, "form_id": fid}), user=elsewhere))
+    assert e.value.status_code == 403 and deleted == []
+    here = {"user_id": "guest", "role": "guest", "panel_id": PANEL}
+    assert asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL, "form_id": fid}), user=here))["undone"] is True
+
+
+def test_the_card_stays_saving_until_its_save_is_recorded(world, monkeypatch):
+    """Item 2: during the row check the card must still read as saving (a Cancel there gets "already adding", a state read
+    says saving). Red control: the in-flight marker dropped before the row check."""
+    seen: list = []
+
+    async def _check(event_id):
+        seen.append(pec.card_state(PANEL, fid))
+        return True
+
+    monkeypatch.setattr(pec, "_row_exists", _check)
+    fid = _open()
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert seen == ["saving"] and pec.card_state(PANEL, fid) == "saved"
+
+
+def test_an_old_type_confirm_never_writes_for_a_card(world, monkeypatch):
+    """Item 3: once the card left the open state, a Confirm claiming the old calendar form (with the card's id, or while a card
+    on the panel is saving or saved) is refused and writes nothing. Red control: the guard keyed on the open card only."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    async def _noop(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(ui.broadcaster, "broadcast", _noop)
+    fid = _open()
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    n = len(world.made)
+    for body in ({"panel_type": "calendar_event", "panel_id": PANEL, "form_id": fid, "data": {"title": "x"}},
+                 {"panel_type": "calendar_event", "panel_id": PANEL, "data": {"title": "x"}}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.confirm_action_form(_Req(body), user={"user_id": OWNER}, db=None))
+        assert e.value.status_code == 409 and len(world.made) == n

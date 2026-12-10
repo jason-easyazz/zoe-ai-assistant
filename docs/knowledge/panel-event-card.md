@@ -70,6 +70,15 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   there (a rolled-back commit) is not "added" (checked by id).
 - The re-registration that pushes the card uses what the card holds NOW, so a spoken edit made during the read-back is kept.
 - The form generation is kept only with the flag on and only for panels that have shown a card.
+- A forget or member delete that lands while a save is awaited (the erase gate's generation, as the voice path's writers use
+  it, read before the write and re-checked after; plus the card's own forget stamp) removes what the save wrote by its receipt
+  id; nothing is recorded, no Undo is offered and nothing about the event is said or shown.
+- A guest or panel caller may name only ITS OWN panel on every card route (confirm, close, touch, read, undo, open): the
+  panel comes from its authenticated identity (`panel_principal.panel_of`), never from the request. A member is not bound.
+- The card reads as `saving` from the take until its outcome is recorded (the row check included), so a Cancel or a state
+  read in that window gets the truth, and a retry cannot duplicate it.
+- With the flag on, a Confirm claiming the old calendar form is refused (409, nothing written) when it carries a card id that
+  is not the open form's, or while a card on that panel is saving or just saved.
 - With the card open (or being saved, or just saved) a close MUST name the card: an id-less close gets 409 and clears
   nothing. Flag off, or another kind of form: main's close, unchanged.
 - A Confirm that got no answer (the network, a 5xx) never says "nothing was added": the card says it is checking and asks
