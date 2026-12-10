@@ -668,6 +668,19 @@ async def close_action_form(
     panel_id = str(body.get("panel_id") or "").strip() or None
     form_id = str(body.get("form_id") or "").strip()
 
+    if panel_id and not form_id:
+        # With the new-event card open (or being saved, or just saved) a close must NAME the card: an id-less close never
+        # clears a card nor answers for one (a guest could otherwise discard a member's card). Flag off / other forms: main's.
+        import panel_event_card as _pec
+
+        if _pec.enabled():
+            from panel_form_state import get_active_form
+
+            _af = get_active_form(panel_id)
+            if ((_af is not None and _af.get("panel_type") == _pec.PANEL_TYPE)
+                    or (_af is None and (_pec.inflight_on(panel_id) or _pec.recent(panel_id)))):
+                raise HTTPException(status_code=409, detail="Name the card to close")
+
     if panel_id and form_id:
         # The new-event card names itself: a close (a Cancel, possibly a late retry) for a card that is no longer the active
         # one must not clear a NEWER card. Only with ZOE_PANEL_EVENT_CARD on; a close with no id is main's, unchanged.
@@ -917,6 +930,35 @@ async def event_card_touch(
         raise HTTPException(status_code=409, detail="The card is no longer open")
     logger.info("panel/form/card field=%s", field)
     return {"status": "ok"}
+
+
+@router.get("/panel/form/card")
+async def event_card_read(
+    panel_id: str = Query(...),
+    form_id: str = Query(...),
+    user: dict = Depends(require_member_or_panel),
+):
+    """THIS card, by id: its state (``open | saving | saved | gone``) and, while it is open, its fields. Used by the page when
+    a card reached it by id only (the persisted fallback carries no content) and to learn what became of a Confirm that got no
+    answer. The panel showing it, or a member the owner rule allows; nothing after a forget (the card is gone)."""
+    import panel_event_card as _pec
+
+    if not _pec.enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    panel_id, form_id = str(panel_id or "").strip(), str(form_id or "").strip()
+    state = _pec.card_state(panel_id, form_id)
+    if state == "gone":
+        return {"status": "ok", "state": "gone"}
+    from panel_form_state import caller_may_act
+
+    is_panel = str(user.get("panel_id") or "") == panel_id
+    owner = _pec.card_owner(panel_id, form_id)
+    if not is_panel and not caller_may_act(owner, "guest" if _pec._is_guest(user.get("user_id")) else user.get("user_id")):
+        raise HTTPException(status_code=403, detail="Sign in on the panel to see this")
+    out = {"status": "ok", "state": state}
+    if state == "open":
+        out["data"] = _pec.card_content(panel_id, form_id)
+    return out
 
 
 @router.post("/panel/form/undo")

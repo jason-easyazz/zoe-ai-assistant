@@ -578,12 +578,12 @@ def test_a_late_close_for_an_older_card_never_clears_a_newer_one(world, monkeypa
     assert e.value.status_code == 409 and panel_form_state.get_active_form(PANEL)["form_id"] == fid_new
     asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid_new}), user={"user_id": OWNER}, db=None))
     assert panel_form_state.get_active_form(PANEL) is None
-    # main's close (no id), and any close with the flag off, clears whatever is open, as before
+    # with the flag off, any close (with or without an id) clears whatever is open, as on main
     _open(clock)
+    monkeypatch.delenv(pec.ENV, raising=False)
     asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL}), user={"user_id": OWNER}, db=None))
     assert panel_form_state.get_active_form(PANEL) is None
     _open(clock)
-    monkeypatch.delenv(pec.ENV, raising=False)
     asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": "f-other"}), user={"user_id": OWNER}, db=None))
     assert panel_form_state.get_active_form(PANEL) is None
 
@@ -836,3 +836,92 @@ def test_one_save_per_card(world):
 
     a, b = asyncio.run(both())
     assert len(world.made) == 1 and sorted([a.saved, b.already]) == [True, True]
+
+
+# ── round 10 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_the_card_open_never_persists_event_text(world, monkeypatch):
+    """Blocker 1: the card's open push goes through the broadcast helper, which persists its payload in ``ui_actions`` and the
+    ``ui_action_ledger`` - stores no forget path reaches. The persisted copy must carry the card id and shape only, never the
+    title / place / notes; the transient socket push may carry them. Red control: the helper persisting the full data."""
+    import database
+    import ui_orchestrator
+    import routers.voice_tts as vt
+
+    persisted: list = []
+    pushed: list = []
+
+    class _Cur:
+        async def fetchone(self):
+            return None
+
+    class _Db:
+        async def execute(self, *_a, **_k):
+            return _Cur()
+
+    async def _get_db():
+        yield _Db()
+
+    async def _enqueue(db, **kw):
+        persisted.append(kw["payload"])
+        return {}
+
+    class _B:
+        async def broadcast(self, channel, event, data):
+            pushed.append(data["action"]["payload"])
+
+    monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_B(), panel_channel=lambda p: f"panel_{p}"))
+    monkeypatch.setattr(database, "get_db", _get_db)
+    monkeypatch.setattr(ui_orchestrator, "enqueue_ui_action", _enqueue)
+    data = pec.build_card({"title": "Zorbleton recital", "location": "Quuxhall", "notes": "Bring the flarp"}, "2026-12-10",
+                          "16:00", date_said=True, time_said=True)
+    pec.register(PANEL, data, owner_user_id=OWNER)
+    asyncio.run(vt._broadcast_action_form_panel(panel_id=PANEL, panel_type=pec.PANEL_TYPE, data=data, title="New event",
+                                                turn_key="k1", owner_user_id=OWNER, fields=pec.old_panel_fields(),
+                                                persisted_data=pec.persisted_card(data)))
+    blob = repr(persisted)
+    assert persisted and not any(w in blob for w in ("Zorbleton", "Quuxhall", "flarp")), blob
+    assert persisted[0]["data"]["card"]["form_id"] == data["card"]["form_id"]
+    assert pushed and "Zorbleton" in repr(pushed)                    # the live push still shows it on the panel
+
+
+def test_the_card_content_read_and_state_read(world):
+    """The page reads a card it was told about only by id (the persisted fallback) or checks a card's state after a Confirm
+    with no answer. Both name the card; a panel or a member under the owner rule may read; content only while the card is
+    open; after a forget it is gone."""
+    from fastapi import HTTPException
+
+    import forget_redact
+    import routers.ui_actions as ui
+
+    fid = _open(title="Zorbleton night")
+    panel_user = {"user_id": "guest", "role": "guest", "panel_id": PANEL}
+    out = asyncio.run(ui.event_card_read(panel_id=PANEL, form_id=fid, user=panel_user))
+    assert out["state"] == "open" and out["data"]["title"] == "Zorbleton night"
+    with pytest.raises(HTTPException) as e:                          # a guest elsewhere, not the panel: the owner rule
+        asyncio.run(ui.event_card_read(panel_id=PANEL, form_id=fid, user={"user_id": "guest", "role": "guest"}))
+    assert e.value.status_code == 403
+    forget_redact.clear_calendar_memo(OWNER)
+    gone = asyncio.run(ui.event_card_read(panel_id=PANEL, form_id=fid, user=panel_user))
+    assert gone == {"status": "ok", "state": "gone"}
+
+
+def test_a_close_without_the_card_id_never_clears_a_card(world):
+    """Blocker 2: with the card open (or being saved), a close that omits the id is refused and clears nothing - a guest could
+    otherwise cancel a member's card, or "succeed" during a save. Red control: the id requirement dropped."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    fid = _open()
+    for who in ({"user_id": "guest", "role": "guest"}, {"user_id": OWNER, "role": "user"}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL}), user=who, db=None))
+        assert e.value.status_code == 409 and panel_form_state.get_active_form(PANEL)["form_id"] == fid
+    pec._INFLIGHT["f-saving"] = {"panel_id": "panel-two", "owner_user_id": OWNER}
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.close_action_form(_Req({"panel_id": "panel-two"}), user={"user_id": OWNER}, db=None))
+    assert e.value.status_code == 409
+    # an old form (no card) on another panel: main's close, unchanged
+    panel_form_state.set_active_form("panel-three", "calendar_event", {"title": "x"}, owner_user_id=OWNER)
+    asyncio.run(ui.close_action_form(_Req({"panel_id": "panel-three"}), user={"user_id": "guest", "role": "guest"}, db=None))
+    assert panel_form_state.get_active_form("panel-three") is None

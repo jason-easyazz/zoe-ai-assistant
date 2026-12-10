@@ -127,6 +127,35 @@ def build_card(slots: dict, parsed_date: str, parsed_time: str, *, date_said: bo
     return data
 
 
+def persisted_card(data: dict) -> dict:
+    """What of the card may be PERSISTED (the ``ui_actions`` row and its ledger, which no forget path reaches): its id and
+    shape only, never the title, place or notes. The page fetches the content by id (``GET /api/ui/panel/form/card``)."""
+    return {"card": dict((data or {}).get("card") or {})}
+
+
+def card_content(panel_id: Optional[str], form_id: Optional[str]) -> Optional[dict]:
+    """The OPEN card's fields as the page draws them (``data`` with its ``card``), or None when it is not open."""
+    e = _entry(panel_id, form_id)
+    if e is None:
+        return None
+    slots = dict(e.get("slots") or {})
+    out = {k: slots.get(k, "") for k in EVENT_FIELDS}
+    out["card"] = dict(slots.get("card") or {"form_id": form_id})
+    return out
+
+
+def card_owner(panel_id: Optional[str], form_id: Optional[str]) -> Optional[str]:
+    """Whose card this id is, wherever it is now (open, being saved, the most recent save), or None."""
+    e = _entry(panel_id, form_id)
+    if e is not None:
+        return e.get("owner_user_id")
+    r = inflight(panel_id, form_id)
+    if r is not None:
+        return r.get("owner_user_id")
+    last = recent(panel_id)
+    return last.get("user_id") if last and last.get("form_id") == form_id else None
+
+
 def old_panel_fields() -> list:
     """``fields`` for a panel build without the card: its generic action form draws these (the old form, still usable)."""
     return [

@@ -1898,6 +1898,7 @@ async def _broadcast_action_form_panel(
     turn_key: Optional[str] = None,
     owner_user_id: Optional[str] = None,
     fields: Optional[list] = None,
+    persisted_data: Optional[dict] = None,
 ) -> None:
     """Broadcast a panel_show_action_form event so the touch overlay opens.
 
@@ -1948,7 +1949,8 @@ async def _broadcast_action_form_panel(
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="panel_show_action_form",
-                payload=form_action["payload"],
+                # the new-event card persists its id and shape only (``persisted_data``): no forget path reaches ui_actions
+                payload=form_action["payload"] if persisted_data is None else {**form_action["payload"], "data": persisted_data},
                 requested_by="voice",
                 idempotency_key=f"voice_action_form_{panel_id}_{delivery_key}",
             )
@@ -5546,7 +5548,12 @@ async def voice_command(
                                 turn_key=_turn_key,
                                 owner_user_id=effective_user,
                                 fields=_pec.old_panel_fields(),
+                                persisted_data=_pec.persisted_card(_card_data),
                             )
+                            if not _pec.still_current(panel_id, _card_id, _card_gen):
+                                # cancelled, closed or replaced while it was being pushed: the line about it is not said
+                                reply_text = _pec.CARD_SUPERSEDED_LINE
+                                _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         else:
                             # A newer card, a cancel or a close arrived while the line was being made: this card is NOT
                             # re-registered and NOT pushed, and the line about it is not said.

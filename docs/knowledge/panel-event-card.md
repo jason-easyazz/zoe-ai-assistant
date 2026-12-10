@@ -56,6 +56,18 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
 
 ## Rails
 
+- The card's WORDS are never persisted: the open push goes live over the panel's socket with the fields, but the copy the
+  broadcast helper stores (`ui_actions` and `ui_action_ledger`, which no forget path reaches; see `forget_reach.py`) is the
+  card's id and shape only (`persisted_card`). A page that got the card by id only (the poll fallback) fetches its fields
+  with `GET /api/ui/panel/form/card?panel_id=&form_id=` (`require_member_or_panel`; the panel showing it, or a member the
+  owner rule allows; fields only while the card is open; after a forget the card is `gone`). Spoken edits, the error status
+  and the saved/undone pushes are socket-only and carry no stored copy.
+- With the card open (or being saved, or just saved) a close MUST name the card: an id-less close gets 409 and clears
+  nothing. Flag off, or another kind of form: main's close, unchanged.
+- A Confirm that got no answer (the network, a 5xx) never says "nothing was added": the card says it is checking and asks
+  the same read for THIS card's state (`open | saving | saved | gone`), then shows the truthful result; only a definite answer
+  (a 4xx refusal, or `gone`) says nothing was added.
+
 - ONE mechanism against "an async step acting on state that changed while it awaited": the panel's form generation
   (`panel_form_state.generation`), bumped by every change of WHICH form is open (register, cancel, close, save, expiry, a
   forget; re-registering the same live card does not bump it). Every async step on a card takes it before its first await

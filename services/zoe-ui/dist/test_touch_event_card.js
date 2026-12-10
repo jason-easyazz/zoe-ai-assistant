@@ -131,6 +131,7 @@ function panel(server) {
         if (url.endsWith('/form/confirm')) return { status: 'ok', saved: true, already: false, result: 'Added', undo_ms: 8000 };
         return { status: 'ok' };
     });
+    box.apiGet = (url) => { box.sent.push(['GET', url]); return Promise.resolve().then(() => answer('GET', url)); };
     box.apiJson = (method, url, body) => { box.sent.push([method, url, body === undefined ? undefined : JSON.parse(JSON.stringify(body))]); return Promise.resolve().then(() => answer(method, url, body)); };
     vm.createContext(box);
     vm.runInContext(block[0], box);
@@ -368,6 +369,31 @@ async function check(name, fn) {
         assert(b.toasts.some((t) => /already adding/.test(t)), JSON.stringify(b.toasts));
     });
 
+    await check('a Confirm with no server answer says the outcome is unknown, then asks the server about THIS card', async () => {
+        for (const [state, expect] of [['saved', /Saved/], ['gone', /^Nothing was added\.$/], ['open', /wasn.t added yet/]]) {
+            const b = panel((m, url) => {
+                if (url.endsWith('/form/confirm')) throw new Error('Failed to fetch');
+                if (m === 'GET') return { status: 'ok', state };
+                return { status: 'ok' };
+            });
+            b.card.open(PAYLOAD());
+            tapOn(b, btnX(b, 'add')); await settle();
+            const get = b.sent.find((x) => x[0] === 'GET');
+            assert(get && /form_id=f1/.test(get[1]) && /panel_id=panel-test/.test(get[1]), JSON.stringify(b.sent));
+            assert(expect.test(b.modal.querySelector('.evcstat').textContent), state + ': ' + b.modal.querySelector('.evcstat').textContent);
+        }
+        const c = panel((m, url) => { if (url.endsWith('/form/confirm')) throw new Error('Failed to fetch'); return { status: 'ok', state: 'saving' }; });
+        c.card.open(PAYLOAD());
+        tapOn(c, btnX(c, 'add')); await settle();
+        assert(/checking/.test(c.modal.querySelector('.evcstat').textContent), 'must not claim an outcome while unknown');
+    });
+    await check('a card that arrives by id only (the persisted fallback) is fetched by id and drawn', async () => {
+        const b = panel((m, url) => (m === 'GET' ? { status: 'ok', state: 'open', data: Object.assign({}, PAYLOAD().data) } : { status: 'ok' }));
+        assert.strictEqual(b.card.open({ panel_id: 'panel-test', panel_type: 'calendar_event_card', data: { card: { form_id: 'f1' } } }), true);
+        await settle();
+        assert(b.sent.some((x) => x[0] === 'GET' && /form_id=f1/.test(x[1])));
+        assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Quiz night');
+    });
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
         assert(css.length >= 4, 'card control rules not found');

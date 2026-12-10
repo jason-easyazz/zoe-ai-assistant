@@ -5156,6 +5156,14 @@
   function evcStop(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);_evc=null;}
   function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderNewCard)return false;
     var d=(p&&p.data)||{},c=d.card||{};
+    if(!('title' in d)){
+      // The persisted fallback carries the card's id only (its words are never stored): fetch THIS card's fields by id.
+      if(!c.form_id)return false;
+      if(_evc&&_evc.fid===String(c.form_id)&&evcLive())return true;      // the live push already drew it
+      apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(p.panel_id||'')+'&form_id='+encodeURIComponent(c.form_id))
+        .then(function(r){if(r&&r.state==='open'&&r.data)evcOpen({panel_id:p.panel_id,panel_type:p.panel_type,data:r.data});})
+        .catch(function(){});
+      return true;}
     if(_evc)evcStop();
     if(evdLive())evdClose();
     _evc={pid:p.panel_id||'',fid:String(c.form_id||''),draft:evcDraft(d),def:(c.defaulted||[]).slice(),
@@ -5202,8 +5210,25 @@
         else if(r&&r.adding){return;}      // its save is running: the saved push follows
         else if(r&&r.gone){e.st='error';e.line='This card has closed. Nothing was added.';evcRender();}
         else{e.st='error';e.line=(r&&r.result)||'';evcRender();}})
-      .catch(function(err){if(_evc!==e)return;e.st='error';
-        e.line=/auth/.test(String(err&&err.message))?'Sign in on the panel to save this.':'Couldn’t save it. Nothing was added.';evcRender();});}
+      .catch(function(err){if(_evc!==e)return;var msg=String(err&&err.message);
+        if(/auth/.test(msg)){e.st='error';e.line='Sign in on the panel to save this.';evcRender();return;}
+        if(/http 4/.test(msg)){e.st='error';e.line='This card has closed. Nothing was added.';evcRender();return;}
+        // No definite answer (the network, a 5xx): the server may have written it. Never say "nothing was added" until it says so.
+        e.st='saving';e.line='I couldn’t confirm that went through; checking…';evcRender();evcCheck(e,0);});}
+  // What became of THIS card's Confirm, from the server (open | saving | saved | gone): the truthful result, never a guess.
+  var EVC_CHECK_TRIES=5;
+  function evcCheck(e,n){
+    apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(e.pid)+'&form_id='+encodeURIComponent(e.fid)).then(function(r){
+      if(_evc!==e)return;var st=r&&r.state;
+      if(st==='saved'){evcSaved(e.undo);return;}
+      if(st==='saving'&&n+1<EVC_CHECK_TRIES){setTimeout(function(){evcCheck(e,n+1);},1500);return;}
+      e.st='error';
+      e.line=st==='open'?'It wasn’t added yet. Tap Add to calendar to try again.':st==='gone'?'Nothing was added.':
+        'I couldn’t check whether it was added. Look at your calendar before adding it again.';
+      evcRender();})
+    .catch(function(){if(_evc!==e)return;
+      if(n+1<EVC_CHECK_TRIES){setTimeout(function(){evcCheck(e,n+1);},1500);return;}
+      e.st='error';e.line='I couldn’t check whether it was added. Look at your calendar before adding it again.';evcRender();});}
   function evcSaved(undoMs){var e=_evc;if(!e)return;e.st='saved';e.line='';evcRender();
     setTimeout(function(){if(_evc!==e)return;evcStop();evcFade(function(){if(!_evc)estClose();if(undoMs>0)evcShowStrip('added',undoMs,e.pid,e.fid);});},EVC_SAVED_MS);}
   function evcHideStrip(){if(_evcStrip){if(_evcStrip.t)clearTimeout(_evcStrip.t);if(_evcStrip.el&&_evcStrip.el.parentNode)_evcStrip.el.parentNode.removeChild(_evcStrip.el);_evcStrip=null;}}
@@ -6130,7 +6155,7 @@
     }).catch(function(){});}catch(e){}
 })();
 </script>
-<script src="/js/touch-event-detail.js?v=ed-5"></script>
+<script src="/js/touch-event-detail.js?v=ed-6"></script>
 <script src="/js/touch-voice-session.js?v=vs-7"></script>
 <script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>

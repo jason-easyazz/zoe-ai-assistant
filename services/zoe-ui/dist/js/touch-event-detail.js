@@ -580,7 +580,7 @@
   }
   function newCardStatus(o) {
     o = o || {};
-    if (o.status === 'saving') return 'Saving…';
+    if (o.status === 'saving') return o.statusLine || 'Saving…';
     if (o.status === 'saved') return 'Saved';
     if (o.status === 'error') return o.statusLine || 'Couldn’t save it. Nothing was added.';
     return o.statusLine || 'Not saved yet';
