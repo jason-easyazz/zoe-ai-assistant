@@ -62,6 +62,14 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   with `GET /api/ui/panel/form/card?panel_id=&form_id=` (`require_member_or_panel`; the panel showing it, or a member the
   owner rule allows; fields only while the card is open; after a forget the card is `gone`). Spoken edits, the error status
   and the saved/undone pushes are socket-only and carry no stored copy.
+- `POST /panel/form/open` (the page re-registering a form) never changes a card: with the flag on it refuses anything while a
+  card on the panel is being saved (409); a card-type open is accepted only as a no-op for the card that is open (same id,
+  owner rule), never with new content; another form replacing an open card needs the owner rule and starts a NEW form (the
+  card's id and owner never carry over; the generation moves).
+- A failure after the write is still a save (this turn's write receipt is read either way), and a receipt whose row is not
+  there (a rolled-back commit) is not "added" (checked by id).
+- The re-registration that pushes the card uses what the card holds NOW, so a spoken edit made during the read-back is kept.
+- The form generation is kept only with the flag on and only for panels that have shown a card.
 - With the card open (or being saved, or just saved) a close MUST name the card: an id-less close gets 409 and clears
   nothing. Flag off, or another kind of form: main's close, unchanged.
 - A Confirm that got no answer (the network, a 5xx) never says "nothing was added": the card says it is checking and asks

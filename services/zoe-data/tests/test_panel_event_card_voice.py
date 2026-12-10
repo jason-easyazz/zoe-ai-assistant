@@ -315,3 +315,24 @@ def test_a_failed_spoken_undo_says_so(card_world, monkeypatch):
     monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _fails)
     pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "form_id": "f-9", "until": 1e18}
     assert asyncio.run(_turn("undo that"))["reply"] == pec.NOT_UNDONE_LINE
+
+
+def test_a_spoken_edit_made_during_the_read_back_is_kept(card_world, monkeypatch):
+    """Round 11 item 6: the open push used to re-register the ORIGINAL card data after the line was made, wiping an edit said
+    meanwhile. Red control: the push re-registering the original data."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    real = voice_tts.synthesize
+    done = {}
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").endswith("Shall I add it?") and not done:
+            done["x"] = True
+            panel_form_state.get_active_form(PANEL)["slots"]["title"] = "Kwiz night"      # the edit, mid read-back
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Kwiz night"
+    assert card_world.pushed[-1]["data"]["title"] == "Kwiz night"

@@ -345,6 +345,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
     uid = str(user_id or e.get("owner_user_id") or "").strip()
     slots = _slots_for_save(e, overrides)
     line, event_id = "", ""
+    started = None
     _INFLIGHT[fid] = {"panel_id": panel_id, "owner_user_id": e.get("owner_user_id")}      # from here it cannot be cancelled
     try:
         import write_receipts
@@ -363,16 +364,24 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
             line = await execute_intent(_SynthIntent(name="calendar_create", slots=slots), uid) or ""
         finally:
             write_receipts._CURRENT_TURN.set(was_turn)
-        made = [r for r in write_receipts.since(uid, started, ("calendar",), turn=started.turn)
-                if r.turn == started.turn and r.source == "create_event_record"]
-        if len(made) == 1:      # exactly the one row this save wrote; anything else and Undo is not offered
-            event_id = made[0].row_id
-        saved = bool(made)
     except Exception as exc:  # noqa: BLE001
         logger.warning("event card save failed: %s via=%s", type(exc).__name__, via)
-        saved = False
     finally:
         _INFLIGHT.pop(fid, None)
+    made = []
+    if started is not None:
+        # What THIS save's turn wrote - read whether or not the executor returned (a failure after the write is a save).
+        import write_receipts
+
+        made = [r for r in write_receipts.since(uid, started, ("calendar",), turn=started.turn)
+                if r.turn == started.turn and r.source == "create_event_record"]
+    if len(made) == 1:      # exactly the one row this save wrote; anything else and Undo is not offered
+        event_id = made[0].row_id
+    saved = bool(made)
+    if saved and event_id and not await _row_exists(event_id):
+        # The receipt is recorded before the calendar's commit: a row that is not there was not added (rolled back).
+        logger.warning("event card: the written row is not there after the save")
+        saved, event_id = False, ""
     if not saved:
         # Nothing was written (a bare title, the kernel said no, the store failed). The card comes back ONLY if nothing has
         # changed which form is open since the take (no cancel, no newer card, no forget);
@@ -534,6 +543,16 @@ def _db_ctx():
     from database import get_db_ctx
 
     return get_db_ctx()
+
+
+async def _row_exists(event_id: str) -> bool:
+    """Is the row there (not deleted)? Only a definite "no" counts: a store that cannot be asked keeps the executor's word."""
+    try:
+        async with _db_ctx() as db:
+            return bool(await db.fetchrow("SELECT id FROM events WHERE id = $1 AND deleted = 0", event_id))
+    except Exception as exc:  # noqa: BLE001
+        logger.info("event card: row check unavailable (%s)", type(exc).__name__)
+        return True
 
 
 async def _delete_by_id(event_id: str, owner_user_id: str) -> bool:

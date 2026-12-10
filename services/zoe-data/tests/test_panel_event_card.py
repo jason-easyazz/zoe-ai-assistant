@@ -119,6 +119,11 @@ def world(monkeypatch):
     monkeypatch.setattr(panel_form_state, "_ACTIVE_FORMS", {})
     monkeypatch.setattr(pec, "_RECENT", {})
     monkeypatch.setattr(pec, "_INFLIGHT", {})
+
+    async def _row_there(event_id):
+        return True
+
+    monkeypatch.setattr(pec, "_row_exists", _row_there, raising=False)
     monkeypatch.setenv(pec.ENV, "1")
     write_receipts.reset()
     sent: list = []
@@ -925,3 +930,84 @@ def test_a_close_without_the_card_id_never_clears_a_card(world):
     panel_form_state.set_active_form("panel-three", "calendar_event", {"title": "x"}, owner_user_id=OWNER)
     asyncio.run(ui.close_action_form(_Req({"panel_id": "panel-three"}), user={"user_id": "guest", "role": "guest"}, db=None))
     assert panel_form_state.get_active_form("panel-three") is None
+
+
+# ── round 11 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_form_open_cannot_swap_an_open_cards_content_or_replace_it_while_saving(world, monkeypatch):
+    """Item 1: POST /panel/form/open used to re-register the open card with new slots (keeping the member owner and id), or
+    replace it with an old form while its save ran. Red control: the open route's card guard removed."""
+    from fastapi import HTTPException
+
+    import intent_router
+    import routers.ui_actions as ui
+
+    fid = _open(title="Quiz night")
+    swap = {"panel_id": PANEL, "panel_type": pec.PANEL_TYPE, "data": {"title": "Guest words", "card": {"form_id": fid}}}
+    with pytest.raises(HTTPException) as e:                          # a guest: the owner rule
+        asyncio.run(ui.open_action_form(_Req(swap), user={"user_id": "guest", "role": "guest"}, db=None))
+    assert e.value.status_code == 403
+    asyncio.run(ui.open_action_form(_Req(swap), user={"user_id": OWNER}, db=None))      # same card: a no-op, never new content
+    assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Quiz night"
+    with pytest.raises(HTTPException) as e:                          # a card-type open naming another id: refused
+        asyncio.run(ui.open_action_form(_Req({**swap, "data": {"card": {"form_id": "f-forged"}}}), user={"user_id": OWNER}, db=None))
+    assert e.value.status_code == 409
+    seen: list = []
+
+    async def _execute_intent(intent, user_id):
+        try:
+            await ui.open_action_form(_Req({"panel_id": PANEL, "panel_type": "calendar_event", "data": {"title": "x"}}),
+                                      user={"user_id": OWNER}, db=None)
+        except HTTPException as ex:
+            seen.append(ex.status_code)
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
+        return "Added."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert seen == [409] and out.saved and panel_form_state.get_active_form(PANEL) is None
+    # a member replacing an open card with another form: a NEW form, new owner, the generation moves
+    fid2 = _open()
+    g = panel_form_state.generation(PANEL)
+    asyncio.run(ui.open_action_form(_Req({"panel_id": PANEL, "panel_type": "calendar_event", "data": {"title": "y"}}),
+                                    user={"user_id": "member-other"}, db=None))
+    e2 = panel_form_state.get_active_form(PANEL)
+    assert e2["panel_type"] == "calendar_event" and "form_id" not in e2 and e2["owner_user_id"] == "member-other"
+    assert panel_form_state.generation(PANEL) != g and not pec.still_current(PANEL, fid2, g)
+
+
+def test_flag_off_form_state_keeps_no_generation(world, monkeypatch):
+    """Item 5: with the flag off, set/clear of any form keeps no new state. Red control: the flag gate removed."""
+    monkeypatch.delenv(pec.ENV, raising=False)
+    monkeypatch.setattr(panel_form_state, "_GEN", {})
+    for i in range(5):
+        panel_form_state.set_active_form(f"panel-{i}", "calendar_event", {"title": "x"}, owner_user_id=OWNER)
+        panel_form_state.clear_active_form(f"panel-{i}")
+    assert panel_form_state._GEN == {}
+
+
+def test_a_failure_after_the_write_is_still_a_save(world, monkeypatch):
+    """Item 2: the executor wrote the row, then raised before returning. The card is NOT restored (a second Confirm would add
+    it twice): it counts as saved, with its id. Red control: the exception handler not reading this turn's receipt."""
+    import intent_router
+
+    fid = _open()
+
+    async def _execute_intent(intent, user_id):
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
+        raise RuntimeError("after the write")
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert out.saved and out.event_id == "ev-1" and panel_form_state.get_active_form(PANEL) is None
+
+
+def test_a_receipt_whose_row_is_not_there_is_not_added(world, monkeypatch):
+    """Item 4: the receipt is recorded before the calendar's commit; a rolled-back row must not be called added. Red control:
+    the by-id existence check removed."""
+    async def _missing(event_id):
+        return False
+
+    monkeypatch.setattr(pec, "_row_exists", _missing)
+    fid = _open()
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert not out.saved and pec.recent(PANEL) is None

@@ -29,8 +29,27 @@ def generation(panel_id: Optional[str]) -> int:
     return _GEN.get(panel_id or "", 0)
 
 
-def _bump(panel_id: Optional[str]) -> None:
-    _GEN[panel_id or ""] = _GEN.get(panel_id or "", 0) + 1
+def _card_flag() -> bool:
+    try:
+        from typed_env import env_bool
+
+        return env_bool("ZOE_PANEL_EVENT_CARD", False)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _bump(panel_id: Optional[str], *, card: bool = True) -> None:
+    """Move the panel's generation - only with ZOE_PANEL_EVENT_CARD on (off: main, no state kept), and only for a panel that
+    has shown a new-event card (``card``: the change involves one, or the panel already has an entry). ``_GEN`` is therefore
+    bounded by the panels that ever showed a card; an entry is never dropped, so a captured generation can never be reused."""
+    pid = panel_id or ""
+    if not _card_flag() or not (card or pid in _GEN):
+        return
+    _GEN[pid] = _GEN.get(pid, 0) + 1
+
+
+def _is_card(entry: Optional[dict]) -> bool:
+    return bool(entry) and entry.get("panel_type") == "calendar_event_card"
 
 
 def set_active_form(
@@ -73,7 +92,7 @@ def set_active_form(
             and new_id == prev.get("form_id")):
         entry["form_id"] = prev.get("form_id")
     else:
-        _bump(panel_id)
+        _bump(panel_id, card=_is_card(prev) or panel_type == "calendar_event_card")
     _ACTIVE_FORMS[panel_id] = entry
 
 
@@ -84,7 +103,7 @@ def get_active_form(panel_id: str) -> Optional[dict]:
         return None
     if time.monotonic() > entry["expire_at"]:
         del _ACTIVE_FORMS[panel_id]
-        _bump(panel_id)
+        _bump(panel_id, card=_is_card(entry))
         return None
     return entry
 
@@ -133,8 +152,7 @@ def caller_may_act(owner_user_id: Optional[str], caller_user_id: Optional[str]) 
 
 def clear_active_form(panel_id: str) -> None:
     """Remove the active form state for a panel (on confirm or cancel)."""
-    _ACTIVE_FORMS.pop(panel_id, None)
-    _bump(panel_id)
+    _bump(panel_id, card=_is_card(_ACTIVE_FORMS.pop(panel_id, None)))
 
 
 def is_form_active(panel_id: str) -> bool:

@@ -5540,6 +5540,8 @@ async def voice_command(
                         _card_id = _card_data["card"]["form_id"]
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         if _pec.still_current(panel_id, _card_id, _card_gen):
+                            # what the card holds NOW: a spoken edit made while the line was being said is kept
+                            _card_data = _pec.card_content(panel_id, _card_id) or _card_data
                             await _broadcast_action_form_panel(
                                 panel_id=panel_id,
                                 panel_type=_pec.PANEL_TYPE,

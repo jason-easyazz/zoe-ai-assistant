@@ -5136,7 +5136,7 @@
   // (POST /api/ui/panel/form/card) so a spoken yes saves what is on screen. It waits for a tap on "Add to calendar" or a
   // spoken yes: nothing adds it by itself.
   var EVC_SAVED_MS=900,EVC_IDLE_MS=600000,EVC_FADE_MS=200;
-  var _evc=null,_evcStrip=null;
+  var _evc=null,_evcStrip=null,_evcSeq=0;      // _evcSeq: moves on every card open and close
   function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
   function evcDraft(d){d=d||{};return {title:String(d.title||''),date:String(d.date||''),time:String(d.time||''),duration:String(d.duration||''),
     category:String(d.category||'general'),location:String(d.location||''),notes:String(d.notes||''),recurring:String(d.recurring||'')};}
@@ -5153,18 +5153,21 @@
     if(e.flash){var r=m.querySelector('.evcrow[data-row="'+e.flash+'"]');if(r)r.classList.add('chg');e.flash='';}
     evcPaint();}
   function evcIdle(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);e.idle=setTimeout(function(){if(_evc===e)evcCancel();},EVC_IDLE_MS);}
-  function evcStop(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);_evc=null;}
+  function evcStop(){_evcSeq++;var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);_evc=null;}
   function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderNewCard)return false;
     var d=(p&&p.data)||{},c=d.card||{};
     if(!('title' in d)){
       // The persisted fallback carries the card's id only (its words are never stored): fetch THIS card's fields by id.
       if(!c.form_id)return false;
       if(_evc&&_evc.fid===String(c.form_id)&&evcLive())return true;      // the live push already drew it
-      apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(p.panel_id||'')+'&form_id='+encodeURIComponent(c.form_id))
-        .then(function(r){if(r&&r.state==='open'&&r.data)evcOpen({panel_id:p.panel_id,panel_type:p.panel_type,data:r.data});})
+      var want=String(c.form_id),seq=_evcSeq;      // painted ONLY if nothing opened or closed a card since the request was sent
+      apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(p.panel_id||'')+'&form_id='+encodeURIComponent(want))
+        .then(function(r){if(seq!==_evcSeq)return;
+          if(r&&r.state==='open'&&r.data&&String((r.data.card||{}).form_id||'')===want)evcOpen({panel_id:p.panel_id,panel_type:p.panel_type,data:r.data});})
         .catch(function(){});
       return true;}
     if(_evc)evcStop();
+    _evcSeq++;
     if(evdLive())evdClose();
     _evc={pid:p.panel_id||'',fid:String(c.form_id||''),draft:evcDraft(d),def:(c.defaulted||[]).slice(),
       undo:+c.undo_ms||8000,editor:null,st:'idle',line:'',q:{},busy:false,pf:null};
@@ -5268,7 +5271,7 @@
     e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;
     if(e.st==='error'){e.st='idle';e.line='';}
     evcRender();evcIdle();return true;}
-  function evcServerClose(p){p=p||{};
+  function evcServerClose(p){p=p||{};if(!p.undone&&(!_evc||!p.form_id||p.form_id===_evc.fid))_evcSeq++;
     if(p.undone){if(_evcStrip)evcShowStrip('undone',1800);return true;}
     var e=_evc;if(!e)return false;
     if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;

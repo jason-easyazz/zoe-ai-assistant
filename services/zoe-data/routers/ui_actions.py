@@ -640,6 +640,31 @@ async def open_action_form(
     data = body.get("data") or {}
 
     if panel_id and panel_type:
+        import panel_event_card as _pec
+
+        if _pec.enabled():
+            # The new-event card is the SERVER's (opened by a voice turn): this route never swaps its content, never keeps
+            # its id or owner for new content, and never replaces anything while a card on this panel is being saved.
+            from panel_form_state import clear_active_form, get_active_form
+
+            if _pec.inflight_on(panel_id):
+                raise HTTPException(status_code=409, detail="A card on this panel is being saved")
+            _cur = get_active_form(panel_id)
+            _cur_card = _cur is not None and _cur.get("panel_type") == _pec.PANEL_TYPE
+            _claimed = str(((data or {}).get("card") or {}).get("form_id") or "") if isinstance(data, dict) else ""
+            if panel_type == _pec.PANEL_TYPE:
+                # Only the panel's own re-registration of the card that is open (same id) is accepted, as a no-op.
+                if not _cur_card or _claimed != _cur.get("form_id"):
+                    raise HTTPException(status_code=409, detail="That is not the open card")
+                if not _pec.speaker_may_act(_cur, user.get("user_id")):
+                    raise HTTPException(status_code=403, detail="Sign in on the panel to change this")
+                logger.info("panel/form/open panel=%s type=%s (the open card, unchanged)", panel_id, panel_type)
+                return {"status": "ok", "panel_id": panel_id, "panel_type": panel_type}
+            if _cur_card:
+                if not _pec.speaker_may_act(_cur, user.get("user_id")):
+                    raise HTTPException(status_code=403, detail="Sign in on the panel to change this")
+                clear_active_form(panel_id)      # a NEW form: nothing of the card (id, owner) carries over; the generation moves
+
         try:
             from panel_form_state import set_active_form
             from panel_form_state import adopt_owner

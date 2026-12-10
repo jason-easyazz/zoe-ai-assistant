@@ -394,6 +394,16 @@ async function check(name, fn) {
         assert(b.sent.some((x) => x[0] === 'GET' && /form_id=f1/.test(x[1])));
         assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Quiz night');
     });
+    await check('a late content fetch never repaints a card that was closed (e.g. by a forget) while it was in flight', async () => {
+        let release;
+        const b = panel((m, url) => (m === 'GET' ? new Promise((r) => { release = () => r({ status: 'ok', state: 'open',
+            data: Object.assign({}, PAYLOAD().data) }); }) : { status: 'ok' }));
+        b.card.open({ panel_id: 'panel-test', panel_type: 'calendar_event_card', data: { card: { form_id: 'f1' } } });
+        await settle();
+        b.card.close({ form_id: 'f1' });                          // the forget's close push lands first
+        release(); await settle();
+        assert(!b.modal.querySelector('.evcard'), 'the forgotten card was drawn');
+    });
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
         assert(css.length >= 4, 'card control rules not found');
