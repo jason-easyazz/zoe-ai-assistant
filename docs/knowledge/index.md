@@ -218,3 +218,4 @@ This is **knowledge / records** (descriptive facts), not a DOX contract. See the
 - [Outcome edges test plan](outcome-edges-test-plan.md) — test plan and switch-on order (QA round 6a)
 - [Panel home: time, temp and the sun](panel-home-time-temp-sun.md) — time and temperature on the edges, the big sun/moon crossing the whole panel
 - [Doc-truth checks](doc-truth-checks.md) — what the two documentation checks enforce (flag claims in living docs; every folder index lists its files), how to fix a failure, and what they cannot catch
+- [Zoe+ rules](zoe-plus-rules.md) — rules for using a household's own cloud AI (Claude or ChatGPT): local first, ask before each hand-off, device facts only, secrets stay on the box, the cloud plans and Zoe acts; decided 2026-12-11, nothing built yet
