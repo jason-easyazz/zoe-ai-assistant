@@ -405,18 +405,17 @@ async def _save_taken(panel_id, e: dict, gen: int, taken_at: float, user_id, ove
                 if r.turn == started.turn and r.source == "create_event_record"]
     if len(made) == 1:      # exactly the one row this save wrote; anything else and Undo is not offered
         event_id = made[0].row_id
-    if _erased_since(uid, e.get("owner_user_id"), erase_gen, taken_at):
-        # A forget / member delete landed while the write was awaited: what was written is removed by its id, nothing is kept,
-        # no Undo is offered and nothing about the event is said or shown.
-        for r in made:
-            await _delete_by_id(r.row_id, uid)
-        logger.info("event card: forgotten during its save; written=%s", len(made))
-        return SaveResult(saved=False, line="", forgotten=True)
     saved = bool(made)
     if saved and event_id and not await _row_exists(event_id):
         # The receipt is recorded before the calendar's commit: a row that is not there was not added (rolled back).
         logger.warning("event card: the written row is not there after the save")
         saved, event_id = False, ""
+    # The erase check is the LAST step after the last await before anything is recorded or announced: a forget / member delete that
+    # landed at any point of the save (the write OR the row check) wins. What was written is HARD-deleted through the calendar's
+    # eraser, nothing is kept, no Undo is offered and nothing about the event is said or shown.
+    if _erased_since(uid, e.get("owner_user_id"), erase_gen, taken_at):
+        await _erase_written(uid, made)
+        return SaveResult(saved=False, line="", forgotten=True)
     if not saved:
         # Nothing was written (a bare title, the kernel said no, the store failed). The card comes back ONLY if nothing has
         # changed which form is open since the take (no cancel, no newer card, no forget); otherwise it stays gone. The panel is
@@ -432,7 +431,7 @@ async def _save_taken(panel_id, e: dict, gen: int, taken_at: float, user_id, ove
         await _broadcast(panel_id, "panel_update_field", {"field": "_status", "value": "error", "line": line, "form_id": fid}, "err")
         logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
         return SaveResult(saved=False, line=line)
-    if event_id:
+    if event_id:      # no await between the erase check above and this record
         _sweep()
         _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "form_id": fid,
                              "until": time.monotonic() + UNDO_WINDOW_S + _UNDO_GRACE_S}
@@ -576,6 +575,21 @@ def _db_ctx():
     from database import get_db_ctx
 
     return get_db_ctx()
+
+
+async def _erase_written(uid: str, made: list) -> None:
+    """Hard-delete every row this save wrote (``calendar_forget.erase_event``, the erase path, never the spoken soft delete). A
+    failed erase is logged loudly and is never reported as done."""
+    import calendar_forget
+
+    failed = 0
+    for r in made:
+        try:
+            await calendar_forget.erase_event(uid, r.row_id)
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            logger.error("event card: forgotten during its save; a written row was NOT erased (%s)", type(exc).__name__)
+    logger.info("event card: forgotten during its save; written=%s not_erased=%s", len(made), failed)
 
 
 async def _row_exists(event_id: str) -> bool:
@@ -934,5 +948,12 @@ UNDO_NOT_YOURS_LINE = "Only the person who added it can take it off."
 CARD_SUPERSEDED_LINE = "Okay, I've left that one."
 ALREADY_ADDING_LINE = "I'm already adding that one. Say undo to take it off."
 ALREADY_ADDED_LINE = "That one's already on your calendar. Say undo to take it off."
+GONE_LINE = "That one's gone now."
+
+
+def already_line(panel_id: Optional[str], form_id: Optional[str]) -> str:
+    """The true answer when a save was refused as already taken: still adding, already added, or gone."""
+    st = card_state(panel_id, form_id)
+    return ALREADY_ADDING_LINE if st == "saving" else ALREADY_ADDED_LINE if st == "saved" else GONE_LINE
 NOTHING_TO_CANCEL_LINE = "There's nothing to cancel."
 FORGOTTEN_LINE = "Okay, I've let that go."

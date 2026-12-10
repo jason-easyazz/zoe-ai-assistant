@@ -404,6 +404,14 @@ async function check(name, fn) {
         release(); await settle();
         assert(!b.modal.querySelector('.evcard'), 'the forgotten card was drawn');
     });
+    await check('a late spoken edit for a card that was closed never paints anything', async () => {
+        const b = panel();
+        b.card.open(PAYLOAD());
+        b.card.close({ form_id: 'f1' });
+        b.runTimers(500);
+        assert.strictEqual(b.card.update({ field: 'title', value: 'Forgotten words', form_id: 'f1' }), false);
+        assert(!b.modal.querySelector('.evcard') && !/Forgotten words/.test(b.modal.textContent));
+    });
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
         assert(css.length >= 4, 'card control rules not found');

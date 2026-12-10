@@ -35,9 +35,9 @@ def card_world(scene, monkeypatch):  # noqa: F811
     made: list = []
 
     async def _broadcast_form(panel_id, panel_type, data, title="", turn_key=None, owner_user_id=None, fields=None,
-                              persisted_data=None):
+                              pushed_data=None):
         panel_form_state.set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)
-        pushed.append({"panel_type": panel_type, "data": data, "title": title, "fields": fields, "persisted": persisted_data})
+        pushed.append({"panel_type": panel_type, "data": data, "title": title, "fields": fields, "pushed": pushed_data})
 
     class _B:
         async def broadcast(self, channel, event, data):
@@ -97,7 +97,7 @@ def test_flag_on_pushes_the_card_and_asks(card_world, monkeypatch):
     assert card_world.pushed[0]["fields"]                      # what an old panel build draws instead
     assert out["reply"].endswith("Shall I add it?") and "added" not in out["reply"].lower()
     assert panel_form_state.get_active_form(PANEL)["form_id"] == card["form_id"]
-    assert card_world.pushed[0]["persisted"] == {"card": card}       # the stored copy is the id and shape only, no words
+    assert card_world.pushed[0]["pushed"] == {"card": card}          # what is pushed or stored: the id and shape only, no words
 
 
 def test_spelling_fix_spoken_to_the_open_card(card_world, monkeypatch):

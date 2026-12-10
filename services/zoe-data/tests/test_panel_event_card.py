@@ -856,7 +856,7 @@ def test_one_save_per_card(world):
 def test_the_card_open_never_persists_event_text(world, monkeypatch):
     """Blocker 1: the card's open push goes through the broadcast helper, which persists its payload in ``ui_actions`` and the
     ``ui_action_ledger`` - stores no forget path reaches. The persisted copy must carry the card id and shape only, never the
-    title / place / notes; the transient socket push may carry them. Red control: the helper persisting the full data."""
+    title / place / notes; nor does the socket push (round 13: the page always fetches by id). Red control: the helper pushing the full data."""
     import database
     import ui_orchestrator
     import routers.voice_tts as vt
@@ -891,11 +891,11 @@ def test_the_card_open_never_persists_event_text(world, monkeypatch):
     pec.register(PANEL, data, owner_user_id=OWNER)
     asyncio.run(vt._broadcast_action_form_panel(panel_id=PANEL, panel_type=pec.PANEL_TYPE, data=data, title="New event",
                                                 turn_key="k1", owner_user_id=OWNER, fields=pec.old_panel_fields(),
-                                                persisted_data=pec.persisted_card(data)))
-    blob = repr(persisted)
-    assert persisted and not any(w in blob for w in ("Zorbleton", "Quuxhall", "flarp")), blob
-    assert persisted[0]["data"]["card"]["form_id"] == data["card"]["form_id"]
-    assert pushed and "Zorbleton" in repr(pushed)                    # the live push still shows it on the panel
+                                                pushed_data=pec.persisted_card(data)))
+    blob = repr(persisted) + repr(pushed)
+    assert persisted and pushed and not any(w in blob for w in ("Zorbleton", "Quuxhall", "flarp")), blob
+    assert persisted[0]["data"]["card"]["form_id"] == data["card"]["form_id"] == pushed[0]["data"]["card"]["form_id"]
+    assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Zorbleton recital"     # the server holds the words
 
 
 def test_the_card_content_read_and_state_read(world):
@@ -1030,7 +1030,15 @@ def test_a_forget_during_a_successful_write_leaves_no_row_and_says_nothing(world
     import forget_redact
     import intent_router
 
-    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+    import calendar_forget
+
+    deleted: list = []
+
+    async def _erase(user_id, event_id):
+        deleted.append((event_id, user_id))
+        return 1
+
+    monkeypatch.setattr(calendar_forget, "erase_event", _erase)          # the hard erase (round 13), never the soft delete
     fid = _open()
 
     async def _execute_intent(intent, user_id):
@@ -1115,3 +1123,150 @@ def test_an_old_type_confirm_never_writes_for_a_card(world, monkeypatch):
         with pytest.raises(HTTPException) as e:
             asyncio.run(ui.confirm_action_form(_Req(body), user={"user_id": OWNER}, db=None))
         assert e.value.status_code == 409 and len(world.made) == n
+
+
+# ── round 13 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _sqlite_world(monkeypatch, tmp_path):
+    """The REAL migrated events schema behind the pooled / raw / compat handles."""
+    import sqlite3
+
+    import calendar_scenarios as cs
+    import database
+    import db_compat
+    import intent_router
+
+    path = str(tmp_path / "z.db")
+    cs._migrate(Path(__file__).resolve().parents[1], path)
+    con = sqlite3.connect(path, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    con.create_function("NOW", 0, lambda: "now")
+    con.executescript(cs.SEED)
+    con.commit()
+    log: list = []
+
+    class _Tx(cs._Pooled):
+        def transaction(self):
+            @asynccontextmanager
+            async def tx():
+                yield
+                con.commit()
+            return tx()
+
+    pooled, raw = _Tx(con, log), cs._Raw(con, log)
+
+    @asynccontextmanager
+    async def _pooled():
+        yield pooled
+
+    @asynccontextmanager
+    async def _raw():
+        yield raw
+
+    async def _quiet(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(database, "get_db_ctx", _pooled)
+    monkeypatch.setattr(db_compat, "get_compat_db", _pooled)
+    monkeypatch.setattr(pec, "_db_ctx", _raw)
+    monkeypatch.setattr(intent_router, "_notify_ui_channel", _quiet)
+    return con, cs
+
+
+def test_a_forget_during_the_write_hard_deletes_the_row(world, monkeypatch, tmp_path):
+    """Round 13 item 1: the cleanup goes through the calendar's ERASER (a hard delete), never the spoken soft delete; the row is
+    physically gone. Red control: the soft delete (``_delete_by_id``) used instead."""
+    import forget_redact
+    import intent_router
+
+    con, cs = _sqlite_world(monkeypatch, tmp_path)
+    real = intent_router._execute_calendar_create_direct
+
+    async def _create(intent, user_id):
+        forget_redact.clear_calendar_memo(cs.ANN)              # the forget lands during the save ...
+        return await real(intent, user_id)                      # ... and the INSERT completes after it
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+    data = pec.build_card({"title": "Zorbleton night"}, "2099-06-16", "16:00", date_said=True, time_said=True)
+    pec.register(PANEL, data, owner_user_id=cs.ANN)
+    out = asyncio.run(pec.save_card(PANEL, form_id=data["card"]["form_id"], user_id=cs.ANN))
+    assert not out.saved and out.forgotten
+    assert con.execute("SELECT COUNT(*) FROM events WHERE title = 'Zorbleton night'").fetchone()[0] == 0
+
+
+def test_a_forget_during_the_row_check_is_honoured(world, monkeypatch):
+    """Round 13 item 1: the erase check is the LAST step before the record and the announcement; a forget landing during the
+    row-check await still wins. Red control: the erase check placed before the row check."""
+    import calendar_forget
+    import forget_redact
+
+    erased: list = []
+
+    async def _erase(user_id, event_id):
+        erased.append((user_id, event_id))
+        return 1
+
+    async def _check(event_id):
+        forget_redact.clear_calendar_memo(OWNER)
+        return True
+
+    monkeypatch.setattr(calendar_forget, "erase_event", _erase)
+    monkeypatch.setattr(pec, "_row_exists", _check)
+    fid = _open()
+    before = len(world.sent)
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert out.forgotten and erased == [(OWNER, "ev-1")] and pec.recent(PANEL) is None and world.sent[before:] == []
+
+
+def test_a_failed_erase_is_loud_and_never_a_success(world, monkeypatch, caplog):
+    import calendar_forget
+    import forget_redact
+    import intent_router
+
+    async def _erase(user_id, event_id):
+        raise ConnectionError("store down")
+
+    async def _execute_intent(intent, user_id):
+        forget_redact.clear_calendar_memo(OWNER)
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
+        return "Added."
+
+    monkeypatch.setattr(calendar_forget, "erase_event", _erase)
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    fid = _open()
+    with caplog.at_level("ERROR"):
+        out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert not out.saved and out.forgotten and any("NOT erased" in r.getMessage() for r in caplog.records)
+
+
+def test_an_id_less_calendar_confirm_on_a_card_panel_is_refused(world, monkeypatch):
+    """Round 13 item 2: after an accepted Cancel no card state is left, but a delayed calendar_event Confirm with no card id (or
+    another id) on a panel that has shown a card is refused. Red control: the rule removed."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    async def _noop(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(ui.broadcaster, "broadcast", _noop)
+    fid = _open()
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}, db=None))
+    assert pec.card_state(PANEL, fid) == "gone"
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.confirm_action_form(_Req({"panel_type": "calendar_event", "panel_id": PANEL, "data": {"title": "x"}}),
+                                           user={"user_id": OWNER}, db=None))
+    assert e.value.status_code == 409 and world.made == []
+
+
+def test_the_spoken_already_answer_is_the_true_state(world):
+    import panel_form_state
+
+    assert pec.already_line(PANEL, "f-never") == pec.GONE_LINE
+    pec._INFLIGHT["f-taken"] = {"panel_id": PANEL, "owner_user_id": OWNER}          # taken: no longer the open form, saving
+    assert pec.already_line(PANEL, "f-taken") == pec.ALREADY_ADDING_LINE
+    pec._INFLIGHT.pop("f-taken")
+    assert pec.already_line(PANEL, "f-taken") == pec.GONE_LINE
+    fid = _open()
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert panel_form_state.get_active_form(PANEL) is None
+    assert pec.already_line(PANEL, fid) == pec.ALREADY_ADDED_LINE

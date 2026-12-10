@@ -814,6 +814,13 @@ async def confirm_action_form(
                 (_claim and (_af is None or _claim != _af.get("form_id")))       # a card id that is not the open form's
                 or (panel_type == "calendar_event" and (_pec.inflight_on(panel_id) or _pec.recent(panel_id)))):
             raise HTTPException(status_code=409, detail="That is not the open card")
+        import panel_form_state as _pfs
+
+        if (panel_type == "calendar_event" and panel_id in _pfs._GEN
+                and not (_af is not None and _af.get("panel_type") == "calendar_event")):
+            # A panel that has shown a card: an old-type calendar Confirm is only for an OPEN old-type calendar form (those carry no
+            # id). With none open (a card cancelled, closed or saved), a delayed Confirm never reaches the old handler.
+            raise HTTPException(status_code=409, detail="That is not the open card")
         if _af is not None and _af.get("panel_type") == _pec.PANEL_TYPE:
             _claimed_id = str(body.get("form_id") or "").strip()
             if panel_type != _pec.PANEL_TYPE or _claimed_id != _af.get("form_id"):      # the card's id is REQUIRED

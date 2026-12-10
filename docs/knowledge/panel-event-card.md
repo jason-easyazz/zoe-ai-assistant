@@ -56,12 +56,14 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
 
 ## Rails
 
-- The card's WORDS are never persisted: the open push goes live over the panel's socket with the fields, but the copy the
-  broadcast helper stores (`ui_actions` and `ui_action_ledger`, which no forget path reaches; see `forget_reach.py`) is the
-  card's id and shape only (`persisted_card`). A page that got the card by id only (the poll fallback) fetches its fields
-  with `GET /api/ui/panel/form/card?panel_id=&form_id=` (`require_member_or_panel`; the panel showing it, or a member the
-  owner rule allows; fields only while the card is open; after a forget the card is `gone`). Spoken edits, the error status
-  and the saved/undone pushes are socket-only and carry no stored copy.
+- The card's WORDS are never pushed or persisted: the open push (over the panel's socket AND the copy the broadcast helper
+  stores in `ui_actions` / `ui_action_ledger`, which no forget path reaches; see `forget_reach.py`) carries the card's id and
+  shape only (`persisted_card`). The page always fetches the fields with `GET /api/ui/panel/form/card?panel_id=&form_id=`
+  (`require_member_or_panel`; the panel showing it, or a member the owner rule allows; fields only while the card is open;
+  after a forget the card is `gone`), and a fetch that returns after the card closed never paints. Spoken edits, the error
+  status and the saved/undone pushes are socket-only and carry no stored copy; an edit push for a card that is not the one
+  on screen is ignored, so a late one cannot repaint a closed (forgotten) card. A panel build without the card draws the old
+  form EMPTY from such a push.
 - `POST /panel/form/open` (the page re-registering a form) never changes a card: with the flag on it refuses anything while a
   card on the panel is being saved (409); a card-type open is accepted only as a no-op for the card that is open (same id,
   owner rule), never with new content; another form replacing an open card needs the owner rule and starts a NEW form (the
@@ -71,14 +73,21 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
 - The re-registration that pushes the card uses what the card holds NOW, so a spoken edit made during the read-back is kept.
 - The form generation is kept only with the flag on and only for panels that have shown a card.
 - A forget or member delete that lands while a save is awaited (the erase gate's generation, as the voice path's writers use
-  it, read before the write and re-checked after; plus the card's own forget stamp) removes what the save wrote by its receipt
-  id; nothing is recorded, no Undo is offered and nothing about the event is said or shown.
+  it, read before the write; plus the card's own forget stamp) is checked AFTER the save's last await (the row check),
+  immediately before the record and the saved push, with no await between. What the save wrote is HARD-deleted by its
+  receipt id through `calendar_forget.erase_event` (the calendar eraser, under the erase gate; never the spoken soft
+  delete); a failed erase is logged as an error and never reported as done. Nothing is recorded, no Undo is offered and
+  nothing about the event is said or shown.
 - A guest or panel caller may name only ITS OWN panel on every card route (confirm, close, touch, read, undo, open): the
   panel comes from its authenticated identity (`panel_principal.panel_of`), never from the request. A member is not bound.
 - The card reads as `saving` from the take until its outcome is recorded (the row check included), so a Cancel or a state
   read in that window gets the truth, and a retry cannot duplicate it.
 - With the flag on, a Confirm claiming the old calendar form is refused (409, nothing written) when it carries a card id that
-  is not the open form's, or while a card on that panel is saving or just saved.
+  is not the open form's, or while a card on that panel is saving or just saved. On a panel that has shown a card, an
+  old-type calendar Confirm is accepted only while an old-type calendar form is OPEN there (those carry no id): after a
+  cancelled, closed or saved card a delayed id-less Confirm gets 409.
+- A spoken yes the card's save refused as already taken answers with the card's true state: still adding, already added,
+  or gone.
 - With the card open (or being saved, or just saved) a close MUST name the card: an id-less close gets 409 and clears
   nothing. Flag off, or another kind of form: main's close, unchanged.
 - A Confirm that got no answer (the network, a 5xx) never says "nothing was added": the card says it is checking and asks

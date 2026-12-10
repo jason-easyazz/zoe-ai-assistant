@@ -1898,7 +1898,7 @@ async def _broadcast_action_form_panel(
     turn_key: Optional[str] = None,
     owner_user_id: Optional[str] = None,
     fields: Optional[list] = None,
-    persisted_data: Optional[dict] = None,
+    pushed_data: Optional[dict] = None,
 ) -> None:
     """Broadcast a panel_show_action_form event so the touch overlay opens.
 
@@ -1907,6 +1907,8 @@ async def _broadcast_action_form_panel(
     owner_user_id: the member the form is presented for. Bound server-side so the Done
     (/api/ui/panel/form/confirm) refuses a guest session instead of saving the member's
     entry under ``guest`` (the push socket that shows the form is not authenticated).
+    pushed_data: what goes over the socket AND into the stored ui_action instead of ``data`` (the new-event card: its id and shape
+    only, never its words; the page fetches the content by id). ``data`` is still what the server holds as the active form.
     """
     from panel_form_state import set_active_form
     set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)
@@ -1918,7 +1920,7 @@ async def _broadcast_action_form_panel(
         "payload": {
             "panel_type": panel_type,
             "title": title,
-            "data": data,
+            "data": data if pushed_data is None else pushed_data,
             "panel_id": panel_id,
         },
     }
@@ -1949,8 +1951,8 @@ async def _broadcast_action_form_panel(
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="panel_show_action_form",
-                # the new-event card persists its id and shape only (``persisted_data``): no forget path reaches ui_actions
-                payload=form_action["payload"] if persisted_data is None else {**form_action["payload"], "data": persisted_data},
+                # the new-event card's payload is its id and shape only (``pushed_data``): no forget path reaches ui_actions
+                payload=form_action["payload"],
                 requested_by="voice",
                 idempotency_key=f"voice_action_form_{panel_id}_{delivery_key}",
             )
@@ -4560,7 +4562,8 @@ async def voice_command(
                 _card_saved = await _pec.save_card(panel_id, form_id=_active_form.get("form_id"), user_id=effective_user,
                                                    via="voice")
                 _card_reply = (_pec.FORGOTTEN_LINE if _card_saved.forgotten else _card_saved.line
-                               or ("It's already on your calendar." if _card_saved.already else _pec.NOT_SAVED_LINE))
+                               or (_pec.already_line(panel_id, _active_form.get("form_id")) if _card_saved.already
+                                   else _pec.NOT_SAVED_LINE))
                 _card_audio = await synthesize({"text": _card_reply}, caller=caller)
                 return {
                     "ok": True, "panel_id": panel_id, "reply": _card_reply,
@@ -5541,7 +5544,8 @@ async def voice_command(
                         _card_id = _card_data["card"]["form_id"]
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         if _pec.still_current(panel_id, _card_id, _card_gen):
-                            # what the card holds NOW: a spoken edit made while the line was being said is kept
+                            # what the card holds NOW: a spoken edit made while the line was being said is kept. Only its id
+                            # and shape are pushed: the page fetches the words by id (a gone card's fetch is refused).
                             _card_data = _pec.card_content(panel_id, _card_id) or _card_data
                             await _broadcast_action_form_panel(
                                 panel_id=panel_id,
@@ -5551,7 +5555,7 @@ async def voice_command(
                                 turn_key=_turn_key,
                                 owner_user_id=effective_user,
                                 fields=_pec.old_panel_fields(),
-                                persisted_data=_pec.persisted_card(_card_data),
+                                pushed_data=_pec.persisted_card(_card_data),
                             )
                             if not _pec.still_current(panel_id, _card_id, _card_gen):
                                 # cancelled, closed or replaced while it was being pushed: the line about it is not said
