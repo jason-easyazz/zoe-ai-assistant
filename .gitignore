@@ -524,3 +524,8 @@ ssl/relay/
 # node_modules SYMLINK (worktree trick) slipped past it and was tracked (#2251). See
 # tests/unit/test_no_tracked_symlinks.py.
 node_modules
+
+# tool scratch (cross-review and pi helpers): never tracked
+.polly/
+.polly-work/
+.pi/
