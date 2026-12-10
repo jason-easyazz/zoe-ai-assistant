@@ -24,12 +24,12 @@
       ]
     },
     {
-      "path": "DATABASE_PROTECTION_RULES.md",
+      "path": "docs/governance/DATABASE_PROTECTION_RULES.md",
       "description": "Legacy database protection reference",
       "scope": ["services/**/*.py", "services/**/alembic/**/*"]
     },
     {
-      "path": "PROJECT_STRUCTURE_RULES.md",
+      "path": "docs/governance/project-structure-rules.md",
       "description": "Repository structure and manifest rules"
     },
     {
