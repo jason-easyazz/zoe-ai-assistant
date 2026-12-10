@@ -258,6 +258,20 @@ def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
     local_text_logs._TURN_EPOCH.set(None)
 
 
+def pytest_configure(config) -> None:
+    """Arm the offline guard for the OFFLINE TIER's files in this lane (tools/ci/offline_guard.py): a tier test that
+    reaches for a non-loopback address fails by name. Pinned by tests/unit/test_offline_tier.py."""
+    if any(getattr(p, "ZOE_OFFLINE_GUARD_PLUGIN", False) for p in config.pluginmanager.get_plugins()):
+        return                                # already loaded with -p (offline_tier.py, --offline-tier)
+    import importlib.util
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tools", "ci", "offline_guard.py")
+    spec = importlib.util.spec_from_file_location("offline_guard", src)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("offline_guard", mod)
+    spec.loader.exec_module(mod)
+    config.pluginmanager.register(mod, "offline_guard")
+
+
 @pytest.fixture(autouse=True)
 def _exact_words_in_process_index():
     """The owner's verbatim-turn index (``exact_words``) is a Postgres table in production; no test has that pool. Since
