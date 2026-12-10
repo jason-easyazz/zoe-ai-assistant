@@ -4559,12 +4559,18 @@ async def voice_command(
             if _is_form_confirm and _card_form:
                 # Saved ONCE through the card's save (the same calendar_create executor); a tap may have got there first, and
                 # then this is a no-op that says so.
+                _card_mark = _pec.erase_mark(effective_user, _active_form.get("owner_user_id"))      # before the first await
                 _card_saved = await _pec.save_card(panel_id, form_id=_active_form.get("form_id"), user_id=effective_user,
                                                    via="voice")
-                _card_reply = (_pec.FORGOTTEN_LINE if _card_saved.forgotten else _card_saved.line
+                _card_reply = (_pec.ERASE_FAILED_LINE if _card_saved.erase_failed
+                               else _pec.FORGOTTEN_LINE if _card_saved.forgotten else _card_saved.line
                                or (_pec.already_line(panel_id, _active_form.get("form_id")) if _card_saved.already
                                    else _pec.NOT_SAVED_LINE))
                 _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+                if _pec.erased_after(_card_mark) and _card_reply not in (_pec.FORGOTTEN_LINE, _pec.ERASE_FAILED_LINE):
+                    # a forget landed while the line was being made: its words (an executor read-back) are not returned
+                    _card_reply = _pec.FORGOTTEN_LINE
+                    _card_audio = await synthesize({"text": _card_reply}, caller=caller)
                 return {
                     "ok": True, "panel_id": panel_id, "reply": _card_reply,
                     "audio_base64": base64.b64encode(_card_audio.body).decode("ascii"),
@@ -4637,9 +4643,14 @@ async def voice_command(
                 }
             if _card_form:
                 # Spelling fixes and field edits, capitals kept as heard; anything else goes on to ordinary chat.
+                _card_edit_mark = _pec.erase_mark(effective_user, _active_form.get("owner_user_id"))      # before the first await
                 _card_edit_reply = await _pec.apply_spoken(panel_id, _active_form, text, _turn_key)
                 if _card_edit_reply:
                     _card_edit_audio = await synthesize({"text": _card_edit_reply}, caller=caller)
+                    if _pec.erased_after(_card_edit_mark) and _card_edit_reply != _pec.FORGOTTEN_LINE:
+                        # a forget landed while the line was being made: the card's words in it are not returned
+                        _card_edit_reply = _pec.FORGOTTEN_LINE
+                        _card_edit_audio = await synthesize({"text": _card_edit_reply}, caller=caller)
                     return {
                         "ok": True, "panel_id": panel_id, "reply": _card_edit_reply,
                         "audio_base64": base64.b64encode(_card_edit_audio.body).decode("ascii"),

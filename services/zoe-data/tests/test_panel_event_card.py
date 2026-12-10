@@ -1217,13 +1217,57 @@ def test_a_forget_during_the_row_check_is_honoured(world, monkeypatch):
     assert out.forgotten and erased == [(OWNER, "ev-1")] and pec.recent(PANEL) is None and world.sent[before:] == []
 
 
-def test_a_failed_erase_is_loud_and_never_a_success(world, monkeypatch, caplog):
+def test_a_failed_erase_is_a_failure_handed_to_the_forget_retry(world, monkeypatch, caplog):
+    """Round 14 item 3: a written row that cannot be erased is retried once, then handed to the forget machinery's durable retry
+    (a ledger marker), counted, logged at ERROR, and reported as a FAILURE (``erase_failed``), never as forgotten. Red control:
+    the old "log and return" (``forgotten`` reported, no retry, no marker)."""
+    import calendar_forget
+    import forget_redact
+    import intent_router
+    import memory_forget_cascade
+
+    tries: list = []
+    marked: list = []
+
+    async def _erase(user_id, event_id):
+        tries.append(event_id)
+        raise ConnectionError("store down")
+
+    async def _mark(user_id, event_id):
+        marked.append((user_id, event_id))
+        return True
+
+    async def _execute_intent(intent, user_id):
+        forget_redact.clear_calendar_memo(OWNER)
+        write_receipts.record(user_id, "calendar", "ev-1", "create_event_record")
+        return "Added."
+
+    monkeypatch.setattr(calendar_forget, "erase_event", _erase)
+    monkeypatch.setattr(memory_forget_cascade, "mark_card_erase_pending", _mark)
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    monkeypatch.setattr(pec, "ERASE_RETRY_DELAY_S", 0)
+    before = pec.ERASE_FAILURES
+    fid = _open()
+    with caplog.at_level("ERROR"):
+        out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert not out.saved and not out.forgotten and out.erase_failed
+    assert tries == ["ev-1", "ev-1"] and marked == [(OWNER, "ev-1")] and pec.ERASE_FAILURES == before + 1
+    assert any(r.levelname == "ERROR" and "NOT erased" in r.getMessage() for r in caplog.records)
+    assert pec.recent(PANEL) is None
+
+
+def test_a_failed_erase_that_succeeds_on_its_retry_is_forgotten(world, monkeypatch):
     import calendar_forget
     import forget_redact
     import intent_router
 
+    tries: list = []
+
     async def _erase(user_id, event_id):
-        raise ConnectionError("store down")
+        tries.append(event_id)
+        if len(tries) == 1:
+            raise ConnectionError("blip")
+        return 1
 
     async def _execute_intent(intent, user_id):
         forget_redact.clear_calendar_memo(OWNER)
@@ -1232,10 +1276,50 @@ def test_a_failed_erase_is_loud_and_never_a_success(world, monkeypatch, caplog):
 
     monkeypatch.setattr(calendar_forget, "erase_event", _erase)
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
-    fid = _open()
-    with caplog.at_level("ERROR"):
-        out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    assert not out.saved and out.forgotten and any("NOT erased" in r.getMessage() for r in caplog.records)
+    monkeypatch.setattr(pec, "ERASE_RETRY_DELAY_S", 0)
+    out = asyncio.run(pec.save_card(PANEL, form_id=_open(), user_id=OWNER))
+    assert out.forgotten and not out.erase_failed and tries == ["ev-1", "ev-1"]
+
+
+def test_the_forget_retry_finishes_a_card_erase_from_its_marker(monkeypatch):
+    """The marker names the row only as a salted hash: the retry matches it against the member's own event ids and hard-erases
+    that row, then clears the marker; a row without a marker is untouched. Red control: the retry step removed."""
+    import calendar_forget
+    import memory_forget_cascade as mfc
+    import memory_forgotten
+
+    marks: set = set()
+    erased: list = []
+    cleared: list = []
+
+    async def _mark_pending(user_id, labels, actor=""):
+        marks.update(labels)
+        return True
+
+    async def _pending_labels(user_id, labels):
+        return [x for x in labels if x in marks]
+
+    async def _clear_pending(user_id, labels):
+        cleared.extend(labels)
+        marks.difference_update(labels)
+        return len(labels)
+
+    async def _ids(user_id):
+        return ["ev-1", "ev-2"]
+
+    async def _erase(user_id, event_id):
+        erased.append((user_id, event_id))
+        return 1
+
+    monkeypatch.setattr(memory_forgotten, "configured", lambda: True)
+    monkeypatch.setattr(memory_forgotten, "mark_pending", _mark_pending)
+    monkeypatch.setattr(memory_forgotten, "pending_labels", _pending_labels)
+    monkeypatch.setattr(memory_forgotten, "clear_pending", _clear_pending)
+    monkeypatch.setattr(calendar_forget, "own_event_ids", _ids)
+    monkeypatch.setattr(calendar_forget, "erase_event", _erase)
+    assert asyncio.run(mfc.mark_card_erase_pending(OWNER, "ev-2")) is True
+    assert asyncio.run(mfc.retry_card_erases(OWNER)) == 1
+    assert erased == [(OWNER, "ev-2")] and not marks and cleared == [mfc.CARD_ERASE_PREFIX + "ev-2"]
 
 
 def test_an_id_less_calendar_confirm_on_a_card_panel_is_refused(world, monkeypatch):
@@ -1270,3 +1354,102 @@ def test_the_spoken_already_answer_is_the_true_state(world):
     asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
     assert panel_form_state.get_active_form(PANEL) is None
     assert pec.already_line(PANEL, fid) == pec.ALREADY_ADDED_LINE
+
+
+# ── round 14 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+GUEST_SHAPED = ("guest", "GUEST", "guest-0001", "voice-guest", "voice-daemon", "anonymous", "", None)
+
+
+def test_every_guest_shaped_id_is_a_guest_on_the_card_confirm(world, monkeypatch):
+    """Round 14 item 1: any guest-shaped id on the same panel cannot Confirm a member's card (nothing written); a member can.
+    Red control: the literal ``"guest"`` comparison (guest-0001 / voice-guest pass as members and save under themselves)."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    for uid in GUEST_SHAPED:
+        fid = _open()
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.confirm_action_form(_Req({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": fid}),
+                                               user={"user_id": uid, "role": "guest", "panel_id": PANEL}, db=None))
+        assert e.value.status_code == 403, uid
+        assert world.made == [] and pec.card_state(PANEL, fid) == "open", uid
+
+
+def test_the_one_guest_normaliser_decides_every_card_rule(monkeypatch):
+    import panel_form_state
+
+    monkeypatch.setenv(pec.ENV, "1")
+    for uid in GUEST_SHAPED:
+        assert panel_form_state.is_guest_caller(uid) and pec._is_guest(uid), uid
+        assert not panel_form_state.caller_may_act(OWNER, uid), uid
+        assert not pec.speaker_may_act({"owner_user_id": OWNER}, uid), uid
+        assert panel_form_state.caller_may_act("voice-guest", uid), uid           # a guest's card: any guest on that panel
+    assert panel_form_state.caller_may_act(OWNER, "member-other") and not panel_form_state.is_guest_caller(OWNER)
+    assert not panel_form_state.caller_may_act(None, "guest-0001")                # no bound owner: a guest is refused
+    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, {"title": "x"}, owner_user_id=OWNER)
+    assert panel_form_state.confirm_is_misattributed(PANEL, "guest-0001") is True
+    assert panel_form_state.confirm_is_misattributed(PANEL, OWNER) is False
+    panel_form_state.clear_active_form(PANEL)
+
+
+def test_flag_off_confirm_misattribution_is_mains(monkeypatch):
+    import panel_form_state
+
+    monkeypatch.delenv(pec.ENV, raising=False)
+    panel_form_state.set_active_form(PANEL, "calendar_event", {"title": "x"}, owner_user_id=OWNER)
+    assert panel_form_state.confirm_is_misattributed(PANEL, "guest") is True
+    assert panel_form_state.confirm_is_misattributed(PANEL, "guest-0001") is False      # main's rule, unchanged with the flag off
+    panel_form_state.clear_active_form(PANEL)
+
+
+def test_a_spoken_edit_pushes_no_words_and_a_forget_during_its_push_says_none(world, monkeypatch):
+    """Round 14 item 2: the edit push names the card and the changed rows only; a forget landing during that await means the
+    neutral line is returned, never the read-back with the card's words. Red control: the re-check after the await removed."""
+    import forget_redact
+
+    fid = _open(title="Zorbleton night")
+    real = pec._broadcast
+
+    async def _push(panel_id, action_type, payload, key):
+        await real(panel_id, action_type, payload, key)
+        forget_redact.clear_calendar_memo(OWNER)               # the forget lands during the push
+
+    monkeypatch.setattr(pec, "_broadcast", _push)
+    entry = pec._entry(PANEL, fid)
+    out = asyncio.run(pec.apply_spoken(PANEL, entry, "Change the spelling of Zorbleton to Quuxhall"))
+    assert out == pec.FORGOTTEN_LINE
+    pushed = [a["payload"] for a in world.sent if a["action_type"] == "panel_update_field"]
+    assert pushed and pushed[-1]["field"] == "_changed" and pushed[-1]["fields"] == ["title"] and pushed[-1]["form_id"] == fid
+    assert "Quuxhall" not in repr(world.sent) and "Zorbleton" not in repr(world.sent)
+
+
+def test_a_spoken_edit_with_no_forget_reads_back_and_a_closed_card_says_left(world, monkeypatch):
+    import panel_form_state
+
+    fid = _open(title="Zorbleton night")
+    entry = pec._entry(PANEL, fid)
+    out = asyncio.run(pec.apply_spoken(PANEL, entry, "Change the spelling of Zorbleton to Quuxhall"))
+    assert "Quuxhall" in out
+    real = pec._broadcast
+
+    async def _push(panel_id, action_type, payload, key):
+        await real(panel_id, action_type, payload, key)
+        panel_form_state.clear_active_form(PANEL)              # a close lands during the push
+
+    monkeypatch.setattr(pec, "_broadcast", _push)
+    out = asyncio.run(pec.apply_spoken(PANEL, entry, "Change the spelling of Quuxhall to Flarp"))
+    assert out == pec.CARD_SUPERSEDED_LINE
+
+
+def test_a_failed_save_pushes_no_words(world, monkeypatch):
+    import intent_router
+
+    async def _execute_intent(intent, user_id):
+        return "I couldn't add Zorbleton night."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    fid = _open(title="Zorbleton night")
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert not out.saved and out.line == "I couldn't add Zorbleton night."            # the caller's own answer
+    assert "Zorbleton" not in repr(world.sent)

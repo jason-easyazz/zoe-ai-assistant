@@ -109,7 +109,8 @@ def test_spelling_fix_spoken_to_the_open_card(card_world, monkeypatch):
     assert out["reply"] == "Title is now Kwiz night."
     assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Kwiz night"
     upd = [a for a in card_world.sent if a["action_type"] == "panel_update_field"]
-    assert upd and upd[-1]["payload"]["field"] == "title" and upd[-1]["payload"]["value"] == "Kwiz night"
+    assert upd and upd[-1]["payload"]["field"] == "_changed" and upd[-1]["payload"]["fields"] == ["title"]
+    assert "Kwiz" not in repr(card_world.sent)                       # the push names the row, never its words (round 14)
 
 
 def test_flag_off_the_same_words_to_mains_form_change_nothing(card_world, monkeypatch):
@@ -336,3 +337,29 @@ def test_a_spoken_edit_made_during_the_read_back_is_kept(card_world, monkeypatch
     asyncio.run(_turn(f"{TRIGGER} please"))
     assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Kwiz night"
     assert card_world.pushed[-1]["data"]["title"] == "Kwiz night"
+
+
+
+@pytest.mark.parametrize("words,said", [("Change the spelling of quiz to Kwiz", "Title is now Kwiz night."),
+                                        ("That's right.", "Added Quiz night to your calendar.")])
+def test_a_forget_while_a_card_line_is_made_never_returns_its_words(card_world, monkeypatch, words, said):
+    """Round 14 sweep: a forget landing while the spoken edit's read-back or the save's line is being made (the synth await)
+    means the neutral line is returned and spoken instead. Red control: the re-check after the synth removed."""
+    import asyncio
+
+    import forget_redact
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    real = voice_tts.synthesize
+    spoken: list = []
+
+    async def _synth(payload, caller=None):
+        spoken.append(payload.get("text"))
+        if payload.get("text") == said:
+            forget_redact.clear_calendar_memo(OWNER)
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    out = asyncio.run(_turn(words))
+    assert out["reply"] == pec.FORGOTTEN_LINE and spoken[-1] == pec.FORGOTTEN_LINE, (out, spoken)

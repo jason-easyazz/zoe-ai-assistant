@@ -828,9 +828,14 @@ async def confirm_action_form(
 
     if panel_type == _pec.PANEL_TYPE and _pec.enabled():
         # The new-event card: saved ONCE (a tap and a spoken yes share one save; the second is a no-op),
-        # through the same calendar_create executor; what is on the card wins over what the server last heard.
+        # through the same calendar_create executor; what is on the card wins over what the server last heard. The owner rule is
+        # the one every card route applies (``owner_allows``: any guest-shaped caller is a guest).
+        if _pec.owner_allows(panel_id, str(body.get("form_id") or ""), user_id) is False:
+            raise HTTPException(status_code=403, detail="Sign in on the panel to save this")
         saved = await _pec.save_card(panel_id, form_id=str(body.get("form_id") or "") or None, user_id=user_id,
                                      overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, via="tap")
+        if saved.erase_failed:   # forgotten during its save, and its row could NOT be erased (left to the forget retry): a failure
+            raise HTTPException(status_code=502, detail="Could not finish that")
         if saved.forgotten:      # forgotten during its save: nothing kept and nothing said about it
             return {"status": "ok", "panel_type": panel_type, "saved": False, "gone": True, "result": "", "undo_ms": 0}
         if not saved.saved and not saved.already and not saved.line:
@@ -1019,7 +1024,7 @@ async def event_card_read(
 
     is_panel = bool(user.get("panel_id")) and str(user.get("panel_id")) == panel_id      # bound above to its own panel
     owner = _pec.card_owner(panel_id, form_id)
-    if not is_panel and not caller_may_act(owner, "guest" if _pec._is_guest(user.get("user_id")) else user.get("user_id")):
+    if not is_panel and not caller_may_act(owner, user.get("user_id")):
         raise HTTPException(status_code=403, detail="Sign in on the panel to see this")
     out = {"status": "ok", "state": state}
     if state == "open":

@@ -5262,15 +5262,22 @@
     else if(x==='done'){e.editor=null;evcRender();}
     else if(x==='say'){panelVoice(b.getAttribute('data-f')==='location'?'Listening — say “it’s at …”':'Listening — say “call it …” or “change the spelling of …”');}
     else if(x==='phone'){evdQr('new',EVD.phoneEditUrl(location.origin,''));}}
-  // Server pushes for the card: one field (a spoken edit), "_status" (a save that did not happen), and the close (saved,
-  // cancelled during its save, undone).
+  // Server pushes for the card carry NO words: "_changed" (a spoken edit: which rows, never their values - the page fetches THIS
+  // card by id, refused once it is gone), "_status" (a save that did not happen), and the close (saved, cancelled during its save,
+  // undone).
   function evcUpdate(p){var e=_evc;if(!e||!evcLive())return false;p=p||{};var f=String(p.field||'');
-    if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;      // a push about another card (an older one) never touches this one
-    if(f==='_status'){e.st=p.value==='error'?'error':e.st;e.line=String(p.line||'');evcRender();return true;}
-    if(!(f in e.draft))return false;
-    e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;
-    if(e.st==='error'){e.st='idle';e.line='';}
-    evcRender();evcIdle();return true;}
+    if(!p.form_id||p.form_id!==e.fid)return false;      // a push must name THIS card; one about another (an older) card never touches it
+    if(f==='_status'){if(p.value==='error'&&e.st!=='error'){e.st='error';e.line='';}evcRender();return true;}      // the words come with the Confirm answer
+    if(f!=='_changed')return false;
+    var want=e.fid,seq=_evcSeq,ch=(p.fields||[]).map(String).filter(function(k){return k in e.draft;});
+    apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(e.pid)+'&form_id='+encodeURIComponent(want)).then(function(r){
+      var e2=_evc;if(seq!==_evcSeq||!e2||e2.fid!==want||!evcLive())return;      // closed, replaced or forgotten meanwhile: paint nothing
+      if(!r||r.state!=='open'||!r.data)return;
+      var d=evcDraft(r.data);ch.forEach(function(k){e2.draft[k]=d[k];});
+      e2.def=e2.def.filter(function(x){return ch.indexOf(x)<0;});e2.flash=ch.length===1&&ch[0]!=='title'?ch[0]:'';
+      if(e2.st==='error'){e2.st='idle';e2.line='';}
+      evcRender();evcIdle();}).catch(function(){});
+    return true;}
   function evcServerClose(p){p=p||{};if(!p.undone&&(!_evc||!p.form_id||p.form_id===_evc.fid))_evcSeq++;
     if(p.undone){if(_evcStrip)evcShowStrip('undone',1800);return true;}
     var e=_evc;if(!e)return false;

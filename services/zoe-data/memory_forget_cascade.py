@@ -373,6 +373,44 @@ async def _mark_pending(user_id: str, labels) -> bool:
     return ok
 
 
+#: a new-event card save overtaken by a forget whose written row could not be erased (``panel_event_card._erase_written``): the
+#: marker's label names the row id, so the ledger keeps only its salted hash; the retry matches it against the member's own event
+#: ids (``calendar_forget.own_event_ids``) and hard-erases those (``calendar_forget.erase_event``)
+CARD_ERASE_PREFIX = "event_card_erase:"
+
+
+async def mark_card_erase_pending(user_id: str, event_id: str) -> bool:
+    """Leave the durable retry marker for ONE event row a card save wrote after a forget and could not erase. Never raises."""
+    return await _mark_pending(user_id, [CARD_ERASE_PREFIX + str(event_id)])
+
+
+async def retry_card_erases(user_id: str) -> int:
+    """Finish the card-erase markers for ``user_id``: rows erased (markers cleared); a failure keeps its marker. Never raises."""
+    try:
+        import calendar_forget
+        import memory_forgotten
+
+        if not memory_forgotten.configured():
+            return 0
+        labels = [CARD_ERASE_PREFIX + i for i in await calendar_forget.own_event_ids(user_id)]
+        pending = await memory_forgotten.pending_labels(user_id, labels) if labels else []
+        done = []
+        for label in pending:
+            try:
+                await calendar_forget.erase_event(user_id, label[len(CARD_ERASE_PREFIX):])
+                done.append(label)
+            except Exception as exc:  # noqa: BLE001 - the marker stays for the next healthy pass
+                logger.error("FORGET_CASCADE_RETRY user=%s card erase NOT done (%s)", user_id, type(exc).__name__)
+        if done:
+            await memory_forgotten.clear_pending(user_id, done)
+        if pending:
+            logger.info("FORGET_CASCADE_RETRY user=%s card_erases=%d done=%d", user_id, len(pending), len(done))
+        return len(done)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("FORGET_CASCADE_RETRY user=%s card erases failed (%s)", user_id, type(exc).__name__)
+        return 0
+
+
 async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
     """Finish the cascade steps an earlier forget left pending for ``user_id``, from the forget ledger's hashes alone (no name was
     ever stored). Re-runs only the steps that have a marker, deletes the markers of the ones that succeeded, leaves (and adds) the
@@ -386,6 +424,7 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
         await os_shadow.nudge()      # the Zoe OS shadow's parked forgets and erases are replayed now (free when there is no shadow state)
     except Exception:  # noqa: BLE001
         pass
+    await retry_card_erases(user_id)     # a card save's row a forget overtook (ids matched by hash; never raises)
     try:
         import memory_forgotten
         labels = await memory_forgotten.pending_labels(user_id, ALL_LABELS)

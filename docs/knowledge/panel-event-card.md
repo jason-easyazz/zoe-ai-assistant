@@ -47,9 +47,12 @@ own change). Once a save has started, the card cannot be cancelled: Undo is the 
 Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existing panel rule.
 
 - Confirm, Cancel and every change to an open card (tap or voice): `panel_form_state.caller_may_act`, the rule Confirm already
-  enforced (`confirm_is_misattributed`): a signed-in member may act on any card; a guest (or no identity, or a guest id such as
-  `voice-guest`) only on a card whose bound owner is `guest`. By voice the effective speaker is judged; a refused speaker hears
-  one line and nothing changes; a refused close changes nothing. A touch edit also needs the card's `form_id`.
+  enforced (`confirm_is_misattributed`): a signed-in member may act on any card; a guest only on a card bound to a guest.
+  "Is this caller a guest?" has ONE answer on every card route and the spoken path: `panel_form_state.is_guest_caller` (no
+  identity, `guest`, `voice-guest`, `guest-...`, `voice-daemon`, `anonymous`, any case); no card code compares a caller id to a
+  literal. With the flag on `confirm_is_misattributed` uses it too (off: main's rule). The card Confirm also applies
+  `owner_allows` itself. By voice the effective speaker is judged; a refused speaker hears one line and nothing changes; a
+  refused close changes nothing. A touch edit also needs the card's `form_id`.
 - Undo (`panel_event_card.undo_owner_ok`): only the user the event was saved under; a guest's save only by a guest caller on
   that panel, inside the window. Anyone else: 403 on the tap route, a spoken refusal by voice, and the event stays undoable by
   its owner. Both card routes declare `panel_principal.require_member_or_panel`.
@@ -60,10 +63,13 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   stores in `ui_actions` / `ui_action_ledger`, which no forget path reaches; see `forget_reach.py`) carries the card's id and
   shape only (`persisted_card`). The page always fetches the fields with `GET /api/ui/panel/form/card?panel_id=&form_id=`
   (`require_member_or_panel`; the panel showing it, or a member the owner rule allows; fields only while the card is open;
-  after a forget the card is `gone`), and a fetch that returns after the card closed never paints. Spoken edits, the error
-  status and the saved/undone pushes are socket-only and carry no stored copy; an edit push for a card that is not the one
-  on screen is ignored, so a late one cannot repaint a closed (forgotten) card. A panel build without the card draws the old
-  form EMPTY from such a push.
+  after a forget the card is `gone`), and a fetch that returns after the card closed never paints. NO push carries card words:
+  a spoken edit pushes `_changed` with the card id and the changed row NAMES and the page re-fetches by id; the error status
+  pushes `error` only (the executor's line goes back in the Confirm answer); saved/undone carry ids. A push without THIS
+  card's id is ignored. A panel build without the card draws the old form EMPTY from such a push.
+- Every line that can hold card words (a spoken edit's read-back, the save's executor line) is re-checked after the last
+  await before it is returned or spoken (`erase_mark` / `erased_after`: the erase gate plus the forget stamp, and the card
+  generation): on a forget the neutral line is said instead.
 - `POST /panel/form/open` (the page re-registering a form) never changes a card: with the flag on it refuses anything while a
   card on the panel is being saved (409); a card-type open is accepted only as a no-op for the card that is open (same id,
   owner rule), never with new content; another form replacing an open card needs the owner rule and starts a NEW form (the
@@ -76,8 +82,11 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   it, read before the write; plus the card's own forget stamp) is checked AFTER the save's last await (the row check),
   immediately before the record and the saved push, with no await between. What the save wrote is HARD-deleted by its
   receipt id through `calendar_forget.erase_event` (the calendar eraser, under the erase gate; never the spoken soft
-  delete); a failed erase is logged as an error and never reported as done. Nothing is recorded, no Undo is offered and
-  nothing about the event is said or shown.
+  delete). A failed erase is retried once; still failing, it is counted (`ERASE_FAILURES`), logged at ERROR, handed to the
+  forget machinery's durable retry (`memory_forget_cascade.mark_card_erase_pending`: a ledger marker holding only the salted
+  hash of a label with the row id; `retry_pending` matches it against the member's own event ids and erases), and reported
+  as a FAILURE (`erase_failed`: 502 on a tap, "Something went wrong there..." by voice), never as forgotten. Nothing is
+  recorded, no Undo is offered and nothing about the event is said or shown.
 - A guest or panel caller may name only ITS OWN panel on every card route (confirm, close, touch, read, undo, open): the
   panel comes from its authenticated identity (`panel_principal.panel_of`), never from the request. A member is not bound.
 - The card reads as `saving` from the take until its outcome is recorded (the row check included), so a Cancel or a state

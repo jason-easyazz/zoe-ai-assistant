@@ -81,3 +81,16 @@ async def erase_event(user_id: str, event_id: str) -> int:
         raise
     logger.info("CALENDAR event erase rows=%d", n)
     return n
+
+
+async def own_event_ids(user_id: str) -> list:
+    """The ids of ``user_id``'s own events (ids only, no words): what ``memory_forget_cascade``'s retry matches its card-erase
+    markers against (a marker holds a salted hash, never the id). Raises on failure; the caller keeps the markers."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    from db_compat import get_compat_db
+    async with get_compat_db() as db:
+        cur = await db.execute("SELECT id FROM events WHERE user_id = ?", (uid,))
+        rows = await cur.fetchall()
+    return [str(r[0]) for r in rows or []]

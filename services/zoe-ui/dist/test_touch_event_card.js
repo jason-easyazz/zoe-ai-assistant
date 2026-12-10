@@ -252,12 +252,17 @@ async function check(name, fn) {
         tapOn(b, btnX(b, 'phone')); await settle();
         assert.strictEqual(b.qr[0][0], 'new');
     });
-    await check('a spoken change from the server updates the row', async () => {
-        const b = panel();
+    await check('a spoken change arrives as "changed" (no words): the page fetches THIS card by id and repaints that row', async () => {
+        const b = panel((m, url) => (m === 'GET' ? { status: 'ok', state: 'open', data: Object.assign({}, PAYLOAD().data, { title: 'Kwiz night' }) }
+            : { status: 'ok' }));
         b.card.open(PAYLOAD());
-        assert.strictEqual(b.card.update({ field: 'title', value: 'Kwiz night', form_id: 'f1' }), true);
+        assert.strictEqual(b.card.update({ field: '_changed', fields: ['title'], form_id: 'f1' }), true);
+        await settle();
+        assert(b.sent.some((x) => x[0] === 'GET' && /form_id=f1/.test(x[1])));
         assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Kwiz night');
-        assert.strictEqual(b.card.update({ field: 'nonsense', value: 'x' }), false);
+        assert.strictEqual(b.card.update({ field: 'title', value: 'Pushed words', form_id: 'f1' }), false);      // a value never paints
+        assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Kwiz night');
+        assert.strictEqual(b.card.update({ field: '_changed', fields: ['title'] }), false);      // no card id: ignored
     });
     await check('Add sends what is on screen; the saved close shows "Added to your calendar" with Undo, which asks the server', async () => {
         const b = panel();
@@ -284,7 +289,7 @@ async function check(name, fn) {
         b.runTimers(9000);
         assert(!b.stage.querySelector('.evcstrip'), 'strip outlived its window');
     });
-    await check('a save that did not happen is shown in the card, with the server line', async () => {
+    await check('a save that did not happen is shown in the card, with the line from the Confirm answer', async () => {
         const b = panel((m, url) => (url.endsWith('/confirm') ? { status: 'ok', saved: false, result: 'What should I call it?' } : { status: 'ok' }));
         b.card.open(PAYLOAD());
         tapOn(b, btnX(b, 'add')); await settle();
@@ -404,13 +409,18 @@ async function check(name, fn) {
         release(); await settle();
         assert(!b.modal.querySelector('.evcard'), 'the forgotten card was drawn');
     });
-    await check('a late spoken edit for a card that was closed never paints anything', async () => {
-        const b = panel();
+    await check('a spoken edit whose fetch returns after the card closed (a forget) never paints anything', async () => {
+        let release;
+        const b = panel((m, url) => (m === 'GET' ? new Promise((r) => { release = () => r({ status: 'ok', state: 'open',
+            data: Object.assign({}, PAYLOAD().data, { title: 'Forgotten words' }) }); }) : { status: 'ok' }));
         b.card.open(PAYLOAD());
-        b.card.close({ form_id: 'f1' });
+        b.card.update({ field: '_changed', fields: ['title'], form_id: 'f1' });
+        await settle();
+        b.card.close({ form_id: 'f1' });                          // the forget's close lands while the fetch is out
         b.runTimers(500);
-        assert.strictEqual(b.card.update({ field: 'title', value: 'Forgotten words', form_id: 'f1' }), false);
-        assert(!b.modal.querySelector('.evcard') && !/Forgotten words/.test(b.modal.textContent));
+        release(); await settle();
+        assert(!/Forgotten words/.test(b.modal.textContent));
+        assert.strictEqual(b.card.update({ field: '_changed', fields: ['title'], form_id: 'f1' }), false);      // after the close
     });
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));

@@ -220,7 +220,7 @@ def owner_allows(panel_id: Optional[str], form_id: Optional[str], caller_user_id
     e = _entry(panel_id, form_id) if form_id else None
     if e is None:
         return None
-    return caller_may_act(e.get("owner_user_id"), "guest" if _is_guest(caller_user_id) else caller_user_id)
+    return caller_may_act(e.get("owner_user_id"), caller_user_id)
 
 
 def register(panel_id: str, data: dict, *, owner_user_id: Optional[str]) -> None:
@@ -296,6 +296,7 @@ class SaveResult:
     event_id: str = ""
     already: bool = False
     forgotten: bool = False      # a forget landed during the save: nothing kept, nothing to say about the event
+    erase_failed: bool = False   # a forget landed and what the save wrote could NOT be erased: a FAILURE (left to the forget retry)
 
 
 def _take(panel_id: Optional[str], form_id: Optional[str]) -> Optional[dict]:
@@ -414,7 +415,8 @@ async def _save_taken(panel_id, e: dict, gen: int, taken_at: float, user_id, ove
     # landed at any point of the save (the write OR the row check) wins. What was written is HARD-deleted through the calendar's
     # eraser, nothing is kept, no Undo is offered and nothing about the event is said or shown.
     if _erased_since(uid, e.get("owner_user_id"), erase_gen, taken_at):
-        await _erase_written(uid, made)
+        if await _erase_written(uid, made):
+            return SaveResult(saved=False, line="", erase_failed=True)
         return SaveResult(saved=False, line="", forgotten=True)
     if not saved:
         # Nothing was written (a bare title, the kernel said no, the store failed). The card comes back ONLY if nothing has
@@ -428,8 +430,11 @@ async def _save_taken(panel_id, e: dict, gen: int, taken_at: float, user_id, ove
             back = _entry(panel_id)
             if back is not None:
                 back["form_id"] = fid
-        await _broadcast(panel_id, "panel_update_field", {"field": "_status", "value": "error", "line": line, "form_id": fid}, "err")
+        # The push carries no words (the executor's line may name the event); the caller gets the line in its own answer.
+        await _broadcast(panel_id, "panel_update_field", {"field": "_status", "value": "error", "form_id": fid}, "err")
         logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
+        if _erased_since(uid, e.get("owner_user_id"), erase_gen, taken_at):
+            line = ""                    # a forget landed during the push: the executor's words are not handed back
         return SaveResult(saved=False, line=line)
     if event_id:      # no await between the erase check above and this record
         _sweep()
@@ -438,6 +443,8 @@ async def _save_taken(panel_id, e: dict, gen: int, taken_at: float, user_id, ove
     await _broadcast(panel_id, "panel_close_action_form",
                      {"saved": True, "form_id": fid, "undo_ms": int(UNDO_WINDOW_S * 1000) if event_id else 0}, "saved")
     logger.info("event card saved: via=%s undo=%s", via, bool(event_id))
+    if _erased_since(uid, e.get("owner_user_id"), erase_gen, taken_at):
+        line = ADDED_LINE                # a forget landed during the push: a plain line, never the executor's words
     return SaveResult(saved=True, line=line, event_id=event_id)
 
 
@@ -525,12 +532,10 @@ def undo_owner_ok(owner_user_id: Optional[str], caller_user_id: Optional[str]) -
 
 
 def _is_guest(user_id: Optional[str]) -> bool:
-    try:
-        from panel_principal import is_guest_id
+    """``panel_form_state.is_guest_caller``: the one guest normaliser (kept as a name for the card's callers)."""
+    from panel_form_state import is_guest_caller
 
-        return bool(is_guest_id(user_id))
-    except Exception:  # noqa: BLE001
-        return str(user_id or "").strip() in ("", "guest")
+    return is_guest_caller(user_id)
 
 
 def speaker_may_act(entry: Optional[dict], speaker_user_id: Optional[str]) -> bool:
@@ -538,7 +543,7 @@ def speaker_may_act(entry: Optional[dict], speaker_user_id: Optional[str]) -> bo
     id (``voice-guest``, ``guest-...``) read as the guest it is."""
     from panel_form_state import caller_may_act
 
-    return caller_may_act((entry or {}).get("owner_user_id"), "guest" if _is_guest(speaker_user_id) else speaker_user_id)
+    return caller_may_act((entry or {}).get("owner_user_id"), speaker_user_id)
 
 
 def undo_target_ok(panel_id: Optional[str], form_id: Optional[str]) -> bool:
@@ -577,19 +582,60 @@ def _db_ctx():
     return get_db_ctx()
 
 
-async def _erase_written(uid: str, made: list) -> None:
-    """Hard-delete every row this save wrote (``calendar_forget.erase_event``, the erase path, never the spoken soft delete). A
-    failed erase is logged loudly and is never reported as done."""
+#: saves overtaken by a forget whose written row could not be erased (after the retry): counted, logged at ERROR, left pending
+ERASE_FAILURES = 0
+ERASE_RETRY_DELAY_S = 0.25      # one retry of a failed erase after this pause (a pool blip); tests set 0
+
+
+async def _erase_written(uid: str, made: list) -> int:
+    """Hard-delete every row this save wrote (``calendar_forget.erase_event``, the erase path, never the spoken soft delete),
+    retrying a failure once. A row still not erased is handed to the forget machinery's own durable retry
+    (``memory_forget_cascade.mark_card_erase_pending``: a ledger marker, the salted hash of a label naming the row id, finished by
+    ``retry_pending``), counted and logged at ERROR. Returns how many rows were NOT erased (0 = all gone)."""
+    global ERASE_FAILURES
     import calendar_forget
 
     failed = 0
     for r in made:
-        try:
-            await calendar_forget.erase_event(uid, r.row_id)
-        except Exception as exc:  # noqa: BLE001
-            failed += 1
-            logger.error("event card: forgotten during its save; a written row was NOT erased (%s)", type(exc).__name__)
+        for attempt in (1, 2):
+            try:
+                await calendar_forget.erase_event(uid, r.row_id)
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 1:
+                    logger.warning("event card: erase of a written row failed, retrying once (%s)", type(exc).__name__)
+                    await asyncio.sleep(ERASE_RETRY_DELAY_S)
+                    continue
+                failed += 1
+                ERASE_FAILURES += 1
+                logger.error("event card: forgotten during its save; a written row was NOT erased (%s) - left to the forget retry",
+                             type(exc).__name__)
+                try:
+                    import memory_forget_cascade
+
+                    await memory_forget_cascade.mark_card_erase_pending(uid, r.row_id)
+                except Exception as exc2:  # noqa: BLE001
+                    logger.error("event card: the erase retry marker was NOT recorded (%s)", type(exc2).__name__)
     logger.info("event card: forgotten during its save; written=%s not_erased=%s", len(made), failed)
+    return failed
+
+
+def erase_mark(user_id: Optional[str], owner_user_id: Optional[str] = None) -> tuple:
+    """Taken BEFORE an await whose result may carry card text (a read-back, an executor line): ``erased_after`` then says whether a
+    forget or member delete of the speaker or the card's owner landed since."""
+    uid = str(user_id or "").strip()
+    try:
+        import user_erase_gate as gate
+
+        g = gate.generation(uid)
+    except Exception:  # noqa: BLE001
+        g = 0
+    return uid, owner_user_id, g, time.monotonic()
+
+
+def erased_after(mark: tuple) -> bool:
+    uid, owner, g, at = mark
+    return _erased_since(uid, owner, g, at)
 
 
 async def _row_exists(event_id: str) -> bool:
@@ -908,21 +954,26 @@ async def apply_spoken(panel_id: str, entry: dict, text: str, turn_key: str = ""
     turn = parse_card_utterance(text, fields)
     if turn is None:
         return None
+    form_id = entry.get("form_id")
     if turn.updates:
         from panel_form_state import generation
 
-        form_id = entry.get("form_id")
         gen = generation(panel_id)                       # taken before the first await
+        mark = erase_mark(entry.get("owner_user_id"), entry.get("owner_user_id"))
         slots = entry.setdefault("slots", {})
         slots.update(turn.updates)                       # every state change happens before any await
-        for f, v in turn.updates.items():
-            if not still_current(panel_id, form_id, gen):
-                break                                    # the card changed while a push was in flight: say no more about it
+        if still_current(panel_id, form_id, gen):
+            # The push names the card and WHICH rows changed, never a value: the page fetches the card by id (refused once gone).
             await _broadcast(panel_id, "panel_update_field",
-                             {"field": f, "value": v, "by": "voice", "form_id": form_id},
-                             f"field_{f}")
+                             {"field": "_changed", "fields": sorted(turn.updates), "by": "voice", "form_id": form_id},
+                             "changed")
         logger.info("event card spoken edit: fields=%s lens=%s", sorted(turn.updates),
                     [len(str(v)) for v in turn.updates.values()])
+        # Re-checked AFTER the await, before any line that holds card text is returned: a forget (or a close) wins.
+        if erased_after(mark):
+            return FORGOTTEN_LINE
+        if not still_current(panel_id, form_id, gen):
+            return CARD_SUPERSEDED_LINE
     else:
         logger.info("event card spoken edit: asked, nothing changed")
     return turn.reply
@@ -957,3 +1008,5 @@ def already_line(panel_id: Optional[str], form_id: Optional[str]) -> str:
     return ALREADY_ADDING_LINE if st == "saving" else ALREADY_ADDED_LINE if st == "saved" else GONE_LINE
 NOTHING_TO_CANCEL_LINE = "There's nothing to cancel."
 FORGOTTEN_LINE = "Okay, I've let that go."
+ADDED_LINE = "Added to your calendar."
+ERASE_FAILED_LINE = "Something went wrong there, so I couldn't finish letting that go."

@@ -134,6 +134,11 @@ def confirm_is_misattributed(panel_id: Optional[str], confirmer_user_id: Optiona
     otherwise land under ``guest`` while the panel says it saved. A signed-in member is
     authenticated and is never refused here, even for a form this process no longer knows.
     """
+    if _card_flag():      # ZOE_PANEL_EVENT_CARD: every guest-shaped id is a guest (``is_guest_caller``), as on every card route
+        if not is_guest_caller(confirmer_user_id):
+            return False
+        entry = get_active_form(panel_id) if panel_id else None
+        return not _guest_owned((entry or {}).get("owner_user_id"))
     if str(confirmer_user_id or "").strip().lower() not in {"", "guest"}:
         return False      # main's early return: a signed-in member, no form lookup at all
     entry = get_active_form(panel_id) if panel_id else None
@@ -145,9 +150,27 @@ def caller_may_act(owner_user_id: Optional[str], caller_user_id: Optional[str]) 
     """THE owner rule for a panel form (and what was saved from it): a signed-in member may act; a guest (or no identity) may act
     only on something whose bound owner is ``guest``. ``confirm_is_misattributed`` is this rule for a Confirm; the new-event
     card's touch edits and Undo use the same one (``panel_event_card``)."""
-    if str(caller_user_id or "").strip().lower() not in {"", "guest"}:
+    if not is_guest_caller(caller_user_id):
         return True
-    return str(owner_user_id or "").strip().lower() == "guest"
+    return _guest_owned(owner_user_id)
+
+
+#: the shared guest / sentinel identities: ``panel_principal.is_guest_id`` (``guest``, ``voice-guest``, ``guest-...``, none) plus the
+#: voice lane's sentinels (``voice_tts._GUEST_SENTINEL_USERS``: ``voice-daemon``, ``anonymous``). Never a member.
+_GUEST_SENTINELS = frozenset({"", "guest", "voice-guest", "voice-daemon", "anonymous"})
+
+
+def is_guest_caller(user_id: Optional[str]) -> bool:
+    """THE one answer to "is this caller a guest?" for the panel form owner rule and every new-event card route (confirm, close,
+    undo, touch, read, open, and the spoken path): no identity, or any guest-shaped / sentinel id, case-insensitive. Never
+    compare a caller id to a literal anywhere else."""
+    u = str(user_id or "").strip().lower()
+    return u in _GUEST_SENTINELS or u.startswith("guest-")
+
+
+def _guest_owned(owner_user_id: Optional[str]) -> bool:
+    """A form bound to a guest (any guest-shaped id). A form with NO bound owner is not guest-owned: a guest is refused it."""
+    return bool(str(owner_user_id or "").strip()) and is_guest_caller(owner_user_id)
 
 
 def clear_active_form(panel_id: str) -> None:
