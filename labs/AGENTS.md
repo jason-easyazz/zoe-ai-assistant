@@ -578,3 +578,6 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `shadow_daemon.py` is the one long-running entry point: the kernel + the lab list, reminder and alarm drivers (plus its own `list.remove` over the list rows) for zoe-data's SHADOW of list add / list remove / reminder create / alarm create (`docs/knowledge/zoe-os-list-shadow.md`, `docs/knowledge/zoe-os-integration.md`),
   started only by the owner-installed `zoe-os-shadow-kernel.service` (see Forbidden); `services/zoe-data/tests/test_os_shadow_contract.py` runs the zoe-data client against it
   and is skipped with a named reason when this lab is absent.
+- [speed-loop/AGENTS.md](speed-loop/AGENTS.md) — unwired single-knob response-speed
+  search with a numeric ledger, declared windows, safe surface loader, fake backend
+  and refusing replay stub. Local net: `test_speed_loop.py` (no ci_safe marker).
