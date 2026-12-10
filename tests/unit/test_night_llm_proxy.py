@@ -45,7 +45,7 @@ class FakeUpstream:
                 up.seen.append((self.path, self.rfile.read(int(self.headers.get("Content-Length") or 0))))
                 status, data = up.replies.pop(0) if up.replies else (200, reply("{}"))
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -69,17 +69,19 @@ def run(tmp_path):
     def _run(profile: str, replies, body):
         up = FakeUpstream(replies)
         px = nlp.NightLLMProxy(up.url, profile, stats_path=str(tmp_path / "stats.json")).start()
-        made.append((up, px))
+        made.append((up, px, None))
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
         conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=10)
         conn.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         out = (resp.status, resp.read())
+        made[-1] = (up, px, resp.getheader("Content-Type"))
         conn.close()
         return up, px, out
 
+    _run.content_type = lambda: made[-1][2]
     yield _run
-    for up, px in made:
+    for up, px, *_ in made:
         px.stop()
         up.close()
 
@@ -92,7 +94,8 @@ def test_12b_is_byte_for_byte(run):
     upstream_reply = reply("let me think about it", reasoning="inner") + b"  "
     up, px, (status, data) = run("12b", [(200, upstream_reply)], raw)
     assert up.seen == [("/v1/chat/completions", raw)]
-    assert (status, data) == (200, upstream_reply)
+    assert (status, data) == (200, upstream_reply)       # body, status and Content-Type: the other headers are rebuilt
+    assert run.content_type() == "application/json; charset=utf-8"
     assert px.stats()["retries"] == 0 and px.timeout_scale == 1.0
 
 
@@ -162,3 +165,39 @@ def test_binds_loopback_only_and_stops():
     assert px._srv is None
     with pytest.raises(ValueError):
         nlp.NightLLMProxy("http://127.0.0.1:9", "nope")
+
+
+MARK = "MARKER-household-words"
+
+
+def test_text_in_usage_is_never_printed_and_still_answers(run, capfd):
+    bad_usage = json.dumps({"choices": [{"message": {"content": '{"ok": 3}'}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": MARK, "completion_tokens": [MARK], "completion_tokens_details": MARK}}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, bad_usage)], JOB)
+    assert status == 200 and json.loads(data)["choices"][0]["message"]["content"] == '{"ok": 3}'
+    out, err = capfd.readouterr()
+    assert MARK not in out + err and px.stats()["prompt_tokens"] == 0
+
+
+def test_any_handler_error_is_a_plain_502_with_its_type_only(run, capfd, monkeypatch):
+    def boom(_body):
+        raise ValueError(MARK)
+    monkeypatch.setattr(nlp, "why_bad", boom)
+    up, px, (status, data) = run("26b-tuned", [(200, reply("x"))], JOB)
+    out, err = capfd.readouterr()
+    assert status == 502 and MARK not in data.decode() + out + err and "ValueError" in data.decode()
+    assert px.stats()["handler_errors"] == 1
+
+
+def test_thinking_off_reply_is_still_stripped(run):
+    raw = json.dumps({**JOB, "chat_template_kwargs": {"enable_thinking": False}}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, reply("plain", reasoning="hidden")), (200, reply("never"))], raw)
+    assert up.seen[0][1] == raw and len(up.seen) == 1
+    assert json.loads(data)["choices"][0]["message"] == {"role": "assistant", "content": "plain"}
+
+
+def test_a_bad_later_choice_triggers_the_retry(run):
+    two = json.dumps({"choices": [{"message": {"content": '{"a": 1}'}, "finish_reason": "stop"},
+                                  {"message": {"content": "Let me think first."}, "finish_reason": "stop"}]}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, two), (200, reply('{"ok": 4}'))], {**JOB, "n": 2})
+    assert len(up.seen) == 2 and px.stats()["leaked"] == 1

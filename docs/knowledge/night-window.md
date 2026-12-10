@@ -585,12 +585,12 @@ Owner: "create a unified night window with a flow from one thing to the next wit
 
 | Profile | What it does |
 |---|---|
-| `12b` | every request and reply byte-for-byte (today's behaviour) |
-| `26b-tuned` | thinking ON (`chat_template_kwargs.enable_thinking: true`), per-request budget `thinking_budget_tokens: 768`, and 768 + 48 added to every token limit the job set; `reasoning_content` stripped so the job reads `content` only; when the reply is empty after thinking, cut at `finish_reason: length`, or leaked thinking (the lab rehearsal proxy's `leaked_thinking` detector), ONE retry of the job's original request with thinking off, and that reply is returned whatever it is |
+| `12b` | every request byte-for-byte; a reply's body, status and Content-Type byte-for-byte (other headers rebuilt) |
+| `26b-tuned` | thinking ON (`chat_template_kwargs.enable_thinking: true`), per-request budget `thinking_budget_tokens: 768`, and 768 + 48 added to every token limit the job set; `reasoning_content` stripped so the job reads `content` only; when the reply is empty after thinking, cut at `finish_reason: length`, or leaked thinking (the lab rehearsal proxy's `leaked_thinking` detector) in ANY choice, ONE retry of the job's original request with thinking off, and that reply is returned whatever it is |
 
-- **A job's own thinking-off wins**: `enable_thinking: false` (the `chat_template_kwargs` form `omi_repass_clean` sends, or top-level) passes through unchanged.
+- **A job's own thinking-off wins**: `enable_thinking: false` (the `chat_template_kwargs` form `omi_repass_clean` sends, or top-level) is sent unchanged and never retried; its reply is still stripped of `reasoning_content`.
 - **Wire facts** (llama.cpp `tools/server/server-common.cpp`): the per-request budget key is `thinking_budget_tokens`; the bench's `reasoning_budget_tokens` and a per-request `reasoning_budget_message` are overwritten by the server's own settings on the chat path, so the budget message must be the server's `--reasoning-budget-message`.
 - **`stream: true` is refused with a 400** in both profiles: no night job streams (`omi_day_review` streams only on its daytime lane).
 - **Timeouts**: upstream timeout = 600 s + the added room at a 4 tok/s floor; `timeout_scale` (one thinking call plus the retry, against the base) is what the window should hand the jobs as `ZOE_DIGEST_LLM_TIMEOUT_SCALE`.
-- **Stats file** (rewritten after every request): calls, ok/failed, think added/kept off, retries, retry_bad, leaked, empty_after_thinking, length_cut, stream_refused, tokens and stripped reasoning length. Never prompt or reply text, and nothing is logged.
+- **Stats file** (rewritten after every request): calls, ok/failed, think added/kept off, retries, retry_bad, leaked, empty_after_thinking, length_cut, stream_refused, tokens and stripped reasoning length. Never prompt or reply text, and nothing is logged: usage values are parsed so they cannot raise, and any handler failure is a plain 502 naming the exception type only (counted as `handler_errors`), never its message or a traceback.
 - Tests: `tests/unit/test_night_llm_proxy.py` (fake upstream; no model).

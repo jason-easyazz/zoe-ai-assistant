@@ -2,10 +2,10 @@
 """The production night LLM proxy: a loopback HTTP proxy between the night jobs and the night model's llama-server. Stdlib only.
 
 Profiles (``PROFILES``):
-  * ``12b``: every request and reply passes through byte-for-byte (the jobs see exactly what they see today).
+  * ``12b``: every request passes through byte-for-byte; a reply keeps its body, status and Content-Type byte-for-byte (other headers are rebuilt).
   * ``26b-tuned``: thinking ON with a per-request budget and the token room it needs, ``reasoning_content`` stripped so the jobs
     read ``content`` only, and ONE retry with thinking off when the reply is leaked thinking, empty after thinking, or cut at
-    max_tokens. A request that turned thinking off itself keeps it off.
+    max_tokens in ANY choice. A request that turned thinking off itself keeps it off (sent unchanged, reply still stripped, no retry).
 
 Wire format (llama.cpp ``tools/server/server-common.cpp``): thinking is switched by ``chat_template_kwargs.enable_thinking``
 (a bool; parsed at :1058-1062), the per-request budget is ``thinking_budget_tokens`` (:1107; the ``reasoning_budget_tokens``
@@ -36,7 +36,7 @@ PROFILES: "dict[str, dict[str, Any]]" = {
     "12b": {"passthrough": True, "base_timeout_s": 600.0},
     "26b-tuned": {"passthrough": False, "think_budget": 768, "base_timeout_s": 600.0, "decode_tps_floor": 4.0},
 }
-COUNTERS = ("calls", "calls_ok", "calls_failed", "upstream_errors", "think_added", "think_kept_off", "retries", "retry_bad", "leaked",
+COUNTERS = ("calls", "calls_ok", "calls_failed", "upstream_errors", "handler_errors", "think_added", "think_kept_off", "retries", "retry_bad", "leaked",
             "empty_after_thinking", "length_cut", "stream_refused", "prompt_tokens", "completion_tokens", "reasoning_tokens", "reasoning_chars_stripped")
 _TOKEN_KEYS = ("max_tokens", "max_completion_tokens", "n_predict")
 
@@ -122,16 +122,29 @@ def without_thinking(payload: "dict[str, Any]") -> "dict[str, Any]":
     return out
 
 
+def _choices(body: "dict[str, Any]") -> "list[dict[str, Any]]":
+    ch = body.get("choices")
+    return [c for c in ch if isinstance(c, dict)] if isinstance(ch, list) else []
+
+
+def _count(v: Any) -> int:
+    """A usage count from the upstream, or 0: never raises (a raised value could carry reply text into a traceback)."""
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else 0
+
+
 def why_bad(body: "dict[str, Any]") -> str:
-    """'' for a usable reply, else the retry trigger: 'empty_after_thinking', 'length_cut' or 'leaked'."""
-    ch = (body.get("choices") or [{}])[0] if isinstance(body.get("choices"), list) and body.get("choices") else {}
-    msg = ch.get("message") or {}
-    content, reasoning = str(msg.get("content") or ""), str(msg.get("reasoning_content") or "")
-    if not content.strip() and reasoning.strip():
-        return "empty_after_thinking"
-    if ch.get("finish_reason") == "length":
-        return "length_cut"
-    return "leaked" if leaked_thinking(content) else ""
+    """'' for a usable reply, else the retry trigger of the first bad choice (every choice is checked): 'empty_after_thinking',
+    'length_cut' or 'leaked'."""
+    for ch in _choices(body):
+        msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+        content, reasoning = str(msg.get("content") or ""), str(msg.get("reasoning_content") or "")
+        if not content.strip() and reasoning.strip():
+            return "empty_after_thinking"
+        if ch.get("finish_reason") == "length":
+            return "length_cut"
+        if leaked_thinking(content):
+            return "leaked"
+    return ""
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -139,6 +152,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     server: "_Server"
 
     def log_message(self, *_a: Any) -> None:            # never print a request: it can carry household words
+        return
+
+    def log_error(self, *_a: Any) -> None:
         return
 
     def _upstream(self, method: str, body: bytes) -> "tuple[int, bytes, str]":
@@ -166,10 +182,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             px.bump(stream_refused=1)
             return self._send(400, _error("night proxy: stream:true is not supported (no night job streams)"), "application/json")
         tune = chat and isinstance(payload, dict) and not px.profile.get("passthrough")
-        if tune and thinking_off(payload):
-            px.bump(think_kept_off=1)
-            tune = False
-        if not tune:                                     # byte-for-byte: the 12b profile, non-chat paths, thinking-off requests
+        if tune and thinking_off(payload):                # the job's own choice: sent unchanged, reply stripped, never retried
+            px.bump(think_kept_off=1, calls=1)
+            status, data, ctype, _bad = self._tuned(raw)
+            px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
+            return self._send(status, data, ctype)
+        if not tune:                                     # byte-for-byte: the 12b profile and non-chat paths
             try:
                 status, data, ctype = self._upstream(method, raw)
             except OSError as exc:
@@ -179,20 +197,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 px.bump(calls=1, **({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
             return self._send(status, data, ctype)
         px.bump(calls=1, think_added=1)
-        status, data, ctype, bad = self._tuned(with_thinking(payload, px.profile))
+        status, data, ctype, bad = self._tuned(json.dumps(with_thinking(payload, px.profile)).encode())
         if bad:
             px.bump(retries=1, **{bad: 1})
-            status, data, ctype, bad = self._tuned(without_thinking(payload))
+            status, data, ctype, bad = self._tuned(json.dumps(without_thinking(payload)).encode())
             if bad:
                 px.bump(retry_bad=1)
         px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
         self._send(status, data, ctype)
 
-    def _tuned(self, payload: "dict[str, Any]") -> "tuple[int, bytes, str, str]":
+    def _tuned(self, payload: bytes) -> "tuple[int, bytes, str, str]":
         """One upstream call: (status, body, content type, retry trigger). A 200 JSON reply comes back with reasoning_content stripped."""
         px = self.server.proxy
         try:
-            status, data, ctype = self._upstream("POST", json.dumps(payload).encode())
+            status, data, ctype = self._upstream("POST", payload)
         except OSError as exc:
             px.bump(upstream_errors=1)
             return 502, _error(f"night proxy: upstream unreachable ({type(exc).__name__})"), "application/json", ""
@@ -203,14 +221,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return status, data, ctype, ""
         bad = why_bad(body)
-        usage = body.get("usage") or {}
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
         stripped = 0
-        for ch in body.get("choices") or []:
-            msg = ch.get("message") if isinstance(ch, dict) else None
+        for ch in _choices(body):
+            msg = ch.get("message")
             if isinstance(msg, dict) and "reasoning_content" in msg:
                 stripped += len(str(msg.pop("reasoning_content") or ""))
-        px.bump(prompt_tokens=int(usage.get("prompt_tokens") or 0), completion_tokens=int(usage.get("completion_tokens") or 0),
-                reasoning_tokens=int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0), reasoning_chars_stripped=stripped)
+        px.bump(prompt_tokens=_count(usage.get("prompt_tokens")), completion_tokens=_count(usage.get("completion_tokens")),
+                reasoning_tokens=_count(details.get("reasoning_tokens")), reasoning_chars_stripped=stripped)
         return status, json.dumps(body).encode(), ctype, bad
 
     def _send(self, status: int, data: bytes, ctype: str) -> None:
@@ -224,11 +243,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except OSError:                                   # the job went away mid-call: nothing to answer
             pass
 
+    def _guarded(self, method: str) -> None:
+        """Any failure is a plain 502 naming the exception TYPE only: its message or a traceback could carry household words."""
+        try:
+            self._handle(method)
+        except Exception as exc:  # noqa: BLE001
+            self.server.proxy.bump(handler_errors=1)
+            self._send(502, _error(f"night proxy: internal error ({type(exc).__name__})"), "application/json")
+
     def do_GET(self) -> None:  # noqa: N802
-        self._handle("GET")
+        self._guarded("GET")
 
     def do_POST(self) -> None:  # noqa: N802
-        self._handle("POST")
+        self._guarded("POST")
 
 
 def _error(message: str) -> bytes:
@@ -238,6 +265,9 @@ def _error(message: str) -> bytes:
 class _Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     proxy: "NightLLMProxy"
+
+    def handle_error(self, request: Any, client_address: Any) -> None:   # socketserver would print a traceback: never
+        return
 
 
 class NightLLMProxy:
