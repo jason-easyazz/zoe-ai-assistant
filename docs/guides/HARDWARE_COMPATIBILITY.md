@@ -92,8 +92,8 @@ compatibility overlay kept only so older compose commands validate.
 - Aggressive model unloading
 
 **Runtime Configuration:**
-The Pi 5 server overlay is retired. `docker-compose.pi.yml` is a no-op
-compatibility overlay; do not use it to run server-side LLM/STT containers.
+The Pi 5 server overlay is retired (its `docker-compose.pi.yml` was removed);
+do not run server-side LLM/STT containers on a Pi.
 Touch-panel and voice-device setup lives under `scripts/setup/touchscreen/` and
 the voice installer scripts.
 
@@ -358,7 +358,7 @@ If you successfully run Zoe on a platform not listed here, please open an issue 
 
 ---
 
-**Questions?** See [docs/guides/](docs/guides/) for platform-specific setup instructions.
+**Questions?** See [docs/guides/](.) for platform-specific setup instructions.
 
 ---
 
