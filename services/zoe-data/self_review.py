@@ -566,9 +566,11 @@ class Budget:
     prefill_tok_s: float = 180.0
     calls: int = 0
     tokens: int = 0
+    #: a thinking model's room: decoded before the reply, so each call's time estimate carries it (0 = no thinking: unchanged)
+    think_tokens: int = 0
 
     def estimate_s(self, prompt_chars: int, out_tokens: int) -> float:
-        return 5.0 + (prompt_chars / 3.5) / max(10.0, self.prefill_tok_s) + out_tokens / max(0.5, self.decode_tok_s)
+        return 5.0 + (prompt_chars / 3.5) / max(10.0, self.prefill_tok_s) + (out_tokens + max(0, int(self.think_tokens))) / max(0.5, self.decode_tok_s)
 
     def take(self, prompt_chars: int, out_tokens: int, now: Optional[float] = None) -> bool:
         now = time.monotonic() if now is None else now

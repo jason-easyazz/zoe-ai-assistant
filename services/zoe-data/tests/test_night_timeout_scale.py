@@ -1,0 +1,520 @@
+"""ONE timeout scale for every night job, and a thinking model's room in the chunk / time sizing.
+
+The night window sets ``ZOE_DIGEST_LLM_TIMEOUT_SCALE`` for ITS processes (a slower model; a thinking model's extra decode). Every night
+job's per-call model timeout multiplies by it, read through ONE reader (``digest_pack.llm_timeout_scale``). Unset, every touched function
+returns exactly what it returned before (each default is pinned here against the pre-change formula, copied verbatim). ``think_tokens``
+(default 0) is the thinking room the chunk sizing and the time estimates now take; 0 is the old sizing.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import math
+import types
+from pathlib import Path
+
+import httpx
+import pytest
+
+import digest_pack
+import memory_digest as md
+import night_mind as nm
+import omi_day_review as odr
+import omi_repass_clean as orc
+import self_review as sr
+import user_portrait
+
+pytestmark = pytest.mark.ci_safe
+
+REPO = Path(__file__).resolve().parents[3]
+ENV = "ZOE_DIGEST_LLM_TIMEOUT_SCALE"
+GRID = [(0, 0), (120, 64), (2400, 640), (3000, 900), (7000, 160)]
+
+
+def _load(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, REPO / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture(autouse=True)
+def _unset(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+
+
+class _Capture:
+    """``httpx.AsyncClient`` that records every timeout it is built with and answers one fixed reply."""
+
+    seen: list = []
+
+    def __init__(self, *a, timeout=None, **k):
+        _Capture.seen.append(timeout)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def post(self, *a, **k):
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{\"contradicts\": false}"}}]},
+                              request=httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions"))
+
+
+def _seconds(t) -> float:
+    return t.read if isinstance(t, httpx.Timeout) else float(t)
+
+
+# ── the one reader ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_default_scale_is_one_and_scaled_timeout_is_the_identity():
+    assert digest_pack.llm_timeout_scale() == 1.0
+    for x in (10.0, 15.0, 90.0, 221.7):
+        assert digest_pack.scaled_timeout(x) is x
+
+
+@pytest.mark.parametrize("raw,want", [("2.4", 2.4), ("5", 5.0), ("", 1.0), ("x", 1.0), ("0", 1.0), ("-2", 1.0)])
+def test_scale_values(monkeypatch, raw, want):
+    monkeypatch.setenv(ENV, raw)
+    assert digest_pack.llm_timeout_scale() == want
+    assert md._llm_timeout(10.0) == 10.0 * want
+
+
+def test_one_variable_one_reader():
+    """No night job reads the variable itself: the reader is digest_pack's (so a second, drifting scale cannot appear)."""
+    import re
+
+    read = re.compile(r"(?:env_\w+|getenv|environ\.get|environ\[)\(?\s*[\"']" + ENV)
+    roots = [REPO / "services" / "zoe-data", REPO / "scripts" / "maintenance"]
+    readers = [p.name for root in roots for p in root.glob("*.py") if read.search(p.read_text(encoding="utf-8"))]
+    assert readers == [], readers
+    assert read.search('env_float("' + ENV + '", 1.0)'), "negative control: the pattern sees a direct read"
+
+
+# ── memory_digest: the contradiction judge is base x scale (it was already; pinned) ───────────────────────────────────
+
+@pytest.mark.parametrize("raw,want", [(None, 15.0), ("3", 45.0)])
+def test_contradiction_timeout_is_base_times_scale(monkeypatch, raw, want):
+    if raw is not None:
+        monkeypatch.setenv(ENV, raw)
+    _Capture.seen = []
+    monkeypatch.setattr(md.httpx, "AsyncClient", _Capture)
+    asyncio.run(md._is_contradiction("User likes tea.", "User dislikes tea."))
+    assert [_seconds(t) for t in _Capture.seen] == [want]
+
+
+# ── night_mind ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_night_mind_timeout_default_is_the_module_formula():
+    cfg = nm.Config(decode_tok_s=3.6, prefill_tok_s=136.0)
+    for p, m in GRID:
+        assert cfg.timeout_for(p, m) == nm.timeout_for(p, m, 3.6, 136.0)
+
+
+def test_night_mind_timeout_scales(monkeypatch):
+    monkeypatch.setenv(ENV, "2.4")
+    cfg = nm.Config(decode_tok_s=3.6, prefill_tok_s=136.0)
+    for p, m in GRID:
+        assert cfg.timeout_for(p, m) == round(nm.timeout_for(p, m, 3.6, 136.0) * 2.4, 1)
+
+
+def test_night_mind_chunk_budget_default_is_unchanged_and_think_room_comes_off():
+    for ctx in (4096, 8192, 16384):
+        cfg = nm.Config(ctx_tokens=ctx, chunk_tokens=nm.default_chunk_tokens(ctx))
+        old = max(120, min(cfg.chunk_tokens, ctx - nm.fixed_prompt_tokens() - nm.MOMENT_MAX_TOKENS - 300))
+        assert cfg.chunk_budget == old
+    tight = nm.Config(ctx_tokens=4096, chunk_tokens=4000)
+    assert nm.Config(ctx_tokens=4096, chunk_tokens=4000, think_tokens=768).chunk_budget == max(120, tight.chunk_budget - 768)
+    assert nm.config_from_env(ctx_tokens=8192).think_tokens == 0
+    assert nm.config_from_env(ctx_tokens=8192, think_tokens=512).think_tokens == 512
+
+
+# ── omi_day_review ─────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_day_review_timeout_default_and_scaled(monkeypatch):
+    cfg = odr.Config(decode_tok_s=3.6, prefill_tok_s=136.0)
+    assert [cfg.timeout_for(p, m) for p, m in GRID] == [nm.timeout_for(p, m, 3.6, 136.0) for p, m in GRID]
+    monkeypatch.setenv(ENV, "4")
+    assert [cfg.timeout_for(p, m) for p, m in GRID] == [round(nm.timeout_for(p, m, 3.6, 136.0) * 4, 1) for p, m in GRID]
+
+
+def test_day_review_chunk_and_cost_default_unchanged_and_take_think_room():
+    for ctx in (4096, 8192, 32768):
+        old_room = ctx - odr.est_tokens(odr.SYSTEM + odr.USER) - odr.ITEM_MAX_TOKENS - 300
+        old = max(400, min(nm.default_chunk_tokens(ctx), old_room))
+        assert odr.config_from_env(ctx_tokens=ctx).chunk_tokens == old
+        assert odr.config_from_env(ctx_tokens=ctx, think_tokens=768).chunk_tokens == max(400, min(nm.default_chunk_tokens(ctx), old_room - 768))
+    chunk = [odr.Line(id="r1.1", recording_id="r1", at="10:00", text="we planned the picnic for saturday at the park", speaker="you")]
+    cfg = odr.Config(decode_tok_s=4.0, prefill_tok_s=136.0)
+    prompt = sum(odr.est_tokens(m["content"]) for m in odr.messages_for(chunk))
+    old = prompt / max(1.0, cfg.prefill_tok_s) + odr.PLAN_OUT_FRACTION * odr.ITEM_MAX_TOKENS / max(0.1, cfg.decode_tok_s)
+    assert odr.call_cost_s(chunk, cfg) == old
+    thinking = odr.Config(decode_tok_s=4.0, prefill_tok_s=136.0, think_tokens=400)
+    assert math.isclose(odr.call_cost_s(chunk, thinking) - old, 400 / 4.0)
+
+
+# ── self_review ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_self_review_estimate_default_unchanged_and_takes_think_room():
+    b = sr.Budget(decode_tok_s=6.5, prefill_tok_s=180.0)
+    for chars, out in ((0, 0), (1200, 160), (9000, 60)):
+        assert b.estimate_s(chars, out) == 5.0 + (chars / 3.5) / max(10.0, 180.0) + out / max(0.5, 6.5)
+    t = sr.Budget(decode_tok_s=6.5, prefill_tok_s=180.0, think_tokens=650)
+    assert math.isclose(t.estimate_s(1200, 160) - b.estimate_s(1200, 160), 100.0)
+
+
+def test_self_review_cli_call_timeout(monkeypatch):
+    cli = _load("zoe_self_review_cli_scale", "scripts/maintenance/zoe-self-review.py")
+    for p, m in GRID:
+        old = 20.0 + m / max(0.5, 6.5) * 1.5 + p / max(20.0, 180.0)
+        assert cli.call_timeout_s(p, m, 6.5, 180.0) == old
+    monkeypatch.setenv(ENV, "3")
+    assert cli.call_timeout_s(3000, 160, 6.5, 180.0) == (20.0 + 160 / 6.5 * 1.5 + 3000 / 180.0) * 3
+
+
+# ── the fixed-second callers: struggle proposals, the clean read, the portrait ─────────────────────────────────────────
+
+@pytest.mark.parametrize("raw,mult", [(None, 1.0), ("2.5", 2.5)])
+def test_struggle_clean_read_and_portrait_timeouts(monkeypatch, raw, mult):
+    if raw is not None:
+        monkeypatch.setenv(ENV, raw)
+    _Capture.seen = []
+    monkeypatch.setattr(httpx, "AsyncClient", _Capture)
+    cli = _load("zoe_struggle_cli_scale", "scripts/maintenance/zoe-struggle-proposals.py")
+    msgs = [{"role": "user", "content": "x" * 300}]
+    asyncio.run(cli.make_llm("http://127.0.0.1:9/v1", "m", 6.5, 180.0)(msgs, 160))
+    asyncio.run(orc.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops"))
+    monkeypatch.setattr(user_portrait.httpx, "AsyncClient", _Capture)
+    asyncio.run(user_portrait._call_llm_for_portrait("synthetic prompt"))
+    struggle = 20.0 + 160 / 6.5 * 1.5 + (300 // 3 + 16) / 180.0
+    assert [_seconds(t) for t in _Capture.seen] == [struggle * mult, 90.0 * mult, 90.0 * mult]
+
+
+# ── every night job's HTTP timeout goes through the ONE helper (static scan of the window's job table) ─────────────────
+
+ZD = "services/zoe-data/"
+MS = "scripts/maintenance/"
+#: the client code of each job in the night window's job table (``scripts/night/night_window.py`` ``Config.jobs``): the job's script and
+#: every zoe-data module on its path that talks to a model. A job added to the table without an entry here turns the scan red.
+JOB_CLIENTS = {
+    "digest": ["scripts/night/jobs/night_digest.py", ZD + "memory_digest.py", ZD + "night_mind.py", ZD + "digest_pack.py"],
+    "dreaming": [MS + "zoe-nightly-dreaming.py", ZD + "memory_digest.py", ZD + "user_portrait.py", ZD + "conversation_notes.py",
+                 ZD + "agent_sync.py", ZD + "user_model_card.py", ZD + "now_card.py", ZD + "anticipation.py", ZD + "memory_lint.py",
+                 ZD + "proactive/selector.py"],
+    "extract_prepass": [MS + "zoe-night-extract.py", ZD + "night_extract.py"],      # a subprocess worker (GLiNER), no HTTP model call
+    "night_mind": [MS + "zoe-night-mind.py", ZD + "night_mind.py"],
+    "struggle_proposals": [MS + "zoe-struggle-proposals.py", ZD + "struggle_proposals.py"],
+    "self_review": [MS + "zoe-self-review.py", ZD + "self_review.py"],
+    "omi_cleanread": [MS + "zoe-omi-cleanread.py", ZD + "omi_repass_clean.py"],
+    "omi_day_review": [MS + "zoe-omi-day-review.py", ZD + "omi_day_review.py"],
+}
+#: (file, enclosing function): HTTP calls that are not a model completion, with why
+NOT_A_MODEL_CALL = {
+    (ZD + "night_mind.py", "probe_model"): "an 8 s liveness probe before the pass",
+    (ZD + "omi_day_review.py", "_brain_slots_busy"): "a 2 s /slots probe on the daytime lane",
+    (ZD + "agent_sync.py", "_brain_registers_web_search"): "a 2 s brain capability probe",
+    (MS + "zoe-nightly-dreaming.py", "_api"): "the zoe-data maintenance API (index compaction), not a model",
+    # NOT completions, so deliberately NOT scaled: a stalled tokenizer must hand over to the chars/2 fallback in 5 s, not 5 s x scale
+    (ZD + "user_portrait.py", "_tokenize_count"): "a 5 s /tokenize count before the portrait call (its fallback is a conservative bound)",
+}
+
+
+def _window_jobs() -> set:
+    import ast
+
+    tree = ast.parse((REPO / "scripts" / "night" / "night_window.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "jobs" and isinstance(node.value, ast.Tuple):
+            return {e.value for e in node.value.elts}
+    raise AssertionError("the night window's job table (Config.jobs) was not found")
+
+
+#: the calls a timeout may BE (each pinned to digest_pack.scaled_timeout by test_every_wrapper_routes_to_the_one_helper). ``timeout_for`` counts
+#: only as a METHOD (``cfg.timeout_for``): the module-level ``night_mind.timeout_for`` / ``digest_pack.timeout_for`` are unscaled.
+TIMEOUT_CALLS = {"scaled_timeout", "_llm_timeout", "_pass_timeout", "call_timeout_s"}
+PAIR_CALL = "night_timeout"            # returns (wait, headers) for ONE base: unpacked, the two cannot disagree
+
+
+def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
+    """``[(function, line)]`` of every HTTP client / request in ``src`` whose timeout is not the helper's, or whose headers are not the
+    helper's headers FOR THAT SAME timeout. Structural (ast), not textual: the timeout must BE a helper call (through a local, a
+    parameter whose every in-file caller passes one, a closure's free variable, an ``x if c else y`` of two, or a walrus), optionally
+    wrapped only in ``httpx.Timeout(<it>, ...)``; the headers must be ``timeout_headers(<the same name>)`` (alone or ``**``-merged into a
+    dict), or the second half of the same ``night_timeout(...)`` unpacking the timeout came from."""
+    import ast
+
+    tree = ast.parse(src)
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+
+    def enclosing(node):
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return node
+        return None
+
+    def name_of(call) -> str:
+        f = call.func
+        return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+
+    def helper_call(e) -> bool:
+        if not isinstance(e, ast.Call):
+            return False
+        n = name_of(e)
+        return n in TIMEOUT_CALLS or (n == "timeout_for" and isinstance(e.func, ast.Attribute)
+                                      and getattr(e.func.value, "id", "") not in ("night_mind", "digest_pack", "nm", "dp"))
+
+    def binding(name: str, fn):
+        """``("assign", value)`` / ``("pair", assign_node, index)`` / ``("param", fn, index_or_None)`` / None, searching outwards."""
+        while fn is not None:
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign):
+                    for t in n.targets:
+                        if getattr(t, "id", "") == name:
+                            return ("assign", n.value)
+                        if isinstance(t, ast.Tuple):
+                            for i, el in enumerate(t.elts):
+                                if getattr(el, "id", "") == name:
+                                    return ("pair", n, i)
+                if isinstance(n, ast.NamedExpr) and n.target.id == name:
+                    return ("assign", n.value)
+            args = [a.arg for a in fn.args.args]
+            if name in args or name in [a.arg for a in fn.args.kwonlyargs]:
+                return ("param", fn, args.index(name) if name in args else None)
+            fn = enclosing(fn)
+        return None
+
+    def timeout_ok(e, fn, depth=0) -> bool:
+        if depth > 5 or e is None:
+            return False
+        if isinstance(e, ast.NamedExpr):
+            return timeout_ok(e.value, fn, depth + 1)
+        if helper_call(e):
+            return True
+        if isinstance(e, ast.IfExp):
+            return timeout_ok(e.body, fn, depth + 1) and timeout_ok(e.orelse, fn, depth + 1)
+        if isinstance(e, ast.Name):
+            b = binding(e.id, fn)
+            if b is None:
+                return False
+            if b[0] == "assign":
+                return timeout_ok(b[1], fn, depth + 1)
+            if b[0] == "pair":
+                return b[2] == 0 and isinstance(b[1].value, ast.Call) and name_of(b[1].value) == PAIR_CALL
+            pfn, idx = b[1], b[2]
+            if parents.get(pfn) is not None and enclosing(pfn) is not None:
+                return False                                  # a closure's own parameter: comes from a factory call, not checked
+            calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and name_of(c) == pfn.name]
+            args = []
+            for c in calls:
+                kw = [k.value for k in c.keywords if k.arg == e.id]
+                args += kw or ([c.args[idx]] if idx is not None and idx < len(c.args) else [])
+            return bool(args) and all(timeout_ok(x, enclosing(x), depth + 1) for x in args)
+        return False
+
+    def unwrap(e):
+        """``httpx.Timeout(x, ...)`` -> x (only that wrapper); a walrus -> its target name."""
+        if isinstance(e, ast.Call) and name_of(e) == "Timeout" and e.args:
+            e = e.args[0]
+        return ast.Name(id=e.target.id) if isinstance(e, ast.NamedExpr) else e
+
+    def headers_ok(h, t, fn) -> bool:
+        if h is None:
+            return False
+        if isinstance(h, ast.Dict):
+            return any(k is None and headers_ok(v, t, fn) for k, v in zip(h.keys, h.values))
+        if isinstance(h, ast.Call) and name_of(h) == "timeout_headers" and len(h.args) == 1:
+            return isinstance(t, ast.Name) and isinstance(h.args[0], ast.Name) and h.args[0].id == t.id
+        if isinstance(h, ast.Name) and isinstance(t, ast.Name):
+            bh, bt = binding(h.id, fn), binding(t.id, fn)
+            return bool(bh and bt and bh[0] == bt[0] == "pair" and bh[1] is bt[1] and bh[2] == 1 and bt[2] == 0)
+        return False
+
+    bad = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        n = name_of(node)
+        tmo = next((k.value for k in node.keywords if k.arg == "timeout"), None)
+        on_httpx = isinstance(node.func, ast.Attribute) and getattr(node.func.value, "id", "") == "httpx"
+        verbs = ("get", "post", "put", "patch", "delete", "request", "stream")
+        client = n in ("AsyncClient", "Client")
+        module_request = (on_httpx and n in verbs) or n == "urlopen"
+        instance_request = not on_httpx and n in verbs and tmo is not None
+        if client or module_request or instance_request:
+            needs_headers = n != "urlopen"
+        elif n == "Timeout" and node.args and not isinstance(parents.get(node), ast.keyword):
+            tmo, needs_headers = node.args[0], False
+        else:
+            continue
+        fn = enclosing(node)
+        if (rel, getattr(fn, "name", "")) in NOT_A_MODEL_CALL:
+            continue
+        hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
+        inner = unwrap(tmo) if tmo is not None else None
+        # no timeout (the library default), a timeout that is not the helper's, or headers not the helper's for THAT timeout: red
+        if inner is None or not timeout_ok(tmo if not isinstance(tmo, ast.Call) or name_of(tmo) != "Timeout" else tmo.args[0], fn) \
+                or (needs_headers and not headers_ok(hdr, inner, fn)):
+            bad.append((getattr(fn, "name", "<module>"), node.lineno))
+    return bad
+
+
+def test_the_job_table_is_covered():
+    assert _window_jobs() == set(JOB_CLIENTS), "a night job was added or removed: list its client code in JOB_CLIENTS"
+
+
+def test_every_night_job_timeout_goes_through_the_helper():
+    bad = {}
+    for job, files in JOB_CLIENTS.items():
+        for rel in files:
+            found = unscaled_timeouts((REPO / rel).read_text(encoding="utf-8"), rel)
+            if found:
+                bad[f"{job}:{rel}"] = found
+    assert bad == {}, bad
+
+
+def test_the_scan_says_red():
+    """Red controls: a bare number, a local from a bare number, and a closure parameter all count; a helper does not."""
+    assert unscaled_timeouts("import httpx\nasync def f():\n    async with httpx.AsyncClient(timeout=45.0) as c:\n        pass\n")
+    assert unscaled_timeouts("import httpx\ndef f(m):\n    t = 20.0 + m / 6.5\n    return httpx.Timeout(t, connect=8.0)\n")
+    assert unscaled_timeouts("import httpx\ndef mk(s):\n    async def call():\n        async with httpx.AsyncClient(timeout=httpx.Timeout(s)) as c:\n            pass\n    return call\n")
+    assert unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(45.0)) as c:\n        pass\n"), \
+        "a scaled client without the X-Zoe-Timeout-S headers is red"
+    assert unscaled_timeouts("import httpx\nasync def f():\n    async with httpx.AsyncClient() as c:\n        pass\n"), \
+        "a client with NO timeout (the library default) is red"
+    assert unscaled_timeouts("import httpx\nasync def f():\n    return httpx.post('http://x/v1/chat/completions', json={})\n"), \
+        "a module-level request with no timeout is red"
+    assert unscaled_timeouts("import httpx, digest_pack\nasync def f(c):\n    await c.post('u', json={}, timeout=digest_pack.scaled_timeout(9.0))\n"), \
+        "a per-request scaled timeout without the per-request headers is red"
+    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f(c):\n    t, h = digest_pack.night_timeout(9.0)\n"
+                                 "    await c.post('u', json={}, timeout=t, headers=h)\n")
+    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    t, h = digest_pack.night_timeout(45.0)\n"
+                                 "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n")
+    assert not unscaled_timeouts("import httpx\nasync def g(t):\n    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"
+                                 "        pass\nasync def h():\n    await g(_llm_timeout(9.0))\n")
+
+
+def test_the_scan_says_red_on_lookalikes_and_mismatched_bases():
+    """The helper must BE the timeout (not appear somewhere in it), the headers must be the helper's for THAT timeout."""
+    H = "import httpx, digest_pack\nasync def f():\n"
+    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0) * 0 + 45\n"
+                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n"), \
+        "an expression that merely CONTAINS the helper is red"
+    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
+                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(45)) as c:\n        pass\n"), \
+        "headers for a different value than the timeout are red"
+    assert unscaled_timeouts(H + "    t1 = digest_pack.scaled_timeout(45.0)\n    t2 = digest_pack.scaled_timeout(9.0)\n"
+                             "    async with httpx.AsyncClient(timeout=t1, headers=digest_pack.timeout_headers(t2)) as c:\n        pass\n"), \
+        "mismatched bases (two helper calls) are red"
+    assert unscaled_timeouts(H + "    a, h = digest_pack.night_timeout(45.0)\n    b, _ = digest_pack.night_timeout(9.0)\n"
+                             "    async with httpx.AsyncClient(timeout=b, headers=h) as c:\n        pass\n"), \
+        "mismatched bases (two night_timeout pairs) are red"
+    assert not unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
+                                 "    async with httpx.AsyncClient(timeout=httpx.Timeout(t, connect=8.0),"
+                                 " headers={**digest_pack.timeout_headers(t), 'Accept': 'x'}) as c:\n        pass\n")
+
+
+def test_every_wrapper_routes_to_the_one_helper():
+    import inspect
+
+    cli = _load("zoe_self_review_cli_scan", "scripts/maintenance/zoe-self-review.py")
+    for fn in (md._llm_timeout, nm.Config.timeout_for, odr.Config.timeout_for, cli.call_timeout_s):
+        assert "digest_pack.scaled_timeout(" in inspect.getsource(fn), fn
+    assert "_llm_timeout(" in inspect.getsource(md._pass_timeout)
+
+
+# ── X-Zoe-Timeout-S: every night caller tells the proxy its own base ──────────────────────────────────────────────────
+
+def test_helper_returns_the_wait_and_the_header(monkeypatch):
+    assert digest_pack.night_timeout(90.0) == (90.0, {})
+    assert digest_pack.timeout_headers(90.0) == {}
+    monkeypatch.setenv(ENV, "2.4")
+    wait, hdr = digest_pack.night_timeout(90.0)
+    assert math.isclose(wait, 216.0) and hdr == {"X-Zoe-Timeout-S": "90"}
+    assert digest_pack.timeout_headers(digest_pack.scaled_timeout(221.7, ndigits=1)) == {"X-Zoe-Timeout-S": "221.7"}
+
+
+class _Hdrs(_Capture):
+    """Records (timeout, headers) per client."""
+
+    def __init__(self, *a, timeout=None, headers=None, **k):
+        _Capture.seen.append((timeout, dict(headers or {})))
+
+
+def _callers():
+    """Drive each night caller once (the job's real client code; the reply is fixed). Returns [(name, wait, headers)]."""
+    import conversation_notes
+
+    _Capture.seen = []
+    out = []
+    names = []
+
+    async def drive():
+        cfg = nm.Config(url="http://127.0.0.1:9", decode_tok_s=3.6, prefill_tok_s=136.0)
+        dcfg = odr.Config(url="http://127.0.0.1:9", decode_tok_s=3.6, prefill_tok_s=136.0)
+        msgs = [{"role": "user", "content": "x"}]
+        struggle = _load("zoe_struggle_cli_hdr", "scripts/maintenance/zoe-struggle-proposals.py")
+        review = _load("zoe_self_review_cli_hdr", "scripts/maintenance/zoe-self-review.py")
+        steps = [
+            ("contradiction", lambda: md._is_contradiction("User likes tea.", "User dislikes tea.")),
+            ("concept_tags", lambda: md._extract_concept_tags("User likes tea.")),
+            ("facts", lambda: md._facts_call("synthetic day", md._llm_timeout(45.0))),
+            ("emotional", lambda: md._emotional_call("synthetic day", md._llm_timeout(30.0))),
+            ("notes", lambda: conversation_notes._complete(msgs)),
+            ("portrait", lambda: user_portrait._call_llm_for_portrait("synthetic prompt")),
+            ("clean_read", lambda: orc.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops")),
+            ("struggle", lambda: struggle.make_llm("http://127.0.0.1:9/v1", "m", 6.5, 180.0)(msgs, 160)),
+            ("self_review", lambda: review.make_llm("http://127.0.0.1:9/v1", "m", 6.5, 180.0)(msgs, 160)),
+            ("night_mind", lambda: nm._complete(msgs, 64, cfg, {})),
+            ("day_review", lambda: odr._complete(msgs, dcfg, {})),
+        ]
+        for name, call in steps:
+            names.append(name)
+            try:
+                await call()
+            except Exception:  # noqa: BLE001 - the fixed reply fits no parser; only the client each caller built matters here
+                pass
+    asyncio.run(drive())
+    return names
+
+
+def _drive_with(monkeypatch, cls):
+    monkeypatch.setattr(httpx, "AsyncClient", cls)
+    for mod in (md, user_portrait):
+        monkeypatch.setattr(mod.httpx, "AsyncClient", cls)
+    return _callers()
+
+
+def test_header_absent_at_default_and_present_with_the_base_when_scaled(monkeypatch):
+    _drive_with(monkeypatch, _Hdrs)
+    assert _Capture.seen and all(h == {} for _t, h in _Capture.seen), _Capture.seen
+    plain = [_seconds(t) for t, _h in _Capture.seen]
+    monkeypatch.setenv(ENV, "2.4")
+    _drive_with(monkeypatch, _Hdrs)
+    scaled = _Capture.seen
+    assert len(scaled) == len(plain) >= 11
+    for base, (t, h) in zip(plain, scaled):
+        assert h == {"X-Zoe-Timeout-S": f"{base:.3f}".rstrip("0").rstrip(".")}, (base, h)
+        assert math.isclose(_seconds(t), base * 2.4, abs_tol=0.051)
+
+
+def test_header_check_says_red_when_a_caller_drops_the_header(monkeypatch):
+    """Red control on a REAL caller: the clean read's client with its ``headers=`` removed (a source copy) sends no header when scaled."""
+    src = Path(orc.__file__).read_text(encoding="utf-8")
+    assert src.count(", headers=headers)") == 1
+    broken = types.ModuleType("omi_repass_clean_no_header")
+    import sys
+    monkeypatch.setitem(sys.modules, broken.__name__, broken)        # its dataclasses look their module up by name
+    exec(compile(src.replace(", headers=headers)", ")"), "omi_repass_clean_no_header", "exec"), broken.__dict__)
+    monkeypatch.setenv(ENV, "2.4")
+    monkeypatch.setattr(httpx, "AsyncClient", _Hdrs)
+    _Capture.seen = []
+    asyncio.run(orc.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops"))
+    asyncio.run(broken.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops"))
+    (_t1, real), (_t2, dropped) = _Capture.seen
+    assert real == {"X-Zoe-Timeout-S": "90"} and dropped == {}, "the per-caller assertion above would fail on the copy"
+

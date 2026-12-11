@@ -36,7 +36,6 @@ import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
 from routers.journal import CREATED_AT_VALID_TIMESTAMP_SQL
-from typed_env import env_float
 from user_filters import GUEST_USERS, drop_synthetic_users, is_unidentified, message_owner_expr
 import distress_handoff   # the distress hand-off's text test: a turn it enforces is never digested
 from memory_provenance import off_record_sql as _off_record_sql
@@ -72,8 +71,7 @@ def _llm_timeout(seconds: float) -> float:
     that decodes several times slower and sets the scale for ITS processes only; the live service never does.
     Read at call time so a test or a runner can set it after import. An unparsable or non-positive value is 1.0.
     """
-    scale = env_float("ZOE_DIGEST_LLM_TIMEOUT_SCALE", 1.0)
-    return seconds * (scale if scale > 0 else 1.0)
+    return digest_pack.scaled_timeout(seconds)
 
 
 def _pass_timeout(legacy_s: float, system: str, prompt: str, max_tokens: int) -> float:
@@ -1090,7 +1088,7 @@ async def run_turn_digest(
         try:
             _t_llm = time.monotonic()
             async def _llm() -> str:
-                async with httpx.AsyncClient(timeout=_llm_timeout(20.0 if _max_tokens == 256 else _CLAIM_TIMEOUT_S)) as client:
+                async with httpx.AsyncClient(timeout=(_t := _llm_timeout(20.0 if _max_tokens == 256 else _CLAIM_TIMEOUT_S)), headers=digest_pack.timeout_headers(_t)) as client:
                     resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
                     resp.raise_for_status()
                     return resp.json()["choices"][0]["message"]["content"].strip()
@@ -1760,7 +1758,7 @@ async def _emotional_call(transcript: str, timeout: float) -> "list | None":
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=digest_pack.timeout_headers(timeout)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             raw = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "[]").strip()
@@ -2247,7 +2245,7 @@ async def _facts_call(transcript: str, timeout: float) -> list[dict]:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=digest_pack.timeout_headers(timeout)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             raw = resp.json()
@@ -2409,7 +2407,7 @@ async def _is_contradiction(new_fact: str, existing_fact: str) -> bool:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=_llm_timeout(15.0)) as client:
+        async with httpx.AsyncClient(timeout=(_t := _llm_timeout(15.0)), headers=digest_pack.timeout_headers(_t)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             text = resp.json()["choices"][0]["message"]["content"].strip()
@@ -2810,7 +2808,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
     """Use Gemma to extract concept tags from a fact. Returns [] on failure."""
     prompt = _CONCEPT_EXTRACTION_PROMPT.format(fact=fact[:300])
     try:
-        async with httpx.AsyncClient(timeout=_llm_timeout(10.0)) as client:
+        async with httpx.AsyncClient(timeout=(_t := _llm_timeout(10.0)), headers=digest_pack.timeout_headers(_t)) as client:
             resp = await client.post(
                 f"{_GEMMA_URL}/v1/chat/completions",
                 json={
@@ -2819,8 +2817,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
                     "max_tokens": 60,
                     "temperature": 0.1,
                 },
-                timeout=_llm_timeout(10.0),
-            )
+            )                       # the client's timeout (the same _llm_timeout(10.0)) and its X-Zoe-Timeout-S headers apply
         text = resp.json()["choices"][0]["message"]["content"].strip()
         start = text.find("[")
         end = text.rfind("]") + 1
@@ -3151,7 +3148,7 @@ async def _synthesis_pass(user_id: str) -> dict:
             prompt = _build_synthesis_prompt(tag, sample)
 
             try:
-                async with httpx.AsyncClient(timeout=_llm_timeout(20.0)) as client:
+                async with httpx.AsyncClient(timeout=(_t := _llm_timeout(20.0)), headers=digest_pack.timeout_headers(_t)) as client:
                     resp = await client.post(
                         f"{_GEMMA_URL}/v1/chat/completions",
                         json={
@@ -3472,7 +3469,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
                    if chunked else _llm_timeout(45.0))
         cov.calls += 1
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout, headers=digest_pack.timeout_headers(timeout)) as client:
                 resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
                 raw = resp.json()["choices"][0]["message"]["content"] or ""

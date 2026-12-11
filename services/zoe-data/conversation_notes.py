@@ -225,7 +225,7 @@ async def _complete(messages: list) -> str:
     timeout = md._pass_timeout(45.0, "", text, _NOTE_MAX_TOKENS)
 
     async def _llm_call() -> str:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, headers=md.digest_pack.timeout_headers(timeout)) as client:
             resp = await client.post(f"{md._GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             return resp.json()["choices"][0]["message"]["content"] or ""

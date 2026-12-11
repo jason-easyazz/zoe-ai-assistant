@@ -44,6 +44,7 @@ CHUNK_TOKENS_ENV = "ZOE_DIGEST_CHUNK_TOKENS"
 DECODE_ENV = "ZOE_DIGEST_DECODE_TOK_S"
 PREFILL_ENV = "ZOE_DIGEST_PREFILL_TOK_S"
 SLOT_ENV = "ZOE_BRAIN_SLOT_TOKENS"            # the slot every digest pass talks to (memory_digest already reads it for the synthesis budget)
+TIMEOUT_SCALE_ENV = "ZOE_DIGEST_LLM_TIMEOUT_SCALE"   # the night window's ONE timeout scale for every night job's model call
 
 BASE_CTX = 8192
 BASE_CHUNK_TOKENS = 2400                       # owner's words per map call at the 8k slot (night_mind.BASE_CHUNK_TOKENS)
@@ -99,16 +100,63 @@ def prefill_tok_s() -> float:
     return _env_float(PREFILL_ENV, PREFILL_TOK_S, 5.0, 20000.0)
 
 
+def llm_timeout_scale() -> float:
+    """THE night jobs' model-call timeout scale: ``ZOE_DIGEST_LLM_TIMEOUT_SCALE`` (default 1.0 = unchanged), set by the night window for ITS
+    processes only (a slower model, and a thinking model's room); the live service never sets it. Every night job's per-call timeout multiplies
+    by it (the digest's fixed timeouts, ``night_mind`` / ``omi_day_review`` / the self-review's rate-derived ones). Read at call time. An
+    unparsable or non-positive value is 1.0."""
+    scale = env_float(TIMEOUT_SCALE_ENV, 1.0)
+    return scale if scale > 0 else 1.0
+
+
+#: the caller's OWN base timeout in seconds (before the scale), sent to the night LLM proxy (scripts/night/night_llm_proxy.py) so it can fit
+#: its thinking call and its retry inside what this caller waits, for any base. Only when the scale is not 1.0 (a default request is unchanged).
+CALLER_TIMEOUT_HEADER = "X-Zoe-Timeout-S"
+
+
+class NightTimeout(float):
+    """A scaled timeout (the number the caller waits) that remembers its base (``.base``), so the header can travel with it."""
+
+    base: float
+
+
+def scaled_timeout(seconds: float, *, ndigits: Optional[int] = None) -> float:
+    """THE helper every night job's model-call timeout goes through: ``seconds`` x ``llm_timeout_scale()`` (rounded to ``ndigits`` when
+    given). Exactly ``seconds`` (the same object, unrounded) at the default scale, so an unset scale is byte-identical; scaled, a
+    ``NightTimeout`` carrying the base for ``timeout_headers``. Pinned for every night job's client code by
+    ``tests/test_night_timeout_scale.py`` (a static scan of the window's job table)."""
+    scale = llm_timeout_scale()
+    if scale == 1.0:
+        return seconds
+    out = NightTimeout(seconds * scale if ndigits is None else round(seconds * scale, ndigits))
+    out.base = float(seconds)
+    return out
+
+
+def timeout_headers(timeout: float) -> "dict[str, str]":
+    """The request headers that go with a ``scaled_timeout``: ``{X-Zoe-Timeout-S: <base>}`` when it was scaled, ``{}`` at the default (llama-server
+    reads only the headers it knows - Authorization, X-Api-Key, Origin, Accept-Encoding, If-None-Match - so the extra one is harmless there too)."""
+    base = getattr(timeout, "base", None)
+    return {CALLER_TIMEOUT_HEADER: f"{base:.3f}".rstrip("0").rstrip(".")} if base else {}
+
+
+def night_timeout(seconds: float, *, ndigits: Optional[int] = None) -> "tuple[float, dict[str, str]]":
+    """``(the timeout to wait, the headers to send)`` for one night model call whose own base timeout is ``seconds``."""
+    out = scaled_timeout(seconds, ndigits=ndigits)
+    return out, timeout_headers(out)
+
+
 def default_chunk_tokens(ctx: int) -> int:
     return int(max(600, min(12000, BASE_CHUNK_TOKENS * (ctx / BASE_CTX))))
 
 
-def chunk_budget(fixed_tokens: int, out_tokens: int, *, ctx: Optional[int] = None) -> int:
+def chunk_budget(fixed_tokens: int, out_tokens: int, *, ctx: Optional[int] = None, think_tokens: int = 0) -> int:
     """Turn-tokens one map call may carry: the night mind's 2,400 at 8k (scaled with the slot), never more than what is left of the slot
-    once the instructions (``fixed_tokens``), the reply cap (``out_tokens``) and the margin are counted."""
+    once the instructions (``fixed_tokens``), the reply cap (``out_tokens``), a thinking model's room (``think_tokens``, default 0 = no
+    thinking: unchanged) and the margin are counted."""
     ctx = ctx or ctx_tokens()
     want = _env_int("ZOE_DIGEST_CHUNK_TOKENS", 0, 0, 20000) or default_chunk_tokens(ctx)
-    room = ctx - fixed_tokens - out_tokens - MARGIN_TOKENS
+    room = ctx - fixed_tokens - out_tokens - max(0, int(think_tokens)) - MARGIN_TOKENS
     return max(MIN_BUDGET, min(want, room))
 
 

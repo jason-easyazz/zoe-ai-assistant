@@ -693,17 +693,23 @@ class Config:
     cancel: Optional[Callable[[], str]] = None
     #: the night lane's ``time.monotonic()`` deadline (the CLI's ``--budget-s``): a day that would not finish before it is not started
     deadline: Optional[float] = None
+    #: a thinking model's room (reasoning tokens in the slot and in the decode): 0 = no thinking, sizing unchanged
+    think_tokens: int = 0
 
     def timeout_for(self, prompt_tokens: int, max_tokens: int) -> float:
+        """The per-call HTTP timeout: ``night_mind.timeout_for`` at the measured rates, times the night window's ONE timeout scale
+        (``digest_pack.llm_timeout_scale``; 1.0 = unchanged)."""
+        import digest_pack
         import night_mind
-        return night_mind.timeout_for(prompt_tokens, max_tokens, self.decode_tok_s, self.prefill_tok_s)
+        return digest_pack.scaled_timeout(night_mind.timeout_for(prompt_tokens, max_tokens, self.decode_tok_s, self.prefill_tok_s), ndigits=1)
 
 
 def call_cost_s(chunk: Sequence["Line"], cfg: Config) -> float:
     """What one call is expected to take at the server's measured rates: its packed prompt at the prefill rate plus the expected reply
     (``PLAN_OUT_FRACTION`` of the cap) at the decode rate. An ESTIMATE for planning; the per-call HTTP timeout stays ``timeout_for``."""
     prompt = sum(est_tokens(m["content"]) for m in messages_for(chunk))
-    return prompt / max(1.0, cfg.prefill_tok_s) + PLAN_OUT_FRACTION * ITEM_MAX_TOKENS / max(0.1, cfg.decode_tok_s)
+    out = PLAN_OUT_FRACTION * ITEM_MAX_TOKENS + max(0, int(cfg.think_tokens))     # a thinking model decodes its room first (0 = unchanged)
+    return prompt / max(1.0, cfg.prefill_tok_s) + out / max(0.1, cfg.decode_tok_s)
 
 
 def day_cost_s(chunks: Sequence[Sequence["Line"]], cfg: Config) -> float:
@@ -711,15 +717,17 @@ def day_cost_s(chunks: Sequence[Sequence["Line"]], cfg: Config) -> float:
 
 
 def config_from_env(*, url: str = "", model: str = "", ctx_tokens: Optional[int] = None, decode_tok_s: Optional[float] = None,
-                    prefill_tok_s: Optional[float] = None, lane_name: str = "night") -> Config:
+                    prefill_tok_s: Optional[float] = None, lane_name: str = "night", think_tokens: int = 0) -> Config:
+    """``think_tokens``: a thinking model's room, taken off the chunk's share of the slot (0 = no thinking: unchanged)."""
     import night_mind
+    think = max(0, int(think_tokens or 0))
     ctx = int(ctx_tokens or _env_int("ZOE_BRAIN_SLOT_TOKENS", 8192, 2048, 262144))
     chunk = night_mind.default_chunk_tokens(ctx)
-    room = ctx - est_tokens(SYSTEM + USER) - ITEM_MAX_TOKENS - 300
+    room = ctx - est_tokens(SYSTEM + USER) - ITEM_MAX_TOKENS - think - 300
     return Config(url=night_mind._normalize_base(url or os.environ.get("GEMMA_SERVER_URL") or ""),
                   model=model or os.environ.get("MEMORY_DIGEST_MODEL", "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"),
                   ctx_tokens=ctx, chunk_tokens=max(400, min(chunk, room)), max_calls=max_calls(),
-                  decode_tok_s=float(decode_tok_s or 8.0), prefill_tok_s=float(prefill_tok_s or 650.0), lane=lane_name)
+                  decode_tok_s=float(decode_tok_s or 8.0), prefill_tok_s=float(prefill_tok_s or 650.0), lane=lane_name, think_tokens=think)
 
 
 #: the test / lab seam: ``async|sync (messages, max_tokens) -> str``
@@ -745,7 +753,8 @@ async def _complete(messages: list, cfg: Config, usage: dict) -> str:
                "stream": cfg.cancel is not None}
     timeout = cfg.timeout_for(prompt_est, ITEM_MAX_TOKENS)
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0)) as client:
+        import digest_pack
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0), headers=digest_pack.timeout_headers(timeout)) as client:
             if cfg.cancel is None:
                 resp = await client.post(f"{cfg.url}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
