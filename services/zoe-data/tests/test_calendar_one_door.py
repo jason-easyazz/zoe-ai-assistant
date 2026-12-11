@@ -48,6 +48,7 @@ NOT_A_PERSON_WRITERS = {
     ("calendar_feed.py", "_ensure_calendar"): 1, ("calendar_feed.py", "_link_members"): 1, ("calendar_feed.py", "_mark_success"): 1,
     ("calendar_feed.py", "_sync_once"): 1, ("calendar_feed.py", "_write_items"): 1,
     ("calendar_forget.py", "forget_user"): 7, ("calendar_forget.py", "<module>"): 1,       # (the module's docstring names one)
+    ("calendar_forget.py", "erase_event"): 3,      # one event the panel card wrote while a forget landed (panel_event_card)
     ("memory_forget_cascade.py", "_run"): 2,
 }
 

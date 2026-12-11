@@ -819,3 +819,72 @@ async def confirm_action_form(
 
     logger.info("form/confirm panel_type=%s user=%s result=%s", panel_type, user_id, _utag(result_text))
     return {"status": "ok", "panel_type": panel_type, "result": result_text}
+
+
+# ── The just-added item card (panel_item_card; each item type has its own flag, ZOE_PANEL_EVENT_CARD for events; off = 404) ──
+# Two routes: read the item BY ID (the page never gets item words by push), and act on it (revise / remove / close). Only the
+# requester, or an unidentified tap bound to the card's own panel; the lifecycle and its limits live in ``panel_item_card``.
+
+def _panel_caller(user: dict) -> bool:
+    """A caller that is not a signed-in member acting as themself: a guest id, the panel's device token, or a panel identity.
+    Such a caller may only name its OWN panel (``panel_principal.panel_of``)."""
+    import panel_item_card as _pic
+
+    u = user or {}
+    return _pic._is_guest(u.get("user_id")) or bool(u.get("panel_id")) or "device_token_role" in u
+
+
+async def _item_card(request: Request, user: dict, panel_id: str, card_id: str):
+    import panel_item_card as _pic
+    import panel_principal
+
+    card = _pic.get(card_id)
+    ad = _pic.adapter(card.kind) if card is not None else None
+    if card is None or ad is None or not ad.enabled() or card.panel_id != str(panel_id or ""):
+        raise HTTPException(status_code=404, detail="Not found")
+    tap = _panel_caller(user)
+    if tap and await panel_principal.panel_of(request, user or {}) != card.panel_id:
+        raise HTTPException(status_code=403, detail="Sign in on the panel to do this")
+    return _pic, card, ad, tap
+
+
+from panel_principal import require_member_or_panel  # noqa: E402 - the card's routes: a member or the panel, then the owner rule
+
+
+@router.get("/panel/item-card")
+async def item_card_read(
+    request: Request,
+    panel_id: str = Query(""),
+    card_id: str = Query(""),
+    user: dict = Depends(require_member_or_panel),
+):
+    """The card's item, fetched BY ID: ``open`` with its fields, or ``gone`` (closed, removed, erased)."""
+    _pic, card, _ad, tap = await _item_card(request, user, panel_id, card_id)
+    state, data = await _pic.read(card.id, user.get("user_id"), panel_tap=tap)
+    if state == "not_yours":
+        raise HTTPException(status_code=403, detail="Only the person who added it can see this")
+    return {"status": "ok", "state": state, **({"data": data} if data else {})}
+
+
+@router.post("/panel/item-card")
+async def item_card_act(
+    request: Request,
+    user: dict = Depends(require_member_or_panel),
+):
+    """Body: {panel_id, card_id, op: revise | remove | close, field?, value?}. A revise changes ONE touch field of the saved
+    item by id. Answers ``status`` (ok, removed, closed, gone, failed) with a line to show; 403 when it is not theirs."""
+    body = await request.json()
+    _pic, card, ad, tap = await _item_card(request, user, str(body.get("panel_id") or ""), str(body.get("card_id") or ""))
+    op, uid = str(body.get("op") or ""), user.get("user_id")
+    if op == "close":
+        out = _pic.close(card.id, uid, panel_tap=tap)
+    elif op == "remove":
+        out = await _pic.remove(card.id, uid, panel_tap=tap)
+    elif op == "revise" and str(body.get("field") or "") in ad.touch_fields:
+        out = await _pic.revise(card.id, uid, {str(body["field"]): str(body.get("value") or "")}, panel_tap=tap)
+    else:
+        raise HTTPException(status_code=400, detail="Unknown change")
+    if out.status == "not_yours":
+        raise HTTPException(status_code=403, detail=out.line)
+    logger.info("panel/item-card op=%s status=%s", op, out.status)
+    return {"status": out.status, "line": out.line}

@@ -1,0 +1,487 @@
+"""The panel's JUST-ADDED ITEM CARD: save first, then a short chance to revise (flag-dark per item type; the first and only type
+is the calendar event, ``panel_event_card``, behind ``ZOE_PANEL_EVENT_CARD``, default OFF).
+
+Owner 2026-12-10: "if you add an event via voice, zoe should then say she has added it, the card will be displayed and she will
+be listening for additional commands at that stage ... once she stops listening then realistically the card should disappear and
+everything be accepted". The lifecycle, the same for every item type (``docs/knowledge/panel-event-card.md``):
+
+- ADD: the item is saved at once, for the REQUESTER, through the type's own create executor (``Adapter.save``). The card shows it
+  as added. A save that fails says so and opens no card. A retried turn (same turn key, even while the first runs) never saves
+  twice.
+- REVISE: while the card is open, ONLY the requester may change the saved item BY ID (``Adapter.revise``) or remove it
+  (``Adapter.take_off``), by voice or touch. A panel tap with no signed-in person counts as the requester: the panel is the one the
+  requester just spoke to (every card is opened by that panel's own voice turn) and the card is open for seconds. Anyone else
+  (another member, a guest, an unidentified voice) is refused with the not-yours line and changes nothing.
+- CLOSE: a card opened by a voice turn through the panel's daemon (``listening``) stays open while the follow-up chain runs: the
+  page closes it when listening ends and tells the server; the server also closes it on the next wake-word turn on that panel and
+  never accepts a revision past ``CAP_S`` after the card's last activity. A spoken revision is accepted only as a follow-up-window
+  turn. A card opened without a voice session (a typed turn) closes ``WINDOW_S`` after it is shown; each accepted revision restarts
+  that. The adapter checks the card is still open IMMEDIATELY before its SQL; a late revision is answered truthfully.
+- FORGET: every write is GUARDED the way main's member writers are (``routines_store._guarded_write``): the member's erase mark is
+  read before the write (``user_erase_gate`` generation + the durable ``erase_watermark``) and again after it; a member erase that
+  moved it means a created item is hard-erased by id (``Adapter.erase``; a failure is logged at ERROR and said) and nothing about
+  it is announced. A forget of any kind (``forget_member``, synchronous) closes the member's open cards and drops their words.
+- PRIVACY: no push carries item words: the page fetches the item by id (``read``), which answers ``gone`` for a closed or removed
+  one. Logs carry field names, lengths and exception classes only.
+
+A new item type supplies one ``Adapter`` and registers it (``register``); nothing here names a type.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import time
+import uuid
+import wave
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Optional
+
+logger = logging.getLogger(__name__)
+
+WINDOW_S = 5.0          # a card opened WITHOUT a voice session: open this long after it is shown (owner, 2026-12-10)
+CAP_S = 60.0            # safety cap: never revisable this long after the card's last activity (a lost end-of-listening signal)
+ACTION = "panel_item_card"      # the one push type: {op: open | changed | removed | close, card_id, kind[, fields]}
+
+NOT_YOURS_LINE = "I can't change that for you. Only the person who added it can."
+FORGOTTEN_LINE = "Okay, I've let that go."
+ERASE_FAILED_LINE = "Something went wrong there, so I couldn't finish letting that go."
+CLOSED_LINE = "That's saved now. Ask me again to change it."
+NOT_NOW_LINE = "I can't add that just now. Please ask me again in a moment."
+OK_LINE = "Okay."
+
+
+@dataclass
+class Saved:
+    """What ``Adapter.save`` wrote: the ids of the rows THIS save wrote (its own receipts), the line to say, guessed fields."""
+    ids: list
+    line: str
+    guessed: list = field(default_factory=list)
+
+
+@dataclass
+class Adapter:
+    """One item type. Every call is for the REQUESTER (``owner``) and by item id."""
+    kind: str
+    enabled: Callable[[], bool]
+    save: Callable[[str, dict], Awaitable[Saved]]                       # (owner, request) -> Saved
+    fetch: Callable[[str, str], Awaitable[Optional[dict]]]              # (owner, item_id) -> the fields the card shows, or None
+    revise: Callable[[str, str, dict, Callable[[], bool]], Awaitable[str]]   # (.., updates, still_open) -> ok|late|gone|failed|<line>
+    take_off: Callable[[str, str, Callable[[], bool]], Awaitable[str]]  # the type's own delete, by id: (owner, item_id, still_open)
+                                                                        # -> ok|late|failed (named so: it never removes memory rows)
+    erase: Callable[[str, str], Awaitable[Any]]                         # a HARD erase by id (raises on failure)
+    parse: Callable[[str, dict], Any]                                   # (text, fields) -> .updates/.reply, or None
+    touch_fields: tuple = ()
+    removed_line: str = "Okay, I've taken it off."
+
+
+_TYPES: dict[str, Adapter] = {}
+
+
+def register(adapter: Adapter) -> Adapter:
+    _TYPES[adapter.kind] = adapter
+    return adapter
+
+
+def adapter(kind: str) -> Optional[Adapter]:
+    if not _TYPES:
+        import panel_event_card  # noqa: F401 - registers the event type
+    return _TYPES.get(kind)
+
+
+@dataclass
+class Card:
+    id: str
+    kind: str
+    panel_id: str
+    owner: str
+    item_id: str
+    guessed: list
+    listening: bool             # opened by a voice turn through the panel's daemon: open while the follow-up chain runs
+    line: str                   # what Zoe said (process memory only, dropped on a forget)
+    last_at: float
+    deadline: Optional[float] = None    # a card WITHOUT a voice session: when it closes (set once it is shown)
+    closed: bool = False
+
+
+_CARDS: dict[str, Card] = {}
+_TURNS: dict[str, tuple] = {}         # turn key -> (owner, started_at, the first call's answer): a retried turn never saves twice
+_FORGOTTEN: dict[str, float] = {}
+_TASKS: set = set()
+
+
+def _is_guest(user_id: Optional[str]) -> bool:
+    """THE one guest normaliser: no identity, or any guest-shaped / sentinel id (case-insensitive)."""
+    u = str(user_id or "").strip().lower()
+    return u in ("", "guest", "voice-guest", "voice-daemon", "anonymous") or u.startswith("guest-")
+
+
+def owns(owner: Optional[str], caller: Optional[str]) -> bool:
+    """The requester alone: the same id; a guest's card is any guest's on that panel (guest ids name no one person)."""
+    owner, caller = str(owner or "").strip(), str(caller or "").strip()
+    if not owner:
+        return False
+    return _is_guest(caller) if _is_guest(owner) else caller == owner
+
+
+def may_act(card: Card, caller: Optional[str], *, panel_tap: bool) -> bool:
+    """``panel_tap``: an unidentified tap that the route has bound to THIS card's panel (``panel_principal.panel_of``)."""
+    return owns(card.owner, caller) or (panel_tap and _is_guest(caller))
+
+
+def _sweep(now: float) -> None:
+    for cid, c in list(_CARDS.items()):
+        if now - c.last_at > CAP_S:      # a closed card is kept until then, so a late revision is answered truthfully
+            _CARDS.pop(cid, None)
+    for k, (_owner, at, _fut) in list(_TURNS.items()):
+        if now - at > CAP_S:
+            _TURNS.pop(k, None)
+
+
+def _open(card: Optional[Card], now: Optional[float] = None) -> bool:
+    """Still revisable: not closed, inside the cap, and (no voice session) inside its window. Checked right before the SQL."""
+    now = time.monotonic() if now is None else now
+    if card is None or card.closed or now - card.last_at > CAP_S:
+        return False
+    return card.deadline is None or now <= card.deadline
+
+
+def get(card_id: Optional[str]) -> Optional[Card]:
+    return _CARDS.get(str(card_id or ""))
+
+
+def _newest(panel_id: Optional[str], owner: Optional[str] = None) -> Optional[Card]:
+    found = [c for c in _CARDS.values() if c.panel_id == panel_id and _open(c) and (owner is None or owns(c.owner, owner))]
+    return max(found, key=lambda c: c.last_at) if found else None
+
+
+async def _push(card: Card, op: str, **extra: Any) -> None:
+    """Content-free: the card id, its kind and (``changed``) the NAMES of the rows that changed. Best-effort: the page re-checks."""
+    try:
+        from push import broadcaster, panel_channel
+
+        await broadcaster.broadcast(panel_channel(card.panel_id), "ui_action", {"action": {
+            "id": f"item_card_{op}_{uuid.uuid4().hex[:8]}", "action_type": ACTION,
+            "payload": {"panel_id": card.panel_id, "op": op, "card_id": card.id, "kind": card.kind, **extra}}})
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("item card push failed: %s", type(exc).__name__)
+
+
+def _close(card: Card) -> None:
+    card.closed = True
+    _spawn(_push(card, "close"))
+
+
+def _spawn(coro) -> None:
+    try:
+        t = asyncio.get_running_loop().create_task(coro)
+        _TASKS.add(t)
+        t.add_done_callback(_TASKS.discard)
+    except RuntimeError:
+        coro.close()      # no loop (a script): the page's own re-check closes it
+
+
+# ── the erase guard (main's member-writer pattern) and forget ─────────────────────────────────────────────────────────────────
+@dataclass
+class Seen:
+    """Taken BEFORE a write's first await: the member's in-process erase generation, the monotonic time (the forget stamp) and
+    the wall time (the durable erase watermark)."""
+    member: str
+    gen: int
+    at: float
+    wall: datetime
+
+
+def seen(member: Optional[str]) -> Seen:
+    m = str(member or "").strip()
+    try:
+        import user_erase_gate as gate
+
+        g = gate.generation(m)
+    except Exception:  # noqa: BLE001
+        g = 0
+    return Seen(m, g, time.monotonic(), datetime.now(timezone.utc))
+
+
+def forgot_since(s: Seen) -> bool:
+    """Any forget of the member since ``s`` (in process: a member erase's generation, or the forget stamp ``forget_member``
+    leaves for an entity forget too). Cheap; no I/O. What a LINE about the item checks before it is said or stored."""
+    try:
+        import user_erase_gate as gate
+
+        moved = gate.generation(s.member) != s.gen or gate.in_progress(s.member)
+    except Exception:  # noqa: BLE001
+        moved = False
+    return moved or _FORGOTTEN.get(s.member, float("-inf")) >= s.at
+
+
+async def member_erased_since(s: Seen) -> bool:
+    """The member-erase check a write makes after it lands (``routines_store._guarded_write``): the in-process erase generation,
+    then the DURABLE erase watermark (``MemoryService.delete_user`` writes it before it erases, so another process's erase is seen
+    too). An unreadable watermark is not evidence of an erase (``erase_watermark.guarded_write``: never undo on a blip)."""
+    try:
+        import user_erase_gate as gate
+
+        if gate.generation(s.member) != s.gen or gate.in_progress(s.member):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import erase_watermark
+
+        at = await erase_watermark.watermark(s.member)
+        return at is not None and at >= s.wall
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("item card: erase watermark unreadable (%s)", type(exc).__name__)
+        return False
+
+
+def forget_member(user_id: Optional[str]) -> int:
+    """A forget or member delete (``forget_redact.clear_calendar_memo``, synchronous): stamps it (a write or a line in flight sees
+    it), closes the member's open cards and drops their words. What was saved is the member's calendar like any other row: the
+    forget's own erasers decide its fate (and a create racing a member erase removes itself: ``add``)."""
+    uid = str(user_id or "").strip()
+    if not uid or (not _CARDS and not _TURNS and not any(a.enabled() for a in list(_TYPES.values()))):
+        return 0      # every item type off and nothing in process: main's forget, nothing more
+    _FORGOTTEN[uid] = time.monotonic()
+    n = 0
+    for c in list(_CARDS.values()):
+        if c.owner == uid:
+            n += 1
+            c.line = ""
+            if not c.closed:
+                _close(c)
+    for k, (owner, _at, _fut) in list(_TURNS.items()):
+        if owner == uid:
+            _TURNS.pop(k, None)
+    return n
+
+
+async def _erase_created(ad: Adapter, owner: str, ids: list) -> bool:
+    """A create that lost the race with a member erase removes what it wrote, by id, hard. True when every row is gone; a failure
+    is logged at ERROR and the caller SAYS it failed (calendar rows have no forget retry queue: the member delete itself fails
+    closed and is redone)."""
+    ok = True
+    for item_id in ids:
+        try:
+            await ad.erase(owner, item_id)
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            logger.error("item card: a create that lost the race with a member erase was NOT removed (%s)", type(exc).__name__)
+    return ok
+
+
+# ── add ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Added:
+    line: str
+    card_id: str = ""
+    forgotten: bool = False      # a forget overtook the save: nothing about the item is said, shown or stored
+
+
+async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: str = "", listening: bool) -> Added:
+    """Save the item NOW for ``owner`` (guarded) and open its card on ``panel_id``. A retried turn (same ``turn_key``, even while
+    the first call runs) gets the first call's answer, never a second save."""
+    owner = str(owner or "").strip()
+    _sweep(time.monotonic())
+    if turn_key and turn_key in _TURNS:
+        return await asyncio.shield(_TURNS[turn_key][2])
+    fut = asyncio.get_running_loop().create_future()
+    if turn_key:
+        _TURNS[turn_key] = (owner, time.monotonic(), fut)
+    try:
+        out = await _add(adapter(kind), kind, str(panel_id), owner, request, listening)
+    except BaseException:
+        fut.set_result(Added(line=NOT_NOW_LINE))
+        raise
+    fut.set_result(out)
+    return out
+
+
+async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool) -> Added:
+    s = seen(owner)
+    try:
+        import user_erase_gate as gate
+
+        if gate.in_progress(owner):
+            return Added(line=NOT_NOW_LINE)      # the pre-check: a member erase is running
+    except Exception:  # noqa: BLE001
+        pass
+    saved = await ad.save(owner, request)
+    if saved.ids and await member_erased_since(s):      # the post-check: the member was erased while it saved
+        ok = await _erase_created(ad, owner, list(saved.ids))
+        return Added(line=FORGOTTEN_LINE if ok else ERASE_FAILED_LINE, forgotten=True)
+    if forgot_since(s):      # any other forget meanwhile: the row is theirs like any other; nothing about it is said or shown
+        return Added(line=OK_LINE if saved.ids else saved.line, forgotten=bool(saved.ids))
+    if len(saved.ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
+        return Added(line=saved.line)
+    card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=panel_id, owner=owner, item_id=str(saved.ids[0]),
+                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic())
+    _CARDS[card.id] = card
+    await _push(card, "open")
+    logger.info("item card opened: kind=%s listening=%s guessed=%s", kind, listening, sorted(card.guessed))
+    return Added(line=saved.line, card_id=card.id)
+
+
+def shown(card_id: str, *, spoken_s: float = 0.0) -> None:
+    """Zoe has said the line (``spoken_s``: the reply audio's length): the card's clock starts now. A card without a voice session
+    closes ``WINDOW_S`` after the line ends."""
+    c = get(card_id)
+    if c is None or c.closed:
+        return
+    c.last_at = time.monotonic() + max(0.0, spoken_s)
+    if not c.listening:
+        c.deadline = c.last_at + WINDOW_S
+
+
+def audio_seconds(body: bytes, text: str = "") -> float:
+    """How long a synthesized reply plays: the WAV header, else about 2.5 words a second."""
+    try:
+        with wave.open(io.BytesIO(body or b""), "rb") as wf:
+            rate = wf.getframerate() or 0
+            if rate > 0:
+                return wf.getnframes() / float(rate)
+    except Exception:  # noqa: BLE001
+        pass
+    return len(str(text or "").split()) / 2.5
+
+
+# ── revise / remove / close / read ────────────────────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Outcome:
+    status: str          # ok | removed | closed | not_yours | gone | failed | forgotten
+    line: str = ""
+
+
+def _touch(card: Card) -> None:
+    card.last_at = time.monotonic()
+    if not card.listening:
+        card.deadline = card.last_at + WINDOW_S
+
+
+async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_tap: bool = False, line: str = "") -> Outcome:
+    """Change the saved item by id. The adapter checks the card is still open immediately before its SQL. A forget of the member
+    during the write: nothing about the change is announced (the row is the member's like any other)."""
+    card = get(card_id)
+    if card is None:
+        return Outcome("gone")
+    if not may_act(card, caller, panel_tap=panel_tap):
+        return Outcome("not_yours", NOT_YOURS_LINE)
+    if not _open(card):
+        return Outcome("closed", CLOSED_LINE)
+    s = seen(card.owner)
+    res = await adapter(card.kind).revise(card.owner, card.item_id, dict(updates), lambda: _open(card) and not forgot_since(s))
+    if forgot_since(s):
+        return Outcome("forgotten", OK_LINE)
+    if res == "late":
+        return Outcome("closed", CLOSED_LINE)
+    if res == "gone":
+        return Outcome("gone", CLOSED_LINE)
+    if res != "ok":
+        return Outcome("failed", res if isinstance(res, str) and res != "failed" else "I couldn't change that just now.")
+    _touch(card)
+    await _push(card, "changed", fields=sorted(updates))
+    logger.info("item card revised: kind=%s fields=%s lens=%s", card.kind, sorted(updates), [len(str(v)) for v in updates.values()])
+    return Outcome("forgotten", OK_LINE) if forgot_since(s) else Outcome("ok", line)
+
+
+async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
+    card = get(card_id)
+    if card is None:
+        return Outcome("gone")
+    if not may_act(card, caller, panel_tap=panel_tap):
+        return Outcome("not_yours", NOT_YOURS_LINE)
+    if not _open(card):
+        return Outcome("closed", CLOSED_LINE)
+    ad = adapter(card.kind)
+    s = seen(card.owner)
+    res = await ad.take_off(card.owner, card.item_id, lambda: _open(card) and not forgot_since(s))
+    if forgot_since(s):
+        return Outcome("forgotten", OK_LINE)
+    if res == "late":
+        return Outcome("closed", CLOSED_LINE)
+    if res != "ok":
+        return Outcome("failed", "I couldn't take that off just now, so it's still there.")
+    card.closed = True
+    await _push(card, "removed")
+    logger.info("item card removed: kind=%s", card.kind)
+    return Outcome("removed", ad.removed_line)
+
+
+def close(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
+    """Listening ended (the page says so) or the card's Done: the item stands. Closing changes nothing, so the requester or the
+    card's own panel may do it; a write that has not reached its SQL yet sees it and stops."""
+    card = get(card_id)
+    if card is None or card.closed:
+        return Outcome("gone")
+    if not may_act(card, caller, panel_tap=panel_tap):
+        return Outcome("not_yours", NOT_YOURS_LINE)
+    _close(card)
+    return Outcome("ok")
+
+
+async def read(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> tuple:
+    """(state, data): ``open`` with the item's fields fetched BY ID, ``gone`` (closed, removed, erased, never known), or
+    ``not_yours``."""
+    card = get(card_id)
+    if card is None or not _open(card):
+        return "gone", None
+    if not may_act(card, caller, panel_tap=panel_tap):
+        return "not_yours", None
+    fields = await adapter(card.kind).fetch(card.owner, card.item_id)
+    if fields is None or not _open(card):
+        return "gone", None
+    left = None if card.deadline is None else max(0, int((card.deadline - time.monotonic()) * 1000))
+    return "open", {**fields, "card": {"card_id": card.id, "kind": card.kind, "guessed": list(card.guessed),
+                                       "listening": card.listening, "window_ms": left}}
+
+
+# ── what the requester says while the card is open ────────────────────────────────────────────────────────────────────────────
+@dataclass
+class Spoken:
+    line: str
+    card_id: str = ""
+    mark: Optional[Seen] = None      # a line about the item checks ``forgot_since(mark)`` before it is said or stored
+
+
+async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, window_turn: bool, cancel: bool,
+                 confirm: bool) -> Optional[Spoken]:
+    """A voice turn on a panel with an open card. None = not about the card (ordinary chat; the card stays while listening).
+    ``window_turn``: the turn came in a follow-up / conversation window (no new wake word)."""
+    card = _newest(panel_id, speaker) or _newest(panel_id)
+    if card is None:
+        late = [c for c in _CARDS.values() if c.panel_id == panel_id and not c.listening and owns(c.owner, speaker)]
+        if not late:
+            return None
+        card = max(late, key=lambda c: c.last_at)      # a card without a voice session that closed: a late revision is told so
+        if cancel or confirm or adapter(card.kind).parse(text, {}) is not None:
+            return Spoken(CLOSED_LINE, card.id)
+        return None
+    if card.listening and not window_turn:
+        _close(card)      # a new wake word: listening ended; later changes go through the ordinary voice path
+        return None
+    ad = adapter(card.kind)
+    mark = seen(card.owner)
+    fields = await ad.fetch(card.owner, card.item_id) if not (cancel or confirm) else {}
+    turn = None if (cancel or confirm) else ad.parse(text, fields or {})
+    if not (cancel or confirm or turn is not None):
+        return None
+    if not owns(card.owner, speaker):
+        return Spoken(NOT_YOURS_LINE, card.id, mark)
+    if confirm:
+        close(card.id, speaker)
+        return Spoken(OK_LINE, card.id, mark)
+    if cancel:
+        return Spoken((await remove(card.id, speaker)).line or CLOSED_LINE, card.id, mark)
+    if not turn.updates:      # the card asked which word: the requester's answer is the next follow-up
+        _touch(card)
+        return Spoken(turn.reply, card.id, mark)
+    out = await revise(card.id, speaker, turn.updates, line=turn.reply)
+    return Spoken(out.line or CLOSED_LINE, card.id, mark)
+
+
+def _reset_for_tests() -> None:
+    _CARDS.clear()
+    _TURNS.clear()
+    _FORGOTTEN.clear()

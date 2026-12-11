@@ -1,0 +1,280 @@
+"""The just-added event card through the REAL ``voice_command`` (SIMULATION, no panel, no store): with ``ZOE_PANEL_EVENT_CARD``
+off a spoken calendar create pushes main's ``calendar_event`` form; on, it SAVES at once, says "Added: ...", and opens the card
+(a content-free push). In the follow-up window the requester's edit, "undo" or "yes" acts on the saved item by id; anyone else
+is refused; a new wake word closes the card; a forget while the line is made leaves only the neutral line.
+
+Stand-ins as in ``test_no_friday_scene`` (its ``scene`` fixture): TTS, push, the speaker claim, everything after the turn's
+intent; the event item's store is an in-memory stand-in behind the adapter (``test_panel_event_card`` runs the real one).
+The intent is an invented trigger word so no other tier can claim the turn. Invented ids and words only.
+"""
+from __future__ import annotations
+
+import asyncio
+import sys
+import time
+import types
+
+import pytest
+
+import intent_router
+import panel_event_card as pec
+import panel_form_state
+import panel_item_card as core
+import routers.voice_tts as voice_tts
+import write_receipts
+from test_no_friday_scene import OWNER, PANEL, say, scene  # noqa: F401  (scene is a fixture)
+
+pytestmark = pytest.mark.ci_safe
+
+TRIGGER = "zzqcal booking"
+
+
+@pytest.fixture
+def card_world(scene, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(panel_form_state, "_ACTIVE_FORMS", {})
+    core._reset_for_tests()
+    write_receipts.reset()
+    forms: list = []
+    sent: list = []
+    made: list = []
+    rows: dict = {}
+    erased: list = []
+
+    async def _broadcast_form(panel_id, panel_type, data, title="", turn_key=None, owner_user_id=None):
+        panel_form_state.set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)
+        forms.append({"panel_type": panel_type, "data": data, "title": title})
+
+    class _B:
+        async def broadcast(self, channel, event, data):
+            sent.append(data["action"])
+
+    monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_B(), panel_channel=lambda p: f"panel_{p}"))
+    monkeypatch.setattr(voice_tts, "_broadcast_action_form_panel", _broadcast_form)
+    monkeypatch.setattr(voice_tts, "_panel_can_see", lambda _p: True)
+    real_detect = intent_router.detect_and_extract_intent
+
+    async def _detect(text, user_id, context=None):
+        if TRIGGER in str(text):
+            return intent_router.Intent("calendar_create", {"title": "Quiz night", "date": "thursday", "time": "4pm"})
+        return await real_detect(text, user_id, context=context)
+
+    monkeypatch.setattr(intent_router, "detect_and_extract_intent", _detect)
+    import fast_tiers
+
+    monkeypatch.setattr(fast_tiers, "keyword_intent_allowed", lambda *_a, **_k: True)
+
+    async def _execute_intent(intent, user_id):
+        made.append((user_id, intent.name, dict(intent.slots)))
+        eid = f"ev-{len(made)}"
+        rows[eid] = {"owner": user_id, "title": intent.slots["title"], "date": intent.slots["date"], "time": intent.slots["time"],
+                     "duration": "", "category": "general", "location": "", "deleted": False}
+        write_receipts.record(user_id, "calendar", eid, "create_event_record")
+        return f"Added {intent.slots['title']} to your calendar."
+
+    async def _exists(event_id):
+        return True
+
+    async def _fetch(owner, eid):
+        r = rows.get(eid)
+        if not r or r["deleted"] or r["owner"] != owner:
+            return None
+        return {k: r[k] for k in pec.FIELDS}
+
+    async def _revise(owner, eid, updates, still_open):
+        if not still_open():
+            return "late"
+        rows[eid].update(updates)
+        return "ok"
+
+    async def _delete(owner, eid, still_open):
+        if not still_open():
+            return "late"
+        rows[eid]["deleted"] = True
+        return "ok"
+
+    async def _erase(owner, eid):
+        erased.append(eid)
+        rows.pop(eid, None)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    monkeypatch.setattr(pec, "_row_exists", _exists)
+    for k, fn in (("fetch", _fetch), ("revise", _revise), ("take_off", _delete), ("erase", _erase)):
+        monkeypatch.setattr(pec.ADAPTER, k, fn)
+    yield types.SimpleNamespace(forms=forms, sent=sent, made=made, rows=rows, erased=erased)
+    core._reset_for_tests()
+
+
+async def _turn(text, *, claim=OWNER, window="", spoken=True):
+    """A panel turn as ``/voice/turn`` hands it on (``_t_turn_start``: it came through the panel's daemon), or a typed one."""
+    payload = {"text": text, "panel_id": PANEL, "session_id": "session-test", "window": window}
+    if spoken:
+        payload["_t_turn_start"] = time.monotonic()
+    if claim:
+        payload["_test_claim"] = claim
+    try:
+        out = await voice_tts.voice_command(payload, caller={"source": "device", "panel_id": PANEL, "user_id": "voice-daemon"},
+                                            stream=True, db=object())
+        return {"reply": out.get("reply")}
+    except BaseException as exc:      # went past the card (to another lane)
+        return {"reply": None, "exc": type(exc).__name__}
+
+
+def _ops(w):
+    return [a["payload"]["op"] for a in w.sent if a["action_type"] == core.ACTION]
+
+
+def test_flag_off_pushes_mains_form(card_world, monkeypatch):
+    monkeypatch.delenv(pec.ENV, raising=False)
+    out = asyncio.run(say(f"{TRIGGER} please"))
+    assert card_world.forms and card_world.forms[0]["panel_type"] == "calendar_event"
+    assert out["reply"] == "Here's your calendar event — check the details and tap Confirm to save."
+    assert card_world.made == [] and _ops(card_world) == []
+
+
+def test_flag_on_saves_at_once_says_added_and_shows_the_card(card_world, monkeypatch):
+    monkeypatch.setenv(pec.ENV, "1")
+    out = asyncio.run(_turn(f"{TRIGGER} please"))
+    assert len(card_world.made) == 1 and card_world.made[0][0] == OWNER
+    assert out["reply"].startswith("Added: Quiz night") and card_world.forms == [] and panel_form_state.get_active_form(PANEL) is None
+    assert _ops(card_world) == ["open"] and "Quiz" not in repr(card_world.sent)
+    card = core.get(card_world.sent[0]["payload"]["card_id"])
+    assert card.listening and card.deadline is None and card.owner == OWNER
+
+
+def test_a_typed_add_gets_the_few_seconds_window(card_world, monkeypatch):
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please", spoken=False))
+    card = core.get(card_world.sent[0]["payload"]["card_id"])
+    assert not card.listening and card.deadline is not None and card.deadline - card.last_at == core.WINDOW_S
+
+
+def test_a_follow_up_edit_revises_the_saved_item_and_the_push_names_only_the_row(card_world, monkeypatch):
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("Change the spelling of quiz to Kwiz", window="followup"))
+    assert out["reply"] == "Title is now Kwiz night." and card_world.rows["ev-1"]["title"] == "Kwiz night"
+    changed = [a["payload"] for a in card_world.sent if a["payload"].get("op") == "changed"]
+    assert changed and changed[-1]["fields"] == ["title"] and "Kwiz" not in repr(card_world.sent)
+
+
+def test_a_new_wake_word_closes_the_card_and_takes_the_ordinary_path(card_world, monkeypatch):
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("Change the spelling of quiz to Kwiz", window=""))
+    assert out["reply"] != "Title is now Kwiz night." and card_world.rows["ev-1"]["title"] == "Quiz night"
+    assert _ops(card_world)[-1] == "close"
+
+
+def test_another_voice_in_the_window_is_refused(card_world, monkeypatch):
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    for words in ("Change the spelling of quiz to Kwiz", "undo"):
+        out = asyncio.run(_turn(words, claim=None, window="followup"))
+        assert out["reply"] == core.NOT_YOURS_LINE, words
+    assert card_world.rows["ev-1"]["title"] == "Quiz night" and not card_world.rows["ev-1"]["deleted"]
+
+
+def test_undo_in_the_window_removes_it_by_id(card_world, monkeypatch):
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("undo that", window="followup"))
+    assert out["reply"] == pec.REMOVED_LINE and card_world.rows["ev-1"]["deleted"] and _ops(card_world)[-1] == "removed"
+
+
+def test_a_forget_while_the_added_line_is_made_says_only_the_neutral_line(card_world, monkeypatch):
+    """Control: without the forget the line names the event (previous tests). The card closes; the row is the member's like
+    any other (main's own spoken create leaves the same row)."""
+    import forget_redact
+
+    monkeypatch.setenv(pec.ENV, "1")
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").startswith("Added: Quiz"):
+            forget_redact.clear_calendar_memo(OWNER)
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+
+    async def scene_():
+        out = await _turn(f"{TRIGGER} please")
+        if core._TASKS:
+            await asyncio.gather(*list(core._TASKS), return_exceptions=True)
+        return out
+
+    out = asyncio.run(scene_())
+    assert out["reply"] == core.OK_LINE and _ops(card_world)[-1] == "close" and card_world.erased == []
+
+
+def test_a_forget_while_an_edits_line_is_made_says_only_the_neutral_line(card_world, monkeypatch):
+    import forget_redact
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        if payload.get("text") == "Title is now Kwiz night.":
+            forget_redact.clear_calendar_memo(OWNER)
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    out = asyncio.run(_turn("Change the spelling of quiz to Kwiz", window="followup"))
+    assert out["reply"] == core.OK_LINE
+
+
+def test_the_card_exists_before_zoe_speaks_and_nothing_is_queued_in_ui_actions(card_world, monkeypatch):
+    """The card is registered (so a forget reaches it) before the first word is synthesized, and the add never touches the
+    stored ui_action queue (``_broadcast_action_form_panel`` is the only path there). Control: flag off queues main's form."""
+    import ui_orchestrator
+
+    monkeypatch.setenv(pec.ENV, "1")
+    queued: list = []
+
+    async def _enqueue(*a, **k):
+        queued.append(k)
+
+    monkeypatch.setattr(ui_orchestrator, "enqueue_ui_action", _enqueue)
+    seen: list = []
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        seen.append(len(core._CARDS))
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    assert seen and seen[0] == 1 and queued == [] and card_world.forms == []
+
+
+def test_a_forget_during_the_added_line_stores_nothing_of_the_turn(card_world, monkeypatch):
+    """The forget lands while "Added: ..." is made. Neither the chat save nor the memory passes are scheduled with the turn's
+    words (an ENTITY forget moves no erase generation, so main's gate on the memory passes would not catch it, and chat
+    persistence has none). Control: no forget -> both are scheduled (the ordinary path)."""
+    import forget_redact
+
+    monkeypatch.setenv(pec.ENV, "1")
+    saved, mined = [], []
+
+    async def _save(*a, **k):
+        saved.append(a)
+
+    def _passes(*a, **k):
+        mined.append(a)
+        return asyncio.sleep(0)
+
+    monkeypatch.setattr(voice_tts, "_schedule_voice_chat_save", _save)
+    monkeypatch.setattr(voice_tts, "_run_voice_memory_passes", _passes)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    assert saved and mined                                            # control: the ordinary turn is stored and mined
+    saved.clear(), mined.clear()
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").startswith("Added: Quiz"):
+            forget_redact.clear_calendar_memo(OWNER)
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    out = asyncio.run(_turn(f"{TRIGGER} again please"))
+    assert out["reply"] == core.OK_LINE and saved == [] and mined == []

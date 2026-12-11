@@ -478,6 +478,50 @@
   .evd .evqrbox{display:flex;flex-direction:column;align-items:center;gap:10px;width:244px;padding:16px 16px 14px;border-radius:20px;background:#1d2234;border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.55)}
   .evd .evqrc{width:180px;height:180px;background:#fff;border-radius:12px;padding:8px}
   .evd .evqrcap{font-size:18px;text-align:center;line-height:1.25}
+  /* ---- The NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD): the event sheet before it is saved. Same tokens as the sheet;
+     every control >= 48 px; one open/close motion on the design system's motion tokens (off under reduced motion). ---- */
+  .estmc.evcard{min-height:0;max-height:96%;scrollbar-width:none}
+  .estmc.evcard::-webkit-scrollbar{display:none}
+  .evcard.editing .evcrow{display:none}   /* a picker open: the picker alone (its steppers show the values), so it fits the 720 px stage */
+  .estmc.evcard.in{animation:evcin var(--sky-dur-base,320ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  .estmc.evcard.out{animation:evcout var(--sky-dur-fast,180ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  @keyframes evcin{from{opacity:0;transform:translateY(18px) scale(.97)}to{opacity:1;transform:none}}
+  @keyframes evcout{from{opacity:1;transform:none}to{opacity:0;transform:translateY(12px) scale(.98)}}
+  .evcard .evh{padding:22px 110px 16px 48px}
+  .evcard .evbadges{margin-bottom:10px}
+  .evcard .evnew{border-color:var(--accent);color:var(--accent);font-weight:600}
+  .evcard .evtrow{display:flex;align-items:center;gap:18px}
+  .evcard .evtrow .evt{flex:1;min-width:0;font-size:44px;margin:0}
+  .evcard .evt.none{color:var(--ink-soft);font-weight:500}
+  .evcard .evbody{padding:16px 48px;gap:14px 48px}
+  .evcard .evl{display:flex;align-items:center;gap:12px;margin-bottom:4px;min-height:24px}
+  .evcard .evl2{margin-top:16px}
+  .evcard .evchk{min-height:30px;padding:0 12px;font-size:14px;letter-spacing:.04em;text-transform:none}
+  .evcard .evcline{display:flex;align-items:center;gap:16px}
+  .evcard .evcline .evv{flex:1;min-width:0;font-size:25px}
+  .evcard .evnone{color:var(--ink-soft)}
+  .evcard .evcacts{display:flex;gap:10px;flex:none}
+  .evcard .evcacts.end{justify-content:flex-end;margin-top:12px}
+  .evcard .evbtn.evsm{min-height:52px;padding:0 20px;font-size:19px}
+  .evcard .evcrow.chg .evv{color:var(--accent);transition:color var(--sky-dur-slow,560ms)}
+  .evcard .evced{padding:14px 18px 16px;border-radius:20px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12)}
+  .evcard .dtp{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap}
+  .evcard .dtg{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .evcard .dtg button{width:64px;height:52px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#fff;font-size:16px;cursor:pointer;padding:0}
+  .evcard .dtg .dtv{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums;min-width:64px;text-align:center;line-height:1}
+  .evcard .dtg .dtl{font-size:12px;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.1em}
+  .evcard .dtsep{width:1px;align-self:stretch;background:rgba(255,255,255,.14);margin:2px 4px}
+  .evcard .evlens{display:flex;flex-wrap:wrap;gap:10px}
+  .evcard .evlen{min-height:56px;padding:0 22px;border-radius:999px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:var(--ink);font:inherit;font-size:20px;cursor:pointer}
+  .evcard .evlen.on{background:var(--accent);border-color:var(--accent);color:#0b0e17;font-weight:700}
+  .evcard .evcats{display:flex;flex-wrap:wrap;gap:10px}
+  .evcard .evchip{display:inline-flex;align-items:center;gap:8px;min-height:56px;padding:0 20px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:19px;cursor:pointer}
+  .evcard .evchip.on{box-shadow:0 0 0 3px color-mix(in srgb,var(--cc) 40%,transparent);font-weight:700}
+  .evcard .evck{font-style:normal;width:16px}
+  .evcard .evcstat{font-size:19px;color:var(--ink-soft);padding:12px 0 0}
+  .evcard .evcstat.st-saved{color:#66d6a3;font-weight:600}
+  .evcard .evcstat.st-error{color:#ff9db0}
+  .evcard .evcstat.st-wait{color:var(--amber)}
   .evd .evcats{display:flex;flex-wrap:wrap;gap:12px}
   .evd .evchip{display:inline-flex;align-items:center;gap:10px;min-height:60px;padding:0 26px 0 14px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:22px;font-weight:600;cursor:pointer}
   .evd .evchip .evck{width:28px;height:28px;display:grid;place-items:center;font-style:normal;font-size:20px;font-weight:800;border-radius:50%;border:2px solid currentColor;flex:none}
@@ -5083,6 +5127,93 @@
   // Spoken "close" while the sheet is up (called from ZoeEstateVoice.transcript). Returns true when it closed.
   window.__evdVoiceClose=function(t){if(!evdLive()||!EVD||!EVD.isCloseUtterance(t))return false;evdClose();return true;};
 
+  // EVCARD-BEGIN ---- The JUST-ADDED EVENT CARD (server flag ZOE_PANEL_EVENT_CARD). Zoe has already SAVED the event; the card
+  // shows it while the requester may still change it. Pushes (the executor's panel_item_card) carry NO words: open / changed /
+  // removed / close name the card, and the page fetches the item BY ID (GET /api/ui/panel/item-card), which says "gone" once it
+  // is closed, removed or erased. Touch changes go to POST /api/ui/panel/item-card. The card closes when Zoe stops LISTENING
+  // (a card opened by voice) or when its few seconds run out (one opened without a voice session); the server enforces both.
+  var EVC_FIRST_MS=12000,EVC_AFTER_DONE_MS=3000,EVC_LISTEN_END_MS=7000,EVC_TURN_MS=30000,EVC_RECHECK_MS=2000,
+    EVC_REMOVED_MS=1200,EVC_FADE_MS=200;
+  var _evc=null,_evcSeq=0;      // _evcSeq: moves on every open and close, so a late fetch never paints a closed card
+  function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
+  function evcUrl(e){return '/api/ui/panel/item-card?panel_id='+encodeURIComponent(e.pid)+'&card_id='+encodeURIComponent(e.cid);}
+  function evcRender(){var e=_evc,m=document.getElementById('estModal');if(!e||!m||!e.f)return;
+    var left=e.until?(e.until-Date.now())/1000:null;
+    m.innerHTML=EVD.renderAddedCard(e.f,{guessed:e.guessed,editor:e.editor,dtHtml:e.editor==='when'?_dtHtml():'',
+      status:e.st,line:e.line,flash:e.flash,secsLeft:left});
+    e.flash=[];m.classList.add('on');m.onclick=evcClick;
+    if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}}
+  function evcTimer(e,name,ms,fn){if(e[name])clearTimeout(e[name]);e[name]=ms==null?null:setTimeout(function(){if(_evc===e)fn();},ms);}
+  function evcStop(){_evcSeq++;var e=_evc;if(!e)return;['tEnd','tCheck','tTick'].forEach(function(k){if(e[k])clearTimeout(e[k]);});_evc=null;}
+  function evcHide(){evcStop();var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
+    if(!c||RM){estClose();return;}c.classList.add('out');setTimeout(function(){if(!_evc)estClose();},EVC_FADE_MS);}
+  // Ended (listening stopped, its seconds ran out, Done): the server is told, the event stands.
+  function evcEnd(){var e=_evc;if(!e)return;apiJson('POST','/api/ui/panel/item-card',{panel_id:e.pid,card_id:e.cid,op:'close'}).catch(function(){});evcHide();}
+  // Fetch THIS card's item by id and paint it; "gone" (closed, removed, erased) clears the card at once.
+  function evcFetch(e,flash){var seq=_evcSeq;
+    return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
+      if(!r||r.state!=='open'||!r.data){evcHide();return;}
+      var c=r.data.card||{};e.f=r.data;e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
+      if(c.window_ms!=null){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
+      e.flash=(flash||[]).slice();evcRender();})
+    .catch(function(err){if(_evc===e&&/404|403/.test(String(err&&err.message)))evcHide();});}
+  // The safety net: a close push can be lost, so the drawn card re-checks itself by id.
+  function evcCheckLoop(e){evcTimer(e,'tCheck',EVC_RECHECK_MS,function(){evcFetch(e).then(function(){if(_evc===e)evcCheckLoop(e);});});}
+  function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderAddedCard||!p.card_id)return false;
+    if(_evc&&_evc.cid===String(p.card_id))return true;
+    if(_evc)evcStop();
+    if(evdLive())evdClose();
+    _evcSeq++;
+    var e={pid:String(p.panel_id||''),cid:String(p.card_id),f:null,guessed:[],editor:null,st:'added',line:'',flash:[],until:null};
+    _evc=e;
+    evcTimer(e,'tEnd',EVC_FIRST_MS,evcEnd);      // no voice event at all (no follow-up window on this path): it ends
+    evcFetch(e);evcCheckLoop(e);return true;}
+  function evcSend(body){var e=_evc;if(!e)return Promise.resolve(null);body.panel_id=e.pid;body.card_id=e.cid;
+    return apiJson('POST','/api/ui/panel/item-card',body).then(function(r){if(_evc!==e)return r;
+      if(r&&(r.status==='closed'||r.status==='gone')){e.line=r.line||'';evcRender();evcTimer(e,'tEnd',1500,evcHide);}
+      else if(r&&r.status==='failed'){e.line=r.line||'';evcRender();}
+      return r;}).catch(function(err){if(_evc!==e)return null;
+        e.line=/auth|403/.test(String(err&&err.message))?'Only the person who added it can change it.':'That change didn’t reach Zoe.';
+        evcRender();return null;});}
+  function evcSet(field,value){var e=_evc;if(!e||!e.f)return;e.f[field]=String(value);
+    evcSend({op:'revise',field:field,value:String(value)});}
+  function evcDtChanged(){var e=_evc;if(!e||!e.f)return;var dt=_dtGet();
+    if(dt.date&&dt.date!==e.f.date)evcSet('date',dt.date);
+    if(dt.time&&dt.time!==e.f.time)evcSet('time',dt.time);
+    evcRender();}
+  function evcRemoved(e){e.st='removed';e.editor=null;evcRender();evcTimer(e,'tEnd',EVC_REMOVED_MS,evcHide);}
+  function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e||e.st==='removed')return;
+    if(ev.target===m){evcEnd();return;}
+    var chip=ev.target.closest('.evchip');
+    if(chip){evcSet('category',chip.getAttribute('data-cat'));e.editor=null;evcRender();return;}
+    var len=ev.target.closest('.evlen');
+    if(len){evcSet('duration',len.getAttribute('data-min'));evcRender();return;}
+    var b=ev.target.closest('[data-x]');
+    if(!b||ev.target.closest('.dtp'))return;          // a stepper: evcDtChanged sends it
+    var x=b.getAttribute('data-x');e.line='';
+    if(x==='close')evcEnd();
+    else if(x==='remove')evcSend({op:'remove'}).then(function(r){if(r&&r.status==='removed'&&_evc===e)evcRemoved(e);});
+    else if(x==='when'){e.editor='when';_dtInit(e.f.date,e.f.time||null);evcRender();}
+    else if(x==='cat'){e.editor='cat';evcRender();}
+    else if(x==='done'){e.editor=null;evcRender();}}
+  // The executor's panel_item_card: open, changed (refetch at once and flash those rows), removed, close.
+  function evcPush(p){p=p||{};if(p.kind&&p.kind!=='event')return false;
+    if(p.op==='open')return evcOpen(p);
+    var e=_evc;if(!e||String(p.card_id||'')!==e.cid)return false;      // a push about another card never touches this one
+    if(p.op==='changed'){evcFetch(e,(p.fields||[]).map(String));return true;}
+    if(p.op==='removed'){evcRemoved(e);return true;}
+    if(p.op==='close'){evcHide();return true;}
+    return false;}
+  // Zoe's listening, from the voice events this page already gets: a card opened by voice stays while she listens for a
+  // follow-up and ends when she stops (a window that closes unanswered: no transcript within its 5 s, plus slack).
+  function evcVoice(kind){var e=_evc;if(!e||e.until)return;
+    if(kind==='listening')evcTimer(e,'tEnd',EVC_LISTEN_END_MS,evcEnd);
+    else if(kind==='transcript')evcTimer(e,'tEnd',EVC_TURN_MS,evcEnd);
+    else if(kind==='done')evcTimer(e,'tEnd',EVC_AFTER_DONE_MS,evcEnd);}
+  function evcRecheck(){var e=_evc;if(e)evcFetch(e);}
+  window.__zoeItemCard={push:evcPush,voice:evcVoice,recheck:evcRecheck,live:function(){return evcLive();}};
+  // EVCARD-END
+
   // ---- Day: full-screen — today's events + reminders (+ comms when a source exists) ----
   function wireDay(){
     var ttl=document.getElementById('dayMeta'),host=document.getElementById('dayEvents'),rems=document.getElementById('dayRems');
@@ -5540,6 +5671,7 @@
     // transcript arrives. Safety timeout clears the state if no further
     // voice event lands (e.g. wake false-trigger).
     listening:function(){
+      if(window.__zoeItemCard)window.__zoeItemCard.voice('listening');
       // A wake is activity: on the night clock the orb is hidden and the dock is gone, so
       // the "listening" cue below would be invisible and the panel looked dead to "Hey Zoe".
       // Wake it first (show() clears the drift flags; the re-arm below runs after it).
@@ -5553,7 +5685,7 @@
       // here is what left the last answer on screen forever.
       armAutoHome(VOICE_HOLD_MS);
       if(_lisT)clearTimeout(_lisT);_lisT=setTimeout(function(){orb.classList.remove('listening');},20000);},
-    transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
+    transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;if(window.__zoeItemCard)window.__zoeItemCard.voice('transcript');orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
       window.__voiceArrivedAt=0;   // new turn — see listening()
       if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // the last turn's card does not sit over this turn
       _userTookOver=false;
@@ -5585,7 +5717,7 @@
       _askFallT=setTimeout(function(){_askFallT=null;askShowAnswer(heardNow,t);},1200);},
     // Zoe finished speaking: THIS is when the dwell clock should start.
     // d = the voice:done payload; "let's talk" opens/closes a conversation here.
-    done:function(d){orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
+    done:function(d){if(window.__zoeItemCard)window.__zoeItemCard.voice('done');orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
       if(d&&d.conversation_end)_voiceConvUntil=0;
       else if(d&&d.conversation_mode)_voiceConvUntil=Date.now()+VOICE_CONV_HOLD_MS;
       if(_cur!=='home'&&_cur!=='sleep'){_voiceScreen=true;armAutoHome();}}
@@ -5961,11 +6093,11 @@
     }).catch(function(){});}catch(e){}
 })();
 </script>
-<script src="/js/touch-event-detail.js?v=ed-3"></script>
+<script src="/js/touch-event-detail.js?v=ed-7"></script>
 <script src="/js/touch-voice-session.js?v=vs-7"></script>
 <script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
+<script src="/js/touch-ui-executor.js?v=estate-15-item-card"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>
 </body>
 </html>
