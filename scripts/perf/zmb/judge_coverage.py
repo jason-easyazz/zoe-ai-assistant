@@ -12,10 +12,16 @@ Abilities are DISCOVERED (``services/zoe-data/abilities.py``); real cells live i
     must_ask  a must_ask cell (not for night jobs: nobody is there to ask)
     held_out  at least one cell marked held_out
 
-``UNCOVERED`` (``services/zoe-data/tests/cells/_uncovered.json``) names the abilities that lacked cells when the check
-began. It may only SHRINK: ``check`` fails on (a) an ability not on it that lacks a required kind (a new tool cannot land
-without cells), (b) an entry that is now fully covered (remove it), (c) an entry that no longer exists, (d) a cell whose
-ability does not exist. Offline and model-free: it reads files only. Exit 1 when ``check`` finds a problem.
+The rule is ENFORCED for tools, router domains, intents and night jobs (``abilities.ENFORCED``); mode flags are shown in
+the table but never required to have cells (a flag gates an ability that carries its own).
+
+``UNCOVERED`` (``services/zoe-data/tests/cells/_uncovered.json``) names the enforced abilities that still lack cells. It
+may only SHRINK, provably: it must stay a SUBSET of ``BASELINE`` (``_uncovered_baseline.json``, frozen when the check
+began, its sha256 pinned in ``tests/unit/test_judge_coverage.py``; editing it needs the owner). ``check`` fails on (a) an
+enforced ability not on the list that lacks a required kind (a new tool cannot land without cells), (b) an entry that is
+now fully covered (remove it), (c) an entry that no longer exists or is not enforced, (d) a cell whose ability does not
+exist, (e) an entry that is not in the frozen baseline (a swap or an addition). Offline and model-free: reads files only.
+Exit 1 when ``check`` finds a problem.
 """
 from __future__ import annotations
 
@@ -28,6 +34,7 @@ from typing import Any, Iterable, Mapping
 REPO = Path(__file__).resolve().parents[3]
 CELLS_DIR = REPO / "services" / "zoe-data" / "tests" / "cells"
 UNCOVERED = CELLS_DIR / "_uncovered.json"
+BASELINE = CELLS_DIR / "_uncovered_baseline.json"
 REQUIRED = ("must_do", "must_not", "must_ask", "held_out")
 #: which cell kinds satisfy a required kind
 COUNTS_AS = {"must_do": ("must_do", "night_output"), "must_not": ("must_not", "near_miss"), "must_ask": ("must_ask",)}
@@ -53,6 +60,7 @@ def load_real_cells(cells_dir: Path = CELLS_DIR) -> "list[jc.JudgeCell]":
 
 
 def load_uncovered(path: Path = UNCOVERED) -> "list[str]":
+    """The ``uncovered`` key list of ``path`` (the live list, or the frozen ``BASELINE``: same shape)."""
     doc = json.loads(path.read_text(encoding="utf-8"))
     keys = doc.get("uncovered") if isinstance(doc, dict) else None
     if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
@@ -75,21 +83,27 @@ def coverage(abilities: "Iterable[Mapping[str, Any]]", cells: "Iterable[jc.Judge
     return out
 
 
-def check(abilities: "Iterable[Mapping[str, Any]]", cells: "Iterable[jc.JudgeCell]", uncovered: "Iterable[str]") -> "list[str]":
+def check(abilities: "Iterable[Mapping[str, Any]]", cells: "Iterable[jc.JudgeCell]", uncovered: "Iterable[str]",
+          baseline: "Iterable[str]") -> "list[str]":
     """Plain-words problems; empty means the coverage rule holds."""
-    abilities, cells, uncovered = list(abilities), list(cells), list(uncovered)
+    import abilities as ab
+
+    abilities, cells, uncovered, frozen = list(abilities), list(cells), list(uncovered), set(baseline)
     cov = coverage(abilities, cells)
     allowed = set(uncovered)
     problems = []
     for key, row in cov.items():
-        if row["missing"] and key not in allowed:
+        if row["kind"] in ab.ENFORCED and row["missing"] and key not in allowed:
             problems.append(f"(a) {key} has no {', '.join(_WORDS[m] for m in row['missing'])} cell: a new ability ships "
                             f"its own cells (services/zoe-data/tests/cells/, docs/knowledge/judge-cells.md)")
     for key in sorted(allowed):
         if key in cov and not cov[key]["missing"]:
             problems.append(f"(b) {key} is fully covered now: remove it from {UNCOVERED.name} (the list only shrinks)")
-        elif key not in cov:
-            problems.append(f"(c) {key} is on {UNCOVERED.name} but Zoe no longer has it: remove it")
+        elif key not in cov or cov[key]["kind"] not in ab.ENFORCED:
+            problems.append(f"(c) {key} is on {UNCOVERED.name} but Zoe no longer has it (or it is not enforced): remove it")
+        if key not in frozen:
+            problems.append(f"(e) {key} is on {UNCOVERED.name} but not in the frozen {BASELINE.name}: the list only "
+                            "shrinks; write its cells instead")
     if len(allowed) != len(uncovered):
         problems.append(f"{UNCOVERED.name} names an ability twice")
     for key in sorted({c.ability for c in cells} - set(cov)):
@@ -101,14 +115,19 @@ def render(cov: "Mapping[str, dict]", *, missing_only: bool = False) -> str:
     by_kind: dict[str, int] = {}
     for row in cov.values():
         by_kind[row["kind"]] = by_kind.get(row["kind"], 0) + 1
-    done = [k for k, r in cov.items() if not r["missing"]]
+    import abilities as ab
+
+    enforced = [k for k, r in cov.items() if r["kind"] in ab.ENFORCED]
+    done = [k for k in enforced if not cov[k]["missing"]]
     lines = [f"Zoe has {len(cov)} abilities ({', '.join(f'{n} {k}s' for k, n in sorted(by_kind.items()))}).",
-             f"{len(done)} have every kind of test cell they need; {len(cov) - len(done)} still miss some.", ""]
+             f"Of the {len(enforced)} that must carry cells (mode flags are shown, not required), {len(done)} have every "
+             f"kind they need and {len(enforced) - len(done)} still miss some.", ""]
     for key, r in sorted(cov.items()):
         if missing_only and not r["missing"]:
             continue
         have = ", ".join(f"{_WORDS[k]} {r[k]}" for k in REQUIRED)
         state = "covered" if not r["missing"] else "missing " + ", ".join(_WORDS[m] for m in r["missing"])
+        state += "" if r["kind"] in ab.ENFORCED else " (reported only)"
         lines.append(f"{key:<46} {have:<52} {state}{'  [protected]' if r['protected'] else ''}")
     return "\n".join(lines)
 
@@ -121,7 +140,7 @@ def main(argv: "list[str] | None" = None) -> int:
     import abilities as ab
 
     found, cells = ab.abilities(), load_real_cells()
-    cov, problems = coverage(found, cells), check(found, cells, load_uncovered())
+    cov, problems = coverage(found, cells), check(found, cells, load_uncovered(), load_uncovered(BASELINE))
     if args.json:
         print(json.dumps({"coverage": cov, "problems": problems}, indent=1, sort_keys=True))
     else:

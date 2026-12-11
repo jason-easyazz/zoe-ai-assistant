@@ -3,6 +3,7 @@ or is on the shrink-only list of abilities that predate the rule."""
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -20,24 +21,51 @@ import self_model  # noqa: E402
 
 pytestmark = pytest.mark.ci_safe
 
-#: the size of ``_uncovered.json``. It only goes DOWN: when cells land, remove the entry and lower this with it. A swap
-#: (one out, a new one in) keeps the size, so a reviewer still reads every added line; adding one is never allowed.
-UNCOVERED_CEILING = 193
+#: sha256 of the FROZEN ``_uncovered_baseline.json``. ``_uncovered.json`` must stay a subset of it, so no ability can ever
+#: join the uncovered list (an addition or a swap) without editing the baseline AND this hash, which needs the owner.
+BASELINE_SHA256 = "9bbc6b301f9921e47256ec35a44231a4131bacf9d156988fdc6fd9f6b7846378"
 
 
 @pytest.fixture(scope="module")
 def real():
-    return ab.abilities(), jcov.load_real_cells(), jcov.load_uncovered()
+    return ab.abilities(), jcov.load_real_cells(), jcov.load_uncovered(), jcov.load_uncovered(jcov.BASELINE)
 
 
 def test_every_ability_has_cells(real):
     assert jcov.check(*real) == []
 
 
-def test_the_list_only_shrinks(real):
-    n = len(real[2])
-    assert n <= UNCOVERED_CEILING, f"{jcov.UNCOVERED.name} grew to {n}: a new ability ships its own cells instead"
-    assert n == UNCOVERED_CEILING, f"{jcov.UNCOVERED.name} shrank to {n}: lower UNCOVERED_CEILING to {n}"
+def test_the_baseline_is_frozen_and_the_list_is_inside_it(real):
+    assert hashlib.sha256(jcov.BASELINE.read_bytes()).hexdigest() == BASELINE_SHA256, (
+        f"{jcov.BASELINE.name} changed: it is frozen (owner only); shrink {jcov.UNCOVERED.name} instead")
+    assert set(real[2]) <= set(real[3])
+
+
+def test_a_swap_or_an_addition_on_the_list_fails_and_a_removal_passes(real):
+    abil, cells, unc, base = real
+    gone = next(k for k in unc if k.startswith("intent:"))
+    swapped = jcov.check(abil, cells, [k for k in unc if k != gone] + ["tool:boil_kettle"], base)
+    assert any(p.startswith("(e) tool:boil_kettle") for p in swapped)
+    reg = copy.deepcopy(self_model.registry())
+    reg["tools"].append("boil_kettle")                                     # even when the new tool really exists
+    added = jcov.check(ab.abilities(reg=reg), cells, unc + ["tool:boil_kettle"], base)
+    assert added == [p for p in added if p.startswith("(e) tool:boil_kettle")] and added
+    kettle_free = [k for k in unc if k != gone]
+    removed = jcov.check(abil, cells + _cells_for(cells, gone), kettle_free, base)
+    assert removed == []
+
+
+def _cells_for(cells, key):
+    return [jc.parse_cell({**_raw(c), "id": f"{key}.{c.id}", "ability": key}) for c in cells if c.ability == "tool:set_timer"]
+
+
+def test_mode_flags_are_reported_but_not_enforced(real):
+    abil, cells, unc, base = real
+    cov = jcov.coverage(abil, cells)
+    modes = [k for k, r in cov.items() if r["kind"] == "mode"]
+    assert len(modes) >= 50 and all(cov[k]["missing"] for k in modes) and not set(modes) & set(unc)
+    problems = jcov.check(abil, cells, unc + [modes[0]], base + [modes[0]])
+    assert len(problems) == 1 and problems[0].startswith(f"(c) {modes[0]}")
 
 
 def test_set_timer_is_fully_covered_by_valid_cells(real):
@@ -49,7 +77,7 @@ def test_set_timer_is_fully_covered_by_valid_cells(real):
 def test_a_new_tool_without_cells_fails(real):
     reg = copy.deepcopy(self_model.registry())
     reg["tools"].append("boil_kettle")
-    problems = jcov.check(ab.abilities(reg=reg), real[1], real[2])
+    problems = jcov.check(ab.abilities(reg=reg), real[1], real[2], real[3])
     assert len(problems) == 1 and problems[0].startswith("(a) tool:boil_kettle")
 
 
@@ -58,7 +86,7 @@ def test_a_new_tool_with_its_cells_passes(real):
     reg["tools"].append("boil_kettle")
     kettle = [jc.parse_cell({**json.loads(json.dumps(_raw(c))), "id": "k." + c.id, "ability": "tool:boil_kettle"})
               for c in real[1] if c.ability == "tool:set_timer"]
-    assert jcov.check(ab.abilities(reg=reg), real[1] + kettle, real[2]) == []
+    assert jcov.check(ab.abilities(reg=reg), real[1] + kettle, real[2], real[3]) == []
 
 
 def _raw(cell):
@@ -68,18 +96,18 @@ def _raw(cell):
 
 
 def test_a_covered_ability_left_on_the_list_fails(real):
-    problems = jcov.check(real[0], real[1], real[2] + ["tool:set_timer"])
+    problems = jcov.check(real[0], real[1], real[2] + ["tool:set_timer"], real[3] + ["tool:set_timer"])
     assert problems == [p for p in problems if p.startswith("(b) tool:set_timer")] and problems
 
 
 def test_a_listed_ability_that_no_longer_exists_fails(real):
-    problems = jcov.check(real[0], real[1], real[2] + ["tool:retired_gadget"])
+    problems = jcov.check(real[0], real[1], real[2] + ["tool:retired_gadget"], real[3] + ["tool:retired_gadget"])
     assert len(problems) == 1 and problems[0].startswith("(c) tool:retired_gadget")
 
 
 def test_a_cell_for_an_ability_zoe_lacks_fails(real):
     stray = jc.parse_cell({**_raw(real[1][0]), "id": "stray.1", "ability": "tool:feed_the_fish"})
-    problems = jcov.check(real[0], real[1] + [stray], real[2])
+    problems = jcov.check(real[0], real[1] + [stray], real[2], real[3])
     assert len(problems) == 1 and problems[0].startswith("(d) cells test tool:feed_the_fish")
 
 

@@ -34,7 +34,8 @@ def test_records_are_sorted_unique_and_shaped(found):
     assert keys == sorted(keys) and len(keys) == len(set(keys))
     for r in found:
         assert set(r) == {"key", "kind", "source", "protected", "protected_from"}
-        assert r["kind"] in ab.KINDS and r["key"].startswith(r["kind"] + ":") and r["source"] and r["protected_from"]
+        prefix = "flag" if r["kind"] == "mode" else r["kind"]
+        assert r["kind"] in ab.KINDS and r["key"].startswith(prefix + ":") and r["source"] and r["protected_from"]
         assert isinstance(r["protected"], bool)
 
 
@@ -44,7 +45,7 @@ def test_every_source_contributes(found):
     assert _keys(found, "domain") == set(self_model.router_domains()) and len(_keys(found, "domain")) >= 10
     assert _keys(found, "job") == set(ab.night_jobs()) and {"digest", "self_review"} <= _keys(found, "job")
     assert len(_keys(found, "intent")) >= 50 and {"timer_create", "list_add", "memory_forget_entity"} <= _keys(found, "intent")
-    assert len(_keys(found, "flag")) >= 50
+    assert len(_keys(found, "mode")) >= 50 and "mode" not in ab.ENFORCED
 
 
 def test_a_tool_added_to_a_registry_copy_is_discovered_with_no_code_change():

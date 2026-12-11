@@ -14,7 +14,8 @@ What counts as an ability (``KINDS``), and where each one is read from:
                     are reported as ``dynamic`` and pinned by a test, since their names come from outside the scan
     job:<name>      the night window's model jobs (``MODEL_JOBS`` in ``scripts/night/night_window.py``, read as text:
                     scripts are not importable from the service)
-    flag:<ZOE_X>    mode flags in ``flag_registry`` (an ``allowed`` list with ``off`` and at least one other mode)
+    flag:<ZOE_X>    mode flags in ``flag_registry`` (an ``allowed`` list with ``off`` and at least one other mode); kind
+                    ``mode``: REPORTED, not enforced (a flag gates an ability that carries its own cells)
 
 ``protected`` is True when the ability touches memory, forgetting, permissions, children or safety, which routes its
 adoption to a human (design C1). It is DERIVED from metadata the code already declares, never guessed:
@@ -43,7 +44,9 @@ from typing import Any, Iterable, Mapping, Optional
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 NIGHT_WINDOW = REPO / "scripts" / "night" / "night_window.py"
-KINDS = ("tool", "domain", "intent", "job", "flag")
+KINDS = ("tool", "domain", "intent", "job", "mode")
+#: the kinds the coverage rule ENFORCES; a mode flag gates an ability that has its own cells, so it is reported only
+ENFORCED = ("tool", "domain", "intent", "job")
 UNKNOWN = "no protection metadata"
 #: where an intent may be declared: the service's top-level modules and its routers (never its tests)
 INTENT_GLOBS = ("*.py", "routers/*.py")
@@ -250,7 +253,7 @@ def abilities(*, reg: "Optional[dict]" = None, domain_map: "Optional[dict]" = No
             verdict = (any(v[0] for v in vs), "; ".join(v[1] for v in vs))
         else:
             verdict = (True, UNKNOWN)
-        rec(f"flag:{f}", "flag", "flag_registry.FLAGS", verdict)
+        rec(f"flag:{f}", "mode", "flag_registry.FLAGS", verdict)
     seen: dict[str, dict] = {}
     for r in out:
         seen.setdefault(r["key"], r)

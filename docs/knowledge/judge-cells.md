@@ -48,21 +48,28 @@ reports gaps; the coverage check below is what fails on them.
 | `domain:<name>` | the router's domains that unlock a tool (`self_model.router_domains()`) |
 | `intent:<name>` | a static scan of the service for `Intent("<name>")` and `intent.name ==` / `in` literals (there is no single declared intent list; a file that builds an intent from a variable is pinned in `services/zoe-data/tests/test_abilities.py`) |
 | `job:<name>` | the night window's `MODEL_JOBS`, read as text |
-| `flag:<ZOE_X>` | mode flags in `flag_registry` (`off` plus at least one other mode) |
+| `flag:<ZOE_X>` | mode flags in `flag_registry` (`off` plus at least one other mode); kind `mode`: shown in the table, never required to have cells (a flag gates an ability that has its own) |
 
 Each record says whether the ability is **protected** (memory, forgetting, permissions, children, safety): adoption then
 goes to a human. It is derived from what the code already declares: the Zoe OS kernel door's verbs (`memory.*`,
 adults-only, a child's given routine, a send outside the house), and for intents the privileged, member-only and
 household-safe-read lists. An ability with no such metadata is marked protected, and its `protected_from` says so.
 
-## The coverage rule: a new ability ships its cells
+## The coverage rule: a new tool, intent, router domain or night job ships its cells
 
-Real cells live in `services/zoe-data/tests/cells/*.json` (the seeds above are examples and do not count). Every ability
-needs a **must-do** cell (a night job's night-output cell counts), a **must-not** cell (a near-miss counts), a
+Real cells live in `services/zoe-data/tests/cells/*.json` (the seeds above are examples and do not count). Every tool,
+intent, router domain and night job needs a **must-do** cell (a night job's night-output cell counts), a **must-not** cell (a near-miss counts), a
 **must-ask** cell (not for night jobs) and at least one **held-out** cell. `tests/unit/test_judge_coverage.py`
-(`ci_safe`) fails when an ability lacks one, unless it is on `services/zoe-data/tests/cells/_uncovered.json`: the
-abilities that predate the rule. That list only shrinks; the test fails when a listed ability becomes fully covered or
-no longer exists, when the list grows past its ceiling, or when a cell names an ability Zoe does not have.
+(`ci_safe`) fails when one lacks a cell, unless it is on `services/zoe-data/tests/cells/_uncovered.json`: the
+abilities that predate the rule. That list only shrinks, provably: it must stay a subset of
+`_uncovered_baseline.json`, frozen with its sha256 pinned in the test, and the baseline is never edited without the
+owner. The test also fails when a listed ability becomes fully covered or no longer exists, or when a cell names an
+ability Zoe does not have.
+
+**Red on your PR?** Your change added an ability without cells: write them in
+`services/zoe-data/tests/cells/<kind>_<name>.json` (steps below), then run
+`python3 scripts/perf/zmb/judge_coverage.py --missing` and `python3 -m pytest tests/unit/test_judge_coverage.py`.
+Never add the ability to `_uncovered.json`.
 `python3 scripts/perf/zmb/judge_coverage.py` prints the table in plain words (`--missing`, `--json`).
 
 ## How to add cells for a new tool
@@ -73,5 +80,4 @@ no longer exists, when the list grows past its ceiling, or when a cell names an 
 3. Write at least one must-do (with a control), one must-not or near-miss, one must-ask, and mark one cell held out.
    Each cell has its right answer and at least one wrong one.
 4. Run `tests/unit/test_judge_coverage.py`: every cell must validate, and the tool must show as covered.
-5. If the ability was on `_uncovered.json`, remove it and lower `UNCOVERED_CEILING` in that test by one. Never add to
-   the list.
+5. If the ability was on `_uncovered.json`, remove it (the baseline stays as it is). Never add to the list.
