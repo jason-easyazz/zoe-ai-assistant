@@ -581,7 +581,7 @@ Owner: "create a unified night window with a flow from one thing to the next wit
 
 ## 22. The night LLM proxy (built 2026-12-11; wired by a night profile, section 23)
 
-`scripts/night/night_llm_proxy.py` is the seam for a thinking night model (the tuned 26B). It sits on 127.0.0.1 (an ephemeral port) between the jobs and llama-server, stdlib only, as a context manager (`with NightLLMProxy(upstream, profile, stats_path) as px:` serves `px.url`) or `python3 scripts/night/night_llm_proxy.py --upstream http://127.0.0.1:PORT --profile NAME [--stats FILE]`. **The window does not use it yet**; the next PR wires it into `job_env`.
+`scripts/night/night_llm_proxy.py` is the seam for a thinking night model (the tuned 26B). It sits on 127.0.0.1 (an ephemeral port) between the jobs and llama-server, stdlib only, as a context manager (`with NightLLMProxy(upstream, profile, stats_path) as px:` serves `px.url`) or `python3 scripts/night/night_llm_proxy.py --upstream http://127.0.0.1:PORT --profile NAME [--stats FILE]`. **The window starts it only for a night profile that names it** (`26b-tuned`; section 23): the jobs' `GEMMA_SERVER_URL` and every `--model-url` then point at it; the default `12b` starts no proxy.
 
 | Profile | What it does |
 |---|---|
@@ -591,6 +591,7 @@ Owner: "create a unified night window with a flow from one thing to the next wit
 - **A job's own thinking-off wins**: `enable_thinking: false` (the `chat_template_kwargs` form `omi_repass_clean` sends, or top-level) is sent unchanged and never retried; its reply is still stripped of `reasoning_content`.
 - **Wire facts** (llama.cpp `tools/server/server-common.cpp`): the per-request budget key is `thinking_budget_tokens`; the bench's `reasoning_budget_tokens` and a per-request `reasoning_budget_message` are overwritten by the server's own settings on the chat path, so the budget message must be the server's `--reasoning-budget-message`.
 - **`stream: true` is refused with a 400** in both profiles: no night job streams (`omi_day_review` streams only on its daytime lane).
+- **Any caller base**: a caller whose own model-call timeout is B waits B x `timeout_scale`. When it sends B as `X-Zoe-Timeout-S` (the night scale helper's job), the proxy gives the thinking call B x (scale - 1) - min(5 s, 2 % of B) and the retry B, so both fit in B x scale for ANY B. Without the header it assumes the 600 s base below, which only a 600 s caller is guaranteed.
 - **Timeouts**: the thinking call's upstream timeout = 600 s + the added room at a 4 tok/s floor; the thinking-off retry (and a job's own thinking-off call) is held to the 600 s base, so `timeout_scale` = (thinking call + base retry) / base, rounded up to 0.1, provably covers both calls. The window multiplies it into `ZOE_DIGEST_LLM_TIMEOUT_SCALE`.
 - **Stats file** (rewritten after every request): calls, ok/failed, think added/kept off, retries, retry_bad, leaked, empty_after_thinking, length_cut, stream_refused, tokens and stripped reasoning length. Never prompt or reply text, and nothing is logged: usage values are parsed so they cannot raise, and any handler failure is a plain 502 naming the exception type only (counted as `handler_errors`), never its message or a traceback.
 - Tests: `tests/unit/test_night_llm_proxy.py` (fake upstream; no model).

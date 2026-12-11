@@ -200,7 +200,9 @@ LAYER_RE = re.compile(r"blk\.(\d+)\.")
 
 def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
     """Bytes of a GGUF's tensor data that stay RESIDENT with ``--n-cpu-moe N`` (everything but the experts of layers < N, which stay mmap'd page cache the kernel can drop)
-    and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError / OSError on a non-GGUF v2/v3."""
+    and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError (OSError when unreadable) on
+    anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold, more than 8 dims,
+    an offset outside the data section."""
     import struct
     scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     total = os.path.getsize(path)
@@ -211,13 +213,26 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
                 raise ValueError(f"{path}: the GGUF header ends early")
             return struct.unpack("<" + fmt, raw)[0]
 
+        def n_of(what: str) -> int:              # a count or length read from the file: never more than the file could hold (one byte each)
+            n = u("Q")
+            if n > total:
+                raise ValueError(f"{path}: {what} {n} is larger than the file")
+            return n
+
+        def text() -> str:
+            n = n_of("a string length")
+            raw = f.read(n)
+            if len(raw) != n:
+                raise ValueError(f"{path}: the GGUF header ends early")
+            return raw.decode("utf-8", "replace")
+
         def skip(vtype: int) -> None:
             if vtype in scalar:
                 f.seek(scalar[vtype], 1)
             elif vtype == 8:
-                f.seek(u("Q"), 1)
+                f.seek(n_of("a string length"), 1)
             elif vtype == 9:
-                itype, n = u("I"), u("Q")
+                itype, n = u("I"), n_of("an array length")
                 if itype in scalar:
                     f.seek(scalar[itype] * n, 1)
                 else:
@@ -228,22 +243,29 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
 
         if f.read(4) != b"GGUF" or u("I") not in (2, 3):
             raise ValueError(f"{path} is not a GGUF v2/v3 file")
-        n_tensors, n_kv = u("Q"), u("Q")
+        n_tensors, n_kv = n_of("the tensor count"), n_of("the key count")
         align = 32
         for _ in range(n_kv):
-            key, vtype = f.read(u("Q")).decode("utf-8", "replace"), u("I")
+            key, vtype = text(), u("I")
             if key == "general.alignment" and vtype == 4:
                 align = u("I")
+                if not 0 < align <= 1 << 20 or align & (align - 1):
+                    raise ValueError(f"{path}: general.alignment {align} is not a power of two up to 1 MiB")
             else:
                 skip(vtype)
         infos = []
         for _ in range(n_tensors):
-            name = f.read(u("Q")).decode("utf-8", "replace")
-            f.seek(8 * u("I"), 1)
+            name = text()
+            dims = u("I")
+            if dims > 8:
+                raise ValueError(f"{path}: a tensor with {dims} dimensions")
+            f.seek(8 * dims, 1)
             u("I")
             infos.append((u("Q"), name))
         data = -(-f.tell() // align) * align
     infos.sort()
+    if data > total or any(off > total - data for off, _ in infos):
+        raise ValueError(f"{path}: a tensor offset lies outside the data section")
     out = {"total": total, "experts_cpu": 0, "resident": 0}
     for i, (off, name) in enumerate(infos):
         size = (infos[i + 1][0] if i + 1 < len(infos) else total - data) - off
@@ -2499,8 +2521,11 @@ class NightWindow(bk.Window):
             return ""
         try:
             split = self.resident_split(path, prof.n_cpu_moe)
-        except (OSError, ValueError) as exc:
-            return f"its tensor table could not be read ({type(exc).__name__})"
+        except Exception as exc:  # noqa: BLE001 - ANY failure of the probe falls back (its type only: a message could carry a path or file bytes)
+            why = f"its tensor table could not be read ({type(exc).__name__})"
+            self.record_load(False, why)                   # a 26B failure for ITS breaker (the profile is still 26b here) ...
+            self.load_recorded = False                     # ... and not this run's record: the 12b's own load still records itself
+            return why
         self.profile_sizes = {prof.name: split["resident"]}
         self.event(f"night profile {prof.name}: {split['total'] / MIB:.0f} MiB file = {split['experts_cpu'] / MIB:.0f} MiB experts on the CPU (mmap'd page cache) "
                    f"+ {split['resident'] / MIB:.0f} MiB resident; the arithmetic counts the resident part")

@@ -237,3 +237,43 @@ def test_only_names_the_server_honours_are_sent():
     assert set(on) - set(JOB) == {"chat_template_kwargs", "thinking_budget_tokens"} and set(off) - set(JOB) == {"chat_template_kwargs"}
     for body in (on, off):
         assert not {"reasoning_budget_tokens", "reasoning_budget_message", "enable_thinking"} & set(body)
+
+
+@pytest.mark.parametrize("base", [15.0, 60.0, 600.0, 1500.0])
+def test_for_any_caller_base_the_thinking_call_and_its_retry_fit_inside_base_times_the_scale(base):
+    """A caller with its own model-call timeout B waits B x timeout_scale. With the caller's B on the request (``CALLER_TIMEOUT_HEADER``), the proxy's two upstream
+    timeouts sum to at most that, whatever B is; at the profile base (600 s) the first call still gets its full thinking room."""
+    p = nlp.PROFILES["26b-tuned"]
+    first, retry = nlp.call_timeouts(p, base)
+    assert first > 0 and retry == base and first + retry <= base * nlp.timeout_scale(p)
+    if base >= p["base_timeout_s"]:
+        assert first >= nlp.upstream_timeout_s(p)                                 # the full thinking room still fits at (and above) the profile base
+    assert nlp.call_timeouts(p, None) == (nlp.upstream_timeout_s(p), p["base_timeout_s"])        # no header: the 600 s profile base, as before
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf", "1e9"])
+def test_a_missing_or_absurd_caller_timeout_header_is_ignored(raw):
+    assert nlp.caller_base_s(raw) is None
+
+
+def test_the_caller_timeout_header_bounds_both_upstream_calls_and_is_not_forwarded(run, monkeypatch):
+    seen = []
+    orig = nlp._Handler._upstream
+
+    def spy(self, method, body, timeout_s=None):
+        seen.append(timeout_s)
+        return orig(self, method, body, timeout_s)
+
+    monkeypatch.setattr(nlp._Handler, "_upstream", spy)
+    up = FakeUpstream([(200, reply("", reasoning="y")), (200, reply('{"ok": 4}'))])
+    px = nlp.NightLLMProxy(up.url, "26b-tuned").start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=10)
+        conn.request("POST", "/v1/chat/completions", body=json.dumps(JOB).encode(),
+                     headers={"Content-Type": "application/json", nlp.CALLER_TIMEOUT_HEADER: "15"})
+        assert conn.getresponse().status == 200
+        conn.close()
+    finally:
+        px.stop()
+        up.close()
+    assert seen == list(nlp.call_timeouts(nlp.PROFILES["26b-tuned"], 15.0)) and sum(seen) <= 15.0 * px.timeout_scale

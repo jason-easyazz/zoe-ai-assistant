@@ -304,25 +304,62 @@ def test_the_flag_registry_lists_exactly_the_profiles():
     assert tuple(spec.allowed) == tuple(nw.NIGHT_PROFILES) and spec.default == nw.DEFAULT_NIGHT_PROFILE
 
 
-def test_gguf_resident_split_counts_cpu_experts_below_n_and_everything_else_resident(tmp_path):
+def make_gguf(align=None, *, n_tensors=None, last_off=None) -> bytes:
+    """A tiny GGUF v3: three 64-byte tensors (two experts, one attention), optionally a general.alignment KV, a lying tensor count or a bad last offset."""
     import struct
 
     def s(x):
         b = x.encode()
         return struct.pack("<Q", len(b)) + b
     names = ["blk.0.ffn_up_exps.weight", "blk.30.ffn_up_exps.weight", "blk.0.attn_q.weight"]
-    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(names), 0)
-    table, off = b"", 0
-    for n in names:
+    kv = (s("general.alignment") + struct.pack("<I", 4) + struct.pack("<I", align)) if align is not None else b""
+    head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(names) if n_tensors is None else n_tensors, 1 if kv else 0) + kv
+    table = b""
+    for i, n in enumerate(names):
+        off = i * 64 if (last_off is None or i < len(names) - 1) else last_off
         table += s(n) + struct.pack("<I", 1) + struct.pack("<Q", 4) + struct.pack("<I", 0) + struct.pack("<Q", off)
-        off += 64
     raw = head + table
-    raw += b"\0" * (-len(raw) % 32) + b"\1" * off
+    return raw + b"\0" * (-len(raw) % (align or 32)) + b"\1" * 192
+
+
+def test_gguf_resident_split_counts_cpu_experts_below_n_and_everything_else_resident(tmp_path):
     path = tmp_path / "m.gguf"
+    path.write_bytes(make_gguf())
+    assert nw.gguf_resident_split(str(path), 25) == {"total": path.stat().st_size, "experts_cpu": 64, "resident": 128}
+    path.write_bytes(make_gguf(align=32))
+    assert nw.gguf_resident_split(str(path), 25)["resident"] == 128
+
+
+@pytest.mark.parametrize("raw", [
+    b"nope",
+    make_gguf(align=0),                              # general.alignment = 0 (was a ZeroDivisionError)
+    make_gguf(align=3),                              # not a power of two
+    make_gguf()[:60],                                # truncated inside the tensor table
+    make_gguf(n_tensors=10**15),                     # an absurd tensor count
+    make_gguf(last_off=10**12),                      # an offset past the end of the file
+], ids=["not-gguf", "align-0", "align-3", "truncated", "absurd-count", "offset-past-end"])
+def test_a_malformed_gguf_is_a_clean_value_error(tmp_path, raw):
+    path = tmp_path / "bad.gguf"
     path.write_bytes(raw)
-    out = nw.gguf_resident_split(str(path), 25)
-    assert out == {"total": len(raw), "experts_cpu": 64, "resident": 128}
     with pytest.raises(ValueError):
-        (tmp_path / "x.gguf").write_bytes(b"nope")
-        nw.gguf_resident_split(str(tmp_path / "x.gguf"), 25)
+        nw.gguf_resident_split(str(path), 25)
+
+
+@pytest.mark.parametrize("probe", ["align-0", "truncated", "arbitrary"])
+def test_an_unreadable_26b_tensor_table_falls_back_to_12b_before_any_stop_and_counts_for_its_breaker(tmp_path, probe):
+    bad = tmp_path / "bad.gguf"
+    bad.write_bytes(make_gguf(align=0) if probe == "align-0" else make_gguf()[:60])
+    w, host, cfg = night(tmp_path, "26b-tuned")
+
+    def boom(path, n):
+        raise RuntimeError("household words must not reach the report")
+    w.resident_split = boom if probe == "arbitrary" else (lambda path, n: nw.gguf_resident_split(str(bad), n))
+    at_fallback = []
+    orig = w.fall_back_profile
+    w.fall_back_profile = lambda why: (at_fallback.append(stopped_nothing(host)), orig(why))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert at_fallback == [True] and "tensor table" in w.rec["profile"]["fallback"] and "household" not in json.dumps(w.rec)
+    assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and w.rec["profile"]["ran"] == "12b"
+    assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1               # a 26B failure for its breaker
+    assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0
 

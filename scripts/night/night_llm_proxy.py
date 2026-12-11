@@ -98,6 +98,32 @@ def timeout_scale(profile: "dict[str, Any]") -> float:
     return math.ceil((upstream_timeout_s(profile) + base) / base * 10) / 10
 
 
+#: the caller's OWN model-call timeout in seconds (B, before the scale). Read, never forwarded upstream (only Content-Type / Accept / Authorization are).
+CALLER_TIMEOUT_HEADER = "X-Zoe-Timeout-S"
+MAX_CALLER_BASE_S = 86400.0
+
+
+def caller_base_s(raw: "Optional[str]") -> "Optional[float]":
+    """The caller's B from ``CALLER_TIMEOUT_HEADER``, or None when absent, unparseable, not finite, <= 0 or over a day (then the profile base applies)."""
+    try:
+        b = float(raw) if raw else None
+    except ValueError:
+        return None
+    return b if b is not None and math.isfinite(b) and 0 < b <= MAX_CALLER_BASE_S else None
+
+
+def call_timeouts(profile: "dict[str, Any]", caller_base: "Optional[float]") -> "tuple[float, float]":
+    """(thinking call, thinking-off retry) upstream timeouts. The guarantee: a caller whose own timeout is B waits W = B x s (s = ``timeout_scale``,
+    the same for every caller); with B known the proxy spends at most
+        first + retry = (B x (s - 1) - m) + B = W - m <= W,   m = min(5 s, 0.02 B) > 0 for the proxy's own work,
+    so the thinking call AND its retry both end before the caller gives up, for ANY B > 0 (s >= 2, so the first call always gets at least B - m). At the
+    profile base (600 s) the first call keeps at least its full thinking room. B unknown (no header): the profile base is assumed, which is the old behaviour and
+    is only guaranteed for a 600 s caller. Each value bounds one blocking socket read; llama-server sends a non-streamed reply in one piece after the work."""
+    if caller_base is None:
+        return upstream_timeout_s(profile), float(profile["base_timeout_s"])
+    return caller_base * (timeout_scale(profile) - 1) - min(5.0, 0.02 * caller_base), caller_base
+
+
 def thinking_off(payload: "dict[str, Any]") -> bool:
     kw = payload.get("chat_template_kwargs")
     return (isinstance(kw, dict) and kw.get("enable_thinking") is False) or payload.get("enable_thinking") is False
@@ -183,9 +209,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             px.bump(stream_refused=1)
             return self._send(400, _error("night proxy: stream:true is not supported (no night job streams)"), "application/json")
         tune = chat and isinstance(payload, dict) and not px.profile.get("passthrough")
+        first_s, retry_s = call_timeouts(px.profile, caller_base_s(self.headers.get(CALLER_TIMEOUT_HEADER))) if tune else (None, None)
         if tune and thinking_off(payload):                # the job's own choice: sent unchanged, reply stripped, never retried
             px.bump(think_kept_off=1, calls=1)
-            status, data, ctype, _bad = self._tuned(raw, px.base_timeout_s)        # no thinking room was added: the base timeout
+            status, data, ctype, _bad = self._tuned(raw, retry_s)        # no thinking room was added: the caller's (or the profile's) base timeout
             px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
             return self._send(status, data, ctype)
         if not tune:                                     # byte-for-byte: the 12b profile and non-chat paths
@@ -198,10 +225,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 px.bump(calls=1, **({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
             return self._send(status, data, ctype)
         px.bump(calls=1, think_added=1)
-        status, data, ctype, bad = self._tuned(json.dumps(with_thinking(payload, px.profile)).encode())
+        status, data, ctype, bad = self._tuned(json.dumps(with_thinking(payload, px.profile)).encode(), first_s)
         if bad:
             px.bump(retries=1, **{bad: 1})
-            status, data, ctype, bad = self._tuned(json.dumps(without_thinking(payload)).encode(), px.base_timeout_s)   # the retry adds no room: held to the base, so timeout_scale covers both calls
+            status, data, ctype, bad = self._tuned(json.dumps(without_thinking(payload)).encode(), retry_s)   # the retry adds no room: held to the base, so timeout_scale covers both calls
             if bad:
                 px.bump(retry_bad=1)
         px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
