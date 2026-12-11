@@ -1,0 +1,203 @@
+"""scripts/night/night_llm_proxy.py against a fake llama-server: no model, no network beyond loopback."""
+from __future__ import annotations
+
+import http.client
+import http.server
+import importlib.util
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe
+
+REPO = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("night_llm_proxy", REPO / "scripts" / "night" / "night_llm_proxy.py")
+nlp = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(nlp)
+
+SECRET = "zebra-quilt-umbrella"          # invented text that must never reach the stats file
+
+
+def reply(content: str = "", reasoning: str = "", finish: str = "stop") -> bytes:
+    msg = {"role": "assistant", "content": content}
+    if reasoning:
+        msg["reasoning_content"] = reasoning
+    return json.dumps({"choices": [{"message": msg, "finish_reason": finish}],
+                       "usage": {"prompt_tokens": 11, "completion_tokens": 7}}).encode()
+
+
+class FakeUpstream:
+    """Answers each POST with the next scripted (status, bytes), recording every raw request body."""
+
+    def __init__(self, replies: "list[tuple[int, bytes]]"):
+        self.replies, self.seen = list(replies), []
+        up = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_a):
+                return
+
+            def do_POST(self):  # noqa: N802
+                up.seen.append((self.path, self.rfile.read(int(self.headers.get("Content-Length") or 0))))
+                status, data = up.replies.pop(0) if up.replies else (200, reply("{}"))
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def sent(self, i: int) -> dict:
+        return json.loads(self.seen[i][1])
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+@pytest.fixture
+def run(tmp_path):
+    made = []
+
+    def _run(profile: str, replies, body):
+        up = FakeUpstream(replies)
+        px = nlp.NightLLMProxy(up.url, profile, stats_path=str(tmp_path / "stats.json")).start()
+        made.append((up, px, None))
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=10)
+        conn.request("POST", "/v1/chat/completions", body=raw, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        out = (resp.status, resp.read())
+        made[-1] = (up, px, resp.getheader("Content-Type"))
+        conn.close()
+        return up, px, out
+
+    _run.content_type = lambda: made[-1][2]
+    yield _run
+    for up, px, *_ in made:
+        px.stop()
+        up.close()
+
+
+JOB = {"model": "local", "messages": [{"role": "user", "content": SECRET}], "max_tokens": 200, "temperature": 0, "stream": False}
+
+
+def test_12b_is_byte_for_byte(run):
+    raw = b'{"model":"local",  "messages":[{"role":"user","content":"' + SECRET.encode() + b'"}],"max_tokens":200}'
+    upstream_reply = reply("let me think about it", reasoning="inner") + b"  "
+    up, px, (status, data) = run("12b", [(200, upstream_reply)], raw)
+    assert up.seen == [("/v1/chat/completions", raw)]
+    assert (status, data) == (200, upstream_reply)       # body, status and Content-Type: the other headers are rebuilt
+    assert run.content_type() == "application/json; charset=utf-8"
+    assert px.stats()["retries"] == 0 and px.timeout_scale == 1.0
+
+
+def test_26b_adds_room_budget_and_strips_reasoning(run):
+    up, px, (status, data) = run("26b-tuned", [(200, reply('{"ok": 1}', reasoning="r" * 40))], JOB)
+    sent = up.sent(0)
+    assert sent["max_tokens"] == 200 + 768 + nlp.REPLY_ROOM_AFTER_BUDGET
+    assert sent["chat_template_kwargs"] == {"enable_thinking": True} and sent["thinking_budget_tokens"] == 768
+    msg = json.loads(data)["choices"][0]["message"]
+    assert status == 200 and msg == {"role": "assistant", "content": '{"ok": 1}'}
+    st = px.stats()
+    assert (st["calls"], st["calls_ok"], st["retries"], st["reasoning_chars_stripped"]) == (1, 1, 0, 40)
+    assert px.timeout_s > 600 and px.timeout_scale > 2
+
+
+@pytest.mark.parametrize("off", [{"chat_template_kwargs": {"enable_thinking": False}}, {"enable_thinking": False}])
+def test_explicit_thinking_off_is_respected_unchanged(run, off):
+    raw = json.dumps({**JOB, **off}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, reply("plain"))], raw)
+    assert up.seen[0][1] == raw and status == 200
+    assert px.stats()["think_kept_off"] == 1 and px.stats()["think_added"] == 0
+
+
+@pytest.mark.parametrize("bad,counter", [
+    (reply("", reasoning="all thought"), "empty_after_thinking"),
+    (reply('{"items": [', finish="length"), "length_cut"),
+    (reply("The user wants a summary. I must not mention names."), "leaked"),
+    (reply("<think>hmm</think> answer"), "leaked"),
+])
+def test_each_trigger_retries_once_with_thinking_off(run, bad, counter):
+    up, px, (status, data) = run("26b-tuned", [(200, bad), (200, reply('{"ok": 2}'))], JOB)
+    assert len(up.seen) == 2
+    retry = up.sent(1)
+    assert retry["chat_template_kwargs"] == {"enable_thinking": False}
+    assert retry["max_tokens"] == 200 and "thinking_budget_tokens" not in retry
+    assert json.loads(data)["choices"][0]["message"]["content"] == '{"ok": 2}'
+    st = px.stats()
+    assert (st["retries"], st[counter], st["retry_bad"], st["calls_ok"]) == (1, 1, 0, 1)
+
+
+def test_second_bad_reply_is_returned_without_a_loop(run):
+    second = reply("Let me check the rules again.", reasoning="x")
+    up, px, (status, data) = run("26b-tuned", [(200, reply("", reasoning="y")), (200, second), (200, reply("never"))], JOB)
+    assert len(up.seen) == 2 and status == 200
+    assert json.loads(data)["choices"][0]["message"] == {"role": "assistant", "content": "Let me check the rules again."}
+    assert px.stats()["retries"] == 1 and px.stats()["retry_bad"] == 1
+
+
+def test_stats_hold_no_text(run, tmp_path):
+    run("26b-tuned", [(200, reply("", reasoning=SECRET)), (200, reply(SECRET))], JOB)
+    text = (tmp_path / "stats.json").read_text()
+    assert SECRET not in text and "zebra" not in text
+    assert json.loads(text)["calls"] == 1
+
+
+@pytest.mark.parametrize("profile", ["12b", "26b-tuned"])
+def test_stream_is_refused(run, profile):
+    up, px, (status, data) = run(profile, [], {**JOB, "stream": True})
+    assert status == 400 and "stream" in json.loads(data)["error"]["message"]
+    assert up.seen == [] and px.stats()["stream_refused"] == 1
+
+
+def test_binds_loopback_only_and_stops():
+    with nlp.NightLLMProxy("http://127.0.0.1:9", "12b") as px:
+        assert px._srv.server_address[0] == "127.0.0.1" and px.port > 0
+        assert px.url == f"http://127.0.0.1:{px.port}/v1"
+    assert px._srv is None
+    with pytest.raises(ValueError):
+        nlp.NightLLMProxy("http://127.0.0.1:9", "nope")
+
+
+MARK = "MARKER-household-words"
+
+
+def test_text_in_usage_is_never_printed_and_still_answers(run, capfd):
+    bad_usage = json.dumps({"choices": [{"message": {"content": '{"ok": 3}'}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": MARK, "completion_tokens": [MARK], "completion_tokens_details": MARK}}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, bad_usage)], JOB)
+    assert status == 200 and json.loads(data)["choices"][0]["message"]["content"] == '{"ok": 3}'
+    out, err = capfd.readouterr()
+    assert MARK not in out + err and px.stats()["prompt_tokens"] == 0
+
+
+def test_any_handler_error_is_a_plain_502_with_its_type_only(run, capfd, monkeypatch):
+    def boom(_body):
+        raise ValueError(MARK)
+    monkeypatch.setattr(nlp, "why_bad", boom)
+    up, px, (status, data) = run("26b-tuned", [(200, reply("x"))], JOB)
+    out, err = capfd.readouterr()
+    assert status == 502 and MARK not in data.decode() + out + err and "ValueError" in data.decode()
+    assert px.stats()["handler_errors"] == 1
+
+
+def test_thinking_off_reply_is_still_stripped(run):
+    raw = json.dumps({**JOB, "chat_template_kwargs": {"enable_thinking": False}}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, reply("plain", reasoning="hidden")), (200, reply("never"))], raw)
+    assert up.seen[0][1] == raw and len(up.seen) == 1
+    assert json.loads(data)["choices"][0]["message"] == {"role": "assistant", "content": "plain"}
+
+
+def test_a_bad_later_choice_triggers_the_retry(run):
+    two = json.dumps({"choices": [{"message": {"content": '{"a": 1}'}, "finish_reason": "stop"},
+                                  {"message": {"content": "Let me think first."}, "finish_reason": "stop"}]}).encode()
+    up, px, (status, data) = run("26b-tuned", [(200, two), (200, reply('{"ok": 4}'))], {**JOB, "n": 2})
+    assert len(up.seen) == 2 and px.stats()["leaked"] == 1
