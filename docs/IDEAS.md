@@ -93,6 +93,11 @@ Settings > Bluetooth devices ([bluetooth-settings.md](knowledge/bluetooth-settin
 ### The orb on the music card could react to what's playing — or be how you ask about it — 💡 pinned
 - **Core:** the Zoe orb just sits there on the music card. It could react to what's playing, or be how you ask Zoe about the current track — rather than just being present. Parked for later exploration, not scoped. Source: Jason, 2026-07-16.
 
+### The orb as a home mood light: the state of the house at a glance, without speaking — 💡 pinned
+- **Core:** the Zoe orb on the panel could show how the house is doing with no words: colour from the room temperatures, pulse from power use, red for an alarm, and events such as the doorbell, a leak or finished laundry appearing on it. Owner said yes to pinning, 2026-12-11.
+- **Also from the same look:** controls built only from what a device reports (an air conditioner shows only the modes it has); animations stop after two minutes without touch; private details such as addresses are off by default on a wall screen because guests can see it.
+- **Source of the idea:** the aura-domu Home Assistant dashboard (README read only; patterns, nothing installed). The rooms-page ideas from the same source are in the rooms track of the research map, not here.
+
 ### Thin Tauri desktop shell — Zoe summonable anywhere on your computer — 🗄️ parked
 - **Core:** a *thin* native wrapper (Tauri, not Electron) around the existing served web UI that adds only what the browser can't: **global hotkey summon** (push-to-talk/quick-ask from any app), **tray/menu-bar residence + autostart**, and later the **"Zoe can see/act on this computer"** computer-use companion. UI stays single-source — the shell never grows its own screens (no second UI codebase). Source: Jason, 2026-07-19 (desktop UI deep-dive chat).
 - **Sequencing:** the installable-desktop path starts as **PWA polish inside the desktop-ui overhaul** (manifest/SW already ~80% there); the native shell is a separate later arc because per-OS packaging/signing (macOS needs a Mac; Jetson is ARM Linux) is a permanent maintenance tax. Detail will live in the desktop-ui overhaul plan (in progress on `claude/desktop-ui-overhaul-a512f5`).
