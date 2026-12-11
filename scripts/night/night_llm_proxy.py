@@ -89,12 +89,39 @@ def upstream_timeout_s(profile: "dict[str, Any]") -> float:
 
 
 def timeout_scale(profile: "dict[str, Any]") -> float:
-    """What a job's own LLM timeout must be multiplied by (``ZOE_DIGEST_LLM_TIMEOUT_SCALE``): one thinking call plus the one
-    thinking-off retry, against the base. 1.0 for a pass-through profile."""
+    """What a job's own LLM timeout must be multiplied by (``ZOE_DIGEST_LLM_TIMEOUT_SCALE``): the worst case of ONE job call is the
+    thinking call (``upstream_timeout_s``) plus the one thinking-off retry, which is held to the BASE timeout (it adds no room), so
+    ``scale * base >= upstream_timeout_s + base`` (rounded UP to 0.1). 1.0 for a pass-through profile."""
     if profile.get("passthrough"):
         return 1.0
     base = float(profile["base_timeout_s"])
     return math.ceil((upstream_timeout_s(profile) + base) / base * 10) / 10
+
+
+#: the caller's OWN model-call timeout in seconds (B, before the scale). Read, never forwarded upstream (only Content-Type / Accept / Authorization are).
+CALLER_TIMEOUT_HEADER = "X-Zoe-Timeout-S"
+MAX_CALLER_BASE_S = 86400.0
+
+
+def caller_base_s(raw: "Optional[str]") -> "Optional[float]":
+    """The caller's B from ``CALLER_TIMEOUT_HEADER``, or None when absent, unparseable, not finite, <= 0 or over a day (then the profile base applies)."""
+    try:
+        b = float(raw) if raw else None
+    except ValueError:
+        return None
+    return b if b is not None and math.isfinite(b) and 0 < b <= MAX_CALLER_BASE_S else None
+
+
+def call_timeouts(profile: "dict[str, Any]", caller_base: "Optional[float]") -> "tuple[float, float]":
+    """(thinking call, thinking-off retry) upstream timeouts. The guarantee: a caller whose own timeout is B waits W = B x s (s = ``timeout_scale``,
+    the same for every caller); with B known the proxy spends at most
+        first + retry = (B x (s - 1) - m) + B = W - m <= W,   m = min(5 s, 0.02 B) > 0 for the proxy's own work,
+    so the thinking call AND its retry both end before the caller gives up, for ANY B > 0 (s >= 2, so the first call always gets at least B - m). At the
+    profile base (600 s) the first call keeps at least its full thinking room. B unknown (no header): the profile base is assumed, which is the old behaviour and
+    is only guaranteed for a 600 s caller. Each value bounds one blocking socket read; llama-server sends a non-streamed reply in one piece after the work."""
+    if caller_base is None:
+        return upstream_timeout_s(profile), float(profile["base_timeout_s"])
+    return caller_base * (timeout_scale(profile) - 1) - min(5.0, 0.02 * caller_base), caller_base
 
 
 def thinking_off(payload: "dict[str, Any]") -> bool:
@@ -157,9 +184,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_error(self, *_a: Any) -> None:
         return
 
-    def _upstream(self, method: str, body: bytes) -> "tuple[int, bytes, str]":
+    def _upstream(self, method: str, body: bytes, timeout_s: "Optional[float]" = None) -> "tuple[int, bytes, str]":
         px = self.server.proxy
-        conn = http.client.HTTPConnection(px.host, px.port_up, timeout=px.timeout_s)
+        conn = http.client.HTTPConnection(px.host, px.port_up, timeout=px.timeout_s if timeout_s is None else timeout_s)
         try:
             hdrs = {k: v for k, v in self.headers.items() if k.lower() in ("content-type", "accept", "authorization")}
             hdrs["Content-Length"] = str(len(body))
@@ -182,9 +209,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             px.bump(stream_refused=1)
             return self._send(400, _error("night proxy: stream:true is not supported (no night job streams)"), "application/json")
         tune = chat and isinstance(payload, dict) and not px.profile.get("passthrough")
+        first_s, retry_s = call_timeouts(px.profile, caller_base_s(self.headers.get(CALLER_TIMEOUT_HEADER))) if tune else (None, None)
         if tune and thinking_off(payload):                # the job's own choice: sent unchanged, reply stripped, never retried
             px.bump(think_kept_off=1, calls=1)
-            status, data, ctype, _bad = self._tuned(raw)
+            status, data, ctype, _bad = self._tuned(raw, retry_s)        # no thinking room was added: the caller's (or the profile's) base timeout
             px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
             return self._send(status, data, ctype)
         if not tune:                                     # byte-for-byte: the 12b profile and non-chat paths
@@ -197,20 +225,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 px.bump(calls=1, **({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
             return self._send(status, data, ctype)
         px.bump(calls=1, think_added=1)
-        status, data, ctype, bad = self._tuned(json.dumps(with_thinking(payload, px.profile)).encode())
+        status, data, ctype, bad = self._tuned(json.dumps(with_thinking(payload, px.profile)).encode(), first_s)
         if bad:
             px.bump(retries=1, **{bad: 1})
-            status, data, ctype, bad = self._tuned(json.dumps(without_thinking(payload)).encode())
+            status, data, ctype, bad = self._tuned(json.dumps(without_thinking(payload)).encode(), retry_s)   # the retry adds no room: held to the base, so timeout_scale covers both calls
             if bad:
                 px.bump(retry_bad=1)
         px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
         self._send(status, data, ctype)
 
-    def _tuned(self, payload: bytes) -> "tuple[int, bytes, str, str]":
+    def _tuned(self, payload: bytes, timeout_s: "Optional[float]" = None) -> "tuple[int, bytes, str, str]":
         """One upstream call: (status, body, content type, retry trigger). A 200 JSON reply comes back with reasoning_content stripped."""
         px = self.server.proxy
         try:
-            status, data, ctype = self._upstream("POST", payload)
+            status, data, ctype = self._upstream("POST", payload, timeout_s)
         except OSError as exc:
             px.bump(upstream_errors=1)
             return 502, _error(f"night proxy: upstream unreachable ({type(exc).__name__})"), "application/json", ""
@@ -283,6 +311,7 @@ class NightLLMProxy:
         self.host, self.port_up = u.hostname, u.port or 80
         self.profile_name, self.profile = profile, PROFILES[profile]
         self.timeout_s, self.timeout_scale = upstream_timeout_s(self.profile), timeout_scale(self.profile)
+        self.base_timeout_s = float(self.profile["base_timeout_s"])          # a call with no thinking room (the retry, a job's own thinking-off call)
         self.stats_path, self._want_port = stats_path, port
         self._lock = threading.Lock()
         self._c: "dict[str, int]" = {k: 0 for k in COUNTERS}

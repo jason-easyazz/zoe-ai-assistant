@@ -579,9 +579,9 @@ Owner: "create a unified night window with a flow from one thing to the next wit
 
 **The rest of the night joined the same unit the same day** (the owner: "move everything to the one window"): after the restore the unit runs the router ratchet, the voice regression probe, the Serena restart, the off-box backup and the restore drill as isolated stages until 05:50, each with a priority for when time is short. Their timers are gone. The full stage table, what stayed separate, the live-box migration runbook and the daytime rehearsal are in [night-flow-plan-2026-12-01.md](night-flow-plan-2026-12-01.md). The 04:00-04:55 voice-gate slot, the 04:30 probe and the 04:50 Serena restart of sections 3 and 16 are therefore no longer clock-driven: they follow the restore in order.
 
-## 22. The night LLM proxy (built 2026-12-11, not wired yet)
+## 22. The night LLM proxy (built 2026-12-11; wired by a night profile, section 23)
 
-`scripts/night/night_llm_proxy.py` is the seam for a thinking night model (the tuned 26B). It sits on 127.0.0.1 (an ephemeral port) between the jobs and llama-server, stdlib only, as a context manager (`with NightLLMProxy(upstream, profile, stats_path) as px:` serves `px.url`) or `python3 scripts/night/night_llm_proxy.py --upstream http://127.0.0.1:PORT --profile NAME [--stats FILE]`. **The window does not use it yet**; the next PR wires it into `job_env`.
+`scripts/night/night_llm_proxy.py` is the seam for a thinking night model (the tuned 26B). It sits on 127.0.0.1 (an ephemeral port) between the jobs and llama-server, stdlib only, as a context manager (`with NightLLMProxy(upstream, profile, stats_path) as px:` serves `px.url`) or `python3 scripts/night/night_llm_proxy.py --upstream http://127.0.0.1:PORT --profile NAME [--stats FILE]`. **The window starts it only for a night profile that names it** (`26b-tuned`; section 23): the jobs' `GEMMA_SERVER_URL` and every `--model-url` then point at it; the default `12b` starts no proxy.
 
 | Profile | What it does |
 |---|---|
@@ -591,6 +591,29 @@ Owner: "create a unified night window with a flow from one thing to the next wit
 - **A job's own thinking-off wins**: `enable_thinking: false` (the `chat_template_kwargs` form `omi_repass_clean` sends, or top-level) is sent unchanged and never retried; its reply is still stripped of `reasoning_content`.
 - **Wire facts** (llama.cpp `tools/server/server-common.cpp`): the per-request budget key is `thinking_budget_tokens`; the bench's `reasoning_budget_tokens` and a per-request `reasoning_budget_message` are overwritten by the server's own settings on the chat path, so the budget message must be the server's `--reasoning-budget-message`.
 - **`stream: true` is refused with a 400** in both profiles: no night job streams (`omi_day_review` streams only on its daytime lane).
-- **Timeouts**: upstream timeout = 600 s + the added room at a 4 tok/s floor; `timeout_scale` (one thinking call plus the retry, against the base) is what the window should hand the jobs as `ZOE_DIGEST_LLM_TIMEOUT_SCALE`.
+- **Any caller base**: a caller whose own model-call timeout is B waits B x `timeout_scale`. When it sends B as `X-Zoe-Timeout-S` (the night scale helper's job), the proxy gives the thinking call B x (scale - 1) - min(5 s, 2 % of B) and the retry B, so both fit in B x scale for ANY B. Without the header it assumes the 600 s base below, which only a 600 s caller is guaranteed.
+- **Timeouts**: the thinking call's upstream timeout = 600 s + the added room at a 4 tok/s floor; the thinking-off retry (and a job's own thinking-off call) is held to the 600 s base, so `timeout_scale` = (thinking call + base retry) / base, rounded up to 0.1, provably covers both calls. The window multiplies it into `ZOE_DIGEST_LLM_TIMEOUT_SCALE`.
 - **Stats file** (rewritten after every request): calls, ok/failed, think added/kept off, retries, retry_bad, leaked, empty_after_thinking, length_cut, stream_refused, tokens and stripped reasoning length. Never prompt or reply text, and nothing is logged: usage values are parsed so they cannot raise, and any handler failure is a plain 502 naming the exception type only (counted as `handler_errors`), never its message or a traceback.
 - Tests: `tests/unit/test_night_llm_proxy.py` (fake upstream; no model).
+
+## 23. Night model profiles (2026-12-11): the switch exists, the default is unchanged
+
+`--night-profile NAME` (the unit: `--night-profile=${ZOE_NIGHT_MODEL_PROFILE}`, `Environment=ZOE_NIGHT_MODEL_PROFILE=12b` as the default, the env file overrides it). `NIGHT_PROFILES` in `night_window.py`:
+
+| Profile | Model | Server | Proxy |
+|---|---|---|---|
+| `12b` (default; also an empty value) | the lever choice over the 12B files, exactly as before profiles | the unit's `--ngl 34 --ctx 8192 --kv q8_0`, thinking off | none: nothing new is started; command and job env are byte-identical to the code before profiles (a test pins them to a capture of that code) |
+| `26b-tuned` | `~/models/gemma4-26b-night/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf` | all layers on the GPU (`--n-gpu-layers 99`), `--n-cpu-moe 25` (`--load-mode mmap`, a load-time `MemoryHigh=5G` lifted once healthy), ctx 8192, KV q8_0, `--reasoning on --reasoning-budget 768` | `26b-tuned` (section 22): the jobs' model URL (`GEMMA_SERVER_URL` and every `--model-url`) points at the proxy; `ZOE_DIGEST_LLM_TIMEOUT_SCALE` = the speed scale x the proxy's scale |
+
+- **The production copy of the 26B** lives at `~/models/gemma4-26b-night/` (beside `gemma4-12b-qat/`). The lab copy (`~/models/gemma4-26b-variants/unsloth-qat-ud-q4kxl/`) is NOT read by the window: COPY it there (never move the lab's file) before switching.
+- **The arithmetic** counts the 26B's RESIDENT bytes (its tensor table, read before anything stops: everything but the experts of layers < 25, which are mmap'd page cache); its KV row uses the 12B's formula as an estimate, and the MemAvailable floor guard watches the real thing.
+- **Same-night fallback to `12b`**, each a `NIGHT PROFILE FALLBACK` event and a line in the report: BEFORE anything is stopped when the 26B file is missing, the binary is not the b11194 build, its tensor table is unreadable, or its own breaker is tripped; after the stops when it does not fit, or when it does not load on its attempts (the 12b then gets its own attempts; the jobs get the 12b directly, no proxy). Not when the 12B's own breaker is tripped or no time is left for a load: then the night is lost the old way.
+- **The breaker counts per profile**: the 12b keeps `load_failures.json`; the 26B counts in `load_failures-26b-tuned.json`. After 2 failed 26B windows on a boot the window starts on `12b` directly (`fallback: BREAKER ...`); `--retry-load` or a reboot tries the 26B again. A 26B failure never moves the 12B's count.
+- **An unknown name** refuses the night in preflight, before any wait or stop (exit 2, with a report naming `ZOE_NIGHT_MODEL_PROFILE`).
+- **The report** (only for a non-default profile; a `12b` night's report is unchanged) has a `Night model profile` section: asked, chosen, **ran** (set only once that model answered /health; `none loaded` after a refusal or a lost load), the fallback reason, and the proxy's counts (calls, retries, leaked, empty after thinking, length cut; the stats file `<night_dir>/<run>-proxy-stats.json`, counts only). The JSON carries `profile` and `proxy`.
+- **The dry run** prints the profile's command after the 12B one.
+
+Switch (in `services/zoe-data/.env`, read by the unit at the next start): `ZOE_NIGHT_MODEL_PROFILE=26b-tuned`.
+**Rollback (one line):** `sed -i 's/^ZOE_NIGHT_MODEL_PROFILE=.*/ZOE_NIGHT_MODEL_PROFILE=12b/' ~/assistant/services/zoe-data/.env`
+
+Not yet: the jobs' own WALL timeouts (`job_timeout_s`) do not know the thinking room, and digest / dreaming / clean-read have no dry-run seam on the 26B (the next PR). Unverified on the box: no 26B night has run through this code.
