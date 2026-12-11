@@ -61,9 +61,11 @@ Real cells live in `services/zoe-data/tests/cells/*.json` (the seeds above are e
 intent, router domain and night job needs a **must-do** cell (a night job's night-output cell counts), a **must-not** cell (a near-miss counts), a
 **must-ask** cell (not for night jobs) and at least one **held-out** cell. `tests/unit/test_judge_coverage.py`
 (`ci_safe`) fails when one lacks a cell, unless it is on `services/zoe-data/tests/cells/_uncovered.json`: the
-abilities that predate the rule. That list only shrinks, provably: it must stay a subset of
-`_uncovered_baseline.json`, frozen with its sha256 pinned in the test, and the baseline is never edited without the
-owner. The test also fails when a listed ability becomes fully covered or no longer exists, or when a cell names an
+abilities that predate the rule. That list only shrinks, provably: it must equal
+`_uncovered_baseline.json`, whose sha256 is pinned in the test. When an ability gains its cells it leaves both files and
+the pinned hash is updated with them, so putting one back always means growing the baseline and its hash, which is
+never done without the owner. (The list is not compared with the base branch's copy: the CI job checks out only the
+merged commit.) The test also fails when a listed ability becomes fully covered or no longer exists, or when a cell names an
 ability Zoe does not have.
 
 **Red on your PR?** Your change added an ability without cells: write them in
@@ -80,4 +82,5 @@ Never add the ability to `_uncovered.json`.
 3. Write at least one must-do (with a control), one must-not or near-miss, one must-ask, and mark one cell held out.
    Each cell has its right answer and at least one wrong one.
 4. Run `tests/unit/test_judge_coverage.py`: every cell must validate, and the tool must show as covered.
-5. If the ability was on `_uncovered.json`, remove it (the baseline stays as it is). Never add to the list.
+5. If the ability was on `_uncovered.json`, remove it from that file AND from `_uncovered_baseline.json`, and set
+   `BASELINE_SHA256` in the test to the new hash. Never add to either.

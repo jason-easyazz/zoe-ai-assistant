@@ -21,9 +21,11 @@ import self_model  # noqa: E402
 
 pytestmark = pytest.mark.ci_safe
 
-#: sha256 of the FROZEN ``_uncovered_baseline.json``. ``_uncovered.json`` must stay a subset of it, so no ability can ever
-#: join the uncovered list (an addition or a swap) without editing the baseline AND this hash, which needs the owner.
-BASELINE_SHA256 = "9bbc6b301f9921e47256ec35a44231a4131bacf9d156988fdc6fd9f6b7846378"
+#: sha256 of ``_uncovered_baseline.json``. ``_uncovered.json`` must EQUAL it: an ability that gains its cells leaves both
+#: files and this hash is updated in the same PR (a shrink). No ability can ever join or rejoin the list without editing
+#: the baseline AND this hash, which the docs forbid without the owner. Not checked against the base branch: the
+#: tests/unit CI job checks out the merge ref only (depth 1), so a base copy is not readable without a workflow change.
+BASELINE_SHA256 = "a151e77b93f00aea50d56f382dbc6782d3721c8f679b9df44ee177cef0578e58"
 
 
 @pytest.fixture(scope="module")
@@ -35,10 +37,11 @@ def test_every_ability_has_cells(real):
     assert jcov.check(*real) == []
 
 
-def test_the_baseline_is_frozen_and_the_list_is_inside_it(real):
+def test_the_baseline_is_pinned_and_equals_the_list(real):
     assert hashlib.sha256(jcov.BASELINE.read_bytes()).hexdigest() == BASELINE_SHA256, (
-        f"{jcov.BASELINE.name} changed: it is frozen (owner only); shrink {jcov.UNCOVERED.name} instead")
-    assert set(real[2]) <= set(real[3])
+        f"{jcov.BASELINE.name} changed: if it only SHRANK with {jcov.UNCOVERED.name}, update BASELINE_SHA256; "
+        "adding to it needs the owner")
+    assert set(real[2]) == set(real[3])
 
 
 def test_a_swap_or_an_addition_on_the_list_fails_and_a_removal_passes(real):
@@ -50,9 +53,26 @@ def test_a_swap_or_an_addition_on_the_list_fails_and_a_removal_passes(real):
     reg["tools"].append("boil_kettle")                                     # even when the new tool really exists
     added = jcov.check(ab.abilities(reg=reg), cells, unc + ["tool:boil_kettle"], base)
     assert added == [p for p in added if p.startswith("(e) tool:boil_kettle")] and added
-    kettle_free = [k for k in unc if k != gone]
-    removed = jcov.check(abil, cells + _cells_for(cells, gone), kettle_free, base)
-    assert removed == []
+    shrunk = [k for k in unc if k != gone]
+    assert jcov.check(abil, cells + _cells_for(cells, gone), shrunk, [k for k in base if k != gone]) == []
+    half = jcov.check(abil, cells + _cells_for(cells, gone), shrunk, base)          # left the list, not the baseline
+    assert half == [p for p in half if p.startswith(f"(f) {gone}")] and half
+
+
+def test_re_adding_a_removed_ability_fails(real, tmp_path):
+    abil, cells, unc, base = real
+    gone = next(k for k in unc if k.startswith("intent:"))
+    shrunk, shrunk_base = [k for k in unc if k != gone], [k for k in base if k != gone]
+    assert jcov.check(abil, cells + _cells_for(cells, gone), shrunk, shrunk_base) == []   # a later PR deletes the cells ...
+    back = jcov.check(abil, cells, shrunk + [gone], shrunk_base)                           # ... and lists it again
+    assert any(p.startswith(f"(e) {gone}") for p in back)
+    doc = json.loads(jcov.BASELINE.read_text(encoding="utf-8"))
+    doc["uncovered"] = shrunk_base                                       # the shrink PR pins this baseline's hash
+    pinned_after_shrink = hashlib.sha256((json.dumps(doc, indent=1) + "\n").encode()).hexdigest()
+    doc["uncovered"] = sorted(shrunk_base + [gone])                      # re-adding it to the baseline too ...
+    readded = hashlib.sha256((json.dumps(doc, indent=1) + "\n").encode()).hexdigest()
+    assert readded != pinned_after_shrink                                # ... moves the hash the test pins
+    assert jcov.check(abil, cells, shrunk + [gone], sorted(shrunk_base + [gone])) == []   # so the hash is the guard
 
 
 def _cells_for(cells, key):

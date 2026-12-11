@@ -1,5 +1,5 @@
 {
- "_about": "Enforced abilities (tools, router domains, intents, night jobs) still without a full set of judge cells. SHRINK-ONLY: remove an entry when its cells land; never add one. It must stay a subset of _uncovered_baseline.json (frozen, sha256 pinned in tests/unit/test_judge_coverage.py). See docs/knowledge/judge-cells.md.",
+ "_about": "Enforced abilities (tools, router domains, intents, night jobs) still without a full set of judge cells. SHRINK-ONLY: remove an entry when its cells land; never add one. It must equal _uncovered_baseline.json (sha256 pinned in tests/unit/test_judge_coverage.py): remove an entry from both and update the hash. See docs/knowledge/judge-cells.md.",
  "uncovered": [
   "domain:calendar",
   "domain:journal",

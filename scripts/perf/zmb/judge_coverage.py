@@ -16,11 +16,14 @@ The rule is ENFORCED for tools, router domains, intents and night jobs (``abilit
 the table but never required to have cells (a flag gates an ability that carries its own).
 
 ``UNCOVERED`` (``services/zoe-data/tests/cells/_uncovered.json``) names the enforced abilities that still lack cells. It
-may only SHRINK, provably: it must stay a SUBSET of ``BASELINE`` (``_uncovered_baseline.json``, frozen when the check
-began, its sha256 pinned in ``tests/unit/test_judge_coverage.py``; editing it needs the owner). ``check`` fails on (a) an
+may only SHRINK, provably: it must EQUAL ``BASELINE`` (``_uncovered_baseline.json``, whose sha256 is pinned in
+``tests/unit/test_judge_coverage.py``). An ability that gains its cells leaves both files and the pinned hash changes with
+it, so the baseline is always exactly what may still be uncovered; putting one back needs a baseline and hash edit,
+which the docs forbid without the owner. ``check`` fails on (a) an
 enforced ability not on the list that lacks a required kind (a new tool cannot land without cells), (b) an entry that is
 now fully covered (remove it), (c) an entry that no longer exists or is not enforced, (d) a cell whose ability does not
-exist, (e) an entry that is not in the frozen baseline (a swap or an addition). Offline and model-free: reads files only.
+exist, (e) an entry that is not in the baseline (a swap or an addition), (f) a baseline entry that left the list
+(remove it from the baseline too). Offline and model-free: reads files only.
 Exit 1 when ``check`` finds a problem.
 """
 from __future__ import annotations
@@ -102,8 +105,11 @@ def check(abilities: "Iterable[Mapping[str, Any]]", cells: "Iterable[jc.JudgeCel
         elif key not in cov or cov[key]["kind"] not in ab.ENFORCED:
             problems.append(f"(c) {key} is on {UNCOVERED.name} but Zoe no longer has it (or it is not enforced): remove it")
         if key not in frozen:
-            problems.append(f"(e) {key} is on {UNCOVERED.name} but not in the frozen {BASELINE.name}: the list only "
+            problems.append(f"(e) {key} is on {UNCOVERED.name} but not in {BASELINE.name}: the list only "
                             "shrinks; write its cells instead")
+    for key in sorted(frozen - allowed):
+        problems.append(f"(f) {key} left {UNCOVERED.name}: remove it from {BASELINE.name} too and update the pinned "
+                        "hash (the baseline shrinks with the list)")
     if len(allowed) != len(uncovered):
         problems.append(f"{UNCOVERED.name} names an ability twice")
     for key in sorted({c.ability for c in cells} - set(cov)):

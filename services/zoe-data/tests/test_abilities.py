@@ -10,13 +10,27 @@ import self_model
 
 pytestmark = pytest.mark.ci_safe
 
-#: files that build an intent from a VARIABLE name (classifier output, a pending confirmation, an expert's choice): their
-#: names come from outside the scan. A NEW such site must be looked at (does it invent an intent the scan cannot see?)
-#: and then added here; a site that goes away is removed.
+#: every site that builds an intent from a NON-literal name (classifier output, a pending confirmation, an expert's choice,
+#: or a conditional with one variable branch), as ``file::Enclosing.qualname#ordinal``: their names come from outside the
+#: scan. A NEW site anywhere, even in a file already listed, fails until someone checks the names it can produce are
+#: declared as ``Intent("<name>")`` literals somewhere (else the judge cannot see them) and pins it here.
 DYNAMIC_INTENT_SITES = {
-    "services/zoe-data/expert_dispatch.py", "services/zoe-data/intent_classifier_llm.py",
-    "services/zoe-data/intent_router.py", "services/zoe-data/pi_intent_lab.py", "services/zoe-data/routers/chat.py",
-    "services/zoe-data/routers/system.py", "services/zoe-data/routers/voice_tts.py",
+    "services/zoe-data/expert_dispatch.py::dispatch#1",
+    "services/zoe-data/expert_dispatch.py::dispatch#2",
+    "services/zoe-data/intent_classifier_llm.py::classify_intent_with_context#1",
+    "services/zoe-data/intent_router.py::_canonical_list_slots#1",
+    "services/zoe-data/intent_router.py::_detect_and_extract_intent._try_pi_governor#1",
+    "services/zoe-data/intent_router.py::_execute_list_show_direct#1",
+    "services/zoe-data/intent_router.py::_execute_list_show_direct#2",
+    "services/zoe-data/intent_router.py::detect_intent#1",
+    "services/zoe-data/intent_router.py::detect_intent#2",
+    "services/zoe-data/pi_intent_lab.py::_safe_fulfill_pi_intent#1",
+    "services/zoe-data/pi_intent_lab.py::_safe_fulfill_router_intent#1",
+    "services/zoe-data/pi_intent_lab.py::_start_speculative_safe_fulfillment#1",
+    "services/zoe-data/routers/chat.py::_run_chat_pi_hybrid_lane#1",
+    "services/zoe-data/routers/system.py::intent_dispatch#1",
+    "services/zoe-data/routers/voice_tts.py::_voice_domain_context#1",
+    "services/zoe-data/routers/voice_tts.py::voice_command#1",
 }
 
 
@@ -72,13 +86,29 @@ def test_the_intent_scan_finds_a_new_intent_and_never_a_condition(tmp_path):
         "        return 1\n", encoding="utf-8")
     scan = ab.intent_scan([src])
     assert set(scan["intents"]) == {"kettle_pour", "kettle_on", "kettle_off", "kettle_descale"}
-    assert scan["dynamic"] == [str(src)]
+    assert scan["dynamic"] == [f"{src}::detect#1"]
+
+
+def test_a_new_dynamic_site_in_an_already_pinned_file_is_seen(tmp_path):
+    src = tmp_path / "pinned.py"
+    one = "def detect(row):\n    return Intent(row['intent'], {})\n"
+    src.write_text(one, encoding="utf-8")
+    assert ab.intent_scan([src])["dynamic"] == [f"{src}::detect#1"]
+    src.write_text(one + "def later(row):\n    return Intent(row['other'], {})\n", encoding="utf-8")
+    assert ab.intent_scan([src])["dynamic"] == [f"{src}::detect#1", f"{src}::later#1"]
+
+
+def test_a_mixed_literal_and_variable_conditional_is_dynamic(tmp_path):
+    src = tmp_path / "mixed.py"
+    src.write_text("class R:\n    def go(self, c, v):\n        return Intent('kettle_on' if c else v, {})\n", encoding="utf-8")
+    scan = ab.intent_scan([src])
+    assert set(scan["intents"]) == {"kettle_on"} and scan["dynamic"] == [f"{src}::R.go#1"]
 
 
 def test_dynamic_intent_sites_are_pinned():
     now = set(ab.intent_scan()["dynamic"])
     assert now - DYNAMIC_INTENT_SITES == set(), (
-        f"new dynamic Intent(<variable>) site(s) {sorted(now - DYNAMIC_INTENT_SITES)}: check the names it can produce "
+        f"new dynamic Intent(<non-literal>) site(s) {sorted(now - DYNAMIC_INTENT_SITES)}: check the names it can produce "
         "are declared as Intent('<name>') literals somewhere (else the judge cannot see them), then pin it here")
     assert DYNAMIC_INTENT_SITES - now == set(), f"remove {sorted(DYNAMIC_INTENT_SITES - now)}: no longer dynamic"
 

@@ -1,5 +1,5 @@
 {
- "_about": "FROZEN 2026-12-11: the enforced abilities that lacked judge cells when the coverage check began. Never edit without the owner: _uncovered.json must stay a subset of this, and its sha256 is pinned in tests/unit/test_judge_coverage.py.",
+ "_about": "The enforced abilities still allowed to lack judge cells (started 2026-12-11). SHRINKS with _uncovered.json, which must equal it; its sha256 is pinned in tests/unit/test_judge_coverage.py. Never add an entry without the owner.",
  "uncovered": [
   "domain:calendar",
   "domain:journal",

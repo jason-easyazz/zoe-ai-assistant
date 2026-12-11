@@ -11,7 +11,7 @@ What counts as an ability (``KINDS``), and where each one is read from:
     intent:<name>   every Tier-0 intent: a static scan of the service for ``Intent("<name>", ...)`` and
                     ``intent.name == / in`` literals (``intent_scan``); there is no single declared intent list, and the
                     scan is what keeps a new intent from arriving unseen. Sites that build an intent from a VARIABLE name
-                    are reported as ``dynamic`` and pinned by a test, since their names come from outside the scan
+                    are reported as ``dynamic`` SITES (file, enclosing function, ordinal) and pinned one by one by a test
     job:<name>      the night window's model jobs (``MODEL_JOBS`` in ``scripts/night/night_window.py``, read as text:
                     scripts are not importable from the service)
     flag:<ZOE_X>    mode flags in ``flag_registry`` (an ``allowed`` list with ``off`` and at least one other mode); kind
@@ -126,23 +126,65 @@ def _intent_verdict(name: str, pol: Mapping[str, frozenset]) -> "tuple[bool, str
 
 # ── discovery ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def _name_literals(node: Any) -> "list[str]":
-    """The names an intent-name expression can take: a literal, or the branches of ``a if c else b`` / ``a or b``. The
-    condition of a conditional and anything indexed or called is not a name (it is a dynamic part)."""
+def _name_parts(node: Any) -> "tuple[list[str], bool]":
+    """``(names, dynamic)`` for an intent-name expression: its literal names (a literal, or the branches of ``a if c else
+    b`` / ``a or b``; the condition is not a name) and whether ANY branch is not a literal (a variable, an index, a call),
+    which makes the whole construction dynamic even when a literal branch is present."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [node.value]
-    if isinstance(node, ast.IfExp):
-        return _name_literals(node.body) + _name_literals(node.orelse)
-    if isinstance(node, ast.BoolOp):
-        return [n for v in node.values for n in _name_literals(v)]
-    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
-        return [n for v in node.elts for n in _name_literals(v)]
-    return []
+        return [node.value], False
+    parts = ([node.body, node.orelse] if isinstance(node, ast.IfExp) else node.values if isinstance(node, ast.BoolOp)
+             else node.elts if isinstance(node, (ast.Tuple, ast.List, ast.Set)) else None)
+    if parts is None:
+        return [], True
+    names, dyn = [], False
+    for p in parts:
+        n, d = _name_parts(p)
+        names += n
+        dyn = dyn or d
+    return names, dyn
+
+
+def _is_intent_call(node: Any) -> bool:
+    fn = node.func
+    return (isinstance(fn, ast.Name) and fn.id == "Intent") or (isinstance(fn, ast.Attribute) and fn.attr == "Intent")
+
+
+class _Scan(ast.NodeVisitor):
+    """One file, in source order, keeping the qualified name of the enclosing function or class."""
+
+    def __init__(self, rel: str, add, dynamic: set) -> None:
+        self.rel, self.add, self.dynamic, self.stack, self.ordinal = rel, add, dynamic, [], {}
+
+    def _scope(self, node) -> None:
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scope
+
+    def visit_Call(self, node) -> None:
+        if _is_intent_call(node):
+            arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+            names, dyn = _name_parts(arg) if arg is not None else ([], True)
+            self.add(names, f"{self.rel}:{node.lineno}")
+            if dyn:
+                qual = ".".join(self.stack) or "<module>"
+                n = self.ordinal[qual] = self.ordinal.get(qual, 0) + 1
+                self.dynamic.add(f"{self.rel}::{qual}#{n}")
+        self.generic_visit(node)
+
+    def visit_Compare(self, node) -> None:
+        left = node.left
+        if (isinstance(left, ast.Attribute) and left.attr == "name" and isinstance(left.value, ast.Name)
+                and left.value.id == "intent" and all(isinstance(o, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for o in node.ops)):
+            self.add([n for c in node.comparators for n in _name_parts(c)[0]], f"{self.rel}:{node.lineno}")
+        self.generic_visit(node)
 
 
 def intent_scan(files: "Optional[Iterable[Path]]" = None) -> "dict[str, Any]":
-    """``{"intents": {name: "file:line"}, "dynamic": ["file", ...]}`` from ``Intent("<name>")`` constructions and
-    ``intent.name == / != / in`` comparisons. A construction whose name argument holds no string literal is dynamic."""
+    """``{"intents": {name: "file:line"}, "dynamic": ["file::Qual.name#n", ...]}`` from ``Intent("<name>")``
+    constructions and ``intent.name == / != / in`` comparisons. A construction whose name argument has ANY non-literal
+    branch is a dynamic SITE, named by file, enclosing qualified name and its ordinal there (stable when lines move)."""
     paths = sorted(files) if files is not None else sorted(p for g in INTENT_GLOBS for p in HERE.glob(g))
     found: dict[str, str] = {}
     dynamic: set[str] = set()
@@ -163,23 +205,7 @@ def intent_scan(files: "Optional[Iterable[Path]]" = None) -> "dict[str, Any]":
             tree = ast.parse(text)
         except SyntaxError:
             continue
-        rel = _rel(Path(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                fn = node.func
-                if not ((isinstance(fn, ast.Name) and fn.id == "Intent") or (isinstance(fn, ast.Attribute) and fn.attr == "Intent")):
-                    continue
-                arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
-                lits = _name_literals(arg) if arg is not None else []
-                if lits:
-                    add(lits, f"{rel}:{node.lineno}")
-                else:
-                    dynamic.add(rel)
-            elif isinstance(node, ast.Compare):
-                left = node.left
-                if (isinstance(left, ast.Attribute) and left.attr == "name" and isinstance(left.value, ast.Name)
-                        and left.value.id == "intent" and all(isinstance(o, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for o in node.ops)):
-                    add([n for c in node.comparators for n in _name_literals(c)], f"{rel}:{node.lineno}")
+        _Scan(_rel(Path(path)), add, dynamic).visit(tree)
     return {"intents": dict(sorted(found.items())), "dynamic": sorted(dynamic)}
 
 
