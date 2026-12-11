@@ -323,18 +323,24 @@ def scenarios() -> dict:
             return await w.sky._resolve_calendar_delete_event(intent, who, w.pg, await context(w))
         return run
 
-    def card_undo(event_id, owner=ANN, caller=ANN):
-        # the new-event card's Undo (panel_event_card.undo_recent, flag-dark): the row its save's write receipt named, by id
+    def item_card(op, caller):
+        # the just-added item card (panel_item_card, flag-dark ZOE_PANEL_EVENT_CARD): a revise / remove of ANN's card, by its id,
+        # through the brain's calendar tools (mcp_server._execute_tool, recorded above); anyone but the requester writes nothing
         async def run(w):
-            import panel_event_card as pec
+            import time as _time
+
+            import panel_event_card  # noqa: F401 - registers the event item type
+            import panel_item_card as core
 
             @contextlib.asynccontextmanager
-            async def raw():
-                yield w.pg
+            async def pooled():
+                yield w.db
 
-            _set(pec, "_db_ctx", raw)
-            _set(pec, "_RECENT", {"panel-zed": {"event_id": event_id, "user_id": owner, "form_id": "f-card", "until": float("inf")}})
-            return await pec.undo_recent("panel-zed", caller)
+            _set(w.mcp, "_pg_get_db", pooled)
+            card = core.Card("card-zed", "event", "panel-zed", ANN, "ev-ann-private", [], True, "", _time.monotonic())
+            _set(core, "_CARDS", {card.id: card})
+            out = await (core.revise(card.id, caller, {"time": "09:30"}) if op == "revise" else core.remove(card.id, caller))
+            return [out.status, out.line]
         return run
 
     def quick_add(who=ANN, **slots):
@@ -418,8 +424,14 @@ def scenarios() -> dict:
         "spoken_delete_the_households_event": said_delete("plover"),
         "spoken_delete_a_card_event_that_is_not_theirs_to_see": said_delete("zorb", context=card("ev-bob-private")),
         "spoken_delete_by_a_guest": said_delete("snark", "guest"),
-        "event_card_undo_own": card_undo("ev-ann-private"),
-        "event_card_undo_by_a_guest": card_undo("ev-ann-private", caller="guest"),
+        "item_card_revise_by_the_requester": item_card("revise", ANN),
+        "item_card_revise_by_another_member": item_card("revise", BOB),
+        "item_card_revise_by_a_guest_id": item_card("revise", "guest-0001"),
+        "item_card_revise_by_an_unidentified_caller": item_card("revise", None),
+        "item_card_remove_by_the_requester": item_card("remove", ANN),
+        "item_card_remove_by_another_member": item_card("remove", BOB),
+        "item_card_remove_by_a_guest_id": item_card("remove", "voice-guest"),
+        "item_card_remove_by_an_unidentified_caller": item_card("remove", ""),
         "spoken_quick_add": quick_add(date=DAY, time="3pm"),
         "spoken_quick_add_today": quick_add(),
         "spoken_quick_add_a_health_event": quick_add(date=DAY, category="health"),

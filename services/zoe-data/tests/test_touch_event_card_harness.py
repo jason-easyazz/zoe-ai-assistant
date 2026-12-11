@@ -1,10 +1,10 @@
-"""CI wrapper: the panel's new-event card (no browser, no network).
+"""CI wrapper: the panel's just-added event card (no browser, no network).
 
-Owner 2026-12-08: "rather than a box where you confirm the new calendar event, you should just have a card with all the
-details and the option to edit it". The node harness runs the REAL ``js/touch-event-detail.js`` renderer and the REAL
-EVCARD block of ``touch/home.html`` against a small DOM and a recording server: the card's rows and marks, no text input or
-native picker, every touch edit sent at once, pickers pausing the server's wait, Add sending what is on screen, the
-"Added ... Undo" strip, Cancel/backdrop telling the server, and the 48 px floor for every card control.
+Owner 2026-12-10: Zoe saves the event at once, says she added it and shows the card while she listens; changes show on the card
+in real time. The node harness runs the REAL ``js/touch-event-detail.js`` renderer and the REAL EVCARD block of
+``touch/home.html`` against a small DOM and a recording server: the card's rows and marks, content-free pushes with every
+item fetched by id (an edit repainted at once, a removal shown before it closes), a lost close caught by the re-check and by a
+reconnect, closing when listening ends or the seconds run out, touch changes sent by card id, and the 48 px floor.
 """
 import shutil
 import subprocess

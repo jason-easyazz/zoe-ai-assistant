@@ -37,6 +37,7 @@ import voice_reply_shape as _reply_shape
 import voice_speculation as _speculation
 import voice_phrases as _vp
 import panel_event_card as _pec
+import panel_item_card as _pic
 import voice_stt_stream as _stt_stream
 import voice_utterance_shape as _utterance_shape
 from moonshine_vad_state import reset_silero_state, transcriber_lib
@@ -1897,8 +1898,6 @@ async def _broadcast_action_form_panel(
     title: str = "",
     turn_key: Optional[str] = None,
     owner_user_id: Optional[str] = None,
-    fields: Optional[list] = None,
-    pushed_data: Optional[dict] = None,
 ) -> None:
     """Broadcast a panel_show_action_form event so the touch overlay opens.
 
@@ -1907,8 +1906,6 @@ async def _broadcast_action_form_panel(
     owner_user_id: the member the form is presented for. Bound server-side so the Done
     (/api/ui/panel/form/confirm) refuses a guest session instead of saving the member's
     entry under ``guest`` (the push socket that shows the form is not authenticated).
-    pushed_data: what goes over the socket AND into the stored ui_action instead of ``data`` (the new-event card: its id and shape
-    only, never its words; the page fetches the content by id). ``data`` is still what the server holds as the active form.
     """
     from panel_form_state import set_active_form
     set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)
@@ -1920,12 +1917,10 @@ async def _broadcast_action_form_panel(
         "payload": {
             "panel_type": panel_type,
             "title": title,
-            "data": data if pushed_data is None else pushed_data,
+            "data": data,
             "panel_id": panel_id,
         },
     }
-    if fields is not None:      # the new-event card (ZOE_PANEL_EVENT_CARD): what a panel build without the card draws instead
-        form_action["payload"]["fields"] = fields
     try:
         from push import broadcaster
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": form_action})
@@ -1951,7 +1946,6 @@ async def _broadcast_action_form_panel(
                 user_id=_panel_user_id,
                 panel_id=panel_id,
                 action_type="panel_show_action_form",
-                # the new-event card's payload is its id and shape only (``pushed_data``): no forget path reaches ui_actions
                 payload=form_action["payload"],
                 requested_by="voice",
                 idempotency_key=f"voice_action_form_{panel_id}_{delivery_key}",
@@ -2463,10 +2457,6 @@ def _contains_decision_keyword(text: str, keywords: frozenset[str]) -> bool:
 # DESIGN: with a form open, an utterance cancels/confirms it only when it is ENTIRELY a command phrase plus filler (<= 8 words).
 # Anything unrecognised deliberately falls through to the normal conversation tiers - the safe direction (the form stays open and
 # Zoe still hears the person, e.g. distress), so this vocabulary is intentionally conservative. Phrases are removed longest-first.
-class _CardFallThrough(Exception):
-    """The open new-event card did not understand the words: they go on to ordinary chat (never the old form's parser)."""
-
-
 _FORM_MAX_WORDS = 8
 _FORM_CANCEL_PHRASES = ("cancel", "dismiss", "close", "never mind", "nevermind", "forget it", "stop")
 _FORM_CANCEL_FILLER = frozenset({
@@ -4462,43 +4452,26 @@ async def voice_command(
     except Exception as _cf_exc:
         logger.debug("voice/command feedback record failed (non-fatal): %s", _cf_exc)
 
-    # ── The new-event card's undo window: "undo that" right after it added an event (ZOE_PANEL_EVENT_CARD; off = no read past
-    # the flag) takes back THAT event only.
-    _card_flag = _pec.enabled()      # ONE flag read per turn for the card's undo and its late-cancel answer
-    _undo_says = _pec.undo_decision(panel_id, text, effective_user) if _card_flag else None
-    if _undo_says:      # "undo": the one who added it; "refuse": anyone else hears so, and nothing is deleted
-        _undo_ok = _undo_says == "undo" and await _pec.undo_recent(panel_id, effective_user)
-        _undo_reply = (_pec.UNDONE_LINE if _undo_ok else _pec.NOT_UNDONE_LINE) if _undo_says == "undo" else _pec.UNDO_NOT_YOURS_LINE
-        _undo_audio = await synthesize({"text": _undo_reply}, caller=caller)
-        return {
-            "ok": True, "panel_id": panel_id, "reply": _undo_reply,
-            "audio_base64": base64.b64encode(_undo_audio.body).decode("ascii"),
-            "content_type": _undo_audio.media_type,
-        }
-
-    # ── A spoken cancel for a new-event card that is no longer open (ZOE_PANEL_EVENT_CARD; off = no read past the flag): once a
-    # save has STARTED the card cannot be cancelled, and a saved one is not "cancelled" either. Answered truthfully to someone
-    # the owner rule allows (Undo is the way back); anyone else hears the ordinary refusal. Nothing is marked or deleted here.
-    _card_late = None
-    if _card_flag and (_is_form_cancel_command(text.lower().strip().rstrip(".!?")) or _pec.is_extra_cancel(text)):
-        from panel_form_state import get_active_form as _gaf_late
-
-        if not _gaf_late(panel_id):
-            _saving = _pec.inflight_on(panel_id)
-            _last = _pec.recent(panel_id)
-            if _saving:
-                _card_late = (_pec.ALREADY_ADDING_LINE if any(_pec.speaker_may_act(r, effective_user) for _f, r in _saving)
-                              else _pec.CARD_NOT_YOURS_LINE)
-            elif _last:
-                _card_late = (_pec.ALREADY_ADDED_LINE if _pec.undo_owner_ok(_last.get("user_id"), effective_user)
-                              else _pec.CARD_NOT_YOURS_LINE)
-    if _card_late:
-        _late_audio = await synthesize({"text": _card_late}, caller=caller)
-        return {
-            "ok": True, "panel_id": panel_id, "reply": _card_late,
-            "audio_base64": base64.b64encode(_late_audio.body).decode("ascii"),
-            "content_type": _late_audio.media_type,
-        }
+    # ── The just-added item card (ZOE_PANEL_EVENT_CARD; off = this one flag read, nothing else): while the requester's card is
+    # open, a follow-up turn's edit, "no" / "cancel" / "undo" or "yes" acts on the SAVED item by id; a new wake word closes it.
+    if _pec.enabled():
+        _lc_card = text.lower().strip().rstrip(".!?")
+        _card_said = await _pic.spoken(
+            panel_id, effective_user, text,
+            window_turn=(payload or {}).get("window") in ("followup", "conversation"),
+            cancel=_is_form_cancel_command(_lc_card) or _pec.is_extra_cancel(text) or _pec.is_undo(text),
+            confirm="?" not in text and (_is_form_confirm_command(_lc_card) or _pec.is_extra_confirm(text)))
+        if _card_said is not None:
+            _card_reply = _card_said.line
+            _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+            if _card_said.mark and _pic.erased_after(_card_said.mark) and _card_reply != _pic.FORGOTTEN_LINE:
+                _card_reply = _pic.FORGOTTEN_LINE      # a forget landed while the line was made: none of the item's words
+                _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+            return {
+                "ok": True, "panel_id": panel_id, "reply": _card_reply,
+                "audio_base64": base64.b64encode(_card_audio.body).decode("ascii"),
+                "content_type": _card_audio.media_type,
+            }
 
     # ── Active action-form panel: route voice to field-filling ─────────────
     # When the touch panel has an action form open (calendar_event or shopping_list),
@@ -4508,39 +4481,19 @@ async def voice_command(
     try:
         from panel_form_state import get_active_form, clear_active_form
         _active_form = get_active_form(panel_id)
-        # The new-event card (ZOE_PANEL_EVENT_CARD): its own yes/no words, spoken edits and spelling fixes. False when off.
-        _card_form = bool(_active_form) and _active_form.get("panel_type") == _pec.PANEL_TYPE and _pec.enabled()
         if _active_form:
             _form_panel_type = _active_form.get("panel_type", "")
             _lc_voice = text.lower().strip().rstrip(".!?")
-            if _card_form and not _pec.speaker_may_act(_active_form, effective_user):
-                # The card's owner rule (the one Confirm and the touch routes use), for the effective speaker: a guest voice
-                # neither saves, cancels nor changes a member's card. Words that are not about the card go on to chat.
-                _card_words = (_is_form_cancel_command(_lc_voice) or _pec.is_extra_cancel(text)
-                               or ("?" not in text and (_is_form_confirm_command(_lc_voice) or _pec.is_extra_confirm(text)))
-                               or _pec.parse_card_utterance(text, dict(_active_form.get("slots") or {})) is not None)
-                if not _card_words:
-                    raise _CardFallThrough()
-                _deny_reply = _pec.CARD_NOT_YOURS_LINE
-                _deny_audio = await synthesize({"text": _deny_reply}, caller=caller)
-                return {
-                    "ok": True, "panel_id": panel_id, "reply": _deny_reply,
-                    "audio_base64": base64.b64encode(_deny_audio.body).decode("ascii"),
-                    "content_type": _deny_audio.media_type,
-                }
-            if _is_form_cancel_command(_lc_voice) or (_card_form and _pec.is_extra_cancel(text)):
+            if _is_form_cancel_command(_lc_voice):
                 # User said cancel — dismiss the panel
                 clear_active_form(panel_id)
-                _close_payload = {"panel_id": panel_id}
-                if _card_form and _active_form.get("form_id"):
-                    _close_payload["form_id"] = _active_form.get("form_id")      # the card closes only itself
                 try:
                     from push import broadcaster as _bc_af
                     await _bc_af.broadcast(_panel_channel(panel_id), "ui_action", {
                         "action": {
                             "id": f"voice_form_close_{panel_id}_{_turn_key}",
                             "action_type": "panel_close_action_form",
-                            "payload": _close_payload,
+                            "payload": {"panel_id": panel_id},
                         }
                     })
                 except Exception:
@@ -4554,28 +4507,6 @@ async def voice_command(
                 }
             # Confirm words: submit the active form without requiring a tap on the button.
             _is_form_confirm = "?" not in text and _is_form_confirm_command(_lc_voice)  # "sure?" is a question
-            if _card_form and not _is_form_confirm:
-                _is_form_confirm = _pec.is_extra_confirm(text)
-            if _is_form_confirm and _card_form:
-                # Saved ONCE through the card's save (the same calendar_create executor); a tap may have got there first, and
-                # then this is a no-op that says so.
-                _card_mark = _pec.erase_mark(effective_user, _active_form.get("owner_user_id"))      # before the first await
-                _card_saved = await _pec.save_card(panel_id, form_id=_active_form.get("form_id"), user_id=effective_user,
-                                                   via="voice")
-                _card_reply = (_pec.ERASE_FAILED_LINE if _card_saved.erase_failed
-                               else _pec.FORGOTTEN_LINE if _card_saved.forgotten else _card_saved.line
-                               or (_pec.already_line(panel_id, _active_form.get("form_id")) if _card_saved.already
-                                   else _pec.NOT_SAVED_LINE))
-                _card_audio = await synthesize({"text": _card_reply}, caller=caller)
-                if _pec.erased_after(_card_mark) and _card_reply not in (_pec.FORGOTTEN_LINE, _pec.ERASE_FAILED_LINE):
-                    # a forget landed while the line was being made: its words (an executor read-back) are not returned
-                    _card_reply = _pec.FORGOTTEN_LINE
-                    _card_audio = await synthesize({"text": _card_reply}, caller=caller)
-                return {
-                    "ok": True, "panel_id": panel_id, "reply": _card_reply,
-                    "audio_base64": base64.b64encode(_card_audio.body).decode("ascii"),
-                    "content_type": _card_audio.media_type,
-                }
             if _is_form_confirm:
                 _form_data = _active_form.get("slots") or {}
                 _confirm_reply = "Event saved." if _form_panel_type == "calendar_event" else "List saved."
@@ -4641,22 +4572,6 @@ async def voice_command(
                     "audio_base64": base64.b64encode(_confirm_audio.body).decode("ascii"),
                     "content_type": _confirm_audio.media_type,
                 }
-            if _card_form:
-                # Spelling fixes and field edits, capitals kept as heard; anything else goes on to ordinary chat.
-                _card_edit_mark = _pec.erase_mark(effective_user, _active_form.get("owner_user_id"))      # before the first await
-                _card_edit_reply = await _pec.apply_spoken(panel_id, _active_form, text, _turn_key)
-                if _card_edit_reply:
-                    _card_edit_audio = await synthesize({"text": _card_edit_reply}, caller=caller)
-                    if _pec.erased_after(_card_edit_mark) and _card_edit_reply != _pec.FORGOTTEN_LINE:
-                        # a forget landed while the line was being made: the card's words in it are not returned
-                        _card_edit_reply = _pec.FORGOTTEN_LINE
-                        _card_edit_audio = await synthesize({"text": _card_edit_reply}, caller=caller)
-                    return {
-                        "ok": True, "panel_id": panel_id, "reply": _card_edit_reply,
-                        "audio_base64": base64.b64encode(_card_edit_audio.body).decode("ascii"),
-                        "content_type": _card_edit_audio.media_type,
-                    }
-                raise _CardFallThrough()
             # Try to extract a field update from the utterance.
             _field_updates = _parse_voice_form_field(text, _form_panel_type)
             if _field_updates:
@@ -4723,8 +4638,6 @@ async def voice_command(
                     "content_type": _field_audio.media_type,
                 }
             # Utterance didn't match a known field — let it fall through to normal chat.
-    except _CardFallThrough:
-        pass
     except Exception as _af_outer_exc:
         logger.debug("voice form routing failed (non-fatal): %s", _af_outer_exc)
 
@@ -5540,43 +5453,21 @@ async def voice_command(
                         _form_live,
                     )
                     if _form_live and _pec.enabled():
-                        # The new-event card: the event sheet filled with what Zoe understood. Its line is a read-back that says
-                        # what happens next.
-                        _card_data = _pec.build_card(
-                            slots, str(_parsed_date), str(_parsed_time or ""),
-                            date_said=bool(_date_raw and _parse_date(_date_raw)), time_said=bool(_parsed_time),
-                        )
-                        reply_text = _pec.card_reply(_card_data)
-                        # Bound to THIS card's id before anything is awaited: nothing that awaited on an earlier card can act on it.
-                        _pec.register(panel_id, _card_data, owner_user_id=effective_user)
-                        from panel_form_state import generation as _card_generation
-
-                        _card_gen = _card_generation(panel_id)      # taken before the first await
-                        _card_id = _card_data["card"]["form_id"]
+                        # The just-added card: saved NOW for the requester, "Added: ...", and the card shows it while Zoe keeps
+                        # listening (the daemon's follow-up window); a typed turn's card closes after a few seconds.
+                        _card_mark = _pic.erase_mark(effective_user, effective_user)      # before the first await
+                        _added = await _pic.add(
+                            _pec.KIND, panel_id, effective_user,
+                            {"slots": slots, "date": str(_parsed_date), "time": str(_parsed_time or ""),
+                             "date_said": bool(_date_raw and _parse_date(_date_raw)), "time_said": bool(_parsed_time)},
+                            turn_key=_turn_key, listening=_t_turn_start is not None)
+                        reply_text = _added.line
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        if _pec.still_current(panel_id, _card_id, _card_gen):
-                            # what the card holds NOW: a spoken edit made while the line was being said is kept. Only its id
-                            # and shape are pushed: the page fetches the words by id (a gone card's fetch is refused).
-                            _card_data = _pec.card_content(panel_id, _card_id) or _card_data
-                            await _broadcast_action_form_panel(
-                                panel_id=panel_id,
-                                panel_type=_pec.PANEL_TYPE,
-                                data=_card_data,
-                                title="New event",
-                                turn_key=_turn_key,
-                                owner_user_id=effective_user,
-                                fields=_pec.old_panel_fields(),
-                                pushed_data=_pec.persisted_card(_card_data),
-                            )
-                            if not _pec.still_current(panel_id, _card_id, _card_gen):
-                                # cancelled, closed or replaced while it was being pushed: the line about it is not said
-                                reply_text = _pec.CARD_SUPERSEDED_LINE
-                                _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        else:
-                            # A newer card, a cancel or a close arrived while the line was being made: this card is NOT
-                            # re-registered and NOT pushed, and the line about it is not said.
-                            reply_text = _pec.CARD_SUPERSEDED_LINE
+                        if _pic.erased_after(_card_mark) and reply_text not in (_pic.FORGOTTEN_LINE, _pic.ERASE_FAILED_LINE):
+                            reply_text = _pic.FORGOTTEN_LINE
                             _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                        elif _added.card_id:
+                            _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
                             await _broadcast_action_form_panel(

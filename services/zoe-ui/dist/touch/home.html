@@ -522,9 +522,6 @@
   .evcard .evcstat.st-saved{color:#66d6a3;font-weight:600}
   .evcard .evcstat.st-error{color:#ff9db0}
   .evcard .evcstat.st-wait{color:var(--amber)}
-  .evcstrip{position:absolute;left:50%;bottom:120px;transform:translateX(-50%);z-index:72;display:flex;align-items:center;gap:22px;min-height:72px;padding:10px 12px 10px 28px;border-radius:22px;background:#1d2234;border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.55);font-size:22px;color:var(--ink);animation:evcin var(--sky-dur-base,320ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
-  .evcstrip.done{padding-right:28px}
-  .evcstrip .evbtn{min-height:56px;padding:0 26px;border-radius:16px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.1);color:var(--ink);font:inherit;font-size:21px;font-weight:600;cursor:pointer}
   .evd .evcats{display:flex;flex-wrap:wrap;gap:12px}
   .evd .evchip{display:inline-flex;align-items:center;gap:10px;min-height:60px;padding:0 26px 0 14px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:22px;font-weight:600;cursor:pointer}
   .evd .evchip .evck{width:28px;height:28px;display:grid;place-items:center;font-style:normal;font-size:20px;font-weight:800;border-radius:50%;border:2px solid currentColor;flex:none}
@@ -5130,161 +5127,91 @@
   // Spoken "close" while the sheet is up (called from ZoeEstateVoice.transcript). Returns true when it closed.
   window.__evdVoiceClose=function(t){if(!evdLive()||!EVD||!EVD.isCloseUtterance(t))return false;evdClose();return true;};
 
-  // EVCARD-BEGIN ---- The NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD; the executor hands it a panel_show_action_form of
-  // panel_type "calendar_event_card" through window.__zoeEventCard). The event sheet before it is saved: rows change by touch
-  // (steppers, chips) or by voice (the server pushes panel_update_field); every touch edit goes to the server at once
-  // (POST /api/ui/panel/form/card) so a spoken yes saves what is on screen. It waits for a tap on "Add to calendar" or a
-  // spoken yes: nothing adds it by itself.
-  var EVC_SAVED_MS=900,EVC_IDLE_MS=600000,EVC_FADE_MS=200;
-  var _evc=null,_evcStrip=null,_evcSeq=0;      // _evcSeq: moves on every card open and close
+  // EVCARD-BEGIN ---- The JUST-ADDED EVENT CARD (server flag ZOE_PANEL_EVENT_CARD). Zoe has already SAVED the event; the card
+  // shows it while the requester may still change it. Pushes (the executor's panel_item_card) carry NO words: open / changed /
+  // removed / close name the card, and the page fetches the item BY ID (GET /api/ui/panel/item-card), which says "gone" once it
+  // is closed, removed or erased. Touch changes go to POST /api/ui/panel/item-card. The card closes when Zoe stops LISTENING
+  // (a card opened by voice) or when its few seconds run out (one opened without a voice session); the server enforces both.
+  var EVC_FIRST_MS=12000,EVC_AFTER_DONE_MS=3000,EVC_LISTEN_END_MS=7000,EVC_TURN_MS=30000,EVC_RECHECK_MS=2000,
+    EVC_REMOVED_MS=1200,EVC_FADE_MS=200;
+  var _evc=null,_evcSeq=0;      // _evcSeq: moves on every open and close, so a late fetch never paints a closed card
   function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
-  function evcDraft(d){d=d||{};return {title:String(d.title||''),date:String(d.date||''),time:String(d.time||''),duration:String(d.duration||''),
-    category:String(d.category||'general'),location:String(d.location||''),notes:String(d.notes||''),recurring:String(d.recurring||'')};}
-  function evcStatusLine(){var e=_evc;if(!e)return '';if(e.st==='saving'||e.st==='saved'||e.st==='error')return e.line||'';
-    return 'Not saved yet · tap Add or say yes';}
-  function evcPaint(){var e=_evc,m=document.getElementById('estModal');if(!e||!m)return;
-    var st=m.querySelector('.evcstat');if(st){st.textContent=EVD.newCardStatus({status:e.st,statusLine:evcStatusLine()});
-      st.className='evcstat st-'+(e.st==='idle'?'wait':e.st);}}
-  function evcRender(first){var e=_evc,m=document.getElementById('estModal');if(!e||!m)return;
-    m.innerHTML=EVD.renderNewCard(e.draft,{defaulted:e.def,editor:e.editor,dtHtml:e.editor==='when'?_dtHtml():'',status:e.st,
-      statusLine:evcStatusLine(),first:!!first});
-    m.classList.add('on');m.onclick=evcClick;
-    if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}
-    if(e.flash){var r=m.querySelector('.evcrow[data-row="'+e.flash+'"]');if(r)r.classList.add('chg');e.flash='';}
-    evcPaint();}
-  function evcIdle(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);e.idle=setTimeout(function(){if(_evc===e)evcCancel();},EVC_IDLE_MS);}
-  function evcStop(){_evcSeq++;var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);_evc=null;}
-  function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderNewCard)return false;
-    var d=(p&&p.data)||{},c=d.card||{};
-    if(!('title' in d)){
-      // The persisted fallback carries the card's id only (its words are never stored): fetch THIS card's fields by id.
-      if(!c.form_id)return false;
-      if(_evc&&_evc.fid===String(c.form_id)&&evcLive())return true;      // the live push already drew it
-      var want=String(c.form_id),seq=_evcSeq;      // painted ONLY if nothing opened or closed a card since the request was sent
-      apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(p.panel_id||'')+'&form_id='+encodeURIComponent(want))
-        .then(function(r){if(seq!==_evcSeq)return;
-          if(r&&r.state==='open'&&r.data&&String((r.data.card||{}).form_id||'')===want)evcOpen({panel_id:p.panel_id,panel_type:p.panel_type,data:r.data});})
-        .catch(function(){});
-      return true;}
+  function evcUrl(e){return '/api/ui/panel/item-card?panel_id='+encodeURIComponent(e.pid)+'&card_id='+encodeURIComponent(e.cid);}
+  function evcRender(){var e=_evc,m=document.getElementById('estModal');if(!e||!m||!e.f)return;
+    var left=e.until?(e.until-Date.now())/1000:null;
+    m.innerHTML=EVD.renderAddedCard(e.f,{guessed:e.guessed,editor:e.editor,dtHtml:e.editor==='when'?_dtHtml():'',
+      status:e.st,line:e.line,flash:e.flash,secsLeft:left});
+    e.flash=[];m.classList.add('on');m.onclick=evcClick;
+    if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}}
+  function evcTimer(e,name,ms,fn){if(e[name])clearTimeout(e[name]);e[name]=ms==null?null:setTimeout(function(){if(_evc===e)fn();},ms);}
+  function evcStop(){_evcSeq++;var e=_evc;if(!e)return;['tEnd','tCheck','tTick'].forEach(function(k){if(e[k])clearTimeout(e[k]);});_evc=null;}
+  function evcHide(){evcStop();var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
+    if(!c||RM){estClose();return;}c.classList.add('out');setTimeout(function(){if(!_evc)estClose();},EVC_FADE_MS);}
+  // Ended (listening stopped, its seconds ran out, Done): the server is told, the event stands.
+  function evcEnd(){var e=_evc;if(!e)return;apiJson('POST','/api/ui/panel/item-card',{panel_id:e.pid,card_id:e.cid,op:'close'}).catch(function(){});evcHide();}
+  // Fetch THIS card's item by id and paint it; "gone" (closed, removed, erased) clears the card at once.
+  function evcFetch(e,flash){var seq=_evcSeq;
+    return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
+      if(!r||r.state!=='open'||!r.data){evcHide();return;}
+      var c=r.data.card||{};e.f=r.data;e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
+      if(c.window_ms!=null){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
+      e.flash=(flash||[]).slice();evcRender();})
+    .catch(function(err){if(_evc===e&&/404|403/.test(String(err&&err.message)))evcHide();});}
+  // The safety net: a close push can be lost, so the drawn card re-checks itself by id.
+  function evcCheckLoop(e){evcTimer(e,'tCheck',EVC_RECHECK_MS,function(){evcFetch(e).then(function(){if(_evc===e)evcCheckLoop(e);});});}
+  function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderAddedCard||!p.card_id)return false;
+    if(_evc&&_evc.cid===String(p.card_id))return true;
     if(_evc)evcStop();
-    _evcSeq++;
     if(evdLive())evdClose();
-    _evc={pid:p.panel_id||'',fid:String(c.form_id||''),draft:evcDraft(d),def:(c.defaulted||[]).slice(),
-      undo:+c.undo_ms||8000,editor:null,st:'idle',line:'',q:{},busy:false,pf:null};
-    evcRender(true);evcIdle();return true;}
-  // One request in flight at a time, newest value wins per field.
-  function evcSend(field,value){var e=_evc;if(!e||!field)return Promise.resolve();e.q[field]=value;return evcFlush();}
-  function evcFlush(){var e=_evc;if(!e)return Promise.resolve();if(e.busy)return e.pf;var k=Object.keys(e.q);if(!k.length)return Promise.resolve();
-    var f=k[0],body={panel_id:e.pid,form_id:e.fid,field:f,value:e.q[f]};delete e.q[f];
-    e.busy=true;
-    e.pf=apiJson('POST','/api/ui/panel/form/card',body)
-      .catch(function(err){if(_evc!==e)return;
-        if(/409/.test(String(err&&err.message))){e.st='error';e.line='This card has closed. Ask Zoe again.';evcRender();return;}
-        // The server may still hold the OLD value: say so, mark the row, and keep Add (which sends what is on screen).
-        if(e.def.indexOf(f)<0)e.def.push(f);
-        e.st='error';e.line='That change didn’t reach Zoe. Check it, then tap Add to calendar.';evcRender();})
-      .then(function(){e.busy=false;e.pf=null;if(_evc===e&&Object.keys(e.q).length)return evcFlush();});
-    return e.pf;}
-  function evcSet(field,value){var e=_evc;if(!e)return;e.draft[field]=String(value);e.def=e.def.filter(function(x){return x!==field;});evcSend(field,String(value));}
-  function evcDtChanged(){var e=_evc;if(!e)return;var dt=_dtGet();
-    if(dt.date&&dt.date!==e.draft.date)evcSet('date',dt.date);
-    if(dt.time&&dt.time!==e.draft.time)evcSet('time',dt.time);
+    _evcSeq++;
+    var e={pid:String(p.panel_id||''),cid:String(p.card_id),f:null,guessed:[],editor:null,st:'added',line:'',flash:[],until:null};
+    _evc=e;
+    evcTimer(e,'tEnd',EVC_FIRST_MS,evcEnd);      // no voice event at all (no follow-up window on this path): it ends
+    evcFetch(e);evcCheckLoop(e);return true;}
+  function evcSend(body){var e=_evc;if(!e)return Promise.resolve(null);body.panel_id=e.pid;body.card_id=e.cid;
+    return apiJson('POST','/api/ui/panel/item-card',body).then(function(r){if(_evc!==e)return r;
+      if(r&&(r.status==='closed'||r.status==='gone')){e.line=r.line||'';evcRender();evcTimer(e,'tEnd',1500,evcHide);}
+      else if(r&&r.status==='failed'){e.line=r.line||'';evcRender();}
+      return r;}).catch(function(err){if(_evc!==e)return null;
+        e.line=/auth|403/.test(String(err&&err.message))?'Only the person who added it can change it.':'That change didn’t reach Zoe.';
+        evcRender();return null;});}
+  function evcSet(field,value){var e=_evc;if(!e||!e.f)return;e.f[field]=String(value);
+    evcSend({op:'revise',field:field,value:String(value)});}
+  function evcDtChanged(){var e=_evc;if(!e||!e.f)return;var dt=_dtGet();
+    if(dt.date&&dt.date!==e.f.date)evcSet('date',dt.date);
+    if(dt.time&&dt.time!==e.f.time)evcSet('time',dt.time);
     evcRender();}
-  function evcFade(then){var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
-    if(!c||RM){then();return;}c.classList.remove('in');c.classList.add('out');setTimeout(then,EVC_FADE_MS);}
-  // A Cancel is told to the server, retried with backoff until it answers. The close names the card (form_id): a late retry can
-  // never clear a newer one (409). A card whose save already started (or finished) is NOT cancelled: the server says so
-  // (``not_cancelled``) and the page shows that line - Undo is the way back.
-  var EVC_CLOSE_TRIES=8;
-  function evcCloseSend(pid,fid,n){n=n||0;
-    return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid,form_id:fid}).then(function(r){
-      if(r&&r.status==='not_cancelled'&&r.card!=='gone'&&r.line)toast(r.line);}).catch(function(err){
-      if(/40[39]/.test(String(err&&err.message)))return;      // not the open card, or not theirs: nothing to retry
-      if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,fid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
-  function evcCancel(){var e=_evc;if(!e)return;evcStop();
-    evcCloseSend(e.pid,e.fid,0);
-    evcFade(function(){if(!_evc)estClose();});}
-  function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
-    e.st='saving';e.line='';evcRender();
-    var wait=e.busy?e.pf:evcFlush();
-    Promise.resolve(wait).then(function(){return apiJson('POST','/api/ui/panel/form/confirm',{panel_type:'calendar_event_card',panel_id:e.pid,
-      form_id:e.fid,data:e.draft});}).then(function(r){if(_evc!==e)return;
-        if(r&&(r.saved||r.already))evcSaved(r.saved?(+r.undo_ms||0):0);
-        else if(r&&r.adding){return;}      // its save is running: the saved push follows
-        else if(r&&r.gone){e.st='error';e.line='This card has closed. Nothing was added.';evcRender();}
-        else{e.st='error';e.line=(r&&r.result)||'';evcRender();}})
-      .catch(function(err){if(_evc!==e)return;var msg=String(err&&err.message);
-        if(/auth/.test(msg)){e.st='error';e.line='Sign in on the panel to save this.';evcRender();return;}
-        if(/http 4/.test(msg)){e.st='error';e.line='This card has closed. Nothing was added.';evcRender();return;}
-        // No definite answer (the network, a 5xx): the server may have written it. Never say "nothing was added" until it says so.
-        e.st='saving';e.line='I couldn’t confirm that went through; checking…';evcRender();evcCheck(e,0);});}
-  // What became of THIS card's Confirm, from the server (open | saving | saved | gone): the truthful result, never a guess.
-  var EVC_CHECK_TRIES=5;
-  function evcCheck(e,n){
-    apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(e.pid)+'&form_id='+encodeURIComponent(e.fid)).then(function(r){
-      if(_evc!==e)return;var st=r&&r.state;
-      if(st==='saved'){evcSaved(e.undo);return;}
-      if(st==='saving'&&n+1<EVC_CHECK_TRIES){setTimeout(function(){evcCheck(e,n+1);},1500);return;}
-      e.st='error';
-      e.line=st==='open'?'It wasn’t added yet. Tap Add to calendar to try again.':st==='gone'?'Nothing was added.':
-        'I couldn’t check whether it was added. Look at your calendar before adding it again.';
-      evcRender();})
-    .catch(function(){if(_evc!==e)return;
-      if(n+1<EVC_CHECK_TRIES){setTimeout(function(){evcCheck(e,n+1);},1500);return;}
-      e.st='error';e.line='I couldn’t check whether it was added. Look at your calendar before adding it again.';evcRender();});}
-  function evcSaved(undoMs){var e=_evc;if(!e)return;e.st='saved';e.line='';evcRender();
-    setTimeout(function(){if(_evc!==e)return;evcStop();evcFade(function(){if(!_evc)estClose();if(undoMs>0)evcShowStrip('added',undoMs,e.pid,e.fid);});},EVC_SAVED_MS);}
-  function evcHideStrip(){if(_evcStrip){if(_evcStrip.t)clearTimeout(_evcStrip.t);if(_evcStrip.el&&_evcStrip.el.parentNode)_evcStrip.el.parentNode.removeChild(_evcStrip.el);_evcStrip=null;}}
-  function evcShowStrip(state,ms,pid,fid){pid=pid||(_evcStrip&&_evcStrip.pid)||'';fid=fid||(_evcStrip&&_evcStrip.fid)||'';evcHideStrip();var stg=document.getElementById('stage');if(!stg||!EVD)return;
-    var w=document.createElement('div');w.innerHTML=EVD.renderAddedStrip(state);var el=w.firstChild;stg.appendChild(el);
-    var s={el:el,state:state,pid:pid,fid:fid};_evcStrip=s;s.t=setTimeout(function(){if(_evcStrip===s)evcHideStrip();},ms||8000);
-    var u=el.querySelector('[data-x="undo"]');
-    if(u)u.onclick=function(){u.disabled=true;apiJson('POST','/api/ui/panel/form/undo',{panel_id:s.pid,form_id:s.fid})
-      .then(function(){if(_evcStrip===s)evcShowStrip('undone',1800);})
-      .catch(function(){if(_evcStrip===s)evcShowStrip('late',2500);});};
-    return s;}
-  function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e)return;
-    if(e.st==='saving'||e.st==='saved')return;      // a save has started: no Cancel from here (Undo is the way back)
-    if(ev.target===m){evcCancel();return;}
-    evcIdle();
+  function evcRemoved(e){e.st='removed';e.editor=null;evcRender();evcTimer(e,'tEnd',EVC_REMOVED_MS,evcHide);}
+  function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e||e.st==='removed')return;
+    if(ev.target===m){evcEnd();return;}
     var chip=ev.target.closest('.evchip');
-    if(chip){evcSet('category',chip.getAttribute('data-cat'));evcRender();return;}
+    if(chip){evcSet('category',chip.getAttribute('data-cat'));e.editor=null;evcRender();return;}
     var len=ev.target.closest('.evlen');
     if(len){evcSet('duration',len.getAttribute('data-min'));evcRender();return;}
     var b=ev.target.closest('[data-x]');
     if(!b||ev.target.closest('.dtp'))return;          // a stepper: evcDtChanged sends it
-    var x=b.getAttribute('data-x');
-    if(e.st==='error'&&x!=='cancel'&&x!=='add'){e.st='idle';e.line='';}
-    if(x==='cancel')evcCancel();
-    else if(x==='add')evcAdd();
-    else if(x==='when'){e.editor='when';_dtInit(e.draft.date,e.draft.time||null);evcRender();}
+    var x=b.getAttribute('data-x');e.line='';
+    if(x==='close')evcEnd();
+    else if(x==='remove')evcSend({op:'remove'}).then(function(r){if(r&&r.status==='removed'&&_evc===e)evcRemoved(e);});
+    else if(x==='when'){e.editor='when';_dtInit(e.f.date,e.f.time||null);evcRender();}
     else if(x==='cat'){e.editor='cat';evcRender();}
-    else if(x==='done'){e.editor=null;evcRender();}
-    else if(x==='say'){panelVoice(b.getAttribute('data-f')==='location'?'Listening — say “it’s at …”':'Listening — say “call it …” or “change the spelling of …”');}
-    else if(x==='phone'){evdQr('new',EVD.phoneEditUrl(location.origin,''));}}
-  // Server pushes for the card carry NO words: "_changed" (a spoken edit: which rows, never their values - the page fetches THIS
-  // card by id, refused once it is gone), "_status" (a save that did not happen), and the close (saved, cancelled during its save,
-  // undone).
-  function evcUpdate(p){var e=_evc;if(!e||!evcLive())return false;p=p||{};var f=String(p.field||'');
-    if(!p.form_id||p.form_id!==e.fid)return false;      // a push must name THIS card; one about another (an older) card never touches it
-    if(f==='_status'){if(p.value==='error'&&e.st!=='error'){e.st='error';e.line='';}evcRender();return true;}      // the words come with the Confirm answer
-    if(f!=='_changed')return false;
-    var want=e.fid,seq=_evcSeq,ch=(p.fields||[]).map(String).filter(function(k){return k in e.draft;});
-    apiGet('/api/ui/panel/form/card?panel_id='+encodeURIComponent(e.pid)+'&form_id='+encodeURIComponent(want)).then(function(r){
-      var e2=_evc;if(seq!==_evcSeq||!e2||e2.fid!==want||!evcLive())return;      // closed, replaced or forgotten meanwhile: paint nothing
-      if(!r||r.state!=='open'||!r.data)return;
-      var d=evcDraft(r.data);ch.forEach(function(k){e2.draft[k]=d[k];});
-      e2.def=e2.def.filter(function(x){return ch.indexOf(x)<0;});e2.flash=ch.length===1&&ch[0]!=='title'?ch[0]:'';
-      if(e2.st==='error'){e2.st='idle';e2.line='';}
-      evcRender();evcIdle();}).catch(function(){});
-    return true;}
-  function evcServerClose(p){p=p||{};if(!p.undone&&(!_evc||!p.form_id||p.form_id===_evc.fid))_evcSeq++;
-    if(p.undone){if(_evcStrip)evcShowStrip('undone',1800);return true;}
-    var e=_evc;if(!e)return false;
-    if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;
-    if(p.saved){if(e.st!=='saved')evcSaved(+p.undo_ms||0);return true;}
-    evcStop();evcFade(function(){if(!_evc)estClose();});return true;}
-  window.__zoeEventCard={open:evcOpen,update:evcUpdate,close:evcServerClose,live:function(){return evcLive();}};
+    else if(x==='done'){e.editor=null;evcRender();}}
+  // The executor's panel_item_card: open, changed (refetch at once and flash those rows), removed, close.
+  function evcPush(p){p=p||{};if(p.kind&&p.kind!=='event')return false;
+    if(p.op==='open')return evcOpen(p);
+    var e=_evc;if(!e||String(p.card_id||'')!==e.cid)return false;      // a push about another card never touches this one
+    if(p.op==='changed'){evcFetch(e,(p.fields||[]).map(String));return true;}
+    if(p.op==='removed'){evcRemoved(e);return true;}
+    if(p.op==='close'){evcHide();return true;}
+    return false;}
+  // Zoe's listening, from the voice events this page already gets: a card opened by voice stays while she listens for a
+  // follow-up and ends when she stops (a window that closes unanswered: no transcript within its 5 s, plus slack).
+  function evcVoice(kind){var e=_evc;if(!e||e.until)return;
+    if(kind==='listening')evcTimer(e,'tEnd',EVC_LISTEN_END_MS,evcEnd);
+    else if(kind==='transcript')evcTimer(e,'tEnd',EVC_TURN_MS,evcEnd);
+    else if(kind==='done')evcTimer(e,'tEnd',EVC_AFTER_DONE_MS,evcEnd);}
+  function evcRecheck(){var e=_evc;if(e)evcFetch(e);}
+  window.__zoeItemCard={push:evcPush,voice:evcVoice,recheck:evcRecheck,live:function(){return evcLive();}};
   // EVCARD-END
 
   // ---- Day: full-screen — today's events + reminders (+ comms when a source exists) ----
@@ -5744,6 +5671,7 @@
     // transcript arrives. Safety timeout clears the state if no further
     // voice event lands (e.g. wake false-trigger).
     listening:function(){
+      if(window.__zoeItemCard)window.__zoeItemCard.voice('listening');
       // A wake is activity: on the night clock the orb is hidden and the dock is gone, so
       // the "listening" cue below would be invisible and the panel looked dead to "Hey Zoe".
       // Wake it first (show() clears the drift flags; the re-arm below runs after it).
@@ -5757,7 +5685,7 @@
       // here is what left the last answer on screen forever.
       armAutoHome(VOICE_HOLD_MS);
       if(_lisT)clearTimeout(_lisT);_lisT=setTimeout(function(){orb.classList.remove('listening');},20000);},
-    transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
+    transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;if(window.__zoeItemCard)window.__zoeItemCard.voice('transcript');orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
       window.__voiceArrivedAt=0;   // new turn — see listening()
       if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // the last turn's card does not sit over this turn
       _userTookOver=false;
@@ -5789,7 +5717,7 @@
       _askFallT=setTimeout(function(){_askFallT=null;askShowAnswer(heardNow,t);},1200);},
     // Zoe finished speaking: THIS is when the dwell clock should start.
     // d = the voice:done payload; "let's talk" opens/closes a conversation here.
-    done:function(d){orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
+    done:function(d){if(window.__zoeItemCard)window.__zoeItemCard.voice('done');orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
       if(d&&d.conversation_end)_voiceConvUntil=0;
       else if(d&&d.conversation_mode)_voiceConvUntil=Date.now()+VOICE_CONV_HOLD_MS;
       if(_cur!=='home'&&_cur!=='sleep'){_voiceScreen=true;armAutoHome();}}
@@ -6165,11 +6093,11 @@
     }).catch(function(){});}catch(e){}
 })();
 </script>
-<script src="/js/touch-event-detail.js?v=ed-6"></script>
+<script src="/js/touch-event-detail.js?v=ed-7"></script>
 <script src="/js/touch-voice-session.js?v=vs-7"></script>
 <script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-ui-executor.js?v=estate-14-event-card"></script>
+<script src="/js/touch-ui-executor.js?v=estate-15-item-card"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>
 </body>
 </html>

@@ -373,39 +373,95 @@ async def _mark_pending(user_id: str, labels) -> bool:
     return ok
 
 
-#: a new-event card save overtaken by a forget whose written row could not be erased (``panel_event_card._erase_written``): the
-#: marker's label names the row id, so the ledger keeps only its salted hash; the retry matches it against the member's own event
-#: ids (``calendar_forget.own_event_ids``) and hard-erases those (``calendar_forget.erase_event``)
+#: an item-card event a forget overtook whose row could not be erased (``panel_item_card._erase``): the marker's label names the
+#: row id, so the ledger keeps only its salted hash; the retry matches it against the member's own event ids
+#: (``calendar_forget.own_event_ids``) and hard-erases those (``calendar_forget.erase_event``). When the ledger cannot take the
+#: marker (no salt, or its table unreachable) the same salted hash goes to a local file (``CARD_ERASE_FILE``, its own random salt):
+#: ids and hashes only, never a word; the same retry reads both.
 CARD_ERASE_PREFIX = "event_card_erase:"
+CARD_ERASE_FILE = __import__("pathlib").Path(__file__).resolve().parent / "data" / "forget_pending" / "card_erases.json"
+
+
+def _card_file_load() -> dict:
+    try:
+        d = json.loads(CARD_ERASE_FILE.read_text("utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("marks"), list) else {}
+    except FileNotFoundError:
+        return {}
+
+
+def _card_file_save(d: dict) -> None:
+    CARD_ERASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CARD_ERASE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d), "utf-8")
+    tmp.replace(CARD_ERASE_FILE)
+
+
+def _card_hash(salt: str, user_id: str, event_id: str) -> str:
+    import hashlib
+    import hmac
+
+    return hmac.new(bytes.fromhex(salt), f"{user_id}|{event_id}".encode(), hashlib.sha256).hexdigest()
 
 
 async def mark_card_erase_pending(user_id: str, event_id: str) -> bool:
-    """Leave the durable retry marker for ONE event row a card save wrote after a forget and could not erase. Never raises."""
-    return await _mark_pending(user_id, [CARD_ERASE_PREFIX + str(event_id)])
+    """Leave a durable retry marker for ONE event row a forget overtook and could not erase: the forget ledger's, or (when it
+    cannot take it) the local file's. True when one of them holds it. Never raises."""
+    if await _mark_pending(user_id, [CARD_ERASE_PREFIX + str(event_id)]):
+        return True
+    try:
+        import secrets
+
+        d = _card_file_load() or {"salt": secrets.token_hex(16), "marks": []}
+        mark = {"user_id": str(user_id), "h": _card_hash(d["salt"], str(user_id), str(event_id))}
+        if mark not in d["marks"]:
+            d["marks"].append(mark)
+        _card_file_save(d)
+        logger.error("FORGET_CASCADE_RETRY user=%s card erase left in the local pending file (the ledger could not take it)", user_id)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.error("FORGET_CASCADE_RETRY_NOT_RECORDED user=%s card erase: no ledger and no local file (%s)", user_id,
+                     type(exc).__name__)
+        return False
 
 
 async def retry_card_erases(user_id: str) -> int:
-    """Finish the card-erase markers for ``user_id``: rows erased (markers cleared); a failure keeps its marker. Never raises."""
+    """Finish the card-erase markers for ``user_id`` (ledger and local file): rows erased, markers cleared; a failure keeps its
+    marker. Never raises."""
     try:
         import calendar_forget
         import memory_forgotten
 
-        if not memory_forgotten.configured():
+        d = _card_file_load()
+        mine = [m for m in d.get("marks", []) if m.get("user_id") == str(user_id)]
+        if not memory_forgotten.configured() and not mine:
             return 0
-        labels = [CARD_ERASE_PREFIX + i for i in await calendar_forget.own_event_ids(user_id)]
-        pending = await memory_forgotten.pending_labels(user_id, labels) if labels else []
-        done = []
-        for label in pending:
+        ids = await calendar_forget.own_event_ids(user_id)
+        pending = []
+        if memory_forgotten.configured():
+            hit = await memory_forgotten.pending_labels(user_id, [CARD_ERASE_PREFIX + i for i in ids]) if ids else []
+            pending += [("ledger", label[len(CARD_ERASE_PREFIX):]) for label in hit]
+        if mine:
+            hs = {m["h"] for m in mine}
+            pending += [("file", i) for i in ids if _card_hash(d["salt"], str(user_id), i) in hs]
+        done_ledger, done_file = [], []
+        for where, eid in pending:
             try:
-                await calendar_forget.erase_event(user_id, label[len(CARD_ERASE_PREFIX):])
-                done.append(label)
+                await calendar_forget.erase_event(user_id, eid)
+                (done_ledger if where == "ledger" else done_file).append(eid)
             except Exception as exc:  # noqa: BLE001 - the marker stays for the next healthy pass
                 logger.error("FORGET_CASCADE_RETRY user=%s card erase NOT done (%s)", user_id, type(exc).__name__)
-        if done:
-            await memory_forgotten.clear_pending(user_id, done)
+        if done_ledger:
+            await memory_forgotten.clear_pending(user_id, [CARD_ERASE_PREFIX + e for e in done_ledger])
+        if mine:
+            gone = {_card_hash(d["salt"], str(user_id), e) for e in done_file}
+            live = set(ids)      # a marker whose row no longer exists at all has nothing left to erase
+            keep_h = {_card_hash(d["salt"], str(user_id), i) for i in live}
+            d["marks"] = [m for m in d["marks"] if m.get("user_id") != str(user_id) or (m["h"] in keep_h and m["h"] not in gone)]
+            _card_file_save(d)
         if pending:
-            logger.info("FORGET_CASCADE_RETRY user=%s card_erases=%d done=%d", user_id, len(pending), len(done))
-        return len(done)
+            logger.info("FORGET_CASCADE_RETRY user=%s card_erases=%d done=%d", user_id, len(pending), len(done_ledger) + len(done_file))
+        return len(done_ledger) + len(done_file)
     except Exception as exc:  # noqa: BLE001
         logger.error("FORGET_CASCADE_RETRY user=%s card erases failed (%s)", user_id, type(exc).__name__)
         return 0

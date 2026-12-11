@@ -175,11 +175,12 @@ def clear_turn_caches(user_id: str) -> int:
 
 def clear_calendar_memo(user_id: str) -> int:
     """Typed chat's "No, Friday" memo (``fast_tiers._CALENDAR_READS``: a session id and a date range, no words): dropped, and
-    the module is told a forget ran so a calendar read in flight cannot put one back. Also the new-event card's undo records
-    (``panel_event_card.forget_member``: ids and an owner). A cache drop, not a redaction, so every forget (and a member
-    delete, via ``clear_turn_caches``) does it whatever ZOE_FORGET_REDACT says. Never raises."""
+    the module is told a forget ran so a calendar read in flight cannot put one back. Also the just-added item card
+    (``panel_item_card.forget_member``: an OPEN card of theirs has its item hard-erased by id and is closed). A cache drop,
+    not a redaction, so every forget (and a member delete, via ``clear_turn_caches``) does it whatever ZOE_FORGET_REDACT
+    says. Never raises."""
     n = 0
-    card = sys.modules.get("panel_event_card")      # the new-event card's undo records: ids and an owner, dropped by member
+    card = sys.modules.get("panel_item_card")      # the just-added item card: an open card of theirs is erased and closed
     if card is not None:
         try:
             n += int(card.forget_member(user_id))

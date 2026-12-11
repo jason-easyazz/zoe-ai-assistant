@@ -5,6 +5,7 @@
 (function () {
     const ACTION_TYPES = new Set([
         'navigate',
+        'panel_item_card',
         'open_panel',
         'focus',
         'fill',
@@ -1380,6 +1381,8 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                 state.pushLastRxAt = Date.now();
                 try { ws.send('ping'); } catch (e) { /* ignore */ }
                 startPushPing(ws);
+                // a push may have been missed while the socket was down: a drawn just-added card re-checks itself by id
+                if (window.__zoeItemCard) { try { window.__zoeItemCard.recheck(); } catch (e) { /* ignore */ } }
             };
             ws.onclose = () => {
                 if (state.pushWs !== ws) return;   // a newer socket already replaced this one
@@ -1656,15 +1659,20 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                 return { status: 'success' };
             }
 
+            // The just-added item card (server flag per item type): content-free open / changed / removed / close for the
+            // estate's card, which fetches the item by id. A host without the card ignores it.
+            if (actionType === 'panel_item_card') {
+                if (!panelMatches(payload.panel_id)) {
+                    return { status: 'skipped', error_code: 'wrong_panel' };
+                }
+                return window.__zoeItemCard && window.__zoeItemCard.push(payload)
+                    ? { status: 'success' } : { status: 'skipped', error_code: 'no_card' };
+            }
+
             // ── Full-screen interactive action form ────────────────────────
             if (actionType === 'panel_show_action_form') {
                 if (!panelMatches(payload.panel_id)) {
                     return { status: 'skipped', error_code: 'wrong_panel' };
-                }
-                // The new-event card (server flag ZOE_PANEL_EVENT_CARD): the estate draws it as the event sheet. A host without
-                // the card (another page, an old estate) falls through to the generic form built from payload.fields.
-                if (payload.panel_type === 'calendar_event_card' && window.__zoeEventCard && window.__zoeEventCard.open(payload)) {
-                    return { status: 'success' };
                 }
                 showActionFormOverlay(payload);
                 return { status: 'success' };
@@ -1673,9 +1681,6 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
             if (actionType === 'panel_update_field') {
                 if (!panelMatches(payload.panel_id)) {
                     return { status: 'skipped', error_code: 'wrong_panel' };
-                }
-                if (window.__zoeEventCard && window.__zoeEventCard.live() && window.__zoeEventCard.update(payload)) {
-                    return { status: 'success' };
                 }
                 const ok = updateActionFormField(payload.field, payload.value != null ? String(payload.value) : '');
                 return ok
@@ -1697,7 +1702,6 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                 if (!panelMatches(payload.panel_id)) {
                     return { status: 'skipped', error_code: 'wrong_panel' };
                 }
-                if (window.__zoeEventCard) window.__zoeEventCard.close(payload);
                 _closeActionForm();
                 return { status: 'success' };
             }
