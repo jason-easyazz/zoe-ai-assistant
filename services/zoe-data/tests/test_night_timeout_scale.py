@@ -218,6 +218,8 @@ NOT_A_MODEL_CALL = {
     (ZD + "omi_day_review.py", "_brain_slots_busy"): "a 2 s /slots probe on the daytime lane",
     (ZD + "agent_sync.py", "_brain_registers_web_search"): "a 2 s brain capability probe",
     (MS + "zoe-nightly-dreaming.py", "_api"): "the zoe-data maintenance API (index compaction), not a model",
+    # NOT completions, so deliberately NOT scaled: a stalled tokenizer must hand over to the chars/2 fallback in 5 s, not 5 s x scale
+    (ZD + "user_portrait.py", "_tokenize_count"): "a 5 s /tokenize count before the portrait call (its fallback is a conservative bound)",
 }
 
 
@@ -291,18 +293,22 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
             continue
         n = name_of(node)
         tmo = next((k.value for k in node.keywords if k.arg == "timeout"), None)
-        if n in ("AsyncClient", "Client") or (n in ("post", "get", "request", "urlopen") and tmo is not None):
-            if tmo is None:
-                continue
+        on_httpx = isinstance(node.func, ast.Attribute) and getattr(node.func.value, "id", "") == "httpx"
+        client = n in ("AsyncClient", "Client")
+        module_request = (on_httpx and n in ("get", "post", "put", "patch", "delete", "request", "stream")) or n == "urlopen"
+        instance_request = not on_httpx and n in ("get", "post", "put", "patch", "delete", "request", "stream") and tmo is not None
+        if client or module_request or instance_request:
+            needs_headers = n != "urlopen"            # a client's headers, or a request's own when it sets its own timeout
         elif n == "Timeout" and node.args and not isinstance(parents.get(node), ast.keyword):
-            tmo = node.args[0]
+            tmo, needs_headers = node.args[0], False
         else:
             continue
         fn = enclosing(node)
         if (rel, getattr(fn, "name", "")) in NOT_A_MODEL_CALL:
             continue
         hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
-        if not ok(tmo, fn) or (n in ("AsyncClient", "Client") and not ok(hdr, fn, helpers=HEADER_HELPERS)):
+        # no timeout at all (the library default) is red, as is one not from the helper, or the helper's timeout without its headers
+        if tmo is None or not ok(tmo, fn) or (needs_headers and not ok(hdr, fn, helpers=HEADER_HELPERS)):
             bad.append((getattr(fn, "name", "<module>"), node.lineno))
     return bad
 
@@ -328,6 +334,14 @@ def test_the_scan_says_red():
     assert unscaled_timeouts("import httpx\ndef mk(s):\n    async def call():\n        async with httpx.AsyncClient(timeout=httpx.Timeout(s)) as c:\n            pass\n    return call\n")
     assert unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(45.0)) as c:\n        pass\n"), \
         "a scaled client without the X-Zoe-Timeout-S headers is red"
+    assert unscaled_timeouts("import httpx\nasync def f():\n    async with httpx.AsyncClient() as c:\n        pass\n"), \
+        "a client with NO timeout (the library default) is red"
+    assert unscaled_timeouts("import httpx\nasync def f():\n    return httpx.post('http://x/v1/chat/completions', json={})\n"), \
+        "a module-level request with no timeout is red"
+    assert unscaled_timeouts("import httpx, digest_pack\nasync def f(c):\n    await c.post('u', json={}, timeout=digest_pack.scaled_timeout(9.0))\n"), \
+        "a per-request scaled timeout without the per-request headers is red"
+    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f(c):\n    t, h = digest_pack.night_timeout(9.0)\n"
+                                 "    await c.post('u', json={}, timeout=t, headers=h)\n")
     assert not unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    t, h = digest_pack.night_timeout(45.0)\n"
                                  "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n")
     assert not unscaled_timeouts("import httpx\nasync def g(t):\n    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"

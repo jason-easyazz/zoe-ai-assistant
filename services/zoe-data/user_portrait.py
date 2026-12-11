@@ -103,9 +103,7 @@ async def _tokenize_count(text: str) -> int | None:
     """
     global _tokenize_warned
     try:
-        import digest_pack      # the night window's ONE timeout scale (unset = unchanged)
-        timeout, headers = digest_pack.night_timeout(_TOKENIZE_TIMEOUT_S)
-        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+        async with httpx.AsyncClient(timeout=_TOKENIZE_TIMEOUT_S) as client:
             resp = await client.post(f"{gemma_base()}/tokenize", json={"content": text})
             resp.raise_for_status()
             return len(resp.json()["tokens"])
