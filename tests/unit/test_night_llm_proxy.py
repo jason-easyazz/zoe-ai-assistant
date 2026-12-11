@@ -201,3 +201,39 @@ def test_a_bad_later_choice_triggers_the_retry(run):
                                   {"message": {"content": "Let me think first."}, "finish_reason": "stop"}]}).encode()
     up, px, (status, data) = run("26b-tuned", [(200, two), (200, reply('{"ok": 4}'))], {**JOB, "n": 2})
     assert len(up.seen) == 2 and px.stats()["leaked"] == 1
+
+
+def test_the_timeout_scale_covers_a_thinking_call_plus_its_retry_at_the_base_timeout():
+    """Review on #2911: the scale budgeted one upstream timeout plus the base while the retry also got the full timeout, so a caller following the scale timed out before a
+    valid retry finished. The retry now gets the base; the scale must cover both calls."""
+    p = nlp.PROFILES["26b-tuned"]
+    base, first = p["base_timeout_s"], nlp.upstream_timeout_s(p)
+    assert first == base + (768 + nlp.REPLY_ROOM_AFTER_BUDGET) / p["decode_tps_floor"]
+    assert nlp.timeout_scale(p) * base >= first + base                         # worst case of one job call: the thinking call timing out, then the base-timeout retry
+    assert nlp.timeout_scale(p) * base - (first + base) < 0.1 * base          # rounded up to 0.1, not padded further
+    assert nlp.timeout_scale(nlp.PROFILES["12b"]) == 1.0
+
+
+def test_the_retry_and_a_thinking_off_call_use_the_base_timeout_the_thinking_call_the_full_one(run, monkeypatch):
+    seen = []
+    orig = nlp._Handler._upstream
+
+    def spy(self, method, body, timeout_s=None):
+        seen.append(self.server.proxy.timeout_s if timeout_s is None else timeout_s)
+        return orig(self, method, body, timeout_s)
+
+    monkeypatch.setattr(nlp._Handler, "_upstream", spy)
+    up, px, _ = run("26b-tuned", [(200, reply("", reasoning="y")), (200, reply('{"ok": 3}'))], JOB)
+    assert seen == [px.timeout_s, px.base_timeout_s] and px.base_timeout_s == 600.0 < px.timeout_s
+    seen.clear()
+    run("26b-tuned", [(200, reply("plain"))], {**JOB, "chat_template_kwargs": {"enable_thinking": False}})
+    assert seen == [600.0]
+
+
+def test_only_names_the_server_honours_are_sent():
+    """llama.cpp tools/server/server-common.cpp: thinking is ``chat_template_kwargs.enable_thinking``, the per-request budget ``thinking_budget_tokens``
+    (``reasoning_budget_tokens`` and a per-request budget message are overwritten there)."""
+    on, off = nlp.with_thinking(dict(JOB), nlp.PROFILES["26b-tuned"]), nlp.without_thinking(dict(JOB))
+    assert set(on) - set(JOB) == {"chat_template_kwargs", "thinking_budget_tokens"} and set(off) - set(JOB) == {"chat_template_kwargs"}
+    for body in (on, off):
+        assert not {"reasoning_budget_tokens", "reasoning_budget_message", "enable_thinking"} & set(body)
