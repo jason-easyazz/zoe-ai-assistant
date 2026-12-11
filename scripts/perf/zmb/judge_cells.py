@@ -289,7 +289,7 @@ def validate_cell(cell: "JudgeCell | dict[str, Any]") -> "dict[str, Any]":
 
 
 def validate_set(cells: "list[JudgeCell | dict[str, Any]]") -> "dict[str, Any]":
-    """Every cell valid, ids unique; returns the per-ability coverage table (gaps are REPORTED, not failed: step 2)."""
+    """Every cell valid, ids unique; returns the per-ability coverage table (gaps are reported here; ``judge_coverage.check`` fails on them)."""
     parsed = [c if isinstance(c, JudgeCell) else parse_cell(c) for c in cells]
     seen: set[str] = set()
     for c in parsed:
