@@ -5,10 +5,8 @@
 For current, active documentation, see the project root:
 
 - **README.md** - Project overview and features
-- **QUICK-START.md** - How to start and use Zoe
-- **CHANGELOG.md** - Version history
 - **docs/guides/OPERATOR_RUNBOOK.md** - Current runtime operations
-- **HARDWARE_COMPATIBILITY.md** - Platform-specific deployment notes
+- **guides/HARDWARE_COMPATIBILITY.md** - Platform-specific deployment notes
 
 ---
 
@@ -30,7 +28,7 @@ Repository rules, safety guidance, and design principles. Includes [`emotional-s
 ### I Want To...
 
 **Understand Zoe**: Read `../README.md`
-**Start Using Zoe**: Read `../QUICK-START.md`
+**Start Using Zoe**: Read `../README.md`
 **Operate Zoe**: Read `guides/OPERATOR_RUNBOOK.md`
 **Find Old Reports**: Use `git log -- docs/`
 **Find Technical Docs**: Search active categories or git history

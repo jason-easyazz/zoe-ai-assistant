@@ -181,7 +181,7 @@ python3 tools/audit/validate_critical_files.py
 
 - `docs/governance/CLEANUP_SAFETY.md` - Safety procedures
 - `docs/governance/CRITICAL_FILES.md` - Critical files list
-- `PROJECT_STRUCTURE_RULES.md` - Project organization rules
+- `docs/governance/project-structure-rules.md` - Project organization rules
 
 
 
