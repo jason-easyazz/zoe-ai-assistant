@@ -6,22 +6,23 @@ be listening for additional commands at that stage ... once she stops listening 
 everything be accepted". The lifecycle, the same for every item type (``docs/knowledge/panel-event-card.md``):
 
 - ADD: the item is saved at once, for the REQUESTER, through the type's own create executor (``Adapter.save``). The card shows it
-  as added. A save that fails says so and opens no card. A retried turn (same turn key) never saves twice.
+  as added. A save that fails says so and opens no card. A retried turn (same turn key, even while the first runs) never saves
+  twice.
 - REVISE: while the card is open, ONLY the requester may change the saved item BY ID (``Adapter.revise``) or remove it
   (``Adapter.delete``), by voice or touch. A panel tap with no signed-in person counts as the requester: the panel is the one the
   requester just spoke to (every card is opened by that panel's own voice turn) and the card is open for seconds. Anyone else
   (another member, a guest, an unidentified voice) is refused with the not-yours line and changes nothing.
 - CLOSE: a card opened by a voice turn through the panel's daemon (``listening``) stays open while the follow-up chain runs: the
-  page closes it when listening ends (it knows: no follow-up window opened, or one closed unanswered) and tells the server; the
-  server also closes it on the next wake-word turn on that panel and never accepts a revision past ``CAP_S`` after the card's last
-  activity (a lost end signal). A spoken revision is accepted only as a follow-up-window turn. A card opened without a voice session
-  (a typed turn) closes ``WINDOW_S`` after it is shown; each accepted revision restarts that. Every limit is checked on the SERVER
-  right before the write; a late revision is answered truthfully and changes nothing.
-- FORGET: a forget or member delete of the requester while their card is open HARD-erases the item by id (``Adapter.erase``; a
-  failure is retried once, then counted, logged at ERROR and left to the forget retry: ``Adapter.mark_erase_pending``) and closes
-  the card; only a neutral line is said. After the card closed it is ordinary forget.
-- PRIVACY: no push carries item words: the page fetches the item by id (``read``), which answers ``gone`` for a closed, erased or
-  removed one. Logs carry field names, lengths and exception classes only.
+  page closes it when listening ends and tells the server; the server also closes it on the next wake-word turn on that panel and
+  never accepts a revision past ``CAP_S`` after the card's last activity. A spoken revision is accepted only as a follow-up-window
+  turn. A card opened without a voice session (a typed turn) closes ``WINDOW_S`` after it is shown; each accepted revision restarts
+  that. The adapter checks the card is still open IMMEDIATELY before its SQL; a late revision is answered truthfully.
+- FORGET: every write is GUARDED the way main's member writers are (``routines_store._guarded_write``): the member's erase mark is
+  read before the write (``user_erase_gate`` generation + the durable ``erase_watermark``) and again after it; a member erase that
+  moved it means a created item is hard-erased by id (``Adapter.erase``; a failure is logged at ERROR and said) and nothing about
+  it is announced. A forget of any kind (``forget_member``, synchronous) closes the member's open cards and drops their words.
+- PRIVACY: no push carries item words: the page fetches the item by id (``read``), which answers ``gone`` for a closed or removed
+  one. Logs carry field names, lengths and exception classes only.
 
 A new item type supplies one ``Adapter`` and registers it (``register``); nothing here names a type.
 """
@@ -34,6 +35,7 @@ import time
 import uuid
 import wave
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -41,15 +43,12 @@ logger = logging.getLogger(__name__)
 WINDOW_S = 5.0          # a card opened WITHOUT a voice session: open this long after it is shown (owner, 2026-12-10)
 CAP_S = 60.0            # safety cap: never revisable this long after the card's last activity (a lost end-of-listening signal)
 ACTION = "panel_item_card"      # the one push type: {op: open | changed | removed | close, card_id, kind[, fields]}
-ERASE_RETRY_DELAY_S = 0.25      # one retry of a failed erase after this pause (a pool blip); tests set 0
-ERASE_FAILURES = 0              # items a forget overtook that could NOT be erased (after the retry): counted, logged at ERROR
-SAVE_WAIT_S = 15.0              # a forget waits at most this long for a save in flight before it FAILS (says nothing is done)
-WRITE_TIMEOUT_S = 10.0          # a revision / removal holds the card's lock at most this long (the forget's erase waits for it)
 
 NOT_YOURS_LINE = "I can't change that for you. Only the person who added it can."
 FORGOTTEN_LINE = "Okay, I've let that go."
 ERASE_FAILED_LINE = "Something went wrong there, so I couldn't finish letting that go."
 CLOSED_LINE = "That's saved now. Ask me again to change it."
+NOT_NOW_LINE = "I can't add that just now. Please ask me again in a moment."
 OK_LINE = "Okay."
 
 
@@ -69,9 +68,8 @@ class Adapter:
     save: Callable[[str, dict], Awaitable[Saved]]                       # (owner, request) -> Saved
     fetch: Callable[[str, str], Awaitable[Optional[dict]]]              # (owner, item_id) -> the fields the card shows, or None
     revise: Callable[[str, str, dict, Callable[[], bool]], Awaitable[str]]   # (.., updates, still_open) -> ok|late|gone|failed|<line>
-    delete: Callable[[str, str], Awaitable[bool]]                       # the type's own delete, by id
+    delete: Callable[[str, str, Callable[[], bool]], Awaitable[str]]    # (owner, item_id, still_open) -> ok|late|failed
     erase: Callable[[str, str], Awaitable[Any]]                         # a HARD erase by id (raises on failure)
-    mark_erase_pending: Callable[[str, str], Awaitable[bool]]           # the forget machinery's durable retry for one id
     parse: Callable[[str, dict], Any]                                   # (text, fields) -> .updates/.reply, or None
     touch_fields: tuple = ()
     removed_line: str = "Okay, I've taken it off."
@@ -100,20 +98,14 @@ class Card:
     item_id: str
     guessed: list
     listening: bool             # opened by a voice turn through the panel's daemon: open while the follow-up chain runs
-    line: str                   # what Zoe said (process memory only, dropped on a forget; a retried turn says it again)
+    line: str                   # what Zoe said (process memory only, dropped on a forget)
     last_at: float
     deadline: Optional[float] = None    # a card WITHOUT a voice session: when it closes (set once it is shown)
     closed: bool = False
-    forgot: bool = False                # a forget landed while it was open: its item is owed a hard erase
-    settled: Optional[bool] = None      # that erase: True = gone or durably left to the retry, False = neither
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)      # held across every write; a forget's erase waits for it
-    saving: Optional[asyncio.Future] = None   # a PLACEHOLDER while its save runs: resolves to the ids the save wrote. Never
-                                              # shown, fetched or revisable; a forget waits for it (bounded) before it erases
-    outcome: Optional[asyncio.Future] = None  # what ``add`` answered: a retried turn with the same key gets the same answer
 
 
 _CARDS: dict[str, Card] = {}
-_BY_TURN: dict[str, "Card"] = {}      # turn key -> the card its first call opened (kept until the cap, even once erased)
+_TURNS: dict[str, tuple] = {}         # turn key -> (owner, started_at, the first call's answer): a retried turn never saves twice
 _FORGOTTEN: dict[str, float] = {}
 _TASKS: set = set()
 
@@ -141,15 +133,15 @@ def _sweep(now: float) -> None:
     for cid, c in list(_CARDS.items()):
         if now - c.last_at > CAP_S:      # a closed card is kept until then, so a late revision is answered truthfully
             _CARDS.pop(cid, None)
-    for k, c in list(_BY_TURN.items()):
-        if now - c.last_at > CAP_S:
-            _BY_TURN.pop(k, None)
+    for k, (_owner, at, _fut) in list(_TURNS.items()):
+        if now - at > CAP_S:
+            _TURNS.pop(k, None)
 
 
 def _open(card: Optional[Card], now: Optional[float] = None) -> bool:
-    """Still revisable: not closed, inside the cap, and (no voice session) inside its window. Checked right before a write."""
+    """Still revisable: not closed, inside the cap, and (no voice session) inside its window. Checked right before the SQL."""
     now = time.monotonic() if now is None else now
-    if card is None or card.closed or card.saving is not None or now - card.last_at > CAP_S:
+    if card is None or card.closed or now - card.last_at > CAP_S:
         return False
     return card.deadline is None or now <= card.deadline
 
@@ -189,133 +181,94 @@ def _spawn(coro) -> None:
         coro.close()      # no loop (a script): the page's own re-check closes it
 
 
-# ── forget ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-def _erased_since(uid: str, owner: Optional[str], erase_gen: int, since: float) -> bool:
+# ── the erase guard (main's member-writer pattern) and forget ─────────────────────────────────────────────────────────────────
+@dataclass
+class Seen:
+    """Taken BEFORE a write's first await: the member's in-process erase generation, the monotonic time (the forget stamp) and
+    the wall time (the durable erase watermark)."""
+    member: str
+    gen: int
+    at: float
+    wall: datetime
+
+
+def seen(member: Optional[str]) -> Seen:
+    m = str(member or "").strip()
     try:
         import user_erase_gate as gate
 
-        moved = gate.generation(uid) != erase_gen or gate.in_progress(uid)
-    except Exception:  # noqa: BLE001
-        moved = False
-    return moved or forgotten_since(uid, since) or forgotten_since(owner, since)
-
-
-def erase_mark(user_id: Optional[str], owner: Optional[str] = None) -> tuple:
-    """Taken BEFORE an await whose result may carry item words; ``erased_after`` says whether a forget of either landed since."""
-    uid = str(user_id or "").strip()
-    try:
-        import user_erase_gate as gate
-
-        g = gate.generation(uid)
+        g = gate.generation(m)
     except Exception:  # noqa: BLE001
         g = 0
-    return uid, owner, g, time.monotonic()
+    return Seen(m, g, time.monotonic(), datetime.now(timezone.utc))
 
 
-def erased_after(mark: tuple) -> bool:
-    uid, owner, g, at = mark
-    return _erased_since(uid, owner, g, at)
+def forgot_since(s: Seen) -> bool:
+    """Any forget of the member since ``s`` (in process: a member erase's generation, or the forget stamp ``forget_member``
+    leaves for an entity forget too). Cheap; no I/O. What a LINE about the item checks before it is said or stored."""
+    try:
+        import user_erase_gate as gate
+
+        moved = gate.generation(s.member) != s.gen or gate.in_progress(s.member)
+    except Exception:  # noqa: BLE001
+        moved = False
+    return moved or _FORGOTTEN.get(s.member, float("-inf")) >= s.at
 
 
-def forgotten_since(user_id: Optional[str], since: float) -> bool:
-    return _FORGOTTEN.get(str(user_id or "").strip(), float("-inf")) >= since
+async def member_erased_since(s: Seen) -> bool:
+    """The member-erase check a write makes after it lands (``routines_store._guarded_write``): the in-process erase generation,
+    then the DURABLE erase watermark (``MemoryService.delete_user`` writes it before it erases, so another process's erase is seen
+    too). An unreadable watermark is not evidence of an erase (``erase_watermark.guarded_write``: never undo on a blip)."""
+    try:
+        import user_erase_gate as gate
 
+        if gate.generation(s.member) != s.gen or gate.in_progress(s.member):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import erase_watermark
 
-async def _erase(ad: Adapter, owner: str, ids: list) -> int:
-    """HARD-erase each id (retried once); one still failing is counted, logged at ERROR and handed to the forget retry. The
-    number of ids that are NEITHER erased NOR durably left to the retry (0 = every one is gone or will be)."""
-    global ERASE_FAILURES
-    lost = 0
-    for item_id in ids:
-        for attempt in (1, 2):
-            try:
-                await ad.erase(owner, item_id)
-                break
-            except Exception as exc:  # noqa: BLE001
-                if attempt == 1:
-                    logger.warning("item card: erase failed, retrying once (%s)", type(exc).__name__)
-                    await asyncio.sleep(ERASE_RETRY_DELAY_S)
-                    continue
-                ERASE_FAILURES += 1
-                logger.error("item card: a forgotten item was NOT erased (%s) - left to the forget retry", type(exc).__name__)
-                try:
-                    durable = bool(await ad.mark_erase_pending(owner, item_id))
-                except Exception as exc2:  # noqa: BLE001
-                    logger.error("item card: the erase retry marker failed (%s)", type(exc2).__name__)
-                    durable = False
-                if not durable:
-                    lost += 1
-                    logger.error("item card: the erase retry was NOT recorded anywhere durable")
-    logger.info("item card erase: items=%s lost=%s", len(ids), lost)
-    return lost
+        at = await erase_watermark.watermark(s.member)
+        return at is not None and at >= s.wall
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("item card: erase watermark unreadable (%s)", type(exc).__name__)
+        return False
 
 
 def forget_member(user_id: Optional[str]) -> int:
-    """The SYNCHRONOUS half of a forget or member delete (``forget_redact.clear_calendar_memo``): stamps the forget (a save or a
-    line in flight sees it), and every OPEN card of theirs closes at once and is marked as owing a hard erase. The erase itself
-    is awaited by the forget's async path (``forget``), never fired and forgotten."""
+    """A forget or member delete (``forget_redact.clear_calendar_memo``, synchronous): stamps it (a write or a line in flight sees
+    it), closes the member's open cards and drops their words. What was saved is the member's calendar like any other row: the
+    forget's own erasers decide its fate (and a create racing a member erase removes itself: ``add``)."""
     uid = str(user_id or "").strip()
-    if not uid:
-        return 0
-    if not _CARDS and not any(a.enabled() for a in list(_TYPES.values())):
-        return 0      # every item type off and no card in process: main's forget, nothing more
+    if not uid or (not _CARDS and not _TURNS and not any(a.enabled() for a in list(_TYPES.values()))):
+        return 0      # every item type off and nothing in process: main's forget, nothing more
     _FORGOTTEN[uid] = time.monotonic()
     n = 0
     for c in list(_CARDS.values()):
-        if c.owner != uid:
-            continue
-        n += 1
-        c.line = ""      # its words leave process memory now
-        if c.saving is not None:
-            c.forgot, c.closed = True, True      # its save is still running: the erase waits for what it writes
-        elif _open(c) or c.forgot:
-            c.forgot, c.closed = True, True
-            _spawn(_push(c, "close"))      # the screen only; the page also re-checks by id
-        else:
-            _CARDS.pop(c.id, None)
+        if c.owner == uid:
+            n += 1
+            c.line = ""
+            if not c.closed:
+                _close(c)
+    for k, (owner, _at, _fut) in list(_TURNS.items()):
+        if owner == uid:
+            _TURNS.pop(k, None)
     return n
 
 
-async def _settle(card: Card) -> bool:
-    """The forgotten card's erase, once: after any write in flight (the card's lock) and, for a card whose save is still running,
-    after that save (``SAVE_WAIT_S`` at most), every row it wrote is hard-erased (twice at most) or durably left to the forget
-    retry. True only then. A save still running after the bound: False (the forget fails and says so; when the save does end,
-    ``add`` sees the forget and erases what it wrote itself)."""
-    async with card.lock:
-        if card.settled is None:
-            ad = adapter(card.kind)
-            if card.saving is not None:
-                try:
-                    ids = await asyncio.wait_for(asyncio.shield(card.saving), SAVE_WAIT_S)
-                except asyncio.TimeoutError:
-                    logger.error("item card: a forget waited %.0f s for a save in flight; the forget is NOT done", SAVE_WAIT_S)
-                    return False
-            else:
-                ids = [card.item_id]
-            card.settled = ad is not None and await _erase(ad, card.owner, list(ids)) == 0
-        if card.settled:
-            _CARDS.pop(card.id, None)
-        return bool(card.settled)
-
-
-async def forget(user_id: Optional[str]) -> bool:
-    """The forget's ASYNC half (``forget_redact.on_forget``, ``MemoryService.delete_user``), awaited before the forget reports
-    done: every card the forget closed has its item erased or durably marked. False when one is neither (the caller does not
-    say "forgotten")."""
-    forget_member(user_id)
-    uid = str(user_id or "").strip()
+async def _erase_created(ad: Adapter, owner: str, ids: list) -> bool:
+    """A create that lost the race with a member erase removes what it wrote, by id, hard. True when every row is gone; a failure
+    is logged at ERROR and the caller SAYS it failed (calendar rows have no forget retry queue: the member delete itself fails
+    closed and is redone)."""
     ok = True
-    for c in [c for c in list(_CARDS.values()) if c.owner == uid and c.forgot]:
-        ok = await _settle(c) and ok
+    for item_id in ids:
+        try:
+            await ad.erase(owner, item_id)
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            logger.error("item card: a create that lost the race with a member erase was NOT removed (%s)", type(exc).__name__)
     return ok
-
-
-async def settled_after_forget(card_id: Optional[str]) -> bool:
-    """For a line about a card a forget overtook: its erase is done (or durably owed). Waits for it if it is still running."""
-    card = get(card_id)
-    if card is None:
-        return True       # settled and dropped, or never opened
-    return await _settle(card) if card.forgot else True
 
 
 # ── add ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -323,61 +276,50 @@ async def settled_after_forget(card_id: Optional[str]) -> bool:
 class Added:
     line: str
     card_id: str = ""
-    forgotten: bool = False
-    erase_failed: bool = False
+    forgotten: bool = False      # a forget overtook the save: nothing about the item is said, shown or stored
 
 
 async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: str = "", listening: bool) -> Added:
-    """Save the item NOW for ``owner`` and open its card on ``panel_id``. The card is registered as a PLACEHOLDER (with the turn
-    key) before the save is awaited, so a forget landing during the save waits for it and erases what it wrote, and a retried
-    turn (same ``turn_key``, even while the first save runs) never saves twice: it gets the first call's answer."""
-    ad = adapter(kind)
+    """Save the item NOW for ``owner`` (guarded) and open its card on ``panel_id``. A retried turn (same ``turn_key``, even while
+    the first call runs) gets the first call's answer, never a second save."""
     owner = str(owner or "").strip()
     _sweep(time.monotonic())
-    if turn_key and turn_key in _BY_TURN:
-        first = _BY_TURN[turn_key]
-        out = await asyncio.shield(first.outcome)      # the first call's answer, never a second save
-        if first.forgot:      # ... unless a forget overtook it since: then none of its words
-            return Added(line=FORGOTTEN_LINE if first.settled else ERASE_FAILED_LINE, forgotten=bool(first.settled),
-                         erase_failed=not first.settled)
-        return out
-    loop = asyncio.get_running_loop()
-    card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=str(panel_id), owner=owner, item_id="", guessed=[],
-                listening=listening, line="", last_at=time.monotonic(), saving=loop.create_future(), outcome=loop.create_future())
-    _CARDS[card.id] = card
+    if turn_key and turn_key in _TURNS:
+        return await asyncio.shield(_TURNS[turn_key][2])
+    fut = asyncio.get_running_loop().create_future()
     if turn_key:
-        _BY_TURN[turn_key] = card
+        _TURNS[turn_key] = (owner, time.monotonic(), fut)
     try:
-        out = await _add(ad, card, owner, request)
+        out = await _add(adapter(kind), kind, str(panel_id), owner, request, listening)
     except BaseException:
-        if not card.saving.done():
-            card.saving.set_result([])
-        card.closed = True
-        _CARDS.pop(card.id, None)
-        card.outcome.set_result(Added(line="I couldn't add that just now, so nothing was saved."))
+        fut.set_result(Added(line=NOT_NOW_LINE))
         raise
-    card.outcome.set_result(out)
+    fut.set_result(out)
     return out
 
 
-async def _add(ad: Adapter, card: Card, owner: str, request: dict) -> Added:
-    mark = erase_mark(owner, owner)
+async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool) -> Added:
+    s = seen(owner)
+    try:
+        import user_erase_gate as gate
+
+        if gate.in_progress(owner):
+            return Added(line=NOT_NOW_LINE)      # the pre-check: a member erase is running
+    except Exception:  # noqa: BLE001
+        pass
     saved = await ad.save(owner, request)
-    ids = list(saved.ids)
-    card.saving.set_result(ids)      # a forget waiting on this save goes on with exactly what it wrote
-    card.line = saved.line
-    if erased_after(mark) or card.forgot:      # a forget landed during the save: what it wrote is erased by id, nothing is said
-        card.forgot, card.closed = True, True
-        ok = await _settle(card)
-        return Added(line=FORGOTTEN_LINE if ok else ERASE_FAILED_LINE, forgotten=ok, erase_failed=not ok)
-    if len(ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
-        card.closed = True
-        _CARDS.pop(card.id, None)
+    if saved.ids and await member_erased_since(s):      # the post-check: the member was erased while it saved
+        ok = await _erase_created(ad, owner, list(saved.ids))
+        return Added(line=FORGOTTEN_LINE if ok else ERASE_FAILED_LINE, forgotten=True)
+    if forgot_since(s):      # any other forget meanwhile: the row is theirs like any other; nothing about it is said or shown
+        return Added(line=OK_LINE if saved.ids else saved.line, forgotten=bool(saved.ids))
+    if len(saved.ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
         return Added(line=saved.line)
-    card.item_id, card.guessed, card.last_at = str(ids[0]), list(saved.guessed), time.monotonic()
-    card.saving = None      # now a real card: shown, fetched and revisable
+    card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=panel_id, owner=owner, item_id=str(saved.ids[0]),
+                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic())
+    _CARDS[card.id] = card
     await _push(card, "open")
-    logger.info("item card opened: kind=%s listening=%s guessed=%s", card.kind, card.listening, sorted(card.guessed))
+    logger.info("item card opened: kind=%s listening=%s guessed=%s", kind, listening, sorted(card.guessed))
     return Added(line=saved.line, card_id=card.id)
 
 
@@ -417,31 +359,9 @@ def _touch(card: Card) -> None:
         card.deadline = card.last_at + WINDOW_S
 
 
-async def _locked_write(card: Card, write) -> Optional[Any]:
-    """Run ``write`` holding the card's lock (bounded): a forget's erase waits for it, so nothing writes after an erase. None when
-    the lock or the write timed out, or the card closed while the write waited for the lock."""
-    try:
-        await asyncio.wait_for(card.lock.acquire(), WRITE_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        return None
-    try:
-        if not _open(card):
-            return "late"
-        return await asyncio.wait_for(write(), WRITE_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        logger.warning("item card: a write timed out")
-        return None
-    finally:
-        card.lock.release()
-
-
-async def _forgot_line(card: Card) -> Outcome:
-    """A forget overtook this write: the line is the neutral one only once the item is gone or durably owed."""
-    return Outcome("forgotten", FORGOTTEN_LINE) if await settled_after_forget(card.id) else Outcome("failed", ERASE_FAILED_LINE)
-
-
 async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_tap: bool = False, line: str = "") -> Outcome:
-    """Change the saved item by id, holding the card's lock; the open check runs again right before the write."""
+    """Change the saved item by id. The adapter checks the card is still open immediately before its SQL. A forget of the member
+    during the write: nothing about the change is announced (the row is the member's like any other)."""
     card = get(card_id)
     if card is None:
         return Outcome("gone")
@@ -449,11 +369,10 @@ async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_ta
         return Outcome("not_yours", NOT_YOURS_LINE)
     if not _open(card):
         return Outcome("closed", CLOSED_LINE)
-    ad = adapter(card.kind)
-    mark = erase_mark(card.owner, card.owner)
-    res = await _locked_write(card, lambda: ad.revise(card.owner, card.item_id, dict(updates), lambda: _open(card)))
-    if erased_after(mark) or card.forgot:
-        return await _forgot_line(card)
+    s = seen(card.owner)
+    res = await adapter(card.kind).revise(card.owner, card.item_id, dict(updates), lambda: _open(card) and not forgot_since(s))
+    if forgot_since(s):
+        return Outcome("forgotten", OK_LINE)
     if res == "late":
         return Outcome("closed", CLOSED_LINE)
     if res == "gone":
@@ -463,9 +382,7 @@ async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_ta
     _touch(card)
     await _push(card, "changed", fields=sorted(updates))
     logger.info("item card revised: kind=%s fields=%s lens=%s", card.kind, sorted(updates), [len(str(v)) for v in updates.values()])
-    if erased_after(mark) or card.forgot:
-        return await _forgot_line(card)
-    return Outcome("ok", line)
+    return Outcome("forgotten", OK_LINE) if forgot_since(s) else Outcome("ok", line)
 
 
 async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
@@ -477,13 +394,13 @@ async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False
     if not _open(card):
         return Outcome("closed", CLOSED_LINE)
     ad = adapter(card.kind)
-    mark = erase_mark(card.owner, card.owner)
-    res = await _locked_write(card, lambda: ad.delete(card.owner, card.item_id))
-    if erased_after(mark) or card.forgot:
-        return await _forgot_line(card)
+    s = seen(card.owner)
+    res = await ad.delete(card.owner, card.item_id, lambda: _open(card) and not forgot_since(s))
+    if forgot_since(s):
+        return Outcome("forgotten", OK_LINE)
     if res == "late":
         return Outcome("closed", CLOSED_LINE)
-    if res is not True:
+    if res != "ok":
         return Outcome("failed", "I couldn't take that off just now, so it's still there.")
     card.closed = True
     await _push(card, "removed")
@@ -491,23 +408,15 @@ async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False
     return Outcome("removed", ad.removed_line)
 
 
-async def close(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
+def close(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
     """Listening ended (the page says so) or the card's Done: the item stands. Closing changes nothing, so the requester or the
-    card's own panel may do it; it waits for a write in flight (the card's lock, bounded) and then no other write starts."""
+    card's own panel may do it; a write that has not reached its SQL yet sees it and stops."""
     card = get(card_id)
     if card is None or card.closed:
         return Outcome("gone")
     if not may_act(card, caller, panel_tap=panel_tap):
         return Outcome("not_yours", NOT_YOURS_LINE)
-    try:
-        await asyncio.wait_for(card.lock.acquire(), WRITE_TIMEOUT_S)
-    except asyncio.TimeoutError:
-        _close(card)
-        return Outcome("ok")
-    try:
-        _close(card)
-    finally:
-        card.lock.release()
+    _close(card)
     return Outcome("ok")
 
 
@@ -532,7 +441,7 @@ async def read(card_id: str, caller: Optional[str], *, panel_tap: bool = False) 
 class Spoken:
     line: str
     card_id: str = ""
-    mark: Optional[tuple] = None
+    mark: Optional[Seen] = None      # a line about the item checks ``forgot_since(mark)`` before it is said or stored
 
 
 async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, window_turn: bool, cancel: bool,
@@ -552,7 +461,7 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
         _close(card)      # a new wake word: listening ended; later changes go through the ordinary voice path
         return None
     ad = adapter(card.kind)
-    mark = erase_mark(card.owner, card.owner)
+    mark = seen(card.owner)
     fields = await ad.fetch(card.owner, card.item_id) if not (cancel or confirm) else {}
     turn = None if (cancel or confirm) else ad.parse(text, fields or {})
     if not (cancel or confirm or turn is not None):
@@ -560,7 +469,7 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
     if not owns(card.owner, speaker):
         return Spoken(NOT_YOURS_LINE, card.id, mark)
     if confirm:
-        await close(card.id, speaker)
+        close(card.id, speaker)
         return Spoken(OK_LINE, card.id, mark)
     if cancel:
         return Spoken((await remove(card.id, speaker)).line or CLOSED_LINE, card.id, mark)
@@ -573,5 +482,5 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
 
 def _reset_for_tests() -> None:
     _CARDS.clear()
-    _BY_TURN.clear()
+    _TURNS.clear()
     _FORGOTTEN.clear()

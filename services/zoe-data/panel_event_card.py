@@ -6,7 +6,8 @@ On: a spoken "add ... to my calendar" on a live panel SAVES the event at once fo
 ``renderAddedCard``). While it is open the requester may revise it BY ID through the brain's own calendar tools
 (``mcp_server`` ``calendar_update_event`` / ``calendar_delete_event``: their row checks, kernel door and notices), by voice
 (``parse_card_utterance``: spelling fixes, "make it Friday", "change the time to 4", "make it an hour and a half", "it's at
-<place>", "call it X") or touch (day, time, length, category). A forget erases it HARD (``calendar_forget.erase_event``).
+<place>", "call it X") or touch (day, time, length, category). A create that loses the race with a member erase removes itself
+HARD (``calendar_forget.erase_event``).
 
 Logs carry field NAMES, lengths and exception classes only, never what a person said.
 """
@@ -123,8 +124,8 @@ def added_line(title: str, date: str, time_: str, guessed: list) -> str:
     return f"Added: {head}.{tail}"
 
 
-# ── the adapter (each call is a unit of work in the caller's request scope, ``kernel_door.scoped``; the forget's erase and its ──
-# retry marker run as their own, ``kernel_door.fresh``: a task spawned after the forget never uses the request's snapshot)
+# ── the adapter (each call is a unit of work in the caller's request scope, ``kernel_door.scoped``; the erase of a create that
+# lost the race with a member erase runs as its own, ``kernel_door.fresh``)
 @kernel_door.scoped
 async def _save(owner: str, req: dict) -> core.Saved:
     """``req``: {slots, date, time, date_said, time_said}. ONE write through the ``calendar_create`` executor, in its own
@@ -219,13 +220,40 @@ async def _fetch(owner: str, event_id: str) -> Optional[dict]:
             "location": str(row.get("location") or "")}
 
 
-async def _tool(name: str, args: dict) -> dict:
-    from mcp_server import handle_tool
+class _Late(Exception):
+    """The card closed (or its requester was forgotten) before the tool reached its SQL."""
 
+
+class _CheckedDb:
+    """The tool's own connection, with the card's open check run IMMEDIATELY before each writing statement (after every read and
+    kernel ask the tool makes first), so a window that ends during those awaits stops the write."""
+
+    def __init__(self, db, still_open) -> None:
+        self._db, self._still_open = db, still_open
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    async def execute(self, sql, *args, **kwargs):
+        if str(sql).lstrip()[:6].upper() in ("UPDATE", "DELETE", "INSERT") and not self._still_open():
+            raise _Late()
+        return await self._db.execute(sql, *args, **kwargs)
+
+
+async def _tool(name: str, args: dict, still_open) -> dict:
+    """The brain's own calendar tool (``mcp_server._execute_tool``, as ``handle_tool`` runs it) on a connection that re-checks the
+    card right before the SQL. ``{"late": True}`` when it was too late."""
+    import mcp_server
+
+    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists", "messages")
     try:
-        data = json.loads(await handle_tool(name, args) or "{}")
-    except (TypeError, ValueError):
-        data = {}
+        async with mcp_server._pg_get_db() as db:
+            data = await mcp_server._execute_tool(_CheckedDb(db, still_open), name, dict(args), stamps_at=stamps_at)
+    except _Late:
+        return {"late": True}
+    except Exception as exc:  # noqa: BLE001
+        logger.info("event card tool failed: %s", type(exc).__name__)
+        return {}
     return data if isinstance(data, dict) else {}
 
 
@@ -251,9 +279,9 @@ async def _revise(owner: str, event_id: str, updates: dict, still_open) -> str:
         args["end_time"] = _plus(t, int(updates["duration"]))
     if not args:
         return "failed"
-    if not still_open():
-        return "late"      # checked right before the write, nothing awaited in between
-    out = await _tool("calendar_update_event", {"event_id": event_id, "_user_id": owner, **args})
+    out = await _tool("calendar_update_event", {"event_id": event_id, "_user_id": owner, **args}, still_open)
+    if out.get("late"):
+        return "late"
     if out.get("status") != "updated":
         logger.info("event card revise refused: status=%s", str(out.get("status") or "error")[:16])
         return "failed"
@@ -261,9 +289,11 @@ async def _revise(owner: str, event_id: str, updates: dict, still_open) -> str:
 
 
 @kernel_door.scoped
-async def _delete(owner: str, event_id: str) -> bool:
-    out = await _tool("calendar_delete_event", {"event_id": event_id, "_user_id": owner})
-    return bool(out) and not out.get("error")
+async def _delete(owner: str, event_id: str, still_open) -> str:
+    out = await _tool("calendar_delete_event", {"event_id": event_id, "_user_id": owner}, still_open)
+    if out.get("late"):
+        return "late"
+    return "ok" if out and not out.get("error") else "failed"
 
 
 @kernel_door.fresh
@@ -273,20 +303,13 @@ async def _erase(owner: str, event_id: str):
     return await calendar_forget.erase_event(owner, event_id)
 
 
-@kernel_door.fresh
-async def _mark_erase_pending(owner: str, event_id: str) -> bool:
-    import memory_forget_cascade
-
-    return await memory_forget_cascade.mark_card_erase_pending(owner, event_id)
-
-
 def _parse(text: str, fields: dict):
     return parse_card_utterance(text, fields)
 
 
 ADAPTER = core.register(core.Adapter(
-    kind=KIND, enabled=enabled, save=_save, fetch=_fetch, revise=_revise, delete=_delete, erase=_erase,
-    mark_erase_pending=_mark_erase_pending, parse=_parse, touch_fields=TOUCH_FIELDS, removed_line=REMOVED_LINE))
+    kind=KIND, enabled=enabled, save=_save, fetch=_fetch, revise=_revise, delete=_delete, erase=_erase, parse=_parse,
+    touch_fields=TOUCH_FIELDS, removed_line=REMOVED_LINE))
 
 
 # ── what a person says while the card is open ─────────────────────────────────────────────────────────────────────────────────

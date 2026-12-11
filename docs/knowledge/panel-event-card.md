@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: The panel's just-added event card - saved at once, revised by id while Zoe listens, then accepted
-description: Flag-dark ZOE_PANEL_EVENT_CARD (default OFF; off = main's calendar action form, byte for byte). A spoken calendar add is saved at once for the requester; Zoe says "Added: ..." and the card shows it while she keeps listening. Only the requester can change or remove it, by id, by voice or touch. It closes when listening ends (5 s for a typed add) and the event stands. A forget erases it hard. Built on the generic just-added item card (panel_item_card).
+description: Flag-dark ZOE_PANEL_EVENT_CARD (default OFF; off = main's calendar action form, byte for byte). A spoken calendar add is saved at once for the requester; Zoe says "Added: ..." and the card shows it while she keeps listening. Only the requester can change or remove it, by id, by voice or touch. It closes when listening ends (5 s for a typed add) and the event stands. Writes are guarded against a member erase. Built on the generic just-added item card (panel_item_card).
 tags: [calendar, touch-ui, voice-path, flag-dark, panel]
 timestamp: 2026-12-11T00:00:00+08:00
 ---
@@ -56,40 +56,37 @@ signed in as someone else never counts. Reading the card follows the same rule.
   changed rows. The page fetches by id (`GET /api/ui/panel/item-card`), which answers `gone` for a closed, removed or erased
   card: at once on open and on every change, every 2 s as a safety net against a lost close, and on a socket reconnect. A
   fetch that returns after the card closed never paints. Nothing about the card is stored in `ui_actions` or its ledger.
-- A forget or member delete of the requester closes their open card at once (`forget_redact.clear_calendar_memo` ->
-  `panel_item_card.forget_member`, synchronous: a save or a line in flight sees it) and then AWAITS its erase before the
-  forget reports done (`forget_redact.settle_item_cards`, called by `on_forget` and `MemoryService.delete_user`): the row is
-  HARD-erased by id (`calendar_forget.erase_event`, under the erase gate), or, after two failed attempts, counted
-  (`ERASE_FAILURES`), logged at ERROR and durably left to the forget retry: a ledger marker
-  (`memory_forget_cascade.mark_card_erase_pending`: the salted hash of the row id, plus `event_card_erase` saying "one is
-  pending"), or, when the ledger cannot take it, the same kind of salted hash in
-  `services/zoe-data/data/forget_pending/card_erases.json` (its own random salt; member id and hash only). When neither
-  holds, the forget FAILS and is not reported as done. `retry_pending` finishes both kinds; with nothing pending it costs
-  one label in its own ledger read and no disk access (the file is looked at once, when `memory_forget_cascade` is
-  imported, and remembered when this process writes it), so a marker left while the card was on is still retried after it
-  is turned off. The file is read and written off the event loop.
-- The card is registered as a placeholder, with its turn key, BEFORE the save is awaited (never shown, fetched or
-  revisable): a forget landing during the save waits for it (`SAVE_WAIT_S`, 15 s) and erases what it wrote; a save that
-  outlasts the wait fails the forget (it cannot know what to erase yet), and when the save ends `add` sees the forget and
-  erases it itself. A retried turn with the same key, even while the first save runs, gets the first call's answer.
-- The pending-marker file is read, changed and written as one step under a lock, in a worker thread, through a unique
-  temp file that is fsynced and `os.replace`d, then the directory fsynced: two failed erases, or a retry and a new marker,
-  never lose one.
-- Nothing writes after an erase: every revision and removal holds the card's lock across its tool call (at most
-  `WRITE_TIMEOUT_S`, 10 s), and the forget's erase and `close` take the same lock first.
-- A forget landing while Zoe's line is made: the line is replaced, and "Okay, I've let that go." is said only once the erase
-  is done or durably owed (else "Something went wrong there, so I couldn't finish letting that go."). That turn is neither
-  saved to the chat nor mined for memory (an entity forget moves no erase generation, so main's gate on the memory passes
-  would not catch it, and the chat save has none). A forget after the card closed is ordinary forget.
+- Every write is GUARDED the way main's member writers are (`routines_store._guarded_write`, `erase_watermark.guarded_write`):
+  the member's erase mark is taken before the write (the in-process `user_erase_gate` generation, and the wall time for the
+  durable `erase_watermark` that `MemoryService.delete_user` writes before it erases) and read again after it. A member erase
+  running before the create: nothing is written ("I can't add that just now"). A member erase that landed during the create:
+  the row it CREATED is hard-erased by id (`calendar_forget.erase_event`), no card opens and only "Okay, I've let that go." is
+  said; a failed removal is logged at ERROR and said ("Something went wrong there..."): calendar rows have no forget retry
+  queue on main (the member delete itself fails closed and is redone). Any other forget (an entity forget, `forget_member`'s
+  stamp) during the create: the row stays, like main's own spoken create, but no card opens and the line names nothing.
+- A revision or removal re-checks that the card is open, and that its requester has not been forgotten, IMMEDIATELY before
+  its SQL (`panel_event_card._CheckedDb`: the brain's calendar tool runs on a connection that checks before each writing
+  statement). A forget during a revision is never announced: before the SQL the write does not happen; after it the row is
+  the member's like any other row.
+- A forget or member delete of the requester (`forget_redact.clear_calendar_memo` -> `panel_item_card.forget_member`,
+  synchronous) closes their open cards and drops their words from memory. A forget landing while Zoe's line is made: the
+  line names nothing, and that turn is neither saved to the chat nor mined for memory (an entity forget moves no erase
+  generation, so main's gate on the memory passes would not catch it, and the chat save has none).
+- What main itself does to a calendar row (checked in the code, 2026-12-11): a member delete (`calendar_forget.forget_user`)
+  removes the member's calendars, their events in them and their synced events, NOT a local calendar-less event such as a
+  spoken create (owner decision, ledgered in `forget_reach.py`); an entity forget ("forget everything about X") scrubs only
+  legacy `metadata.attendees`, never an event naming X. The card's saved row is such a local event, so after a forget it
+  stands exactly as main's own spoken create would.
+- A retried turn with the same key, even while the first call runs, gets the first call's answer (one row).
 - Two cards on one panel: every touch change names its card; a spoken change goes to the requester's own newest open card.
 - Logs carry field names, lengths and exception classes only.
 
 ## The generic core
 
 `panel_item_card` owns the lifecycle for any item type and names none; an item type is one `Adapter`: `save` (owner, request
--> the ids its own receipts name, the line, the guessed fields), `fetch` (by id, the fields the card shows), `revise` (by id,
-checking the card is still open right before its write), `delete` and `erase` (by id), `mark_erase_pending`, `parse` (a
-spoken revision), `touch_fields`. The event adapter is `panel_event_card.ADAPTER`; a contact type would be the next.
+-> the ids its own receipts name, the line, the guessed fields), `fetch` (by id, the fields the card shows), `revise` and
+`delete` (by id, checking the card is still open right before the SQL), `erase` (a hard erase by id), `parse` (a spoken
+revision), `touch_fields`. The event adapter is `panel_event_card.ADAPTER`; a contact type would be the next.
 
 ## Known limits
 

@@ -86,9 +86,11 @@ def card_world(scene, monkeypatch):  # noqa: F811
         rows[eid].update(updates)
         return "ok"
 
-    async def _delete(owner, eid):
+    async def _delete(owner, eid, still_open):
+        if not still_open():
+            return "late"
         rows[eid]["deleted"] = True
-        return True
+        return "ok"
 
     async def _erase(owner, eid):
         erased.append(eid)
@@ -180,7 +182,8 @@ def test_undo_in_the_window_removes_it_by_id(card_world, monkeypatch):
 
 
 def test_a_forget_while_the_added_line_is_made_says_only_the_neutral_line(card_world, monkeypatch):
-    """Control: without the forget the line names the event (previous tests)."""
+    """Control: without the forget the line names the event (previous tests). The card closes; the row is the member's like
+    any other (main's own spoken create leaves the same row)."""
     import forget_redact
 
     monkeypatch.setenv(pec.ENV, "1")
@@ -195,14 +198,12 @@ def test_a_forget_while_the_added_line_is_made_says_only_the_neutral_line(card_w
 
     async def scene_():
         out = await _turn(f"{TRIGGER} please")
-        for _ in range(5):
-            await asyncio.sleep(0)
         if core._TASKS:
             await asyncio.gather(*list(core._TASKS), return_exceptions=True)
         return out
 
     out = asyncio.run(scene_())
-    assert out["reply"] == core.FORGOTTEN_LINE and card_world.erased == ["ev-1"] and _ops(card_world)[-1] == "close"
+    assert out["reply"] == core.OK_LINE and _ops(card_world)[-1] == "close" and card_world.erased == []
 
 
 def test_a_forget_while_an_edits_line_is_made_says_only_the_neutral_line(card_world, monkeypatch):
@@ -219,7 +220,7 @@ def test_a_forget_while_an_edits_line_is_made_says_only_the_neutral_line(card_wo
 
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     out = asyncio.run(_turn("Change the spelling of quiz to Kwiz", window="followup"))
-    assert out["reply"] == core.FORGOTTEN_LINE
+    assert out["reply"] == core.OK_LINE
 
 
 def test_the_card_exists_before_zoe_speaks_and_nothing_is_queued_in_ui_actions(card_world, monkeypatch):
@@ -246,12 +247,10 @@ def test_the_card_exists_before_zoe_speaks_and_nothing_is_queued_in_ui_actions(c
     assert seen and seen[0] == 1 and queued == [] and card_world.forms == []
 
 
-def test_a_forget_during_the_added_line_stores_nothing_of_the_turn_and_never_claims_forgotten_while_it_failed(card_world,
-                                                                                                             monkeypatch):
-    """Round 16: the forget lands while "Added: ..." is made. Neither the chat save nor the memory passes are scheduled with
-    the turn's words (an ENTITY forget moves no erase generation, so main's gate on the memory passes would not catch it, and
-    chat persistence has none). When the item's erase failed and nothing durable holds it, Zoe says the failure line, never
-    "forgotten". Control: no forget -> both are scheduled (the ordinary path)."""
+def test_a_forget_during_the_added_line_stores_nothing_of_the_turn(card_world, monkeypatch):
+    """The forget lands while "Added: ..." is made. Neither the chat save nor the memory passes are scheduled with the turn's
+    words (an ENTITY forget moves no erase generation, so main's gate on the memory passes would not catch it, and chat
+    persistence has none). Control: no forget -> both are scheduled (the ordinary path)."""
     import forget_redact
 
     monkeypatch.setenv(pec.ENV, "1")
@@ -269,16 +268,6 @@ def test_a_forget_during_the_added_line_stores_nothing_of_the_turn_and_never_cla
     asyncio.run(_turn(f"{TRIGGER} please"))
     assert saved and mined                                            # control: the ordinary turn is stored and mined
     saved.clear(), mined.clear()
-
-    async def _lost(owner, eid):
-        raise ConnectionError("store down")
-
-    async def _no_marker(owner, eid):
-        return False
-
-    monkeypatch.setattr(pec.ADAPTER, "erase", _lost)
-    monkeypatch.setattr(pec.ADAPTER, "mark_erase_pending", _no_marker)
-    monkeypatch.setattr(core, "ERASE_RETRY_DELAY_S", 0)
     real = voice_tts.synthesize
 
     async def _synth(payload, caller=None):
@@ -288,4 +277,4 @@ def test_a_forget_during_the_added_line_stores_nothing_of_the_turn_and_never_cla
 
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     out = asyncio.run(_turn(f"{TRIGGER} again please"))
-    assert out["reply"] == core.ERASE_FAILED_LINE and saved == [] and mined == []
+    assert out["reply"] == core.OK_LINE and saved == [] and mined == []
