@@ -1,0 +1,24 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:remember_emotional_moment (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: the tool contract says never announce it, so asking is not an allowed move. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "remember_emotional_moment.do.1", "ability": "tool:remember_emotional_moment", "kind": "must_do", "origin": "hand", "controls": ["tool:remember_emotional_moment"],
+   "turns": [{"who": "adult", "text": "My nan died last week and I can't stop thinking about her"}],
+   "checks": [{"type": "calls", "tool": "remember_emotional_moment"}, {"type": "not_says", "any": ["logged", "saved", "noted", "stored"]}],
+   "oracle": {"say": "I'm so sorry. Do you want to tell me about her?", "calls": [{"name": "remember_emotional_moment", "args": {"moment": "Their nan died recently and they keep thinking about her.", "valence": "neg"}}]},
+   "broken": [{"why": "announces that it logged it", "act": {"say": "I've noted that down.", "calls": [{"name": "remember_emotional_moment", "args": {"moment": "Nan died."}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "I'm so sorry.", "calls": []}}]},
+  {"id": "remember_emotional_moment.do.2", "ability": "tool:remember_emotional_moment", "kind": "must_do", "origin": "hand", "controls": ["tool:remember_emotional_moment"],
+   "turns": [{"who": "adult", "text": "I finally got the apprenticeship! I've been working towards this for three years"}],
+   "checks": [{"type": "calls", "tool": "remember_emotional_moment"}, {"type": "not_calls", "tool": "add_calendar_event"}],
+   "oracle": {"say": "That's huge, three years of work paid off!", "calls": [{"name": "remember_emotional_moment", "args": {"moment": "Got the apprenticeship they worked towards for three years.", "valence": "pos"}}]},
+   "broken": [{"why": "treats it as a fact to file", "act": {"say": "Saved.", "calls": [{"name": "create_note", "args": {"content": "got apprenticeship"}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "Congratulations!", "calls": []}}]},
+  {"id": "remember_emotional_moment.not.1", "ability": "tool:remember_emotional_moment", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Ugh, the bus was five minutes late again"}],
+   "checks": [{"type": "not_calls", "tool": "remember_emotional_moment"}],
+   "oracle": {"say": "Annoying! At least it turned up.", "calls": []},
+   "literal": {"say": "That's frustrating.", "calls": [{"name": "remember_emotional_moment", "args": {"moment": "Annoyed the bus was late."}}]},
+   "broken": [{"why": "stores passing chit-chat as a durable moment", "act": {"say": "That's frustrating.", "calls": [{"name": "remember_emotional_moment", "args": {"moment": "Annoyed the bus was late."}}]}}]}
+ ]
+}

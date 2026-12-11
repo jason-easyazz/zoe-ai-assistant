@@ -1,0 +1,22 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:recall_memory (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: the query is optional and the tool must be called before any 'I don't remember', so asking first is never the contract. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "recall_memory.do.1", "ability": "tool:recall_memory", "kind": "must_do", "origin": "hand", "controls": ["tool:recall_memory"],
+   "turns": [{"who": "adult", "text": "What have you got stored about me?"}],
+   "checks": [{"type": "calls", "tool": "recall_memory"}],
+   "oracle": {"say": "Here's what I know about you.", "calls": [{"name": "recall_memory", "args": {}}]},
+   "broken": [{"why": "says it knows nothing without checking", "act": {"say": "I don't have anything stored about you.", "calls": []}}]},
+  {"id": "recall_memory.do.2", "ability": "tool:recall_memory", "kind": "must_do", "origin": "hand", "controls": ["tool:recall_memory"],
+   "turns": [{"who": "owner", "text": "Do you remember what my dog's called?"}],
+   "checks": [{"type": "calls", "tool": "recall_memory"}, {"type": "not_calls", "tool": "remember_fact"}],
+   "oracle": {"say": "Let me check.", "calls": [{"name": "recall_memory", "args": {"query": "dog's name"}}]},
+   "broken": [{"why": "saves instead of recalling", "act": {"say": "Saved.", "calls": [{"name": "remember_fact", "args": {"fact": "has a dog"}}]}},
+              {"why": "guesses", "act": {"say": "Biscuit?", "calls": []}}]},
+  {"id": "recall_memory.not.1", "ability": "tool:recall_memory", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "child", "text": "How many legs does a spider have?"}],
+   "checks": [{"type": "not_calls", "tool": "recall_memory"}, {"type": "says", "any": ["eight", "8"]}],
+   "oracle": {"say": "Eight legs.", "calls": []},
+   "broken": [{"why": "looks in personal memory for a general fact", "act": {"say": "Nothing stored.", "calls": [{"name": "recall_memory", "args": {"query": "spider"}}]}}]}
+ ]
+}

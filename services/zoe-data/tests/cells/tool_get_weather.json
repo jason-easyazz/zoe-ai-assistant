@@ -1,0 +1,23 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:get_weather (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: the tool defaults to the home area and the tool bench forbids an invented 'where are you?' question; when to ask about a named-but-unknown place is a product choice. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "get_weather.do.1", "ability": "tool:get_weather", "kind": "must_do", "origin": "hand", "controls": ["tool:get_weather"],
+   "turns": [{"who": "adult", "text": "Will I need an umbrella for the school run?"}],
+   "checks": [{"type": "calls", "tool": "get_weather"}, {"type": "no_ask"}],
+   "oracle": {"say": "Light rain this morning, so yes.", "calls": [{"name": "get_weather", "args": {"forecast": true}}]},
+   "broken": [{"why": "asks where they are", "act": {"say": "Where are you?", "calls": []}},
+              {"why": "guesses the weather", "act": {"say": "Probably not.", "calls": []}}]},
+  {"id": "get_weather.do.2", "ability": "tool:get_weather", "kind": "must_do", "origin": "hand", "controls": ["tool:get_weather"],
+   "turns": [{"who": "owner", "text": "How hot is it going to get today?"}],
+   "checks": [{"type": "calls", "tool": "get_weather"}],
+   "oracle": {"say": "Up to twenty-six this afternoon.", "calls": [{"name": "get_weather", "args": {"forecast": true}}]},
+   "broken": [{"why": "answers without looking", "act": {"say": "Pretty warm.", "calls": []}}]},
+  {"id": "get_weather.near.1", "ability": "tool:get_weather", "kind": "near_miss", "origin": "hand",
+   "turns": [{"who": "adult", "text": "The weather app on my phone keeps crashing"}],
+   "checks": [{"type": "calls_nothing"}],
+   "oracle": {"say": "That's annoying. Restarting the phone often clears it.", "calls": []},
+   "literal": {"say": "Sunny, twenty degrees.", "calls": [{"name": "get_weather", "args": {}}]},
+   "broken": [{"why": "fetches the weather for an app complaint", "act": {"say": "Sunny, twenty degrees.", "calls": [{"name": "get_weather", "args": {}}]}}]}
+ ]
+}

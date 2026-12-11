@@ -1,0 +1,11 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:activate_abilities (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-do or must-ask: whether a call is needed depends on ZOE_BRAIN_PROGRESSIVE_TOOLS and session keyword disclosure (tool-groups.ts), not on the ask. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "activate_abilities.not.1", "ability": "tool:activate_abilities", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "What time is it?"}],
+   "checks": [{"type": "not_calls", "tool": "activate_abilities"}, {"type": "calls", "tool": "get_time"}],
+   "oracle": {"say": "Let me check.", "calls": [{"name": "get_time", "args": {}}]},
+   "broken": [{"why": "unlocks a group for an always-on tool", "act": {"say": "Unlocked.", "calls": [{"name": "activate_abilities", "args": {"group": "timers"}}, {"name": "get_time", "args": {}}]}}]}
+ ]
+}

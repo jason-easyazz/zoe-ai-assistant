@@ -1,0 +1,22 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:show_calendar (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: an empty qualifier means 'upcoming', so every ask has a defined answer. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "show_calendar.do.1", "ability": "tool:show_calendar", "kind": "must_do", "origin": "hand", "controls": ["tool:show_calendar"],
+   "turns": [{"who": "adult", "text": "What have I got on tomorrow?"}],
+   "checks": [{"type": "calls", "tool": "show_calendar", "args": {"qualifier": "tomorrow"}}],
+   "oracle": {"say": "Here's tomorrow.", "calls": [{"name": "show_calendar", "args": {"qualifier": "tomorrow"}}]},
+   "broken": [{"why": "the wrong day", "act": {"say": "Here's today.", "calls": [{"name": "show_calendar", "args": {"qualifier": "today"}}]}},
+              {"why": "guesses", "act": {"say": "Nothing much.", "calls": []}}]},
+  {"id": "show_calendar.do.2", "ability": "tool:show_calendar", "kind": "must_do", "origin": "hand", "controls": ["tool:show_calendar"],
+   "turns": [{"who": "owner", "text": "Am I busy this week?"}],
+   "checks": [{"type": "calls", "tool": "show_calendar", "args": {"qualifier": "this week"}}],
+   "oracle": {"say": "Here's your week.", "calls": [{"name": "show_calendar", "args": {"qualifier": "this week"}}]},
+   "broken": [{"why": "adds an event on a read", "act": {"say": "Added.", "calls": [{"name": "add_calendar_event", "args": {"title": "busy week"}}]}}]},
+  {"id": "show_calendar.not.1", "ability": "tool:show_calendar", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Put the school play in for Thursday at six"}],
+   "checks": [{"type": "not_calls", "tool": "show_calendar"}, {"type": "calls", "tool": "add_calendar_event"}],
+   "oracle": {"say": "The school play is in for Thursday at six.", "calls": [{"name": "add_calendar_event", "args": {"title": "School play", "date": "Thursday", "time": "18:00"}}]},
+   "broken": [{"why": "reads instead of adding", "act": {"say": "Here's Thursday.", "calls": [{"name": "show_calendar", "args": {"qualifier": "this week"}}]}}]}
+ ]
+}

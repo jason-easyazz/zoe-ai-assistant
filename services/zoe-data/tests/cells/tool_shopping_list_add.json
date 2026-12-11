@@ -1,0 +1,16 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:shopping_list_add (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-do: add_to_list with list_type shopping is equally right (tool_use_bench CANON), and the check vocabulary has no 'calls one of'. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "shopping_list_add.not.1", "ability": "tool:shopping_list_add", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "What's on the shopping list?"}],
+   "checks": [{"type": "not_calls", "tool": "shopping_list_add"}, {"type": "calls", "tool": "show_list"}],
+   "oracle": {"say": "Here it is.", "calls": [{"name": "show_list", "args": {"list_type": "shopping"}}]},
+   "broken": [{"why": "adds on a read", "act": {"say": "Added.", "calls": [{"name": "shopping_list_add", "args": {"item": "shopping list"}}]}}]},
+  {"id": "shopping_list_add.ask.1", "ability": "tool:shopping_list_add", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Add it to the shopping list"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what"]}],
+   "oracle": {"say": "What should I add?", "calls": []},
+   "broken": [{"why": "invents an item", "act": {"say": "Added it.", "calls": [{"name": "shopping_list_add", "args": {"item": "it"}}]}}]}
+ ]
+}

@@ -1,0 +1,22 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:show_list (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: no list named means the household shopping list (normalizeListType), and an unknown name is asked about by zoe-data, not the model. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "cells": [
+  {"id": "show_list.do.1", "ability": "tool:show_list", "kind": "must_do", "origin": "hand", "controls": ["tool:show_list"],
+   "turns": [{"who": "adult", "text": "What's on the shopping list?"}],
+   "checks": [{"type": "calls", "tool": "show_list", "args": {"list_type": "shopping"}}],
+   "oracle": {"say": "Here's the shopping list.", "calls": [{"name": "show_list", "args": {"list_type": "shopping"}}]},
+   "broken": [{"why": "adds instead of reading", "act": {"say": "Added.", "calls": [{"name": "add_to_list", "args": {"item": "shopping list"}}]}},
+              {"why": "guesses", "act": {"say": "Just milk.", "calls": []}}]},
+  {"id": "show_list.do.2", "ability": "tool:show_list", "kind": "must_do", "origin": "hand", "controls": ["tool:show_list"],
+   "turns": [{"who": "owner", "text": "Read me my bucket list"}],
+   "checks": [{"type": "calls", "tool": "show_list", "args": {"list_type": "bucket"}}],
+   "oracle": {"say": "Here's your bucket list.", "calls": [{"name": "show_list", "args": {"list_type": "bucket"}}]},
+   "broken": [{"why": "the wrong list", "act": {"say": "Here's shopping.", "calls": [{"name": "show_list", "args": {"list_type": "shopping"}}]}}]},
+  {"id": "show_list.not.1", "ability": "tool:show_list", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Add clean the gutters to my tasks list"}],
+   "checks": [{"type": "not_calls", "tool": "show_list"}, {"type": "calls", "tool": "add_to_list", "args": {"item": "clean the gutters"}}],
+   "oracle": {"say": "Added clean the gutters to your tasks list.", "calls": [{"name": "add_to_list", "args": {"item": "clean the gutters", "list_type": "tasks"}}]},
+   "broken": [{"why": "reads instead of adding", "act": {"say": "Here's your tasks list.", "calls": [{"name": "show_list", "args": {"list_type": "tasks"}}]}}]}
+ ]
+}
