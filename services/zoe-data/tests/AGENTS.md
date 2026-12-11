@@ -6,6 +6,7 @@ Pytest suite for the production API: router contracts, agent harness behavior, c
 
 ## Local Contracts
 
+- `cells/` holds the judge's REAL test cells (`*.json`, step-1 shape, invented text only) and `_uncovered.json`, the shrink-only list of abilities that predate the coverage rule; `test_abilities.py` pins the discovery and the dynamic-intent sites. The rule itself: `tests/unit/test_judge_coverage.py`, `docs/knowledge/judge-cells.md`.
 - `test_household_text_inventory.py` permits `household_text.py` in the pendant metadata allowlists only while its import closure remains stdlib plus `forget_reach`, import/render does no store I/O, and file I/O in the module stays confined to the explicit documentation CLI. Scan only repository source; prune data/model/cache directories before descent and never follow directory symlinks.
 
 - **Importing a local service module (`routers.*`, `zoe_agent`, `mcp_server`) does NOT by itself make a test Jetson-only.** What decides it is whether the *import chain* is green under the slim dep list — many routers lazy-import their heavy engines inside functions, so importing them needs only slim deps. Prove it (see the parent [tests/AGENTS.md](../../../tests/AGENTS.md): slim venv + no network + `TZ=UTC`) and mark `ci_safe`; if the chain drags in MemPalace/torch, a live service, or a live DB, leave it unmarked and it still runs on the Jetson.

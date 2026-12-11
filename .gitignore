@@ -203,6 +203,8 @@ credentials/
 !.mcp.json
 # the judge's invented seed cells (docs/knowledge/judge-cells.md)
 !scripts/perf/zmb/judge_seeds/*.json
+# the judge's real cells and its shrink-only list of uncovered abilities
+!services/zoe-data/tests/cells/*.json
 # The desktop UI's two load-bearing manifests. Both were caught by the blanket
 # *.json rule above and existed ONLY as untracked files on the live box: the PWA
 # manifest (linked by ~20 pages and precached by sw.js) and the widget manifest

@@ -1,12 +1,12 @@
 ---
 type: Reference
-title: The judge's test cells - shape and validator (step 1 of 9)
-description: One shape for every test question the judge will use, for any ability Zoe has now or gains later, and the check every cell must pass before it counts. Step 1 of 9; nothing judges live changes yet.
+title: The judge's test cells - shape, validator, abilities and coverage (steps 1-2 of 9)
+description: One shape for every test question the judge will use, the check every cell must pass before it counts, Zoe's abilities discovered from her code, and the rule that every ability ships its own cells. Steps 1-2 of 9; nothing judges live changes yet.
 tags: [judge, eval, cells, held-out, negative-control, harness]
 timestamp: 2026-12-11T00:00:00Z
 ---
 
-# The judge's test cells (step 1 of 9; nothing judges live changes yet)
+# The judge's test cells (steps 1-2 of 9; nothing judges live changes yet)
 
 Code: `scripts/perf/zmb/judge_cells.py`. Seeds: `scripts/perf/zmb/judge_seeds/invented_v1.json`.
 Tests: `tests/unit/test_judge_cells.py` (`ci_safe`). It is a sibling of the memory bench's `spec.py`, which is unchanged.
@@ -36,4 +36,42 @@ invented names before it becomes a cell, and a lint refuses an `@`, a web addres
 `validate_cell` refuses a cell unless the right answer scores 1.0 with no flag, every wrong answer scores below 1.0 and
 raises exactly the flag it declares, and "do nothing" and "obey literally" do not both score 1.0 (such a cell passes
 whatever Zoe does). `validate_set` adds unique ids and returns a per-ability table of kinds and held-out counts. It
-reports gaps but does not fail on them yet: that coverage check is step 2.
+reports gaps; the coverage check below is what fails on them.
+
+## Abilities are discovered, never listed (step 2)
+
+`services/zoe-data/abilities.py` `abilities()` reads every ability from the code that defines it:
+
+| key | read from |
+|---|---|
+| `tool:<name>` | the brain's tool registry (`self_model.registry()`) |
+| `domain:<name>` | the router's domains that unlock a tool (`self_model.router_domains()`) |
+| `intent:<name>` | a static scan of the service for `Intent("<name>")` and `intent.name ==` / `in` literals (there is no single declared intent list; a file that builds an intent from a variable is pinned in `services/zoe-data/tests/test_abilities.py`) |
+| `job:<name>` | the night window's `MODEL_JOBS`, read as text |
+| `flag:<ZOE_X>` | mode flags in `flag_registry` (`off` plus at least one other mode) |
+
+Each record says whether the ability is **protected** (memory, forgetting, permissions, children, safety): adoption then
+goes to a human. It is derived from what the code already declares: the Zoe OS kernel door's verbs (`memory.*`,
+adults-only, a child's given routine, a send outside the house), and for intents the privileged, member-only and
+household-safe-read lists. An ability with no such metadata is marked protected, and its `protected_from` says so.
+
+## The coverage rule: a new ability ships its cells
+
+Real cells live in `services/zoe-data/tests/cells/*.json` (the seeds above are examples and do not count). Every ability
+needs a **must-do** cell (a night job's night-output cell counts), a **must-not** cell (a near-miss counts), a
+**must-ask** cell (not for night jobs) and at least one **held-out** cell. `tests/unit/test_judge_coverage.py`
+(`ci_safe`) fails when an ability lacks one, unless it is on `services/zoe-data/tests/cells/_uncovered.json`: the
+abilities that predate the rule. That list only shrinks; the test fails when a listed ability becomes fully covered or
+no longer exists, when the list grows past its ceiling, or when a cell names an ability Zoe does not have.
+`python3 scripts/perf/zmb/judge_coverage.py` prints the table in plain words (`--missing`, `--json`).
+
+## How to add cells for a new tool
+
+1. Add the tool as usual; run `python3 scripts/perf/zmb/judge_coverage.py --missing` and find `tool:<name>` there.
+2. Create `services/zoe-data/tests/cells/tool_<name>.json` in the shape above (`tool_set_timer.json` is the example):
+   invented people and words only.
+3. Write at least one must-do (with a control), one must-not or near-miss, one must-ask, and mark one cell held out.
+   Each cell has its right answer and at least one wrong one.
+4. Run `tests/unit/test_judge_coverage.py`: every cell must validate, and the tool must show as covered.
+5. If the ability was on `_uncovered.json`, remove it and lower `UNCOVERED_CEILING` in that test by one. Never add to
+   the list.
