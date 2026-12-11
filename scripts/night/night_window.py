@@ -1999,7 +1999,7 @@ class NightWindow(bk.Window):
             self.refuse(f"--night-profile {self.profile_name!r} is not a night profile ({', '.join(NIGHT_PROFILES)}): check ZOE_NIGHT_MODEL_PROFILE in the unit's env file. Nothing was stopped")
             self.profile_name = DEFAULT_NIGHT_PROFILE                              # the dry run only (a real run raised above): it goes on to print the default plan
         elif self.profile_name != DEFAULT_NIGHT_PROFILE:
-            self.rec["profile"] = {"asked": self.profile_name, "ran": self.profile_name}
+            self.rec["profile"] = {"asked": self.profile_name, "chosen": self.profile_name, "ran": None}      # ``ran`` is set only by a load that succeeded
         if cfg.night_only and not (cfg.night_hours[0] <= nm <= cfg.night_hours[1]):
             self.fallback_allowed = False
             self.refuse(f"it is {now:%H:%M}: a night window starts between 01:30 and 03:40 (a manual run at another hour needs --anytime: Zoe would go silent while the household is awake)")
@@ -2513,7 +2513,7 @@ class NightWindow(bk.Window):
     def fall_back_profile(self, why: str) -> None:
         """Tonight runs on the 12b instead of the asked profile: loud in the log, the events and the report (``rec['profile']``)."""
         asked = self.profile_name
-        self.rec["profile"] = {**self.rec.get("profile", {"asked": asked}), "ran": DEFAULT_NIGHT_PROFILE, "fallback": why[:300]}
+        self.rec["profile"] = {**self.rec.get("profile", {"asked": asked}), "chosen": DEFAULT_NIGHT_PROFILE, "ran": None, "fallback": why[:300]}
         self.event(f"NIGHT PROFILE FALLBACK: {asked} -> {DEFAULT_NIGHT_PROFILE}: {why[:300]}")
         self.profile_name = DEFAULT_NIGHT_PROFILE
 
@@ -2626,6 +2626,8 @@ class NightWindow(bk.Window):
             raise LoadFailed(f"the 12B did not load ({why}); see `journalctl --user -u {NIGHT_UNITS['llm']}` and docs/knowledge/night-window.md 'when the 12B will not load'")
         self.record_load(True)
         self.load_ok = True
+        if "profile" in self.rec:
+            self.rec["profile"]["ran"] = self.profile_name                      # only now: the model of this profile answered /health
         self.floor_armed = True
         if prof.n_cpu_moe is not None:             # the load-time ceiling (``llm_spec``) has done its job: lift it so the page cache may hold as many experts as there is room for
             r = self.host.run(["systemctl", "--user", "set-property", "--runtime", NIGHT_UNITS["llm"], "MemoryHigh=infinity"])
@@ -2821,8 +2823,8 @@ class NightWindow(bk.Window):
             return
         stats = self.cfg.night_dir / f"{self.run_id}-proxy-stats.json"
         px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats))
-        px.start()
         try:
+            px.start()                    # inside the try: start() has its serving thread up before it writes the stats file, and a failed write must still stop it
             jscale = math.ceil(scale * px.timeout_scale * 10) / 10            # the measured decode speed times the proxy's thinking room + one retry
             self.event(f"night proxy ({prof.proxy}) on port {px.port} in front of the model; model-call timeouts scaled x{jscale} (x{scale} for {self.speed.get('decode_tps')} tok/s, "
                        f"x{px.timeout_scale} for the thinking room and one retry)")
@@ -3950,7 +3952,7 @@ class NightWindow(bk.Window):
                     L += [f"**ALERT ({j['name']}):** {n[:280]}", ""]
         pr = r.get("profile") or {}
         if pr:                                 # only a non-default profile writes this: a 12b night's report is unchanged
-            L += ["## Night model profile", "", f"- asked: {pr.get('asked')}; **ran: {pr.get('ran')}**" + (f"; **FELL BACK to 12b:** {pr['fallback']}" if pr.get("fallback") else "")]
+            L += ["## Night model profile", "", f"- asked: {pr.get('asked')}; chosen: {pr.get('chosen')}; **ran: {pr.get('ran') or 'none loaded'}**" + (f"; **FELL BACK to 12b:** {pr['fallback']}" if pr.get("fallback") else "")]
             px = r.get("proxy") or {}
             if px:
                 L += [f"- night proxy ({px.get('profile')}): calls {px.get('calls')}, ok {px.get('calls_ok')}, failed {px.get('calls_failed')}, retries {px.get('retries')} "

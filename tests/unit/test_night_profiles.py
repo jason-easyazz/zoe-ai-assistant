@@ -117,24 +117,107 @@ def test_the_26b_tuned_command_carries_the_lab_measured_setup():
     assert int(flags["--reasoning-budget"]) == __import__("night_llm_proxy").PROFILES[P26.proxy]["think_budget"]     # the server default and the per-request budget agree
 
 
+PROXY_URL = "http://127.0.0.1:41777/v1"
+#: every model job's real entry point, so each one is built with its --model-url (the absent ones would be skipped and prove nothing)
+ALL_JOBS = {k: REPO / "scripts" / "maintenance" / f for k, f in (("self_review_script", "zoe-self-review.py"), ("night_mind_script", "zoe-night-mind.py"),
+            ("struggle_proposals_script", "zoe-struggle-proposals.py"), ("omi_cleanread_script", "zoe-omi-cleanread.py"), ("omi_day_review_script", "zoe-omi-day-review.py"))}
+
+
+def full_night(tmp_path):
+    return night(tmp_path, "26b-tuned", cfg_kw=dict(ALL_JOBS), job_s=60.0)
+
+
+def assert_every_model_job_uses_the_proxy(w, host, cfg):
+    """EVERY job the window ran on the night model (its own job table, ``w.jobs``, backend 12B), not a hand list: each one's GEMMA_SERVER_URL and every URL in its argv is the proxy."""
+    ran = [r for r in w.jobs if r["status"] not in ("skipped", "no time")]
+    assert len(ran) == len(host.jobs_run)                                       # the table and the commands line up one to one, in order
+    on_model = [(r["name"], j) for r, j in zip(ran, host.jobs_run) if r["backend"] == "12B"]
+    assert {n for n, _ in on_model} == {jb.name for jb in nw.build_jobs(cfg) if jb.argv}           # every model job the window builds tonight ran
+    for name, j in on_model:
+        assert j["env"].get("GEMMA_SERVER_URL") == PROXY_URL, name
+        assert [x for x in j["argv"] if x.startswith("http://")] in ([], [PROXY_URL]), name
+    assert sum(PROXY_URL in j["argv"] for _, j in on_model) >= 5                 # the URL-bearing jobs (night mind, struggle, self review, clean read, day review)
+    return [j for _, j in on_model]
+
+
 def test_a_26b_tuned_night_runs_its_jobs_through_the_proxy_and_stops_it(tmp_path):
-    w, host, cfg = night(tmp_path, "26b-tuned", cfg_kw={"self_review_script": REPO / "scripts" / "maintenance" / "zoe-self-review.py"})       # a job with --model-url
+    w, host, cfg = full_night(tmp_path)
     assert w.run() == nw.EXIT_OK, w.outcome
     (llm,) = llm_starts(host)
     assert model_of(llm) == F26 and "--property=MemoryHigh=5G" in llm
     assert any("set-property --runtime zoe-night-12b.service MemoryHigh=infinity" in c for c in host.joined())     # lifted once healthy
     (px,) = FakeProxy.made
     assert px.started and px.stopped and px.profile == "26b-tuned" and px.upstream == f"http://127.0.0.1:{cfg.port}"
-    on_model = [j for j in host.jobs_run if j["env"].get("GEMMA_SERVER_URL", "").startswith("http://127.0.0.1:41777")]
-    assert on_model and all(j["env"]["GEMMA_SERVER_URL"] == "http://127.0.0.1:41777/v1" for j in on_model)
+    on_model = assert_every_model_job_uses_the_proxy(w, host, cfg)
     scale = nw.digest_timeout_scale(w.speed.get("decode_tps"))
     assert {j["env"]["ZOE_DIGEST_LLM_TIMEOUT_SCALE"] for j in on_model} == {str(math.ceil(scale * 2.4 * 10) / 10)}
-    urls = [j["argv"][j["argv"].index("--model-url") + 1] for j in host.jobs_run if "--model-url" in j["argv"]]
-    assert urls == ["http://127.0.0.1:41777/v1"]                                                # the job's --model-url is the proxy too, never past it
-    assert w.rec["profile"] == {"asked": "26b-tuned", "ran": "26b-tuned"} and w.rec["proxy"]["retries"] == 1
+    assert w.rec["profile"] == {"asked": "26b-tuned", "chosen": "26b-tuned", "ran": "26b-tuned"} and w.rec["proxy"]["retries"] == 1
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 0
     md = next((cfg.report_dir).glob("*.md")).read_text()
     assert "## Night model profile" in md and "**ran: 26b-tuned**" in md and "night proxy (26b-tuned)" in md
+
+
+@pytest.mark.parametrize("bypass", ["env", "argv"])
+def test_red_control_one_job_that_bypasses_the_proxy_fails_the_check(tmp_path, monkeypatch, bypass):
+    w, host, cfg = full_night(tmp_path)
+    if bypass == "env":                    # the digest talks to the model directly (its GEMMA_SERVER_URL past the proxy)
+        orig_exec = w.exec_job
+        w.exec_job = lambda job, backend, port, *a, **k: orig_exec(job, backend, cfg.port if job.name == "digest" else port, *a, **k)
+    else:                                  # the self review's --model-url points past the proxy
+        orig_build = nw.build_jobs
+
+        def build(*a, **k):
+            return [nw.dataclasses.replace(j, argv=[f"http://127.0.0.1:{cfg.port}/v1" if x == PROXY_URL and j.name == "self_review" else x for x in j.argv]) for j in orig_build(*a, **k)]
+        monkeypatch.setattr(nw, "build_jobs", build)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    with pytest.raises(AssertionError):
+        assert_every_model_job_uses_the_proxy(w, host, cfg)
+
+
+class StartFails(FakeProxy):
+    def start(self):
+        self.started = True                # the serving thread is up ...
+        raise OSError("injected: the stats file could not be written")      # ... then the stats write fails
+
+
+def test_a_proxy_whose_start_raises_after_its_thread_is_up_is_still_stopped(tmp_path):
+    w, host, cfg = night(tmp_path, "26b-tuned")
+    w.proxy_factory = StartFails
+    assert w.run() == nw.EXIT_ABORTED and "injected" in w.outcome
+    (px,) = FakeProxy.made
+    assert px.started and px.stopped and not any(j["env"].get("GEMMA_SERVER_URL") == PROXY_URL for j in host.jobs_run)
+    assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
+
+
+def test_the_real_proxy_is_shut_down_when_its_first_stats_write_fails(tmp_path):
+    import night_llm_proxy as nlp
+    made = []
+
+    def factory(upstream, profile, _stats):
+        made.append(nlp.NightLLMProxy(upstream, profile, str(tmp_path / "no-such-dir" / "stats.json")))     # start() binds and serves, then the write raises
+        return made[-1]
+    w, host, cfg = night(tmp_path, "26b-tuned")
+    w.proxy_factory = factory
+    assert w.run() == nw.EXIT_ABORTED
+    (px,) = made
+    assert px.port and px._srv is None                                          # stop() ran: the server is shut down and its socket closed
+
+
+def test_the_report_says_none_loaded_when_the_night_is_refused_after_the_profile_was_chosen(tmp_path):
+    w, host, cfg = night(tmp_path, "26b-tuned", base=-1500.0)                   # neither the 26B nor the 12B fits after the stops
+    assert w.run() == nw.EXIT_REFUSED, w.outcome
+    p = w.rec["profile"]
+    assert p["asked"] == "26b-tuned" and p["chosen"] in ("26b-tuned", "12b") and p["ran"] is None and w.load_ok is False
+    md = next(cfg.report_dir.glob("*.md")).read_text()
+    assert "**ran: none loaded**" in md and "ran: 26b-tuned" not in md and "ran: 12b" not in md
+
+
+def test_the_report_says_none_loaded_when_the_26b_fails_with_no_time_for_the_fallback(tmp_path):
+    w, host, cfg = night(tmp_path, "26b-tuned", argv=["--cap-min", "15"], llm_dies=True)
+    assert w.run() == nw.EXIT_ABORTED and "did not load" in w.outcome
+    assert [model_of(a) for a in llm_starts(host)] == [F26]                     # no room for a retry or the 12b
+    assert w.rec["profile"] == {"asked": "26b-tuned", "chosen": "26b-tuned", "ran": None}
+    assert "**ran: none loaded**" in next(cfg.report_dir.glob("*.md")).read_text()
 
 
 def test_the_proxy_is_stopped_when_the_night_aborts_mid_job(tmp_path):
@@ -158,7 +241,7 @@ def test_a_26b_that_does_not_load_hands_the_night_to_the_12b_and_the_jobs_get_wh
     assert any(j["env"].get("GEMMA_SERVER_URL") == f"http://127.0.0.1:{cfg.port}/v1" for j in host.jobs_run)
     assert {j["env"].get("ZOE_DIGEST_LLM_TIMEOUT_SCALE") for j in host.jobs_run if j["env"].get("GEMMA_SERVER_URL", "").endswith(f":{cfg.port}/v1")} <= {str(n) for n in range(1, 21)}
     p = w.rec["profile"]
-    assert p["asked"] == "26b-tuned" and p["ran"] == "12b" and "did not load" in p["fallback"] and p["failed_load"]
+    assert p["asked"] == "26b-tuned" and p["chosen"] == p["ran"] == "12b" and "did not load" in p["fallback"] and p["failed_load"]
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1               # the 26B's breaker
     assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0                     # never the 12B's
     assert not w.night_lost and not (cfg.report_dir / "ALARM").exists()
