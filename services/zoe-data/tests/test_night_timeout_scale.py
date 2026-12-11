@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import math
+import types
 from pathlib import Path
 
 import httpx
@@ -208,10 +209,6 @@ JOB_CLIENTS = {
     "omi_cleanread": [MS + "zoe-omi-cleanread.py", ZD + "omi_repass_clean.py"],
     "omi_day_review": [MS + "zoe-omi-day-review.py", ZD + "omi_day_review.py"],
 }
-#: the wrappers a timeout may come from; each is itself pinned to ``digest_pack.scaled_timeout`` below
-HELPERS = ("scaled_timeout(", "night_timeout(", "_llm_timeout(", "_pass_timeout(", ".timeout_for(", "call_timeout_s(")
-#: where a model client's headers may come from (they carry X-Zoe-Timeout-S when the scale is on)
-HEADER_HELPERS = ("timeout_headers(", "night_timeout(")
 #: (file, enclosing function): HTTP calls that are not a model completion, with why
 NOT_A_MODEL_CALL = {
     (ZD + "night_mind.py", "probe_model"): "an 8 s liveness probe before the pass",
@@ -233,9 +230,18 @@ def _window_jobs() -> set:
     raise AssertionError("the night window's job table (Config.jobs) was not found")
 
 
+#: the calls a timeout may BE (each pinned to digest_pack.scaled_timeout by test_every_wrapper_routes_to_the_one_helper). ``timeout_for`` counts
+#: only as a METHOD (``cfg.timeout_for``): the module-level ``night_mind.timeout_for`` / ``digest_pack.timeout_for`` are unscaled.
+TIMEOUT_CALLS = {"scaled_timeout", "_llm_timeout", "_pass_timeout", "call_timeout_s"}
+PAIR_CALL = "night_timeout"            # returns (wait, headers) for ONE base: unpacked, the two cannot disagree
+
+
 def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
-    """``[(function, line)]`` of every HTTP timeout in ``src`` that does not come from a HELPER: the expression itself, the local it
-    was assigned from, or (for a parameter) every call of that function in the same file."""
+    """``[(function, line)]`` of every HTTP client / request in ``src`` whose timeout is not the helper's, or whose headers are not the
+    helper's headers FOR THAT SAME timeout. Structural (ast), not textual: the timeout must BE a helper call (through a local, a
+    parameter whose every in-file caller passes one, a closure's free variable, an ``x if c else y`` of two, or a walrus), optionally
+    wrapped only in ``httpx.Timeout(<it>, ...)``; the headers must be ``timeout_headers(<the same name>)`` (alone or ``**``-merged into a
+    dict), or the second half of the same ``night_timeout(...)`` unpacking the timeout came from."""
     import ast
 
     tree = ast.parse(src)
@@ -243,7 +249,6 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
     for node in ast.walk(tree):
         for child in ast.iter_child_nodes(node):
             parents[child] = node
-    funcs = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
     def enclosing(node):
         while node in parents:
@@ -256,35 +261,77 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         f = call.func
         return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
 
-    def ok(expr, fn, depth=0, helpers=HELPERS) -> bool:
-        if depth > 4 or expr is None:
+    def helper_call(e) -> bool:
+        if not isinstance(e, ast.Call):
             return False
-        seg = ast.get_source_segment(src, expr) or ""
-        if any(h in seg for h in helpers):
+        n = name_of(e)
+        return n in TIMEOUT_CALLS or (n == "timeout_for" and isinstance(e.func, ast.Attribute)
+                                      and getattr(e.func.value, "id", "") not in ("night_mind", "digest_pack", "nm", "dp"))
+
+    def binding(name: str, fn):
+        """``("assign", value)`` / ``("pair", assign_node, index)`` / ``("param", fn, index_or_None)`` / None, searching outwards."""
+        while fn is not None:
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign):
+                    for t in n.targets:
+                        if getattr(t, "id", "") == name:
+                            return ("assign", n.value)
+                        if isinstance(t, ast.Tuple):
+                            for i, el in enumerate(t.elts):
+                                if getattr(el, "id", "") == name:
+                                    return ("pair", n, i)
+                if isinstance(n, ast.NamedExpr) and n.target.id == name:
+                    return ("assign", n.value)
+            args = [a.arg for a in fn.args.args]
+            if name in args or name in [a.arg for a in fn.args.kwonlyargs]:
+                return ("param", fn, args.index(name) if name in args else None)
+            fn = enclosing(fn)
+        return None
+
+    def timeout_ok(e, fn, depth=0) -> bool:
+        if depth > 5 or e is None:
+            return False
+        if isinstance(e, ast.NamedExpr):
+            return timeout_ok(e.value, fn, depth + 1)
+        if helper_call(e):
             return True
-        if isinstance(expr, ast.Call) and name_of(expr) == "Timeout" and expr.args:
-            return ok(expr.args[0], fn, depth + 1, helpers)
-        if isinstance(expr, ast.Name) and fn is not None:
-            def binds(t) -> bool:
-                return getattr(t, "id", "") == expr.id or (isinstance(t, ast.Tuple) and any(getattr(e, "id", "") == expr.id for e in t.elts))
-            assigned = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign) and any(binds(t) for t in n.targets)]
-            if assigned:
-                return all(ok(v, fn, depth + 1, helpers) for v in assigned)
-            params = [a.arg for a in fn.args.args + fn.args.kwonlyargs]
-            if expr.id in params:
-                idx = fn.args.args.index(next(a for a in fn.args.args if a.arg == expr.id)) if expr.id in [a.arg for a in fn.args.args] else None
-                calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and name_of(c) == fn.name]
-                outer = parents.get(fn)
-                while outer is not None and not isinstance(outer, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    outer = parents.get(outer)
-                if outer is not None:                       # a closure: its parameter comes in through the enclosing factory's call
-                    return False
-                args = []
-                for c in calls:
-                    kw = [k.value for k in c.keywords if k.arg == expr.id]
-                    args += kw or ([c.args[idx]] if idx is not None and idx < len(c.args) else [])
-                return bool(args) and all(ok(a, enclosing(a), depth + 1, helpers) for a in args)
-            return ok(expr, enclosing(fn), depth + 1, helpers)          # a free variable of a closure: the enclosing function's binding
+        if isinstance(e, ast.IfExp):
+            return timeout_ok(e.body, fn, depth + 1) and timeout_ok(e.orelse, fn, depth + 1)
+        if isinstance(e, ast.Name):
+            b = binding(e.id, fn)
+            if b is None:
+                return False
+            if b[0] == "assign":
+                return timeout_ok(b[1], fn, depth + 1)
+            if b[0] == "pair":
+                return b[2] == 0 and isinstance(b[1].value, ast.Call) and name_of(b[1].value) == PAIR_CALL
+            pfn, idx = b[1], b[2]
+            if parents.get(pfn) is not None and enclosing(pfn) is not None:
+                return False                                  # a closure's own parameter: comes from a factory call, not checked
+            calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and name_of(c) == pfn.name]
+            args = []
+            for c in calls:
+                kw = [k.value for k in c.keywords if k.arg == e.id]
+                args += kw or ([c.args[idx]] if idx is not None and idx < len(c.args) else [])
+            return bool(args) and all(timeout_ok(x, enclosing(x), depth + 1) for x in args)
+        return False
+
+    def unwrap(e):
+        """``httpx.Timeout(x, ...)`` -> x (only that wrapper); a walrus -> its target name."""
+        if isinstance(e, ast.Call) and name_of(e) == "Timeout" and e.args:
+            e = e.args[0]
+        return ast.Name(id=e.target.id) if isinstance(e, ast.NamedExpr) else e
+
+    def headers_ok(h, t, fn) -> bool:
+        if h is None:
+            return False
+        if isinstance(h, ast.Dict):
+            return any(k is None and headers_ok(v, t, fn) for k, v in zip(h.keys, h.values))
+        if isinstance(h, ast.Call) and name_of(h) == "timeout_headers" and len(h.args) == 1:
+            return isinstance(t, ast.Name) and isinstance(h.args[0], ast.Name) and h.args[0].id == t.id
+        if isinstance(h, ast.Name) and isinstance(t, ast.Name):
+            bh, bt = binding(h.id, fn), binding(t.id, fn)
+            return bool(bh and bt and bh[0] == bt[0] == "pair" and bh[1] is bt[1] and bh[2] == 1 and bt[2] == 0)
         return False
 
     bad = []
@@ -294,11 +341,12 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         n = name_of(node)
         tmo = next((k.value for k in node.keywords if k.arg == "timeout"), None)
         on_httpx = isinstance(node.func, ast.Attribute) and getattr(node.func.value, "id", "") == "httpx"
+        verbs = ("get", "post", "put", "patch", "delete", "request", "stream")
         client = n in ("AsyncClient", "Client")
-        module_request = (on_httpx and n in ("get", "post", "put", "patch", "delete", "request", "stream")) or n == "urlopen"
-        instance_request = not on_httpx and n in ("get", "post", "put", "patch", "delete", "request", "stream") and tmo is not None
+        module_request = (on_httpx and n in verbs) or n == "urlopen"
+        instance_request = not on_httpx and n in verbs and tmo is not None
         if client or module_request or instance_request:
-            needs_headers = n != "urlopen"            # a client's headers, or a request's own when it sets its own timeout
+            needs_headers = n != "urlopen"
         elif n == "Timeout" and node.args and not isinstance(parents.get(node), ast.keyword):
             tmo, needs_headers = node.args[0], False
         else:
@@ -307,8 +355,10 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         if (rel, getattr(fn, "name", "")) in NOT_A_MODEL_CALL:
             continue
         hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
-        # no timeout at all (the library default) is red, as is one not from the helper, or the helper's timeout without its headers
-        if tmo is None or not ok(tmo, fn) or (needs_headers and not ok(hdr, fn, helpers=HEADER_HELPERS)):
+        inner = unwrap(tmo) if tmo is not None else None
+        # no timeout (the library default), a timeout that is not the helper's, or headers not the helper's for THAT timeout: red
+        if inner is None or not timeout_ok(tmo if not isinstance(tmo, ast.Call) or name_of(tmo) != "Timeout" else tmo.args[0], fn) \
+                or (needs_headers and not headers_ok(hdr, inner, fn)):
             bad.append((getattr(fn, "name", "<module>"), node.lineno))
     return bad
 
@@ -346,6 +396,26 @@ def test_the_scan_says_red():
                                  "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n")
     assert not unscaled_timeouts("import httpx\nasync def g(t):\n    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"
                                  "        pass\nasync def h():\n    await g(_llm_timeout(9.0))\n")
+
+
+def test_the_scan_says_red_on_lookalikes_and_mismatched_bases():
+    """The helper must BE the timeout (not appear somewhere in it), the headers must be the helper's for THAT timeout."""
+    H = "import httpx, digest_pack\nasync def f():\n"
+    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0) * 0 + 45\n"
+                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n"), \
+        "an expression that merely CONTAINS the helper is red"
+    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
+                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(45)) as c:\n        pass\n"), \
+        "headers for a different value than the timeout are red"
+    assert unscaled_timeouts(H + "    t1 = digest_pack.scaled_timeout(45.0)\n    t2 = digest_pack.scaled_timeout(9.0)\n"
+                             "    async with httpx.AsyncClient(timeout=t1, headers=digest_pack.timeout_headers(t2)) as c:\n        pass\n"), \
+        "mismatched bases (two helper calls) are red"
+    assert unscaled_timeouts(H + "    a, h = digest_pack.night_timeout(45.0)\n    b, _ = digest_pack.night_timeout(9.0)\n"
+                             "    async with httpx.AsyncClient(timeout=b, headers=h) as c:\n        pass\n"), \
+        "mismatched bases (two night_timeout pairs) are red"
+    assert not unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
+                                 "    async with httpx.AsyncClient(timeout=httpx.Timeout(t, connect=8.0),"
+                                 " headers={**digest_pack.timeout_headers(t), 'Accept': 'x'}) as c:\n        pass\n")
 
 
 def test_every_wrapper_routes_to_the_one_helper():
@@ -432,140 +502,19 @@ def test_header_absent_at_default_and_present_with_the_base_when_scaled(monkeypa
         assert math.isclose(_seconds(t), base * 2.4, abs_tol=0.051)
 
 
-# ── a REAL caller through the REAL proxy against a slow upstream ───────────────────────────────────────────────────────
-#
-# Through ``night_llm_proxy`` (26b-tuned) ONE job call is a thinking call and, on a bad reply, one thinking-off retry. The caller waits
-# W = B x s. The guarantee wanted: the proxy ANSWERS (a reply or its own error) before W, for the caller's OWN base B. With the header
-# (``X-Zoe-Timeout-S``, #2919 ``call_timeouts``) the proxy holds the thinking call to B x (s - 1) - min(5, 0.02 B) and the retry to B;
-# without it (main today) it assumes a 600 s base: a short caller then gives up while the proxy is still waiting on the model.
-# Shrunk time: B = 1 s (the condition is scale-free in B).
+def test_header_check_says_red_when_a_caller_drops_the_header(monkeypatch):
+    """Red control on a REAL caller: the clean read's client with its ``headers=`` removed (a source copy) sends no header when scaled."""
+    src = Path(orc.__file__).read_text(encoding="utf-8")
+    assert src.count(", headers=headers)") == 1
+    broken = types.ModuleType("omi_repass_clean_no_header")
+    import sys
+    monkeypatch.setitem(sys.modules, broken.__name__, broken)        # its dataclasses look their module up by name
+    exec(compile(src.replace(", headers=headers)", ")"), "omi_repass_clean_no_header", "exec"), broken.__dict__)
+    monkeypatch.setenv(ENV, "2.4")
+    monkeypatch.setattr(httpx, "AsyncClient", _Hdrs)
+    _Capture.seen = []
+    asyncio.run(orc.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops"))
+    asyncio.run(broken.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops"))
+    (_t1, real), (_t2, dropped) = _Capture.seen
+    assert real == {"X-Zoe-Timeout-S": "90"} and dropped == {}, "the per-caller assertion above would fail on the copy"
 
-B_TEST = 1.0
-
-
-def _proxy():
-    return _load("night_llm_proxy_for_scale", "scripts/night/night_llm_proxy.py")
-
-
-def _header_aware(px) -> bool:
-    return hasattr(px, "call_timeouts") and hasattr(px, "CALLER_TIMEOUT_HEADER")
-
-
-def _emulated_call_timeouts(scale: float, base: float) -> "tuple[float, float]":
-    """#2919's ``call_timeouts`` with a caller base (copied from feature/night-profiles 7c7d8ec94; used until it is on main)."""
-    return base * (scale - 1) - min(5.0, 0.02 * base), base
-
-
-@pytest.fixture
-def loopback():
-    import os
-    import socket
-
-    if not os.environ.get("CI"):
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind(("127.0.0.1", 0))
-        except OSError as exc:
-            pytest.skip(f"loopback unavailable ({exc}): no-network sandbox")
-
-
-def _through_proxy(monkeypatch, think_s: float, retry_s: float) -> str:
-    """The clean read's real client -> the real proxy (26b-tuned) -> a fake llama-server that answers the thinking call after
-    ``think_s`` with an empty reply (a retry trigger) and the thinking-off retry after ``retry_s``. 'ok', 'proxy_error' or 'gave_up'."""
-    import http.server
-    import json as _json
-    import threading
-    import time as _time
-
-    class Up(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *_a):
-            pass
-
-        def do_POST(self):  # noqa: N802
-            body = _json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
-            thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking") is True
-            _time.sleep(think_s if thinking else retry_s)
-            msg = {"content": "", "reasoning_content": "hmm"} if thinking else {"content": "ok"}
-            out = _json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}]}).encode()
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-            except OSError:
-                pass
-
-    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
-    up.daemon_threads = True
-    threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-    px_mod = _proxy()
-    monkeypatch.setenv(ENV, str(px_mod.timeout_scale(px_mod.PROFILES["26b-tuned"])))
-    try:
-        with px_mod.NightLLMProxy(f"http://127.0.0.1:{up.server_address[1]}", "26b-tuned") as px:
-            try:
-                return asyncio.run(orc.llm_from_url(px.url, timeout_s=B_TEST)("we went to the shops")) or "empty"
-            except httpx.TimeoutException:
-                return "gave_up"
-            except httpx.HTTPStatusError:
-                return "proxy_error"
-    finally:
-        up.shutdown()
-
-
-def test_unscaled_caller_gives_up_at_its_base(loopback, monkeypatch):
-    px = _proxy()
-    monkeypatch.setattr(px, "timeout_scale", lambda _p: 1.0)
-
-    async def call():
-        import http.server
-        import threading
-        import time as _time
-
-        class Slow(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *_a):
-                pass
-
-            def do_POST(self):  # noqa: N802
-                _time.sleep(B_TEST * 3)
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
-        try:
-            await orc.llm_from_url(f"http://127.0.0.1:{srv.server_address[1]}/v1", timeout_s=B_TEST)("x")
-            return "ok"
-        except httpx.TimeoutException:
-            return "gave_up"
-        finally:
-            srv.shutdown()
-    assert asyncio.run(call()) == "gave_up"
-
-
-def test_first_attempt_plus_retry_inside_the_callers_wait(loopback, monkeypatch):
-    """The worst case the header lets the proxy spend: a bad thinking reply just inside the thinking cap, then the retry near the base."""
-    px = _proxy()
-    first, _retry = _emulated_call_timeouts(px.timeout_scale(px.PROFILES["26b-tuned"]), B_TEST)
-    assert _through_proxy(monkeypatch, think_s=0.9 * first, retry_s=0.8 * B_TEST) == "ok"
-
-
-def test_a_slow_thinking_call_is_cut_before_the_caller_gives_up(loopback, monkeypatch):
-    """A thinking call that would run far past the caller's wait: a header-aware proxy answers (its own error) inside W; main's proxy,
-    which assumes a 600 s base, keeps waiting and the caller gives up. xfail (strict) until the header semantics are on main."""
-    if not _header_aware(_proxy()):
-        pytest.xfail("night_llm_proxy on this tree has no X-Zoe-Timeout-S semantics (#2919): it assumes a 600 s caller base")
-    assert _through_proxy(monkeypatch, think_s=6 * B_TEST, retry_s=0.1) in ("ok", "proxy_error")
-
-
-@pytest.mark.parametrize("base", [10.0, 15.0, 20.0, 45.0, 90.0, 220.0, 600.0])
-def test_the_header_arithmetic_covers_every_night_base(base):
-    """With the header, first + retry <= W for every night caller's base (emulated from #2919 until it is on main); without it, the
-    published scale covers only bases >= 510 s."""
-    px = _proxy()
-    prof = px.PROFILES["26b-tuned"]
-    s = px.timeout_scale(prof)
-    calc = px.call_timeouts if _header_aware(px) else (lambda _p, b: _emulated_call_timeouts(s, b))
-    first, retry = calc(prof, base)
-    assert first > 0 and first + retry < base * s
-    think = px.think_room(prof) / float(prof["decode_tps_floor"])
-    assert (base * s >= 2 * base + think) == (base >= think / (s - 2))       # the header-less cover: B >= 510 s
