@@ -9,7 +9,7 @@ everything be accepted". The lifecycle, the same for every item type (``docs/kno
   as added. A save that fails says so and opens no card. A retried turn (same turn key, even while the first runs) never saves
   twice.
 - REVISE: while the card is open, ONLY the requester may change the saved item BY ID (``Adapter.revise``) or remove it
-  (``Adapter.delete``), by voice or touch. A panel tap with no signed-in person counts as the requester: the panel is the one the
+  (``Adapter.take_off``), by voice or touch. A panel tap with no signed-in person counts as the requester: the panel is the one the
   requester just spoke to (every card is opened by that panel's own voice turn) and the card is open for seconds. Anyone else
   (another member, a guest, an unidentified voice) is refused with the not-yours line and changes nothing.
 - CLOSE: a card opened by a voice turn through the panel's daemon (``listening``) stays open while the follow-up chain runs: the
@@ -68,7 +68,8 @@ class Adapter:
     save: Callable[[str, dict], Awaitable[Saved]]                       # (owner, request) -> Saved
     fetch: Callable[[str, str], Awaitable[Optional[dict]]]              # (owner, item_id) -> the fields the card shows, or None
     revise: Callable[[str, str, dict, Callable[[], bool]], Awaitable[str]]   # (.., updates, still_open) -> ok|late|gone|failed|<line>
-    delete: Callable[[str, str, Callable[[], bool]], Awaitable[str]]    # (owner, item_id, still_open) -> ok|late|failed
+    take_off: Callable[[str, str, Callable[[], bool]], Awaitable[str]]  # the type's own delete, by id: (owner, item_id, still_open)
+                                                                        # -> ok|late|failed (named so: it never removes memory rows)
     erase: Callable[[str, str], Awaitable[Any]]                         # a HARD erase by id (raises on failure)
     parse: Callable[[str, dict], Any]                                   # (text, fields) -> .updates/.reply, or None
     touch_fields: tuple = ()
@@ -395,7 +396,7 @@ async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False
         return Outcome("closed", CLOSED_LINE)
     ad = adapter(card.kind)
     s = seen(card.owner)
-    res = await ad.delete(card.owner, card.item_id, lambda: _open(card) and not forgot_since(s))
+    res = await ad.take_off(card.owner, card.item_id, lambda: _open(card) and not forgot_since(s))
     if forgot_since(s):
         return Outcome("forgotten", OK_LINE)
     if res == "late":

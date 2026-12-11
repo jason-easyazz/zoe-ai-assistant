@@ -289,7 +289,7 @@ async def _revise(owner: str, event_id: str, updates: dict, still_open) -> str:
 
 
 @kernel_door.scoped
-async def _delete(owner: str, event_id: str, still_open) -> str:
+async def _take_off(owner: str, event_id: str, still_open) -> str:
     out = await _tool("calendar_delete_event", {"event_id": event_id, "_user_id": owner}, still_open)
     if out.get("late"):
         return "late"
@@ -308,7 +308,7 @@ def _parse(text: str, fields: dict):
 
 
 ADAPTER = core.register(core.Adapter(
-    kind=KIND, enabled=enabled, save=_save, fetch=_fetch, revise=_revise, delete=_delete, erase=_erase, parse=_parse,
+    kind=KIND, enabled=enabled, save=_save, fetch=_fetch, revise=_revise, take_off=_take_off, erase=_erase, parse=_parse,
     touch_fields=TOUCH_FIELDS, removed_line=REMOVED_LINE))
 
 

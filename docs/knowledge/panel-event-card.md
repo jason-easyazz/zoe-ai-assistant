@@ -85,8 +85,8 @@ signed in as someone else never counts. Reading the card follows the same rule.
 
 `panel_item_card` owns the lifecycle for any item type and names none; an item type is one `Adapter`: `save` (owner, request
 -> the ids its own receipts name, the line, the guessed fields), `fetch` (by id, the fields the card shows), `revise` and
-`delete` (by id, checking the card is still open right before the SQL), `erase` (a hard erase by id), `parse` (a spoken
-revision), `touch_fields`. The event adapter is `panel_event_card.ADAPTER`; a contact type would be the next.
+`take_off` (the type's own delete; by id, checking the card is still open right before the SQL), `erase` (a hard erase by
+id), `parse` (a spoken revision), `touch_fields`. The event adapter is `panel_event_card.ADAPTER`; a contact type would be the next.
 
 ## Known limits
 

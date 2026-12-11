@@ -98,7 +98,7 @@ def card_world(scene, monkeypatch):  # noqa: F811
 
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
     monkeypatch.setattr(pec, "_row_exists", _exists)
-    for k, fn in (("fetch", _fetch), ("revise", _revise), ("delete", _delete), ("erase", _erase)):
+    for k, fn in (("fetch", _fetch), ("revise", _revise), ("take_off", _delete), ("erase", _erase)):
         monkeypatch.setattr(pec.ADAPTER, k, fn)
     yield types.SimpleNamespace(forms=forms, sent=sent, made=made, rows=rows, erased=erased)
     core._reset_for_tests()
