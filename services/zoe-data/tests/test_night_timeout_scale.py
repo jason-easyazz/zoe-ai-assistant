@@ -209,7 +209,9 @@ JOB_CLIENTS = {
     "omi_day_review": [MS + "zoe-omi-day-review.py", ZD + "omi_day_review.py"],
 }
 #: the wrappers a timeout may come from; each is itself pinned to ``digest_pack.scaled_timeout`` below
-HELPERS = ("scaled_timeout(", "_llm_timeout(", "_pass_timeout(", ".timeout_for(", "call_timeout_s(")
+HELPERS = ("scaled_timeout(", "night_timeout(", "_llm_timeout(", "_pass_timeout(", ".timeout_for(", "call_timeout_s(")
+#: where a model client's headers may come from (they carry X-Zoe-Timeout-S when the scale is on)
+HEADER_HELPERS = ("timeout_headers(", "night_timeout(")
 #: (file, enclosing function): HTTP calls that are not a model completion, with why
 NOT_A_MODEL_CALL = {
     (ZD + "night_mind.py", "probe_model"): "an 8 s liveness probe before the pass",
@@ -252,18 +254,20 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         f = call.func
         return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
 
-    def ok(expr, fn, depth=0) -> bool:
+    def ok(expr, fn, depth=0, helpers=HELPERS) -> bool:
         if depth > 4 or expr is None:
             return False
         seg = ast.get_source_segment(src, expr) or ""
-        if any(h in seg for h in HELPERS):
+        if any(h in seg for h in helpers):
             return True
         if isinstance(expr, ast.Call) and name_of(expr) == "Timeout" and expr.args:
-            return ok(expr.args[0], fn, depth + 1)
+            return ok(expr.args[0], fn, depth + 1, helpers)
         if isinstance(expr, ast.Name) and fn is not None:
-            assigned = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == expr.id for t in n.targets)]
+            def binds(t) -> bool:
+                return getattr(t, "id", "") == expr.id or (isinstance(t, ast.Tuple) and any(getattr(e, "id", "") == expr.id for e in t.elts))
+            assigned = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign) and any(binds(t) for t in n.targets)]
             if assigned:
-                return all(ok(v, fn, depth + 1) for v in assigned)
+                return all(ok(v, fn, depth + 1, helpers) for v in assigned)
             params = [a.arg for a in fn.args.args + fn.args.kwonlyargs]
             if expr.id in params:
                 idx = fn.args.args.index(next(a for a in fn.args.args if a.arg == expr.id)) if expr.id in [a.arg for a in fn.args.args] else None
@@ -277,8 +281,8 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
                 for c in calls:
                     kw = [k.value for k in c.keywords if k.arg == expr.id]
                     args += kw or ([c.args[idx]] if idx is not None and idx < len(c.args) else [])
-                return bool(args) and all(ok(a, enclosing(a), depth + 1) for a in args)
-            return ok(expr, enclosing(fn), depth + 1)          # a free variable of a closure: the enclosing function's binding
+                return bool(args) and all(ok(a, enclosing(a), depth + 1, helpers) for a in args)
+            return ok(expr, enclosing(fn), depth + 1, helpers)          # a free variable of a closure: the enclosing function's binding
         return False
 
     bad = []
@@ -295,9 +299,11 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         else:
             continue
         fn = enclosing(node)
-        if ok(tmo, fn) or (rel, getattr(fn, "name", "")) in NOT_A_MODEL_CALL:
+        if (rel, getattr(fn, "name", "")) in NOT_A_MODEL_CALL:
             continue
-        bad.append((getattr(fn, "name", "<module>"), node.lineno))
+        hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
+        if not ok(tmo, fn) or (n in ("AsyncClient", "Client") and not ok(hdr, fn, helpers=HEADER_HELPERS)):
+            bad.append((getattr(fn, "name", "<module>"), node.lineno))
     return bad
 
 
@@ -320,8 +326,12 @@ def test_the_scan_says_red():
     assert unscaled_timeouts("import httpx\nasync def f():\n    async with httpx.AsyncClient(timeout=45.0) as c:\n        pass\n")
     assert unscaled_timeouts("import httpx\ndef f(m):\n    t = 20.0 + m / 6.5\n    return httpx.Timeout(t, connect=8.0)\n")
     assert unscaled_timeouts("import httpx\ndef mk(s):\n    async def call():\n        async with httpx.AsyncClient(timeout=httpx.Timeout(s)) as c:\n            pass\n    return call\n")
-    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(45.0)) as c:\n        pass\n")
-    assert not unscaled_timeouts("import httpx\nasync def g(t):\n    async with httpx.AsyncClient(timeout=t) as c:\n        pass\nasync def h():\n    await g(_llm_timeout(9.0))\n")
+    assert unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(45.0)) as c:\n        pass\n"), \
+        "a scaled client without the X-Zoe-Timeout-S headers is red"
+    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    t, h = digest_pack.night_timeout(45.0)\n"
+                                 "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n")
+    assert not unscaled_timeouts("import httpx\nasync def g(t):\n    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"
+                                 "        pass\nasync def h():\n    await g(_llm_timeout(9.0))\n")
 
 
 def test_every_wrapper_routes_to_the_one_helper():
@@ -333,24 +343,103 @@ def test_every_wrapper_routes_to_the_one_helper():
     assert "_llm_timeout(" in inspect.getsource(md._pass_timeout)
 
 
-# ── a REAL caller against a slow upstream: what the 26b proxy's published scale does and does not cover ─────────────────
+# ── X-Zoe-Timeout-S: every night caller tells the proxy its own base ──────────────────────────────────────────────────
+
+def test_helper_returns_the_wait_and_the_header(monkeypatch):
+    assert digest_pack.night_timeout(90.0) == (90.0, {})
+    assert digest_pack.timeout_headers(90.0) == {}
+    monkeypatch.setenv(ENV, "2.4")
+    wait, hdr = digest_pack.night_timeout(90.0)
+    assert math.isclose(wait, 216.0) and hdr == {"X-Zoe-Timeout-S": "90"}
+    assert digest_pack.timeout_headers(digest_pack.scaled_timeout(221.7, ndigits=1)) == {"X-Zoe-Timeout-S": "221.7"}
+
+
+class _Hdrs(_Capture):
+    """Records (timeout, headers) per client."""
+
+    def __init__(self, *a, timeout=None, headers=None, **k):
+        _Capture.seen.append((timeout, dict(headers or {})))
+
+
+def _callers():
+    """Drive each night caller once (the job's real client code; the reply is fixed). Returns [(name, wait, headers)]."""
+    import conversation_notes
+
+    _Capture.seen = []
+    out = []
+    names = []
+
+    async def drive():
+        cfg = nm.Config(url="http://127.0.0.1:9", decode_tok_s=3.6, prefill_tok_s=136.0)
+        dcfg = odr.Config(url="http://127.0.0.1:9", decode_tok_s=3.6, prefill_tok_s=136.0)
+        msgs = [{"role": "user", "content": "x"}]
+        struggle = _load("zoe_struggle_cli_hdr", "scripts/maintenance/zoe-struggle-proposals.py")
+        review = _load("zoe_self_review_cli_hdr", "scripts/maintenance/zoe-self-review.py")
+        steps = [
+            ("contradiction", lambda: md._is_contradiction("User likes tea.", "User dislikes tea.")),
+            ("concept_tags", lambda: md._extract_concept_tags("User likes tea.")),
+            ("facts", lambda: md._facts_call("synthetic day", md._llm_timeout(45.0))),
+            ("emotional", lambda: md._emotional_call("synthetic day", md._llm_timeout(30.0))),
+            ("notes", lambda: conversation_notes._complete(msgs)),
+            ("portrait", lambda: user_portrait._call_llm_for_portrait("synthetic prompt")),
+            ("clean_read", lambda: orc.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops")),
+            ("struggle", lambda: struggle.make_llm("http://127.0.0.1:9/v1", "m", 6.5, 180.0)(msgs, 160)),
+            ("self_review", lambda: review.make_llm("http://127.0.0.1:9/v1", "m", 6.5, 180.0)(msgs, 160)),
+            ("night_mind", lambda: nm._complete(msgs, 64, cfg, {})),
+            ("day_review", lambda: odr._complete(msgs, dcfg, {})),
+        ]
+        for name, call in steps:
+            names.append(name)
+            try:
+                await call()
+            except Exception:  # noqa: BLE001 - the fixed reply fits no parser; only the client each caller built matters here
+                pass
+    asyncio.run(drive())
+    return names
+
+
+def _drive_with(monkeypatch, cls):
+    monkeypatch.setattr(httpx, "AsyncClient", cls)
+    for mod in (md, user_portrait):
+        monkeypatch.setattr(mod.httpx, "AsyncClient", cls)
+    return _callers()
+
+
+def test_header_absent_at_default_and_present_with_the_base_when_scaled(monkeypatch):
+    _drive_with(monkeypatch, _Hdrs)
+    assert _Capture.seen and all(h == {} for _t, h in _Capture.seen), _Capture.seen
+    plain = [_seconds(t) for t, _h in _Capture.seen]
+    monkeypatch.setenv(ENV, "2.4")
+    _drive_with(monkeypatch, _Hdrs)
+    scaled = _Capture.seen
+    assert len(scaled) == len(plain) >= 11
+    for base, (t, h) in zip(plain, scaled):
+        assert h == {"X-Zoe-Timeout-S": f"{base:.3f}".rstrip("0").rstrip(".")}, (base, h)
+        assert math.isclose(_seconds(t), base * 2.4, abs_tol=0.051)
+
+
+# ── a REAL caller through the REAL proxy against a slow upstream ───────────────────────────────────────────────────────
 #
-# The proxy (scripts/night/night_llm_proxy.py) turns ONE job call into a thinking call (its own work plus ``think_room`` tokens at the
-# profile's decode floor) and, when that fails, ONE thinking-off retry (the job's own work again). A caller whose own base timeout B
-# was sized for its own work must therefore wait up to 2 B + think_room / floor. Its timeout is B x scale. The published scale assumes a
-# 600 s base: (upstream timeout + 600) / 600, so it covers a caller only when B x scale >= 2 B + room / floor, i.e. B >= room / floor /
-# (scale - 2). With 26b-tuned (816 tokens at 4 tok/s = 204 s, scale 2.4) that is B >= 510 s: no night caller qualifies (the largest is
-# the night mind's measured-rate budget, ~220 s; the clean read is 90 s; the digest's calls are 10-45 s).
-# The test runs the clean read's real client (``omi_repass_clean.llm_from_url``) against a loopback server that answers after
-# 0.8 B + think + 0.8 B, with B and the think time shrunk by the same factor (the condition is scale-free).
+# Through ``night_llm_proxy`` (26b-tuned) ONE job call is a thinking call and, on a bad reply, one thinking-off retry. The caller waits
+# W = B x s. The guarantee wanted: the proxy ANSWERS (a reply or its own error) before W, for the caller's OWN base B. With the header
+# (``X-Zoe-Timeout-S``, #2919 ``call_timeouts``) the proxy holds the thinking call to B x (s - 1) - min(5, 0.02 B) and the retry to B;
+# without it (main today) it assumes a 600 s base: a short caller then gives up while the proxy is still waiting on the model.
+# Shrunk time: B = 1 s (the condition is scale-free in B).
+
+B_TEST = 1.0
+
 
 def _proxy():
     return _load("night_llm_proxy_for_scale", "scripts/night/night_llm_proxy.py")
 
 
-def _think_s(px) -> float:
-    prof = px.PROFILES["26b-tuned"]
-    return px.think_room(prof) / float(prof["decode_tps_floor"])
+def _header_aware(px) -> bool:
+    return hasattr(px, "call_timeouts") and hasattr(px, "CALLER_TIMEOUT_HEADER")
+
+
+def _emulated_call_timeouts(scale: float, base: float) -> "tuple[float, float]":
+    """#2919's ``call_timeouts`` with a caller base (copied from feature/night-profiles 7c7d8ec94; used until it is on main)."""
+    return base * (scale - 1) - min(5.0, 0.02 * base), base
 
 
 @pytest.fixture
@@ -366,60 +455,103 @@ def loopback():
             pytest.skip(f"loopback unavailable ({exc}): no-network sandbox")
 
 
-BASE_REAL_S = 90.0          # the clean read's own base timeout (llm_from_url's default)
-BASE_TEST_S = 0.5           # the same base, shrunk for the test
+def _through_proxy(monkeypatch, think_s: float, retry_s: float) -> str:
+    """The clean read's real client -> the real proxy (26b-tuned) -> a fake llama-server that answers the thinking call after
+    ``think_s`` with an empty reply (a retry trigger) and the thinking-off retry after ``retry_s``. 'ok', 'proxy_error' or 'gave_up'."""
+    import http.server
+    import json as _json
+    import threading
+    import time as _time
 
+    class Up(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
 
-def _run_slow(delay_s: float, timeout_s: float) -> str:
-    async def main() -> str:
-        async def handle(reader, writer):
-            await reader.readuntil(b"\r\n\r\n")
-            await asyncio.sleep(delay_s)
-            body = b'{"choices":[{"message":{"content":"ok"}}]}'
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        def do_POST(self):  # noqa: N802
+            body = _json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking") is True
+            _time.sleep(think_s if thinking else retry_s)
+            msg = {"content": "", "reasoning_content": "hmm"} if thinking else {"content": "ok"}
+            out = _json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}]}).encode()
             try:
-                await writer.drain()
-                writer.close()
-            except Exception:  # noqa: BLE001 - the caller already gave up
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            except OSError:
                 pass
-        server = await asyncio.start_server(handle, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Up)
+    up.daemon_threads = True
+    threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    px_mod = _proxy()
+    monkeypatch.setenv(ENV, str(px_mod.timeout_scale(px_mod.PROFILES["26b-tuned"])))
+    try:
+        with px_mod.NightLLMProxy(f"http://127.0.0.1:{up.server_address[1]}", "26b-tuned") as px:
+            try:
+                return asyncio.run(orc.llm_from_url(px.url, timeout_s=B_TEST)("we went to the shops")) or "empty"
+            except httpx.TimeoutException:
+                return "gave_up"
+            except httpx.HTTPStatusError:
+                return "proxy_error"
+    finally:
+        up.shutdown()
+
+
+def test_unscaled_caller_gives_up_at_its_base(loopback, monkeypatch):
+    px = _proxy()
+    monkeypatch.setattr(px, "timeout_scale", lambda _p: 1.0)
+
+    async def call():
+        import http.server
+        import threading
+        import time as _time
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_POST(self):  # noqa: N802
+                _time.sleep(B_TEST * 3)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         try:
-            return await orc.llm_from_url(f"http://127.0.0.1:{port}/v1", timeout_s=timeout_s)("we went to the shops")
+            await orc.llm_from_url(f"http://127.0.0.1:{srv.server_address[1]}/v1", timeout_s=B_TEST)("x")
+            return "ok"
         except httpx.TimeoutException:
             return "gave_up"
         finally:
-            server.close()
-    return asyncio.run(main())
+            srv.shutdown()
+    assert asyncio.run(call()) == "gave_up"
 
 
-def _slow_delay(px) -> float:
-    think = _think_s(px) * BASE_TEST_S / BASE_REAL_S
-    return 0.8 * BASE_TEST_S + think + 0.8 * BASE_TEST_S
-
-
-def test_unscaled_caller_gives_up_at_its_base(loopback):
-    assert _run_slow(_slow_delay(_proxy()), BASE_TEST_S) == "gave_up"
-
-
-def test_a_scale_covering_this_base_outlasts_first_attempt_and_retry(loopback, monkeypatch):
+def test_first_attempt_plus_retry_inside_the_callers_wait(loopback, monkeypatch):
+    """The worst case the header lets the proxy spend: a bad thinking reply just inside the thinking cap, then the retry near the base."""
     px = _proxy()
-    need = math.ceil((2.0 + _think_s(px) / BASE_REAL_S) * 10) / 10      # what the window must hand a caller with this base
-    monkeypatch.setenv(ENV, str(need))
-    assert _run_slow(_slow_delay(px), BASE_TEST_S) == "ok"
+    first, _retry = _emulated_call_timeouts(px.timeout_scale(px.PROFILES["26b-tuned"]), B_TEST)
+    assert _through_proxy(monkeypatch, think_s=0.9 * first, retry_s=0.8 * B_TEST) == "ok"
 
 
-@pytest.mark.xfail(strict=True, reason="night_llm_proxy.timeout_scale assumes a 600 s job base; a 90 s caller needs ~4.3, it publishes 2.4 "
-                                       "(docs/knowledge/night-window.md section 23). Strict: goes red once the proxy publishes a covering scale.")
-def test_the_proxy_published_scale_covers_a_real_caller(loopback, monkeypatch):
+def test_a_slow_thinking_call_is_cut_before_the_caller_gives_up(loopback, monkeypatch):
+    """A thinking call that would run far past the caller's wait: a header-aware proxy answers (its own error) inside W; main's proxy,
+    which assumes a 600 s base, keeps waiting and the caller gives up. xfail (strict) until the header semantics are on main."""
+    if not _header_aware(_proxy()):
+        pytest.xfail("night_llm_proxy on this tree has no X-Zoe-Timeout-S semantics (#2919): it assumes a 600 s caller base")
+    assert _through_proxy(monkeypatch, think_s=6 * B_TEST, retry_s=0.1) in ("ok", "proxy_error")
+
+
+@pytest.mark.parametrize("base", [10.0, 15.0, 20.0, 45.0, 90.0, 220.0, 600.0])
+def test_the_header_arithmetic_covers_every_night_base(base):
+    """With the header, first + retry <= W for every night caller's base (emulated from #2919 until it is on main); without it, the
+    published scale covers only bases >= 510 s."""
     px = _proxy()
-    monkeypatch.setenv(ENV, str(px.timeout_scale(px.PROFILES["26b-tuned"])))
-    assert _run_slow(_slow_delay(px), BASE_TEST_S) == "ok"
-
-
-def test_the_published_scale_arithmetic():
-    """The gap, stated as numbers: the smallest base the published scale covers, against the night callers' bases."""
-    px = _proxy()
-    scale = px.timeout_scale(px.PROFILES["26b-tuned"])
-    covered_from = _think_s(px) / (scale - 2.0)
-    assert scale == 2.4 and math.isclose(_think_s(px), 204.0) and math.isclose(covered_from, 510.0)
+    prof = px.PROFILES["26b-tuned"]
+    s = px.timeout_scale(prof)
+    calc = px.call_timeouts if _header_aware(px) else (lambda _p, b: _emulated_call_timeouts(s, b))
+    first, retry = calc(prof, base)
+    assert first > 0 and first + retry < base * s
+    think = px.think_room(prof) / float(prof["decode_tps_floor"])
+    assert (base * s >= 2 * base + think) == (base >= think / (s - 2))       # the header-less cover: B >= 510 s

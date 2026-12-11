@@ -422,7 +422,8 @@ async def _complete(messages: list, max_tokens: int, cfg: Config, usage: "dict[s
     timeout = cfg.timeout_for(prompt_est, max_tokens)
     t_call = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0)) as client:
+        import digest_pack
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0), headers=digest_pack.timeout_headers(timeout)) as client:
             resp = await client.post(f"{cfg.url}/v1/chat/completions", json=payload)
         resp.raise_for_status()
         body = resp.json()

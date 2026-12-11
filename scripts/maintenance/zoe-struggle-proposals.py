@@ -58,7 +58,7 @@ def make_llm(base_url: str, model: str, decode_tok_s: float, prefill_tok_s: floa
         timeout = digest_pack.scaled_timeout(20.0 + max_tokens / max(0.5, decode_tok_s) * 1.5 + prompt_tokens / max(20.0, prefill_tok_s))
         payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.1, "stream": False}
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0), headers=digest_pack.timeout_headers(timeout)) as client:
                 resp = await client.post(f"{base}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
                 return str(resp.json()["choices"][0]["message"]["content"] or "")

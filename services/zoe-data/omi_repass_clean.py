@@ -280,7 +280,8 @@ def llm_from_url(url: str, model: str = "", *, timeout_s: float = 90.0) -> Calla
 
     async def call(text: str) -> Optional[str]:
         # times the night window's ONE timeout scale (ZOE_DIGEST_LLM_TIMEOUT_SCALE; 1.0 = unchanged), read per call
-        async with httpx.AsyncClient(timeout=httpx.Timeout(digest_pack.scaled_timeout(timeout_s), connect=8.0)) as client:
+        wait, headers = digest_pack.night_timeout(timeout_s)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(wait, connect=8.0), headers=headers) as client:
             resp = await client.post(url.rstrip("/") + "/chat/completions" if url.rstrip("/").endswith("/v1") else url.rstrip("/") + "/v1/chat/completions",
                                      json=request(text, model))
             resp.raise_for_status()
