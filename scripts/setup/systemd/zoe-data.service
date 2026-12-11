@@ -25,7 +25,7 @@ Environment=GEMMA_SERVER_URL=http://127.0.0.1:11434/v1
 Environment=JETSON_AGENT_MODE=true
 Environment=MEMPALACE_DATA_DIR=%h/.mempalace
 
-# Jetson/CUDA library paths -- adjust for your platform (see HARDWARE_COMPATIBILITY.md).
+# Jetson/CUDA library paths -- adjust for your platform (see docs/guides/HARDWARE_COMPATIBILITY.md).
 Environment=LD_LIBRARY_PATH=%h/.local/lib:/usr/local/cuda-12.6/lib64:/usr/lib/aarch64-linux-gnu
 
 # ── Keep the in-process STT working set out of swap ──────────────────────────
