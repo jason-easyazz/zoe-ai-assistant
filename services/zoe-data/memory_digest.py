@@ -2840,8 +2840,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
                     "max_tokens": 60,
                     "temperature": 0.1,
                 },
-                timeout=_llm_timeout(10.0),
-            )
+            )                       # the client's timeout (the same _llm_timeout(10.0)) and its X-Zoe-Timeout-S headers apply
         text = resp.json()["choices"][0]["message"]["content"].strip()
         start = text.find("[")
         end = text.rfind("]") + 1
