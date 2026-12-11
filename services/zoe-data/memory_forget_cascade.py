@@ -386,6 +386,9 @@ CARD_ERASE_FILE = __import__("pathlib").Path(__file__).resolve().parent / "data"
 _CARD_FILE_PRESENT = CARD_ERASE_FILE.exists()
 
 
+_CARD_FILE_LOCK = __import__("threading").Lock()      # every read-modify-write of the file runs whole, in ONE worker, under it
+
+
 def _card_file_load() -> dict:
     try:
         d = json.loads(CARD_ERASE_FILE.read_text("utf-8"))
@@ -395,23 +398,53 @@ def _card_file_load() -> dict:
 
 
 def _card_file_save(d: dict) -> None:
-    CARD_ERASE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CARD_ERASE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d), "utf-8")
-    tmp.replace(CARD_ERASE_FILE)
+    """Durable replace: a unique temp file in the same directory, fsynced, ``os.replace``d, then the directory fsynced."""
+    import os
+    import tempfile
+
+    folder = CARD_ERASE_FILE.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".card_erases.", dir=str(folder))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(d))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CARD_ERASE_FILE)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dfd = os.open(str(folder), os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _card_file_update(change) -> dict:
+    """Read, ``change`` (in place) and write the file as ONE step under ``_CARD_FILE_LOCK``: two failed erases, or a retry and a
+    new marker, never overwrite each other. Runs in a worker thread (``asyncio.to_thread``)."""
+    import secrets
+
+    global _CARD_FILE_PRESENT
+    with _CARD_FILE_LOCK:
+        d = _card_file_load() or {"salt": secrets.token_hex(16), "marks": []}
+        change(d)
+        _card_file_save(d)
+        _CARD_FILE_PRESENT = True
+        return d
 
 
 def _card_file_add(user_id: str, event_id: str) -> None:
-    global _CARD_FILE_PRESENT
-    import secrets
+    def add(d: dict) -> None:
+        mark = {"user_id": str(user_id), "h": _card_hash(d["salt"], str(user_id), str(event_id))}
+        if mark not in d["marks"]:
+            d["marks"].append(mark)
 
-    _CARD_FILE_PRESENT = True
-
-    d = _card_file_load() or {"salt": secrets.token_hex(16), "marks": []}
-    mark = {"user_id": str(user_id), "h": _card_hash(d["salt"], str(user_id), str(event_id))}
-    if mark not in d["marks"]:
-        d["marks"].append(mark)
-    _card_file_save(d)
+    _card_file_update(add)
 
 
 def _card_hash(salt: str, user_id: str, event_id: str) -> str:
@@ -468,10 +501,15 @@ async def retry_card_erases(user_id: str, *, ledger: bool = True) -> int:
             await memory_forgotten.clear_pending(user_id, [CARD_ERASE_PREFIX + e for e in done_ledger]
                                                  + ([CARD_ERASE_ANY] if left == 0 else []))
         if mine:
+            seen = {m["h"] for m in mine}                                         # only the marks THIS pass looked at
             gone = {_card_hash(d["salt"], str(user_id), e) for e in done_file}
             keep_h = {_card_hash(d["salt"], str(user_id), i) for i in ids}      # a marker whose row is gone has nothing left
-            d["marks"] = [m for m in d["marks"] if m.get("user_id") != str(user_id) or (m["h"] in keep_h and m["h"] not in gone)]
-            await asyncio.to_thread(_card_file_save, d)
+
+            def prune(cur: dict) -> None:      # re-read under the lock: a marker added meanwhile is kept
+                cur["marks"] = [m for m in cur["marks"] if m.get("user_id") != str(user_id) or m["h"] not in seen
+                                or (m["h"] in keep_h and m["h"] not in gone)]
+
+            await asyncio.to_thread(_card_file_update, prune)
         if pending:
             logger.info("FORGET_CASCADE_RETRY user=%s card_erases=%d done=%d", user_id, len(pending), len(done_ledger) + len(done_file))
         return len(done_ledger) + len(done_file)

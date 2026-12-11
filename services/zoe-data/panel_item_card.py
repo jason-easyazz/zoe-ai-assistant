@@ -43,6 +43,7 @@ CAP_S = 60.0            # safety cap: never revisable this long after the card's
 ACTION = "panel_item_card"      # the one push type: {op: open | changed | removed | close, card_id, kind[, fields]}
 ERASE_RETRY_DELAY_S = 0.25      # one retry of a failed erase after this pause (a pool blip); tests set 0
 ERASE_FAILURES = 0              # items a forget overtook that could NOT be erased (after the retry): counted, logged at ERROR
+SAVE_WAIT_S = 15.0              # a forget waits at most this long for a save in flight before it FAILS (says nothing is done)
 WRITE_TIMEOUT_S = 10.0          # a revision / removal holds the card's lock at most this long (the forget's erase waits for it)
 
 NOT_YOURS_LINE = "I can't change that for you. Only the person who added it can."
@@ -106,10 +107,13 @@ class Card:
     forgot: bool = False                # a forget landed while it was open: its item is owed a hard erase
     settled: Optional[bool] = None      # that erase: True = gone or durably left to the retry, False = neither
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)      # held across every write; a forget's erase waits for it
+    saving: Optional[asyncio.Future] = None   # a PLACEHOLDER while its save runs: resolves to the ids the save wrote. Never
+                                              # shown, fetched or revisable; a forget waits for it (bounded) before it erases
+    outcome: Optional[asyncio.Future] = None  # what ``add`` answered: a retried turn with the same key gets the same answer
 
 
 _CARDS: dict[str, Card] = {}
-_BY_TURN: dict[str, str] = {}
+_BY_TURN: dict[str, "Card"] = {}      # turn key -> the card its first call opened (kept until the cap, even once erased)
 _FORGOTTEN: dict[str, float] = {}
 _TASKS: set = set()
 
@@ -137,15 +141,15 @@ def _sweep(now: float) -> None:
     for cid, c in list(_CARDS.items()):
         if now - c.last_at > CAP_S:      # a closed card is kept until then, so a late revision is answered truthfully
             _CARDS.pop(cid, None)
-    for k, cid in list(_BY_TURN.items()):
-        if cid not in _CARDS:
+    for k, c in list(_BY_TURN.items()):
+        if now - c.last_at > CAP_S:
             _BY_TURN.pop(k, None)
 
 
 def _open(card: Optional[Card], now: Optional[float] = None) -> bool:
     """Still revisable: not closed, inside the cap, and (no voice session) inside its window. Checked right before a write."""
     now = time.monotonic() if now is None else now
-    if card is None or card.closed or now - card.last_at > CAP_S:
+    if card is None or card.closed or card.saving is not None or now - card.last_at > CAP_S:
         return False
     return card.deadline is None or now <= card.deadline
 
@@ -261,24 +265,34 @@ def forget_member(user_id: Optional[str]) -> int:
         if c.owner != uid:
             continue
         n += 1
-        if _open(c) or c.forgot:
+        c.line = ""      # its words leave process memory now
+        if c.saving is not None:
+            c.forgot, c.closed = True, True      # its save is still running: the erase waits for what it writes
+        elif _open(c) or c.forgot:
             c.forgot, c.closed = True, True
             _spawn(_push(c, "close"))      # the screen only; the page also re-checks by id
         else:
             _CARDS.pop(c.id, None)
-    for k, cid in list(_BY_TURN.items()):
-        if cid not in _CARDS or _CARDS[cid].forgot:
-            _BY_TURN.pop(k, None)
     return n
 
 
 async def _settle(card: Card) -> bool:
-    """The forgotten card's erase, once: after any write in flight (the card's lock), the item is hard-erased (twice at most) or
-    durably left to the forget retry. True only then."""
+    """The forgotten card's erase, once: after any write in flight (the card's lock) and, for a card whose save is still running,
+    after that save (``SAVE_WAIT_S`` at most), every row it wrote is hard-erased (twice at most) or durably left to the forget
+    retry. True only then. A save still running after the bound: False (the forget fails and says so; when the save does end,
+    ``add`` sees the forget and erases what it wrote itself)."""
     async with card.lock:
         if card.settled is None:
             ad = adapter(card.kind)
-            card.settled = ad is not None and await _erase(ad, card.owner, [card.item_id]) == 0
+            if card.saving is not None:
+                try:
+                    ids = await asyncio.wait_for(asyncio.shield(card.saving), SAVE_WAIT_S)
+                except asyncio.TimeoutError:
+                    logger.error("item card: a forget waited %.0f s for a save in flight; the forget is NOT done", SAVE_WAIT_S)
+                    return False
+            else:
+                ids = [card.item_id]
+            card.settled = ad is not None and await _erase(ad, card.owner, list(ids)) == 0
         if card.settled:
             _CARDS.pop(card.id, None)
         return bool(card.settled)
@@ -314,29 +328,56 @@ class Added:
 
 
 async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: str = "", listening: bool) -> Added:
-    """Save the item NOW for ``owner`` and open its card on ``panel_id``. A retried turn (same ``turn_key``) returns the card it
-    already opened, never a second save."""
+    """Save the item NOW for ``owner`` and open its card on ``panel_id``. The card is registered as a PLACEHOLDER (with the turn
+    key) before the save is awaited, so a forget landing during the save waits for it and erases what it wrote, and a retried
+    turn (same ``turn_key``, even while the first save runs) never saves twice: it gets the first call's answer."""
     ad = adapter(kind)
     owner = str(owner or "").strip()
     _sweep(time.monotonic())
-    if turn_key and turn_key in _BY_TURN and get(_BY_TURN[turn_key]) is not None:
-        c = get(_BY_TURN[turn_key])
-        return Added(line=c.line, card_id=c.id)
+    if turn_key and turn_key in _BY_TURN:
+        first = _BY_TURN[turn_key]
+        out = await asyncio.shield(first.outcome)      # the first call's answer, never a second save
+        if first.forgot:      # ... unless a forget overtook it since: then none of its words
+            return Added(line=FORGOTTEN_LINE if first.settled else ERASE_FAILED_LINE, forgotten=bool(first.settled),
+                         erase_failed=not first.settled)
+        return out
+    loop = asyncio.get_running_loop()
+    card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=str(panel_id), owner=owner, item_id="", guessed=[],
+                listening=listening, line="", last_at=time.monotonic(), saving=loop.create_future(), outcome=loop.create_future())
+    _CARDS[card.id] = card
+    if turn_key:
+        _BY_TURN[turn_key] = card
+    try:
+        out = await _add(ad, card, owner, request)
+    except BaseException:
+        if not card.saving.done():
+            card.saving.set_result([])
+        card.closed = True
+        _CARDS.pop(card.id, None)
+        card.outcome.set_result(Added(line="I couldn't add that just now, so nothing was saved."))
+        raise
+    card.outcome.set_result(out)
+    return out
+
+
+async def _add(ad: Adapter, card: Card, owner: str, request: dict) -> Added:
     mark = erase_mark(owner, owner)
     saved = await ad.save(owner, request)
-    if erased_after(mark):      # a forget landed while the save was awaited: what it wrote is erased by id, nothing is said
-        lost = await _erase(ad, owner, list(saved.ids))
-        return Added(line=ERASE_FAILED_LINE if lost else FORGOTTEN_LINE, forgotten=not lost, erase_failed=bool(lost))
-    if len(saved.ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
+    ids = list(saved.ids)
+    card.saving.set_result(ids)      # a forget waiting on this save goes on with exactly what it wrote
+    card.line = saved.line
+    if erased_after(mark) or card.forgot:      # a forget landed during the save: what it wrote is erased by id, nothing is said
+        card.forgot, card.closed = True, True
+        ok = await _settle(card)
+        return Added(line=FORGOTTEN_LINE if ok else ERASE_FAILED_LINE, forgotten=ok, erase_failed=not ok)
+    if len(ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
+        card.closed = True
+        _CARDS.pop(card.id, None)
         return Added(line=saved.line)
-    now = time.monotonic()
-    card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=str(panel_id), owner=owner, item_id=str(saved.ids[0]),
-                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=now)
-    _CARDS[card.id] = card      # registered before the push: a forget landing during it erases and closes this card
-    if turn_key:
-        _BY_TURN[turn_key] = card.id
+    card.item_id, card.guessed, card.last_at = str(ids[0]), list(saved.guessed), time.monotonic()
+    card.saving = None      # now a real card: shown, fetched and revisable
     await _push(card, "open")
-    logger.info("item card opened: kind=%s listening=%s guessed=%s", kind, listening, sorted(card.guessed))
+    logger.info("item card opened: kind=%s listening=%s guessed=%s", card.kind, card.listening, sorted(card.guessed))
     return Added(line=saved.line, card_id=card.id)
 
 

@@ -68,6 +68,13 @@ signed in as someone else never counts. Reading the card follows the same rule.
   one label in its own ledger read and no disk access (the file is looked at once, when `memory_forget_cascade` is
   imported, and remembered when this process writes it), so a marker left while the card was on is still retried after it
   is turned off. The file is read and written off the event loop.
+- The card is registered as a placeholder, with its turn key, BEFORE the save is awaited (never shown, fetched or
+  revisable): a forget landing during the save waits for it (`SAVE_WAIT_S`, 15 s) and erases what it wrote; a save that
+  outlasts the wait fails the forget (it cannot know what to erase yet), and when the save ends `add` sees the forget and
+  erases it itself. A retried turn with the same key, even while the first save runs, gets the first call's answer.
+- The pending-marker file is read, changed and written as one step under a lock, in a worker thread, through a unique
+  temp file that is fsynced and `os.replace`d, then the directory fsynced: two failed erases, or a retry and a new marker,
+  never lose one.
 - Nothing writes after an erase: every revision and removal holds the card's lock across its tool call (at most
   `WRITE_TIMEOUT_S`, 10 s), and the forget's erase and `close` take the same lock first.
 - A forget landing while Zoe's line is made: the line is replaced, and "Okay, I've let that go." is said only once the erase

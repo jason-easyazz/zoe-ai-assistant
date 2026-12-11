@@ -861,3 +861,179 @@ def test_flag_off_the_forget_retry_touches_no_card_store(world, monkeypatch, tmp
 
     asyncio.run(scene())
     assert reads == ["events"] and threads and loop_thread[0] not in threads
+
+
+# ── round 17: a forget during the save, the turn key before the await, the marker file under a lock ────────────────────────
+def _forget_now(world, snaps):
+    """The forget, landing NOW: its sync half, then its awaited half as its own task; at the moment that task COMPLETES (the
+    forget reports done) the row is looked at."""
+    import forget_redact
+
+    forget_redact.clear_calendar_memo(world.ANN)
+    t = asyncio.ensure_future(forget_redact.settle_item_cards(world.ANN))
+    t.add_done_callback(lambda task: snaps.append((_row(world, "Zorbleton night"), task.exception())))
+    return t
+
+
+@pytest.mark.parametrize("where", ["before_the_write", "after_the_write", "row_check", "open_push"])
+def test_a_forget_at_any_await_in_add_leaves_no_row_when_it_reports_done(world, monkeypatch, where):
+    """Kill point at the forget's COMPLETION: at whichever await inside ``add`` the forget lands, when the forget returns the row
+    is gone. Red control: the card registered only after the save -> a forget during the save finds no card and reports done
+    while the row is still there."""
+    import intent_router
+
+    snaps: list = []
+    tasks: list = []
+    real_create = intent_router._execute_calendar_create_direct
+
+    async def _create(intent, user_id):
+        if where == "before_the_write":
+            tasks.append(_forget_now(world, snaps))
+            for _ in range(3):
+                await asyncio.sleep(0)
+        out = await real_create(intent, user_id)
+        if where == "after_the_write":
+            tasks.append(_forget_now(world, snaps))
+            for _ in range(3):
+                await asyncio.sleep(0)
+        return out
+
+    real_exists, real_push = pec._row_exists, core._push
+
+    async def _exists(event_id):
+        if where == "row_check":
+            tasks.append(_forget_now(world, snaps))
+            for _ in range(3):
+                await asyncio.sleep(0)
+        return await real_exists(event_id)
+
+    async def _push(card, op, **extra):
+        if where == "open_push" and op == "open":
+            tasks.append(_forget_now(world, snaps))
+            for _ in range(3):
+                await asyncio.sleep(0)
+        return await real_push(card, op, **extra)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+    monkeypatch.setattr(pec, "_row_exists", _exists)
+    monkeypatch.setattr(core, "_push", _push)
+
+    async def scene():
+        out = await core.add(pec.KIND, PANEL, world.ANN, _req(), listening=True)
+        await asyncio.gather(*tasks)
+        return out
+
+    asyncio.run(scene())
+    assert snaps and snaps[0][1] is None and snaps[0][0] is None, snaps
+
+
+def test_a_hung_save_fails_the_forget_and_its_row_is_still_erased_when_the_save_ends(world, monkeypatch):
+    """A save that outlasts ``SAVE_WAIT_S``: the forget FAILS (it never says done while it cannot know what was written); when
+    the save does end, ``add`` sees the forget and erases what it wrote."""
+    import forget_redact
+    import intent_router
+
+    monkeypatch.setattr(core, "SAVE_WAIT_S", 0.05)
+    real_create = intent_router._execute_calendar_create_direct
+    release = []
+
+    async def _create(intent, user_id):
+        gate = asyncio.Event()
+        release.append(gate)
+        await gate.wait()
+        return await real_create(intent, user_id)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+
+    async def scene():
+        add = asyncio.ensure_future(core.add(pec.KIND, PANEL, world.ANN, _req(), listening=True))
+        while not release:
+            await asyncio.sleep(0)
+        forget_redact.clear_calendar_memo(world.ANN)
+        with pytest.raises(RuntimeError):
+            await forget_redact.settle_item_cards(world.ANN)
+        release[0].set()
+        return await add
+
+    out = asyncio.run(scene())
+    assert out.forgotten and out.line == core.FORGOTTEN_LINE and _row(world, "Zorbleton night") is None
+
+
+def test_two_overlapping_adds_with_one_turn_key_save_once(world, monkeypatch):
+    """The key is recorded before the save is awaited. Red control: recorded after the save -> two rows."""
+    import intent_router
+
+    real_create = intent_router._execute_calendar_create_direct
+
+    async def _slow(intent, user_id):
+        for _ in range(5):
+            await asyncio.sleep(0)
+        return await real_create(intent, user_id)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _slow)
+
+    async def scene():
+        return await asyncio.gather(core.add(pec.KIND, PANEL, world.ANN, _req(), turn_key="t-1", listening=True),
+                                    core.add(pec.KIND, PANEL, world.ANN, _req(), turn_key="t-1", listening=True))
+
+    a, b = asyncio.run(scene())
+    n = world.con.execute("SELECT COUNT(*) FROM events WHERE title = 'Zorbleton night'").fetchone()[0]
+    assert n == 1 and a.card_id and a.card_id == b.card_id and a.line == b.line
+
+
+def test_the_placeholder_is_never_shown_fetched_or_revisable(world, monkeypatch):
+    import intent_router
+
+    seen: list = []
+    real_create = intent_router._execute_calendar_create_direct
+
+    async def _create(intent, user_id):
+        cid = next(iter(core._CARDS))
+        seen.append((await core.read(cid, world.ANN))[0])
+        seen.append((await core.revise(cid, world.ANN, {"time": "09:00"})).status)
+        seen.append(core._newest(PANEL, world.ANN))
+        return await real_create(intent, user_id)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+    _add(world)
+    assert seen == ["gone", "closed", None] and [a["payload"]["op"] for a in world.sent] == ["open"]
+
+
+def test_concurrent_failed_erases_and_a_racing_retry_lose_no_marker(world, monkeypatch, tmp_path):
+    """The file's read-modify-write runs whole under one lock, with a unique temp file. Two failed erases at once keep both
+    markers; a retry running while a new marker is written keeps the new one. Red control: the old unlocked load/save with one
+    temp name -> a marker is lost."""
+    import calendar_forget
+    import memory_forget_cascade as mfc
+    import memory_forgotten
+
+    monkeypatch.setattr(mfc, "CARD_ERASE_FILE", tmp_path / "pending" / "card_erases.json")
+    monkeypatch.setattr(memory_forgotten, "configured", lambda: False)
+
+    async def _no(user_id, labels, actor=""):
+        return False
+
+    monkeypatch.setattr(memory_forgotten, "mark_pending", _no)
+
+    async def both():
+        return await asyncio.gather(*(mfc.mark_card_erase_pending(world.ANN, f"ev-{i}") for i in range(8)))
+
+    assert all(asyncio.run(both()))
+    d = mfc._card_file_load()
+    assert len(d["marks"]) == 8 and not list(mfc.CARD_ERASE_FILE.parent.glob(".card_erases.*"))
+
+    _add(world, title="Zorbleton night")
+    _add(world, title="Quuxhall night")
+    a, b = _row(world, "Zorbleton night")["id"], _row(world, "Quuxhall night")["id"]
+    asyncio.run(mfc.mark_card_erase_pending(world.ANN, a))
+    real_erase = calendar_forget.erase_event
+
+    async def _erase(user_id, event_id):
+        if event_id == a:
+            await mfc.mark_card_erase_pending(world.ANN, b)          # a new obligation lands while the retry runs
+        return await real_erase(user_id, event_id)
+
+    monkeypatch.setattr(calendar_forget, "erase_event", _erase)
+    assert asyncio.run(mfc.retry_card_erases(world.ANN, ledger=False)) == 1
+    hb = mfc._card_hash(mfc._card_file_load()["salt"], world.ANN, b)
+    assert any(m["h"] == hb for m in mfc._card_file_load()["marks"]) and _row(world, event_id=a) is None
