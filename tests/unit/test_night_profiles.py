@@ -304,22 +304,22 @@ def test_the_flag_registry_lists_exactly_the_profiles():
     assert tuple(spec.allowed) == tuple(nw.NIGHT_PROFILES) and spec.default == nw.DEFAULT_NIGHT_PROFILE
 
 
-def make_gguf(align=None, *, n_tensors=None, last_off=None) -> bytes:
+def make_gguf(align=None, *, n_tensors=None, last_off=None, names=None, payload=192, offsets=None) -> bytes:
     """A tiny GGUF v3: three 64-byte tensors (two experts, one attention), optionally a general.alignment KV, a lying tensor count or a bad last offset."""
     import struct
 
     def s(x):
         b = x.encode()
         return struct.pack("<Q", len(b)) + b
-    names = ["blk.0.ffn_up_exps.weight", "blk.30.ffn_up_exps.weight", "blk.0.attn_q.weight"]
+    names = ["blk.0.ffn_up_exps.weight", "blk.30.ffn_up_exps.weight", "blk.0.attn_q.weight"] if names is None else names
     kv = (s("general.alignment") + struct.pack("<I", 4) + struct.pack("<I", align)) if align is not None else b""
     head = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(names) if n_tensors is None else n_tensors, 1 if kv else 0) + kv
     table = b""
     for i, n in enumerate(names):
-        off = i * 64 if (last_off is None or i < len(names) - 1) else last_off
+        off = offsets[i] if offsets else i * 64 if (last_off is None or i < len(names) - 1) else last_off
         table += s(n) + struct.pack("<I", 1) + struct.pack("<Q", 4) + struct.pack("<I", 0) + struct.pack("<Q", off)
     raw = head + table
-    return raw + b"\0" * (-len(raw) % (align or 32)) + b"\1" * 192
+    return raw + b"\0" * (-len(raw) % (align or 32)) + b"\1" * payload
 
 
 def test_gguf_resident_split_counts_cpu_experts_below_n_and_everything_else_resident(tmp_path):
@@ -337,7 +337,10 @@ def test_gguf_resident_split_counts_cpu_experts_below_n_and_everything_else_resi
     make_gguf()[:60],                                # truncated inside the tensor table
     make_gguf(n_tensors=10**15),                     # an absurd tensor count
     make_gguf(last_off=10**12),                      # an offset past the end of the file
-], ids=["not-gguf", "align-0", "align-3", "truncated", "absurd-count", "offset-past-end"])
+    make_gguf(names=[], payload=4096),               # a padded header with ZERO tensors (was resident 0, "usable")
+    make_gguf(offsets=[0, 0, 0], payload=0),         # tensors whose sizes sum to 0
+    make_gguf(payload=100),                          # the table claims 192 bytes of tensor data, the file holds 100
+], ids=["not-gguf", "align-0", "align-3", "truncated", "absurd-count", "offset-past-end", "zero-tensors", "zero-size", "claims-more-than-file"])
 def test_a_malformed_gguf_is_a_clean_value_error(tmp_path, raw):
     path = tmp_path / "bad.gguf"
     path.write_bytes(raw)
@@ -345,10 +348,10 @@ def test_a_malformed_gguf_is_a_clean_value_error(tmp_path, raw):
         nw.gguf_resident_split(str(path), 25)
 
 
-@pytest.mark.parametrize("probe", ["align-0", "truncated", "arbitrary"])
+@pytest.mark.parametrize("probe", ["align-0", "truncated", "zero-tensors", "arbitrary"])
 def test_an_unreadable_26b_tensor_table_falls_back_to_12b_before_any_stop_and_counts_for_its_breaker(tmp_path, probe):
     bad = tmp_path / "bad.gguf"
-    bad.write_bytes(make_gguf(align=0) if probe == "align-0" else make_gguf()[:60])
+    bad.write_bytes({"align-0": make_gguf(align=0), "zero-tensors": make_gguf(names=[], payload=4096)}.get(probe, make_gguf()[:60]))
     w, host, cfg = night(tmp_path, "26b-tuned")
 
     def boom(path, n):

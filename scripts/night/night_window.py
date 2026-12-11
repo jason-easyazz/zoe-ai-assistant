@@ -202,7 +202,7 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
     """Bytes of a GGUF's tensor data that stay RESIDENT with ``--n-cpu-moe N`` (everything but the experts of layers < N, which stay mmap'd page cache the kernel can drop)
     and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError (OSError when unreadable) on
     anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold, more than 8 dims,
-    an offset outside the data section."""
+    an offset outside the data section, no tensors, no resident bytes, or tensor data under a quarter of the file."""
     import struct
     scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     total = os.path.getsize(path)
@@ -272,6 +272,10 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
         layer = LAYER_RE.search(name)
         cpu = bool(EXPERT_TENSOR_RE.search(name)) and layer is not None and int(layer.group(1)) < n_cpu_moe     # an expert not attributable to a layer is counted resident
         out["experts_cpu" if cpu else "resident"] += size
+    # Plausibility: a model file IS its tensor data. No tensors, no bytes, a resident part of 0 (the arithmetic would call any box big enough), or tensor data under a
+    # quarter of the file is a malformed header, never a usable model (review on #2919: a padded header with zero tensors read as resident 0 and stopped the stack).
+    if not infos or out["resident"] <= 0 or out["experts_cpu"] + out["resident"] < total // 4:
+        raise ValueError(f"{path}: implausible tensor table ({len(infos)} tensors, {out['experts_cpu'] + out['resident']} of {total} bytes, {out['resident']} resident)")
     return out
 KV_OPTIONS = ("q8_0", "q4_0")
 #: preference: the QAT file first (it is TRAINED for q4_0 and is the smaller file; Q4_K_M is only offered by --model or when it is the only file on disk), then KV q8_0
