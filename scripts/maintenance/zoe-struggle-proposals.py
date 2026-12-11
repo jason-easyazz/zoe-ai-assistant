@@ -53,7 +53,9 @@ def make_llm(base_url: str, model: str, decode_tok_s: float, prefill_tok_s: floa
         import httpx
 
         prompt_tokens = sum(len(m["content"]) for m in messages) // 3 + 16
-        timeout = 20.0 + max_tokens / max(0.5, decode_tok_s) * 1.5 + prompt_tokens / max(20.0, prefill_tok_s)
+        import digest_pack      # the night window's ONE timeout scale (ZOE_DIGEST_LLM_TIMEOUT_SCALE; 1.0 = unchanged)
+
+        timeout = digest_pack.scaled_timeout(20.0 + max_tokens / max(0.5, decode_tok_s) * 1.5 + prompt_tokens / max(20.0, prefill_tok_s))
         payload = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.1, "stream": False}
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0)) as client:

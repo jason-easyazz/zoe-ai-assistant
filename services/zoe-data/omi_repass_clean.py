@@ -275,10 +275,12 @@ suggest_hook: Optional[Callable[[str, list], Any]] = None      # (recording_id, 
 
 def llm_from_url(url: str, model: str = "", *, timeout_s: float = 90.0) -> Callable[[str], Any]:
     """An async ``llm(text)`` against a llama-server's ``/v1/chat/completions`` (loopback). Raises on a transport error; returns None on an empty body."""
+    import digest_pack
     import httpx
 
     async def call(text: str) -> Optional[str]:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=8.0)) as client:
+        # times the night window's ONE timeout scale (ZOE_DIGEST_LLM_TIMEOUT_SCALE; 1.0 = unchanged), read per call
+        async with httpx.AsyncClient(timeout=httpx.Timeout(digest_pack.scaled_timeout(timeout_s), connect=8.0)) as client:
             resp = await client.post(url.rstrip("/") + "/chat/completions" if url.rstrip("/").endswith("/v1") else url.rstrip("/") + "/v1/chat/completions",
                                      json=request(text, model))
             resp.raise_for_status()

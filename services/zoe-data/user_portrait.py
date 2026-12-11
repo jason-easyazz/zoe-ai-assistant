@@ -103,7 +103,8 @@ async def _tokenize_count(text: str) -> int | None:
     """
     global _tokenize_warned
     try:
-        async with httpx.AsyncClient(timeout=_TOKENIZE_TIMEOUT_S) as client:
+        import digest_pack      # the night window's ONE timeout scale (unset = unchanged)
+        async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(_TOKENIZE_TIMEOUT_S)) as client:
             resp = await client.post(f"{gemma_base()}/tokenize", json={"content": text})
             resp.raise_for_status()
             return len(resp.json()["tokens"])
@@ -337,7 +338,8 @@ async def _call_llm_for_portrait(prompt: str) -> str:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        import digest_pack      # the night window's ONE timeout scale (ZOE_DIGEST_LLM_TIMEOUT_SCALE; unset = 90 s, as before)
+        async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(90.0)) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
