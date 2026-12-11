@@ -355,7 +355,9 @@ async def guarded_write(user_id: str, phase: str, write: Callable[[], Any], undo
     commits before is erased by the erase itself. Outside a night pass both checks are no-ops. A failed undo RAISES (logged, codes only)."""
     if await erased_since_cycle(user_id, phase):
         return None
-    created = await write()
+    import night_dry_run
+    # a night job's practice run: counted, nothing written or created; the post-check below still reads, as in a real run
+    created = [] if night_dry_run.skip(f"night_write.{phase}") else await write()
     if created is None:
         return None              # the write itself declined: nothing to keep, nothing to undo
     state, code = await _erase_state(user_id, phase)

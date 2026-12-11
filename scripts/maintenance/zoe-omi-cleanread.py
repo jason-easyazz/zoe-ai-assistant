@@ -46,6 +46,8 @@ def line(summary: dict) -> str:
     s = summary
     out = (f"NIGHT_JOB omi_cleanread status={s['status']} turns={s.get('turns', 0)} llm={s.get('llm', 0)} short={s.get('short', 0)} violations={s.get('violations', 0)} "
            f"sent={s.get('sent', 0)} unreachable={s.get('unreachable', 0)} violation_rate={s.get('violation_rate', 0.0):.3f} left={s.get('left', 0)}")
+    if s.get("dry_run"):
+        out += f" dry_run=1 would_write={s.get('would_write', 0)}"
     if s.get("alert"):
         out += f" ALERT=guard_violation_rate_{s['violation_rate'] * 100:.0f}pct_over_20pct_the_model_is_rewriting_turns"
     return out
@@ -59,6 +61,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     ap.add_argument("--budget-s", type=float, default=0.0)
     ap.add_argument("--limit", type=int, default=2000)
     ap.add_argument("--allow-remote", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="practice run: same reads and model calls, no UPDATE (night_dry_run)")
     args = ap.parse_args(argv)
 
     import omi_repass_clean as oc
@@ -66,6 +69,9 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
 
     if env_str("ZOE_OMI_CLEAN_READ", "off").strip().lower() != "on":
         return 0, {"status": "flag_off"}
+    import night_dry_run
+    if args.dry_run:
+        night_dry_run.enable()                 # BEFORE the pool opens: the pool is then read only at the server too
     from db_pool import close_pool, init_pool
     try:
         await init_pool()
@@ -85,7 +91,8 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
             return await second(text)
 
     try:
-        summary = await oc.run(llm=llm if (primary or second) else None, budget_s=args.budget_s, limit=args.limit)
+        summary = await oc.run(llm=llm if (primary or second) else None, budget_s=args.budget_s, limit=args.limit,
+                               **({"dry_run": True} if args.dry_run else {}))      # the default call is unchanged
     finally:
         await close_pool()
     return 0, summary

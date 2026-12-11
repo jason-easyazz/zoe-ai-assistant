@@ -147,7 +147,9 @@ def _palace_client(data_dir: str) -> Any:
                 _check_palace_format(key, getattr(chromadb, "__version__", "0"))
                 client = chromadb.PersistentClient(path=key)
                 _AUDIT_CLIENTS[key] = client
-    return client
+    import night_dry_run
+    # a night job's practice run: every collection this client hands out refuses writes (counted), whoever asks for it
+    return night_dry_run.read_only_client(client) if night_dry_run.active() else client
 
 
 def _check_palace_format(palace_dir: str, chromadb_version: str) -> None:
@@ -6066,7 +6068,9 @@ def get_memory_service() -> MemoryService:
     global _service_singleton
     if _service_singleton is None:
         _service_singleton = MemoryService()
-    return _service_singleton
+    import night_dry_run
+    # a night job's practice run: reads are the real ones, every write method is counted and refused
+    return night_dry_run.read_only_memory(_service_singleton) if night_dry_run.active() else _service_singleton
 
 
 __all__ = ["MemoryService", "MemoryRef", "MemoryServiceError", "get_memory_service", "scrub_pii"]

@@ -430,6 +430,10 @@ async def run_agent_sync() -> dict:
         "skills": len(skills),
         "ui_pages": len(ui_pages),
     }
+    import night_dry_run
+    if night_dry_run.skip("file.agent_sync", 5):        # a night job's practice run: everything built, nothing written
+        results["dry_run"] = True
+        return results
 
     # Write ZOE_SELF.md to OpenClaw workspace
     try:

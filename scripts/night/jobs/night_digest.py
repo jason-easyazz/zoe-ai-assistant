@@ -11,6 +11,8 @@ Output is COUNTS ONLY (never fact text): one ``NIGHT_JOB digest ...`` line the w
 
     night_digest.py            run the pass
     night_digest.py --check    import everything, open the database, run NO model call and change nothing
+    night_digest.py --dry-run  PRACTICE: the same selection, reads and model calls, NO write (night_dry_run): no memory row, no
+                               supersede, no run record, no evolution notice / measure; prints a NIGHT_DRY_RUN counts line
 
 Exit: 0 the pass ran and did real work or had nothing to do; 1 an exception; 3 the pass ran but the model could not serve it
 (``extractor_errors`` / ``processing_errors`` / ``no_eligible_users_despite_input``): the window then runs the job again on the
@@ -72,7 +74,23 @@ async def run_digest_body(*, run_pass, record, evolution, measure) -> tuple[int,
     return (3 if out["verdict"] in DEGRADED_VERDICTS else 0), out
 
 
-async def main(check: bool) -> int:
+def dry_summary(results: list, *, input_seen) -> dict:
+    """``record_digest_run``'s summary for a practice run, computed WITHOUT recording (no gauge, no in-process last-run state)."""
+    import memory_metrics as mm
+
+    users = len(results or [])
+    effects = mm._sum_effects(results, mm._DIGEST_EFFECT_KEYS)
+    rows = mm._classify_rows(results)
+    count = sum(effects.values())
+    idle = input_seen is False and users == 0 and count == 0
+    return {"users": users, "effect_count": count, "verdict": mm._run_verdict("digest", users=users, effect_count=count, idle=idle,
+                                                                             input_seen=input_seen, rows=rows), **rows}
+
+
+async def main(check: bool, dry_run: bool = False) -> int:
+    import night_dry_run
+    if dry_run:
+        night_dry_run.enable()                  # BEFORE the pool opens: the pool is then read only at the server too
     from db_pool import close_pool, get_db_ctx, init_pool
 
     surface_count_logs()
@@ -92,9 +110,20 @@ async def main(check: bool) -> int:
             print(f"NIGHT_JOB digest check ok model={model_endpoint()} "
                   f"timeout_scale={os.environ.get('ZOE_DIGEST_LLM_TIMEOUT_SCALE', '1')}")
             return 0
-        rc, out = await run_digest_body(run_pass=memory_digest.run_nightly_digest_pass, record=memory_metrics.record_digest_run,
-                                        evolution=run_evolution_notice, measure=run_measure_phase)
+        if dry_run:
+            async def skipped() -> dict:
+                night_dry_run.would("digest.evolution_phase")
+                return {"dry_run": True}
+
+            async def run_pass() -> dict:
+                return await memory_digest.run_nightly_digest_pass(dry_run=True)
+            rc, out = await run_digest_body(run_pass=run_pass, record=dry_summary, evolution=skipped, measure=skipped)
+        else:
+            rc, out = await run_digest_body(run_pass=memory_digest.run_nightly_digest_pass, record=memory_metrics.record_digest_run,
+                                            evolution=run_evolution_notice, measure=run_measure_phase)
         print("NIGHT_JOB digest " + json.dumps(out, sort_keys=True, default=str) + f" model={model_endpoint()}")
+        if dry_run:
+            print(night_dry_run.line("digest"))
         return rc
     except Exception as exc:  # noqa: BLE001
         print(f"NIGHT_JOB digest failed: {type(exc).__name__}", file=sys.stderr)
@@ -106,4 +135,6 @@ async def main(check: bool) -> int:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="import, open the database, no model call, no change")
-    raise SystemExit(asyncio.run(main(ap.parse_args().check)))
+    ap.add_argument("--dry-run", action="store_true", help="practice run: same reads and model calls, no write (night_dry_run)")
+    _a = ap.parse_args()
+    raise SystemExit(asyncio.run(main(_a.check, _a.dry_run)))

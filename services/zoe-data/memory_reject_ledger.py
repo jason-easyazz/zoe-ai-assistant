@@ -122,6 +122,9 @@ def _flush_locked(path: str | None, *, force: bool = False) -> None:
     global _last_flush, _persist_failed
     if not path or not _MEM:
         return
+    import night_dry_run
+    if night_dry_run.skip("file.reject_ledger"):      # a night job's practice run: the counts stay in memory, the file is untouched
+        return
     now = time.monotonic()
     if not force and now - _last_flush < _FLUSH_EVERY_S:
         return
