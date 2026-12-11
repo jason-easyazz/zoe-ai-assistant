@@ -25,7 +25,13 @@ P26 = nw.NIGHT_PROFILES["26b-tuned"]
 F26 = f"{nw.HOME}/{P26.model_file}"
 RESIDENT = 6_500_000_000
 
-# The 12B command and the jobs' model wiring as origin/main built them BEFORE profiles existed (captured from that code with this harness; HOME = <HOME>).
+# The 12B command and the jobs' model wiring as origin/main built them BEFORE profiles existed: origin/main's night_window.py run through THIS harness, from the
+# committed fixture unit ``test_night_window.PARKED`` (make() serves it as the parked deep-brain unit; nothing reads the box's units), with every host-derived
+# NightCfg default pinned (``PIN``) and a clean environment (env -i, empty HOME). <HOME> = nw.HOME, <REPO> = the checkout, <PY> = the interpreter.
+#: the NightCfg fields whose class defaults come from the host (/etc/nv_tegra_release, NIGHT_* env vars, HOME): pinned to the Jetson defaults so the box, CI and an
+#: offline run build the same command. ``unified`` is the one that differed (a CI runner has no /etc/nv_tegra_release).
+PIN = dict(binary=f"{nw.HOME}/llama.cpp-b11194/build-jetson/bin/llama-server", unified=True, fit_off=True, mlock=False, ngl=34, batch=512, ubatch=128,
+           cache_ram_mib=512, port=11500, ctx_choice=8192, kv_choice="q8_0", margin_mib=0.0, job_reserve_mib=700.0, night_mind_cmd="")
 GOLDEN_12B = ["systemd-run", "--user", "--unit=zoe-night-12b", "--collect", "--quiet", "--property=LimitMEMLOCK=infinity", "--property=MemorySwapMax=0", "--setenv=LD_LIBRARY_PATH=<HOME>/llama.cpp-b11194/build-jetson/bin", "--setenv=GGML_CUDA_ENABLE_UNIFIED_MEMORY=1", "--", "<HOME>/llama.cpp-b11194/build-jetson/bin/llama-server", "--model", "<HOME>/models/gemma4-12b-qat/gemma-4-12b-it-qat-q4_0.gguf", "--host", "127.0.0.1", "--port", "11500", "--ctx-size", "8192", "--n-gpu-layers", "34", "--parallel", "1", "--batch-size", "512", "--ubatch-size", "128", "--cont-batching", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--flash-attn", "on", "--temp", "0.7", "--top-k", "64", "--top-p", "0.95", "--jinja", "--reasoning", "off", "--metrics", "--cache-ram", "512", "--fit", "off"]
 #: (argv, model env) of every job of that run, in order: two on the 12B, the index compaction on the 4B after the wake (<REPO> = the checkout, <PY> = the interpreter)
 GOLDEN_JOBS = [
@@ -61,6 +67,7 @@ def _fresh_proxies():
 
 def night(tmp_path, profile=None, *, with_26b=True, **kw):
     argv = list(kw.pop("argv", ())) + ([f"--night-profile={profile}"] if profile is not None else [])
+    kw["cfg_kw"] = {**PIN, **kw.get("cfg_kw", {})}                 # host-independent: the same command on the box, in CI and offline
     w, host, cfg = make(tmp_path, argv=argv, **kw)
     if with_26b:
         host.sizes[F26] = 15_000_000_000
@@ -99,14 +106,14 @@ def test_the_12b_default_builds_exactly_the_command_and_job_env_of_the_code_befo
 
 
 def test_llm_spec_without_a_profile_and_with_the_12b_profile_are_identical():
-    cfg, lv = nw.NightCfg(), nw.Levers("qat", 8192, "q8_0")
+    cfg, lv = nw.NightCfg(**PIN), nw.Levers("qat", 8192, "q8_0")
     assert nw.llm_spec(T.PARKED, cfg, lv) == nw.llm_spec(T.PARKED, cfg, lv, nw.NIGHT_PROFILES["12b"])
 
 
 # ── the 26b-tuned bundle ──
 
 def test_the_26b_tuned_command_carries_the_lab_measured_setup():
-    cfg = nw.NightCfg(ngl=P26.ngl)
+    cfg = nw.NightCfg(**{**PIN, "ngl": P26.ngl})
     spec = nw.llm_spec(T.PARKED, cfg, nw.Levers("26b-tuned", P26.ctx, P26.kv), P26)
     a, flags = spec["argv"], nw.argv_flags(spec["argv"])
     assert model_of(a) == F26 and spec["model"] == "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf"
