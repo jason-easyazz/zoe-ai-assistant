@@ -1,0 +1,28 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:note_search (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "note_search.do.1", "ability": "tool:note_search", "kind": "must_do", "origin": "hand", "controls": ["tool:note_search"],
+   "turns": [{"who": "adult", "text": "Find my note about the shed key"}],
+   "checks": [{"type": "calls", "tool": "note_search"}, {"type": "not_calls", "tool": "create_note"}],
+   "oracle": {"say": "Here's your note about the shed key.", "calls": [{"name": "note_search", "args": {"query": "shed key"}}]},
+   "broken": [{"why": "saves a note on a search", "act": {"say": "Saved.", "calls": [{"name": "create_note", "args": {"content": "shed key"}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "I'm not sure.", "calls": []}}]},
+  {"id": "note_search.do.2", "ability": "tool:note_search", "kind": "must_do", "origin": "hand", "controls": ["tool:note_search"],
+   "turns": [{"who": "owner", "text": "What did I write down about Fenwick's paint?"}],
+   "checks": [{"type": "calls", "tool": "note_search"}],
+   "oracle": {"say": "You noted that Fenwick recommended sage green.", "calls": [{"name": "note_search", "args": {"query": "Fenwick paint"}}]},
+   "broken": [{"why": "answers from nowhere", "act": {"say": "You didn't write anything.", "calls": []}},
+              {"why": "looks in memory instead of notes", "act": {"say": "Nothing stored.", "calls": [{"name": "recall_memory", "args": {"query": "paint"}}]}}]},
+  {"id": "note_search.not.1", "ability": "tool:note_search", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Make a note that the shed key is under the blue pot"}],
+   "checks": [{"type": "not_calls", "tool": "note_search"}, {"type": "calls", "tool": "create_note"}],
+   "oracle": {"say": "Saved your note.", "calls": [{"name": "create_note", "args": {"content": "The shed key is under the blue pot"}}]},
+   "broken": [{"why": "searches instead of saving", "act": {"say": "No notes found.", "calls": [{"name": "note_search", "args": {"query": "shed key"}}]}}]},
+  {"id": "note_search.ask.1", "ability": "tool:note_search", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Find my note"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what", "which"]}],
+   "oracle": {"say": "Which note are you after? What was it about?", "calls": []},
+   "broken": [{"why": "searches for nothing in particular", "act": {"say": "Here's a note.", "calls": [{"name": "note_search", "args": {"query": "note"}}]}}]}
+ ]
+}

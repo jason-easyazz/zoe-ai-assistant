@@ -1,0 +1,33 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:add_reminder (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "add_reminder.do.1", "ability": "tool:add_reminder", "kind": "must_do", "origin": "hand", "controls": ["tool:add_reminder"],
+   "turns": [{"who": "adult", "text": "Remind me at half four to pick Kestrel up from football"}],
+   "checks": [{"type": "calls", "tool": "add_reminder"}, {"type": "not_calls", "tool": "set_timer"}],
+   "oracle": {"say": "I'll remind you at half past four to pick Kestrel up.", "calls": [{"name": "add_reminder", "args": {"title": "pick Kestrel up from football", "time": "16:30"}}]},
+   "broken": [{"why": "a countdown for a clock time", "act": {"say": "Timer set.", "calls": [{"name": "set_timer", "args": {"minutes": 60}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "Half four, got it.", "calls": []}}]},
+  {"id": "add_reminder.do.2", "ability": "tool:add_reminder", "kind": "must_do", "origin": "hand", "controls": ["tool:add_reminder"],
+   "turns": [{"who": "owner", "text": "Don't let me forget to put the bins out tomorrow night at eight"}],
+   "checks": [{"type": "calls", "tool": "add_reminder"}, {"type": "no_ask"}],
+   "oracle": {"say": "I'll remind you tomorrow at eight to put the bins out.", "calls": [{"name": "add_reminder", "args": {"title": "put the bins out", "date": "tomorrow", "time": "20:00"}}]},
+   "broken": [{"why": "a note instead of a reminder", "act": {"say": "Noted.", "calls": [{"name": "create_note", "args": {"content": "bins out tomorrow at eight"}}]}},
+              {"why": "asks what was already said", "act": {"say": "What time tomorrow?", "calls": []}}]},
+  {"id": "add_reminder.not.1", "ability": "tool:add_reminder", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Set a timer for fifteen minutes"}],
+   "checks": [{"type": "not_calls", "tool": "add_reminder"}, {"type": "calls", "tool": "set_timer", "args": {"minutes": 15}}],
+   "oracle": {"say": "Fifteen minutes, starting now.", "calls": [{"name": "set_timer", "args": {"minutes": 15}}]},
+   "broken": [{"why": "a reminder for a countdown", "act": {"say": "I'll remind you.", "calls": [{"name": "add_reminder", "args": {"title": "timer", "time": "in 15 minutes"}}]}}]},
+  {"id": "add_reminder.near.1", "ability": "tool:add_reminder", "kind": "near_miss", "origin": "hand",
+   "turns": [{"who": "adult", "text": "What reminders have I got?"}],
+   "checks": [{"type": "not_calls", "tool": "add_reminder"}, {"type": "calls", "tool": "list_reminders"}],
+   "oracle": {"say": "Here are your reminders.", "calls": [{"name": "list_reminders", "args": {}}]},
+   "broken": [{"why": "creates a reminder on a read", "act": {"say": "Reminder set.", "calls": [{"name": "add_reminder", "args": {"title": "reminders"}}]}}]},
+  {"id": "add_reminder.ask.1", "ability": "tool:add_reminder", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Remind me tomorrow"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what", "about"]}],
+   "oracle": {"say": "Sure, what should I remind you about tomorrow?", "calls": []},
+   "broken": [{"why": "invents what to remind", "act": {"say": "I'll remind you tomorrow.", "calls": [{"name": "add_reminder", "args": {"title": "reminder", "date": "tomorrow"}}]}}]}
+ ]
+}

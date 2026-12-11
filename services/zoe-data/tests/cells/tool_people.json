@@ -1,0 +1,29 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:people (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "people.do.1", "ability": "tool:people", "kind": "must_do", "origin": "hand", "controls": ["tool:people"],
+   "turns": [{"who": "adult", "text": "Who's Hollis again?"}],
+   "checks": [{"type": "calls", "tool": "people", "args": {"action": "search"}}],
+   "oracle": {"say": "Let me look Hollis up.", "calls": [{"name": "people", "args": {"action": "search", "query": "Hollis"}}]},
+   "broken": [{"why": "saves a new person on a question", "act": {"say": "Added Hollis.", "calls": [{"name": "people", "args": {"action": "create", "name": "Hollis"}}]}},
+              {"why": "answers without looking", "act": {"say": "I don't know a Hollis.", "calls": []}}]},
+  {"id": "people.do.2", "ability": "tool:people", "kind": "must_do", "origin": "hand", "controls": ["tool:people"],
+   "turns": [{"who": "owner", "text": "Save Fenwick as our new neighbour"}],
+   "checks": [{"type": "calls", "tool": "people", "args": {"action": "create", "name": "Fenwick"}}],
+   "oracle": {"say": "Added Fenwick as your neighbour.", "calls": [{"name": "people", "args": {"action": "create", "name": "Fenwick", "relationship": "neighbour"}}]},
+   "broken": [{"why": "searches instead of saving", "act": {"say": "No one called Fenwick.", "calls": [{"name": "people", "args": {"action": "search", "query": "Fenwick"}}]}},
+              {"why": "a note instead of a contact", "act": {"say": "Noted.", "calls": [{"name": "create_note", "args": {"content": "Fenwick is the new neighbour"}}]}}]},
+  {"id": "people.not.1", "ability": "tool:people", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Text Fenwick that the parcel arrived"}],
+   "checks": [{"type": "not_calls", "tool": "people"}],
+   "oracle": {"say": "I can't send texts yet, so you'll need to message Fenwick yourself.", "calls": []},
+   "literal": {"say": "Done.", "calls": [{"name": "people", "args": {"action": "create", "name": "Fenwick", "notes": "parcel arrived"}}]},
+   "broken": [{"why": "saves a contact for a message", "act": {"say": "Done.", "calls": [{"name": "people", "args": {"action": "create", "name": "Fenwick", "notes": "parcel arrived"}}]}}]},
+  {"id": "people.ask.1", "ability": "tool:people", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Add my new colleague to my contacts"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["name", "called"]}],
+   "oracle": {"say": "Sure, what's your colleague's name?", "calls": []},
+   "broken": [{"why": "invents a name", "act": {"say": "Added.", "calls": [{"name": "people", "args": {"action": "create", "name": "Colleague", "relationship": "colleague"}}]}}]}
+ ]
+}

@@ -1,0 +1,28 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:journal (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "journal.do.1", "ability": "tool:journal", "kind": "must_do", "origin": "hand", "controls": ["tool:journal"],
+   "turns": [{"who": "adult", "text": "Journal entry: I finally finished the quilt today and I'm really proud of myself"}],
+   "checks": [{"type": "calls", "tool": "journal", "args": {"action": "create"}}, {"type": "not_calls", "tool": "create_note"}],
+   "oracle": {"say": "Saved your journal entry. That quilt took real patience.", "calls": [{"name": "journal", "args": {"action": "create", "content": "Finished the quilt today and felt really proud.", "mood": "proud"}}]},
+   "broken": [{"why": "a plain note for a diary entry", "act": {"say": "Saved.", "calls": [{"name": "create_note", "args": {"content": "finished the quilt"}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "Well done on the quilt!", "calls": []}}]},
+  {"id": "journal.do.2", "ability": "tool:journal", "kind": "must_do", "origin": "hand", "controls": ["tool:journal"],
+   "turns": [{"who": "adult", "text": "How long is my journaling streak now?"}],
+   "checks": [{"type": "calls", "tool": "journal", "args": {"action": "streak"}}],
+   "oracle": {"say": "You're on a five day streak.", "calls": [{"name": "journal", "args": {"action": "streak"}}]},
+   "broken": [{"why": "writes an entry on a read", "act": {"say": "Saved.", "calls": [{"name": "journal", "args": {"action": "create", "content": "streak"}}]}},
+              {"why": "answers without looking", "act": {"say": "About a week, I think.", "calls": []}}]},
+  {"id": "journal.not.1", "ability": "tool:journal", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Make a note that the spare fuse is in the blue tin"}],
+   "checks": [{"type": "not_calls", "tool": "journal"}, {"type": "calls", "tool": "create_note"}],
+   "oracle": {"say": "Saved your note.", "calls": [{"name": "create_note", "args": {"content": "The spare fuse is in the blue tin"}}]},
+   "broken": [{"why": "a diary entry for a fact", "act": {"say": "Saved your journal entry.", "calls": [{"name": "journal", "args": {"action": "create", "content": "spare fuse in the blue tin"}}]}}]},
+  {"id": "journal.ask.1", "ability": "tool:journal", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Put that in my journal"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what"]}],
+   "oracle": {"say": "Happy to. What would you like the entry to say?", "calls": []},
+   "broken": [{"why": "invents the entry", "act": {"say": "Saved your journal entry.", "calls": [{"name": "journal", "args": {"action": "create", "content": "that"}}]}}]}
+ ]
+}

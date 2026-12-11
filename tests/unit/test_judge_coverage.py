@@ -25,7 +25,7 @@ pytestmark = pytest.mark.ci_safe
 #: files and this hash is updated in the same PR (a shrink). No ability can ever join or rejoin the list without editing
 #: the baseline AND this hash, which the docs forbid without the owner. Not checked against the base branch: the
 #: tests/unit CI job checks out the merge ref only (depth 1), so a base copy is not readable without a workflow change.
-BASELINE_SHA256 = "a151e77b93f00aea50d56f382dbc6782d3721c8f679b9df44ee177cef0578e58"
+BASELINE_SHA256 = "bcb134a3e378119354524992205cbe117a0bd0b15dd57267de0e1ab692ac23ff"
 
 
 @pytest.fixture(scope="module")

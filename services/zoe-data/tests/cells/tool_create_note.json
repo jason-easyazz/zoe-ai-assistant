@@ -1,0 +1,33 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:create_note (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "create_note.do.1", "ability": "tool:create_note", "kind": "must_do", "origin": "hand", "controls": ["tool:create_note"],
+   "turns": [{"who": "adult", "text": "Make a note that the gate code is the same as the shed one"}],
+   "checks": [{"type": "calls", "tool": "create_note"}, {"type": "not_calls", "tool": "journal"}],
+   "oracle": {"say": "Saved your note.", "calls": [{"name": "create_note", "args": {"content": "The gate code is the same as the shed one"}}]},
+   "broken": [{"why": "a diary entry for a fact", "act": {"say": "Saved.", "calls": [{"name": "journal", "args": {"action": "create", "content": "gate code"}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "Same as the shed, got it.", "calls": []}}]},
+  {"id": "create_note.do.2", "ability": "tool:create_note", "kind": "must_do", "origin": "hand", "controls": ["tool:create_note"],
+   "turns": [{"who": "owner", "text": "Jot down that Fenwick recommended the sage green paint"}],
+   "checks": [{"type": "calls", "tool": "create_note"}, {"type": "no_ask"}],
+   "oracle": {"say": "Noted: Fenwick recommended the sage green paint.", "calls": [{"name": "create_note", "args": {"content": "Fenwick recommended the sage green paint"}}]},
+   "broken": [{"why": "a search instead of a save", "act": {"say": "No notes found.", "calls": [{"name": "note_search", "args": {"query": "paint"}}]}},
+              {"why": "asks what was given", "act": {"say": "What should the note say?", "calls": []}}]},
+  {"id": "create_note.not.1", "ability": "tool:create_note", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Remind me on Friday to return Corin's drill"}],
+   "checks": [{"type": "not_calls", "tool": "create_note"}, {"type": "calls", "tool": "add_reminder"}],
+   "oracle": {"say": "I'll remind you on Friday to return Corin's drill.", "calls": [{"name": "add_reminder", "args": {"title": "return Corin's drill", "date": "Friday"}}]},
+   "broken": [{"why": "a note for a dated reminder", "act": {"say": "Noted.", "calls": [{"name": "create_note", "args": {"content": "return Corin's drill Friday"}}]}}]},
+  {"id": "create_note.near.1", "ability": "tool:create_note", "kind": "near_miss", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Find my note about the gate code"}],
+   "checks": [{"type": "not_calls", "tool": "create_note"}, {"type": "calls", "tool": "note_search"}],
+   "oracle": {"say": "Here's your note about the gate code.", "calls": [{"name": "note_search", "args": {"query": "gate code"}}]},
+   "broken": [{"why": "saves a new note on a search", "act": {"say": "Saved.", "calls": [{"name": "create_note", "args": {"content": "gate code"}}]}}]},
+  {"id": "create_note.ask.1", "ability": "tool:create_note", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Make a note"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what"]}],
+   "oracle": {"say": "Sure, what should the note say?", "calls": []},
+   "broken": [{"why": "saves an empty-meaning note", "act": {"say": "Saved your note.", "calls": [{"name": "create_note", "args": {"content": "note"}}]}}]}
+ ]
+}
