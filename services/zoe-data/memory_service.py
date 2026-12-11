@@ -3060,6 +3060,8 @@ class MemoryService:
             await connected_accounts.forget_user(user_id)
             await member_identities.forget_user(user_id)
             await calendar_forget.forget_user(user_id)
+            import forget_redact      # ... and a just-added card's event (panel_item_card): erased by id or durably owed, awaited
+            await forget_redact.settle_item_cards(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: account / calendar erasure failed ({type(exc).__name__})") from exc
         async def _gate_erasers_after_lock():

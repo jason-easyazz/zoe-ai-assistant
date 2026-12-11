@@ -193,14 +193,25 @@ def clear_calendar_memo(user_id: str) -> int:
         return n
 
 
+async def settle_item_cards(user_id: str) -> None:
+    """The just-added item card's part of a forget, AWAITED: an open card of theirs has its item hard-erased by id, or durably
+    left to the forget retry (``panel_item_card.forget``). Raises when neither, so the forget does not report done. Nothing
+    runs when that module was never loaded (no card ever opened in this process)."""
+    card = sys.modules.get("panel_item_card")
+    if card is not None and not await card.forget(user_id):
+        raise RuntimeError("a just-added item was neither erased nor left to the forget retry")
+
+
 async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
         clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
+        await settle_item_cards(user_id)
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
     clear_turn_caches(user_id)
+    await settle_item_cards(user_id)
     logger.info("FORGET_REDACT user=%s rows=%d spans=%d", user_id, rows, spans)
     return rows, spans
 

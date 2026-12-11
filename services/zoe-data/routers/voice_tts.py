@@ -4464,8 +4464,11 @@ async def voice_command(
         if _card_said is not None:
             _card_reply = _card_said.line
             _card_audio = await synthesize({"text": _card_reply}, caller=caller)
-            if _card_said.mark and _pic.erased_after(_card_said.mark) and _card_reply != _pic.FORGOTTEN_LINE:
-                _card_reply = _pic.FORGOTTEN_LINE      # a forget landed while the line was made: none of the item's words
+            if _card_said.mark and _pic.erased_after(_card_said.mark) and _card_reply not in (_pic.FORGOTTEN_LINE,
+                                                                                            _pic.ERASE_FAILED_LINE):
+                # a forget landed while the line was made: none of the item's words, and "forgotten" only once it is true
+                _card_reply = (_pic.FORGOTTEN_LINE if await _pic.settled_after_forget(_card_said.card_id)
+                               else _pic.ERASE_FAILED_LINE)
                 _card_audio = await synthesize({"text": _card_reply}, caller=caller)
             return {
                 "ok": True, "panel_id": panel_id, "reply": _card_reply,
@@ -5463,10 +5466,19 @@ async def voice_command(
                             turn_key=_turn_key, listening=_t_turn_start is not None)
                         reply_text = _added.line
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        if _pic.erased_after(_card_mark) and reply_text not in (_pic.FORGOTTEN_LINE, _pic.ERASE_FAILED_LINE):
-                            reply_text = _pic.FORGOTTEN_LINE
+                        _card_forgot = _pic.erased_after(_card_mark)
+                        if _card_forgot:
+                            # a forget landed during the save or the line: none of the item's words are said or stored, and
+                            # "forgotten" only once the item is gone or durably owed (the forget awaits the same erase)
+                            reply_text = (_pic.FORGOTTEN_LINE if not _added.erase_failed
+                                          and await _pic.settled_after_forget(_added.card_id) else _pic.ERASE_FAILED_LINE)
                             _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                        elif _added.card_id:
+                            return {
+                                "ok": True, "panel_id": panel_id, "reply": reply_text,
+                                "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
+                                "content_type": _cal_audio.media_type,
+                            }
+                        if _added.card_id:
                             _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)

@@ -56,13 +56,24 @@ signed in as someone else never counts. Reading the card follows the same rule.
   changed rows. The page fetches by id (`GET /api/ui/panel/item-card`), which answers `gone` for a closed, removed or erased
   card: at once on open and on every change, every 2 s as a safety net against a lost close, and on a socket reconnect. A
   fetch that returns after the card closed never paints. Nothing about the card is stored in `ui_actions` or its ledger.
-- A forget or member delete of the requester (`forget_redact.clear_calendar_memo` -> `panel_item_card.forget_member`)
-  while the card is open HARD-erases the row by id (`calendar_forget.erase_event`, under the erase gate), closes the card
-  and leaves only "Okay, I've let that go." A forget landing during the save erases what it wrote. A failed erase is
-  retried once, then counted (`ERASE_FAILURES`), logged at ERROR and left to the forget retry: a ledger marker
-  (`memory_forget_cascade.mark_card_erase_pending`: the salted hash of the row id), or, when the ledger cannot take it, the
-  same kind of salted hash in `services/zoe-data/data/forget_pending/card_erases.json` (its own random salt; member id and
-  hash only); `retry_pending` finishes both. After the card closed a forget is ordinary forget.
+- A forget or member delete of the requester closes their open card at once (`forget_redact.clear_calendar_memo` ->
+  `panel_item_card.forget_member`, synchronous: a save or a line in flight sees it) and then AWAITS its erase before the
+  forget reports done (`forget_redact.settle_item_cards`, called by `on_forget` and `MemoryService.delete_user`): the row is
+  HARD-erased by id (`calendar_forget.erase_event`, under the erase gate), or, after two failed attempts, counted
+  (`ERASE_FAILURES`), logged at ERROR and durably left to the forget retry: a ledger marker
+  (`memory_forget_cascade.mark_card_erase_pending`: the salted hash of the row id, plus `event_card_erase` saying "one is
+  pending"), or, when the ledger cannot take it, the same kind of salted hash in
+  `services/zoe-data/data/forget_pending/card_erases.json` (its own random salt; member id and hash only). When neither
+  holds, the forget FAILS and is not reported as done. `retry_pending` finishes both kinds; with nothing pending it costs
+  one label in its own ledger read and no disk access (the file is looked at once, when `memory_forget_cascade` is
+  imported, and remembered when this process writes it), so a marker left while the card was on is still retried after it
+  is turned off. The file is read and written off the event loop.
+- Nothing writes after an erase: every revision and removal holds the card's lock across its tool call (at most
+  `WRITE_TIMEOUT_S`, 10 s), and the forget's erase and `close` take the same lock first.
+- A forget landing while Zoe's line is made: the line is replaced, and "Okay, I've let that go." is said only once the erase
+  is done or durably owed (else "Something went wrong there, so I couldn't finish letting that go."). That turn is neither
+  saved to the chat nor mined for memory (an entity forget moves no erase generation, so main's gate on the memory passes
+  would not catch it, and the chat save has none). A forget after the card closed is ordinary forget.
 - Two cards on one panel: every touch change names its card; a spoken change goes to the requester's own newest open card.
 - Logs carry field names, lengths and exception classes only.
 

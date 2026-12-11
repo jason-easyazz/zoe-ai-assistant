@@ -244,3 +244,48 @@ def test_the_card_exists_before_zoe_speaks_and_nothing_is_queued_in_ui_actions(c
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     asyncio.run(_turn(f"{TRIGGER} please"))
     assert seen and seen[0] == 1 and queued == [] and card_world.forms == []
+
+
+def test_a_forget_during_the_added_line_stores_nothing_of_the_turn_and_never_claims_forgotten_while_it_failed(card_world,
+                                                                                                             monkeypatch):
+    """Round 16: the forget lands while "Added: ..." is made. Neither the chat save nor the memory passes are scheduled with
+    the turn's words (an ENTITY forget moves no erase generation, so main's gate on the memory passes would not catch it, and
+    chat persistence has none). When the item's erase failed and nothing durable holds it, Zoe says the failure line, never
+    "forgotten". Control: no forget -> both are scheduled (the ordinary path)."""
+    import forget_redact
+
+    monkeypatch.setenv(pec.ENV, "1")
+    saved, mined = [], []
+
+    async def _save(*a, **k):
+        saved.append(a)
+
+    def _passes(*a, **k):
+        mined.append(a)
+        return asyncio.sleep(0)
+
+    monkeypatch.setattr(voice_tts, "_schedule_voice_chat_save", _save)
+    monkeypatch.setattr(voice_tts, "_run_voice_memory_passes", _passes)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    assert saved and mined                                            # control: the ordinary turn is stored and mined
+    saved.clear(), mined.clear()
+
+    async def _lost(owner, eid):
+        raise ConnectionError("store down")
+
+    async def _no_marker(owner, eid):
+        return False
+
+    monkeypatch.setattr(pec.ADAPTER, "erase", _lost)
+    monkeypatch.setattr(pec.ADAPTER, "mark_erase_pending", _no_marker)
+    monkeypatch.setattr(core, "ERASE_RETRY_DELAY_S", 0)
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").startswith("Added: Quiz"):
+            forget_redact.clear_calendar_memo(OWNER)
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    out = asyncio.run(_turn(f"{TRIGGER} again please"))
+    assert out["reply"] == core.ERASE_FAILED_LINE and saved == [] and mined == []

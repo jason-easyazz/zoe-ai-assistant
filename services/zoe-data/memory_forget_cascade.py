@@ -379,7 +379,11 @@ async def _mark_pending(user_id: str, labels) -> bool:
 #: marker (no salt, or its table unreachable) the same salted hash goes to a local file (``CARD_ERASE_FILE``, its own random salt):
 #: ids and hashes only, never a word; the same retry reads both.
 CARD_ERASE_PREFIX = "event_card_erase:"
+CARD_ERASE_ANY = "event_card_erase"          # "this member has at least one": the cheap check ``retry_pending`` reads with its own
 CARD_ERASE_FILE = __import__("pathlib").Path(__file__).resolve().parent / "data" / "forget_pending" / "card_erases.json"
+#: whether that file may hold a marker: looked at ONCE, when this module is imported (start-up, off any turn), and set when this
+#: process writes one. A forget never looks at the disk for it (main's rule: a forget with nothing pending makes no disk look).
+_CARD_FILE_PRESENT = CARD_ERASE_FILE.exists()
 
 
 def _card_file_load() -> dict:
@@ -397,6 +401,19 @@ def _card_file_save(d: dict) -> None:
     tmp.replace(CARD_ERASE_FILE)
 
 
+def _card_file_add(user_id: str, event_id: str) -> None:
+    global _CARD_FILE_PRESENT
+    import secrets
+
+    _CARD_FILE_PRESENT = True
+
+    d = _card_file_load() or {"salt": secrets.token_hex(16), "marks": []}
+    mark = {"user_id": str(user_id), "h": _card_hash(d["salt"], str(user_id), str(event_id))}
+    if mark not in d["marks"]:
+        d["marks"].append(mark)
+    _card_file_save(d)
+
+
 def _card_hash(salt: str, user_id: str, event_id: str) -> str:
     import hashlib
     import hmac
@@ -405,18 +422,13 @@ def _card_hash(salt: str, user_id: str, event_id: str) -> str:
 
 
 async def mark_card_erase_pending(user_id: str, event_id: str) -> bool:
-    """Leave a durable retry marker for ONE event row a forget overtook and could not erase: the forget ledger's, or (when it
-    cannot take it) the local file's. True when one of them holds it. Never raises."""
-    if await _mark_pending(user_id, [CARD_ERASE_PREFIX + str(event_id)]):
+    """Leave a durable retry marker for ONE event row a forget overtook and could not erase: the forget ledger's (the row's
+    label and ``CARD_ERASE_ANY``), or, when it cannot take it, the local file's. True only when one of them durably holds it.
+    Never raises."""
+    if await _mark_pending(user_id, [CARD_ERASE_PREFIX + str(event_id), CARD_ERASE_ANY]):
         return True
     try:
-        import secrets
-
-        d = _card_file_load() or {"salt": secrets.token_hex(16), "marks": []}
-        mark = {"user_id": str(user_id), "h": _card_hash(d["salt"], str(user_id), str(event_id))}
-        if mark not in d["marks"]:
-            d["marks"].append(mark)
-        _card_file_save(d)
+        await asyncio.to_thread(_card_file_add, str(user_id), str(event_id))
         logger.error("FORGET_CASCADE_RETRY user=%s card erase left in the local pending file (the ledger could not take it)", user_id)
         return True
     except Exception as exc:  # noqa: BLE001
@@ -425,20 +437,20 @@ async def mark_card_erase_pending(user_id: str, event_id: str) -> bool:
         return False
 
 
-async def retry_card_erases(user_id: str) -> int:
-    """Finish the card-erase markers for ``user_id`` (ledger and local file): rows erased, markers cleared; a failure keeps its
-    marker. Never raises."""
+async def retry_card_erases(user_id: str, *, ledger: bool = True) -> int:
+    """Finish the card-erase markers for ``user_id`` (the ledger's when ``ledger``, and the local file's): rows erased, markers
+    cleared; a failure keeps its marker. File access off the loop. Never raises."""
     try:
         import calendar_forget
         import memory_forgotten
 
-        d = _card_file_load()
+        d = await asyncio.to_thread(_card_file_load)
         mine = [m for m in d.get("marks", []) if m.get("user_id") == str(user_id)]
-        if not memory_forgotten.configured() and not mine:
+        if not ledger and not mine:
             return 0
         ids = await calendar_forget.own_event_ids(user_id)
         pending = []
-        if memory_forgotten.configured():
+        if ledger:
             hit = await memory_forgotten.pending_labels(user_id, [CARD_ERASE_PREFIX + i for i in ids]) if ids else []
             pending += [("ledger", label[len(CARD_ERASE_PREFIX):]) for label in hit]
         if mine:
@@ -451,14 +463,15 @@ async def retry_card_erases(user_id: str) -> int:
                 (done_ledger if where == "ledger" else done_file).append(eid)
             except Exception as exc:  # noqa: BLE001 - the marker stays for the next healthy pass
                 logger.error("FORGET_CASCADE_RETRY user=%s card erase NOT done (%s)", user_id, type(exc).__name__)
-        if done_ledger:
-            await memory_forgotten.clear_pending(user_id, [CARD_ERASE_PREFIX + e for e in done_ledger])
+        if ledger:
+            left = len([p for p in pending if p[0] == "ledger"]) - len(done_ledger)
+            await memory_forgotten.clear_pending(user_id, [CARD_ERASE_PREFIX + e for e in done_ledger]
+                                                 + ([CARD_ERASE_ANY] if left == 0 else []))
         if mine:
             gone = {_card_hash(d["salt"], str(user_id), e) for e in done_file}
-            live = set(ids)      # a marker whose row no longer exists at all has nothing left to erase
-            keep_h = {_card_hash(d["salt"], str(user_id), i) for i in live}
+            keep_h = {_card_hash(d["salt"], str(user_id), i) for i in ids}      # a marker whose row is gone has nothing left
             d["marks"] = [m for m in d["marks"] if m.get("user_id") != str(user_id) or (m["h"] in keep_h and m["h"] not in gone)]
-            _card_file_save(d)
+            await asyncio.to_thread(_card_file_save, d)
         if pending:
             logger.info("FORGET_CASCADE_RETRY user=%s card_erases=%d done=%d", user_id, len(pending), len(done_ledger) + len(done_file))
         return len(done_ledger) + len(done_file)
@@ -480,10 +493,15 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
         await os_shadow.nudge()      # the Zoe OS shadow's parked forgets and erases are replayed now (free when there is no shadow state)
     except Exception:  # noqa: BLE001
         pass
-    await retry_card_erases(user_id)     # a card save's row a forget overtook (ids matched by hash; never raises)
     try:
         import memory_forgotten
-        labels = await memory_forgotten.pending_labels(user_id, ALL_LABELS)
+        labels = await memory_forgotten.pending_labels(user_id, ALL_LABELS + (CARD_ERASE_ANY,))
+        # a just-added card's row a forget could not erase: only when a marker says so (the label rides the read above; the
+        # local file was looked at once, at import). With nothing pending - always so with the card off - nothing else runs.
+        card_ledger = CARD_ERASE_ANY in labels
+        if card_ledger or _CARD_FILE_PRESENT:
+            await retry_card_erases(user_id, ledger=card_ledger)
+        labels = [label for label in labels if label != CARD_ERASE_ANY]
         if not labels:
             return None
         if VALUE_REGISTRY_TOPIC in labels:

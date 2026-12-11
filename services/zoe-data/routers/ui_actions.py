@@ -877,7 +877,7 @@ async def item_card_act(
     _pic, card, ad, tap = await _item_card(request, user, str(body.get("panel_id") or ""), str(body.get("card_id") or ""))
     op, uid = str(body.get("op") or ""), user.get("user_id")
     if op == "close":
-        out = _pic.close(card.id, uid, panel_tap=tap)
+        out = await _pic.close(card.id, uid, panel_tap=tap)
     elif op == "remove":
         out = await _pic.remove(card.id, uid, panel_tap=tap)
     elif op == "revise" and str(body.get("field") or "") in ad.touch_fields:
