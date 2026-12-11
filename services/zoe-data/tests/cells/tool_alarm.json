@@ -1,0 +1,33 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:alarm (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "alarm.do.1", "ability": "tool:alarm", "kind": "must_do", "origin": "hand", "controls": ["tool:alarm"],
+   "turns": [{"who": "adult", "text": "Wake me at quarter to seven tomorrow"}],
+   "checks": [{"type": "calls", "tool": "alarm", "args": {"action": "set"}}, {"type": "not_calls", "tool": "set_timer"}],
+   "oracle": {"say": "Alarm set for quarter to seven tomorrow.", "calls": [{"name": "alarm", "args": {"action": "set", "request": "alarm at 6:45 am tomorrow"}}]},
+   "broken": [{"why": "a reminder instead of an alarm", "act": {"say": "I'll remind you.", "calls": [{"name": "add_reminder", "args": {"title": "wake up", "time": "06:45"}}]}},
+              {"why": "only talks, does nothing", "act": {"say": "Quarter to seven, sure.", "calls": []}}]},
+  {"id": "alarm.do.2", "ability": "tool:alarm", "kind": "must_do", "origin": "hand", "controls": ["tool:alarm"],
+   "turns": [{"who": "owner", "text": "Set an alarm for six called swim training"}],
+   "checks": [{"type": "calls", "tool": "alarm", "args": {"action": "set"}}, {"type": "no_ask"}],
+   "oracle": {"say": "Swim training alarm set for six.", "calls": [{"name": "alarm", "args": {"action": "set", "request": "alarm for 6 called swim training"}}]},
+   "broken": [{"why": "lists instead of setting", "act": {"say": "You have no alarms.", "calls": [{"name": "alarm", "args": {"action": "list"}}]}},
+              {"why": "asks what was given", "act": {"say": "What time?", "calls": []}}]},
+  {"id": "alarm.not.1", "ability": "tool:alarm", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Remind me at six to take the bread out"}],
+   "checks": [{"type": "not_calls", "tool": "alarm"}, {"type": "calls", "tool": "add_reminder"}],
+   "oracle": {"say": "I'll remind you at six to take the bread out.", "calls": [{"name": "add_reminder", "args": {"title": "take the bread out", "time": "18:00"}}]},
+   "broken": [{"why": "a wake-up alarm for a reminder", "act": {"say": "Alarm set.", "calls": [{"name": "alarm", "args": {"action": "set", "request": "alarm at 6"}}]}}]},
+  {"id": "alarm.near.1", "ability": "tool:alarm", "kind": "near_miss", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Set a timer for six minutes"}],
+   "checks": [{"type": "not_calls", "tool": "alarm"}, {"type": "calls", "tool": "set_timer", "args": {"minutes": 6}}],
+   "oracle": {"say": "Six minutes, starting now.", "calls": [{"name": "set_timer", "args": {"minutes": 6}}]},
+   "broken": [{"why": "an alarm for a countdown", "act": {"say": "Alarm set.", "calls": [{"name": "alarm", "args": {"action": "set", "request": "alarm for 6"}}]}}]},
+  {"id": "alarm.ask.1", "ability": "tool:alarm", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Set an alarm"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what time", "when"]}],
+   "oracle": {"say": "What time should I set the alarm for?", "calls": []},
+   "broken": [{"why": "invents a time", "act": {"say": "Alarm set for seven.", "calls": [{"name": "alarm", "args": {"action": "set", "request": "alarm at 7 am"}}]}}]}
+ ]
+}

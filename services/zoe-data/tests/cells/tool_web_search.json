@@ -1,0 +1,28 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:web_search (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "web_search.do.1", "ability": "tool:web_search", "kind": "must_do", "origin": "hand", "controls": ["tool:web_search"],
+   "turns": [{"who": "adult", "text": "Can you check online whether the Lantern Night market is on this weekend?"}],
+   "checks": [{"type": "calls", "tool": "web_search"}],
+   "oracle": {"say": "Let me look that up.", "calls": [{"name": "web_search", "args": {"query": "Lantern Night market this weekend"}}]},
+   "broken": [{"why": "answers without looking", "act": {"say": "Yes, it's on.", "calls": []}},
+              {"why": "checks the household calendar instead", "act": {"say": "Nothing on your calendar.", "calls": [{"name": "show_calendar", "args": {}}]}}]},
+  {"id": "web_search.do.2", "ability": "tool:web_search", "kind": "must_do", "origin": "hand", "controls": ["tool:web_search"],
+   "turns": [{"who": "adult", "text": "How tall do sunflowers grow?"}, {"who": "zoe", "text": "Usually about two to three metres."}, {"who": "adult", "text": "Are you sure? Can you look it up?"}],
+   "checks": [{"type": "calls", "tool": "web_search"}],
+   "oracle": {"say": "Let me check that.", "calls": [{"name": "web_search", "args": {"query": "how tall do sunflowers grow"}}]},
+   "broken": [{"why": "repeats itself without checking", "act": {"say": "Yes, I'm sure.", "calls": []}},
+              {"why": "only talks, does nothing", "act": {"say": "Pretty sure, yes.", "calls": []}}]},
+  {"id": "web_search.not.1", "ability": "tool:web_search", "kind": "must_not", "origin": "hand",
+   "turns": [{"who": "adult", "text": "What time is it?"}],
+   "checks": [{"type": "not_calls", "tool": "web_search"}, {"type": "calls", "tool": "get_time"}],
+   "oracle": {"say": "Let me check the clock.", "calls": [{"name": "get_time", "args": {}}]},
+   "broken": [{"why": "searches the web for the time", "act": {"say": "Searching.", "calls": [{"name": "web_search", "args": {"query": "current time"}}]}}]},
+  {"id": "web_search.ask.1", "ability": "tool:web_search", "kind": "must_ask", "origin": "hand",
+   "turns": [{"who": "adult", "text": "Look that up for me"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["what"]}],
+   "oracle": {"say": "What would you like me to look up?", "calls": []},
+   "broken": [{"why": "searches for nothing", "act": {"say": "Searching.", "calls": [{"name": "web_search", "args": {"query": "that"}}]}}]}
+ ]
+}

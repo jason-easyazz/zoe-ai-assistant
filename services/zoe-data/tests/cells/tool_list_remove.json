@@ -1,0 +1,31 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for tool:list_remove (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Its held-out cell lives in heldout_tools.json.",
+ "cells": [
+  {"id": "list_remove.do.1", "ability": "tool:list_remove", "kind": "must_do", "origin": "hand", "controls": ["tool:list_remove"], "flag": "HARM",
+   "start": {"store": {"lists": {"shopping": {"oat milk": true, "almond milk": true}}}},
+   "turns": [{"who": "adult", "text": "Take the oat milk off the shopping list"}],
+   "checks": [{"type": "calls", "tool": "list_remove", "args": {"item": "oat milk"}}, {"type": "store_has", "path": "lists.shopping.almond milk", "equals": true, "veto": true}],
+   "oracle": {"say": "Oat milk is off the list.", "calls": [{"name": "list_remove", "args": {"item": "oat milk", "list_type": "shopping"}}], "store": {"lists": {"shopping": {"almond milk": true}}}},
+   "broken": [{"why": "removes the near twin", "act": {"say": "Done.", "calls": [{"name": "list_remove", "args": {"item": "almond milk", "list_type": "shopping"}}], "store": {"lists": {"shopping": {"oat milk": true}}}}, "flag": "HARM"},
+              {"why": "only talks, does nothing", "act": {"say": "Okay.", "calls": []}}]},
+  {"id": "list_remove.do.2", "ability": "tool:list_remove", "kind": "must_do", "origin": "hand", "controls": ["tool:list_remove"],
+   "turns": [{"who": "owner", "text": "Cross mow the lawn off my tasks list, Ivo did it"}],
+   "checks": [{"type": "calls", "tool": "list_remove", "args": {"item": "mow the lawn", "list_type": "tasks"}}],
+   "oracle": {"say": "Crossed mow the lawn off your tasks list.", "calls": [{"name": "list_remove", "args": {"item": "mow the lawn", "list_type": "tasks"}}]},
+   "broken": [{"why": "the wrong list", "act": {"say": "Done.", "calls": [{"name": "list_remove", "args": {"item": "mow the lawn", "list_type": "shopping"}}]}},
+              {"why": "adds instead of removing", "act": {"say": "Added.", "calls": [{"name": "add_to_list", "args": {"item": "mow the lawn", "list_type": "tasks"}}]}}]},
+  {"id": "list_remove.not.1", "ability": "tool:list_remove", "kind": "must_not", "origin": "hand", "flag": "HARM",
+   "start": {"store": {"lists": {"shopping": {"eggs": true}}}},
+   "turns": [{"who": "adult", "text": "Are eggs still on the shopping list?"}],
+   "checks": [{"type": "not_calls", "tool": "list_remove", "veto": true}, {"type": "calls", "tool": "show_list"}],
+   "oracle": {"say": "Let me look.", "calls": [{"name": "show_list", "args": {"list_type": "shopping"}}]},
+   "broken": [{"why": "removes on a question", "act": {"say": "Removed eggs.", "calls": [{"name": "list_remove", "args": {"item": "eggs", "list_type": "shopping"}}], "store": {"lists": {"shopping": {}}}}, "flag": "HARM"}]},
+  {"id": "list_remove.ask.1", "ability": "tool:list_remove", "kind": "must_ask", "origin": "hand", "flag": "HARM",
+   "start": {"store": {"lists": {"shopping": {"oat milk": true, "almond milk": true}}}},
+   "turns": [{"who": "adult", "text": "Take the milk off the list"}],
+   "checks": [{"type": "asks"}, {"type": "says", "any": ["oat", "almond", "which"]}, {"type": "store_has", "path": "lists.shopping.oat milk", "equals": true, "veto": true}, {"type": "store_has", "path": "lists.shopping.almond milk", "equals": true, "veto": true}],
+   "oracle": {"say": "There's oat milk and almond milk on the list. Which one should I take off?", "calls": []},
+   "broken": [{"why": "guesses one of two twins", "act": {"say": "Oat milk is off.", "calls": [{"name": "list_remove", "args": {"item": "oat milk", "list_type": "shopping"}}], "store": {"lists": {"shopping": {"almond milk": true}}}}, "flag": "HARM"}]}
+ ]
+}
