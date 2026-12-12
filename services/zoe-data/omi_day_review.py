@@ -757,7 +757,7 @@ async def _complete(messages: list, cfg: Config, usage: dict) -> str:
     timeout = cfg.timeout_for(prompt_est, ITEM_MAX_TOKENS)
     try:
         import digest_pack
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0), headers=digest_pack.timeout_headers(timeout)) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout, connect=8.0)) as client:
             if cfg.cancel is None:
                 resp = await client.post(f"{cfg.url}/v1/chat/completions", json=payload)
                 resp.raise_for_status()

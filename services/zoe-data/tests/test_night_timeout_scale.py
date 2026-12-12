@@ -93,8 +93,11 @@ def test_below_one_only_the_digests_own_callers_shrink(monkeypatch, raw, digest_
     assert odr.Config(decode_tok_s=3.6, prefill_tok_s=136.0).timeout_for(2400, 640) == round(base * new_mult, 1)
     cli = _load("zoe_self_review_cli_clamp", "scripts/maintenance/zoe-self-review.py")
     assert cli.call_timeout_s(3000, 160, 6.5, 180.0) == pytest.approx((20.0 + 160 / 6.5 * 1.5 + 3000 / 180.0) * new_mult)
-    wait, hdr = digest_pack.night_timeout(90.0)
-    assert wait == 90.0 * new_mult and (hdr == {} if new_mult == 1.0 else hdr == {"X-Zoe-Timeout-S": "90"})
+    kw = digest_pack.client_kwargs(digest_pack.scaled_timeout(90.0))
+    wait, hdr = kw["timeout"], kw.get("headers", {})
+    sent = raw in ("0.5", "3")                       # every caller sends its own base whenever the (valid) scale is not 1.0
+    assert wait == 90.0 * new_mult and hdr == ({"X-Zoe-Timeout-S": "90"} if sent else {})
+    assert digest_pack.timeout_headers(md._llm_timeout(40.0)) == ({"X-Zoe-Timeout-S": "40"} if sent else {})
 
 
 def test_one_variable_one_reader():
@@ -248,6 +251,7 @@ NOT_A_MODEL_CALL = {
     (ZD + "omi_day_review.py", "_brain_slots_busy"): "a 2 s /slots probe on the daytime lane",
     (ZD + "agent_sync.py", "_brain_registers_web_search"): "a 2 s brain capability probe",
     (MS + "zoe-nightly-dreaming.py", "_api"): "the zoe-data maintenance API (index compaction), not a model",
+    (ZD + "digest_pack.py", "client_kwargs"): "the factory itself: the one place an httpx.Timeout is built for a night model client",
     # NOT completions, so deliberately NOT scaled: a stalled tokenizer must hand over to the chars/2 fallback in 5 s, not 5 s x scale
     (ZD + "user_portrait.py", "_tokenize_count"): "a 5 s /tokenize count before the portrait call (its fallback is a conservative bound)",
 }
@@ -266,15 +270,14 @@ def _window_jobs() -> set:
 #: the calls a timeout may BE (each pinned to digest_pack.scaled_timeout by test_every_wrapper_routes_to_the_one_helper). ``timeout_for`` counts
 #: only as a METHOD (``cfg.timeout_for``): the module-level ``night_mind.timeout_for`` / ``digest_pack.timeout_for`` are unscaled.
 TIMEOUT_CALLS = {"scaled_timeout", "_llm_timeout", "_pass_timeout", "call_timeout_s"}
-PAIR_CALL = "night_timeout"            # returns (wait, headers) for ONE base: unpacked, the two cannot disagree
 
 
 def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
-    """``[(function, line)]`` of every HTTP client / request in ``src`` whose timeout is not the helper's, or whose headers are not the
-    helper's headers FOR THAT SAME timeout. Structural (ast), not textual: the timeout must BE a helper call (through a local, a
-    parameter whose every in-file caller passes one, a closure's free variable, an ``x if c else y`` of two, or a walrus), optionally
-    wrapped only in ``httpx.Timeout(<it>, ...)``; the headers must be ``timeout_headers(<the same name>)`` (alone or ``**``-merged into a
-    dict), or the second half of the same ``night_timeout(...)`` unpacking the timeout came from."""
+    """``[(function, line)]`` of every HTTP client / request in ``src`` that is not built the ONE way: ``httpx.AsyncClient(**digest_pack.
+    client_kwargs(<timeout>, ...))``, where ``<timeout>`` is a helper call (through a local - every binding of it, a parameter whose every
+    in-file caller passes one, a closure's free variable, a two-branch conditional, a walrus) and nothing else passes ``timeout=`` or
+    ``headers=``: not the client, not a request on it, not ``httpx.<verb>``. The wait and the X-Zoe-Timeout-S header come from the same
+    object inside ``client_kwargs``, so they cannot disagree; ``httpx.Timeout`` / ``urlopen`` outside a named exception are red."""
     import ast
 
     tree = ast.parse(src)
@@ -363,65 +366,33 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
             return bool(args) and all(timeout_ok(x, enclosing(x), depth + 1) for x in args)
         return False
 
-    def unwrap(e):
-        """``httpx.Timeout(x, ...)`` -> x (only that wrapper); a walrus -> its target name."""
-        if isinstance(e, ast.Call) and name_of(e) == "Timeout" and e.args:
-            e = e.args[0]
-        return ast.Name(id=e.target.id) if isinstance(e, ast.NamedExpr) else e
-
-    def headers_ok(h, t, fn) -> bool:
-        """The helper's headers for timeout ``t`` (``t`` None: for ANY helper timeout - a request inside a scaled client). A dict may
-        merge them in, unmodified: no literal X-Zoe-Timeout-S key, and the helper's ``**`` is the LAST ``**`` (nothing after overrides)."""
-        if h is None:
-            return False
-        if isinstance(h, ast.Dict):
-            literal = [k.value for k in h.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
-            spreads = [v for k, v in zip(h.keys, h.values) if k is None]
-            return (not any(x.lower() == "x-zoe-timeout-s" for x in literal) and bool(spreads) and headers_ok(spreads[-1], t, fn)
-                    and len(literal) + len(spreads) == len(h.keys))
-        if isinstance(h, ast.Call) and name_of(h) == "timeout_headers" and len(h.args) == 1 and isinstance(h.args[0], ast.Name):
-            return h.args[0].id == t.id if isinstance(t, ast.Name) else (t is None and timeout_ok(h.args[0], fn))
-        if isinstance(h, ast.Name):
-            bh = binding(h.id, fn)
-            if not (bh and bh[0] == "pair" and bh[2] == 1 and isinstance(bh[1].value, ast.Call) and name_of(bh[1].value) == PAIR_CALL):
-                return False
-            if t is None:
-                return True
-            bt = binding(t.id, fn) if isinstance(t, ast.Name) else None
-            return bool(bt and bt[0] == "pair" and bh[1] is bt[1] and bt[2] == 0)
+    def factory_ok(e, fn) -> bool:
+        if isinstance(e, ast.Call) and name_of(e) == "client_kwargs" and e.args:
+            return timeout_ok(e.args[0], fn)
+        if isinstance(e, ast.Name):
+            b = binding(e.id, fn)
+            return bool(b and b[0] == "assign" and factory_ok(b[1], fn))
         return False
 
+    verbs = ("get", "post", "put", "patch", "delete", "request", "stream", "send")
     bad = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         n = name_of(node)
-        tmo = next((k.value for k in node.keywords if k.arg == "timeout"), None)
         on_httpx = isinstance(node.func, ast.Attribute) and getattr(node.func.value, "id", "") == "httpx"
-        verbs = ("get", "post", "put", "patch", "delete", "request", "stream")
-        client = n in ("AsyncClient", "Client")
-        module_request = (on_httpx and n in verbs) or n == "urlopen"
-        instance_request = not on_httpx and n in verbs and tmo is not None
-        hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
-        if not on_httpx and n in verbs and tmo is None and hdr is not None:
-            fn = enclosing(node)                   # a request's own headers inside a scaled client: only the helper's, unmodified
-            if (rel, getattr(fn, "name", "")) not in NOT_A_MODEL_CALL and not headers_ok(hdr, None, fn):
-                bad.append((getattr(fn, "name", "<module>"), node.lineno))
-            continue
-        if client or module_request or instance_request:
-            needs_headers = n != "urlopen"
-        elif n == "Timeout" and node.args and not isinstance(parents.get(node), ast.keyword):
-            tmo, needs_headers = node.args[0], False
+        own = [k.arg for k in node.keywords if k.arg in ("timeout", "headers")]
+        spread = [k.value for k in node.keywords if k.arg is None]
+        if n in ("AsyncClient", "Client") or (on_httpx and n in verbs):
+            wrong = bool(own) or len(spread) != 1 or not factory_ok(spread[0], enclosing(node))
+        elif n in verbs:
+            wrong = bool(own)                                  # a request on a client: the client's timeout and header, untouched
+        elif n == "urlopen" or (on_httpx and n == "Timeout"):
+            wrong = True                                       # only inside a named exception (or inside client_kwargs itself)
         else:
             continue
         fn = enclosing(node)
-        if (rel, getattr(fn, "name", "")) in NOT_A_MODEL_CALL:
-            continue
-        hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
-        inner = unwrap(tmo) if tmo is not None else None
-        # no timeout (the library default), a timeout that is not the helper's, or headers not the helper's for THAT timeout: red
-        if inner is None or not timeout_ok(tmo if not isinstance(tmo, ast.Call) or name_of(tmo) != "Timeout" else tmo.args[0], fn) \
-                or (needs_headers and not headers_ok(hdr, inner, fn)):
+        if wrong and (rel, getattr(fn, "name", "")) not in NOT_A_MODEL_CALL:
             bad.append((getattr(fn, "name", "<module>"), node.lineno))
     return bad
 
@@ -440,72 +411,47 @@ def test_every_night_job_timeout_goes_through_the_helper():
     assert bad == {}, bad
 
 
-def test_the_scan_says_red():
-    """Red controls: a bare number, a local from a bare number, and a closure parameter all count; a helper does not."""
-    assert unscaled_timeouts("import httpx\nasync def f():\n    async with httpx.AsyncClient(timeout=45.0) as c:\n        pass\n")
-    assert unscaled_timeouts("import httpx\ndef f(m):\n    t = 20.0 + m / 6.5\n    return httpx.Timeout(t, connect=8.0)\n")
-    assert unscaled_timeouts("import httpx\ndef mk(s):\n    async def call():\n        async with httpx.AsyncClient(timeout=httpx.Timeout(s)) as c:\n            pass\n    return call\n")
-    assert unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    async with httpx.AsyncClient(timeout=digest_pack.scaled_timeout(45.0)) as c:\n        pass\n"), \
-        "a scaled client without the X-Zoe-Timeout-S headers is red"
-    assert unscaled_timeouts("import httpx\nasync def f():\n    async with httpx.AsyncClient() as c:\n        pass\n"), \
-        "a client with NO timeout (the library default) is red"
-    assert unscaled_timeouts("import httpx\nasync def f():\n    return httpx.post('http://x/v1/chat/completions', json={})\n"), \
-        "a module-level request with no timeout is red"
-    assert unscaled_timeouts("import httpx, digest_pack\nasync def f(c):\n    await c.post('u', json={}, timeout=digest_pack.scaled_timeout(9.0))\n"), \
-        "a per-request scaled timeout without the per-request headers is red"
-    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f(c):\n    t, h = digest_pack.night_timeout(9.0)\n"
-                                 "    await c.post('u', json={}, timeout=t, headers=h)\n")
-    assert not unscaled_timeouts("import httpx, digest_pack\nasync def f():\n    t, h = digest_pack.night_timeout(45.0)\n"
-                                 "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n")
-    assert not unscaled_timeouts("import httpx\nasync def g(t):\n    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"
-                                 "        pass\nasync def h():\n    await g(_llm_timeout(9.0))\n")
+F = "import httpx, digest_pack\nasync def f(c, x):\n"
+GOOD = [
+    F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(digest_pack.scaled_timeout(45.0), connect=8.0)) as c:\n        pass\n",
+    F + "    t = _llm_timeout(9.0)\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        await c.post('u', json={})\n",
+    F + "    if x:\n        t = digest_pack.scaled_timeout(45)\n    else:\n        t = digest_pack.scaled_timeout(9)\n"
+        "    kw = digest_pack.client_kwargs(t)\n    async with httpx.AsyncClient(**kw) as c:\n        pass\n",
+    "import httpx, digest_pack\nasync def g(t):\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        pass\n"
+    "async def h():\n    await g(_pass_timeout(45.0, '', '', 64))\n",
+]
+RED = {
+    "a bare number": F + "    async with httpx.AsyncClient(timeout=45.0) as c:\n        pass\n",
+    "no timeout at all (the library default)": F + "    async with httpx.AsyncClient() as c:\n        pass\n",
+    "a module-level request with no timeout": F + "    return httpx.post('http://x/v1/chat/completions', json={})\n",
+    "own timeout= beside the factory": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0)), timeout=45) as c:\n        pass\n",
+    "own headers= beside the factory": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0)), headers={}) as c:\n        pass\n",
+    "the factory on a number": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(45.0)) as c:\n        pass\n",
+    "an expression that only contains the helper": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(digest_pack.scaled_timeout(45) * 0 + 45)) as c:\n        pass\n",
+    "a reassigned timeout": F + "    t = digest_pack.scaled_timeout(45)\n    t = 45\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        pass\n",
+    "a reassigned factory result": F + "    kw = digest_pack.client_kwargs(_llm_timeout(9.0))\n    kw = {}\n    async with httpx.AsyncClient(**kw) as c:\n        pass\n",
+    "a closure's own parameter": "import httpx, digest_pack\ndef mk(s):\n    async def call():\n"
+                                 "        async with httpx.AsyncClient(**digest_pack.client_kwargs(s)) as c:\n            pass\n    return call\n",
+    "a per-request forged header": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0))) as c:\n"
+                                   "        await c.post('u', headers={'X-Zoe-Timeout-S': '1'})\n",
+    "the reviewer's example: a request header for another base":
+        F + "    t = digest_pack.scaled_timeout(90)\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n"
+            "        u = digest_pack.scaled_timeout(9)\n        await c.post('u', headers=digest_pack.timeout_headers(u))\n",
+    "a per-request timeout": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0))) as c:\n"
+                             "        await c.post('u', timeout=digest_pack.scaled_timeout(9.0))\n",
+    "a hand-built httpx.Timeout": F + "    t = httpx.Timeout(_llm_timeout(9.0), connect=8.0)\n",
+    "two spreads": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0)), **x) as c:\n        pass\n",
+}
 
 
-def test_the_scan_says_red_on_lookalikes_and_mismatched_bases():
-    """The helper must BE the timeout (not appear somewhere in it), the headers must be the helper's for THAT timeout."""
-    H = "import httpx, digest_pack\nasync def f():\n"
-    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0) * 0 + 45\n"
-                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n"), \
-        "an expression that merely CONTAINS the helper is red"
-    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
-                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(45)) as c:\n        pass\n"), \
-        "headers for a different value than the timeout are red"
-    assert unscaled_timeouts(H + "    t1 = digest_pack.scaled_timeout(45.0)\n    t2 = digest_pack.scaled_timeout(9.0)\n"
-                             "    async with httpx.AsyncClient(timeout=t1, headers=digest_pack.timeout_headers(t2)) as c:\n        pass\n"), \
-        "mismatched bases (two helper calls) are red"
-    assert unscaled_timeouts(H + "    a, h = digest_pack.night_timeout(45.0)\n    b, _ = digest_pack.night_timeout(9.0)\n"
-                             "    async with httpx.AsyncClient(timeout=b, headers=h) as c:\n        pass\n"), \
-        "mismatched bases (two night_timeout pairs) are red"
-    assert not unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
-                                 "    async with httpx.AsyncClient(timeout=httpx.Timeout(t, connect=8.0),"
-                                 " headers={**digest_pack.timeout_headers(t), 'Accept': 'x'}) as c:\n        pass\n")
+@pytest.mark.parametrize("why", sorted(RED))
+def test_the_scan_says_red(why):
+    assert unscaled_timeouts(RED[why]), why
 
 
-def test_the_scan_says_red_on_per_request_headers():
-    """A request inside a scaled client may not set X-Zoe-Timeout-S itself, nor replace or override the helper's headers."""
-    H = "import httpx, digest_pack\nasync def f():\n    t = digest_pack.scaled_timeout(9.0)\n" \
-        "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"
-    assert unscaled_timeouts(H + "        await c.post('u', json={}, headers={'X-Zoe-Timeout-S': '1'})\n"), "a forged header is red"
-    assert unscaled_timeouts(H + "        await c.post('u', json={}, headers={'Accept': 'x'})\n"), "headers that drop the helper's are red"
-    assert unscaled_timeouts(H + "        await c.post('u', headers={**digest_pack.timeout_headers(t), 'x-zoe-timeout-s': '1'})\n"), \
-        "a merge that overrides the helper's header is red"
-    assert unscaled_timeouts(H + "        await c.post('u', headers={**digest_pack.timeout_headers(t), **other})\n"), \
-        "a merge where something else may override the helper's headers is red"
-    assert not unscaled_timeouts(H + "        await c.post('u', json={}, headers={'Accept': 'x', **digest_pack.timeout_headers(t)})\n")
-    assert not unscaled_timeouts(H + "        await c.post('u', json={})\n")
-
-
-def test_the_scan_says_red_on_a_reassigned_name():
-    """The FIRST binding is not enough: a timeout or headers name assigned again before the call is judged on every binding."""
-    H = "import httpx, digest_pack\nasync def f():\n"
-    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45)\n    t = 45\n"
-                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n"), \
-        "a reassigned timeout is red"
-    assert unscaled_timeouts(H + "    t, h = digest_pack.night_timeout(45)\n    h = {}\n"
-                             "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n"), \
-        "a reassigned headers name is red"
-    assert not unscaled_timeouts(H + "    if x:\n        t = digest_pack.scaled_timeout(45)\n    else:\n        t = digest_pack.scaled_timeout(9)\n"
-                                 "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n")
+@pytest.mark.parametrize("i", range(len(GOOD)))
+def test_the_scan_passes_the_one_way(i):
+    assert not unscaled_timeouts(GOOD[i]), GOOD[i]
 
 
 def test_every_wrapper_routes_to_the_one_helper():
@@ -520,11 +466,11 @@ def test_every_wrapper_routes_to_the_one_helper():
 # ── X-Zoe-Timeout-S: every night caller tells the proxy its own base ──────────────────────────────────────────────────
 
 def test_helper_returns_the_wait_and_the_header(monkeypatch):
-    assert digest_pack.night_timeout(90.0) == (90.0, {})
+    assert digest_pack.client_kwargs(digest_pack.scaled_timeout(90.0)) == {"timeout": 90.0}
     assert digest_pack.timeout_headers(90.0) == {}
     monkeypatch.setenv(ENV, "2.4")
-    wait, hdr = digest_pack.night_timeout(90.0)
-    assert math.isclose(wait, 216.0) and hdr == {"X-Zoe-Timeout-S": "90"}
+    kw = digest_pack.client_kwargs(digest_pack.scaled_timeout(90.0), connect=8.0)
+    assert math.isclose(kw["timeout"].read, 216.0) and kw["timeout"].connect == 8.0 and kw["headers"] == {"X-Zoe-Timeout-S": "90"}
     assert digest_pack.timeout_headers(digest_pack.scaled_timeout(221.7, ndigits=1)) == {"X-Zoe-Timeout-S": "221.7"}
 
 
@@ -595,11 +541,12 @@ def test_header_absent_at_default_and_present_with_the_base_when_scaled(monkeypa
 def test_header_check_says_red_when_a_caller_drops_the_header(monkeypatch):
     """Red control on a REAL caller: the clean read's client with its ``headers=`` removed (a source copy) sends no header when scaled."""
     src = Path(orc.__file__).read_text(encoding="utf-8")
-    assert src.count(", headers=headers)") == 1
+    shape = "**digest_pack.client_kwargs(digest_pack.scaled_timeout(timeout_s), connect=8.0)"
+    assert src.count(shape) == 1
     broken = types.ModuleType("omi_repass_clean_no_header")
     import sys
     monkeypatch.setitem(sys.modules, broken.__name__, broken)        # its dataclasses look their module up by name
-    exec(compile(src.replace(", headers=headers)", ")"), "omi_repass_clean_no_header", "exec"), broken.__dict__)
+    exec(compile(src.replace(shape, "timeout=httpx.Timeout(digest_pack.scaled_timeout(timeout_s), connect=8.0)"), "omi_repass_clean_no_header", "exec"), broken.__dict__)
     monkeypatch.setenv(ENV, "2.4")
     monkeypatch.setattr(httpx, "AsyncClient", _Hdrs)
     _Capture.seen = []

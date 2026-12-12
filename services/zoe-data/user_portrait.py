@@ -338,8 +338,7 @@ async def _call_llm_for_portrait(prompt: str) -> str:
     }
     try:
         import digest_pack      # the night window's ONE timeout scale (ZOE_DIGEST_LLM_TIMEOUT_SCALE; unset = 90 s, as before)
-        timeout, headers = digest_pack.night_timeout(90.0)
-        async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(digest_pack.scaled_timeout(90.0))) as client:
             resp = await client.post(url, json=payload)
             resp.raise_for_status()
             data = resp.json()
