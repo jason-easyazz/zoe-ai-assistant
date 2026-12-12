@@ -205,7 +205,8 @@ def _plus(hhmm: str, mins: int) -> str:
 
 @kernel_door.scoped
 async def _fetch(owner: str, event_id: str) -> Optional[dict]:
-    """The card's fields, read BY ID from the requester's own row (``calendar_read.load_for_write``); None when it is gone."""
+    """The card's fields, read BY ID from the requester's own row (``calendar_read.load_for_write``); None when it is gone.
+    A read that FAILED raises ``core.Unavailable``: it is never reported as "gone"."""
     try:
         import calendar_read
         from db_compat import get_compat_db
@@ -214,7 +215,7 @@ async def _fetch(owner: str, event_id: str) -> Optional[dict]:
             row = await calendar_read.load_for_write(db, owner, event_id, own_only=True)
     except Exception as exc:  # noqa: BLE001
         logger.info("event card: read unavailable (%s)", type(exc).__name__)
-        return None
+        raise core.Unavailable() from None
     if not row:
         return None
     start, end = _hhmm(row.get("start_time")), _hhmm(row.get("end_time"))
@@ -263,7 +264,10 @@ async def _tool(name: str, args: dict, still_open) -> dict:
 
 @kernel_door.scoped
 async def _revise(owner: str, event_id: str, updates: dict, still_open) -> str:
-    cur = await _fetch(owner, event_id)
+    try:
+        cur = await _fetch(owner, event_id)
+    except core.Unavailable:
+        return "failed"
     if cur is None:
         return "gone"
     args: dict = {}

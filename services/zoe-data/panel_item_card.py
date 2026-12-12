@@ -56,6 +56,10 @@ NOT_NOW_LINE = "I can't add that just now. Please ask me again in a moment."
 OK_LINE = "Okay."
 
 
+class Unavailable(Exception):
+    """An adapter's ``fetch`` could not READ its store (a database error). Never the same answer as "the item is gone"."""
+
+
 @dataclass
 class Saved:
     """What ``Adapter.save`` wrote: the ids of the rows THIS save wrote (its own receipts), the line to say, guessed fields."""
@@ -466,14 +470,17 @@ def close(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Ou
 
 
 async def read(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> tuple:
-    """(state, data): ``open`` with the item's fields fetched BY ID, ``gone`` (closed, removed, erased, never known), or
-    ``not_yours``."""
+    """(state, data): ``open`` with the item's fields fetched BY ID, ``gone`` (closed, removed, erased, never known),
+    ``unavailable`` (the item could not be READ just now: the card is still open), or ``not_yours``."""
     card = get(card_id)
     if card is None or not _open(card):
         return "gone", None
     if not may_act(card, caller, panel_tap=panel_tap):
         return "not_yours", None
-    fields = await adapter(card.kind).fetch(card.owner, card.item_id)
+    try:
+        fields = await adapter(card.kind).fetch(card.owner, card.item_id)
+    except Unavailable:
+        return "unavailable", None      # the store could not be read: NOT "gone" (the page keeps the card and asks again)
     if fields is None or not _open(card):
         return "gone", None
     left = None if card.deadline is None else max(0, int((card.deadline - time.monotonic()) * 1000))
@@ -509,7 +516,10 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
         return None
     ad = adapter(card.kind)
     mark = seen(card.owner)
-    fields = await ad.fetch(card.owner, card.item_id) if not (cancel or confirm) else {}
+    try:
+        fields = await ad.fetch(card.owner, card.item_id) if not (cancel or confirm) else {}
+    except Unavailable:
+        fields = None
     turn = None if (cancel or confirm) else ad.parse(text, fields or {})
     if not (cancel or confirm or turn is not None):
         return None

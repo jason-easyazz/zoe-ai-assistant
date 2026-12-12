@@ -725,6 +725,24 @@ def test_the_window_ending_during_the_revisions_own_read_still_refuses_the_write
     assert _row(world, "Zorbleton night")["start_time"].startswith("16:00")
 
 
+def test_a_read_that_fails_is_unavailable_never_gone(world, monkeypatch):
+    """A database error on the card's read is not "the event is gone": the card stays open and the next read answers."""
+    import calendar_read
+
+    out = _add(world)
+    real = calendar_read.load_for_write
+
+    async def _down(*a, **k):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(calendar_read, "load_for_write", _down)
+    assert asyncio.run(core.read(out.card_id, world.ANN)) == ("unavailable", None)
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "failed"
+    monkeypatch.setattr(calendar_read, "load_for_write", real)
+    state, data = asyncio.run(core.read(out.card_id, world.ANN))
+    assert state == "open" and data["time"].startswith("16:00")
+
+
 # ── requester only, on every entry point, for every guest-shaped id ─────────────────────────────────────────────────────────
 GUEST_SHAPED = ("guest", "GUEST", "guest-0001", "voice-guest", "voice-daemon", "anonymous", "", None)
 

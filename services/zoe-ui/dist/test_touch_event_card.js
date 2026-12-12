@@ -323,6 +323,53 @@ async function check(name, fn) {
         waiting.shift()(); await settle();
         assert.strictEqual(posts(b, 'revise').length, 2);
     });
+    await check('Done while changes are still on their way waits for them: the last value is written BEFORE the close', async () => {
+        const waiting = [];
+        const b = panel((m, url, body) => {
+            if (m === 'GET') return { status: 'ok', state: 'open', data: ITEM() };
+            if (body && body.op === 'revise') return new Promise((r) => waiting.push(() => r({ status: 'ok', line: '' })));
+            return { status: 'ok' };
+        });
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'when')); await settle();
+        tapOn(b, b.modal.querySelector('.evlen[data-min="60"]'));
+        tapOn(b, b.modal.querySelector('.evlen[data-min="90"]'));
+        tapOn(b, btnX(b, 'close')); await settle();
+        assert(!posts(b, 'close').length && b.modal.querySelector('.evcard'), 'closed over a change still on its way');
+        waiting.shift()(); await settle(); b.runTimers(200); await settle();
+        assert(!posts(b, 'close').length, 'closed before the queued change was sent and answered');
+        waiting.shift()(); await settle(); b.runTimers(200); await settle();
+        const order = b.sent.filter((x) => x[0] === 'POST').map((x) => x[2].op + ':' + (x[2].value || ''));
+        assert.deepStrictEqual(order, ['revise:60', 'revise:90', 'close:']);
+        assert(!b.modal.querySelector('.evcard'));
+    });
+    await check('Done over a change that never lands says so before the card goes', async () => {
+        const b = panel((m, url, body) => {
+            if (m === 'GET') return { status: 'ok', state: 'open', data: ITEM() };
+            if (body && body.op === 'revise') return new Promise(() => {});
+            return { status: 'ok' };
+        });
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'when')); await settle();
+        tapOn(b, b.modal.querySelector('.evlen[data-min="60"]'));
+        tapOn(b, btnX(b, 'close')); await settle();
+        b.runTimers(4300); await settle();
+        assert(/didn.t reach Zoe/.test(b.modal.textContent) && !posts(b, 'close').length, 'the lost change was dropped silently');
+        b.runTimers(3100); await settle();
+        assert(!b.modal.querySelector('.evcard') && posts(b, 'close').length === 1);
+    });
+    await check('a read that FAILED (unavailable) keeps the card and the re-check asks again', async () => {
+        let down = false;
+        const b = panel((m) => (m === 'GET' ? (down ? { status: 'ok', state: 'unavailable' } : { status: 'ok', state: 'open', data: ITEM() }) : { status: 'ok' }));
+        b.card.push(OPEN); await settle();
+        down = true;                                              // the store cannot be read for a moment
+        b.runTimers(2100); await settle();
+        assert(b.modal.querySelector('.evcard'), 'a failed read hid the card');
+        down = false;
+        const before = gets(b);
+        b.runTimers(2100); await settle();
+        assert(b.modal.querySelector('.evcard') && gets(b) > before, 'the re-check stopped after a failed read');
+    });
     await check('a snapshot read before a newer touch change never paints the older value', async () => {
         let release = null, n = 0;
         const b = panel((m, url, body) => {
