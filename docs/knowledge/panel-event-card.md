@@ -43,9 +43,15 @@ signed in as someone else never counts. Reading the card follows the same rule.
   transcript (the daemon's window is 5 s and closes silently), 3 s after Zoe is done if no window opens (no follow-ups on
   that path, or the 5-follow-up limit), 30 s into a turn that never finishes, or 12 s after it opened if no voice event
   arrives at all. It then tells the server (`op: close`).
-- The server has no end-of-listening signal of its own: it accepts a spoken change only on a follow-up / conversation window
-  turn (`window` in the turn payload), closes the card on the next wake-word turn on that panel, takes the page's close, and
-  never accepts any change more than `CAP_S` (60 s) after the card's last activity.
+- The server ends listening itself, whether or not the page's close arrives (the page retries a failed close once and sends
+  an owed one again on its next contact):
+  - every turn on that panel reaches `panel_item_card.note_turn` first thing in `voice_command`: one that is not a follow-up /
+    conversation-window turn (a new wake word, a typed turn, any other kind) closes the panel's voice cards;
+  - its own clock mirrors the page: `LISTEN_IDLE_S` (8 s: the page's 7 s unanswered window plus a margin) after Zoe's line
+    ends or the daemon opens a follow-up window (`/api/voice/wake` -> `note_wake`), and `LISTEN_TURN_S` (31 s) after a
+    follow-up turn that ARRIVED in time; a window that opens after listening ended does not revive the card;
+  - it accepts a spoken change only on a follow-up / conversation window turn, takes the page's close, and never accepts any
+    change more than `CAP_S` (60 s) after the card's last activity.
 - A card opened without a voice session (a typed turn): `WINDOW_S` (5 s) after its line, restarted by each accepted change.
 - Every limit is checked on the server right before the write. A late change is answered truthfully ("That's saved now. Ask
   me again to change it.") and changes nothing.

@@ -4018,6 +4018,9 @@ async def voice_command(
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
     panel_id = _lane_panel_id(payload, caller, "command")
+    if _pec.enabled():      # the just-added card hears every turn on its panel: any turn that is not a follow-up ends listening
+        _pic.note_turn(panel_id, window_turn=(payload or {}).get("window") in ("followup", "conversation"),
+                       at=(payload or {}).get("_t_turn_start"))
     # Only a member's OWN session is not the panel; every in-process caller keeps the panel lookups it always had.
     _panel_caller = (caller or {}).get("source") != "session"
     identified_user_id: Optional[str] = None
@@ -7727,6 +7730,8 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
         ack_variant = {"audio_path": ""}
 
     logger.info("voice/wake panel=%s", panel_id)
+    if _pec.enabled():      # a listening window opened on this panel: its just-added card stays revisable a little longer
+        _pic.note_wake(panel_id)
 
     # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
     # timestamp nothing reads).

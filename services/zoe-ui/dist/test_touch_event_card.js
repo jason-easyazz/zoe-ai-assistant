@@ -275,6 +275,26 @@ async function check(name, fn) {
         assert(!b.modal.querySelector('.evcard') && posts(b, 'close').length === 1 && !posts(b, 'remove').length);
     });
 
+    await check('a failed close is retried once, and one still owed is sent again on the next contact', async () => {
+        let fail = 2;
+        const b = panel((m, url, body) => {
+            if (m === 'GET') return { status: 'ok', state: 'open', data: ITEM() };
+            if (body && body.op === 'close' && fail > 0) { fail--; throw new Error('http 503'); }
+            return { status: 'ok' };
+        });
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'close')); await settle();
+        assert(!b.modal.querySelector('.evcard'), 'the card hides at once');
+        assert.strictEqual(posts(b, 'close').length, 1);
+        b.runTimers(1600); await settle();
+        assert.strictEqual(posts(b, 'close').length, 2, 'retried once');
+        b.runTimers(5000); await settle();
+        assert.strictEqual(posts(b, 'close').length, 2, 'never more than once on its own');
+        b.card.recheck(); await settle();                          // the next contact (a reconnect)
+        assert.strictEqual(posts(b, 'close').length, 3);
+        b.card.recheck(); await settle();
+        assert.strictEqual(posts(b, 'close').length, 3, 'delivered: no longer owed');
+    });
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.evcard\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
         assert(css.length >= 3, 'card control rules not found');

@@ -42,6 +42,10 @@ logger = logging.getLogger(__name__)
 
 WINDOW_S = 5.0          # a card opened WITHOUT a voice session: open this long after it is shown (owner, 2026-12-10)
 CAP_S = 60.0            # safety cap: never revisable this long after the card's last activity (a lost end-of-listening signal)
+#: a VOICE card's server-side end of listening, mirroring the page (touch/home.html EVCARD): a follow-up window the daemon opens
+#: (``/api/voice/wake``) and nobody answers ends 7 s later there, a turn that is running 30 s; a second of margin each
+LISTEN_IDLE_S = 8.0     # after the line ends or a window opens, a follow-up turn must ARRIVE within this
+LISTEN_TURN_S = 31.0    # a follow-up turn on the panel (card words or not) keeps it open this long for its own answer
 ACTION = "panel_item_card"      # the one push type: {op: open | changed | removed | close, card_id, kind[, fields]}
 
 NOT_YOURS_LINE = "I can't change that for you. Only the person who added it can."
@@ -68,8 +72,10 @@ class Adapter:
     save: Callable[[str, dict], Awaitable[Saved]]                       # (owner, request) -> Saved
     fetch: Callable[[str, str], Awaitable[Optional[dict]]]              # (owner, item_id) -> the fields the card shows, or None
     revise: Callable[[str, str, dict, Callable[[], bool]], Awaitable[str]]   # (.., updates, still_open) -> ok|late|gone|failed|<line>
-    take_off: Callable[[str, str, Callable[[], bool]], Awaitable[str]]  # the type's own delete, by id: (owner, item_id, still_open)
-                                                                        # -> ok|late|failed (named so: it never removes memory rows)
+    # Removes the type's own row (for events: a CALENDAR row, through the brain's calendar tool) by id, never a memory row:
+    # (owner, item_id, still_open) -> ok|late|failed. Named ``take_off``, not ``delete``: test_memory_loss_class treats every
+    # ``.delete`` attribute in the service as a possible memory-row removal outside the audited paths.
+    take_off: Callable[[str, str, Callable[[], bool]], Awaitable[str]]
     erase: Callable[[str, str], Awaitable[Any]]                         # a HARD erase by id (raises on failure)
     parse: Callable[[str, dict], Any]                                   # (text, fields) -> .updates/.reply, or None
     touch_fields: tuple = ()
@@ -331,8 +337,31 @@ def shown(card_id: str, *, spoken_s: float = 0.0) -> None:
     if c is None or c.closed:
         return
     c.last_at = time.monotonic() + max(0.0, spoken_s)
-    if not c.listening:
-        c.deadline = c.last_at + WINDOW_S
+    c.deadline = c.last_at + (LISTEN_IDLE_S if c.listening else WINDOW_S)
+
+
+def note_wake(panel_id: Optional[str]) -> None:
+    """A listening window opened on this panel (the daemon's ``/api/voice/wake``): its still-open voice cards get ``LISTEN_IDLE_S``
+    from now. A card whose listening already ended stays ended."""
+    now = time.monotonic()
+    for c in list(_CARDS.values()):
+        if c.panel_id == panel_id and c.listening and _open(c, now):
+            c.deadline = max(c.deadline or 0.0, now + LISTEN_IDLE_S)
+
+
+def note_turn(panel_id: Optional[str], *, window_turn: bool, at: Optional[float] = None) -> None:
+    """EVERY voice turn on this panel (``voice_command``, before anything else answers it): a turn that is not a follow-up or
+    conversation-window turn (a new wake word, a typed turn, any other kind) ends listening for its voice cards; a follow-up
+    that ARRIVED (``at``, the upload's arrival) while the card was still listening keeps it open for that turn's answer."""
+    now = time.monotonic()
+    at = now if at is None else float(at)
+    for c in list(_CARDS.values()):
+        if c.panel_id != panel_id or not c.listening or c.closed:
+            continue
+        if not window_turn:
+            _close(c)
+        elif _open(c, at):
+            c.deadline = max(c.deadline or 0.0, now + LISTEN_TURN_S)
 
 
 def audio_seconds(body: bytes, text: str = "") -> float:
@@ -358,6 +387,8 @@ def _touch(card: Card) -> None:
     card.last_at = time.monotonic()
     if not card.listening:
         card.deadline = card.last_at + WINDOW_S
+    else:      # an accepted change by touch: listening is plainly still on (the page shows it), never shorter than before
+        card.deadline = max(card.deadline or 0.0, card.last_at + LISTEN_IDLE_S)
 
 
 async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_tap: bool = False, line: str = "") -> Outcome:
@@ -451,7 +482,9 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
     ``window_turn``: the turn came in a follow-up / conversation window (no new wake word)."""
     card = _newest(panel_id, speaker) or _newest(panel_id)
     if card is None:
-        late = [c for c in _CARDS.values() if c.panel_id == panel_id and not c.listening and owns(c.owner, speaker)]
+        # a card whose time ran out (its seconds, or listening ended on the server's clock) but that nobody closed: a late
+        # revision is told so. One closed explicitly (a new wake word, Done, the page) is ordinary chat's again.
+        late = [c for c in _CARDS.values() if c.panel_id == panel_id and not c.closed and owns(c.owner, speaker)]
         if not late:
             return None
         card = max(late, key=lambda c: c.last_at)      # a card without a voice session that closed: a late revision is told so

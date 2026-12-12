@@ -256,13 +256,58 @@ def test_a_card_without_a_voice_session_closes_after_its_window_and_a_revision_r
     assert _row(world, event_id=rid)["start_time"].startswith("18:00")
 
 
-def test_a_listening_card_has_no_timer_but_the_safety_cap_ends_it(world):
+def test_a_listening_card_is_ended_by_the_safety_cap_whatever_its_listening_clock_says(world):
     out = _add(world, listening=True)
     core.shown(out.card_id, spoken_s=2.0)
     card = core.get(out.card_id)
-    assert card.deadline is None
-    card.last_at = time.monotonic() - core.CAP_S - 1                     # the end-of-listening signal was lost
+    card.deadline = time.monotonic() + 1000                             # (listening kept extending it)
+    card.last_at = time.monotonic() - core.CAP_S - 1
     assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
+
+
+# ── the SERVER ends listening (not only the page's close) ───────────────────────────────────────────────────────────────────
+def test_any_turn_on_the_panel_that_is_not_a_follow_up_ends_listening(world):
+    """A new wake word, a typed turn, any turn kind without a follow-up / conversation window: the voice card closes on the
+    server and a later revision is refused. Controls: a follow-up turn keeps it; a turn on ANOTHER panel does not touch it."""
+    out = _add(world, listening=True)
+    core.shown(out.card_id)
+    core.note_turn("panel-other", window_turn=False)
+    core.note_turn(PANEL, window_turn=True)
+    assert core._open(core.get(out.card_id))
+    core.note_turn(PANEL, window_turn=False)
+    assert core.get(out.card_id).closed
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
+    assert _row(world, "Zorbleton night")["start_time"].startswith("16:00")
+
+
+def test_listening_ends_on_the_servers_own_clock_when_no_close_arrives(world):
+    """No close from the page (it was lost): ``LISTEN_IDLE_S`` after the line ends (or the last window opened) the card refuses
+    revisions, by touch or by voice, and says so truthfully. A window that opens in time extends it; one after does not revive
+    it. Control: inside the time the same revision lands."""
+    out = _add(world, listening=True)
+    core.shown(out.card_id)
+    card = core.get(out.card_id)
+    assert abs(card.deadline - (card.last_at + core.LISTEN_IDLE_S)) < 0.01
+    card.deadline = time.monotonic() + 0.5
+    core.note_wake(PANEL)                                               # a follow-up window opened in time
+    assert card.deadline > time.monotonic() + core.LISTEN_IDLE_S - 1
+    card.deadline = time.monotonic() - 0.01                             # ... and closed unanswered: the page's close was lost
+    core.note_wake(PANEL)                                               # a later window does not revive it
+    assert not core._open(card)
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
+    assert _say(world, "change the time to 5").line == core.CLOSED_LINE
+    assert _row(world, "Zorbleton night")["start_time"].startswith("16:00")
+
+
+def test_a_follow_up_that_arrived_in_time_keeps_the_card_for_its_answer(world):
+    out = _add(world, listening=True)
+    core.shown(out.card_id)
+    card = core.get(out.card_id)
+    core.note_turn(PANEL, window_turn=True, at=time.monotonic())
+    assert card.deadline >= time.monotonic() + core.LISTEN_TURN_S - 1
+    card.deadline = time.monotonic() - 5
+    core.note_turn(PANEL, window_turn=True, at=time.monotonic())      # arrived after listening ended: no extension
+    assert not core._open(card)
 
 
 def test_the_page_closing_it_ends_revisions(world):

@@ -138,7 +138,7 @@ def test_flag_on_saves_at_once_says_added_and_shows_the_card(card_world, monkeyp
     assert out["reply"].startswith("Added: Quiz night") and card_world.forms == [] and panel_form_state.get_active_form(PANEL) is None
     assert _ops(card_world) == ["open"] and "Quiz" not in repr(card_world.sent)
     card = core.get(card_world.sent[0]["payload"]["card_id"])
-    assert card.listening and card.deadline is None and card.owner == OWNER
+    assert card.listening and card.owner == OWNER and card.deadline - card.last_at == core.LISTEN_IDLE_S
 
 
 def test_a_typed_add_gets_the_few_seconds_window(card_world, monkeypatch):
@@ -278,3 +278,21 @@ def test_a_forget_during_the_added_line_stores_nothing_of_the_turn(card_world, m
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     out = asyncio.run(_turn(f"{TRIGGER} again please"))
     assert out["reply"] == core.OK_LINE and saved == [] and mined == []
+
+
+
+def test_a_typed_turn_or_a_wake_ends_or_extends_a_voice_card_through_the_real_routes(card_world, monkeypatch):
+    """The real ``voice_command`` closes the voice card on a typed (no-window) turn about something else; the real
+    ``/api/voice/wake`` extends an open one. Control: without the card flag nothing is noted."""
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    card = core.get(card_world.sent[0]["payload"]["card_id"])
+    card.deadline = before = time.monotonic() + 0.5
+    try:
+        asyncio.run(voice_tts.voice_wake({"panel_id": PANEL}, caller={"source": "device", "panel_id": PANEL,
+                                                                      "user_id": "voice-daemon"}))
+    except BaseException:  # noqa: BLE001 - the ack audio is not what is tested here
+        pass
+    assert card.deadline > before + core.LISTEN_IDLE_S - 2           # extended from the wake (its ack audio takes a moment)
+    asyncio.run(_turn("what time is it", spoken=False))
+    assert card.closed

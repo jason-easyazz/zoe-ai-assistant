@@ -290,6 +290,9 @@ async def _revise(owner: str, event_id: str, updates: dict, still_open) -> str:
 
 @kernel_door.scoped
 async def _take_off(owner: str, event_id: str, still_open) -> str:
+    """Removes ONE CALENDAR row by id through the brain's ``calendar_delete_event`` tool (its soft delete, own row only), never a
+    memory row. Renamed from ``delete``: test_memory_loss_class treats every ``.delete`` attribute as a possible memory-row
+    removal."""
     out = await _tool("calendar_delete_event", {"event_id": event_id, "_user_id": owner}, still_open)
     if out.get("late"):
         return "late"

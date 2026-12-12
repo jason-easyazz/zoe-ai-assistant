@@ -5133,7 +5133,7 @@
   // is closed, removed or erased. Touch changes go to POST /api/ui/panel/item-card. The card closes when Zoe stops LISTENING
   // (a card opened by voice) or when its few seconds run out (one opened without a voice session); the server enforces both.
   var EVC_FIRST_MS=12000,EVC_AFTER_DONE_MS=3000,EVC_LISTEN_END_MS=7000,EVC_TURN_MS=30000,EVC_RECHECK_MS=2000,
-    EVC_REMOVED_MS=1200,EVC_FADE_MS=200;
+    EVC_REMOVED_MS=1200,EVC_FADE_MS=200,EVC_CLOSE_RETRY_MS=1500;
   var _evc=null,_evcSeq=0;      // _evcSeq: moves on every open and close, so a late fetch never paints a closed card
   function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
   function evcUrl(e){return '/api/ui/panel/item-card?panel_id='+encodeURIComponent(e.pid)+'&card_id='+encodeURIComponent(e.cid);}
@@ -5148,7 +5148,13 @@
   function evcHide(){evcStop();var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
     if(!c||RM){estClose();return;}c.classList.add('out');setTimeout(function(){if(!_evc)estClose();},EVC_FADE_MS);}
   // Ended (listening stopped, its seconds ran out, Done): the server is told, the event stands.
-  function evcEnd(){var e=_evc;if(!e)return;apiJson('POST','/api/ui/panel/item-card',{panel_id:e.pid,card_id:e.cid,op:'close'}).catch(function(){});evcHide();}
+  // A failed close is retried once; one that still did not land is sent again on the next contact (a re-check, a reconnect).
+  // The server also ends a voice card on its own clock and on any non-follow-up turn, so a lost close never leaves it revisable.
+  var _evcOwed=null;
+  function evcCloseSend(pid,cid,again){return apiJson('POST','/api/ui/panel/item-card',{panel_id:pid,card_id:cid,op:'close'})
+    .then(function(){if(_evcOwed&&_evcOwed.cid===cid)_evcOwed=null;})
+    .catch(function(){if(again){setTimeout(function(){evcCloseSend(pid,cid,false);},EVC_CLOSE_RETRY_MS);}else{_evcOwed={pid:pid,cid:cid};}});}
+  function evcEnd(){var e=_evc;if(!e)return;evcCloseSend(e.pid,e.cid,true);evcHide();}
   // Fetch THIS card's item by id and paint it; "gone" (closed, removed, erased) clears the card at once.
   function evcFetch(e,flash){var seq=_evcSeq;
     return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
@@ -5160,6 +5166,7 @@
   // The safety net: a close push can be lost, so the drawn card re-checks itself by id.
   function evcCheckLoop(e){evcTimer(e,'tCheck',EVC_RECHECK_MS,function(){evcFetch(e).then(function(){if(_evc===e)evcCheckLoop(e);});});}
   function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderAddedCard||!p.card_id)return false;
+    if(_evcOwed)evcCloseSend(_evcOwed.pid,_evcOwed.cid,false);      // the next contact: an owed close goes first
     if(_evc&&_evc.cid===String(p.card_id))return true;
     if(_evc)evcStop();
     if(evdLive())evdClose();
@@ -5210,7 +5217,7 @@
     if(kind==='listening')evcTimer(e,'tEnd',EVC_LISTEN_END_MS,evcEnd);
     else if(kind==='transcript')evcTimer(e,'tEnd',EVC_TURN_MS,evcEnd);
     else if(kind==='done')evcTimer(e,'tEnd',EVC_AFTER_DONE_MS,evcEnd);}
-  function evcRecheck(){var e=_evc;if(e)evcFetch(e);}
+  function evcRecheck(){var o=_evcOwed;if(o)evcCloseSend(o.pid,o.cid,false);var e=_evc;if(e)evcFetch(e);}
   window.__zoeItemCard={push:evcPush,voice:evcVoice,recheck:evcRecheck,live:function(){return evcLive();}};
   // EVCARD-END
 
