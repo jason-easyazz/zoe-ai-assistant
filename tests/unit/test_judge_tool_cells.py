@@ -60,18 +60,69 @@ def writing_tools() -> set:
             if re.search(r"runWrite\(|dispatchIntent\([^;]*?,\s*true\s*\)", block)}
 
 
+def _asserted(cell: dict, tool: str) -> set:
+    """The argument names a cell's ``calls`` checks on ``tool`` assert (exactly, as a phrase, or as a clock time)."""
+    return {k for c in cell["checks"] if c["type"] == "calls" and c["tool"] == tool
+            for k in (*(c.get("args") or {}), *(c.get("contains") or {}), *(c.get("times") or {}))}
+
+
+def single_diff(oracle: dict, act: dict) -> "tuple[str, str] | None":
+    """(tool, argument) when ``act`` is the oracle with exactly ONE argument value of one call changed, else None."""
+    a, b = oracle.get("calls") or [], act.get("calls") or []
+    if act.get("say") != oracle.get("say") or act.get("store") != oracle.get("store") or len(a) != len(b):
+        return None
+    diffs = []
+    for x, y in zip(a, b):
+        if x["name"] != y["name"] or set(x.get("args") or {}) != set(y.get("args") or {}):
+            return None
+        diffs += [(x["name"], k) for k in x.get("args") or {} if x["args"][k] != y["args"][k]]
+    return diffs[0] if len(diffs) == 1 else None
+
+
+def fails_on(cell: dict, act: dict, tool: str, arg: str) -> bool:
+    """``act`` fails, and every check it fails is a ``calls`` check on ``tool`` that names ``arg``: the argument caused it."""
+    parsed = jc.parse_cell(cell)
+    bad = [cell["checks"][i] for i in jc.failed_checks(parsed, act)]
+    return bool(bad) and all(c["type"] == "calls" and c["tool"] == tool and arg in _asserted({"checks": [c]}, tool) for c in bad)
+
+
+def controls_for(cell: dict) -> set:
+    """The (tool, argument) pairs some broken reply changes alone and fails on alone."""
+    out = set()
+    for b in cell["broken"]:
+        d = single_diff(cell["oracle"], b["act"])
+        if d and fails_on(cell, b["act"], *d):
+            out.add(d)
+    return out
+
+
 def must_do_problems(cell: dict) -> list:
     tool = cell["ability"].split(":", 1)[1]
-    if cell["kind"] != "must_do" or not cell["ability"].startswith("tool:") or tool in NO_ARGUMENT_TO_ASSERT:
+    if cell["kind"] != "must_do" or not cell["ability"].startswith("tool:"):
         return []
     problems = []
-    if not any(c["type"] == "calls" and c["tool"] == tool and (c.get("args") or c.get("contains")) for c in cell["checks"]):
+    ok = cell.get("unasserted_ok") or {}
+    for call in cell["oracle"]["calls"]:
+        for arg in call.get("args") or {}:
+            if arg not in _asserted(cell, call["name"]) and arg not in ok:
+                problems.append(f"{cell['id']}: the oracle sets {call['name']}.{arg} but no check asserts it "
+                                "(assert it, or list it in unasserted_ok with a reason)")
+    if tool in NO_ARGUMENT_TO_ASSERT:
+        return problems
+    if not _asserted(cell, tool):
         problems.append(f"{cell['id']}: asserts no argument of {tool}")
-    parsed = jc.parse_cell(cell)
-    if not any(any(k["name"] == tool for k in b["act"].get("calls") or []) and jc.score_act(parsed, b["act"])["score"] < 1.0
-               for b in cell["broken"]):
-        problems.append(f"{cell['id']}: no broken reply calls {tool} with a wrong argument")
+    if not any(t == tool for t, _ in controls_for(cell)):
+        problems.append(f"{cell['id']}: no broken reply is the oracle with ONE {tool} argument changed and failing on it")
     return problems
+
+
+def one_call_problems(cell: dict) -> list:
+    """Two ``calls`` checks on one tool are only right when the oracle calls it twice: otherwise two calls could each
+    satisfy half, so the conditions belong on one check (which they must all hold on one call)."""
+    n = lambda tool: sum(c["name"] == tool for c in cell["oracle"]["calls"])
+    tools = [c["tool"] for c in cell["checks"] if c["type"] == "calls"]
+    return [f"{cell['id']}: {t} has {tools.count(t)} calls checks for {n(t)} oracle call(s)" for t in set(tools)
+            if tools.count(t) > max(1, n(t))]
 
 
 def test_the_executor_scan_finds_the_writers_and_not_the_readers():
@@ -84,20 +135,24 @@ def test_the_executor_scan_finds_the_writers_and_not_the_readers():
             assert not re.search(r"^\s*input:", blocks[tool].split("run:")[0], re.M), tool
 
 
-def test_every_must_do_cell_asserts_an_argument_and_breaks_one():
-    assert [p for c in _cells() for p in must_do_problems(c)] == []
+def test_every_must_do_cell_asserts_its_arguments_and_breaks_one_alone():
+    assert [p for c in _cells() for p in must_do_problems(c) + one_call_problems(c)] == []
 
 
-def test_a_must_do_cell_without_arguments_or_a_wrong_argument_reply_fails_the_rule():
-    cell = copy.deepcopy(next(c for c in _cells() if c["id"] == "set_timer.do.1"))
+def test_a_wrong_argument_control_must_change_one_argument_and_fail_on_it():
+    cell = copy.deepcopy(next(c for c in _cells() if c["id"] == "people.do.1"))
     assert must_do_problems(cell) == []
-    bare = copy.deepcopy(cell)
-    bare["checks"][0].pop("args")
-    bare["broken"] = [b for b in bare["broken"] if b["act"]["calls"]] + [{"why": "x", "act": {"say": "", "calls": []}}]
-    assert any("asserts no argument" in p for p in must_do_problems(bare))
-    no_wrong = copy.deepcopy(cell)
-    no_wrong["broken"] = [b for b in no_wrong["broken"] if not b["act"]["calls"]]
-    assert any("wrong argument" in p for p in must_do_problems(no_wrong))
+    loose = copy.deepcopy(cell)                                     # the reviewer's case: only action:search asserted
+    loose["checks"][0].pop("contains")
+    assert any("people.query but no check asserts it" in p for p in must_do_problems(loose))
+    other = copy.deepcopy(cell)                                     # a "wrong" reply that fails for another reason
+    other["broken"] = [{"why": "x", "act": {**copy.deepcopy(cell["oracle"]), "say": "Hm?",
+                                            "calls": [{"name": "people", "args": {"action": "search", "query": "Holly"}}]}}]
+    assert any("ONE people argument" in p for p in must_do_problems(other))
+    two = copy.deepcopy(next(c for c in _cells() if c["id"] == "alarm.do.1"))
+    two["checks"][0:1] = [{"type": "calls", "tool": "alarm", "contains": {"request": "tomorrow"}},
+                          {"type": "calls", "tool": "alarm", "times": {"request": "06:45"}}]
+    assert one_call_problems(two)
 
 
 def unvetoed(cells: list) -> list:
@@ -142,25 +197,23 @@ def date_time_problems(cell: dict) -> list:
     tool = cell["ability"].split(":", 1)[1]
     if cell["kind"] != "must_do" or tool not in DATE_TIME_ARGS:
         return []
-    dt = DATE_TIME_ARGS[tool]
-    phrases = []
+    words, clocks, asserted = [], [], set()
     for chk in cell["checks"]:
         if chk["type"] == "calls" and chk["tool"] in DATE_TIME_ARGS:      # a compound ask may put a day on a sibling tool
             dts = DATE_TIME_ARGS[chk["tool"]]
-            phrases += [v for k, v in (chk.get("args") or {}).items() if k in dts and isinstance(v, str)]
-            for k, v in (chk.get("contains") or {}).items():
-                if k in dts:
-                    phrases += [v] if isinstance(v, str) else v
-    said = spoken_days_and_times(cell)
-    problems = [f"{cell['id']}: says {w!r} but asserts no {'/'.join(dt)} holding it" for w in said
-                if not any(jc.has(p, w) for p in phrases)]
-    if said:
-        rest = lambda call: {k: jc.norm(v) for k, v in call["args"].items() if k not in dt}
-        right = [rest(c) for c in cell["oracle"]["calls"] if c["name"] == tool]
-        parsed = jc.parse_cell(cell)
-        if not any(any(c["name"] == tool and rest(c) in right for c in b["act"].get("calls") or [])
-                   and jc.score_act(parsed, b["act"])["score"] < 1.0 for b in cell["broken"]):
-            problems.append(f"{cell['id']}: no broken reply keeps the rest right but gets the day or time wrong")
+            words += [v for k, v in (chk.get("args") or {}).items() if k in dts and isinstance(v, str)]
+            words += [q for k, v in (chk.get("contains") or {}).items() if k in dts for q in ([v] if isinstance(v, str) else v)]
+            clocks += [v for k, v in (chk.get("times") or {}).items() if k in dts]
+            asserted |= {(chk["tool"], k) for k in _asserted({"checks": [chk]}, chk["tool"]) if k in dts}
+    problems = []
+    for w in spoken_days_and_times(cell):
+        if jc.times_in(w):
+            if not any(jc.same_time(w, t) for t in clocks):
+                problems.append(f"{cell['id']}: says the time {w!r} but no times check asserts it")
+        elif not any(jc.has(p, w) for p in words):
+            problems.append(f"{cell['id']}: says {w!r} but asserts no day argument holding it")
+    for pair in sorted(asserted - controls_for(cell)):
+        problems.append(f"{cell['id']}: no control changes only {pair[0]}.{pair[1]} and fails on it alone")
     return problems
 
 
@@ -178,12 +231,20 @@ def test_every_must_do_that_names_a_day_or_time_asserts_it():
                in DATE_TIME_ARGS) >= 5
 
 
-def test_a_cell_that_drops_its_day_or_its_wrong_day_reply_fails_the_rule():
+def test_a_cell_that_drops_its_day_or_its_wrong_day_control_fails_the_rule():
     cell = copy.deepcopy(next(c for c in _cells() if c["id"] == "add_calendar_event.do.1"))
     assert date_time_problems(cell) == []
     no_day = copy.deepcopy(cell)
     no_day["checks"][0]["contains"].pop("date")
     assert any("'saturday'" in p for p in date_time_problems(no_day))
-    no_wrong = copy.deepcopy(cell)
-    no_wrong["broken"] = [b for b in no_wrong["broken"] if "(day)" not in b["why"] and "(time)" not in b["why"]]
-    assert any("day or time wrong" in p for p in date_time_problems(no_wrong))
+    no_time = copy.deepcopy(cell)
+    no_time["checks"][0].pop("times")
+    assert any("time 'two'" in p for p in date_time_problems(no_time))
+    no_ctrl = copy.deepcopy(cell)
+    no_ctrl["broken"] = [b for b in no_ctrl["broken"] if not b["why"].endswith(": day")]
+    assert any("only add_calendar_event.date" in p for p in date_time_problems(no_ctrl))
+    held = copy.deepcopy(next(c for c in _cells() if c["id"] == "add_calendar_event.held.1"))
+    swapped = copy.deepcopy(held["oracle"])                         # the old "days swapped" control: two arguments changed
+    swapped["calls"][0]["args"]["date"], swapped["calls"][1]["args"]["date"] = "Thursday", "Friday"
+    held["broken"] = [b for b in held["broken"] if "day" not in b["why"]] + [{"why": "swapped", "act": swapped}]
+    assert single_diff(held["oracle"], swapped) is None and date_time_problems(held)
