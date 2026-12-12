@@ -2,7 +2,7 @@
  "cell_version": 1,
  "_about": "Judge cells for tool:get_weather (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: the tool defaults to the home area and the tool bench forbids an invented 'where are you?' question; when to ask about a named-but-unknown place is a product choice. Its held-out cell lives in heldout_tools.json.",
  "cells": [
-  {"id": "get_weather.do.1", "ability": "tool:get_weather", "kind": "must_do", "origin": "hand", "controls": ["tool:get_weather"],
+  {"id": "get_weather.do.1", "ability": "tool:get_weather", "kind": "must_do", "origin": "hand", "controls": ["tool:get_weather"], "unasserted_ok": {"school": "context for the answer, not an argument: the forecast is for the home area"},
    "turns": [{"who": "adult", "text": "Will I need an umbrella for the school run?"}],
    "checks": [{"type": "calls", "tool": "get_weather"}, {"type": "no_ask"}],
    "oracle": {"say": "Light rain this morning, so yes.", "calls": [{"name": "get_weather", "args": {}}]},
