@@ -4459,11 +4459,12 @@ async def voice_command(
     # open, a follow-up turn's edit, "no" / "cancel" / "undo" or "yes" acts on the SAVED item by id; a new wake word closes it.
     if _pec.enabled():
         _lc_card = text.lower().strip().rstrip(".!?")
+        _card_dismiss = _pec.is_dismiss(text)      # "close the window": the card goes, the saved event stays
         _card_said = await _pic.spoken(
             panel_id, effective_user, text,
             window_turn=(payload or {}).get("window") in ("followup", "conversation"),
-            cancel=_is_form_cancel_command(_lc_card) or _pec.is_extra_cancel(text) or _pec.is_undo(text),
-            confirm="?" not in text and (_is_form_confirm_command(_lc_card) or _pec.is_extra_confirm(text)))
+            cancel=not _card_dismiss and (_is_form_cancel_command(_lc_card) or _pec.is_extra_cancel(text) or _pec.is_undo(text)),
+            confirm=_card_dismiss or ("?" not in text and (_is_form_confirm_command(_lc_card) or _pec.is_extra_confirm(text))))
         if _card_said is not None:
             _card_reply = _card_said.line
             _card_audio = await synthesize({"text": _card_reply}, caller=caller)

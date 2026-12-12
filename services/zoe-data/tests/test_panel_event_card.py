@@ -161,8 +161,8 @@ def _row(w, title=None, *, event_id=None):
     return dict(r) if r else None
 
 
-def _add(w, *, owner=None, listening=True, turn_key="", **req):
-    return asyncio.run(core.add(pec.KIND, PANEL, owner or w.ANN, _req(**req), turn_key=turn_key, listening=listening))
+def _add(w, *, owner=None, listening=True, turn_key="", panel=PANEL, **req):
+    return asyncio.run(core.add(pec.KIND, panel, owner or w.ANN, _req(**req), turn_key=turn_key, listening=listening))
 
 
 def _pushes(w):
@@ -361,11 +361,26 @@ def test_a_new_wake_word_closes_a_listening_card(world):
     assert not core._open(core.get(out.card_id)) and _row(world, "Zorbleton night")["start_time"].startswith("16:00")
 
 
-def test_two_cards_in_a_row_an_id_less_revision_goes_to_the_requesters_newest(world):
+def test_a_second_card_on_the_panel_retires_the_first_and_its_event_stands(world):
+    """The panel shows ONE card: a second add in the same follow-up chain retires the first (closed, its event kept), so after
+    Done on the second a "cancel that" cannot fall back to the hidden first card. Red control: without the retirement the
+    cancellation deletes the first event."""
     a = _add(world, title="Zorbleton night")
-    b = _add(world, owner=world.BOB, title="Quuxhall night")
-    core.get(b.card_id).last_at += 1
-    assert _say(world, "change the time to 5").card_id == a.card_id          # ANN's own card, not the newer card of BOB
+    b = _add(world, title="Quuxhall night")
+    assert core.get(a.card_id).closed and not core.get(b.card_id).closed
+    assert [p["op"] for p in _pushes(world) if p["card_id"] == a.card_id][-1] == "close"
+    assert core.close(b.card_id, world.ANN).status == "ok"                  # Done on the second
+    assert _say(world, "cancel that", cancel=True) is None                 # nothing open: ordinary chat's
+    assert _row(world, "Zorbleton night")["deleted"] == 0 and _row(world, "Quuxhall night")["deleted"] == 0
+    c = _add(world, owner=world.BOB, title="Quibble lunch", panel="panel-other")      # another panel's card is not touched
+    assert not core.get(c.card_id).closed
+
+
+def test_an_id_less_revision_goes_to_the_requesters_own_card_on_the_panel(world):
+    """Another member's card on ANOTHER panel never takes ANN's words; ANN's own card does."""
+    a = _add(world, title="Zorbleton night")
+    _add(world, owner=world.BOB, title="Quuxhall night", panel="panel-other")
+    assert _say(world, "change the time to 5").card_id == a.card_id
     assert _row(world, "Zorbleton night")["start_time"].startswith("17:00") and _row(world, "Quuxhall night")["start_time"].startswith("16:00")
 
 
@@ -501,7 +516,7 @@ def test_a_member_delete_after_the_create_closes_the_card_and_removes_the_member
 
     out = _add(world)
     rid = _row(world, "Zorbleton night")["id"]
-    other = _add(world, owner=world.BOB, title="Quibble lunch")
+    other = _add(world, owner=world.BOB, title="Quibble lunch", panel="panel-other")      # (on this panel it would retire ANN's)
     bid = _row(world, "Quibble lunch")["id"]
     for eid, uid in ((rid, world.ANN), (bid, world.BOB)):
         world.con.execute("INSERT INTO event_attendees (id, event_id, user_id, display_name, created_at, updated_at) "
@@ -781,3 +796,83 @@ def test_two_overlapping_adds_with_one_turn_key_save_once(world, monkeypatch):
     n = world.con.execute("SELECT COUNT(*) FROM events WHERE title = 'Zorbleton night'").fetchone()[0]
     assert n == 1 and a.card_id and a.card_id == b.card_id and a.line == b.line
 
+
+
+# ── review round 2026-12-13: lengths, an all-day event given a time, a cancelled turn, dismiss words ──────────────────────────
+def test_a_length_chip_is_written_as_the_events_end_and_read_back(world):
+    """The card's length is a revision of the SAVED row: its end time moves and the refetch shows the length. Control: before
+    the revision the row has no end."""
+    out = _add(world)
+    rid = _row(world, "Zorbleton night")["id"]
+    assert not (_row(world, event_id=rid)["end_time"] or "")
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"duration": "90"})).status == "ok"
+    assert _row(world, event_id=rid)["end_time"].startswith("17:30")
+    assert asyncio.run(core.read(out.card_id, world.ANN))[1]["duration"] == "90"
+
+
+def test_an_overnight_length_is_read_back_and_kept_when_the_time_moves(world):
+    """23:00 for 90 minutes ends 00:30: the length is still read as 90, so moving the start to 18:00 moves the end to 19:30.
+    Red control: a same-day-only length reads "" and the move leaves the end at 00:30."""
+    out = _add(world, time_="23:00")
+    rid = _row(world, event_id=None, title="Zorbleton night")["id"]
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"duration": "90"})).status == "ok"
+    assert _row(world, event_id=rid)["end_time"].startswith("00:30")
+    assert asyncio.run(core.read(out.card_id, world.ANN))[1]["duration"] == "90"
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "18:00"})).status == "ok"
+    row = _row(world, event_id=rid)
+    assert row["start_time"].startswith("18:00") and row["end_time"].startswith("19:30")
+
+
+def test_giving_an_all_day_event_a_time_makes_it_a_timed_event(world):
+    """Added with no time, the row is all-day; a time from the card clears that, or the calendar keeps hiding the time.
+    Control: a category change leaves it all-day."""
+    out = _add(world, time_="")
+    rid = _row(world, "Zorbleton night")["id"]
+    assert _row(world, event_id=rid)["all_day"] in (1, True)
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "work"})).status == "ok"
+    assert _row(world, event_id=rid)["all_day"] in (1, True)
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "16:00"})).status == "ok"
+    row = _row(world, event_id=rid)
+    assert row["start_time"].startswith("16:00") and row["all_day"] in (0, False)
+
+
+def test_a_cancelled_turn_still_finishes_its_started_save(world, monkeypatch):
+    """The panel drops the stream while the save is past its INSERT: the save still runs its member-erase post-check (an erase
+    that landed meanwhile removes the row) and the retried turn gets that answer, never a second save. Red control: the save
+    cancelled with its turn leaves the row behind and the retry is told to ask again."""
+    import intent_router
+
+    real = intent_router._execute_calendar_create_direct
+    hold: dict = {}
+
+    async def _create(intent, user_id):
+        out = await real(intent, user_id)
+        hold["written"].set()
+        await hold["go"].wait()
+        _bump(user_id)                                    # a member erase lands while the save is still finishing
+        return out
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+
+    async def scene():
+        hold["written"], hold["go"] = asyncio.Event(), asyncio.Event()
+        t = asyncio.create_task(core.add(pec.KIND, PANEL, world.ANN, _req(), turn_key="t-cut", listening=True))
+        await hold["written"].wait()
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        hold["go"].set()
+        while core._TASKS:
+            await asyncio.gather(*list(core._TASKS), return_exceptions=True)
+        return await core.add(pec.KIND, PANEL, world.ANN, _req(), turn_key="t-cut", listening=True)
+
+    again = asyncio.run(scene())
+    assert _row(world, "Zorbleton night") is None
+    assert again.forgotten and again.line == core.FORGOTTEN_LINE
+
+
+def test_dismiss_words_are_not_removal_words():
+    for said in ("close the window", "Dismiss the panel.", "close it", "stop", "hide the card please"):
+        assert pec.is_dismiss(said), said
+    for said in ("cancel that", "undo", "no", "close to the house", "stop the bleeding", "take it off", ""):
+        assert not pec.is_dismiss(said), said

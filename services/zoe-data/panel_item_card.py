@@ -301,13 +301,18 @@ async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: 
     fut = asyncio.get_running_loop().create_future()
     if turn_key:
         _TURNS[turn_key] = (owner, time.monotonic(), fut)
-    try:
-        out = await _add(adapter(kind), kind, str(panel_id), owner, request, listening)
-    except BaseException:
-        fut.set_result(Added(line=NOT_NOW_LINE))
-        raise
-    fut.set_result(out)
-    return out
+    # A started save runs to its end even when the turn that asked for it is cancelled (the panel dropped the stream): the row
+    # may already be written, so its erase post-check, its card and the retried turn's answer must still happen.
+    task = asyncio.ensure_future(_add(adapter(kind), kind, str(panel_id), owner, request, listening))
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+
+    def _settle(t: asyncio.Future) -> None:
+        if not fut.done():
+            fut.set_result(t.result() if not t.cancelled() and t.exception() is None else Added(line=NOT_NOW_LINE))
+
+    task.add_done_callback(_settle)
+    return await asyncio.shield(task)
 
 
 async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool) -> Added:
@@ -329,6 +334,9 @@ async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict,
         return Added(line=saved.line)
     card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=panel_id, owner=owner, item_id=str(saved.ids[0]),
                 guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic())
+    for old in list(_CARDS.values()):      # the panel shows ONE card: an older one is retired (its item stands), so nothing
+        if old.panel_id == panel_id and not old.closed:      # said or tapped later can reach a card nobody sees any more
+            _close(old)
     _CARDS[card.id] = card
     await _push(card, "open")
     logger.info("item card opened: kind=%s listening=%s guessed=%s", kind, listening, sorted(card.guessed))

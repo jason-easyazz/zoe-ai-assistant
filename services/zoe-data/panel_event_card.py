@@ -184,10 +184,14 @@ def _hhmm(v) -> str:
 
 
 def _minutes(a: str, b: str) -> Optional[int]:
+    """The length from start ``a`` to end ``b``; an end at or before the start ran past midnight (23:00 + 90 min ends 00:30: the
+    calendar tool moves the end TIME only, so the end clock is earlier than the start's)."""
     try:
         ah, am = (int(x) for x in a.split(":"))
         bh, bm = (int(x) for x in b.split(":"))
         n = (bh * 60 + bm) - (ah * 60 + am)
+        if n < 0:
+            n += 24 * 60
         return n if n > 0 else None
     except Exception:  # noqa: BLE001
         return None
@@ -271,6 +275,7 @@ async def _revise(owner: str, event_id: str, updates: dict, still_open) -> str:
     t = str(updates.get("time") or cur["time"])
     if "time" in updates:
         args["start_time"] = t
+        args["all_day"] = False      # a timed event now: an all-day row (added with no time) would keep hiding its time
         if cur["duration"] and "duration" not in updates:
             args["end_time"] = _plus(t, int(cur["duration"]))      # moving it keeps its length
     if "duration" in updates:
@@ -342,6 +347,20 @@ def is_extra_cancel(text: str) -> bool:
 
 def is_undo(text: str) -> bool:
     return _norm(text) in _UNDO
+
+
+_DISMISS = frozenset({"close", "dismiss", "stop", "hide"})
+_DISMISS_FILLER = frozenset({"it", "that", "this", "the", "form", "panel", "window", "card", "screen", "please", "just", "ok",
+                             "okay", "oh", "hey", "zoe", "now", "thanks", "thank", "you", "and", "all", "can", "could", "would",
+                             "will", "event", "calendar", "right", "away", "up"})
+
+
+def is_dismiss(text: str) -> bool:
+    """"close the window", "dismiss the panel", "stop": the person wants the CARD gone, not the saved event. Whole utterance only:
+    a dismiss word and nothing but filler. The voice hook closes the card for these and removes the event only for "undo",
+    "cancel that", "no", "take it off" (``is_undo`` / ``is_extra_cancel`` / a cancel command that is not a dismissal)."""
+    words = re.findall(r"[a-z']+", str(text or "").lower().replace("’", "'"))
+    return bool(words) and any(w in _DISMISS for w in words) and all(w in _DISMISS or w in _DISMISS_FILLER for w in words)
 
 
 def _clean(v: str) -> str:

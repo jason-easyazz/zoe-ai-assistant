@@ -296,3 +296,15 @@ def test_a_typed_turn_or_a_wake_ends_or_extends_a_voice_card_through_the_real_ro
     assert card.deadline > before + core.LISTEN_IDLE_S - 2           # extended from the wake (its ack audio takes a moment)
     asyncio.run(_turn("what time is it", spoken=False))
     assert card.closed
+
+
+def test_close_the_window_dismisses_the_card_and_keeps_the_event(card_world, monkeypatch):
+    """"close the window" / "dismiss the panel" in the follow-up window: the CARD goes, the saved event stays. Control: "cancel
+    that" still removes it (``test_undo_in_the_window_removes_it_by_id`` for "undo")."""
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("close the window", window="followup"))
+    assert out["reply"] == core.OK_LINE and not card_world.rows["ev-1"]["deleted"] and _ops(card_world)[-1] == "close"
+    asyncio.run(_turn(f"{TRIGGER} again please"))
+    out = asyncio.run(_turn("cancel that", window="followup"))
+    assert out["reply"] == pec.REMOVED_LINE and card_world.rows["ev-2"]["deleted"]
