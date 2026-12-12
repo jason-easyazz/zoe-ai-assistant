@@ -120,14 +120,20 @@ class NightTimeout(float):
     base: float
 
 
-def scaled_timeout(seconds: float, *, ndigits: Optional[int] = None) -> float:
+def scaled_timeout(seconds: float, *, ndigits: Optional[int] = None, allow_shrink: bool = False) -> float:
     """THE helper every night job's model-call timeout goes through: ``seconds`` x ``llm_timeout_scale()`` (rounded to ``ndigits`` when
-    given). Exactly ``seconds`` (the same object, unrounded) at the default scale, so an unset scale is byte-identical; scaled, a
-    ``NightTimeout`` carrying the base for ``timeout_headers``. Pinned for every night job's client code by
+    given), never SHORTER than ``seconds`` (a scale below 1 counts as 1) unless ``allow_shrink``: only the digest's own timeouts
+    (``memory_digest._llm_timeout``), which honoured 0 < scale < 1 before this helper existed, pass it. Exactly ``seconds`` (the same
+    object, unrounded) at an effective scale of 1, so an unset scale is byte-identical; scaled up, a ``NightTimeout`` carrying the base
+    for ``timeout_headers``; scaled down (digest only) a plain number, no header, as before. Pinned for every night job's client code by
     ``tests/test_night_timeout_scale.py`` (a static scan of the window's job table)."""
     scale = llm_timeout_scale()
+    if not allow_shrink:
+        scale = max(1.0, scale)
     if scale == 1.0:
         return seconds
+    if scale < 1.0:
+        return seconds * scale if ndigits is None else round(seconds * scale, ndigits)
     out = NightTimeout(seconds * scale if ndigits is None else round(seconds * scale, ndigits))
     out.base = float(seconds)
     return out
