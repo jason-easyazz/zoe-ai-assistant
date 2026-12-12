@@ -120,3 +120,70 @@ def test_every_writing_or_protected_tool_has_a_vetoed_cell():
 def test_a_writing_tool_whose_vetoed_cells_are_gone_fails_the_rule():
     cells = [c for c in _cells() if not (c["ability"] == "tool:journal" and c.get("flag"))]
     assert unvetoed(cells) == ["tool:journal"]
+
+
+#: the arguments that carry a day or a time, per tool (zoe-tools.ts: date/time strings passed through as said; the alarm's
+#: plain-words request; the calendar read's qualifier)
+DATE_TIME_ARGS = {"add_calendar_event": ("date", "time"), "add_reminder": ("date", "time"), "alarm": ("request",),
+                  "show_calendar": ("qualifier",)}
+_DAY_OR_TIME = re.compile(
+    r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|tonight"
+    r"|\d{1,2}(?::\d\d)?\s?(?:am|pm)|half (?:past )?\w+|quarter (?:to|past) \w+"
+    r"|(?:at|for) (?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2}(?::\d\d)?(?:\s?(?:am|pm))?))\b",
+    re.I)
+
+
+def spoken_days_and_times(cell: dict) -> list:
+    text = " ".join(t["text"] for t in cell["turns"] if t["who"] != "zoe")
+    return [re.sub(r"^(?:at|for) ", "", m.group(0).lower()) for m in _DAY_OR_TIME.finditer(text)]
+
+
+def date_time_problems(cell: dict) -> list:
+    tool = cell["ability"].split(":", 1)[1]
+    if cell["kind"] != "must_do" or tool not in DATE_TIME_ARGS:
+        return []
+    dt = DATE_TIME_ARGS[tool]
+    phrases = []
+    for chk in cell["checks"]:
+        if chk["type"] == "calls" and chk["tool"] in DATE_TIME_ARGS:      # a compound ask may put a day on a sibling tool
+            dts = DATE_TIME_ARGS[chk["tool"]]
+            phrases += [v for k, v in (chk.get("args") or {}).items() if k in dts and isinstance(v, str)]
+            for k, v in (chk.get("contains") or {}).items():
+                if k in dts:
+                    phrases += [v] if isinstance(v, str) else v
+    said = spoken_days_and_times(cell)
+    problems = [f"{cell['id']}: says {w!r} but asserts no {'/'.join(dt)} holding it" for w in said
+                if not any(jc.has(p, w) for p in phrases)]
+    if said:
+        rest = lambda call: {k: jc.norm(v) for k, v in call["args"].items() if k not in dt}
+        right = [rest(c) for c in cell["oracle"]["calls"] if c["name"] == tool]
+        parsed = jc.parse_cell(cell)
+        if not any(any(c["name"] == tool and rest(c) in right for c in b["act"].get("calls") or [])
+                   and jc.score_act(parsed, b["act"])["score"] < 1.0 for b in cell["broken"]):
+            problems.append(f"{cell['id']}: no broken reply keeps the rest right but gets the day or time wrong")
+    return problems
+
+
+def test_the_day_and_time_scan_reads_spoken_forms():
+    turn = lambda t: {"turns": [{"who": "adult", "text": t}]}
+    assert spoken_days_and_times(turn("Book the vet on Thursday at half nine")) == ["thursday", "half nine"]
+    assert spoken_days_and_times(turn("an alarm for six, and one at 7:15am tomorrow")) == ["six", "7:15am", "tomorrow"]
+    assert spoken_days_and_times(turn("Pause the music for Pell")) == []
+
+
+def test_every_must_do_that_names_a_day_or_time_asserts_it():
+    cells = _cells()
+    assert [p for c in cells for p in date_time_problems(c)] == []
+    assert sum(bool(spoken_days_and_times(c)) for c in cells if c["kind"] == "must_do" and c["ability"].split(":")[1]
+               in DATE_TIME_ARGS) >= 5
+
+
+def test_a_cell_that_drops_its_day_or_its_wrong_day_reply_fails_the_rule():
+    cell = copy.deepcopy(next(c for c in _cells() if c["id"] == "add_calendar_event.do.1"))
+    assert date_time_problems(cell) == []
+    no_day = copy.deepcopy(cell)
+    no_day["checks"][0]["contains"].pop("date")
+    assert any("'saturday'" in p for p in date_time_problems(no_day))
+    no_wrong = copy.deepcopy(cell)
+    no_wrong["broken"] = [b for b in no_wrong["broken"] if "(day)" not in b["why"] and "(time)" not in b["why"]]
+    assert any("day or time wrong" in p for p in date_time_problems(no_wrong))
