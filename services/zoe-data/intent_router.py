@@ -1990,6 +1990,28 @@ def _spoken_day_words(phrase: str) -> str:
     return " ".join(w.capitalize() if w.lower() in months else w for w in words.split(" "))
 
 
+#: The household clock time a spoken part of day means for a reminder (owner decision 2026-12-13). Local time, 24-hour HH:MM.
+PART_OF_DAY_TIMES = {"morning": "08:00", "afternoon": "15:00", "evening": "18:00", "night": "20:00"}
+_DAY_WORDS = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+# "<words> on thursday night" / "<words> tomorrow morning" / "<words> today evening" (head keeps the day) ...
+_PART_OF_DAY_AFTER_DAY_RE = re.compile(
+    rf"^(?P<head>.+\s(?:(?:on\s+)?(?:{_DAY_WORDS})|today|tomorrow))\s+(?P<pod>morning|afternoon|evening|night)$", re.IGNORECASE)
+# ... "<words> tonight" and "<words> this evening" (today).
+_PART_OF_DAY_TODAY_RE = re.compile(
+    r"^(?P<head>.+?)\s+(?:tonight|this\s+(?P<pod>morning|afternoon|evening))$", re.IGNORECASE)
+
+
+def _split_part_of_day(body: str) -> tuple[str, str]:
+    """(words without the closing part of day, its HH:MM) - or (body, "") when it does not close the words that way."""
+    m = _PART_OF_DAY_AFTER_DAY_RE.match(body)
+    if m:
+        return m.group("head"), PART_OF_DAY_TIMES[m.group("pod").lower()]
+    m = _PART_OF_DAY_TODAY_RE.match(body)
+    if m:
+        return m.group("head") + " today", PART_OF_DAY_TIMES[(m.group("pod") or "night").lower()]
+    return body, ""
+
+
 def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     """Fast slots for common reminder phrases, including bounded relative durations.
 
@@ -2025,6 +2047,10 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
             break
     if not body:
         return None
+    # A part of day closing the words ("on Thursday night", "tomorrow morning", "tonight", "this evening") is a time of day.
+    # It is read here, only when it trails a day word, and only when no clock time is said (a clock time stays with the
+    # parsers below). Anything else naming a part of day ("in the morning") still goes to the NLU filler, as before.
+    body, part_of_day_time = _split_part_of_day(body)
     if re.search(r"\bin\s+\d+\s+(?:min(?:ute)?s?|hours?|days?|weeks?)\b", body, flags=re.IGNORECASE):
         return None
     if re.search(
@@ -2146,6 +2172,7 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     title = re.sub(r"^(?:to|for|about)\s+", "", title, flags=re.IGNORECASE).strip()
     if not title:
         return None
+    time_value = time_value or part_of_day_time
 
     if date.startswith("?"):          # a day this year already gone by a few days: asked about, no date set (see _reminder_day)
         slots = {"title": title, "date_unclear": date[1:]}

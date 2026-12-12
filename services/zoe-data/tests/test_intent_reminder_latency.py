@@ -225,7 +225,6 @@ async def test_recurring_reminder_is_parsed_deterministically(monkeypatch, text,
         "remind me to call mum at noon",
         "remind me to stretch in the morning",
         "remind me to lock the door at bedtime",
-        "remind me to lock the door tonight",
     ],
 )
 @pytest.mark.asyncio
@@ -406,3 +405,33 @@ async def test_on_day_reminder_skips_llm_extractor_without_stray_on(monkeypatch,
         assert intent.slots["time"] == expected_time
     else:
         assert "time" not in intent.slots
+
+
+@pytest.mark.parametrize(
+    "text,date,time_",
+    [
+        ("remind me to call mum on Thursday night", "2026-12-17", "20:00"),
+        ("remind me to bring the bins tomorrow morning", "2026-12-14", "08:00"),
+        ("remind me to lock the door tonight", "2026-12-13", "20:00"),
+        ("remind me to water the plants this afternoon", "2026-12-13", "15:00"),
+        ("remind me to phone the vet on Friday evening", "2026-12-18", "18:00"),
+    ],
+)
+def test_part_of_day_reminder_is_read_deterministically(text, date, time_):
+    from datetime import date as _date
+
+    from intent_router import _extract_simple_reminder_slots
+
+    slots = _extract_simple_reminder_slots(text, today=_date(2026, 12, 13))
+
+    assert slots is not None and slots["date"] == date and slots["time"] == time_
+
+
+def test_part_of_day_never_overrides_a_clock_time_or_a_date_only_default():
+    from datetime import date as _date
+
+    from intent_router import _extract_simple_reminder_slots
+
+    today = _date(2026, 12, 13)
+    assert _extract_simple_reminder_slots("remind me to call mum on Thursday night at 9pm", today=today) is None  # NLU, as before
+    assert "time" not in _extract_simple_reminder_slots("remind me to call mum on Thursday", today=today)
