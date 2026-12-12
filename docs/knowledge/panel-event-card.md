@@ -22,9 +22,12 @@ made in real time, while that card is on the screen". Earlier designs (a card to
    card: the event as the calendar holds it, the guessed rows marked "Check this", Remove and Done.
 3. While the card is open the requester may change it: by voice in Zoe's ordinary follow-up window (a spelling fix, "make it
    Friday", "change the time to 4", "make it an hour and a half", "it's at <place>", "call it X", "make it a work event"),
-   "no" / "cancel" / "undo" (removes it), "yes" (closes it); or by touch (day, time, length, category, Remove, Done). Each
+   "no" / "cancel" / "undo" / "take it off" (removes it), "yes" or "close the window" / "dismiss" / "stop" (closes the card,
+   the event stays: `panel_event_card.is_dismiss`); or by touch (day, time, length, category, Remove, Done). Each
    change is written to the saved row BY ID through the calendar tools the brain uses (`mcp_server` `calendar_update_event`
-   / `calendar_delete_event`: own row only, kernel door, notices) and shows on the card at once.
+   / `calendar_delete_event`: own row only, kernel door, notices) and shows on the card at once. A time given to an event that
+   was added without one clears its all-day flag; a length is written as the end time and read back across midnight
+   (23:00 for 90 minutes ends 00:30 and still reads as 90, so moving the start keeps the length).
 4. When Zoe stops listening the card closes and the event stands. Later changes go through the ordinary voice path after a
    new wake word.
 
@@ -85,8 +88,14 @@ signed in as someone else never counts. Reading the card follows the same rule.
   (owner decision 2026-12-13); an entity forget ("forget everything about X") scrubs only legacy `metadata.attendees` and
   anonymises attendee rows, never an event whose title names X (a ledgered gap in `forget_reach.py`). The card's saved row is
   such a local event, so a forget treats it exactly as main's own spoken create.
-- A retried turn with the same key, even while the first call runs, gets the first call's answer (one row).
-- Two cards on one panel: every touch change names its card; a spoken change goes to the requester's own newest open card.
+- A retried turn with the same key, even while the first call runs, gets the first call's answer (one row). A started save
+  runs to its end even if its turn is cancelled (the panel dropped the stream): the erase post-check, the card and the
+  retried turn's answer still happen.
+- The panel shows ONE card: a new card retires every older open card on that panel (closed, its item kept), so nothing said
+  or tapped later can reach a card nobody sees. A spoken change goes to the requester's own open card.
+- The page sends touch changes one at a time, in order, and only the newest waiting value of a field (the last tap wins); a
+  read taken before the person's latest touch change is dropped; the steppers follow a spoken change and send only the field
+  actually stepped. A session change on the panel (`clearPrivate`) drops the card and every pending answer about it.
 - Logs carry field names, lengths and exception classes only.
 
 ## The generic core
@@ -101,6 +110,10 @@ id), `parse` (a spoken revision), `touch_fields`. The event adapter is `panel_ev
 - The `calendar_create` executor stores title, day, time and category; a spoken length or place in the first request is not
   written (main's behaviour). Both can be set on the card afterwards (the update tool writes `end_time` and `location`).
 - A spoken change made in a conversation window counts as a follow-up (that is the window it came in).
+- The listening clocks (page 7 s, server 8 s after a window opens) assume the follow-up's transcript arrives within them. A
+  follow-up the daemon is still RECORDING past that (a long spelling, speech begun late in the 5 s window) closes the card
+  first, and its words go to the ordinary voice path. Fixing it needs a speech-onset signal from the voice daemon.
+- A generic action form (a shopping list) still open when a card opens stays above it (`#zoe-action-form-overlay`).
 
 Pinned by `services/zoe-data/tests/test_panel_event_card.py` (the real schema, executor and tools in SQLite),
 `test_panel_event_card_voice.py` (the real `voice_command`) and `test_touch_event_card_harness.py`
