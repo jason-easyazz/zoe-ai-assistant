@@ -113,6 +113,7 @@ class Card:
     last_at: float
     deadline: Optional[float] = None    # a card WITHOUT a voice session: when it closes (set once it is shown)
     closed: bool = False
+    utt: str = ""               # the daemon's id of the utterance that made it: that utterance's RETRY is not a new turn
 
 
 _CARDS: dict[str, Card] = {}
@@ -295,7 +296,8 @@ class Added:
     forgotten: bool = False      # a forget overtook the save: nothing about the item is said, shown or stored
 
 
-async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: str = "", listening: bool) -> Added:
+async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: str = "", listening: bool,
+              utt: str = "") -> Added:
     """Save the item NOW for ``owner`` (guarded) and open its card on ``panel_id``. A retried turn (same ``turn_key``, even while
     the first call runs) gets the first call's answer, never a second save."""
     owner = str(owner or "").strip()
@@ -307,7 +309,7 @@ async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: 
         _TURNS[turn_key] = (owner, time.monotonic(), fut)
     # A started save runs to its end even when the turn that asked for it is cancelled (the panel dropped the stream): the row
     # may already be written, so its erase post-check, its card and the retried turn's answer must still happen.
-    task = asyncio.ensure_future(_add(adapter(kind), kind, str(panel_id), owner, request, listening))
+    task = asyncio.ensure_future(_add(adapter(kind), kind, str(panel_id), owner, request, listening, str(utt or "")))
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
 
@@ -319,7 +321,7 @@ async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: 
     return await asyncio.shield(task)
 
 
-async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool) -> Added:
+async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool, utt: str = "") -> Added:
     s = seen(owner)
     try:
         import user_erase_gate as gate
@@ -337,7 +339,7 @@ async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict,
     if len(saved.ids) != 1:      # nothing written (say why), or not exactly one row (it is saved, but there is no one id to revise)
         return Added(line=saved.line)
     card = Card(id=uuid.uuid4().hex, kind=kind, panel_id=panel_id, owner=owner, item_id=str(saved.ids[0]),
-                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic())
+                guessed=list(saved.guessed), listening=listening, line=saved.line, last_at=time.monotonic(), utt=utt)
     for old in list(_CARDS.values()):      # the panel shows ONE card: an older one is retired (its item stands), so nothing
         if old.panel_id == panel_id and not old.closed:      # said or tapped later can reach a card nobody sees any more
             _close(old)
@@ -366,7 +368,13 @@ def note_wake(panel_id: Optional[str]) -> None:
             c.deadline = max(c.deadline or 0.0, now + LISTEN_IDLE_S)
 
 
-def note_turn(panel_id: Optional[str], *, window_turn: bool, at: Optional[float] = None) -> None:
+def made_by(panel_id: Optional[str], utt: str) -> bool:
+    """True when an open card on this panel was made by the utterance ``utt`` (the daemon's id): a turn carrying that id is the
+    daemon RETRYING it, so it is neither a new turn nor something said about the card."""
+    return bool(utt) and any(c.panel_id == panel_id and not c.closed and c.utt == utt for c in _CARDS.values())
+
+
+def note_turn(panel_id: Optional[str], *, window_turn: bool, at: Optional[float] = None, utt: str = "") -> None:
     """EVERY voice turn on this panel (``voice_command``, before anything else answers it): a turn that is not a follow-up or
     conversation-window turn (a new wake word, a typed turn, any other kind) ends listening for its voice cards; a follow-up
     that ARRIVED (``at``, the upload's arrival) while the card was still listening keeps it open for that turn's answer."""
@@ -374,6 +382,8 @@ def note_turn(panel_id: Optional[str], *, window_turn: bool, at: Optional[float]
     at = now if at is None else float(at)
     for c in list(_CARDS.values()):
         if c.panel_id != panel_id or not c.listening or c.closed:
+            continue
+        if utt and c.utt == utt:      # the daemon retrying the utterance that MADE this card: not a new turn
             continue
         if not window_turn:
             _close(c)

@@ -4020,7 +4020,8 @@ async def voice_command(
     panel_id = _lane_panel_id(payload, caller, "command")
     if _pec.enabled():      # the just-added card hears every turn on its panel: any turn that is not a follow-up ends listening
         _pic.note_turn(panel_id, window_turn=(payload or {}).get("window") in ("followup", "conversation"),
-                       at=(payload or {}).get("_t_turn_start"))
+                       at=(payload or {}).get("_t_turn_start"),
+                       utt=str((payload or {}).get("utt_id") or "") if isinstance((payload or {}).get("utt_id"), str) else "")
     # Only a member's OWN session is not the panel; every in-process caller keeps the panel lookups it always had.
     _panel_caller = (caller or {}).get("source") != "session"
     identified_user_id: Optional[str] = None
@@ -4460,7 +4461,8 @@ async def voice_command(
     if _pec.enabled():
         _lc_card = text.lower().strip().rstrip(".!?")
         _card_dismiss = _pec.is_dismiss(text)      # "close the window": the card goes, the saved event stays
-        _card_said = await _pic.spoken(
+        _card_retry = (payload or {}).get("utt_id")      # the daemon retrying the utterance that MADE the card: falls through to the add, which answers from its first save
+        _card_said = None if (isinstance(_card_retry, str) and _pic.made_by(panel_id, _card_retry)) else await _pic.spoken(
             panel_id, effective_user, text,
             window_turn=(payload or {}).get("window") in ("followup", "conversation"),
             cancel=not _card_dismiss and (_is_form_cancel_command(_lc_card) or _pec.is_extra_cancel(text) or _pec.is_undo(text)),
@@ -5460,11 +5462,16 @@ async def voice_command(
                         # The just-added card: saved NOW for the requester, "Added: ...", and the card shows it while Zoe keeps
                         # listening (the daemon's follow-up window); a typed turn's card closes after a few seconds.
                         _card_mark = _pic.seen(effective_user)      # before the first await
+                        # the daemon's one id per utterance: its retry of a failed stream is the SAME save, never a second event
+                        _card_utt = (payload or {}).get("utt_id")
+                        _card_key = (f"utt:{panel_id}:{effective_user}:{_card_utt}"
+                                     if isinstance(_card_utt, str) and _card_utt else _turn_key)
                         _added = await _pic.add(
                             _pec.KIND, panel_id, effective_user,
                             {"slots": slots, "date": str(_parsed_date), "time": str(_parsed_time or ""),
                              "date_said": bool(_date_raw and _parse_date(_date_raw)), "time_said": bool(_parsed_time)},
-                            turn_key=_turn_key, listening=_t_turn_start is not None)
+                            turn_key=_card_key, listening=_t_turn_start is not None,
+                            utt=_card_utt if isinstance(_card_utt, str) else "")
                         reply_text = _added.line
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         if _added.forgotten or _pic.forgot_since(_card_mark):

@@ -104,13 +104,15 @@ def card_world(scene, monkeypatch):  # noqa: F811
     core._reset_for_tests()
 
 
-async def _turn(text, *, claim=OWNER, window="", spoken=True):
+async def _turn(text, *, claim=OWNER, window="", spoken=True, utt=""):
     """A panel turn as ``/voice/turn`` hands it on (``_t_turn_start``: it came through the panel's daemon), or a typed one."""
     payload = {"text": text, "panel_id": PANEL, "session_id": "session-test", "window": window}
     if spoken:
         payload["_t_turn_start"] = time.monotonic()
     if claim:
         payload["_test_claim"] = claim
+    if utt:
+        payload["utt_id"] = utt
     try:
         out = await voice_tts.voice_command(payload, caller={"source": "device", "panel_id": PANEL, "user_id": "voice-daemon"},
                                             stream=True, db=object())
@@ -139,6 +141,17 @@ def test_flag_on_saves_at_once_says_added_and_shows_the_card(card_world, monkeyp
     assert _ops(card_world) == ["open"] and "Quiz" not in repr(card_world.sent)
     card = core.get(card_world.sent[0]["payload"]["card_id"])
     assert card.listening and card.owner == OWNER and card.deadline - card.last_at == core.LISTEN_IDLE_S
+
+
+def test_the_daemons_retry_of_one_utterance_is_one_save(card_world, monkeypatch):
+    """A stream that failed before any answer is retried by the daemon with the SAME ``utt_id``: one event, the same card.
+    Control: another utterance is another save."""
+    monkeypatch.setenv(pec.ENV, "1")
+    a = asyncio.run(_turn(f"{TRIGGER} please", utt="utt-0001"))
+    b = asyncio.run(_turn(f"{TRIGGER} please", utt="utt-0001"))
+    assert len(card_world.made) == 1 and a["reply"] == b["reply"] and _ops(card_world) == ["open"]
+    asyncio.run(_turn(f"{TRIGGER} please", utt="utt-0002"))
+    assert len(card_world.made) == 2
 
 
 def test_a_typed_add_gets_the_few_seconds_window(card_world, monkeypatch):
