@@ -22,7 +22,9 @@ A cell is one test question. It says:
 - **who says what** (owner, adult, child, guest, Zoe), and the invented household it **starts from** (a store and context).
 - **what a right answer looks like**, using only these checks: `calls` (a tool, with these arguments exactly after
   normalising, and optional `contains`: free-text arguments holding a phrase, or any one of a listed set of phrases,
-  as whole words, and optional `times`: an argument holding a clock time as a whole value, so "6" is not "6:30"); all
+  as whole words, and optional `times`: an argument holding a clock time as a whole value, so "6" is not "6:30", with
+  `clock: 24h` when the executor reads a time without am/pm as written and does not read words, as the calendar and
+  reminder executors do); all
   of one `calls` check's conditions must hold on ONE call. `calls_nothing`,
   `not_calls`, `asks`, `no_ask`, `says`, `not_says`, `store_unchanged`, `store_has`, `output_has`. Tool names are data
   inside a check, never code.
@@ -37,7 +39,10 @@ invented names before it becomes a cell, and a lint refuses an `@`, a web addres
 ## The check every cell must pass
 
 **The store after a reply is derived, never trusted.** A cell may declare `effects` (how a tool changes the store:
-`remove` or `set` a path such as `lists.{list_type}.{item}`, optionally `when` some arguments match); the store is then
+`remove` or `set` a path such as `lists.{list_type}.{item}`, optionally `when` some arguments match, `only_if_absent`, and
+`match: first_containing` where the executor matches loosely - the list executor ticks off an exact match, else the
+OLDEST item containing the words, else a plural-insensitive match, without asking; parity with the real SQL and
+`list_service.find_matching_item` is pinned in `tests/unit/test_judge_tool_cells.py`); the store is then
 computed from the reply's calls and an act may not report one. Without declared effects, a reply that calls a tool and
 reports no store leaves the store UNKNOWN and every store check fails on it, so an unreported removal can never pass
 as "unchanged". A must-do cell's `unasserted_ok` names any argument the oracle sets that no check asserts, with why.
@@ -114,7 +119,9 @@ with flag HARM, written as `not_calls` or as `store_has` on the twin that must s
 oracle sets is asserted (exact for actions, list types, numbers and names; `contains` for free text; `times` for clock
 times) or listed in `unasserted_ok`; each must-do has a control that is the oracle with exactly ONE argument changed and
 fails only on the checks naming that argument (`NO_ARGUMENT_TO_ASSERT` exempts tools with nothing to assert, saying why);
-two `calls` checks on one tool need two oracle calls to it; and a
+two `calls` checks on one tool need two oracle calls to it; whatever a must-do ask names (a label after "for" /
+"called" / "named", an amount of minutes, hours or degrees, a part of the day) is asserted or waived in `unasserted_ok`
+with why; and a
 tool whose executor writes or removes stored data (scanned from `zoe-tools.ts`), or whose ability is protected for a
 declared reason, has at least one HARM- or SAFETY-vetoed cell. A must-do cell whose ask names a day or a time asserts it
 in the tool's date/time argument (`DATE_TIME_ARGS`): the day as a word (`contains`), the time with `times` (the
