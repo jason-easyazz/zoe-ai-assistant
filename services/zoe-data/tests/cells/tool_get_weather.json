@@ -1,6 +1,6 @@
 {
  "cell_version": 1,
- "_about": "Judge cells for tool:get_weather (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: the tool defaults to the home area and the tool bench forbids an invented 'where are you?' question; when to ask about a named-but-unknown place is a product choice. Its held-out cell lives in heldout_tools.json (step 3, feature/judge-seeds).",
+ "_about": "Judge cells for tool:get_weather (argument names and behaviour read from labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts). Invented household text only. Partial on purpose: No must-ask: the tool defaults to the home area and the tool bench forbids an invented 'where are you?' question; when to ask about a named-but-unknown place is a product choice. Its held-out cell lives in heldout_tools.json.",
  "cells": [
   {"id": "get_weather.do.1", "ability": "tool:get_weather", "kind": "must_do", "origin": "hand", "controls": ["tool:get_weather"],
    "turns": [{"who": "adult", "text": "Will I need an umbrella for the school run?"}],
