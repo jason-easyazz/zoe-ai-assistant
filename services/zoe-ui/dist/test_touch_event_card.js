@@ -323,6 +323,25 @@ async function check(name, fn) {
         waiting.shift()(); await settle();
         assert.strictEqual(posts(b, 'revise').length, 2);
     });
+    await check('a read begun while a touch change was on its way never repaints over the acknowledged value', async () => {
+        let ack = null, late = null, stored = '16:00';
+        const b = panel((m, url, body) => {
+            if (m === 'GET') {
+                if (ack && !late) return new Promise((r) => { late = () => r({ status: 'ok', state: 'open', data: ITEM({ duration: '' }) }); });
+                return { status: 'ok', state: 'open', data: ITEM({ duration: stored === '16:00' ? '' : '90' }) };
+            }
+            if (body && body.op === 'revise') return new Promise((r) => { ack = () => { stored = 'x'; r({ status: 'ok', line: '' }); }; });
+            return { status: 'ok' };
+        });
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'when')); await settle();
+        tapOn(b, b.modal.querySelector('.evlen[data-min="90"]')); await settle();
+        b.runTimers(2100); await settle();                          // the re-check starts a read while the change is unanswered
+        assert(late, 'no read was begun during the change');
+        ack(); await settle();                                      // the change is acknowledged ...
+        late(); await settle();                                     // ... and the older read answers after it
+        assert(b.modal.querySelector('.evlen[data-min="90"]').classList.contains('on'), 'the acknowledged length was painted over by an older read');
+    });
     await check('Done while changes are still on their way waits for them: the last value is written BEFORE the close', async () => {
         const waiting = [];
         const b = panel((m, url, body) => {

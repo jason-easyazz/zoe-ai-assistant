@@ -5204,7 +5204,8 @@
   function evcPending(e){var o=Object.assign({},e.want);if(e.busy&&!(e.busy.field in o))o[e.busy.field]=e.busy.value;return o;}
   function evcPump(e){if(e.busy||_evc!==e)return;var k=Object.keys(e.want)[0];if(k==null)return;
     var v=e.want[k];delete e.want[k];e.busy={field:k,value:v};
-    evcSend({op:'revise',field:k,value:v}).then(function(r){e.busy=null;if(e.ending&&(!r||r.status==='failed'))e.endFail=true;evcPump(e);});}
+    evcSend({op:'revise',field:k,value:v}).then(function(r){e.busy=null;e.rev++;      // a read begun before this answer is older than it: dropped
+      if(e.ending&&(!r||r.status==='failed'))e.endFail=true;evcPump(e);});}
   function evcSet(field,value){var e=_evc;if(!e||!e.f)return;e.f[field]=String(value);e.rev++;e.want[field]=String(value);evcPump(e);}
   // Only the field a stepper actually moved is sent (against what the steppers last showed), so stepping the day can never send
   // back a time the person changed by voice meanwhile.

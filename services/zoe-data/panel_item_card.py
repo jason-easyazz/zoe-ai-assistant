@@ -309,7 +309,8 @@ async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: 
         _TURNS[turn_key] = (owner, time.monotonic(), fut)
     # A started save runs to its end even when the turn that asked for it is cancelled (the panel dropped the stream): the row
     # may already be written, so its erase post-check, its card and the retried turn's answer must still happen.
-    task = asyncio.ensure_future(_add(adapter(kind), kind, str(panel_id), owner, request, listening, str(utt or "")))
+    mark = seen(owner)      # read NOW, before the task is scheduled: an erase that finishes before the task starts must still be seen
+    task = asyncio.ensure_future(_add(adapter(kind), kind, str(panel_id), owner, request, listening, str(utt or ""), mark))
     _TASKS.add(task)
     task.add_done_callback(_TASKS.discard)
 
@@ -321,8 +322,9 @@ async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: 
     return await asyncio.shield(task)
 
 
-async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool, utt: str = "") -> Added:
-    s = seen(owner)
+async def _add(ad: Adapter, kind: str, panel_id: str, owner: str, request: dict, listening: bool, utt: str = "",
+               mark=None) -> Added:
+    s = mark if mark is not None else seen(owner)      # the caller's snapshot, taken when the save was asked for
     try:
         import user_erase_gate as gate
 

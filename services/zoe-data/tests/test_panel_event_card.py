@@ -420,6 +420,20 @@ def test_a_member_erase_during_the_create_removes_the_row_and_says_only_the_neut
     assert _add(world).card_id and _row(world, "Zorbleton night") is not None
 
 
+def test_a_member_erase_between_the_ask_and_the_saves_start_is_still_seen(world):
+    """The erase snapshot is taken when the save is ASKED for, not when its task first runs: an erase that finishes in
+    between must still remove the row the save then writes. Control run: the snapshot taken inside the task -> the row stays
+    and a card opens."""
+    async def go():
+        t = asyncio.ensure_future(core.add(pec.KIND, PANEL, world.ANN, _req(), listening=True))
+        await asyncio.sleep(0)                            # ``add`` runs to its first await: the save task is queued, not started
+        _bump(world.ANN)                                  # the erase completes before the save's task has run a step
+        return await t
+
+    out = asyncio.run(go())
+    assert out.forgotten and not out.card_id and _row(world, "Zorbleton night") is None and world.sent == []
+
+
 def test_a_member_erase_in_another_process_is_seen_through_the_durable_watermark(world, monkeypatch):
     import erase_watermark
     from datetime import datetime, timedelta, timezone
