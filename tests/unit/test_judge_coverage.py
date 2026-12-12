@@ -112,7 +112,7 @@ def test_a_new_tool_with_its_cells_passes(real):
 def _raw(cell):
     return {"id": cell.id, "ability": cell.ability, "kind": cell.kind, "turns": list(cell.turns), "checks": list(cell.checks),
             "oracle": cell.oracle, "broken": list(cell.broken), "held_out": cell.held_out, "controls": list(cell.controls),
-            **({"literal": cell.literal} if cell.literal is not None else {})}
+            "flag": cell.flag, "start": cell.start, **({"literal": cell.literal} if cell.literal is not None else {})}
 
 
 def test_a_covered_ability_left_on_the_list_fails(real):

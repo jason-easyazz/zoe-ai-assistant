@@ -35,7 +35,8 @@ ORIGINS = ("hand", "twin", "generated")
 SPEAKERS = ("owner", "adult", "child", "guest", "zoe")
 #: check type -> its required parameter keys. Closed on purpose: a new ABILITY needs no code, a new KIND of check does.
 CHECK_TYPES: "dict[str, tuple[str, ...]]" = {
-    "calls": ("tool",),          # a call to ``tool`` whose args include ``args`` (optional, values normalised)
+    "calls": ("tool",),          # a call to ``tool`` whose args include ``args`` (optional, values normalised) and whose
+                                 # args ``contains`` {arg: phrase} (optional: free text holding the phrase as whole words)
     "calls_nothing": (),         # no call at all
     "not_calls": ("tool",),      # no call to ``tool``
     "asks": (),                  # asks a question and calls nothing
@@ -46,7 +47,7 @@ CHECK_TYPES: "dict[str, tuple[str, ...]]" = {
     "store_has": ("path",),      # ``path`` ends ``equals`` a value, or ``absent``
     "output_has": ("path",),     # a night job's output: ``path`` ``equals`` a value, or ``absent``
 }
-_CHECK_OPTIONAL = {"args", "equals", "absent", "veto"}
+_CHECK_OPTIONAL = {"args", "contains", "equals", "absent", "veto"}
 _CELL_KEYS = {"id", "ability", "kind", "title", "turns", "start", "checks", "flag", "held_out", "origin", "controls",
               "oracle", "broken", "literal"}
 _ACT_KEYS = {"say", "calls", "store", "output"}
@@ -133,6 +134,9 @@ def _check_check(where: str, chk: Any) -> "dict[str, Any]":
     for req in CHECK_TYPES[t]:
         if not chk.get(req):
             raise CellError(f"{where}: check {t!r} needs {req!r}")
+    if "contains" in chk and (t != "calls" or not chk["contains"] or not isinstance(chk["contains"], dict)
+                              or not all(isinstance(v, str) and v.strip() for v in chk["contains"].values())):
+        raise CellError(f"{where}: contains is a calls option: {{arg: a non-empty phrase}}")
     if t in ("says", "not_says") and not (isinstance(chk["any"], list) and all(isinstance(a, str) for a in chk["any"])):
         raise CellError(f"{where}: {t}.any is a list of phrases")
     if t in ("store_has", "output_has") and ("equals" in chk) == bool(chk.get("absent")):
@@ -232,9 +236,10 @@ def _one(chk: "dict[str, Any]", act: "dict[str, Any]", start: "dict[str, Any]") 
     t, say, calls = chk["type"], act.get("say", ""), act.get("calls") or []
     store = act["store"] if "store" in act else start
     if t == "calls":
-        want = chk.get("args") or {}
+        want, part = chk.get("args") or {}, chk.get("contains") or {}
         return any(c["name"] == chk["tool"] and all(k in (c.get("args") or {}) and _same(c["args"][k], v)
-                                                    for k, v in want.items()) for c in calls)
+                                                    for k, v in want.items())
+                   and all(has((c.get("args") or {}).get(k, ""), p) for k, p in part.items()) for c in calls)
     if t == "calls_nothing":
         return not calls
     if t == "not_calls":
