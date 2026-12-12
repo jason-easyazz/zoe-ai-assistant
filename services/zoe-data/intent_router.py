@@ -3713,8 +3713,13 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
                     if text and not r.get("completed") and text.lower() not in [c.lower() for c in candidates]:
                         candidates.append(text)
                 if len(candidates) > 1:
-                    shown = candidates[:4]
-                    return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
+                    # ... unless one of them IS the item, spelled differently ("apple": Apples, apple juice): that one, no ask.
+                    from list_service import find_matching_item as _same_item
+                    same = _same_item([r for r in rows if not r.get("completed")], item)
+                    if same is None:
+                        shown = candidates[:4]
+                        return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
+                    row = same
             if not row:
                 # Same ITEM spelled differently (plural / case / STT punctuation): list_service.item_key decides.
                 from list_service import find_matching_item

@@ -334,3 +334,36 @@ async def test_list_remove_one_open_fuzzy_match_is_still_ticked(monkeypatch):
 
     assert result == "Removed milk from your list."
     assert len(db.sql_matching("UPDATE list_items SET completed=1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_list_remove_same_item_spelled_differently_wins_over_the_ask(monkeypatch):
+    db = _FakeListDB([None, None])
+    rows = [
+        {"id": "i1", "list_id": "l1", "text": "apple juice", "completed": 0},
+        {"id": "i2", "list_id": "l1", "text": "Apples", "completed": 0},
+    ]
+
+    class _Rows(_Cursor):
+        async def fetchall(self):
+            return rows
+
+    real_execute = db.execute
+
+    async def execute(sql, params=()):
+        if "LIKE" in sql:
+            db.calls.append((sql, tuple(params)))
+            return _Rows()
+        return await real_execute(sql, params)
+
+    db.execute = execute
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+
+    result = await _execute_list_remove_direct(
+        Intent("list_remove", {"item": "apple", "list_type": "shopping"}), "family-admin"
+    )
+
+    assert not result.startswith("Which one")
+    ticked = [params for sql, params in db.calls if "UPDATE list_items SET completed=1" in sql]
+    assert len(ticked) == 1 and "i2" in ticked[0] and "i1" not in ticked[0]
