@@ -442,7 +442,10 @@ def test_a_failed_removal_of_a_lost_create_is_said_and_logged(world, monkeypatch
         _bump(user_id)
         return out
 
+    calls = []
+
     async def _down(user_id, event_id):
+        calls.append(event_id)
         raise ConnectionError("store down")
 
     monkeypatch.setattr(intent_router, "execute_intent", _create)
@@ -450,23 +453,72 @@ def test_a_failed_removal_of_a_lost_create_is_said_and_logged(world, monkeypatch
     with caplog.at_level("ERROR"):
         out = _add(world)
     assert out.line == core.ERASE_FAILED_LINE and out.forgotten
+    assert len(calls) == 2 and calls[0] == calls[1]                     # tried twice, then said
     assert any(r.levelname == "ERROR" and "NOT removed" in r.getMessage() for r in caplog.records)
+    # what the failure leaves is the member's own event: a re-run of the member delete removes it (owner decision 2026-12-13)
+    rid = calls[0]
+    assert _row(world, event_id=rid) is not None
+    asyncio.run(calendar_forget.forget_user(world.ANN))
+    assert _row(world, event_id=rid) is None
 
 
-def test_a_member_erase_after_the_create_closes_the_card_and_the_row_is_the_members_like_any_other(world):
-    """C, stated as a test: main's member delete (``calendar_forget.forget_user``) does not remove a member's local, calendar-less
-    event (owner decision, ledgered in ``forget_reach``); main's own spoken create leaves the same row. The card adds nothing:
-    it closes, drops its words, and accepts no further change."""
+def test_a_blip_in_the_removal_of_a_lost_create_is_retried_once(world, monkeypatch, caplog):
+    """The first erase fails, the second removes the row: only the neutral line, nothing at ERROR. Control: the always-failing
+    erase above is said."""
+    import calendar_forget
+    import intent_router
+
+    real = intent_router._execute_calendar_create_direct
+    real_erase = calendar_forget.erase_event
+    calls = []
+
+    async def _create(intent, user_id):
+        out = await real(intent, user_id)
+        _bump(user_id)
+        return out
+
+    async def _blip(user_id, event_id):
+        calls.append(event_id)
+        if len(calls) == 1:
+            raise ConnectionError("blip")
+        return await real_erase(user_id, event_id)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+    monkeypatch.setattr(calendar_forget, "erase_event", _blip)
+    with caplog.at_level("ERROR"):
+        out = _add(world)
+    assert out.line == core.FORGOTTEN_LINE and out.forgotten and len(calls) == 2
+    assert _row(world, "Zorbleton night") is None
+    assert not any(r.levelname == "ERROR" for r in caplog.records)
+
+
+def test_a_member_delete_after_the_create_closes_the_card_and_removes_the_members_event(world):
+    """Owner decision 2026-12-13: main's member delete (``calendar_forget.forget_user``) removes EVERY event of the member, a
+    calendar-less local one such as the card's included, with its attendees and alarms. The card closes, drops its words and
+    accepts no further change. Another member's card-made event (calendar-less, local) is untouched."""
     import calendar_forget
     import forget_redact
 
     out = _add(world)
     rid = _row(world, "Zorbleton night")["id"]
+    other = _add(world, owner=world.BOB, title="Quibble lunch")
+    bid = _row(world, "Quibble lunch")["id"]
+    for eid, uid in ((rid, world.ANN), (bid, world.BOB)):
+        world.con.execute("INSERT INTO event_attendees (id, event_id, user_id, display_name, created_at, updated_at) "
+                          "VALUES (?, ?, ?, 'Guest Example', 'x', 'x')", (f"att-{eid}", eid, uid))
+        world.con.execute("INSERT INTO event_alarms (id, event_id, user_id, created_at) VALUES (?, ?, ?, 'x')",
+                          (f"al-{eid}", eid, uid))
+    world.con.commit()
+    assert _row(world, event_id=rid)["calendar_id"] is None and _row(world, event_id=bid)["calendar_id"] is None
     _bump(world.ANN)
     forget_redact.clear_calendar_memo(world.ANN)
     asyncio.run(calendar_forget.forget_user(world.ANN))
     card = core.get(out.card_id)
-    assert card.closed and card.line == "" and _row(world, event_id=rid) is not None
+    assert card.closed and card.line == "" and _row(world, event_id=rid) is None
+    for table in ("event_attendees", "event_alarms"):
+        left = {r[0] for r in world.con.execute(f"SELECT event_id FROM {table}").fetchall()}
+        assert rid not in left and bid in left, table
+    assert _row(world, event_id=bid) is not None and not core.get(other.card_id).closed      # BOB's: untouched
     assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
 
 

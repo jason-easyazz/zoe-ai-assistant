@@ -265,16 +265,21 @@ def forget_member(user_id: Optional[str]) -> int:
 
 
 async def _erase_created(ad: Adapter, owner: str, ids: list) -> bool:
-    """A create that lost the race with a member erase removes what it wrote, by id, hard. True when every row is gone; a failure
-    is logged at ERROR and the caller SAYS it failed (calendar rows have no forget retry queue: the member delete itself fails
-    closed and is redone)."""
+    """A create that lost the race with a member erase removes what it wrote, by id, hard. True when every row is gone. Each
+    erase is tried twice (a blip); a second failure is logged at ERROR and the caller SAYS it failed. No durable retry marker,
+    as main's guarded writers keep none (``erase_watermark.guarded_write`` raises on a failed undo): the row left is the member's
+    own event, which a re-run of the member delete removes (``calendar_forget.forget_user`` reaches every event of the member)."""
     ok = True
     for item_id in ids:
-        try:
-            await ad.erase(owner, item_id)
-        except Exception as exc:  # noqa: BLE001
-            ok = False
-            logger.error("item card: a create that lost the race with a member erase was NOT removed (%s)", type(exc).__name__)
+        for attempt in (1, 2):
+            try:
+                await ad.erase(owner, item_id)
+                break
+            except Exception as exc:  # noqa: BLE001
+                if attempt == 2:
+                    ok = False
+                    logger.error("item card: a create that lost the race with a member erase was NOT removed (%s)",
+                                 type(exc).__name__)
     return ok
 
 

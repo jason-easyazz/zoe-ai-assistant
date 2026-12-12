@@ -131,12 +131,13 @@ TABLES: tuple[Store, ...] = (
        entity="memory_forget_cascade._run"),
     _t("person_relationships", DERIVED, GAP, "Entity forget closes the edges (valid_to); delete_user does not.",
        entity="memory_forget_cascade._run"),
-    _t("event_attendees", WORDS, GAP, "Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and "
-       "in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items).",
+    _t("event_attendees", WORDS, REACHED, "delete_user removes the attendees of every event of the member (calendar_forget.forget_user, owner "
+       "decision 2026-12-13: calendar-less local events included); the entity forget anonymises an attendee row naming the entity.",
        member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
-    _t("events", WORDS, GAP, "delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); "
-       "their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. "
-       "The entity forget scrubs only legacy metadata.attendees.", member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
+    _t("events", WORDS, GAP, "delete_user removes every event of the member, with its attendees and alarms (calendar_forget.forget_user, owner "
+       "decision 2026-12-13: calendar-less local events included). Still a gap: the entity forget leaves an event whose title, place or "
+       "description names the entity; it scrubs only legacy metadata.attendees.", member="calendar_forget.forget_user",
+       entity="memory_forget_cascade._run"),
     _t("memory_forgotten", METADATA, OUT_OF_SCOPE,
        "The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a "
        "time). It must survive a forget to keep the forget enforced."),
