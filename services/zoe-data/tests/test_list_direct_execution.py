@@ -281,3 +281,56 @@ async def test_list_remove_uses_direct_path(monkeypatch):
 
     assert result == "Removed milk from your list."
     assert calls == [("list_remove", {"item": "milk", "list_type": "shopping"}, "family-admin")]
+
+
+# --- list_remove: several fuzzy matches ask, nothing is ticked --------------
+
+
+@pytest.mark.asyncio
+async def test_list_remove_several_fuzzy_matches_asks_which_and_writes_nothing(monkeypatch):
+    db = _FakeListDB([
+        None,
+        None,
+    ])
+    rows = [
+        {"id": "i1", "list_id": "l1", "text": "almond milk", "completed": 0},
+        {"id": "i2", "list_id": "l1", "text": "oat milk", "completed": 0},
+        {"id": "i3", "list_id": "l1", "text": "old milk", "completed": 1},   # already ticked: not a candidate
+    ]
+
+    class _Rows(_Cursor):
+        async def fetchall(self):
+            return rows
+
+    real_execute = db.execute
+
+    async def execute(sql, params=()):
+        if "LIKE" in sql:
+            db.calls.append((sql, tuple(params)))
+            return _Rows()
+        return await real_execute(sql, params)
+
+    db.execute = execute
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+
+    result = await _execute_list_remove_direct(
+        Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin"
+    )
+
+    assert result == "Which one: almond milk or oat milk?"
+    assert db.sql_matching("UPDATE list_items SET completed=1") == []
+
+
+@pytest.mark.asyncio
+async def test_list_remove_one_open_fuzzy_match_is_still_ticked(monkeypatch):
+    db = _FakeListDB([None, {"id": "i2", "list_id": "l1", "text": "oat milk", "completed": 0}])
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+
+    result = await _execute_list_remove_direct(
+        Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin"
+    )
+
+    assert result == "Removed milk from your list."
+    assert len(db.sql_matching("UPDATE list_items SET completed=1")) == 1

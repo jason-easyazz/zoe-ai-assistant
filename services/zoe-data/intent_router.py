@@ -3671,12 +3671,23 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             row = await cursor.fetchone()
             if not row:
                 cursor = await db.execute(
-                    "SELECT li.id, li.list_id FROM list_items li JOIN lists l ON li.list_id = l.id"
+                    "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
                     " WHERE " + who_sql + " AND " + scope_sql + " AND li.text LIKE ? ESCAPE '\\'"
-                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
+                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 8",
                     (user_id, scope_arg, f"%{_escape_like_pattern(item)}%"),
                 )
-                row = await cursor.fetchone()
+                rows = [dict(r) for r in await cursor.fetchall()]
+                row = rows[0] if rows else None
+                # No exact match and SEVERAL different open items fit the words ("milk": almond milk, oat milk): tick nothing,
+                # ask which. One fuzzy match is taken as before; the answer ("remove oat milk") then hits the exact match above.
+                candidates: list[str] = []
+                for r in rows:
+                    text = str(r.get("text") or "").strip()
+                    if text and not r.get("completed") and text.lower() not in [c.lower() for c in candidates]:
+                        candidates.append(text)
+                if len(candidates) > 1:
+                    shown = candidates[:4]
+                    return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
             if not row:
                 # Same ITEM spelled differently (plural / case / STT punctuation): list_service.item_key decides.
                 from list_service import find_matching_item
