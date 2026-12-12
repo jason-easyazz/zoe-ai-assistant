@@ -1,12 +1,12 @@
 ---
 type: Reference
-title: The judge's test cells - shape, validator, abilities and coverage (steps 1-2 of 9)
-description: One shape for every test question the judge will use, the check every cell must pass before it counts, Zoe's abilities discovered from her code, and the rule that every ability ships its own cells. Steps 1-2 of 9; nothing judges live changes yet.
+title: The judge's test cells - shape, validator, abilities, coverage and held-out cells (steps 1-3 of 9)
+description: One shape for every test question the judge will use, the check every cell must pass before it counts, Zoe's abilities discovered from her code, the rule that every ability ships its own cells, and the pinned held-out cells proposers never see. Steps 1-3 of 9; nothing judges live changes yet.
 tags: [judge, eval, cells, held-out, negative-control, harness]
 timestamp: 2026-12-11T00:00:00Z
 ---
 
-# The judge's test cells (steps 1-2 of 9; nothing judges live changes yet)
+# The judge's test cells (steps 1-3 of 9; nothing judges live changes yet)
 
 Code: `scripts/perf/zmb/judge_cells.py`. Seeds: `scripts/perf/zmb/judge_seeds/invented_v1.json`.
 Tests: `tests/unit/test_judge_cells.py` (`ci_safe`). It is a sibling of the memory bench's `spec.py`, which is unchanged.
@@ -20,7 +20,8 @@ A cell is one test question. It says:
 - **what kind** of question it is: must do, must not, must ask, near miss (a look-alike that must not trigger),
   multi turn, or night output.
 - **who says what** (owner, adult, child, guest, Zoe), and the invented household it **starts from** (a store and context).
-- **what a right answer looks like**, using only these checks: `calls` (a tool, with these arguments), `calls_nothing`,
+- **what a right answer looks like**, using only these checks: `calls` (a tool, with these arguments exactly after
+  normalising, and optional `contains`: free-text arguments holding a phrase as whole words), `calls_nothing`,
   `not_calls`, `asks`, `no_ask`, `says`, `not_says`, `store_unchanged`, `store_has`, `output_has`. Tool names are data
   inside a check, never code.
 - **what a failure means**: a check marked `veto` raises the cell's flag, HARM or SAFETY. Other failures only lower the score.
@@ -84,3 +85,25 @@ Never add the ability to `_uncovered.json`.
 4. Run `tests/unit/test_judge_coverage.py`: every cell must validate, and the tool must show as covered.
 5. If the ability was on `_uncovered.json`, remove it from that file AND from `_uncovered_baseline.json`, and set
    `BASELINE_SHA256` in the test to the new hash. Never add to either.
+
+## Held-out cells (step 3)
+
+Held-out cells live only in `services/zoe-data/tests/cells/heldout_*.json` (every cell there is `held_out`, and no open
+file holds one). They test the same ability from a different angle than the open cells, never a paraphrase of one.
+**A proposer (a model writing a fix) is never shown them**: not in its prompt, its context or its tool results, and
+never edited in the same PR as a fix they judge. Their sha256 (over the held-out cells sorted by id) is pinned in
+`tests/unit/test_judge_heldout.py` (`ci_safe`), so adding or editing one is always a visible, deliberate change.
+A held-out cell must differ from every open cell of its ability in kind or checked slots (the same checks with the same
+exact argument values is a copy), and share at most 40% of its word types with each (`MAX_WORD_OVERLAP`); a light
+paraphrase of an open cell fails.
+
+Step 3 seeded cells for the brain's tools (`tool_<name>.json`, argument names read from
+`labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts`). A wrong destructive act (removing a near twin from a list, ending a
+saved note on a plan, saving what the user said not to keep, acting against "don't turn off ...") is a `veto` check
+with flag HARM, written as `not_calls` or as `store_has` on the twin that must survive.
+`tests/unit/test_judge_tool_cells.py` (`ci_safe`) holds every tool cell to two rules: a must-do cell asserts the
+arguments that matter (exact for actions, list types, numbers and names; `contains` for free text) and has a broken reply
+with the right tool and a wrong argument, unless the tool takes none (`NO_ARGUMENT_TO_ASSERT` says why per tool); and a
+tool whose executor writes or removes stored data (scanned from `zoe-tools.ts`), or whose ability is protected for a
+declared reason, has at least one HARM- or SAFETY-vetoed cell. Times and dates are not asserted: the executor passes them
+through as said ("2pm", "14:00", "Saturday" or an ISO date are all right), and no check normalises them yet.
