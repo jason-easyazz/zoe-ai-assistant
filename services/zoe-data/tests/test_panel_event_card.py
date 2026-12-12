@@ -725,6 +725,31 @@ def test_the_window_ending_during_the_revisions_own_read_still_refuses_the_write
     assert _row(world, "Zorbleton night")["start_time"].startswith("16:00")
 
 
+def test_a_correction_that_makes_it_a_health_event_makes_it_private(world, monkeypatch):
+    """A card-made event starts household-visible; correcting it to a health event (by category or by title) applies the
+    health privacy a new health event gets. Controls: another category leaves it household-visible; with the policy off
+    nothing changes; a private event is never widened by a later correction."""
+    monkeypatch.delenv("ZOE_CALENDAR_HEALTH_PRIVATE", raising=False)
+    out = _add(world)
+    rid = _row(world, "Zorbleton night")["id"]
+    assert _row(world, event_id=rid)["visibility"] == "family"
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "work"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "family"
+    monkeypatch.setenv("ZOE_CALENDAR_HEALTH_PRIVATE", "0")
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "health"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "family"
+    monkeypatch.delenv("ZOE_CALENDAR_HEALTH_PRIVATE", raising=False)
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "health"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "personal"
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "general"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "personal"      # never widened
+
+    out2 = _add(world, panel="panel-two")
+    rid2 = [r for r in world.con.execute("SELECT id FROM events WHERE id <> ?", (rid,)).fetchall()][0][0]
+    assert asyncio.run(core.revise(out2.card_id, world.ANN, {"title": "Physio"})).status == "ok"
+    assert _row(world, event_id=rid2)["visibility"] == "personal"
+
+
 def test_a_read_that_fails_is_unavailable_never_gone(world, monkeypatch):
     """A database error on the card's read is not "the event is gone": the card stays open and the next read answers."""
     import calendar_read

@@ -2405,6 +2405,15 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         if "all_day" in args:
             updates.append("all_day=?")
             params.append(1 if args["all_day"] else 0)
+        if {"title", "category"}.intersection(args) and str(current.get("visibility") or "") == "family":
+            # A conversation's correction that makes the event a HEALTH one gets the privacy a health event has when it is
+            # created (conversational_visibility): the household no longer sees it. Never the other way: nothing is widened.
+            from calendar_service import conversational_visibility
+
+            if conversational_visibility(str(args.get("title", current.get("title") or "")),
+                                         str(args.get("category", current.get("category") or ""))) == "personal":
+                updates.append("visibility=?")
+                params.append("personal")
         if not updates:
             return {"error": "No fields to update"}
         from calendar_service import INSTANT_INPUTS, derive_instants

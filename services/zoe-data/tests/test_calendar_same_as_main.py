@@ -14,7 +14,7 @@ the spoken quick-add; an accepted suggestion; the pendant day review's event; an
 
 Eight entries were NOT captured from main, because main has no such entry point: ``item_card_{revise,remove}_by_*`` (the
 just-added item card, ``panel_item_card.revise`` / ``remove``, flag-dark ``ZOE_PANEL_EVENT_CARD``) were recorded on the branch
-that added it (2026-12-11) by the same scenarios. The card writes through the brain's calendar tools, so its statements are
+that added it (2026-12-11) by the same scenarios (the requester's revise re-recorded 2026-12-13: giving a time also clears ``all_day``). The card writes through the brain's calendar tools, so its statements are
 the recorded ``tool_update_event_record`` / ``tool_delete_event_record`` entry points below; these scenarios pin, from here
 on, that the requester's card reaches exactly those statements and that another member, a guest-shaped id and an
 unidentified caller write nothing (``test_the_item_card_writes_only_for_the_requester``).
