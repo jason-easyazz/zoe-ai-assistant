@@ -5166,7 +5166,9 @@
       var pend=evcPending(e);
       var c=r.data.card||{};e.f=Object.assign({},r.data,pend);e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
       if(e.editor==='when'&&!Object.keys(pend).length){_dtInit(e.f.date,e.f.time||null);e.dt0=_dtGet();}      // the steppers follow a spoken change
-      if(c.window_ms!=null){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
+      // a LISTENING card's end comes from the voice events (evcVoice), never from the server's deadline: that deadline is the turn
+      // timeout, and counting it here would keep the card up long after Zoe stopped listening (the re-check still ends a card the server closed)
+      if(c.window_ms!=null&&!c.listening){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
       e.flash=(flash||[]).slice();evcRender();})
     .catch(function(err){if(_evc===e&&/404|403/.test(String(err&&err.message)))evcHide();});}
   // The safety net: a close push can be lost, so the drawn card re-checks itself by id.

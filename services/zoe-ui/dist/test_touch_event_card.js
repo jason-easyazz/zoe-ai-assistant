@@ -243,6 +243,14 @@ async function check(name, fn) {
         b.runTimers(3100); await settle();
         assert(!b.modal.querySelector('.evcard') && posts(b, 'close').length === 1);
     });
+    await check('a listening card that carries a server deadline still ends a few seconds after Zoe is done', async () => {
+        const b = panel();
+        b.item = ITEM({ card: { card_id: 'c1', kind: 'event', guessed: [], listening: true, window_ms: 31000 } });
+        b.card.push(OPEN); await settle();
+        b.card.voice('done');
+        b.runTimers(3100); await settle();
+        assert(!b.modal.querySelector('.evcard') && posts(b, 'close').length === 1);
+    });
     await check('a typed card (no voice session) ends when its seconds run out, whatever the voice events say', async () => {
         const b = panel();
         b.item = ITEM({ card: { card_id: 'c1', kind: 'event', guessed: [], listening: false, window_ms: 5000 } });
