@@ -121,35 +121,43 @@ class NightTimeout(float):
 
 
 def scaled_timeout(seconds: float, *, ndigits: Optional[int] = None, allow_shrink: bool = False) -> float:
-    """THE helper every night job's model-call timeout goes through: ``seconds`` x ``llm_timeout_scale()`` (rounded to ``ndigits`` when
-    given), never SHORTER than ``seconds`` (a scale below 1 counts as 1) unless ``allow_shrink``: only the digest's own timeouts
-    (``memory_digest._llm_timeout``), which honoured 0 < scale < 1 before this helper existed, pass it. Exactly ``seconds`` (the same
-    object, unrounded) at an effective scale of 1, so an unset scale is byte-identical; scaled up, a ``NightTimeout`` carrying the base
-    for ``timeout_headers``. For 0 < scale < 1 the digest's own callers keep main's SHORTER wait and send no header (main parity); every other caller waits its full base. Pinned for every night job's client code by
-    ``tests/test_night_timeout_scale.py`` (a static scan of the window's job table)."""
+    """THE helper every night job's model-call timeout comes from: ``seconds`` x ``llm_timeout_scale()`` (rounded to ``ndigits`` when given),
+    never SHORTER than ``seconds`` (a scale below 1 counts as 1) unless ``allow_shrink``: only the digest's own timeouts
+    (``memory_digest._llm_timeout``) pass it, keeping main's shorter wait for 0 < scale < 1. At a scale of exactly 1 (unset, unparsable,
+    <= 0) it returns ``seconds`` itself, so the default is byte-identical; at ANY other scale a ``NightTimeout`` carrying the base, so the
+    caller sends ``X-Zoe-Timeout-S: <base>`` (every caller sends its own base whenever the scale is not 1.0; the proxy is its only reader).
+    Callers never pass it to httpx themselves: ``client_kwargs`` does, with its header."""
     scale = llm_timeout_scale()
-    if not allow_shrink:
-        scale = max(1.0, scale)
     if scale == 1.0:
         return seconds
-    if scale < 1.0:
-        return seconds * scale if ndigits is None else round(seconds * scale, ndigits)
-    out = NightTimeout(seconds * scale if ndigits is None else round(seconds * scale, ndigits))
+    eff = scale if allow_shrink else max(1.0, scale)
+    out = NightTimeout(seconds * eff if ndigits is None else round(seconds * eff, ndigits))
     out.base = float(seconds)
     return out
 
 
 def timeout_headers(timeout: float) -> "dict[str, str]":
-    """The request headers that go with a ``scaled_timeout``: ``{X-Zoe-Timeout-S: <base>}`` when it was scaled, ``{}`` at the default (llama-server
-    reads only the headers it knows - Authorization, X-Api-Key, Origin, Accept-Encoding, If-None-Match - so the extra one is harmless there too)."""
+    """``{X-Zoe-Timeout-S: <base>}`` for a ``scaled_timeout`` made at a scale other than 1, ``{}`` otherwise (llama-server reads only the headers
+    it knows - Authorization, X-Api-Key, Origin, Accept-Encoding, If-None-Match - so the extra one is harmless there too)."""
     base = getattr(timeout, "base", None)
     return {CALLER_TIMEOUT_HEADER: f"{base:.3f}".rstrip("0").rstrip(".")} if base else {}
 
 
-def night_timeout(seconds: float, *, ndigits: Optional[int] = None) -> "tuple[float, dict[str, str]]":
-    """``(the timeout to wait, the headers to send)`` for one night model call whose own base timeout is ``seconds``."""
-    out = scaled_timeout(seconds, ndigits=ndigits)
-    return out, timeout_headers(out)
+def client_kwargs(timeout: float, *, connect: Optional[float] = None) -> "dict":
+    """THE way a night job builds its model client: ``httpx.AsyncClient(**digest_pack.client_kwargs(<a scaled timeout>, connect=8.0))``. The
+    wait and the ``X-Zoe-Timeout-S`` header come from the SAME object, so they cannot disagree; at scale 1 the result is exactly the old
+    ``timeout=`` (no ``headers``). Night jobs pass no ``timeout=`` / ``headers=`` of their own, on the client or on a request
+    (``tests/test_night_timeout_scale.py`` scans the window's job table for it)."""
+    if connect is None:
+        out: dict = {"timeout": timeout}
+    else:
+        import httpx
+
+        out = {"timeout": httpx.Timeout(timeout, connect=connect)}
+    headers = timeout_headers(timeout)
+    if headers:
+        out["headers"] = headers
+    return out
 
 
 def default_chunk_tokens(ctx: int) -> int:

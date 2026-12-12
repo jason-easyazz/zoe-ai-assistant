@@ -423,7 +423,7 @@ async def _complete(messages: list, max_tokens: int, cfg: Config, usage: "dict[s
     t_call = time.monotonic()
     try:
         import digest_pack
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0), headers=digest_pack.timeout_headers(timeout)) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout, connect=8.0)) as client:
             resp = await client.post(f"{cfg.url}/v1/chat/completions", json=payload)
         resp.raise_for_status()
         body = resp.json()
