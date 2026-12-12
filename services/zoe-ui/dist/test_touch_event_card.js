@@ -295,6 +295,87 @@ async function check(name, fn) {
         b.card.recheck(); await settle();
         assert.strictEqual(posts(b, 'close').length, 3, 'delivered: no longer owed');
     });
+    // ── review round 2026-12-13 ──
+    await check('rapid length taps are sent one at a time and the LAST tap is the last write', async () => {
+        const waiting = [];
+        const b = panel((m, url, body) => {
+            if (m === 'GET') return { status: 'ok', state: 'open', data: ITEM() };
+            if (body && body.op === 'revise') return new Promise((r) => waiting.push(() => r({ status: 'ok', line: '' })));
+            return { status: 'ok' };
+        });
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'when')); await settle();
+        tapOn(b, b.modal.querySelector('.evlen[data-min="60"]'));
+        tapOn(b, b.modal.querySelector('.evlen[data-min="90"]'));
+        tapOn(b, b.modal.querySelector('.evlen[data-min="120"]'));
+        await settle();
+        assert.strictEqual(posts(b, 'revise').length, 1, 'a second write went out before the first was answered');
+        waiting.shift()(); await settle();
+        assert.deepStrictEqual(posts(b, 'revise').map((p) => p[2].value), ['60', '120'], 'the newest waiting value is sent, once');
+        waiting.shift()(); await settle();
+        assert.strictEqual(posts(b, 'revise').length, 2);
+    });
+    await check('a snapshot read before a newer touch change never paints the older value', async () => {
+        let release = null, n = 0;
+        const b = panel((m, url, body) => {
+            if (m === 'GET') {
+                n++;
+                if (n === 2) return new Promise((r) => { release = () => r({ status: 'ok', state: 'open', data: ITEM({ time: '17:00' }) }); });
+                return { status: 'ok', state: 'open', data: ITEM() };
+            }
+            return { status: 'ok', line: '' };
+        });
+        b.card.push(OPEN); await settle();
+        b.card.push({ panel_id: 'panel-test', op: 'changed', card_id: 'c1', kind: 'event', fields: ['time'] }); await settle();
+        tapOn(b, btnX(b, 'when')); await settle();
+        tapOn(b, b.modal.querySelector('.evlen[data-min="90"]')); await settle();
+        release(); await settle();                                // the spoken change's read, taken before the tap, lands last
+        assert(b.modal.querySelector('.evlen[data-min="90"]').classList.contains('on'), 'the older snapshot undid the tap');
+    });
+    await check('after a spoken time change the steppers follow it, and stepping the day sends only the day', async () => {
+        const b = panel();
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'when')); await settle();                // the editor opens at 16:00
+        b.item = ITEM({ time: '17:00' });
+        b.card.push({ panel_id: 'panel-test', op: 'changed', card_id: 'c1', kind: 'event', fields: ['time'] }); await settle();
+        b.modal.querySelector('.dtp button[data-s="d,1"]').click(); await settle();
+        const sent = posts(b, 'revise').map((p) => [p[2].field, p[2].value]);
+        assert.deepStrictEqual(sent, [['date', '2026-12-11']], 'sent ' + JSON.stringify(sent));
+    });
+    await check('a session change drops the card: a late answer or push about it paints nothing', async () => {
+        let release = null;
+        const b = panel((m, url, body) => {
+            if (m === 'GET') return { status: 'ok', state: 'open', data: ITEM() };
+            if (body && body.op === 'remove') return new Promise((r) => { release = () => r({ status: 'removed', line: '' }); });
+            return { status: 'ok' };
+        });
+        b.card.push(OPEN); await settle();
+        tapOn(b, btnX(b, 'remove')); await settle();
+        b.card.drop(); b.modal.innerHTML = ''; b.modal.classList.remove('on');      // clearPrivate: drop, then estClose
+        release(); await settle();
+        b.card.push({ panel_id: 'panel-test', op: 'changed', card_id: 'c1', kind: 'event', fields: ['time'] }); await settle();
+        b.runTimers(5000); await settle();
+        assert(!b.modal.querySelector('.evcard') && !/Quiz night/.test(b.modal.textContent));
+        const cp = /function clearPrivate\(\)\{[\s\S]*?estClose\(\);/.exec(HOME);
+        assert(cp && /__zoeItemCard\.drop\(\)/.test(cp[0]), 'clearPrivate does not drop the card');
+    });
+    await check('a newer card is never displaced by the older card\'s late read', async () => {
+        const rel = {};
+        const data = (cid) => ({ status: 'ok', state: 'open', data: ITEM({ title: cid === 'c1' ? 'Old one' : 'New one',
+            card: { card_id: cid, kind: 'event', guessed: [], listening: true, window_ms: null } }) });
+        const b = panel((m, url) => {
+            if (m !== 'GET') return { status: 'ok' };
+            const cid = /card_id=(\w+)/.exec(url)[1];
+            if (rel[cid]) return data(cid);
+            return new Promise((r) => { rel[cid] = () => r(data(cid)); });
+        });
+        b.card.push(OPEN);
+        b.card.push(Object.assign({}, OPEN, { card_id: 'c2' }));
+        await settle();
+        rel.c1(); await settle();
+        rel.c2(); await settle();
+        assert.strictEqual(b.modal.querySelector('.evt').textContent.trim(), 'New one');
+    });
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.evcard\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
         assert(css.length >= 3, 'card control rules not found');

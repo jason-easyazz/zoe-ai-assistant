@@ -2259,6 +2259,7 @@
     try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoePermissions)window.ZoePermissions.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
+    try{if(window.__zoeItemCard)window.__zoeItemCard.drop();}catch(e){}      // the just-added card is the session's too
     estClose();
     if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});
     // the notifications list an orb press drew (a member's own card, js/touch-voice-session.js) belongs to the session it was asked for
@@ -5156,10 +5157,15 @@
     .catch(function(){if(again){setTimeout(function(){evcCloseSend(pid,cid,false);},EVC_CLOSE_RETRY_MS);}else{_evcOwed={pid:pid,cid:cid};}});}
   function evcEnd(){var e=_evc;if(!e)return;evcCloseSend(e.pid,e.cid,true);evcHide();}
   // Fetch THIS card's item by id and paint it; "gone" (closed, removed, erased) clears the card at once.
-  function evcFetch(e,flash){var seq=_evcSeq;
+  // A snapshot read before the person's latest touch change (e.rev moved) is stale: dropped, the change's own push refetches.
+  // One read while a change is still on its way keeps the person's values over the server's.
+  function evcFetch(e,flash){var seq=_evcSeq,rev=e.rev;
     return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
       if(!r||r.state!=='open'||!r.data){evcHide();return;}
-      var c=r.data.card||{};e.f=r.data;e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
+      if(e.rev!==rev)return;
+      var pend=evcPending(e);
+      var c=r.data.card||{};e.f=Object.assign({},r.data,pend);e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
+      if(e.editor==='when'&&!Object.keys(pend).length){_dtInit(e.f.date,e.f.time||null);e.dt0=_dtGet();}      // the steppers follow a spoken change
       if(c.window_ms!=null){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
       e.flash=(flash||[]).slice();evcRender();})
     .catch(function(err){if(_evc===e&&/404|403/.test(String(err&&err.message)))evcHide();});}
@@ -5171,7 +5177,8 @@
     if(_evc)evcStop();
     if(evdLive())evdClose();
     _evcSeq++;
-    var e={pid:String(p.panel_id||''),cid:String(p.card_id),f:null,guessed:[],editor:null,st:'added',line:'',flash:[],until:null};
+    var e={pid:String(p.panel_id||''),cid:String(p.card_id),f:null,guessed:[],editor:null,st:'added',line:'',flash:[],until:null,
+      rev:0,want:{},busy:null,dt0:null};
     _evc=e;
     evcTimer(e,'tEnd',EVC_FIRST_MS,evcEnd);      // no voice event at all (no follow-up window on this path): it ends
     evcFetch(e);evcCheckLoop(e);return true;}
@@ -5182,12 +5189,19 @@
       return r;}).catch(function(err){if(_evc!==e)return null;
         e.line=/auth|403/.test(String(err&&err.message))?'Only the person who added it can change it.':'That change didn’t reach Zoe.';
         evcRender();return null;});}
-  function evcSet(field,value){var e=_evc;if(!e||!e.f)return;e.f[field]=String(value);
-    evcSend({op:'revise',field:field,value:String(value)});}
-  function evcDtChanged(){var e=_evc;if(!e||!e.f)return;var dt=_dtGet();
-    if(dt.date&&dt.date!==e.f.date)evcSet('date',dt.date);
-    if(dt.time&&dt.time!==e.f.time)evcSet('time',dt.time);
-    evcRender();}
+  // Touch changes go ONE at a time, in order, and only the newest value of a field still waiting is sent: rapid taps end on
+  // the last one, never on an earlier request that reached the server late.
+  function evcPending(e){var o=Object.assign({},e.want);if(e.busy&&!(e.busy.field in o))o[e.busy.field]=e.busy.value;return o;}
+  function evcPump(e){if(e.busy||_evc!==e)return;var k=Object.keys(e.want)[0];if(k==null)return;
+    var v=e.want[k];delete e.want[k];e.busy={field:k,value:v};
+    evcSend({op:'revise',field:k,value:v}).then(function(){e.busy=null;evcPump(e);});}
+  function evcSet(field,value){var e=_evc;if(!e||!e.f)return;e.f[field]=String(value);e.rev++;e.want[field]=String(value);evcPump(e);}
+  // Only the field a stepper actually moved is sent (against what the steppers last showed), so stepping the day can never send
+  // back a time the person changed by voice meanwhile.
+  function evcDtChanged(){var e=_evc;if(!e||!e.f)return;var dt=_dtGet(),was=e.dt0||{};
+    if(dt.date&&dt.date!==was.date)evcSet('date',dt.date);
+    if(dt.time&&dt.time!==was.time)evcSet('time',dt.time);
+    e.dt0=dt;evcRender();}
   function evcRemoved(e){e.st='removed';e.editor=null;evcRender();evcTimer(e,'tEnd',EVC_REMOVED_MS,evcHide);}
   function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e||e.st==='removed')return;
     if(ev.target===m){evcEnd();return;}
@@ -5200,7 +5214,7 @@
     var x=b.getAttribute('data-x');e.line='';
     if(x==='close')evcEnd();
     else if(x==='remove')evcSend({op:'remove'}).then(function(r){if(r&&r.status==='removed'&&_evc===e)evcRemoved(e);});
-    else if(x==='when'){e.editor='when';_dtInit(e.f.date,e.f.time||null);evcRender();}
+    else if(x==='when'){e.editor='when';_dtInit(e.f.date,e.f.time||null);e.dt0=_dtGet();evcRender();}
     else if(x==='cat'){e.editor='cat';evcRender();}
     else if(x==='done'){e.editor=null;evcRender();}}
   // The executor's panel_item_card: open, changed (refetch at once and flash those rows), removed, close.
@@ -5218,7 +5232,10 @@
     else if(kind==='transcript')evcTimer(e,'tEnd',EVC_TURN_MS,evcEnd);
     else if(kind==='done')evcTimer(e,'tEnd',EVC_AFTER_DONE_MS,evcEnd);}
   function evcRecheck(){var o=_evcOwed;if(o)evcCloseSend(o.pid,o.cid,false);var e=_evc;if(e)evcFetch(e);}
-  window.__zoeItemCard={push:evcPush,voice:evcVoice,recheck:evcRecheck,live:function(){return evcLive();}};
+  // The session changed (clearPrivate): the card belongs to the session that drew it. Every pending answer, timer and push
+  // about it is dropped, so nothing of it is painted for the new session (the server ends the card on its own clock).
+  function evcDrop(){_evcOwed=null;evcStop();}
+  window.__zoeItemCard={push:evcPush,voice:evcVoice,recheck:evcRecheck,drop:evcDrop,live:function(){return evcLive();}};
   // EVCARD-END
 
   // ---- Day: full-screen — today's events + reminders (+ comms when a source exists) ----
