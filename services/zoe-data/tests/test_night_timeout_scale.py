@@ -155,6 +155,23 @@ def test_day_review_timeout_default_and_scaled(monkeypatch):
     assert [cfg.timeout_for(p, m) for p, m in GRID] == [round(nm.timeout_for(p, m, 3.6, 136.0) * 4, 1) for p, m in GRID]
 
 
+def test_day_review_daytime_lane_is_mains_even_with_the_scale_set(monkeypatch):
+    """The day review's DAYTIME lane (zoe-data, ``config_from_env(lane_name="day")``) is never scaled and sends no header."""
+    monkeypatch.setenv(ENV, "3")
+    day = odr.Config(decode_tok_s=3.6, prefill_tok_s=136.0, lane="day")
+    assert [day.timeout_for(p, m) for p, m in GRID] == [nm.timeout_for(p, m, 3.6, 136.0) for p, m in GRID]
+    _Capture.seen = []
+    monkeypatch.setattr(httpx, "AsyncClient", _Hdrs)
+    for lane in ("day", "night"):
+        cfg = odr.Config(url="http://127.0.0.1:9", decode_tok_s=3.6, prefill_tok_s=136.0, lane=lane)
+        try:
+            asyncio.run(odr._complete([{"role": "user", "content": "x"}], cfg, {}))
+        except Exception:  # noqa: BLE001 - only the client matters
+            pass
+    (_td, day_h), (_tn, night_h) = _Capture.seen
+    assert day_h == {} and night_h.get("X-Zoe-Timeout-S")
+
+
 def test_day_review_chunk_and_cost_default_unchanged_and_take_think_room():
     for ctx in (4096, 8192, 32768):
         old_room = ctx - odr.est_tokens(odr.SYSTEM + odr.USER) - odr.ITEM_MAX_TOKENS - 300
@@ -284,25 +301,36 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         return n in TIMEOUT_CALLS or (n == "timeout_for" and isinstance(e.func, ast.Attribute)
                                       and getattr(e.func.value, "id", "") not in ("night_mind", "digest_pack", "nm", "dp"))
 
-    def binding(name: str, fn):
-        """``("assign", value)`` / ``("pair", assign_node, index)`` / ``("param", fn, index_or_None)`` / None, searching outwards."""
+    def bindings(name: str, fn) -> list:
+        """EVERY binding of ``name`` in the nearest enclosing scope that binds it: ``("assign", value)`` / ``("pair", assign_node, index)``
+        / ``("other",)`` (augmented, annotated, loop or with target: never a helper) / ``("param", fn, index_or_None)``."""
         while fn is not None:
+            found = []
             for n in ast.walk(fn):
                 if isinstance(n, ast.Assign):
                     for t in n.targets:
                         if getattr(t, "id", "") == name:
-                            return ("assign", n.value)
-                        if isinstance(t, ast.Tuple):
-                            for i, el in enumerate(t.elts):
-                                if getattr(el, "id", "") == name:
-                                    return ("pair", n, i)
-                if isinstance(n, ast.NamedExpr) and n.target.id == name:
-                    return ("assign", n.value)
+                            found.append(("assign", n.value))
+                        elif isinstance(t, ast.Tuple):
+                            found += [("pair", n, i) for i, el in enumerate(t.elts) if getattr(el, "id", "") == name]
+                elif isinstance(n, ast.NamedExpr) and n.target.id == name:
+                    found.append(("assign", n.value))
+                elif isinstance(n, (ast.AugAssign, ast.AnnAssign, ast.For, ast.AsyncFor, ast.withitem)):
+                    tgt = getattr(n, "target", None) or getattr(n, "optional_vars", None)
+                    if any(getattr(x, "id", "") == name for x in ast.walk(tgt) if tgt is not None):
+                        found.append(("other",))
             args = [a.arg for a in fn.args.args]
             if name in args or name in [a.arg for a in fn.args.kwonlyargs]:
-                return ("param", fn, args.index(name) if name in args else None)
+                found.append(("param", fn, args.index(name) if name in args else None))
+            if found:
+                return found
             fn = enclosing(fn)
-        return None
+        return []
+
+    def binding(name: str, fn):
+        """The ONE binding of ``name`` (None when it has none, or more than one: a reassigned name is judged by ``timeout_ok`` on all)."""
+        found = bindings(name, fn)
+        return found[0] if len(found) == 1 else None
 
     def timeout_ok(e, fn, depth=0) -> bool:
         if depth > 5 or e is None:
@@ -314,8 +342,11 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         if isinstance(e, ast.IfExp):
             return timeout_ok(e.body, fn, depth + 1) and timeout_ok(e.orelse, fn, depth + 1)
         if isinstance(e, ast.Name):
-            b = binding(e.id, fn)
-            if b is None:
+            found = bindings(e.id, fn)
+            if len(found) > 1:                                # reassigned: EVERY binding must be a helper timeout (if/else branches)
+                return all(f[0] == "assign" and timeout_ok(f[1], fn, depth + 1) for f in found)
+            b = found[0] if found else None
+            if b is None or b[0] == "other":
                 return False
             if b[0] == "assign":
                 return timeout_ok(b[1], fn, depth + 1)
@@ -464,6 +495,19 @@ def test_the_scan_says_red_on_per_request_headers():
     assert not unscaled_timeouts(H + "        await c.post('u', json={})\n")
 
 
+def test_the_scan_says_red_on_a_reassigned_name():
+    """The FIRST binding is not enough: a timeout or headers name assigned again before the call is judged on every binding."""
+    H = "import httpx, digest_pack\nasync def f():\n"
+    assert unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45)\n    t = 45\n"
+                             "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n"), \
+        "a reassigned timeout is red"
+    assert unscaled_timeouts(H + "    t, h = digest_pack.night_timeout(45)\n    h = {}\n"
+                             "    async with httpx.AsyncClient(timeout=t, headers=h) as c:\n        pass\n"), \
+        "a reassigned headers name is red"
+    assert not unscaled_timeouts(H + "    if x:\n        t = digest_pack.scaled_timeout(45)\n    else:\n        t = digest_pack.scaled_timeout(9)\n"
+                                 "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n        pass\n")
+
+
 def test_every_wrapper_routes_to_the_one_helper():
     import inspect
 
@@ -563,4 +607,62 @@ def test_header_check_says_red_when_a_caller_drops_the_header(monkeypatch):
     asyncio.run(broken.llm_from_url("http://127.0.0.1:9/v1")("we went to the shops"))
     (_t1, real), (_t2, dropped) = _Capture.seen
     assert real == {"X-Zoe-Timeout-S": "90"} and dropped == {}, "the per-caller assertion above would fail on the copy"
+
+
+# ── where each newly scaled caller runs: the night window only, or also by day (then the night path alone is scaled) ───────
+
+#: caller -> (where it runs, what keeps its DAYTIME path main's). The scale variable is set ONLY in the night window's job environment
+#: (``night_window.job_env``; pinned below), so a daytime process (zoe-data, a shell) never sees it; the day review also checks its lane.
+REACHABILITY = {
+    "memory_digest._llm_timeout / _pass_timeout": ("shared: nightly digest + dreaming (window) and zoe-data's own digest loop / turn-time passes",
+                                                   "scaled before this PR; the variable is window-only"),
+    "night_mind.Config.timeout_for": ("shared: the window's night-mind job, and the digest hook inside zoe-data", "variable is window-only"),
+    "omi_day_review.Config.timeout_for": ("shared: the window's day-review job, and the DAYTIME lane in zoe-data", "lane == 'night' only"),
+    "user_portrait._call_llm_for_portrait": ("shared: Sunday dreaming, and the portrait_refresh intent / regenerate route in zoe-data",
+                                             "variable is window-only"),
+    "conversation_notes._complete": ("dreaming (window or the dreaming timer)", "uses _pass_timeout: scaled before this PR"),
+    "omi_repass_clean.llm_from_url": ("CLI: the window's clean-read job, or by hand in a shell", "variable is window-only"),
+    "zoe-self-review.py call_timeout_s": ("CLI: the window's self-review job, or by hand", "variable is window-only"),
+    "zoe-struggle-proposals.py make_llm": ("CLI: the window's struggle job, or by hand", "variable is window-only"),
+}
+
+_SETTER = r"(?:[\"']ZOE_DIGEST_LLM_TIMEOUT_SCALE[\"']\s*[\]:,)]\s*=?|^\s*(?:export\s+|Environment=)?ZOE_DIGEST_LLM_TIMEOUT_SCALE=)"
+
+
+def _sets_the_scale(text: str) -> bool:
+    import re
+
+    for m in re.finditer(_SETTER, text, re.M):
+        line = text[text.rfind("\n", 0, m.start()) + 1:text.find("\n", m.end())]
+        if re.search(r"\.(?:get|getenv)\(|env_float\(|env_str\(|delenv|\bin\s+os\.environ|\b_f\(", line):
+            continue                                       # a READ (or the flag registry's declaration), not a set
+        return True
+    return False
+
+
+def test_only_the_night_window_sets_the_scale():
+    """Every daytime path above stays main's because no process but the night window's jobs ever has the variable."""
+    import subprocess
+
+    files = subprocess.run(["git", "-C", str(REPO), "ls-files"], capture_output=True, text=True, check=True).stdout.split()
+    setters = []
+    for rel in files:
+        if "/tests/" in rel or rel.startswith(("tests/", "docs/", "labs/")) or not rel.endswith((".py", ".sh", ".service", ".env",
+                                                                                                  ".conf", ".yml", ".yaml", ".example")):
+            continue
+        p = REPO / rel
+        if p.is_file() and "ZOE_DIGEST_LLM_TIMEOUT_SCALE" in p.read_text(encoding="utf-8", errors="replace") \
+                and _sets_the_scale(p.read_text(encoding="utf-8", errors="replace")):
+            setters.append(rel)
+    assert setters == ["scripts/night/night_window.py"], setters
+    assert set(REACHABILITY) and all(len(v) == 2 for v in REACHABILITY.values())
+
+
+def test_the_setter_scan_says_red():
+    assert _sets_the_scale('env.update({"ZOE_DIGEST_LLM_TIMEOUT_SCALE": str(s)})')
+    assert _sets_the_scale('os.environ["ZOE_DIGEST_LLM_TIMEOUT_SCALE"] = "3"')
+    assert _sets_the_scale("Environment=ZOE_DIGEST_LLM_TIMEOUT_SCALE=3")
+    assert _sets_the_scale("export ZOE_DIGEST_LLM_TIMEOUT_SCALE=3")
+    assert not _sets_the_scale('x = os.environ.get("ZOE_DIGEST_LLM_TIMEOUT_SCALE", "1")')
+    assert not _sets_the_scale("    _f('ZOE_DIGEST_LLM_TIMEOUT_SCALE', 'float', 1.0, doc='x'),")
 

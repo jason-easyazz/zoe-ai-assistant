@@ -701,7 +701,10 @@ class Config:
         (``digest_pack.llm_timeout_scale``; 1.0 = unchanged)."""
         import digest_pack
         import night_mind
-        return digest_pack.scaled_timeout(night_mind.timeout_for(prompt_tokens, max_tokens, self.decode_tok_s, self.prefill_tok_s), ndigits=1)
+        base = night_mind.timeout_for(prompt_tokens, max_tokens, self.decode_tok_s, self.prefill_tok_s)
+        if self.lane != "night":
+            return base                     # the DAYTIME lane (zoe-data) is never scaled and sends no header, whatever the environment
+        return digest_pack.scaled_timeout(base, ndigits=1)
 
 
 def call_cost_s(chunk: Sequence["Line"], cfg: Config) -> float:
