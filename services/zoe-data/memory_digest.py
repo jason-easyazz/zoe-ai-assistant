@@ -72,7 +72,7 @@ def _llm_timeout(seconds: float) -> float:
     that decodes several times slower and sets the scale for ITS processes only; the live service never does.
     Read at call time so a test or a runner can set it after import. An unparsable or non-positive value is 1.0.
     """
-    return digest_pack.scaled_timeout(seconds)
+    return digest_pack.scaled_timeout(seconds, allow_shrink=True)     # as before: this one honours 0 < scale < 1
 
 
 def _pass_timeout(legacy_s: float, system: str, prompt: str, max_tokens: int) -> float:

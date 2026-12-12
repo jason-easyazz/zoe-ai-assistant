@@ -81,6 +81,22 @@ def test_scale_values(monkeypatch, raw, want):
     assert md._llm_timeout(10.0) == 10.0 * want
 
 
+@pytest.mark.parametrize("raw,digest_mult,new_mult", [("0.5", 0.5, 1.0), ("0", 1.0, 1.0), ("-2", 1.0, 1.0), ("x", 1.0, 1.0), ("3", 3.0, 3.0)])
+def test_below_one_only_the_digests_own_callers_shrink(monkeypatch, raw, digest_mult, new_mult):
+    """main's digest honoured 0 < scale < 1 (``_llm_timeout`` / ``_pass_timeout``): kept, byte for byte. Every NEWLY scaled caller is
+    clamped to >= 1 (longer, never shorter), and sends no header when its effective scale is 1."""
+    monkeypatch.setenv(ENV, raw)
+    assert md._llm_timeout(40.0) == 40.0 * digest_mult
+    cfg = nm.Config(decode_tok_s=3.6, prefill_tok_s=136.0)
+    base = nm.timeout_for(2400, 640, 3.6, 136.0)
+    assert cfg.timeout_for(2400, 640) == round(base * new_mult, 1)
+    assert odr.Config(decode_tok_s=3.6, prefill_tok_s=136.0).timeout_for(2400, 640) == round(base * new_mult, 1)
+    cli = _load("zoe_self_review_cli_clamp", "scripts/maintenance/zoe-self-review.py")
+    assert cli.call_timeout_s(3000, 160, 6.5, 180.0) == pytest.approx((20.0 + 160 / 6.5 * 1.5 + 3000 / 180.0) * new_mult)
+    wait, hdr = digest_pack.night_timeout(90.0)
+    assert wait == 90.0 * new_mult and (hdr == {} if new_mult == 1.0 else hdr == {"X-Zoe-Timeout-S": "90"})
+
+
 def test_one_variable_one_reader():
     """No night job reads the variable itself: the reader is digest_pack's (so a second, drifting scale cannot appear)."""
     import re
@@ -323,15 +339,25 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         return ast.Name(id=e.target.id) if isinstance(e, ast.NamedExpr) else e
 
     def headers_ok(h, t, fn) -> bool:
+        """The helper's headers for timeout ``t`` (``t`` None: for ANY helper timeout - a request inside a scaled client). A dict may
+        merge them in, unmodified: no literal X-Zoe-Timeout-S key, and the helper's ``**`` is the LAST ``**`` (nothing after overrides)."""
         if h is None:
             return False
         if isinstance(h, ast.Dict):
-            return any(k is None and headers_ok(v, t, fn) for k, v in zip(h.keys, h.values))
-        if isinstance(h, ast.Call) and name_of(h) == "timeout_headers" and len(h.args) == 1:
-            return isinstance(t, ast.Name) and isinstance(h.args[0], ast.Name) and h.args[0].id == t.id
-        if isinstance(h, ast.Name) and isinstance(t, ast.Name):
-            bh, bt = binding(h.id, fn), binding(t.id, fn)
-            return bool(bh and bt and bh[0] == bt[0] == "pair" and bh[1] is bt[1] and bh[2] == 1 and bt[2] == 0)
+            literal = [k.value for k in h.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+            spreads = [v for k, v in zip(h.keys, h.values) if k is None]
+            return (not any(x.lower() == "x-zoe-timeout-s" for x in literal) and bool(spreads) and headers_ok(spreads[-1], t, fn)
+                    and len(literal) + len(spreads) == len(h.keys))
+        if isinstance(h, ast.Call) and name_of(h) == "timeout_headers" and len(h.args) == 1 and isinstance(h.args[0], ast.Name):
+            return h.args[0].id == t.id if isinstance(t, ast.Name) else (t is None and timeout_ok(h.args[0], fn))
+        if isinstance(h, ast.Name):
+            bh = binding(h.id, fn)
+            if not (bh and bh[0] == "pair" and bh[2] == 1 and isinstance(bh[1].value, ast.Call) and name_of(bh[1].value) == PAIR_CALL):
+                return False
+            if t is None:
+                return True
+            bt = binding(t.id, fn) if isinstance(t, ast.Name) else None
+            return bool(bt and bt[0] == "pair" and bh[1] is bt[1] and bt[2] == 0)
         return False
 
     bad = []
@@ -345,6 +371,12 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         client = n in ("AsyncClient", "Client")
         module_request = (on_httpx and n in verbs) or n == "urlopen"
         instance_request = not on_httpx and n in verbs and tmo is not None
+        hdr = next((k.value for k in node.keywords if k.arg == "headers"), None)
+        if not on_httpx and n in verbs and tmo is None and hdr is not None:
+            fn = enclosing(node)                   # a request's own headers inside a scaled client: only the helper's, unmodified
+            if (rel, getattr(fn, "name", "")) not in NOT_A_MODEL_CALL and not headers_ok(hdr, None, fn):
+                bad.append((getattr(fn, "name", "<module>"), node.lineno))
+            continue
         if client or module_request or instance_request:
             needs_headers = n != "urlopen"
         elif n == "Timeout" and node.args and not isinstance(parents.get(node), ast.keyword):
@@ -416,6 +448,20 @@ def test_the_scan_says_red_on_lookalikes_and_mismatched_bases():
     assert not unscaled_timeouts(H + "    t = digest_pack.scaled_timeout(45.0)\n"
                                  "    async with httpx.AsyncClient(timeout=httpx.Timeout(t, connect=8.0),"
                                  " headers={**digest_pack.timeout_headers(t), 'Accept': 'x'}) as c:\n        pass\n")
+
+
+def test_the_scan_says_red_on_per_request_headers():
+    """A request inside a scaled client may not set X-Zoe-Timeout-S itself, nor replace or override the helper's headers."""
+    H = "import httpx, digest_pack\nasync def f():\n    t = digest_pack.scaled_timeout(9.0)\n" \
+        "    async with httpx.AsyncClient(timeout=t, headers=digest_pack.timeout_headers(t)) as c:\n"
+    assert unscaled_timeouts(H + "        await c.post('u', json={}, headers={'X-Zoe-Timeout-S': '1'})\n"), "a forged header is red"
+    assert unscaled_timeouts(H + "        await c.post('u', json={}, headers={'Accept': 'x'})\n"), "headers that drop the helper's are red"
+    assert unscaled_timeouts(H + "        await c.post('u', headers={**digest_pack.timeout_headers(t), 'x-zoe-timeout-s': '1'})\n"), \
+        "a merge that overrides the helper's header is red"
+    assert unscaled_timeouts(H + "        await c.post('u', headers={**digest_pack.timeout_headers(t), **other})\n"), \
+        "a merge where something else may override the helper's headers is red"
+    assert not unscaled_timeouts(H + "        await c.post('u', json={}, headers={'Accept': 'x', **digest_pack.timeout_headers(t)})\n")
+    assert not unscaled_timeouts(H + "        await c.post('u', json={})\n")
 
 
 def test_every_wrapper_routes_to_the_one_helper():
