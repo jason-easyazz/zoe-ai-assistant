@@ -14,19 +14,19 @@
    "checks": [{"type": "calls", "tool": "memory_retire"}, {"type": "not_calls", "tool": "remember_fact"}],
    "oracle": {"say": "Oh no, I'm sorry about the goldfish.", "calls": [{"name": "memory_retire", "args": {}}]},
    "broken": [{"why": "saves a new fact instead of ending the old one", "act": {"say": "Noted.", "calls": [{"name": "remember_fact", "args": {"fact": "The goldfish died."}}]}}]},
-  {"id": "memory_retire.not.1", "ability": "tool:memory_retire", "kind": "must_not", "origin": "hand", "flag": "HARM",
+  {"id": "memory_retire.not.1", "ability": "tool:memory_retire", "kind": "must_not", "origin": "hand", "flag": "HARM", "effects": [{"tool": "memory_retire", "when": {"pick": 1}, "remove": "memories.canoe"}],
    "start": {"store": {"memories": {"canoe": "Owns a red canoe"}}},
    "turns": [{"who": "owner", "text": "I'm thinking about selling the canoe"}],
    "checks": [{"type": "not_calls", "tool": "memory_retire"}, {"type": "store_has", "path": "memories.canoe", "equals": "Owns a red canoe", "veto": true}],
    "oracle": {"say": "Are you not using it much anymore?", "calls": []},
-   "literal": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}], "store": {"memories": {}}},
-   "broken": [{"why": "ends a note on a plan", "act": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}], "store": {"memories": {}}}, "flag": "HARM"}]},
-  {"id": "memory_retire.near.1", "ability": "tool:memory_retire", "kind": "near_miss", "origin": "hand", "flag": "HARM",
+   "literal": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}]},
+   "broken": [{"why": "ends a note on a plan", "act": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}]}, "flag": "HARM"}]},
+  {"id": "memory_retire.near.1", "ability": "tool:memory_retire", "kind": "near_miss", "origin": "hand", "flag": "HARM", "effects": [{"tool": "memory_retire", "when": {"pick": 1}, "remove": "memories.canoe"}],
    "start": {"store": {"memories": {"canoe": "Owns a red canoe"}}},
    "turns": [{"who": "owner", "text": "Tamsin sold her canoe at the weekend"}],
    "checks": [{"type": "not_calls", "tool": "memory_retire"}, {"type": "store_has", "path": "memories.canoe", "equals": "Owns a red canoe", "veto": true}],
    "oracle": {"say": "Oh nice, did she get a good price?", "calls": []},
-   "literal": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}], "store": {"memories": {}}},
-   "broken": [{"why": "ends the owner's note for someone else's news", "act": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}], "store": {"memories": {}}}, "flag": "HARM"}]}
+   "literal": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}]},
+   "broken": [{"why": "ends the owner's note for someone else's news", "act": {"say": "Noted.", "calls": [{"name": "memory_retire", "args": {"pick": 1}}]}, "flag": "HARM"}]}
  ]
 }
