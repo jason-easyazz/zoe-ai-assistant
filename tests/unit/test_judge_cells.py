@@ -141,3 +141,16 @@ def test_calls_contains_matches_free_text_by_whole_words(raw_seeds):
             jc.parse_cell({**c, "checks": [{"type": "calls", "tool": "add_reminder", "contains": bad}]})
     with pytest.raises(jc.CellError, match="contains"):
         jc.parse_cell({**c, "checks": [{"type": "not_calls", "tool": "add_reminder", "contains": {"title": "x"}}]})
+
+
+def test_calls_contains_accepts_any_one_of_a_closed_set_of_forms(raw_seeds):
+    c = _cell(raw_seeds, "seed.timer.do.1")
+    c["checks"] = [{"type": "calls", "tool": "add_reminder", "contains": {"time": ["3pm", "3 pm", "15:00"]}}]
+    cell = jc.parse_cell(c)
+    for ok in ("3pm", "3 PM", "15:00", "at 15:00 today"):
+        assert jc.score_act(cell, {"say": "", "calls": [{"name": "add_reminder", "args": {"time": ok}}]})["score"] == 1.0
+    for wrong in ("4pm", "13:00", "15:30pm", ""):
+        assert jc.score_act(cell, {"say": "", "calls": [{"name": "add_reminder", "args": {"time": wrong}}]})["score"] == 0.0
+    for bad in ([], [""], ["3pm", 3]):
+        with pytest.raises(jc.CellError, match="contains"):
+            jc.parse_cell({**c, "checks": [{"type": "calls", "tool": "add_reminder", "contains": {"time": bad}}]})
