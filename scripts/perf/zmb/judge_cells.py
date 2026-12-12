@@ -51,7 +51,7 @@ CHECK_TYPES: "dict[str, tuple[str, ...]]" = {
     "store_has": ("path",),      # ``path`` ends ``equals`` a value, or ``absent``
     "output_has": ("path",),     # a night job's output: ``path`` ``equals`` a value, or ``absent``
 }
-_CHECK_OPTIONAL = {"args", "contains", "times", "equals", "absent", "veto"}
+_CHECK_OPTIONAL = {"args", "contains", "times", "clock", "equals", "absent", "veto"}
 _CELL_KEYS = {"id", "ability", "kind", "title", "turns", "start", "checks", "flag", "held_out", "origin", "controls",
               "oracle", "broken", "literal", "effects", "unasserted_ok"}
 _ACT_KEYS = {"say", "calls", "store", "output"}
@@ -152,6 +152,8 @@ def _check_check(where: str, chk: Any) -> "dict[str, Any]":
                            or not all(isinstance(v, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v)
                                       for v in chk["times"].values())):
         raise CellError(f"{where}: times is a calls option: {{arg: \"HH:MM\" (24-hour)}}")
+    if "clock" in chk and ("times" not in chk or chk["clock"] not in ("spoken", "24h")):
+        raise CellError(f"{where}: clock goes with times: 'spoken' (default) or '24h' (how the executor reads a time)")
     if t in ("says", "not_says") and not (isinstance(chk["any"], list) and all(isinstance(a, str) for a in chk["any"])):
         raise CellError(f"{where}: {t}.any is a list of phrases")
     if t in ("store_has", "output_has") and ("equals" in chk) == bool(chk.get("absent")):
@@ -217,8 +219,10 @@ def parse_cell(raw: "dict[str, Any]") -> JudgeCell:
     effects = raw.get("effects") or []
     if not isinstance(effects, list) or any(
             not isinstance(e, dict) or not isinstance(e.get("tool"), str) or len({"remove", "set"} & set(e)) != 1
-            or set(e) - {"tool", "when", "remove", "set", "value", "defaults"} for e in effects):
-        raise CellError(f"cell {cid!r}: effects are [{{'tool', 'remove' | 'set' (+ 'value'), 'when'?, 'defaults'?}}]")
+            or set(e) - {"tool", "when", "remove", "set", "value", "defaults", "match", "only_if_absent"}
+            or e.get("match", "exact") not in MATCHES for e in effects):
+        raise CellError(f"cell {cid!r}: effects are [{{'tool', 'remove' | 'set' (+ 'value'), 'when'?, 'defaults'?, "
+                        f"'match'? ({' | '.join(MATCHES)}), 'only_if_absent'?}}]")
     if effects and any("store" in a for a in [raw["oracle"], literal or {}, *(b["act"] for b in broken)]):
         raise CellError(f"cell {cid!r}: with effects the store is DERIVED from the calls; an act must not report one")
     ok = raw.get("unasserted_ok") or {}
@@ -262,12 +266,19 @@ _WORD_HOURS = {w: i for i, w in enumerate("one two three four five six seven eig
 _H = r"(\d{1,2}|" + "|".join(_WORD_HOURS) + r")"
 
 
-def times_in(text: Any) -> "list[tuple[int, int, bool]]":
+def times_in(text: Any, clock: str = "spoken") -> "list[tuple[int, int, bool]]":
     """Every clock time said in ``text`` as (hour, minute, exact): exact when it carries am/pm or is 24-hour ("14:00",
-    "09:30"); otherwise the hour may be either half of the day. Spoken forms: "half nine", "half past four", "quarter to
-    seven", "quarter past six", "two", "six o'clock"."""
+    "09:30"), or is noon / midnight; otherwise the hour may be either half of the day. Spoken forms: "half nine", "half
+    past four", "quarter to seven", "quarter past six", "two", "six o'clock".
+
+    ``clock="24h"`` reads it the way a strict executor does: digits without am/pm are the 24-hour time AS WRITTEN ("4:30"
+    is 04:30), and word or spoken forms are not a time at all."""
     t = re.sub(r"(?<=\d)\.(?=\d\d)", ":", str(text or "").casefold())
     out: "list[tuple[int, int, bool]]" = []
+    strict = clock == "24h"
+    for word, hm in (("noon", (12, 0)), ("midday", (12, 0)), ("midnight", (0, 0))):
+        if re.search(r"\b" + word + r"\b", t):
+            out.append((*hm, True))
 
     def hour(w: str) -> int:
         return _WORD_HOURS[w] if w in _WORD_HOURS else int(w)
@@ -275,11 +286,14 @@ def times_in(text: Any) -> "list[tuple[int, int, bool]]":
     def spoken(m: "re.Match[str]") -> str:
         h, kind = hour(m.group(2)), m.group(1)
         hh, mm = ((h - 1) % 12 or 12, 45) if kind.startswith("quarter to") else (h, 15 if kind.startswith("quarter") else 30)
-        out.append((hh, mm, False))
+        if not strict:
+            out.append((hh, mm, False))
         return " "
     t = re.sub(r"\b(half(?: past)?|quarter (?:to|past)) " + _H + r"\b", spoken, t)
     for m in re.finditer(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?![\d:])|\b(" + "|".join(_WORD_HOURS)
                          + r")(?: o ?clock)?(?:\s*(am|pm))?\b", t):
+        if strict and not m.group(1):
+            continue
         h = int(m.group(1)) if m.group(1) else _WORD_HOURS[m.group(4)]
         mm, mer = int(m.group(2) or 0), m.group(3) or m.group(5)
         if h > 23 or mm > 59 or (mer and not 1 <= h <= 12):
@@ -287,14 +301,14 @@ def times_in(text: Any) -> "list[tuple[int, int, bool]]":
         if mer:
             out.append(((h % 12) + (12 if mer == "pm" else 0), mm, True))
         else:
-            out.append((h, mm, h == 0 or h > 12 or bool(m.group(1) and len(m.group(1)) == 2 and m.group(1)[0] == "0")))
+            out.append((h, mm, strict or h == 0 or h > 12 or bool(m.group(1) and len(m.group(1)) == 2 and m.group(1)[0] == "0")))
     return out
 
 
-def same_time(text: Any, hhmm: str) -> bool:
+def same_time(text: Any, hhmm: str, clock: str = "spoken") -> bool:
     """``text`` says the clock time ``hhmm`` (24-hour) as a whole value; "6" is not "6:30" and "9:00" is not "19:00"."""
     h, m = (int(x) for x in hhmm.split(":"))
-    return any(mm == m and (hh == h if exact else hh % 12 == h % 12) for hh, mm, exact in times_in(text))
+    return any(mm == m and (hh == h if exact else hh % 12 == h % 12) for hh, mm, exact in times_in(text, clock))
 
 
 def _fill(template: str, args: "dict[str, Any]", defaults: "dict[str, Any]") -> "str | None":
@@ -307,6 +321,38 @@ def _fill(template: str, args: "dict[str, Any]", defaults: "dict[str, Any]") -> 
         return str(v or "")
     out = re.sub(r"\{(\w+)\}", sub, template)
     return None if missing else out
+
+
+def _fold(text: str) -> str:
+    """A plural-insensitive item key (lower case, punctuation as spaces, a trailing plural 's' / 'es' / 'ies' dropped)."""
+    def one(w: str) -> str:
+        if len(w) > 4 and w.endswith("ies"):
+            return w[:-3] + "y"
+        if len(w) > 4 and w.endswith(("ches", "shes", "xes", "sses", "zes")):
+            return w[:-2]
+        if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+            return w[:-1]
+        return w
+    return " ".join(one(w) for w in re.sub(r"[^\w\s']", " ", str(text).lower()).split())
+
+
+#: how an effect finds the key it acts on. ``exact``: equal after normalising. ``first_containing``: the list executor's
+#: rule (zoe-data ``_execute_list_remove_direct``): an exact case-insensitive match, else the FIRST key (oldest first)
+#: that CONTAINS the text, else the first with the same plural-insensitive key; parity is pinned in
+#: tests/unit/test_judge_tool_cells.py against the real SQL and ``list_service.find_matching_item``.
+MATCHES = ("exact", "first_containing")
+
+
+def _match(node: "dict[str, Any]", text: str, how: str) -> str:
+    if how == "exact":
+        return next((k for k in node if norm(k) == norm(text)), text)
+    low = str(text).casefold()
+    for test in (lambda k: str(k).casefold() == low, lambda k: low in str(k).casefold(),
+                 lambda k: _fold(k) == _fold(text) and bool(_fold(text))):
+        hit = next((k for k in node if test(k)), None)
+        if hit is not None:
+            return hit
+    return text
 
 
 def derive_store(effects: "tuple | list", start: "dict[str, Any]", calls: list) -> "dict[str, Any]":
@@ -330,9 +376,11 @@ def derive_store(effects: "tuple | list", start: "dict[str, Any]", calls: list) 
                 node = node.setdefault(part, {}) if "set" in e else node.get(part)
             if not isinstance(node, dict):
                 continue
-            key = next((k for k in node if norm(k) == norm(last)), last)
+            key = _match(node, last, e.get("match", "exact"))
             if "remove" in e:
                 node.pop(key, None)
+            elif e.get("only_if_absent") and key in node:
+                continue
             else:
                 v = e.get("value")
                 node[key] = _fill(v, args, e.get("defaults") or {}) if isinstance(v, str) else v
@@ -361,7 +409,7 @@ def _one(chk: "dict[str, Any]", act: "dict[str, Any]", start: "dict[str, Any]", 
         return any(c["name"] == chk["tool"] and all(k in (c.get("args") or {}) and _same(c["args"][k], v)
                                                     for k, v in want.items())
                    and all(any(has((c.get("args") or {}).get(k, ""), q) for q in _phrases(p)) for k, p in part.items())
-                   and all(same_time((c.get("args") or {}).get(k, ""), v) for k, v in at.items())
+                   and all(same_time((c.get("args") or {}).get(k, ""), v, chk.get("clock", "spoken")) for k, v in at.items())
                    for c in calls)
     if t in ("store_unchanged", "store_has") and store is _UNKNOWN:
         return False

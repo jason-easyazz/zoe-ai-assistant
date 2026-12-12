@@ -239,6 +239,7 @@ def test_a_cell_that_drops_its_day_or_its_wrong_day_control_fails_the_rule():
     assert any("'saturday'" in p for p in date_time_problems(no_day))
     no_time = copy.deepcopy(cell)
     no_time["checks"][0].pop("times")
+    no_time["checks"][0].pop("clock", None)
     assert any("time 'two'" in p for p in date_time_problems(no_time))
     no_ctrl = copy.deepcopy(cell)
     no_ctrl["broken"] = [b for b in no_ctrl["broken"] if not b["why"].endswith(": day")]
@@ -248,3 +249,114 @@ def test_a_cell_that_drops_its_day_or_its_wrong_day_control_fails_the_rule():
     swapped["calls"][0]["args"]["date"], swapped["calls"][1]["args"]["date"] = "Thursday", "Friday"
     held["broken"] = [b for b in held["broken"] if "day" not in b["why"]] + [{"why": "swapped", "act": swapped}]
     assert single_diff(held["oracle"], swapped) is None and date_time_problems(held)
+
+
+# ── what the ask names must reach an asserted argument (the class an oracle that OMITS an argument hides) ────────────────
+_NUMBERS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve".split())}
+_NUMBERS.update({"fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60})
+_NOT_LABELS = {"me", "you", "it", "us", "him", "her", "them", "this", "that", "now", "ages", "anything", "something",
+               "everyone", "a", "an", "the", *_NUMBERS, "half", "quarter",
+               "morning", "afternoon", "evening", "night", "tonight", "noon", "midday", "midnight"}
+_NAMED = re.compile(r"\b(?:called|named) ([a-z]+(?: [a-z]+)?)|\bfor (?:the |my |our |a |an )?([a-z]+)")
+_AMOUNT = re.compile(r"\b(\d+|" + "|".join(_NUMBERS) + r")(?:[- ]\w+)? (minutes?|hours?|degrees?)\b")
+_PART_OF_DAY = re.compile(r"\b(morning|afternoon|evening|night|tonight|noon|midday|midnight)\b")
+
+
+def named_in_ask(cell: dict) -> list:
+    """(kind, value) the household's words name: a label (after "for" / "called" / "named"), an amount (a count of
+    minutes, hours or degrees) or a part of the day."""
+    text = " ".join(t["text"] for t in cell["turns"] if t["who"] != "zoe").lower().replace("'", "")
+    out = [("label", m.group(1) or m.group(2)) for m in _NAMED.finditer(text)
+           if (m.group(1) or m.group(2)) not in _NOT_LABELS and not jc.times_in(m.group(1) or m.group(2))]
+    out += [("amount", int(n) if n.isdigit() else _NUMBERS[n]) for n, _ in _AMOUNT.findall(text)]
+    out += [("part_of_day", w) for w in _PART_OF_DAY.findall(text)]
+    return out
+
+
+def unreflected(cell: dict) -> list:
+    if cell["kind"] != "must_do" or not cell["ability"].startswith("tool:"):
+        return []
+    texts, numbers, clocks = [], [], False
+    for c in cell["checks"]:
+        if c["type"] == "calls":
+            texts += [v for v in (c.get("args") or {}).values() if isinstance(v, str)]
+            texts += [q for v in (c.get("contains") or {}).values() for q in ([v] if isinstance(v, str) else v)]
+            numbers += [abs(v) for v in (c.get("args") or {}).values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            clocks = clocks or bool(c.get("times"))
+    waived = {jc.norm(k) for k in cell.get("unasserted_ok") or {}}
+    out = []
+    for kind, value in named_in_ask(cell):
+        if kind == "label":
+            ok = any(jc.has(t, w) for t in texts for w in value.split()) or jc.norm(value) in waived \
+                or any(jc.norm(w) in waived for w in value.split())
+        elif kind == "amount":
+            ok = value in numbers or any(jc.has(t, str(value)) for t in texts) or str(value) in waived
+        else:
+            ok = clocks or any(jc.has(t, value) for t in texts) or value in waived
+        if not ok:
+            out.append(f"{cell['id']}: the ask names the {kind} {value!r} but no check asserts it (assert it, or list it "
+                       "in unasserted_ok with why it need not be)")
+    return out
+
+
+def test_the_ask_scan_finds_labels_amounts_and_parts_of_the_day():
+    turn = lambda t: {"turns": [{"who": "adult", "text": t}]}
+    assert named_in_ask(turn("Ten minutes for the cake, and an alarm called swim training tonight")) == [
+        ("label", "cake"), ("label", "swim training"), ("amount", 10), ("part_of_day", "tonight")]
+    assert named_in_ask(turn("Set a timer for six minutes for me")) == [("amount", 6)]
+
+
+def test_everything_a_must_do_ask_names_is_asserted_or_waived():
+    assert [p for c in _cells() for p in unreflected(c)] == []
+
+
+def test_an_oracle_that_omits_what_the_ask_names_is_caught():
+    held = copy.deepcopy(next(c for c in _cells() if c["id"] == "set_timer.held.1"))
+    assert unreflected(held) == []
+    for chk in held["checks"]:
+        chk.pop("contains", None)                                     # the round-3 cell: durations only, no labels
+    assert {p.split("label ")[1].split(" ")[0] for p in unreflected(held)} == {"'cake'", "'custard'"}
+
+
+# ── the derived list removal matches the way the executor does (parity) ──────────────────────────────────────────────
+def _executor_pick(items: list, text: str) -> "str | None":
+    """The item ``_execute_list_remove_direct`` ticks off: its exact and LIKE queries run on SQLite, then
+    ``list_service.find_matching_item``, in that order (pinned below against the executor's source)."""
+    import sqlite3
+
+    import intent_router
+    import list_service
+
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE li (id INTEGER PRIMARY KEY, text TEXT)")
+    db.executemany("INSERT INTO li (text) VALUES (?)", [(t,) for t in items])
+    row = db.execute("SELECT text FROM li WHERE LOWER(text)=LOWER(?) ORDER BY id ASC LIMIT 1", (text,)).fetchone()
+    if not row:
+        row = db.execute("SELECT text FROM li WHERE text LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 1",
+                         (f"%{intent_router._escape_like_pattern(text)}%",)).fetchone()
+    if not row:
+        hit = list_service.find_matching_item([{"text": t} for t in items], text)
+        row = (hit["text"],) if hit else None
+    return row[0] if row else None
+
+
+@pytest.mark.parametrize("items, text", [
+    (["oat milk", "almond milk"], "milk"), (["almond milk", "oat milk"], "milk"), (["oat milk", "almond milk"], "Almond Milk"),
+    (["eggs"], "egg"), (["egg"], "eggs"), (["Bread", "breadcrumbs"], "bread"), (["breadcrumbs", "bread"], "bread"),
+    (["batteries"], "battery"), (["boxes"], "box"), (["tea"], "coffee"), (["100% juice"], "100%"), (["a_b"], "a_b"),
+])
+def test_the_list_removal_effect_picks_what_the_executor_picks(items, text):
+    node = {t: True for t in items}
+    picked = jc._match(node, text, "first_containing")
+    assert (picked if picked in node else None) == _executor_pick(items, text)
+
+
+def test_the_executor_still_matches_exact_then_substring_then_item_key_oldest_first():
+    import inspect
+
+    import intent_router
+
+    src = inspect.getsource(intent_router._execute_list_remove_direct)
+    marks = [src.index(m) for m in ("LOWER(li.text)=LOWER(?)", "li.text LIKE ? ESCAPE", "find_matching_item(")]
+    assert marks == sorted(marks) and src.count("ORDER BY l.created_at ASC, li.id ASC LIMIT 1") == 2, (
+        "the list executor's matching changed: update judge_cells._match('first_containing') and this pin together")

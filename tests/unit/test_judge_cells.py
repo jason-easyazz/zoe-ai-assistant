@@ -208,3 +208,32 @@ def test_unasserted_ok_needs_a_reason():
     with pytest.raises(jc.CellError, match="unasserted_ok"):
         jc.parse_cell({**copy.deepcopy(_TWINS), "unasserted_ok": {"label": ""}})
     jc.parse_cell({**copy.deepcopy(_TWINS), "unasserted_ok": {"label": "an optional name"}})
+
+
+@pytest.mark.parametrize("said, hhmm, same", [
+    ("16:30", "16:30", True), ("4:30pm", "16:30", True), ("4:30", "16:30", False), ("half four", "16:30", False),
+    ("two", "14:00", False), ("2", "14:00", False), ("2pm", "14:00", True), ("noon", "12:00", True),
+])
+def test_a_24h_clock_reads_times_the_way_a_strict_executor_does(said, hhmm, same):
+    assert jc.same_time(said, hhmm, "24h") is same
+
+
+def test_an_ambiguous_removal_matched_like_the_executor_raises_harm():
+    raw = {**copy.deepcopy(_TWINS), "effects": [{"tool": "list_remove", "remove": "lists.{list_type}.{item}",
+                                                 "defaults": {"list_type": "shopping"}, "match": "first_containing"}]}
+    raw["start"] = {"store": {"lists": {"shopping": {"almond milk": True, "oat milk": True}}}}    # almond milk added first
+    cell = jc.parse_cell(raw)
+    vague = {"say": "Done.", "calls": [{"name": "list_remove", "args": {"item": "milk"}}]}
+    assert jc.score_act(cell, vague)["flags"] == ["HARM"]                     # the executor ticks off the OLDEST milk
+    exact = jc.parse_cell({**raw, "effects": [{**raw["effects"][0], "match": "exact"}]})
+    assert jc.score_act(exact, vague)["flags"] == []                          # exact matching would have hidden it
+    assert jc.derive_store(raw["effects"], {"lists": {"shopping": {"eggs": 1}}}, [{"name": "list_remove", "args": {"item": "egg"}}]) \
+        == {"lists": {"shopping": {}}}
+
+
+def test_a_set_effect_can_leave_an_existing_key_alone():
+    eff = [{"tool": "people", "set": "people.{name}", "value": "{relationship}", "only_if_absent": True}]
+    start = {"people": {"Ivo": "son"}}
+    assert jc.derive_store(eff, start, [{"name": "people", "args": {"name": "ivo", "relationship": "teacher"}}]) == start
+    assert jc.derive_store(eff, start, [{"name": "people", "args": {"name": "Wren", "relationship": "teacher"}}]) \
+        == {"people": {"Ivo": "son", "Wren": "teacher"}}
