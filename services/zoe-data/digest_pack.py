@@ -125,7 +125,7 @@ def scaled_timeout(seconds: float, *, ndigits: Optional[int] = None, allow_shrin
     given), never SHORTER than ``seconds`` (a scale below 1 counts as 1) unless ``allow_shrink``: only the digest's own timeouts
     (``memory_digest._llm_timeout``), which honoured 0 < scale < 1 before this helper existed, pass it. Exactly ``seconds`` (the same
     object, unrounded) at an effective scale of 1, so an unset scale is byte-identical; scaled up, a ``NightTimeout`` carrying the base
-    for ``timeout_headers``; scaled down (digest only) a plain number, no header, as before. Pinned for every night job's client code by
+    for ``timeout_headers``. For 0 < scale < 1 the digest's own callers keep main's SHORTER wait and send no header (main parity); every other caller waits its full base. Pinned for every night job's client code by
     ``tests/test_night_timeout_scale.py`` (a static scan of the window's job table)."""
     scale = llm_timeout_scale()
     if not allow_shrink:
