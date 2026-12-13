@@ -160,7 +160,7 @@ def test_a_26b_tuned_night_runs_its_jobs_through_the_proxy_and_stops_it(tmp_path
     scale = nw.digest_timeout_scale(w.speed.get("decode_tps"))
     assert px.speed_scale == scale > 1                     # the measured-speed factor the jobs' waits carry reaches the proxy's upstream deadlines too
     assert {j["env"]["ZOE_DIGEST_LLM_TIMEOUT_SCALE"] for j in on_model} == {str(math.ceil(scale * 2.4 * 10) / 10)}
-    assert w.rec["profile"] == {"asked": "26b-tuned", "chosen": "26b-tuned", "ran": "26b-tuned"} and w.rec["proxy"]["retries"] == 1
+    assert {k: v for k, v in w.rec["profile"].items() if k != "jobs"} == {"asked": "26b-tuned", "chosen": "26b-tuned", "ran": "26b-tuned"} and w.rec["proxy"]["retries"] == 1
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 0
     md = next((cfg.report_dir).glob("*.md")).read_text()
     assert "## Night model profile" in md and "**ran: 26b-tuned**" in md and "night proxy (26b-tuned)" in md

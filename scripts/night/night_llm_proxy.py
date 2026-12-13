@@ -6,6 +6,8 @@ Profiles (``PROFILES``):
   * ``26b-tuned``: thinking ON with a per-request budget and the token room it needs, ``reasoning_content`` stripped so the jobs
     read ``content`` only, and ONE retry with thinking off when the reply is leaked thinking, empty after thinking, or cut at
     max_tokens in ANY choice. A request that turned thinking off itself keeps it off (sent unchanged, reply still stripped, no retry).
+    The WINDOW also turns thinking off per JOB (``NightLLMProxy.job_thinking = False`` between jobs; the server's own default is on): every request of that job is
+    sent as the thinking-off retry would be (its own token limits, no budget), stripped, never retried. A request's own thinking-off always wins.
 
 Wire format (llama.cpp ``tools/server/server-common.cpp``): thinking is switched by ``chat_template_kwargs.enable_thinking``
 (a bool; parsed at :1058-1062), the per-request budget is ``thinking_budget_tokens`` (:1107; the ``reasoning_budget_tokens``
@@ -36,7 +38,7 @@ PROFILES: "dict[str, dict[str, Any]]" = {
     "12b": {"passthrough": True, "base_timeout_s": 600.0},
     "26b-tuned": {"passthrough": False, "think_budget": 768, "base_timeout_s": 600.0, "decode_tps_floor": 4.0},
 }
-COUNTERS = ("calls", "calls_ok", "calls_failed", "upstream_errors", "handler_errors", "think_added", "think_kept_off", "retries", "retry_bad", "leaked",
+COUNTERS = ("calls", "calls_ok", "calls_failed", "upstream_errors", "handler_errors", "think_added", "think_kept_off", "think_job_off", "retries", "retry_bad", "leaked",
             "empty_after_thinking", "length_cut", "stream_refused", "prompt_tokens", "completion_tokens", "reasoning_tokens", "reasoning_chars_stripped")
 _TOKEN_KEYS = ("max_tokens", "max_completion_tokens", "n_predict")
 
@@ -213,9 +215,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._send(400, _error("night proxy: stream:true is not supported (no night job streams)"), "application/json")
         tune = chat and isinstance(payload, dict) and not px.profile.get("passthrough")
         first_s, retry_s = call_timeouts(px.profile, caller_base_s(self.headers.get(CALLER_TIMEOUT_HEADER)), px.speed_scale) if tune else (None, None)
-        if tune and thinking_off(payload):                # the job's own choice: sent unchanged, reply stripped, never retried
-            px.bump(think_kept_off=1, calls=1)
-            status, data, ctype, _bad = self._tuned(raw, retry_s)        # no thinking room was added: the caller's (or the profile's) base timeout
+        if tune and (thinking_off(payload) or not px.job_thinking):     # the job's own choice (sent unchanged) or the window's per-job choice: stripped, never retried
+            own = thinking_off(payload)
+            px.bump(calls=1, **({"think_kept_off": 1} if own else {"think_job_off": 1}))
+            status, data, ctype, _bad = self._tuned(raw if own else json.dumps(without_thinking(payload)).encode(), retry_s)   # no thinking room: the base timeout
             px.bump(**({"calls_ok": 1} if status == 200 else {"calls_failed": 1}))
             return self._send(status, data, ctype)
         if not tune:                                     # byte-for-byte: the 12b profile and non-chat paths
@@ -318,6 +321,7 @@ class NightLLMProxy:
         self.timeout_s, self.timeout_scale = upstream_timeout_s(self.profile), timeout_scale(self.profile)
         self.base_timeout_s = float(self.profile["base_timeout_s"])          # a call with no thinking room (the retry, a job's own thinking-off call)
         self.speed_scale = float(speed_scale)             # the measured-speed factor the caller's wait already carries: upstream deadlines get it too
+        self.job_thinking = True                          # the window's per-job switch (set between jobs, which run one at a time): False = thinking off for every request
         self.stats_path, self._want_port = stats_path, port
         self._lock = threading.Lock()
         self._c: "dict[str, int]" = {k: 0 for k in COUNTERS}

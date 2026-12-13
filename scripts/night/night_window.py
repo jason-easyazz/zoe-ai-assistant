@@ -184,10 +184,26 @@ class NightProfile:
     n_cpu_moe: "Optional[int]" = None    # ``--n-cpu-moe N``: the experts of layers < N stay mmap'd on the CPU (mmap load mode, a load-time MemoryHigh ceiling, lifted once healthy)
     server_args: tuple = ()              # (flag, value) set or replaced LAST on the llama-server command
     proxy: str = ""                      # a ``night_llm_proxy.PROFILES`` key; "" = no proxy (the jobs talk to the server directly)
+    job_thinking: tuple = ()             # ((job, "on" | "off" | "weekly"), ...) through the proxy; an unlisted job keeps the proxy's default (on). "weekly" = on only on the
+                                         # night dreaming runs its weekly phases (its own predicate: the UTC weekday is Sunday), off otherwise
+    job_order: tuple = ()                # the order the jobs run in (unlisted ones after, in the unit's order); () = the unit's order
+    retry_cpu_moe_step: int = 0          # the LAST load attempt raises --n-cpu-moe by this (more experts on the CPU) instead of dropping GPU layers; 0 = drop GPU layers
 
     def timeout_scale(self) -> float:
         """The factor the proxy adds to every job's model-call timeout (1.0 without a proxy)."""
         return nlp.timeout_scale(nlp.PROFILES[self.proxy]) if self.proxy else 1.0
+
+    def thinks(self, job: str, now: float) -> bool:
+        """Does ``job`` think tonight (``now`` = epoch seconds)? Only meaningful behind a proxy (the 12b's server runs ``--reasoning off``)."""
+        mode = dict(self.job_thinking).get(job, "on")
+        return mode == "on" or (mode == "weekly" and dt.datetime.fromtimestamp(now, dt.timezone.utc).weekday() == 6)
+
+    def ordered(self, jobs: "list[Any]") -> "list[Any]":
+        """``jobs`` (each with a ``name``) in this profile's order; the same list, untouched, for a profile with no order of its own (the 12b)."""
+        if not self.job_order:
+            return jobs
+        rank = {n: i for i, n in enumerate(self.job_order)}
+        return sorted(jobs, key=lambda j: rank.get(j.name, len(rank)))
 
 
 DEFAULT_NIGHT_PROFILE = "12b"
@@ -196,7 +212,13 @@ NIGHT_PROFILES = {
     # The lab-measured tuned 26B (2026-12): Gemma 4 26B-A4B QAT UD-Q4_K_XL, every layer on the GPU with the experts of the first 25 layers on the CPU, 8k context,
     # thinking on with a 768-token budget (the server default; the proxy sends the same budget per request as ``thinking_budget_tokens``, the key llama.cpp honours).
     "26b-tuned": NightProfile("26b-tuned", model_file="models/gemma4-26b-night/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", ngl=99, ctx=8192, kv="q8_0", n_cpu_moe=25,
-                              server_args=(("--reasoning", "on"), ("--reasoning-budget", str(nlp.PROFILES["26b-tuned"]["think_budget"]))), proxy="26b-tuned"),
+                              server_args=(("--reasoning", "on"), ("--reasoning-budget", str(nlp.PROFILES["26b-tuned"]["think_budget"]))), proxy="26b-tuned",
+                              # thinking (budget 768, the ceiling: 1,536 scored worse) only where the bench shows a gain; ~9x slower per call. The clean read turns it off itself.
+                              job_thinking=(("night_mind", "on"), ("self_review", "on"), ("dreaming", "weekly"), ("digest", "off")),
+                              # the jobs with NO fallback (night mind, self-review) before dreaming, which the 4B re-runs after the restore; the digest stays first (dreaming
+                              # consolidates the facts it extracts) and the day review last (it takes whatever time is left)
+                              job_order=("digest", "extract_prepass", "night_mind", "self_review", "struggle_proposals", "dreaming", "omi_cleanread", "omi_day_review"),
+                              retry_cpu_moe_step=5),           # 25 -> 30: every expert layer on the CPU (loaded in the 12-08 lab windows); --ngl 99 -> 93 was a no-op
 }
 #: GGML tensor type id -> (elements per block, bytes per block): gguf-py ``GGMLQuantizationType`` / ``GGML_QUANT_SIZES`` (llama.cpp gguf-py/gguf/constants.py, QK_K = 256).
 #: A tensor's bytes = elements / block x bytes per block (ggml_nbytes); an id not listed here is a file this probe cannot vouch for, so it is malformed.
@@ -2654,14 +2676,16 @@ class NightWindow(bk.Window):
         that can still be allocated on a fragmented box; slower decode, but a slow 12B beats a lost night). A night with no successful load is recorded once (``record_load``
         counts it as ONE failed window, not one per attempt) and leaves ``night_lost`` for the morning ALARM."""
         attempts: "list[str]" = []
+        step = self.profile.retry_cpu_moe_step if self.profile.n_cpu_moe is not None else 0     # a MoE profile: more experts on the CPU, not fewer GPU layers (a no-op at --ngl 99)
         for n in range(1, LOAD_MAX_ATTEMPTS + 1):
             last = n == LOAD_MAX_ATTEMPTS
-            drop = LOAD_LAST_RESORT_NGL_DROP if last else 0
+            drop = LOAD_LAST_RESORT_NGL_DROP if last and not step else 0
             try:
                 if n == 1:
                     self.load_12b(pick, last_attempt=False)
                 else:
-                    self.load_12b(pick, last_attempt=last, ngl_drop=drop, health_timeout_s=max(120.0, min(480.0, self.time_left_s() - 120.0)))
+                    self.load_12b(pick, last_attempt=last, ngl_drop=drop, health_timeout_s=max(120.0, min(480.0, self.time_left_s() - 120.0)),
+                                  **({"cpu_moe_add": step} if last and step else {}))
             except LoadFailed:
                 attempts.append(self.last_load_why[:300])
                 left = self.time_left_s()
@@ -2675,7 +2699,7 @@ class NightWindow(bk.Window):
                     raise
                 nxt = n + 1
                 self.event(f"12B start {n} failed ({self.last_load_why[:160]}): attempt {nxt} of {LOAD_MAX_ATTEMPTS} inside the cap ({left:.0f}s left) - stopping it, compacting, starting again"
-                           + (f" with {LOAD_LAST_RESORT_NGL_DROP} fewer GPU layers (last resort)" if nxt == LOAD_MAX_ATTEMPTS else ""))
+                           + ((f" with --n-cpu-moe raised by {step} (last resort)" if step else f" with {LOAD_LAST_RESORT_NGL_DROP} fewer GPU layers (last resort)") if nxt == LOAD_MAX_ATTEMPTS else ""))
                 self.unload_llm()
                 compacted = self.compact_memory(f"retry {n} after a failed 12B start")
                 self.host.sleep(3.0)
@@ -2688,12 +2712,17 @@ class NightWindow(bk.Window):
                 continue
             if n > 1:
                 self.rec["load_retry"]["loaded"] = True
-                self.event(f"12B loaded on attempt {n}" + (f" at ngl {self.rec['arith'].get('ngl_used')} (last resort)" if drop else ""))
+                self.event(f"12B loaded on attempt {n}" + (f" at ngl {self.rec['arith'].get('ngl_used')} (last resort)" if drop else "")
+                           + (f" at --n-cpu-moe {self.rec['arith'].get('n_cpu_moe_used')} (last resort)" if last and step else ""))
             return
 
-    def load_12b(self, pick: "dict[str, Any]", *, last_attempt: bool = True, health_timeout_s: float = 480.0, ngl_drop: int = 0) -> None:
-        """Start the 12B and wait for /health. ``last_attempt`` False = a failure is raised but NOT recorded in ``load_failures.json`` (the caller retries and records the night once)."""
+    def load_12b(self, pick: "dict[str, Any]", *, last_attempt: bool = True, health_timeout_s: float = 480.0, ngl_drop: int = 0, cpu_moe_add: int = 0) -> None:
+        """Start the 12B and wait for /health. ``last_attempt`` False = a failure is raised but NOT recorded in ``load_failures.json`` (the caller retries and records the night once).
+        ``cpu_moe_add``: a MoE profile's last resort, ``--n-cpu-moe`` raised by this (``NightProfile.retry_cpu_moe_step``)."""
         prof = self.profile
+        if cpu_moe_add and prof.n_cpu_moe is not None:
+            prof = dataclasses.replace(prof, n_cpu_moe=prof.n_cpu_moe + cpu_moe_add)
+            self.rec["arith"]["n_cpu_moe_used"] = prof.n_cpu_moe
         cfg = dataclasses.replace(self.cfg, ngl=prof.ngl) if prof.ngl is not None else self.cfg          # a fixed profile's GPU layers; the 12b keeps the unit's --ngl
         spec_cfg = dataclasses.replace(cfg, ngl=min(cfg.ngl, max(LOAD_MIN_NGL, cfg.ngl - ngl_drop))) if (ngl_drop and cfg.ngl) else cfg
         self.rec["arith"]["ngl_used"] = spec_cfg.ngl
@@ -2901,30 +2930,84 @@ class NightWindow(bk.Window):
         self.host.sleep(2.0)
         return min(first, self.mem()), self.mem_free()
 
-    def run_jobs(self) -> None:
+    def run_jobs(self, only: "Optional[list[str]]" = None) -> None:
+        """The night's model jobs. ``only``: the names still to run, in that order (the rest of the night after a mid-night fallback to the 12b)."""
         model_name = os.path.basename(self.cfg.model_path(self.levers.model)) if self.levers else ""
         scale = digest_timeout_scale(self.speed.get("decode_tps"))
         prof = self.profile
         if not prof.proxy:                # the 12b: no proxy, nothing new started
             self.event(f"model-call timeouts scaled x{scale} for the 12B's measured decode speed ({self.speed.get('decode_tps')} tok/s)")
-            for job in build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps")):
+            jobs = build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps"))
+            if only is not None:
+                jobs = [j for n in only for j in jobs if j.name == n]
+            for job in jobs:
                 self.guard()
+                if not job.skip_reason:
+                    self.note_job_model(job.name, False)
                 self.exec_job(job, "12B", self.cfg.port, model_name, scale)
             return
         stats = self.cfg.night_dir / f"{self.run_id}-proxy-stats.json"
         px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats), scale)    # the speed scale reaches the proxy's upstream deadlines too
+        rest: "list[JobSpec]" = []
         try:
             px.start()                    # inside the try: start() has its serving thread up before it writes the stats file, and a failed write must still stop it
             jscale = math.ceil(scale * px.timeout_scale * 10) / 10            # the measured decode speed times the proxy's thinking room + one retry
             self.event(f"night proxy ({prof.proxy}) on port {px.port} in front of the model; model-call timeouts scaled x{jscale} (x{scale} for {self.speed.get('decode_tps')} tok/s, "
                        f"x{px.timeout_scale} for the thinking room and one retry)")
-            for job in build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps"), model_port=px.port):
+            rest = prof.ordered(build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps"), model_port=px.port))
+            while rest:
                 self.guard()
-                self.exec_job(job, "12B", px.port, model_name, jscale)
+                if not self.model_answers():          # the night model died or hung between jobs: the rest of the night goes to the 12b (``mid_night_fallback``)
+                    break
+                think = prof.thinks(rest[0].name, self.host.now())
+                px.job_thinking = think
+                if not rest[0].skip_reason:
+                    self.note_job_model(rest[0].name, think)
+                self.exec_job(rest.pop(0), "12B", px.port, model_name, jscale)
         finally:                          # EVERY way out (a job's abort, the floor guard, the cap): the proxy stops and its counts reach the report
             px.stop()
             self.rec["proxy"] = {**px.stats(), "stats_file": str(stats)}
             self.event("night proxy stopped: " + ", ".join(f"{k} {v}" for k, v in self.rec["proxy"].items() if isinstance(v, int) and v))
+        if rest:
+            self.mid_night_fallback(rest)
+
+    def note_job_model(self, job: str, think: bool) -> None:
+        """Which model ran ``job`` and whether it thought: in the report's profile section (only a non-default profile has one; a 12b night's report is unchanged)."""
+        if "profile" in self.rec:
+            self.rec["profile"].setdefault("jobs", []).append({"job": job, "model": self.profile_name, "thinking": think})
+
+    def model_answers(self) -> bool:
+        """ONE /health request to the night model (``curl -m 3``, no loop): the cheap check between jobs."""
+        r = self.host.run(["curl", "-sf", "-m", "3", f"http://127.0.0.1:{self.cfg.port}/health"], mutating=False)
+        return r.rc == 0 and _status_ok(r.out)
+
+    def mid_night_fallback(self, rest: "list[JobSpec]") -> None:
+        """The profile's model stopped answering between jobs: counted in ITS breaker, then the 12b loads for the jobs not yet run (in tonight's order) when its own breaker allows
+        and a load fits in the time left; otherwise those jobs are recorded ``model down`` (a failed job, so the night reads failed unless the 4B fallback after the restore
+        covers it, as it does for the digest and dreaming), each with the reason. ONE switch a
+        night: the 12b has no proxy, so this check never runs on it. A 12b that does not load ends the night the old way (abort, restore, night-lost alarm)."""
+        failed, names = self.profile_name, [j.name for j in rest]
+        why = f"the {failed} model stopped answering /health before job {names[0]}"
+        self.event(f"NIGHT MODEL DOWN: {why}")
+        self.record_load(False, why)                       # the profile's breaker: a model that dies mid-night is a failed window for it
+        left = self.time_left_s()
+        if not self.may_fall_back() or left < LOAD_RETRY_MIN_LEFT_S:
+            skip = "the 12b's own breaker is tripped" if not self.may_fall_back() else f"no time for the 12b ({left:.0f}s left, a load needs {LOAD_RETRY_MIN_LEFT_S:.0f}s)"
+            self.rec["profile"]["model_down"] = f"{why}; the rest did NOT run: {skip}"
+            for n in names:
+                self.jobs.append({"name": n, "backend": "12B", "status": "model down", "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
+                                  "mem_low_mib": None, "notes": [f"{why}; {skip}"], "best_effort": False})
+                self.event(f"job {n}: not run - {why}; {skip}")
+            return
+        self.fall_back_profile(why)
+        self.rec["profile"]["mid_night"] = names
+        self.unload_llm()
+        self.compact_memory(f"before the 12b after {failed} stopped answering")
+        self.load_ok, self.load_recorded, self.last_load_why = False, False, ""
+        first = self.mem()
+        self.host.sleep(2.0)
+        self.load_12b_with_retry(self.choose(min(first, self.mem()), self.mem_free()))
+        self.run_jobs(only=names)
 
     def run_post_jobs(self) -> None:
         """INSIDE the sleep, after the last 12B job and BEFORE the restore: unload the 12B, compact, then the post-jobs (the router self-train on the graphics processor).
@@ -4043,6 +4126,12 @@ class NightWindow(bk.Window):
         pr = r.get("profile") or {}
         if pr:                                 # only a non-default profile writes this: a 12b night's report is unchanged
             L += ["## Night model profile", "", f"- asked: {pr.get('asked')}; chosen: {pr.get('chosen')}; **ran: {pr.get('ran') or 'none loaded'}**" + (f"; **FELL BACK to 12b:** {pr['fallback']}" if pr.get("fallback") else "")]
+            if pr.get("model_down"):
+                L.append(f"- **night model down mid-night:** {pr['model_down']}")
+            if pr.get("mid_night"):
+                L.append(f"- **mid-night switch to 12b** for: {', '.join(pr['mid_night'])}")
+            if pr.get("jobs"):
+                L.append("- each job ran on: " + "; ".join(f"{j['job']} = {j['model']} (thinking {'on' if j['thinking'] else 'off'})" for j in pr["jobs"]))
             px = r.get("proxy") or {}
             if px:
                 L += [f"- night proxy ({px.get('profile')}): calls {px.get('calls')}, ok {px.get('calls_ok')}, failed {px.get('calls_failed')}, retries {px.get('retries')} "
