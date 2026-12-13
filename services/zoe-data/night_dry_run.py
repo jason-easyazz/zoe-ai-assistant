@@ -26,7 +26,7 @@ memory store's deferred access ticks are suppressed at their source (counted as 
 waits until no task started inside it is running (re-scanning, so a task's own children count); past ``LATE_TASK_WAIT_S`` a watcher
 keeps the mode ON until they end, so nothing started in a practice run ever runs outside it. Overlapping practice calls each hold it. Tests use ``scope()`` (each test's own event loop ends inside it).
 
-``summary()`` is counts by kind only: ``memory.ingest``, ``db.update.omi_segments``, ``store.upsert``, ``file.reject_ledger`` ...
+``summary()`` is counts by kind only: ``memory.ingest``, ``db.insert.open_loops``, ``store.upsert``, ``file.reject_ledger`` ...
 Never a fact, a name or a turn (the logs are privacy-swept).
 """
 from __future__ import annotations
@@ -183,7 +183,7 @@ def is_write_sql(sql: str) -> bool:
 
 
 def sql_kind(sql: str) -> str:
-    """``db.<verb>.<table>`` (``db.update.omi_segments``) for the ledger: a statement's verb and target, never its values."""
+    """``db.<verb>.<table>`` (``db.insert.open_loops``) for the ledger: a statement's verb and target, never its values."""
     bare = _bare(sql)
     m = _WRITE_WORD.search(bare)
     verb = (m.group(1) if m else (bare.split(None, 1)[0] if bare else "statement")).lower()
