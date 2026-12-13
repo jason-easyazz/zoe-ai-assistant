@@ -385,6 +385,10 @@ BAD_TABLES = {
     "dims-need-more-than-gap": dict(shapes=[[4], [32], [4]]),                     # F32 [32] = 128 bytes in a 64-byte gap
     "unknown-type": dict(types=[0, 99, 0]),                                      # GGML type 99 does not exist
     "zero-dim-duplicate": dict(offsets=[0, 0, 64], shapes=[[0], [4], [4]]),      # a 0-byte tensor sharing offset 0: passes a size-only check (gap 0 >= 0 bytes)
+    "no-dims": dict(shapes=[[4], [], [4]]),                                      # n_dims 0: an empty shape reads as 1 element and skips the row check
+    "five-dims": dict(shapes=[[4], [4, 1, 1, 1, 1], [4]]),                        # GGML_MAX_DIMS (4) + 1
+    "duplicate-name": dict(names=["blk.0.ffn_up_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.attn_q.weight"]),
+    "huge-name": dict(names=["blk.0.ffn_up_exps.weight", "blk.30." + "x" * 70_000, "blk.0.attn_q.weight"], payload=400_000),   # over the 64 KiB name cap
 }
 
 
@@ -401,7 +405,8 @@ def test_a_tensor_table_that_does_not_fit_its_dims_and_types_falls_back_before_a
     """Each table the gap-only probe passed is refused (ValueError), the 26B night falls back to the 12b BEFORE anything is stopped, and the 26B's breaker counts it.
     Negative controls (each run once): with the ``size < nbytes`` check removed, duplicate-offsets / overlap / dims-need-more-than-gap fail here (DID NOT RAISE
     ValueError); with an unknown type read as (1, 1) instead of refused, unknown-type does too; with BOTH the zero-dimension refusal and the strictly-increasing
-    offsets check removed, zero-dim-duplicate fails (DID NOT RAISE)."""
+    offsets check removed, zero-dim-duplicate fails (DID NOT RAISE); with the 1..GGML_MAX_DIMS bound, the duplicate-name refusal or the name cap removed, no-dims and
+    five-dims / duplicate-name / huge-name fail in turn."""
     path = tmp_path / "bad.gguf"
     path.write_bytes(make_gguf(**BAD_TABLES[bad]))
     with pytest.raises(ValueError):

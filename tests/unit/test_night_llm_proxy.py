@@ -6,6 +6,7 @@ import http.server
 import importlib.util
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -31,8 +32,8 @@ def reply(content: str = "", reasoning: str = "", finish: str = "stop") -> bytes
 class FakeUpstream:
     """Answers each POST with the next scripted (status, bytes), recording every raw request body (``seen``) and its headers (``headers``, lower-cased names)."""
 
-    def __init__(self, replies: "list[tuple[int, bytes]]"):
-        self.replies, self.seen, self.headers = list(replies), [], []
+    def __init__(self, replies: "list[tuple[int, bytes]]", delays: "tuple[float, ...]" = ()):
+        self.replies, self.seen, self.headers, self.delays = list(replies), [], [], list(delays)    # delays[i]: seconds before answering request i
         up = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -45,7 +46,15 @@ class FakeUpstream:
                 up.headers.append({k.lower(): v for k, v in self.headers.items()})
                 up.seen.append((self.path, self.rfile.read(int(self.headers.get("Content-Length") or 0))))
                 status, data = up.replies.pop(0) if up.replies else (200, reply("{}"))
-                self.send_response(status)
+                if up.delays:
+                    time.sleep(up.delays.pop(0))
+                try:
+                    self.send_response(status)
+                    self._answer(data)
+                except OSError:                            # the proxy gave up on this call first: nobody is listening
+                    pass
+
+            def _answer(self, data):
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -315,3 +324,50 @@ def test_the_clean_read_through_a_real_26b_tuned_proxy_gets_the_profile_and_the_
     assert nlp.CALLER_TIMEOUT_HEADER.lower() not in up.headers[0]
     assert timeouts == [90.0]                                                                        # the caller's base, from its header
     assert (st["calls"], st["calls_ok"], st["think_kept_off"], st["think_added"], st["retries"], st["reasoning_chars_stripped"]) == (1, 1, 1, 0, 0, 25)
+
+
+def _timed_call(up, base_s):
+    """One job call through a real 26b-tuned proxy with the caller's base on the header; the caller waits base x timeout_scale, as a scaled night client does."""
+    px = nlp.NightLLMProxy(up.url, "26b-tuned").start()
+    wait = base_s * px.timeout_scale
+    t0 = time.monotonic()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=wait)
+        conn.request("POST", "/v1/chat/completions", body=json.dumps(JOB).encode(),
+                     headers={"Content-Type": "application/json", nlp.CALLER_TIMEOUT_HEADER: str(base_s)})
+        resp = conn.getresponse()
+        out = (resp.status, resp.read())
+        conn.close()
+    finally:
+        px.stop()
+    return out, time.monotonic() - t0, wait, px.stats()
+
+
+def test_a_slow_thinking_call_then_its_retry_both_finish_inside_the_callers_wait():
+    """End to end with a SLOW fake llama-server, scaled down to a 0.5 s caller base (W = 0.5 x 2.4 = 1.2 s): the thinking call answers after 0.3 s with an empty
+    reply after thinking (a retry trigger), the thinking-off retry after 0.2 s. Both fit their header-derived budgets (0.69 s, 0.5 s), so the caller gets the
+    retry's answer inside W."""
+    up = FakeUpstream([(200, reply("", reasoning="y")), (200, reply('{"ok": 5}'))], delays=(0.3, 0.2))
+    try:
+        (status, data), took, wait, st = _timed_call(up, 0.5)
+    finally:
+        up.close()
+    assert status == 200 and json.loads(data)["choices"][0]["message"]["content"] == '{"ok": 5}'
+    assert len(up.seen) == 2 and up.sent(1)["chat_template_kwargs"] == {"enable_thinking": False}
+    assert (st["retries"], st["empty_after_thinking"], st["calls_ok"]) == (1, 1, 1) and took < wait
+
+
+def test_a_thinking_call_slower_than_its_budget_is_a_502_inside_the_callers_wait_and_is_not_retried():
+    """The thinking call's upstream budget is B x (s - 1) - min(5 s, 0.02 B) = 0.69 s at B = 0.5; a server that takes 1.0 s is cut off there. As the proxy defines it,
+    an upstream timeout is a transport failure (``_tuned`` catches OSError): a plain 502 naming the error type, counted in ``upstream_errors``, NOT a thinking-off
+    retry, and it reaches the caller before its own wait (1.2 s) ends, so the job sees the proxy's answer rather than its own timeout.
+    Negative control (run once): ``call_timeouts`` giving the thinking call the caller's whole wait (B x s) lets the 1.0 s reply through: 200, and this fails."""
+    up = FakeUpstream([(200, reply('{"late": 1}'))], delays=(1.0,))
+    try:
+        (status, data), took, wait, st = _timed_call(up, 0.5)
+    finally:
+        up.close()
+    assert status == 502 and "upstream unreachable (TimeoutError)" in data.decode()
+    assert len(up.seen) == 1 and (st["retries"], st["upstream_errors"], st["calls_failed"]) == (0, 1, 1)
+    first, _retry = nlp.call_timeouts(nlp.PROFILES["26b-tuned"], 0.5)
+    assert first <= took < wait

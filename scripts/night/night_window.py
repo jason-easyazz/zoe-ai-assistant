@@ -204,6 +204,11 @@ GGML_TYPE_SIZES = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 
                    12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18),
                    21: (256, 110), 22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2),
                    34: (256, 54), 35: (256, 66), 39: (32, 17), 40: (64, 36), 41: (128, 18), 42: (64, 18), 43: (1, 1)}
+#: ggml's dimension limit (``GGML_MAX_DIMS``, ggml/include/ggml.h in the opensrc llama.cpp 0.19.0 tree; gguf.cpp refuses more). A tensor with 0 dims (an empty
+#: shape: ``math.prod(()) == 1``, the row check skipped) is refused here too: no model tensor is a scalar.
+GGML_MAX_DIMS = 4
+#: the longest key or tensor name the probe reads (ggml's tensor names are under 64 bytes; GGUF keys are short): a guard against a lying length, not a style rule
+MAX_GGUF_NAME = 65536
 #: llama.cpp's expert-tensor pattern (``LLM_FFN_EXPS_REGEX``, common/common.h, b11194) and a tensor's layer (``blk.<i>.``)
 EXPERT_TENSOR_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")
 LAYER_RE = re.compile(r"blk\.(\d+)\.")
@@ -212,8 +217,8 @@ LAYER_RE = re.compile(r"blk\.(\d+)\.")
 def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
     """Bytes of a GGUF's tensor data that stay RESIDENT with ``--n-cpu-moe N`` (everything but the experts of layers < N, which stay mmap'd page cache the kernel can drop)
     and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError (OSError when unreadable) on
-    anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold, more than 8 dims,
-    an offset outside the data section, a zero dimension, two tensors at one offset, a tensor type llama.cpp does not know, a row that is not whole blocks, a tensor whose dims x type need more bytes than its gap
+    anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold,
+    a key or name over 64 KiB, two tensors with one name, dims outside 1..GGML_MAX_DIMS, an offset outside the data section, a zero dimension, two tensors at one offset, a tensor type llama.cpp does not know, a row that is not whole blocks, a tensor whose dims x type need more bytes than its gap
     (a duplicate offset, an overlap, an undersized gap), no tensors, no resident bytes, or tensor data under a quarter of the file."""
     import struct
     scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
@@ -231,8 +236,10 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
                 raise ValueError(f"{path}: {what} {n} is larger than the file")
             return n
 
-        def text() -> str:
+        def text() -> str:                       # a key or a tensor name: never more than MAX_GGUF_NAME bytes (a lying length must not read GBs into memory)
             n = n_of("a string length")
+            if n > MAX_GGUF_NAME:
+                raise ValueError(f"{path}: a {n}-byte key or tensor name")
             raw = f.read(n)
             if len(raw) != n:
                 raise ValueError(f"{path}: the GGUF header ends early")
@@ -265,11 +272,14 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
                     raise ValueError(f"{path}: general.alignment {align} is not a power of two up to 1 MiB")
             else:
                 skip(vtype)
-        infos = []
+        infos, names = [], set()
         for _ in range(n_tensors):
             name = text()
+            if name in names:
+                raise ValueError(f"{path}: two tensors named alike")             # llama.cpp refuses a duplicate name (gguf.cpp)
+            names.add(name)
             dims = u("I")
-            if dims > 8:
+            if not 1 <= dims <= GGML_MAX_DIMS:
                 raise ValueError(f"{path}: a tensor with {dims} dimensions")
             shape = [u("Q") for _ in range(dims)]
             ttype = u("I")
