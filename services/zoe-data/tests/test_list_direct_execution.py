@@ -215,8 +215,8 @@ async def test_list_remove_absent_item_is_clean_success(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_list_remove_substring_fallback_when_no_exact(monkeypatch):
-    """Exact match misses, LIKE fallback hits → item is completed."""
-    db = _FakeListDB([None, {"id": "item-2", "list_id": "list-shopping"}])
+    """Exact match misses, one open item contains the words → item is completed."""
+    db = _FakeListDB([None, {"id": "item-2", "list_id": "list-shopping", "text": "oat milk", "completed": 0}])
     _silence_ui(monkeypatch)
     monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
 
@@ -305,7 +305,7 @@ async def test_list_remove_several_fuzzy_matches_asks_which_and_writes_nothing(m
     real_execute = db.execute
 
     async def execute(sql, params=()):
-        if "LIKE" in sql:
+        if "li.completed FROM list_items" in sql:
             db.calls.append((sql, tuple(params)))
             return _Rows()
         return await real_execute(sql, params)
@@ -351,7 +351,7 @@ async def test_list_remove_same_item_spelled_differently_wins_over_the_ask(monke
     real_execute = db.execute
 
     async def execute(sql, params=()):
-        if "LIKE" in sql:
+        if "li.completed FROM list_items" in sql:
             db.calls.append((sql, tuple(params)))
             return _Rows()
         return await real_execute(sql, params)
@@ -380,7 +380,7 @@ def _like_db(monkeypatch, rows):
     real_execute = db.execute
 
     async def execute(sql, params=()):
-        if "LIKE" in sql:
+        if "li.completed FROM list_items" in sql:
             db.calls.append((sql, tuple(params)))
             return _Rows()
         return await real_execute(sql, params)
@@ -405,8 +405,8 @@ async def test_list_remove_open_matches_behind_many_ticked_ones_are_still_seen(m
     db = _like_db(monkeypatch, rows)
     result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
     assert result == "Which one: almond milk or oat milk?" and _ticked(db) == []
-    like = [sql for sql, _ in db.calls if "LIKE" in sql][0]
-    assert "LIMIT" not in like.upper()
+    read = [sql for sql, _ in db.calls if "li.completed FROM list_items" in sql][0]
+    assert "LIMIT" not in read.upper() and "LIKE" not in read.upper()      # the whole list is read; Python decides
 
 
 @pytest.mark.asyncio
@@ -430,42 +430,21 @@ async def test_list_remove_an_open_match_is_taken_before_a_ticked_one(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_list_remove_fallback_finds_a_differently_cased_twin_through_the_sql_itself(monkeypatch):
-    """The fallback's own SQL runs here against a store where LIKE is CASE-SENSITIVE (as on Postgres): "apple" must still
-    reach "Apples", so the same-item rule can pick it over "apple juice". Control: the statement without LOWER() finds only
-    "apple juice" and that one is ticked."""
-    import sqlite3
+@pytest.mark.parametrize("texts", [("apple", "apples juice", "apples sauce"), ("apples juice", "apple"), ("Apples juice", "APPLE")])
+async def test_list_remove_the_same_item_by_item_key_wins_even_when_it_does_not_contain_the_words(monkeypatch, texts):
+    """"remove apples": the open item "apple" IS apples by list_service.item_key although its text does not contain "apples".
+    It is the one ticked: no question, and never the juice. (A substring filter in SQL could not see it at all.)"""
+    rows = [{"id": f"i{n}", "list_id": "l1", "text": t, "completed": 0} for n, t in enumerate(texts)]
+    db = _like_db(monkeypatch, rows)
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "apples", "list_type": "shopping"}), "family-admin")
+    twin = [r["id"] for r in rows if r["text"].lower() == "apple"][0]
+    assert not result.startswith("Which one") and len(_ticked(db)) == 1 and twin in _ticked(db)[0]
 
-    con = sqlite3.connect(":memory:")
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA case_sensitive_like = ON")
-    con.execute("CREATE TABLE lists (id TEXT, user_id TEXT, list_type TEXT, visibility TEXT, deleted INTEGER, created_at TEXT)")
-    con.execute("CREATE TABLE list_items (id TEXT, list_id TEXT, text TEXT, completed INTEGER, deleted INTEGER)")
-    con.execute("INSERT INTO lists VALUES ('l1', 'family-admin', 'shopping', 'family', 0, '2026-01-01')")
-    con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 0, 0)", [("i1", "apple juice"), ("i2", "Apples")])
-    db = _FakeListDB([None, None])
-    real_execute = db.execute
-    seen = []
 
-    async def execute(sql, params=()):
-        if "LIKE" in sql:
-            db.calls.append((sql, tuple(params)))
-            rows = [dict(r) for r in con.execute(sql, tuple(params)).fetchall()]
-            seen.append(sorted(r["text"] for r in rows))
-
-            class _Rows(_Cursor):
-                async def fetchall(self):
-                    return rows
-
-            return _Rows()
-        return await real_execute(sql, params)
-
-    db.execute = execute
-    _silence_ui(monkeypatch)
-    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
-    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "apple", "list_type": "shopping"}), "family-admin")
-    assert seen == [["Apples", "apple juice"]], seen
-    assert not result.startswith("Which one") and len(_ticked(db)) == 1 and "i2" in _ticked(db)[0]
-    like = [sql for sql, _ in db.calls if "LIKE" in sql][0]
-    assert [r["text"] for r in con.execute(like.replace("LOWER(li.text) LIKE LOWER(?)", "li.text LIKE ?"),
-                                           db.calls[[i for i, c in enumerate(db.calls) if "LIKE" in c[0]][0]][1]).fetchall()] == ["apple juice"]
+@pytest.mark.asyncio
+async def test_list_remove_only_a_ticked_match_is_re_ticked_as_on_main(monkeypatch):
+    rows = [{"id": "d1", "list_id": "l1", "text": "old milk", "completed": 1},
+            {"id": "i9", "list_id": "l1", "text": "bread", "completed": 0}]
+    db = _like_db(monkeypatch, rows)
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
+    assert result == "Removed milk from your list." and len(_ticked(db)) == 1 and "d1" in _ticked(db)[0]

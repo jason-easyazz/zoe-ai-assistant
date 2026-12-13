@@ -441,7 +441,9 @@ def test_part_of_day_never_overrides_a_clock_time_or_a_date_only_default():
                  "remind me to call mum every Thursday night", "remind me to call mum the following Thursday night",
                  "remind me to call mum 21:00 tomorrow night", "remind me to call mum 9 o'clock tomorrow morning",
                  "remind me to call mum 9 oclock tomorrow morning", "remind me to call mum at nine tomorrow morning",
-                 "remind me to call mum Wednesday or Thursday night", "remind me to call mum in two days tonight"):
+                 "remind me to call mum Wednesday or Thursday night", "remind me to call mum in two days tonight",
+                 "remind me to call mum at twenty thirty tomorrow morning", "remind me to call mum at eighteen hundred tomorrow night",
+                 "remind me to call mum at half seven tomorrow morning", "remind me to call mum at quarter to forty tonight"):
         assert _extract_simple_reminder_slots(said, today=today) is None, said
     # a clock time ANYWHERE keeps the whole sentence with the NLU filler: the closing part of day is never mapped over it
     assert _extract_simple_reminder_slots("remind me to call mum at 9pm tomorrow morning", today=today) is None

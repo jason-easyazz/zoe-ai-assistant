@@ -2005,8 +2005,9 @@ _PART_OF_DAY_TODAY_RE = re.compile(
 _TITLE_SAYS_WHEN_RE = re.compile(
     rf"\d|\b(?:{_DAY_WORDS}|today|tomorrow|tonight|yesterday|morning|afternoon|evening|night|noon|midday|midnight|next|this|last|"
     r"every|each|following|coming|o'?clock|am|pm|a\.m\.?|p\.m\.?|half|quarter|past|weeks?|months?|years?|days?|hours?|"
-    r"min(?:ute)?s?|weekend|weekday|fortnight|daily|weekly|monthly|one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
-    r"twelve)\b", re.IGNORECASE)
+    r"min(?:ute)?s?|weekend|weekday|fortnight|daily|weekly|monthly|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|hundred|"
+    r"couple|few)\b", re.IGNORECASE)
 
 
 def _split_part_of_day(body: str) -> tuple[str, str]:
@@ -3709,30 +3710,37 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             )
             row = await cursor.fetchone()
             if not row:
+                # No exact match: read the list's items ONCE (same who/scope predicates) and decide in Python, so nothing the
+                # words could mean is hidden by a SQL filter (case, plural, a cut).
                 cursor = await db.execute(
                     "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
-                    " WHERE " + who_sql + " AND " + scope_sql + " AND LOWER(li.text) LIKE LOWER(?) ESCAPE '\\'"
-                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC",
-                    (user_id, scope_arg, f"%{_escape_like_pattern(item)}%"),
+                    " WHERE " + who_sql + " AND " + scope_sql + " AND li.deleted=0 AND l.deleted=0"
+                    " ORDER BY l.created_at ASC, li.id ASC",
+                    (user_id, scope_arg),
                 )
                 from list_service import find_matching_item as _same_item, item_key as _item_key
 
-                rows = [dict(r) for r in await cursor.fetchall()]      # every match: a list is small, and a cut could hide the one meant
+                rows = [dict(r) for r in await cursor.fetchall()]
+                want, want_key = item.strip().lower(), _item_key(item)
+
+                def _holds(r) -> bool:      # the item's text contains the words (as said, or by item_key: "apples" in "apple juice")
+                    text = str(r.get("text") or "")
+                    return bool(text.strip()) and (want in text.lower() or (bool(want_key) and want_key in _item_key(text)))
+
                 open_rows = [r for r in rows if not r.get("completed") and str(r.get("text") or "").strip()]
-                # One fuzzy match is taken as before (an open one first). SEVERAL different open items fit the words ("milk":
-                # almond milk, oat milk): tick nothing, ask which; the answer ("remove oat milk") hits the exact match above.
-                # "Different" is by item_key ("almond milk" and "Almond milks" are ONE item), and an open item that IS the
-                # words spelled differently ("apple": Apples, apple juice) is the one meant, no ask.
-                row = (open_rows or rows or [None])[0]
-                names: dict = {}
-                for r in open_rows:
-                    names.setdefault(_item_key(r["text"]), str(r["text"]).strip())
-                if len(names) > 1:
-                    same = _same_item(open_rows, item)
-                    if same is None:
+                # 1. An open item that IS the words by item_key ("apples": apple; "apple": Apples) is the one meant, no question.
+                row = _same_item(open_rows, item)
+                if row is None:
+                    # 2. Otherwise the open items that CONTAIN the words: one is taken (an open one before a ticked one);
+                    #    several DIFFERENT ones (by item_key) -> tick nothing, ask which ("remove oat milk" then matches exactly).
+                    held = [r for r in open_rows if _holds(r)]
+                    names: dict = {}
+                    for r in held:
+                        names.setdefault(_item_key(r["text"]), str(r["text"]).strip())
+                    if len(names) > 1:
                         shown = list(names.values())[:4]
                         return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
-                    row = same
+                    row = (held or [r for r in rows if _holds(r)] or [None])[0]      # 3. else a ticked one, as main re-ticked it
             if not row:
                 # Same ITEM spelled differently (plural / case / STT punctuation): list_service.item_key decides.
                 from list_service import find_matching_item
