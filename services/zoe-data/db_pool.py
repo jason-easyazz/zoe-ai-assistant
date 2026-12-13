@@ -73,6 +73,12 @@ async def _acquire(pool, timeout_s: float | None = None):
         logger.error("db_pool: %s", msg)
         raise PoolExhaustedError(msg) from None
     _update_pool_gauges(pool)
+    import night_dry_run
+    if night_dry_run.active():
+        # A night job's practice run: every transaction on this connection is READ ONLY at Postgres (fail-closed: a write the classifier
+        # misses, e.g. ``SELECT nextval(...)``, is refused by the server), also on a pool opened before the mode. The pool's release resets
+        # the session (``RESET ALL``), so the connection is writable again for the next ordinary user.
+        await conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
     return conn
 
 

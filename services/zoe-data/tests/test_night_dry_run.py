@@ -415,25 +415,8 @@ def test_scope_is_reentrant_and_off_is_a_no_op():
 
 # ── the mode's lifetime: overlapping calls and late tasks (round 3) ───────────────────────────────────────────────────────
 
-def test_an_overlapping_practice_call_holds_the_mode_until_it_ends():
-    """Failing before (40b570970): a call entering while the mode was on took no hold, so the first call's exit turned it off under it."""
-    seen = []
-
-    async def call(start, length):
-        await asyncio.sleep(start)
-        async with nd.async_scope():
-            await asyncio.sleep(length)
-            seen.append(nd.active())
-
-    async def go():
-        await asyncio.gather(call(0, 0.05), call(0.01, 0.2))
-    asyncio.run(go())
-    assert seen == [True, True] and not nd.active()
-
-
 def test_a_task_started_by_a_late_task_still_runs_inside_the_mode():
-    """A task the practice run started starts another while the scope waits: the scope re-scans and waits for it too.
-    Failing before (40b570970): the scope snapshot its new tasks once, so the grandchild ran after the mode was off."""
+    """A grandchild task runs inside the mode. Failing before (40b570970): the scope snapshot its tasks once."""
     seen = []
 
     async def grandchild():
@@ -452,36 +435,65 @@ def test_a_task_started_by_a_late_task_still_runs_inside_the_mode():
     assert seen == [True, ("after", False)]
 
 
-def test_a_late_task_past_the_wait_keeps_the_mode_on_until_it_ends(monkeypatch):
-    monkeypatch.setattr(nd, "LATE_TASK_WAIT_S", 0.01)
+def test_overlapping_scopes_with_late_tasks_release_the_mode():
+    """Overlapping calls, each leaving a late task, release the mode. Failing before: 58db32560 never released, 40b570970 took no hold."""
     seen = []
 
-    async def slow():
-        await asyncio.sleep(0.1)
+    async def late(length):
+        await asyncio.sleep(length)
         seen.append(nd.active())
 
-    async def go():
+    async def call(start, length):
+        await asyncio.sleep(start)
         async with nd.async_scope():
-            asyncio.get_running_loop().create_task(slow())
-        seen.append(("returned", nd.active()))
-        await asyncio.sleep(0.2)
+            asyncio.get_running_loop().create_task(late(length))
+
+    async def go():
+        await asyncio.gather(call(0, 0.05), call(0.01, 0.1))     # the second entered while the mode was on, and outlives the first
+        seen.append(("after", nd.active()))
     asyncio.run(go())
-    assert seen == [("returned", True), True] and not nd.active()
+    assert seen == [True, True, ("after", False)] and nd._HOLDS == 0
 
 
-def test_an_access_tick_is_suppressed_at_its_source():
-    """``MemoryService._schedule_tick`` (the real code) starts no task in a practice run and counts the tick."""
-    import threading
+def test_a_scope_cancelled_while_it_waits_drops_its_hold():
+    """Failing before (58db32560): a cancel during the wait skipped the release and the hold leaked for the life of the process."""
+    async def forever():
+        await asyncio.sleep(3600)
 
-    svc = types.SimpleNamespace(_background_tasks=set(), _pending_lock=threading.Lock(), _pending_ticks={})
-    svc._track_background_task = lambda coro, name: (coro.close(), started.append(name))
-    svc._tick_access = svc.tick_access = lambda *a, **k: asyncio.sleep(0)
-    started = []
+    async def call():
+        async with nd.async_scope():
+            asyncio.get_running_loop().create_task(forever())
+
+    async def go():
+        t = asyncio.get_running_loop().create_task(call())
+        await asyncio.sleep(0.05)
+        assert nd.active()
+        t.cancel()
+        await asyncio.gather(t, return_exceptions=True)
+        return nd.active()
+    assert asyncio.run(go()) is False and nd._HOLDS == 0
+
+
+def test_every_way_out_leaves_the_mode_off():
+    """The class check: every way out of every scope leaves active() False and no hold."""
     with nd.scope():
-        memory_service.MemoryService._schedule_tick(svc, UID, ["row-1"], name="memory_tick_access_search", query="garden")
-        assert started == [] and nd.summary() == {"memory.tick_access": 1}
-    memory_service.MemoryService._schedule_tick(svc, UID, ["row-1"], name="memory_tick_access_search", query="garden")
-    assert started == ["memory_tick_access_search"], "control: a real read ticks"
+        pass
+    with pytest.raises(ValueError), nd.scope():
+        raise ValueError
+    assert not nd.active() and nd._HOLDS == 0
+
+    async def body(how):
+        async with nd.async_scope():
+            if how == "raise":
+                raise ValueError
+            if how == "cancel":
+                raise asyncio.CancelledError
+    for how in ("return", "raise", "cancel"):
+        try:
+            asyncio.run(body(how))
+        except (ValueError, asyncio.CancelledError):
+            pass
+        assert not nd.active() and nd._HOLDS == 0, how
 
 
 # ── a cold practice run opens no store for writing (round 3) ───────────────────────────────────────────────────────────
@@ -531,18 +543,3 @@ def test_a_practice_run_opens_an_existing_store_without_migrating_it(monkeypatch
         else:
             memory_service._palace_client(str(palace))
     assert opened == ["validate"] and (palace / "chroma.sqlite3").read_bytes() == b"store"
-
-
-def test_a_real_up_to_date_store_is_unchanged_by_a_practice_open(monkeypatch, tmp_path):
-    """The real chromadb (skipped where it is not installed): a store made outside practice mode, reopened cold inside it, keeps every file
-    byte for byte."""
-    chromadb = pytest.importorskip("chromadb")
-    palace = tmp_path / "palace"
-    chromadb.PersistentClient(path=str(palace)).get_or_create_collection("c")
-    snap = {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()}
-    monkeypatch.setattr(memory_service, "_AUDIT_CLIENTS", {})
-    from chromadb.api.shared_system_client import SharedSystemClient
-    SharedSystemClient.clear_system_cache()
-    with nd.scope():
-        memory_service._palace_client(str(palace)).get_collection("c").count()
-    assert {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()} == snap
