@@ -561,3 +561,27 @@ def test_a_real_up_to_date_store_is_unchanged_by_a_practice_open(monkeypatch, tm
     with nd.scope():
         memory_service._palace_client(str(palace)).get_collection("c").count()
     assert {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()} == snap
+
+def test_init_pool_is_read_only_only_in_a_practice_run(monkeypatch):
+    seen = []
+
+    class Pool:
+        def is_closing(self):
+            return False
+
+    async def create_pool(*a, **k):
+        seen.append(k)
+        return Pool()
+    monkeypatch.setattr(db_pool.asyncpg, "create_pool", create_pool)
+    monkeypatch.setenv("POSTGRES_URL", "postgresql://u@127.0.0.1:9/x")
+
+    async def go():
+        monkeypatch.setattr(db_pool, "_pool", None)
+        await db_pool.init_pool()
+    asyncio.run(go())
+    with nd.scope():
+        asyncio.run(go())
+    monkeypatch.setattr(db_pool, "_pool", None)
+    assert seen[0] == {"min_size": 2, "max_size": 10, "command_timeout": 30}
+    assert seen[1]["server_settings"] == {"default_transaction_read_only": "on"}
+
