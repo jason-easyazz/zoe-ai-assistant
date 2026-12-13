@@ -3705,7 +3705,8 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             cursor = await db.execute(
                 "SELECT li.id, li.list_id FROM list_items li JOIN lists l ON li.list_id = l.id"
                 " WHERE " + who_sql + " AND " + scope_sql + " AND LOWER(li.text)=LOWER(?)"
-                " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
+                # an OPEN row before a ticked one of the same name: the item just offered ("oat milk") is the one that comes off
+                " AND li.deleted=0 AND l.deleted=0 ORDER BY COALESCE(li.completed, 0) ASC, l.created_at ASC, li.id ASC LIMIT 1",
                 (user_id, scope_arg, item),
             )
             row = await cursor.fetchone()
