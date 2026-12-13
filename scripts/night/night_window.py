@@ -2555,13 +2555,16 @@ class NightWindow(bk.Window):
         d = _json(self.host.read(str(self.failures_path_for(name or self.profile_name))))
         return int(d.get("count", 0)) if d.get("boot_id") == self.boot_id() and self.boot_id() else 0
 
-    def record_load(self, ok: bool, why: str = "") -> None:
+    def record_load(self, ok: bool, why: str = "", prior: "Optional[int]" = None) -> None:
+        """``prior``: the count to add one to instead of the file's (a mid-night death adds to the count the night's successful load had reset)."""
         if self.dry:
             return
         self.load_recorded = True                      # this run is in load_failures.json exactly once (``load_12b_with_retry`` records only if nothing did)
         try:
             self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
-            n = 0 if ok else self.load_failures() + 1
+            if ok and self.profile.proxy:
+                self.failures_before_ok = self.load_failures()      # what a mid-night death of this model adds to (``mid_night_fallback``; the 12b never dies mid-night)
+            n = 0 if ok else (self.load_failures() if prior is None else prior) + 1
             self.failures_path.write_text(json.dumps({"count": n, "boot_id": self.boot_id(), "last": self.started_iso, "why": why[:300]}))
         except OSError as exc:
             self.log(f"could not record the load result: {exc}")
@@ -2958,9 +2961,7 @@ class NightWindow(bk.Window):
                 jobs = [j for n in only for j in jobs if j.name == n]
             for job in jobs:
                 self.guard()
-                if not job.skip_reason:
-                    self.note_job_model(job.name, False)
-                self.exec_job(job, "12B", self.cfg.port, model_name, scale)
+                self.note_job_model(self.exec_job(job, "12B", self.cfg.port, model_name, scale), "off")
             return
         stats = self.cfg.night_dir / f"{self.run_id}-proxy-stats.json"
         px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats), scale)    # the speed scale reaches the proxy's upstream deadlines too
@@ -2975,11 +2976,12 @@ class NightWindow(bk.Window):
                 self.guard()
                 if not self.model_answers():          # the night model died or hung between jobs: the rest of the night goes to the 12b (``mid_night_fallback``)
                     break
-                think = prof.thinks(rest[0].name, self.host.now())
-                px.job_thinking = think
-                if not rest[0].skip_reason:
-                    self.note_job_model(rest[0].name, think)
-                self.exec_job(rest.pop(0), "12B", px.port, model_name, jscale)
+                px.job_thinking = prof.thinks(rest[0].name, self.host.now())
+                c0 = px.stats()
+                rec = self.exec_job(rest.pop(0), "12B", px.port, model_name, jscale)
+                c1 = px.stats()
+                d = {k: int(c1.get(k) or 0) - int(c0.get(k) or 0) for k in ("think_added", "think_job_off", "think_kept_off")}
+                self.note_job_model(rec, "on" if d["think_added"] else "off" if d["think_job_off"] or d["think_kept_off"] else "no model calls")
         finally:                          # EVERY way out (a job's abort, the floor guard, the cap): the proxy stops and its counts reach the report
             px.stop()
             self.rec["proxy"] = {**px.stats(), "stats_file": str(stats)}
@@ -2987,10 +2989,11 @@ class NightWindow(bk.Window):
         if rest:
             self.mid_night_fallback(rest)
 
-    def note_job_model(self, job: str, think: bool) -> None:
-        """Which model ran ``job`` and whether it thought: in the report's profile section (only a non-default profile has one; a 12b night's report is unchanged)."""
-        if "profile" in self.rec:
-            self.rec["profile"].setdefault("jobs", []).append({"job": job, "model": self.profile_name, "thinking": think})
+    def note_job_model(self, rec: "dict[str, Any]", thinking: str) -> None:
+        """AFTER the job: which model ran it and whether its calls thought (the proxy's own counts over the job: a request's own thinking-off shows as off), in the
+        report's profile section (only a non-default profile has one; a 12b night's report is unchanged). A job that did not start (skipped, no time) is not listed."""
+        if "profile" in self.rec and rec.get("status") not in ("skipped", "no time", "not run"):
+            self.rec["profile"].setdefault("jobs", []).append({"job": rec["name"], "model": self.profile_name, "thinking": thinking, "status": rec.get("status")})
 
     def model_answers(self) -> bool:
         """ONE /health request to the night model (``curl -m 3``, no loop): the cheap check between jobs."""
@@ -3004,7 +3007,7 @@ class NightWindow(bk.Window):
         failed, names = self.profile_name, [j.name for j in rest]
         why = f"the {failed} model stopped answering /health before job {names[0]}"
         self.event(f"NIGHT MODEL DOWN: {why}")
-        self.record_load(False, why)                       # the profile's breaker: a model that dies mid-night is a failed window for it
+        self.record_load(False, why, prior=getattr(self, "failures_before_ok", 0))       # a failed window for ITS breaker, ON TOP of the count tonight's load reset
         left = self.time_left_s()
         if not self.may_fall_back() or left < LOAD_RETRY_MIN_LEFT_S:
             skip = "the 12b's own breaker is tripped" if not self.may_fall_back() else f"no time for the 12b ({left:.0f}s left, a load needs {LOAD_RETRY_MIN_LEFT_S:.0f}s)"
@@ -3019,13 +3022,13 @@ class NightWindow(bk.Window):
                 self.event(f"job {n}: not run - {why}; {skip}")
             return
         self.fall_back_profile(why)
-        self.rec["profile"]["mid_night"] = names
         self.unload_llm()
         self.compact_memory(f"before the 12b after {failed} stopped answering")
         self.load_ok, self.load_recorded, self.last_load_why = False, False, ""
         first = self.mem()
         self.host.sleep(2.0)
         self.load_12b_with_retry(self.choose(min(first, self.mem()), self.mem_free()))
+        self.rec["profile"]["mid_night"] = names           # only once the 12b answered: a 12b that does not load leaves "ran: none loaded"
         self.run_jobs(only=names)
 
     def run_post_jobs(self) -> None:
@@ -4150,7 +4153,7 @@ class NightWindow(bk.Window):
             if pr.get("mid_night"):
                 L.append(f"- **mid-night switch to 12b** for: {', '.join(pr['mid_night'])}")
             if pr.get("jobs"):
-                L.append("- each job ran on: " + "; ".join(f"{j['job']} = {j['model']} (thinking {'on' if j['thinking'] else 'off'})" for j in pr["jobs"]))
+                L.append("- each job ran on: " + "; ".join(f"{j['job']} = {j['model']} (thinking {j['thinking']}, {j['status']})" for j in pr["jobs"]))
             px = r.get("proxy") or {}
             if px:
                 L += [f"- night proxy ({px.get('profile')}): calls {px.get('calls')}, ok {px.get('calls_ok')}, failed {px.get('calls_failed')}, retries {px.get('retries')} "

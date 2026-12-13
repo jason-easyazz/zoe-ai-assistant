@@ -26,7 +26,11 @@ from test_night_window import _private_locks  # noqa: E402,F401 - autouse: priva
 
 nw, nlp, T = P.nw, TP.nlp, P.T
 P26, F26, QAT_PORT = P.P26, P.F26, "http://127.0.0.1:11500/v1"
-MAIN_12B = json.loads((Path(__file__).resolve().parent / "fixtures" / "night_12b_main.json").read_text())
+
+
+def main_12b() -> dict:
+    """The capture of main, read only when a test asks (so this file also runs, to regenerate it, on a checkout that has no fixture yet)."""
+    return json.loads((Path(__file__).resolve().parent / "fixtures" / "night_12b_main.json").read_text())
 
 
 def _norm(argv, tmp):
@@ -53,7 +57,7 @@ def capture_12b(tmp, kw):
 def test_the_12b_profile_runs_mains_jobs_in_mains_order_with_mains_args_and_retries(tmp_path, monkeypatch, label):
     """``fixtures/night_12b_main.json`` (its ``_note`` names the main commit and how to regenerate it) = ``capture_12b`` run on origin/main."""
     monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
-    assert capture_12b(tmp_path, CAPTURES[label]) == MAIN_12B[label]
+    assert capture_12b(tmp_path, CAPTURES[label]) == main_12b()[label]
 
 
 def test_the_12b_profile_has_no_thinking_order_or_moe_retry_of_its_own():
@@ -141,30 +145,61 @@ def test_a_job_with_thinking_off_is_sent_without_thinking_stripped_and_never_ret
         up.close()
 
 
-def _thinking_per_job(w):
-    seen = []
-    orig = w.exec_job
+class CountingProxy(P.FakeProxy):
+    """The proxy double, counting what the real proxy would for each job's ONE call: thinking added, the job's switch off, or the request's own off (the clean read)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.c = {"think_added": 0, "think_job_off": 0, "think_kept_off": 0}
+
+    def stats(self):
+        return {**super().stats(), **self.c}
+
+
+def _thinking_per_job(w, host):
+    """(job, the proxy's switch when it started) for every exec, and each job's one call counted on the live CountingProxy as the real proxy would."""
+    seen, orig_exec, orig_run = [], w.exec_job, host.run_watched
+    w.proxy_factory = CountingProxy
 
     def spy(job, backend, port, *a, **k):
         px = P.FakeProxy.made[-1] if P.FakeProxy.made and not P.FakeProxy.made[-1].stopped else None
         seen.append((job.name, getattr(px, "job_thinking", None)))
-        return orig(job, backend, port, *a, **k)
-    w.exec_job = spy
+        return orig_exec(job, backend, port, *a, **k)
+
+    def run(argv, *a, **k):
+        px = P.FakeProxy.made[-1] if P.FakeProxy.made and not P.FakeProxy.made[-1].stopped else None
+        if px is not None and argv[0] != "curl":
+            px.c["think_kept_off" if any("cleanread" in x for x in argv) else "think_added" if px.job_thinking else "think_job_off"] += 1
+        return orig_run(argv, *a, **k)
+    w.exec_job, host.run_watched = spy, run
     return seen
 
 
 def test_a_26b_night_sets_thinking_per_job_and_the_report_says_which_model_thought(tmp_path, monkeypatch):
     monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
     w, host, cfg = P.full_night(tmp_path)
-    seen = _thinking_per_job(w)
+    seen = _thinking_per_job(w, host)
     assert w.run() == nw.EXIT_OK, w.outcome
     on_model = {n: t for n, t in seen if t is not None and n != "extract_prepass"}          # extract_prepass: its script is absent here, so skipped (not noted)
     weekly = nw.dreaming_weekly_night(host.jobs_run[0]["t"])
     assert on_model == {"digest": False, "night_mind": True, "self_review": True, "struggle_proposals": True, "dreaming": weekly, "omi_cleanread": True, "omi_day_review": True}
-    jobs = w.rec["profile"]["jobs"]
-    assert {j["job"]: (j["model"], j["thinking"]) for j in jobs} == {n: ("26b-tuned", t) for n, t in on_model.items()}
+    jobs = w.rec["profile"]["jobs"]                                  # written AFTER each job, from the proxy's counts: the clean read's own thinking-off shows as off
+    assert {j["job"]: (j["model"], j["thinking"], j["status"]) for j in jobs} == {n: ("26b-tuned", "off" if n == "omi_cleanread" else "on" if t else "off", "ok")
+                                                                                     for n, t in on_model.items()}
     md = next(cfg.report_dir.glob("*.md")).read_text()
-    assert "digest = 26b-tuned (thinking off)" in md and "night_mind = 26b-tuned (thinking on)" in md
+    assert "digest = 26b-tuned (thinking off, ok)" in md and "night_mind = 26b-tuned (thinking on, ok)" in md and "omi_cleanread = 26b-tuned (thinking off, ok)" in md
+
+
+def test_a_job_that_never_started_is_not_reported_as_run_on_the_model(tmp_path):
+    w, host, cfg = P.full_night(tmp_path)
+    _thinking_per_job(w, host)
+    left = w.time_left_s
+    w.time_left_s = lambda: 100.0 if any("zoe-night-mind.py" in x for j in host.jobs_run for x in j["argv"]) else left()     # out of time after night mind
+    w.run()
+    not_started = {r["name"] for r in w.jobs if r["backend"] == "12B" and r["status"] in ("no time", "skipped")}
+    listed = {j["job"] for j in w.rec["profile"]["jobs"]}
+    assert not_started - {"extract_prepass"} and not listed & not_started
+    assert listed == {r["name"] for r in w.jobs if r["backend"] == "12B" and r["status"] not in ("no time", "skipped")}
 
 
 # ── 2. the order ──
@@ -233,6 +268,17 @@ def test_a_26b_that_dies_mid_night_hands_the_rest_to_the_12b_once_and_the_report
     assert T.wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
 
 
+def test_a_26b_that_loads_then_dies_mid_night_on_consecutive_nights_trips_its_breaker(tmp_path):
+    for n in (1, 2):
+        w, host, cfg = P.full_night(tmp_path)
+        _model_dies_after(host, ["zoe-night-mind.py"])
+        assert w.run() == nw.EXIT_OK, w.outcome
+        assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == n        # each load's success reset does not wipe the last death
+    w3, host3, cfg3 = P.full_night(tmp_path)
+    assert w3.run() == nw.EXIT_OK, w3.outcome
+    assert [P.model_of(a) for a in P.llm_starts(host3)] == [cfg3.model_path("qat")] and w3.rec["profile"]["fallback"].startswith("BREAKER")
+
+
 def test_a_26b_that_dies_mid_night_with_the_12b_unusable_runs_nothing_more_says_so_and_still_restores(tmp_path):
     w, host, cfg = P.full_night(tmp_path)
     cfg.night_dir.mkdir(parents=True, exist_ok=True)
@@ -249,14 +295,17 @@ def test_a_26b_that_dies_mid_night_with_the_12b_unusable_runs_nothing_more_says_
     assert T.wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
 
 
-if __name__ == "__main__":          # regenerate the fixture: run THIS file from a checkout of main, ``python3 tests/unit/test_night_26b_jobs.py <main sha>`` (fake host, temp dirs only)
+
+def regenerate(sha: str) -> str:
+    """The fixture's text, from THIS file copied into a checkout of main (fake host, temp dirs only; no main block, by the live-bridge guard):
+    ``python3 -c "import sys; sys.path.insert(0, 'tests/unit'); import test_night_26b_jobs as t; print(t.regenerate('<main sha>'))"``"""
     import os
     import tempfile
     os.environ["ZOE_ROUTER_SELFTRAIN"] = "off"
-    out = {"_note": f"capture_12b() of tests/unit/test_night_26b_jobs.py run on origin/main {sys.argv[1] if len(sys.argv) > 1 else '?'}; regenerate: copy that file into a checkout "
-                    "of main and run it with python3 and the commit sha; machine-compared, so minified"}
+    out = {"_note": f"capture_12b() of tests/unit/test_night_26b_jobs.py run on origin/main {sha}; regenerate: copy that ONE file into a checkout of main (it reads this "
+                    "fixture only inside the test) and print its regenerate('<sha>') (its docstring has the command); machine-compared, so minified"}
     for name, kw in CAPTURES.items():
         tmp = Path(tempfile.mkdtemp())
         nw.bk.Window.HARNESS_LOCK = str(tmp / "harness.lock")
         out[name] = capture_12b(tmp, kw)
-    print(json.dumps(out, sort_keys=True, separators=(",", ":")))
+    return json.dumps(out, sort_keys=True, separators=(",", ":"))
