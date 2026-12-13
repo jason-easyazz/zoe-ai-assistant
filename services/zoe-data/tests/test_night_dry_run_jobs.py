@@ -245,7 +245,7 @@ def test_dreaming_dry_run_writes_nothing_and_makes_the_same_prompts_as_a_real_ru
     with nd.scope():
         dry, dry_writes, dry_calls = _run(_dream(True), dreaming, dry=True)
         ledger = nd.summary()
-    assert dreaming.prompts == real_prompts and real_prompts
+    assert dreaming.prompts == real_prompts and bool(real_prompts) is (dreaming.day == "sunday")      # a weekday in this world calls no model
     portrait = [p for p in real_prompts if "deep, warm understanding of a person" in p]
     assert (len(portrait) == 1 and "vegetable garden" in portrait[0]) is (dreaming.day == "sunday")
     assert real_writes, "control: the real run reaches a writer"
