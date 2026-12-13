@@ -388,6 +388,27 @@ def test_forget_never_deletes_another_members_event_in_my_calendar(db):
     assert db.rows("SELECT id FROM calendars") == [] and {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-ben-in-ann"}
 
 
+def test_forget_never_cascades_onto_another_members_occurrence_of_my_series(db):
+    """``events.series_id`` is a self-reference with ON DELETE CASCADE and nothing forces a series' parent and its children to
+    share an owner. Ben's event hangs off a series parent that is Ann's: forgetting Ann removes her parent and leaves Ben's
+    event, cut loose from the series, with its attendee and alarm. Control: without the cut, the delete of Ann's parent
+    cascades and Ben's event is gone (foreign keys are ON here, as they are on Postgres)."""
+    db.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY)")      # an attendee's optional link target
+    db.conn.commit()
+    db.conn.execute("PRAGMA foreign_keys = ON")
+    assert db.rows("PRAGMA foreign_keys") == [(1,)]
+    db.conn.execute("INSERT INTO events (id, user_id, title, source) VALUES ('ev-series-ann', 'ann', 'Weekly thing', 'local')")
+    db.conn.execute("INSERT INTO events (id, user_id, title, source, series_id) VALUES ('ev-child-ben', 'ben', 'Weekly thing', 'local', "
+                    "'ev-series-ann')")
+    db.conn.execute("INSERT INTO event_attendees (id, event_id, user_id, display_name, email, created_at, updated_at) "
+                    "VALUES ('att-child', 'ev-child-ben', 'ben', 'Guest Example', 'guest@example.org', 'x', 'x')")
+    db.conn.execute("INSERT INTO event_alarms (id, event_id, user_id, created_at) VALUES ('al-child', 'ev-child-ben', 'ben', 'x')")
+    db.conn.commit()
+    run(calendar_forget.forget_user("ann"))
+    assert db.rows("SELECT id, user_id, series_id FROM events") == [("ev-child-ben", "ben", None)]
+    assert db.rows("SELECT id FROM event_attendees") == [("att-child",)] and db.rows("SELECT id FROM event_alarms") == [("al-child",)]
+
+
 def test_forget_removes_my_calendar_less_local_events_with_their_attendees_and_alarms(db):
     """Owner decision 2026-12-13: a forgotten member's calendar-less local events (voice, panel, screen) go, with their attendees and
     alarms. Ben's own calendar-less local event, with its attendee and alarm, is untouched. Negative control: the old selection

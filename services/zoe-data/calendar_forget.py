@@ -33,6 +33,8 @@ _EVENTS = "SELECT id FROM events WHERE user_id = ?"
 #: the event columns that hold words (``metadata`` is JSON: its string values are redacted, its keys and shape kept)
 _TEXT_COLUMNS = ("title", "location", "description", "url", "conference_url")
 _UNTITLED = "Event"
+_UNSERIES = ("UPDATE events SET series_id = NULL WHERE user_id <> ? "
+             "AND series_id IN (SELECT id FROM events WHERE user_id = ?)")
 _DETACH = ("UPDATE events SET calendar_id = NULL WHERE user_id <> ? "
            "AND calendar_id IN (SELECT id FROM calendars WHERE user_id = ?)")
 
@@ -48,6 +50,10 @@ async def forget_user(user_id: str) -> int:
             from db_compat import get_compat_db
             async with get_compat_db() as db:
                 async with db.transaction():
+                    # ``events.series_id`` references ``events(id) ON DELETE CASCADE`` and nothing makes a series' parent and
+                    # children share an owner: another member's occurrence of MY series is cut loose first, so deleting my
+                    # parent row can never cascade onto their event.
+                    await db.execute(_UNSERIES, (uid, uid))
                     for sql in (f"DELETE FROM event_alarms WHERE event_id IN ({_EVENTS})",
                                 f"DELETE FROM event_attendees WHERE event_id IN ({_EVENTS})",
                                 f"DELETE FROM events WHERE id IN ({_EVENTS})"):
