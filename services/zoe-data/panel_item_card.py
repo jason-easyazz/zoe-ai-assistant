@@ -578,14 +578,19 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
         return None
     ad = adapter(card.kind)
     mark = seen(card.owner)
-    try:
-        fields = await ad.fetch(card.owner, card.item_id) if not (cancel or confirm) else {}
-    except Unavailable:
-        fields = None
+    # WHO first, then the read: the saved item is fetched only for someone who may act on it. Anyone else's words are parsed
+    # against nothing (enough to tell "that was about the card" for the not-yours line), never against the requester's event.
+    allowed = may_act(card, speaker, panel=panel_id)      # the turn's own panel: the guest bound (see ``may_act``)
+    fields: Optional[dict] = {}
+    if allowed and not (cancel or confirm):
+        try:
+            fields = await ad.fetch(card.owner, card.item_id)
+        except Unavailable:
+            fields = None
     turn = None if (cancel or confirm) else ad.parse(text, fields or {})
     if not (cancel or confirm or turn is not None):
         return None
-    if not may_act(card, speaker, panel=panel_id):      # the turn's own panel: the guest bound (see ``may_act``)
+    if not allowed:
         return Spoken(NOT_YOURS_LINE, card.id, mark)
     if confirm:
         close(card.id, speaker, panel=panel_id)

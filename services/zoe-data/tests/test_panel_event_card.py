@@ -346,6 +346,25 @@ def test_another_voice_is_refused_and_changes_nothing(world):
     assert _row(world, event_id=rid)["start_time"].startswith("16:00") and _row(world, event_id=rid)["deleted"] == 0
 
 
+def test_another_speakers_words_never_cause_a_read_of_the_requesters_event(world, monkeypatch):
+    """WHO is decided before the read: for another member or a guest voice the saved event is not fetched at all (their words
+    are parsed against nothing, enough for the not-yours line). Control: the requester's own words do fetch it."""
+    _add(world)
+    reads = []
+    real = pec.ADAPTER.fetch
+
+    async def _counted(owner, eid):
+        reads.append(owner)
+        return await real(owner, eid)
+
+    monkeypatch.setattr(pec.ADAPTER, "fetch", _counted)
+    assert _say(world, "change the time to 5", world.BOB).line == core.NOT_YOURS_LINE
+    assert _say(world, "change the time to 5", "voice-guest").line == core.NOT_YOURS_LINE
+    assert reads == []
+    _say(world, "change the time to 5")
+    assert reads and set(reads) == {world.ANN}
+
+
 def test_undo_no_or_cancel_removes_it_and_yes_just_closes(world):
     _add(world)
     rid = _row(world, "Zorbleton night")["id"]
@@ -833,6 +852,31 @@ def test_the_window_ending_during_the_revisions_own_read_still_refuses_the_write
     monkeypatch.setattr(pec, "_fetch", _slow)
     assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
     assert _row(world, "Zorbleton night")["start_time"].startswith("16:00")
+
+
+def test_a_correction_that_makes_it_a_health_event_makes_it_private(world, monkeypatch):
+    """A card-made event starts household-visible; correcting it to a health event (by category or by title) applies the
+    health privacy a new health event gets. Controls: another category leaves it household-visible; with the policy off
+    nothing changes; a private event is never widened by a later correction."""
+    monkeypatch.delenv("ZOE_CALENDAR_HEALTH_PRIVATE", raising=False)
+    out = _add(world)
+    rid = _row(world, "Zorbleton night")["id"]
+    assert _row(world, event_id=rid)["visibility"] == "family"
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "work"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "family"
+    monkeypatch.setenv("ZOE_CALENDAR_HEALTH_PRIVATE", "0")
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "health"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "family"
+    monkeypatch.delenv("ZOE_CALENDAR_HEALTH_PRIVATE", raising=False)
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "health"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "personal"
+    assert asyncio.run(core.revise(out.card_id, world.ANN, {"category": "general"})).status == "ok"
+    assert _row(world, event_id=rid)["visibility"] == "personal"      # never widened
+
+    out2 = _add(world, panel="panel-two")
+    rid2 = [r for r in world.con.execute("SELECT id FROM events WHERE id <> ?", (rid,)).fetchall()][0][0]
+    assert asyncio.run(core.revise(out2.card_id, world.ANN, {"title": "Physio"})).status == "ok"
+    assert _row(world, event_id=rid2)["visibility"] == "personal"
 
 
 def test_a_read_that_fails_is_unavailable_never_gone(world, monkeypatch):

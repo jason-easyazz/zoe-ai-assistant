@@ -119,10 +119,9 @@ id), `parse` (a spoken revision), `touch_fields`. The event adapter is `panel_ev
 
 ## Known limits
 
-- **Must not be switched on before PR 2924 is on main.** A correction on the card that makes a household-visible event a health
-  event ("call it Physio", the Health chip) goes through the brain's `calendar_update_event` tool, which until that PR leaves
-  the event household-visible. The fix lives in the tool (it changes main with this flag off), so it is its own PR; this
-  card's own test of it returns here once that PR has landed.
+- A correction on the card that makes a household-visible event a health event ("call it Physio", the Health chip) makes it
+  private: the brain's `calendar_update_event` tool narrows it in its own UPDATE (PR 2924, on main), pinned here by
+  `test_a_correction_that_makes_it_a_health_event_makes_it_private`.
 - **Must not be switched on before the member-delete forget PR (branch `fix/forget-erases-events`) is on main.** A card-made
   event is a calendar-less local event of the requester, and main's member delete (`calendar_forget.forget_user`) does not
   reach those today: an event made before a member delete, or one whose race erase failed twice, would outlive the delete.
