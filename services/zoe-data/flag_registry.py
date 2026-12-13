@@ -634,6 +634,7 @@ _ENTRIES = (
     _f('ZOE_NIGHT_MIND_PREFILL_TOK_S', 'float', 650.0, doc='docs/knowledge/night-mind.md'),
     _f('ZOE_NIGHT_MIND_SCHEMA', 'str', '', doc='docs/knowledge/night-mind.md'),
     _f('ZOE_NIGHT_MIND_URL', 'str', '', doc='docs/knowledge/night-mind.md'),
+    _f('ZOE_NIGHT_MODEL_PROFILE', 'str', '12b', allowed=('12b', '26b-tuned'), doc='docs/knowledge/night-window.md', note='argv only: the night unit passes --night-profile=${ZOE_NIGHT_MODEL_PROFILE}; never read from the environment'),
     _f('ZOE_NOTIFICATIONS', 'str', 'on', allowed=('off', 'on'), doc='docs/knowledge/notifications.md'),
     _f('ZOE_NOTIFICATIONS_PANEL_TOUCH', 'str', 'on', allowed=('off', 'on'), doc='docs/knowledge/notifications.md'),
     _f('ZOE_NVM_NODE_BIN', 'str', ''),
