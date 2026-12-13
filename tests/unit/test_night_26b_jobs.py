@@ -127,6 +127,8 @@ def test_a_26b_night_sets_thinking_per_job_and_the_report_says_which_model_thoug
 # ── 2. the order ──
 
 def test_the_26b_runs_the_jobs_with_no_fallback_before_dreaming_and_the_12b_keeps_the_units_order(tmp_path):
+    for d in ("26", "12"):
+        (tmp_path / d).mkdir()
     w, host, cfg = P.full_night(tmp_path / "26")
     assert w.run() == nw.EXIT_OK, w.outcome
     ran = [r["name"] for r in w.jobs if r["backend"] == "12B" and r["status"] != "skipped"]
@@ -200,5 +202,5 @@ def test_a_26b_that_dies_mid_night_with_the_12b_unusable_runs_nothing_more_says_
     assert all("12b's own breaker is tripped" in r["notes"][0] for r in down)
     assert any(r["name"] == "dreaming" and r["backend"] == "4B" for r in w.jobs)                # dreaming keeps its 4B fallback after the restore
     md = next(cfg.report_dir.glob("*.md")).read_text()
-    assert "night model down mid-night:** the 26b-tuned model stopped answering /health before job night_mind" in md
+    assert "night model down mid-night:** the 26b-tuned model stopped answering /health before job extract_prepass" in md          # the next job in the order
     assert T.wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]

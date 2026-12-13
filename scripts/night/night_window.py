@@ -2984,8 +2984,7 @@ class NightWindow(bk.Window):
     def mid_night_fallback(self, rest: "list[JobSpec]") -> None:
         """The profile's model stopped answering between jobs: counted in ITS breaker, then the 12b loads for the jobs not yet run (in tonight's order) when its own breaker allows
         and a load fits in the time left; otherwise those jobs are recorded ``model down`` (a failed job, so the night reads failed unless the 4B fallback after the restore
-        covers it, as it does for the digest and dreaming), each with the reason. ONE switch a
-        night: the 12b has no proxy, so this check never runs on it. A 12b that does not load ends the night the old way (abort, restore, night-lost alarm)."""
+        covers it, as it does for the digest and dreaming), each with the reason. ONE switch a night: the 12b has no proxy, so this check never runs on it. A 12b that does not load ends the night the old way (abort, restore, night-lost alarm)."""
         failed, names = self.profile_name, [j.name for j in rest]
         why = f"the {failed} model stopped answering /health before job {names[0]}"
         self.event(f"NIGHT MODEL DOWN: {why}")
@@ -2994,7 +2993,11 @@ class NightWindow(bk.Window):
         if not self.may_fall_back() or left < LOAD_RETRY_MIN_LEFT_S:
             skip = "the 12b's own breaker is tripped" if not self.may_fall_back() else f"no time for the 12b ({left:.0f}s left, a load needs {LOAD_RETRY_MIN_LEFT_S:.0f}s)"
             self.rec["profile"]["model_down"] = f"{why}; the rest did NOT run: {skip}"
-            for n in names:
+            for job in rest:
+                if job.skip_reason:                        # not runnable tonight anyway: its own reason, as always
+                    self.exec_job(job, "12B", self.cfg.port, "", 1)
+                    continue
+                n = job.name
                 self.jobs.append({"name": n, "backend": "12B", "status": "model down", "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
                                   "mem_low_mib": None, "notes": [f"{why}; {skip}"], "best_effort": False})
                 self.event(f"job {n}: not run - {why}; {skip}")
