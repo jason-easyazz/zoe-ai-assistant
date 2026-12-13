@@ -513,7 +513,7 @@ async def test_remove_milk_behind_eight_ticked_milks_asks_and_writes_nothing_the
     con.execute("CREATE TABLE list_items (id TEXT, list_id TEXT, text TEXT, completed INTEGER, deleted INTEGER)")
     con.execute("INSERT INTO lists VALUES ('l1', 'family-admin', 'shopping', 'family', 0, '2026-01-01')")
     con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 1, 0)", [(f"t{n}", f"milk {n}") for n in range(8)])
-    con.execute("INSERT INTO list_items VALUES ('oat-old', 'l1', 'oat milk', 1, 0)")      # an old, already-ticked "oat milk" too
+    con.execute("INSERT INTO list_items VALUES ('a-old-oat', 'l1', 'oat milk', 1, 0)")      # an old, already-ticked "oat milk" that sorts FIRST in main's order
     con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 0, 0)", [("oat", "oat milk"), ("almond", "almond milk")])
     db = _FakeListDB([])
     real_execute = db.execute
@@ -547,4 +547,4 @@ async def test_remove_milk_behind_eight_ticked_milks_asks_and_writes_nothing_the
     done = await _execute_list_remove_direct(Intent("list_remove", {"item": "oat milk", "list_type": "shopping"}), "family-admin")
     assert not done.startswith("Which one")
     # the OPEN oat milk that was offered, never the older ticked row of the same name (which would leave it on the list)
-    assert len(_ticked(db)) == 1 and "oat" in _ticked(db)[0] and "oat-old" not in _ticked(db)[0] and "almond" not in _ticked(db)[0]
+    assert len(_ticked(db)) == 1 and "oat" in _ticked(db)[0] and "a-old-oat" not in _ticked(db)[0] and "almond" not in _ticked(db)[0]
