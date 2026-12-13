@@ -131,11 +131,11 @@ TABLES: tuple[Store, ...] = (
        entity="memory_forget_cascade._run"),
     _t("person_relationships", DERIVED, GAP, "Entity forget closes the edges (valid_to); delete_user does not.",
        entity="memory_forget_cascade._run"),
-    _t("event_attendees", WORDS, REACHED, "delete_user removes the attendees of every event of the member (calendar_forget.forget_user, owner "
-       "decision 2026-12-13: calendar-less local events included); the entity forget anonymises an attendee row naming the entity.",
+    _t("event_attendees", WORDS, REACHED, "delete_user removes the attendees of each event of the member it deletes (calendar_forget.forget_user; owner "
+       "rule 2026-12-13: an event shared with the household is kept, attendees included); the entity forget anonymises an attendee row naming the entity.",
        member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
-    _t("events", WORDS, REACHED, "delete_user removes every event of the member, with its attendees and alarms (calendar_forget.forget_user, "
-       "owner decision 2026-12-13: calendar-less local events included). The entity forget (cascade step calendar_events) redacts the name "
+    _t("events", WORDS, REACHED, "delete_user removes the member's events that are theirs alone, with their attendees and alarms (calendar_forget.forget_user, "
+       "owner rule 2026-12-13: a calendar-less local event shared with the household is kept). The entity forget (cascade step calendar_events) redacts the name "
        "in place from every text column of the member's own events (title, location, description, url, conference_url, metadata string "
        "values), soft-deleted and synced copies included; the appointment stays. Not words: provider ids (external_uid / external_id / "
        "etag) are kept as-is. Known limit: a provider re-sync of a changed synced event can bring the provider's own text back.",

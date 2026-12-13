@@ -2,8 +2,10 @@
 
 ``MemoryService.delete_user`` calls ``forget_user``. It hard-deletes, under the member's erase gate:
   * every calendar the member owns (``calendars``: the name, description, sync cursor and account reference),
-  * EVERY event of the member (``events.user_id``): in their calendars, synced, and their calendar-less local events (added by
-    voice, the panel or the screen; owner decision 2026-12-13: a forgotten member's own events go, household-visible or not),
+  * the member's events (``events.user_id``) that are theirs ALONE: those in their calendars, the synced ones, and their
+    calendar-less local events (added by voice, the panel or the screen) that are not shared with the household. A calendar-less
+    local event the member shared with the household (``visibility`` family) is KEPT: owner rule 2026-12-13, what a member
+    made is tagged theirs and goes with them, unless it was shared or made for someone else, when it is no longer just theirs,
   * the attendees and alarms of those events.
 
 ANOTHER member's event that sits in a calendar the forgotten member owns is never deleted: it is DETACHED (``calendar_id`` set to
@@ -29,12 +31,12 @@ from connected_accounts import _no_store
 logger = logging.getLogger(__name__)
 
 # the forgotten member's OWN rows only: an event is erased because it is THEIRS, never because of whose calendar it sits in
-_EVENTS = "SELECT id FROM events WHERE user_id = ?"
+_EVENTS = ("SELECT id FROM events WHERE user_id = ? AND (calendar_id IN (SELECT id FROM calendars WHERE user_id = ?) "
+           "OR external_uid IS NOT NULL OR source <> 'local' OR COALESCE(visibility, 'family') <> 'family')")
 #: the event columns that hold words (``metadata`` is JSON: its string values are redacted, its keys and shape kept)
 _TEXT_COLUMNS = ("title", "location", "description", "url", "conference_url")
 _UNTITLED = "Event"
-_UNSERIES = ("UPDATE events SET series_id = NULL WHERE user_id <> ? "
-             "AND series_id IN (SELECT id FROM events WHERE user_id = ?)")
+_UNSERIES = f"UPDATE events SET series_id = NULL WHERE series_id IN ({_EVENTS}) AND id NOT IN ({_EVENTS})"
 _DETACH = ("UPDATE events SET calendar_id = NULL WHERE user_id <> ? "
            "AND calendar_id IN (SELECT id FROM calendars WHERE user_id = ?)")
 
@@ -51,13 +53,13 @@ async def forget_user(user_id: str) -> int:
             async with get_compat_db() as db:
                 async with db.transaction():
                     # ``events.series_id`` references ``events(id) ON DELETE CASCADE`` and nothing makes a series' parent and
-                    # children share an owner: another member's occurrence of MY series is cut loose first, so deleting my
-                    # parent row can never cascade onto their event.
-                    await db.execute(_UNSERIES, (uid, uid))
+                    # children share an owner or a visibility: every occurrence that is KEPT (another member's, or a shared
+                    # one of mine) is cut loose first, so deleting a parent row can never cascade onto a kept event.
+                    await db.execute(_UNSERIES, (uid, uid, uid, uid))
                     for sql in (f"DELETE FROM event_alarms WHERE event_id IN ({_EVENTS})",
                                 f"DELETE FROM event_attendees WHERE event_id IN ({_EVENTS})",
                                 f"DELETE FROM events WHERE id IN ({_EVENTS})"):
-                        cur = await db.execute(sql, (uid,))
+                        cur = await db.execute(sql, (uid, uid))
                         n += int(getattr(cur, "rowcount", 0) or 0)
                     await db.execute(_DETACH, (uid, uid))          # someone else's event in my calendar: kept, detached
                     cur = await db.execute("DELETE FROM calendars WHERE user_id = ?", (uid,))
