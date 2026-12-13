@@ -1,4 +1,4 @@
-"""The night jobs' PRACTICE MODE (``night_dry_run``): the shared seam and dreaming (the digest and the clean read: test_night_dry_run_digest.py)
+"""The night jobs' PRACTICE MODE (``night_dry_run``): the shared seam, its doors and its lifetime (the jobs: test_night_dry_run_digest.py)
 write NOTHING and make the same model calls as a real run (reads are approximate: a read that follows a suppressed write is skipped).
 
 Proved structurally, not by trust: each job runs its REAL code against fakes where EVERY writer raises and records the attempt (the
@@ -314,146 +314,6 @@ def _run(coro_fn, world, *, dry: bool):
     return out, list(world.rec.writes), list(world.rec.model_calls)
 
 
-# ── dreaming ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-def _dream(dry):
-    return lambda: md.run_dreaming_cycle(UID, run_agent_sync_phase=True, dry_run=dry)
-
-
-def pin_day(monkeypatch, sunday: bool) -> None:
-    """The REAL weekly-night rule, on a pinned clock: noon UTC on Sunday 2026-12-13 or Wednesday 2026-12-16, household zone UTC."""
-    import datetime as dtm
-
-    real = dtm.datetime
-    instant = real(2026, 12, 13 if sunday else 16, 12, 0, tzinfo=dtm.timezone.utc)
-
-    class Clock(real):
-        @classmethod
-        def utcnow(cls):
-            return instant.replace(tzinfo=None)
-
-        @classmethod
-        def now(cls, tz=None):
-            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
-    monkeypatch.setenv("ZOE_TIMEZONE", "UTC")
-    monkeypatch.setattr(dtm, "datetime", Clock)
-
-
-@pytest.fixture(params=[False, True], ids=["weekday", "sunday"])
-def dreaming(world, monkeypatch, request):
-    pin_day(monkeypatch, request.param)
-    world.day = "sunday" if request.param else "weekday"
-    for i in range(5):                                 # one concept cluster: the weekly synthesis makes its model call and ingests
-        world.col.rows[f"garden-{i}"] = (f"User planted row {i} of beans.", {"user_id": UID, "status": "approved", "concept_tags": "garden"})
-    import agent_sync
-
-    async def none():
-        return []
-
-    async def no():
-        return False
-    for name in ("_collect_mcp_tools", "_collect_openclaw_skills", "_collect_ui_pages"):
-        monkeypatch.setattr(agent_sync, name, none)
-    monkeypatch.setattr(agent_sync, "_brain_registers_web_search", no)
-    monkeypatch.setattr(agent_sync, "_patch_hermes_soul", lambda *a, **k: (_ for _ in ()).throw(Wrote("file:soul")))
-    return world
-
-
-def test_dreaming_dry_run_writes_nothing_and_calls_the_model_as_a_real_run(dreaming):
-    real, real_writes, real_calls = _run(_dream(False), dreaming, dry=False)
-    with nd.scope():
-        dry, dry_writes, dry_calls = _run(_dream(True), dreaming, dry=True)
-        ledger = nd.summary()
-    assert real_writes, "control: the real run reaches a writer"
-    assert dry_writes == [], dry_writes
-    sunday = dreaming.day == "sunday"
-    assert dry_calls == real_calls and ("concept" in dry_calls) is sunday and ("synthesis" in dry_calls) is sunday
-    assert ("svc.ingest" in real_writes) is sunday, "control: on Sunday the real synthesis ingest succeeds"
-    assert sum(ledger.values()) >= 1, ledger
-
-
-def test_dreaming_negative_control_guards_and_doors_removed(dreaming, monkeypatch):
-    real_skip = nd.skip
-    monkeypatch.setattr(nd, "skip", lambda kind, n=1: False if kind.startswith("night_write.") else real_skip(kind, n))
-    monkeypatch.setattr(nd, "read_only_memory", lambda s: s)
-    monkeypatch.setattr(db_pool, "_dry_run_refuses", lambda _sql: False)          # and the database door (a weekday's writes are SQL)
-    monkeypatch.setattr(nd, "read_only_sql", lambda _name, fn: fn)
-    with nd.scope():
-        _out, writes, _calls = _run(_dream(True), dreaming, dry=True)
-    assert writes, "with the night-write guard and the doors gone, the dry run reaches a writer"
-
-
-@pytest.mark.parametrize("dry", [False, True], ids=["real", "practice"])
-def test_dreaming_runs_inside_its_own_night_cycle(world, monkeypatch, dry):
-    """``run_dreaming_cycle`` carries ``night_cycle``: its phases see the cycle start. Failing before (ec861bfbc): the decorator was on a day helper."""
-    import erase_watermark as ew
-
-    pin_day(monkeypatch, False)
-    seen = []
-
-    async def rem(_uid):
-        seen.append(ew._cycle.get())
-        return {}
-    monkeypatch.setattr(md, "_rem_reinforce_pass", rem)
-    with nd.scope(dry):
-        _run(lambda: md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=dry), world, dry=dry)
-    assert len(seen) == 1 and seen[0] is not None and ew._cycle.get() is None
-
-
-@pytest.mark.parametrize("dry", [False, True], ids=["real", "practice"])
-@pytest.mark.parametrize("sunday", [False, True], ids=["wednesday", "sunday"])
-def test_weekly_phases_run_only_on_the_weekly_night(world, monkeypatch, dry, sunday):
-    """The function's own day rule decides (no stand-in). Failing before (ec861bfbc): an unawaited coroutine was the day test, so they ran nightly."""
-    pin_day(monkeypatch, sunday)
-    calls = []
-
-    for name in ("deep_sleep", "synthesis"):
-        monkeypatch.setattr(md, f"_{name}_pass", lambda _uid, n=name: asyncio.sleep(0, calls.append(n) or {}))
-    with nd.scope(dry):
-        _run(lambda: md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=dry), world, dry=dry)
-    assert calls == (["deep_sleep", "synthesis"] if sunday else [])
-
-
-def test_a_tick_scheduled_inside_a_practice_cycle_never_writes(world, monkeypatch):
-    """A real memory search schedules a background access tick. Inside ``run_dreaming_cycle(dry_run=True)`` it is suppressed at its source,
-    and the scope waits for its own tasks: the store is untouched when the cycle returns AND after the loop has run every pending task.
-    Failing before (42701341): the scope ended first and the tick wrote once the guard was off."""
-    import threading
-
-    class TickSvc(FakeSvc):
-        _schedule_tick = memory_service.MemoryService._schedule_tick
-        _track_background_task = memory_service.MemoryService._track_background_task
-
-        def __init__(self, *a):
-            super().__init__(*a)
-            self._background_tasks, self._pending_lock, self._pending_ticks = set(), threading.Lock(), {}
-
-        async def search(self, text, user_id=None, limit=5, **_k):
-            self._schedule_tick(user_id, ["today-0"], name="memory_tick_access_search", query=text)
-            return []
-
-        async def tick_access(self, user_id, ids, query=None):
-            await asyncio.sleep(0.05)
-            self._col.update(ids=ids, metadatas=[{}])
-    monkeypatch.setattr(memory_service, "_service_singleton", TickSvc(world.rec, world.col))
-    pin_day(monkeypatch, False)
-
-    async def rem(uid):
-        await memory_service.get_memory_service().search("garden", user_id=uid)
-        return {}
-    monkeypatch.setattr(md, "_rem_reinforce_pass", rem)
-    world.rec.raising = False
-
-    async def go():
-        await md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=True)
-        at_return = list(world.rec.writes)
-        await asyncio.sleep(0.2)
-        return at_return
-    with armed():
-        at_return = asyncio.run(go())
-    assert at_return == [] and world.rec.writes == [] and not nd.active()
-
-
 # ── the doors on their own, and default = unchanged ────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("sql,write", [
@@ -541,18 +401,6 @@ def test_memory_and_palace_doors(world, monkeypatch, tmp_path):
         assert nd.summary() == {"memory.ingest": 1, "store.delete": 1, "store.update": 1, "store.upsert": 2}
 
 
-def test_reject_ledger_keeps_counts_in_memory(monkeypatch, tmp_path):
-    import memory_reject_ledger as rl
-
-    path = str(tmp_path / "ledger.json")
-    monkeypatch.setattr(rl, "_MEM", {"h": {"k": 1}})
-    with nd.scope():
-        rl._flush_locked(path, force=True)
-        assert not os.path.exists(path) and rl._MEM == {"h": {"k": 1}} and nd.summary() == {"file.reject_ledger": 1}
-    rl._flush_locked(path, force=True)
-    assert os.path.exists(path), "control: a real flush writes the file"
-
-
 def test_scope_is_reentrant_and_off_is_a_no_op():
     assert not nd.active()
     with nd.scope(False):
@@ -563,3 +411,138 @@ def test_scope_is_reentrant_and_off_is_a_no_op():
             nd.would("a")
         assert nd.active() and nd.summary() == {"a": 2}
     assert not nd.active() and not nd.skip("a")
+
+
+# ── the mode's lifetime: overlapping calls and late tasks (round 3) ───────────────────────────────────────────────────────
+
+def test_an_overlapping_practice_call_holds_the_mode_until_it_ends():
+    """Failing before (40b570970): a call entering while the mode was on took no hold, so the first call's exit turned it off under it."""
+    seen = []
+
+    async def call(start, length):
+        await asyncio.sleep(start)
+        async with nd.async_scope():
+            await asyncio.sleep(length)
+            seen.append(nd.active())
+
+    async def go():
+        await asyncio.gather(call(0, 0.05), call(0.01, 0.2))
+    asyncio.run(go())
+    assert seen == [True, True] and not nd.active()
+
+
+def test_a_task_started_by_a_late_task_still_runs_inside_the_mode():
+    """A task the practice run started starts another while the scope waits: the scope re-scans and waits for it too.
+    Failing before (40b570970): the scope snapshot its new tasks once, so the grandchild ran after the mode was off."""
+    seen = []
+
+    async def grandchild():
+        await asyncio.sleep(0.1)
+        seen.append(nd.active())
+
+    async def child():
+        await asyncio.sleep(0.02)
+        asyncio.get_running_loop().create_task(grandchild())
+
+    async def go():
+        async with nd.async_scope():
+            asyncio.get_running_loop().create_task(child())
+        seen.append(("after", nd.active()))
+    asyncio.run(go())
+    assert seen == [True, ("after", False)]
+
+
+def test_a_late_task_past_the_wait_keeps_the_mode_on_until_it_ends(monkeypatch):
+    monkeypatch.setattr(nd, "LATE_TASK_WAIT_S", 0.01)
+    seen = []
+
+    async def slow():
+        await asyncio.sleep(0.1)
+        seen.append(nd.active())
+
+    async def go():
+        async with nd.async_scope():
+            asyncio.get_running_loop().create_task(slow())
+        seen.append(("returned", nd.active()))
+        await asyncio.sleep(0.2)
+    asyncio.run(go())
+    assert seen == [("returned", True), True] and not nd.active()
+
+
+def test_an_access_tick_is_suppressed_at_its_source():
+    """``MemoryService._schedule_tick`` (the real code) starts no task in a practice run and counts the tick."""
+    import threading
+
+    svc = types.SimpleNamespace(_background_tasks=set(), _pending_lock=threading.Lock(), _pending_ticks={})
+    svc._track_background_task = lambda coro, name: (coro.close(), started.append(name))
+    svc._tick_access = svc.tick_access = lambda *a, **k: asyncio.sleep(0)
+    started = []
+    with nd.scope():
+        memory_service.MemoryService._schedule_tick(svc, UID, ["row-1"], name="memory_tick_access_search", query="garden")
+        assert started == [] and nd.summary() == {"memory.tick_access": 1}
+    memory_service.MemoryService._schedule_tick(svc, UID, ["row-1"], name="memory_tick_access_search", query="garden")
+    assert started == ["memory_tick_access_search"], "control: a real read ticks"
+
+
+# ── a cold practice run opens no store for writing (round 3) ───────────────────────────────────────────────────────────
+
+def _fake_chroma(monkeypatch, opened, fail=False):
+    """A stand-in for chromadb 1.5.9's opener: like the real one it creates the directory and the SQLite file it opens."""
+    fake = types.ModuleType("chromadb")
+    fake.__version__ = "1.5.9"
+    fake.Settings = lambda **k: types.SimpleNamespace(**k)
+
+    def persistent_client(path, settings=None):
+        opened.append(getattr(settings, "migrations", "apply"))
+        if fail:
+            raise ValueError("UnappliedMigrationsFound")
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "chroma.sqlite3"), "ab"):
+            pass
+        return types.SimpleNamespace(get_collection=lambda *a, **k: FakeCol(Recorder()), list_collections=lambda: [])
+    fake.PersistentClient = persistent_client
+    monkeypatch.setitem(sys.modules, "chromadb", fake)
+    monkeypatch.setattr(memory_service, "_AUDIT_CLIENTS", {})
+    monkeypatch.setattr(memory_service, "_check_palace_format", lambda *a: None)
+
+
+def test_a_practice_run_on_a_missing_store_reads_it_empty_and_creates_nothing(monkeypatch, tmp_path):
+    """Failing before (40b570970): the practice run opened chromadb's client cold, which creates the directory and the SQLite file."""
+    opened, palace = [], tmp_path / "palace"
+    _fake_chroma(monkeypatch, opened)
+    with nd.scope():
+        client = memory_service._palace_client(str(palace))
+        assert client.list_collections() == [] and client.get_or_create_collection("mempalace_drawers").get()["ids"] == []
+    assert opened == [] and not palace.exists() and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("needs_migration", [False, True])
+def test_a_practice_run_opens_an_existing_store_without_migrating_it(monkeypatch, tmp_path, needs_migration):
+    """chromadb opens with migrations "apply" by default; a practice run asks for "validate", so an up-to-date store is opened unchanged and
+    one that needs a migration is refused, never migrated."""
+    opened, palace = [], tmp_path / "palace"
+    palace.mkdir()
+    (palace / "chroma.sqlite3").write_bytes(b"store")
+    _fake_chroma(monkeypatch, opened, fail=needs_migration)
+    with nd.scope():
+        if needs_migration:
+            with pytest.raises(nd.StoreNeedsMigration):
+                memory_service._palace_client(str(palace))
+        else:
+            memory_service._palace_client(str(palace))
+    assert opened == ["validate"] and (palace / "chroma.sqlite3").read_bytes() == b"store"
+
+
+def test_a_real_up_to_date_store_is_unchanged_by_a_practice_open(monkeypatch, tmp_path):
+    """The real chromadb (skipped where it is not installed): a store made outside practice mode, reopened cold inside it, keeps every file
+    byte for byte."""
+    chromadb = pytest.importorskip("chromadb")
+    palace = tmp_path / "palace"
+    chromadb.PersistentClient(path=str(palace)).get_or_create_collection("c")
+    snap = {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()}
+    monkeypatch.setattr(memory_service, "_AUDIT_CLIENTS", {})
+    from chromadb.api.shared_system_client import SharedSystemClient
+    SharedSystemClient.clear_system_cache()
+    with nd.scope():
+        memory_service._palace_client(str(palace)).get_collection("c").count()
+    assert {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()} == snap

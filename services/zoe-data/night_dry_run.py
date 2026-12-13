@@ -23,8 +23,8 @@ The state is PROCESS-wide, not a context variable: the memory store runs its cal
 ticks, and neither inherits a context. A CLI calls ``enable()`` once, BEFORE it opens the database pool, and never turns it off (a
 background write scheduled during the run cannot land after it). An entry function's ``dry_run=True`` uses ``async_scope()``: the
 memory store's deferred access ticks are suppressed at their source (counted as ``memory.tick_access``), and before the scope ends it
-waits for every task started inside it; a task still running after ``LATE_TASK_WAIT_S`` keeps the mode ON until it finishes, so nothing
-started in a practice run ever runs outside it. Tests use ``scope()`` (each test's own event loop ends inside it).
+waits until no task started inside it is running (re-scanning, so a task's own children count); past ``LATE_TASK_WAIT_S`` a watcher
+keeps the mode ON until they end, so nothing started in a practice run ever runs outside it. Overlapping practice calls each hold it. Tests use ``scope()`` (each test's own event loop ends inside it).
 
 ``summary()`` is counts by kind only: ``memory.ingest``, ``db.update.omi_segments``, ``store.upsert``, ``file.reject_ledger`` ...
 Never a fact, a name or a turn (the logs are privacy-swept).
@@ -41,7 +41,7 @@ from typing import Any, Callable, Iterator
 
 _ACTIVE = False
 _ENABLED = False                              # enable(): on for the rest of the process
-_LATE: "set[asyncio.Task]" = set()           # tasks started in an async_scope that outlived its wait: the mode stays on until they end
+_HOLDS = 0                                    # open scopes (overlapping practice calls each hold one) and late-task watchers
 LATE_TASK_WAIT_S = 60.0
 _LEDGER: "Counter[str]" = Counter()
 _LOCK = threading.Lock()
@@ -58,58 +58,76 @@ def enable() -> None:
     _ACTIVE = _ENABLED = True
 
 
-def _off() -> None:
-    """End a scope: the mode stays on while the process is enabled or a late task from a practice run is still running."""
-    global _ACTIVE
-    _ACTIVE = _ENABLED or bool(_LATE)
+def _hold() -> bool:
+    """Take one hold on the mode; True when it was off (the caller starts a fresh ledger)."""
+    global _ACTIVE, _HOLDS
+    fresh = not _ACTIVE
+    if fresh:
+        with _LOCK:
+            _LEDGER.clear()
+    _HOLDS += 1
+    _ACTIVE = True
+    return fresh
 
 
-def _late_done(task: "asyncio.Task") -> None:
-    _LATE.discard(task)
-    _off()
+def _release() -> None:
+    """Drop one hold: the mode stays on while the process is enabled or any scope or late-task watcher still holds it."""
+    global _ACTIVE, _HOLDS
+    _HOLDS = max(0, _HOLDS - 1)
+    _ACTIVE = _ENABLED or _HOLDS > 0
 
 
 @contextlib.contextmanager
 def scope(on: bool = True) -> Iterator[None]:
-    """The mode for a block (tests, the lab, an entry function's ``dry_run=True``). ``on=False`` is a no-op. Re-entrant: an inner
-    scope inside an active one changes nothing and keeps the ledger. An outer scope starts a fresh ledger and restores the
-    previous state on exit."""
-    global _ACTIVE
-    if not on or _ACTIVE:
+    """The mode for a block (tests, the lab). ``on=False`` is a no-op. Re-entrant and overlap-safe: every scope holds the mode until
+    it exits; the scope that turned it on starts a fresh ledger."""
+    if not on:
         yield
         return
-    with _LOCK:
-        _LEDGER.clear()
-    _ACTIVE = True
+    _hold()
     try:
         yield
     finally:
-        _off()
+        _release()
+
+
+async def _drain(before: "set[asyncio.Task]", deadline: "float | None") -> bool:
+    """Wait until no task started since ``before`` is still running, re-scanning after every wait (a task may start another one while
+    it is awaited). True when none is left; False at ``deadline``."""
+    loop = asyncio.get_running_loop()
+    while True:
+        new = {t for t in asyncio.all_tasks() - before if t is not asyncio.current_task() and not t.done()}
+        if not new:
+            return True
+        left = None if deadline is None else deadline - loop.time()
+        if left is not None and left <= 0:
+            return False
+        await asyncio.wait(new, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+
+
+async def _watch_late(before: "set[asyncio.Task]") -> None:
+    try:
+        await _drain(before, None)
+    finally:
+        _release()
 
 
 @contextlib.asynccontextmanager
 async def async_scope(on: bool = True) -> "Any":
-    """``scope()`` for an entry function: before the mode ends, every task started inside it is awaited (bounded); one still running
-    keeps the mode ON until it ends. Nothing a practice run started can write after it returns."""
-    global _ACTIVE
-    if not on or _ACTIVE:
+    """``scope()`` for an entry function: before its hold ends, ``_drain`` (bounded); past the bound a watcher holds the mode until the
+    tasks end. Nothing a practice run started writes after it returns; an overlapping call holds the mode on its own."""
+    if not on:
         yield
         return
     before = asyncio.all_tasks()
-    with _LOCK:
-        _LEDGER.clear()
-    _ACTIVE = True
+    _hold()
     try:
         yield
     finally:
-        new = {t for t in asyncio.all_tasks() - before if t is not asyncio.current_task() and not t.done()}
-        if new:
-            await asyncio.wait(new, timeout=LATE_TASK_WAIT_S)
-        for t in new:
-            if not t.done():
-                _LATE.add(t)
-                t.add_done_callback(_late_done)
-        _off()
+        if await _drain(before, asyncio.get_running_loop().time() + LATE_TASK_WAIT_S):
+            _release()
+        else:
+            asyncio.create_task(_watch_late(before | {asyncio.current_task()}), name="night_dry_run_late_watch")   # the hold moves to it
 
 
 def would(kind: str, n: int = 1) -> None:
@@ -262,6 +280,24 @@ class ReadOnlyClient:
                 would("store.create_collection")              # absent: the real run would have created it
                 return _EmptyCollection()
         return open_read_only
+
+
+class _NoStore:
+    """A practice run's view of a palace that does not exist yet: no collection, and nothing is created on disk."""
+
+    def get_collection(self, *_a: Any, **_k: Any) -> Any:
+        raise LookupError("no store")
+
+    def list_collections(self) -> list:
+        return []
+
+
+def empty_client() -> Any:
+    return ReadOnlyClient(_NoStore())
+
+
+class StoreNeedsMigration(RuntimeError):
+    """The palace on disk needs a chromadb migration: a practice run never migrates (that is a write), so it refuses."""
 
 
 def read_only_collection(col: Any) -> Any:

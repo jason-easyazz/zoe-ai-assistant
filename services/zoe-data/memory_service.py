@@ -143,9 +143,21 @@ def _palace_client(data_dir: str) -> Any:
                     # keep hnswlib's index-file writes free of the remains of freed text. See memory_residue.
                     import memory_residue
                     memory_residue.enable_heap_scrub()
+                import night_dry_run
+                practice = night_dry_run.active()
+                if practice and not os.path.isfile(os.path.join(key, "chroma.sqlite3")):
+                    return night_dry_run.empty_client()   # a practice run on a store that does not exist yet: empty, nothing created
                 import chromadb
                 _check_palace_format(key, getattr(chromadb, "__version__", "0"))
-                client = chromadb.PersistentClient(path=key)
+                if practice:
+                    # chromadb 1.5.9 opens with migrations "apply" (rust/sqlite/src/config.rs): an out-of-date store would be migrated,
+                    # a write. "validate" opens an up-to-date store without changing it and refuses one that needs a migration.
+                    try:
+                        client = chromadb.PersistentClient(path=key, settings=chromadb.Settings(migrations="validate"))
+                    except Exception as exc:  # noqa: BLE001 - the type only
+                        raise night_dry_run.StoreNeedsMigration(f"cannot practise on a store that needs migration ({type(exc).__name__})") from None
+                else:
+                    client = chromadb.PersistentClient(path=key)
                 _AUDIT_CLIENTS[key] = client
     import night_dry_run
     # a night job's practice run: every collection this client hands out refuses writes (counted), whoever asks for it
