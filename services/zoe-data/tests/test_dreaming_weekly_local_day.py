@@ -1,7 +1,7 @@
-"""The dreaming cycle's weekly phase keys off the household's LOCAL weekday, not the UTC one.
+"""The dreaming cycle's weekly phase runs on the night that STARTS on the household's local Sunday evening (the small hours of local Monday).
 
-The night window starts in the small hours local time, when the UTC date is still the day before, so a UTC weekday test ran the
-weekly pass on the wrong local day. A fixed clock is pinned on both sides of the UTC/local day boundary (synthetic zone UTC+8).
+It used to test the UTC weekday, which gave that night only by the accident of an eastern zone. A fixed clock is pinned on both sides of the UTC/local day
+boundary in two synthetic zones: one east of UTC (where the old code happened to agree) and one west (where it was plainly wrong).
 """
 from __future__ import annotations
 
@@ -35,8 +35,8 @@ def _pin_clock(monkeypatch, utc_instant: dt.datetime) -> None:
     monkeypatch.setattr(time_utils, "datetime", _Fixed)   # time_utils bound the class at import
 
 
-def _run_cycle(monkeypatch, utc_instant: dt.datetime) -> dict:
-    monkeypatch.setenv("ZOE_TIMEZONE", "Etc/GMT-8")       # UTC+8, no DST
+def _run_cycle(monkeypatch, utc_instant: dt.datetime, zone: str) -> dict:
+    monkeypatch.setenv("ZOE_TIMEZONE", zone)
     calls: list[str] = []
 
     async def nop(*a, **k):
@@ -74,15 +74,17 @@ def _run_cycle(monkeypatch, utc_instant: dt.datetime) -> dict:
 
 
 UTC = dt.timezone.utc
+WEEKLY = ["deep_sleep", "synthesis", "portrait"]
+EAST, WEST = "Etc/GMT-8", "Etc/GMT+8"      # UTC+8 and UTC-8, no DST
 
 
-def test_local_sunday_runs_the_weekly_phase_even_when_utc_is_still_saturday(monkeypatch):
-    # Sat 18:30 UTC == Sun 02:30 local (UTC+8): local Sunday, UTC Saturday.
-    out = _run_cycle(monkeypatch, dt.datetime(2026, 12, 12, 18, 30, tzinfo=UTC))
-    assert out["weekly"] == ["deep_sleep", "synthesis", "portrait"]
-
-
-def test_local_monday_skips_the_weekly_phase_even_when_utc_is_still_sunday(monkeypatch):
-    # Sun 17:00 UTC == Mon 01:00 local (UTC+8): local Monday, UTC Sunday.
-    out = _run_cycle(monkeypatch, dt.datetime(2026, 12, 13, 17, 0, tzinfo=UTC))
-    assert out["weekly"] == []
+@pytest.mark.parametrize("zone,instant,expected", [
+    # east: Sun 18:30 UTC is Mon 02:30 local (the night that began Sunday evening); Sat 18:30 UTC is Sun 02:30 local (Saturday night)
+    (EAST, dt.datetime(2026, 12, 13, 18, 30, tzinfo=UTC), WEEKLY),
+    (EAST, dt.datetime(2026, 12, 12, 18, 30, tzinfo=UTC), []),
+    # west: Mon 10:30 UTC is Mon 02:30 local (Sunday night, UTC already Monday); Sun 10:30 UTC is Sun 02:30 local (Saturday night, UTC already Sunday)
+    (WEST, dt.datetime(2026, 12, 14, 10, 30, tzinfo=UTC), WEEKLY),
+    (WEST, dt.datetime(2026, 12, 13, 10, 30, tzinfo=UTC), []),
+])
+def test_weekly_phase_follows_the_local_sunday_night(monkeypatch, zone, instant, expected):
+    assert _run_cycle(monkeypatch, instant, zone)["weekly"] == expected
