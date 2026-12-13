@@ -507,7 +507,7 @@ RED = {
     "a hand-built httpx.Timeout": F + "    t = httpx.Timeout(_llm_timeout(9.0), connect=8.0)\n",
     # a timeout unpacked from a tuple: this branch referenced a PAIR_CALL constant the factory refactor removed, so it raised NameError instead of saying red
     # (control run 2026-12-13: with the old branch restored, this case errors with NameError: name 'PAIR_CALL' is not defined)
-    "a timeout unpacked from a tuple": F + "    t, h = digest_pack.scaled_timeout(45.0), {}\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        pass\n",
+    "a timeout unpacked from a tuple": F + "    t, h = digest_pack.night_timeout(45.0)\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        pass\n",
     "two spreads": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0)), **x) as c:\n        pass\n",
     # Controls run 2026-12-13: with the old final-name match restored, the six (i) look-alikes below (all but "timeout_for on a module", which the
     # old rule already caught) and GOOD[5] fail; with requests allowed a ** spread again, the two (ii) entries fail.
