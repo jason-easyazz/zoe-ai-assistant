@@ -41,6 +41,7 @@ from typing import Any, Callable, Iterator
 
 _ACTIVE = False
 _ENABLED = False                              # enable(): on for the rest of the process
+_SHADOW: "dict[str, list]" = {}             # user -> the rows this practice run's refused ingests would have stored (in memory only)
 _HOLDS = 0                                    # open scopes (overlapping practice calls each hold one) and late-task watchers
 LATE_TASK_WAIT_S = 60.0
 _LEDGER: "Counter[str]" = Counter()
@@ -65,6 +66,7 @@ def _hold() -> bool:
     if fresh:
         with _LOCK:
             _LEDGER.clear()
+            _SHADOW.clear()
     _HOLDS += 1
     _ACTIVE = True
     return fresh
@@ -332,6 +334,34 @@ def _refused(kind: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
+def _shadow_ingest(text: Any = None, *_a: Any, user_id: Any = None, **k: Any) -> None:
+    """Keep the row a refused ingest would have stored, IN MEMORY, so a later prompt in the same practice run (the Sunday portrait reads
+    that night's synthesis insights) is the one a real run builds. Approximate: the real ingest's own gates (a duplicate, the scrub) are
+    not re-run."""
+    import datetime
+    from memory_service import MemoryRef
+
+    if not text or not user_id or str(k.get("status") or "approved") != "approved":
+        return
+    md = {"user_id": str(user_id), "status": "approved", "source": k.get("source") or "", "memory_type": k.get("memory_type") or "",
+          "confidence": k.get("confidence", 0.7), "access_count": 0,
+          "added_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    with _LOCK:
+        rows = _SHADOW.setdefault(str(user_id), [])
+        rows.append(MemoryRef(f"dry-run-{len(rows)}", str(text), md))
+
+
+def _with_shadow(load: Callable[..., Any]) -> Callable[..., Any]:
+    async def call(user_id: str, *a: Any, limit: int = 20, **k: Any) -> Any:
+        rows = await load(user_id, *a, limit=limit, **k)
+        extra = list(_SHADOW.get(str(user_id), ()))
+        if not extra:
+            return rows
+        from memory_service import rank_for_prompt
+        return rank_for_prompt(list(rows) + extra, limit)
+    return call
+
+
 class ReadOnlyMemory:
     """The memory service as a practice run sees it: reads are the real ones, writes are counted and answer None."""
 
@@ -346,6 +376,13 @@ class ReadOnlyMemory:
             return attr
         if name in ("_collection", "_audit_collection"):
             return lambda *a, **k: read_only_collection(attr(*a, **k))
+        if name == "ingest":
+            async def ingest(*a: Any, **k: Any) -> None:
+                would("memory.ingest")
+                _shadow_ingest(*a, **k)
+            return ingest
+        if name == "load_for_prompt":
+            return _with_shadow(attr)
         if (name not in MEMORY_READS) if not name.startswith("_") else bool(_PRIVATE_WRITE.search(name)):
             return _refused(f"memory.{name}", attr)
         return attr

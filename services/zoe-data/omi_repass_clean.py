@@ -313,7 +313,7 @@ async def run(*, llm: Optional[Callable[[str], Any]], budget_s: float = 0.0, now
     ``dry_run``: a practice run (``night_dry_run``): the same model calls, guard and forget-ledger redaction (reads approximate), and NO ``UPDATE``; ``would_write`` counts
     the rows it would have updated. Default False = unchanged."""
     import night_dry_run
-    if dry_run and not night_dry_run.active():
+    if dry_run:                                         # an overlapping practice call holds the mode too
         async with night_dry_run.async_scope():         # waits for every task it started: nothing writes after the practice run returns
             return await run(llm=llm, budget_s=budget_s, now=now, limit=limit, db_factory=db_factory)
     import omi_recordings as omi

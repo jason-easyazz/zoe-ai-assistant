@@ -636,11 +636,23 @@ Switch (in `services/zoe-data/.env`, read by the unit at the next start): `ZOE_N
 
 Not yet: the jobs' own WALL timeouts (`job_timeout_s`) do not know the thinking room, and the dreaming practice run (section 25) has not yet run on the 26B. Unverified on the box: no 26B night has run through this code.
 
-## 25. Practice runs: the shared no-write seam (2026-12-11; fixed 2026-12-13)
+## 25. Practice runs: the no-write seam, dreaming, the digest and the clean read (2026-12-11; fixed 2026-12-13)
 
-A night job could not be rehearsed in daylight without a non-writing mode. The seam is `services/zoe-data/night_dry_run.py` (contract: `services/zoe-data/AGENTS.md`, "Night jobs' practice mode"); the jobs that use it (dreaming, the digest, the clean read, their CLIs) follow in the next PR. What the seam itself guarantees: **no write**. What the jobs add on top: the same model calls as a real run, and APPROXIMATE reads (a read that only follows a suppressed write is skipped with it); the purpose is model-call timing, not read parity.
+A night job could not be rehearsed in daylight without a non-writing mode. The seam is `services/zoe-data/night_dry_run.py` (contract: `services/zoe-data/AGENTS.md`, "Night jobs' practice mode"); What the seam itself guarantees: **no write**. What the jobs add on top: the same model calls as a real run, and APPROXIMATE reads (a read that only follows a suppressed write is skipped with it); the purpose is model-call timing, not read parity.
 
-**Two layers**, so a write nobody guarded is still refused: a job's own write sites ask `skip(kind)` (every `erase_watermark.guarded_write`, the store's access ticks, suppressed where they are scheduled), and the storage doors (`db_pool`'s connection wrapper and, for a process that enables the mode before its pool opens, a READ-ONLY pool at the server; the memory-service proxy; the Chroma client). Each refusal is counted by kind, never text.
+**The jobs.** The CLIs take `--dry-run` (`scripts/maintenance/zoe-nightly-dreaming.py`, `scripts/night/jobs/night_digest.py`, `scripts/maintenance/zoe-omi-cleanread.py`; each enables the mode before its pool opens); the entry functions take `dry_run=True` (`memory_digest.run_dreaming_cycle` / `run_memory_digest`, `omi_repass_clean.run`, each in `async_scope()` inside its own `night_cycle`).
+
+| Job | What a practice run does not write (counted by kind instead) |
+|---|---|
+| dreaming | every night write through `erase_watermark.guarded_write` (`night_write.<phase>`), the memory service's writes (`memory.*`), the access ticks, any Chroma or SQL write that reaches the doors, agent sync's files, the memory-quality jsonl, the compaction POST (counted only when a real run would send it: the trigger still reads the index health and decides; `--skip-compaction` / `--only-compaction` keep their meaning) |
+| digest | memory rows, supersedes, the exact-words backfill, the transcript forget sweep and cascade retry, the reject ledger file, the run record (a pure summary is computed instead). The evolution NOTICE and MEASURE phases are SKIPPED, each counted (`digest.evolution_notice`, `digest.evolution_measure`): they make no model call, and their work is proposal rows, the misses file and (NOTICE) the Multica board, which no door covers |
+| clean read | the `UPDATE omi_segments` (`db.update.omi_segments`) |
+
+**Same prompts.** A refused ingest keeps the row it would have stored IN MEMORY for the rest of the practice run, and `load_for_prompt` ranks it with the stored rows exactly as the store would (`memory_service.rank_for_prompt`): the Sunday portrait reads that night's synthesis insight in both runs, including when the insight is what lets the portrait run at all. Approximate where the real ingest would refuse the row itself (a duplicate, the scrub).
+
+**A practice CLI's stdout is exactly ONE counts-only line**, `NIGHT_DRY_RUN job=<dreaming|digest|cleanread> would_write=N kinds=k:n,...`; everything else (headings, progress, the `NIGHT_JOB` line, the counts loggers, errors) goes to stderr at one choke point in its `main`, and dreaming prints no result row at all. The verdict is the exit code. The lab rehearsal tool runs the three jobs with `--dry-run`, reads the counts from stdout and the verdict from the exit code, keeps the night gate, and passes the timeout scale and (26b) the proxy URL as the window does (section 23).
+
+**Two layers**, so a write nobody guarded is still refused: a job's own write sites ask `skip(kind)` (every `erase_watermark.guarded_write`, agent sync's files, the reject-ledger file, the store's access ticks, suppressed where they are scheduled), and the storage doors (`db_pool`'s connection wrapper and, for a process that enables the mode before its pool opens, a READ-ONLY pool at the server; the memory-service proxy; the Chroma client). Each refusal is counted by kind, never text.
 
 **Opening the store.** A practice run never creates or migrates the palace: a palace with no `chroma.sqlite3` reads as an empty store and nothing is created; an existing one is opened with chromadb's `migrations="validate"` (chromadb 1.5.9 opens with `apply` by default, `rust/sqlite/src/config.rs`), so an up-to-date store is opened unchanged and one that needs a migration is refused (`StoreNeedsMigration`).
 

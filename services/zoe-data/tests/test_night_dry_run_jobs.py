@@ -1,11 +1,12 @@
-"""The practice runs' CLIs (dreaming, the digest, the clean read) and the digest's and clean read's entry functions (``night_dry_run``;
-the seam and the dreaming cycle: test_night_dry_run.py, whose fakes these reuse): NO write, the same model calls, and in a practice run
-each CLI's stdout is exactly its one counts line. Invented placeholder text only."""
+"""The jobs' PRACTICE runs (``night_dry_run``; the seam: test_night_dry_run.py, whose fakes these reuse): dreaming, the digest and the
+clean read, their entry functions and their CLIs. NO write, the same model prompts as a real run, and in a practice run each CLI's
+stdout is exactly its one counts line. Invented placeholder text only."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import importlib.util
+import os
 import sys
 import types
 from pathlib import Path
@@ -14,10 +15,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_night_dry_run as T  # noqa: E402
-from test_night_dry_run import Wrote, _run, armed, world  # noqa: E402,F401 - ``world``: the shared fixture
+from test_night_dry_run import FakeSvc, Wrote, _run, armed, world  # noqa: E402,F401 - ``world``: the shared fixture
 
 import db_pool  # noqa: E402
 import memory_digest as md  # noqa: E402
+import memory_service  # noqa: E402
 import night_dry_run as nd  # noqa: E402
 
 pytestmark = pytest.mark.ci_safe
@@ -152,6 +154,211 @@ def test_clean_read_negative_controls(world, monkeypatch):
     monkeypatch.setattr(db_pool, "_dry_run_refuses", lambda _sql: False)
     with nd.scope(), pytest.raises(Wrote):
         _clean_read(world, monkeypatch, True)
+
+
+# ── dreaming ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _dream(dry):
+    return lambda: md.run_dreaming_cycle(UID, run_agent_sync_phase=True, dry_run=dry)
+
+
+def pin_day(monkeypatch, sunday: bool) -> None:
+    """The REAL weekly-night rule, on a pinned clock: noon UTC on Sunday 2026-12-13 or Wednesday 2026-12-16, household zone UTC."""
+    import datetime as dtm
+
+    real = dtm.datetime
+    instant = real(2026, 12, 13 if sunday else 16, 12, 0, tzinfo=dtm.timezone.utc)
+
+    class Clock(real):
+        @classmethod
+        def utcnow(cls):
+            return instant.replace(tzinfo=None)
+
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+    monkeypatch.setenv("ZOE_TIMEZONE", "UTC")
+    monkeypatch.setattr(dtm, "datetime", Clock)
+
+
+@pytest.fixture(params=[False, True], ids=["weekday", "sunday"])
+def dreaming(world, monkeypatch, request):
+    pin_day(monkeypatch, request.param)
+    world.day = "sunday" if request.param else "weekday"
+    for i in range(5):                                 # one concept cluster: the weekly synthesis makes its model call and ingests
+        world.col.rows[f"garden-{i}"] = (f"User planted row {i} of beans.", {"user_id": UID, "status": "approved", "concept_tags": "garden"})
+    _portrait_world(world, monkeypatch)
+    import agent_sync
+
+    async def none():
+        return []
+
+    async def no():
+        return False
+    for name in ("_collect_mcp_tools", "_collect_openclaw_skills", "_collect_ui_pages"):
+        monkeypatch.setattr(agent_sync, name, none)
+    monkeypatch.setattr(agent_sync, "_brain_registers_web_search", no)
+    monkeypatch.setattr(agent_sync, "_patch_hermes_soul", lambda *a, **k: (_ for _ in ()).throw(Wrote("file:soul")))
+    return world
+
+
+def _portrait_world(world, monkeypatch):
+    """The fake store serves ``load_for_prompt`` from its rows (ranked as the real one ranks them), a real ingest stores its row, and every
+    model prompt is recorded as TEXT (``world.prompts``), so a portrait built from that night's synthesis insight can be compared."""
+    world.prompts = []
+    inner = md.httpx.AsyncClient
+
+    class Recording(inner):
+        async def post(self, url, json=None, **k):
+            if isinstance(json, dict) and json.get("messages"):
+                world.prompts.append("\n".join(str(m.get("content", "")) for m in json["messages"]))
+            return await super().post(url, json=json, **k)
+    import httpx
+    for mod in (md.httpx, httpx):
+        monkeypatch.setattr(mod, "AsyncClient", Recording)
+
+    async def load_for_prompt(user_id, limit=20, **_k):
+        rows = [memory_service.MemoryRef(i, t, dict(m)) for i, (t, m) in world.col.rows.items() if m.get("user_id") == user_id]
+        return memory_service.rank_for_prompt(rows, limit)
+
+    async def ingest(text, user_id=None, **k):
+        world.rec.hit("svc.ingest")
+        rid = f"new-{len(world.col.rows)}"
+        world.col.rows[rid] = (text, {"user_id": user_id, "status": "approved", "source": k.get("source") or "",
+                                      "memory_type": k.get("memory_type") or "", "confidence": k.get("confidence", 0.7)})
+        return T.Ref(rid, text)
+    world.svc.load_for_prompt, world.svc.ingest = load_for_prompt, ingest
+    import user_portrait
+    # the portrait's minimum is one above the stored rows: only the night's synthesis insight lets it run (the threshold case)
+    monkeypatch.setattr(user_portrait, "_MIN_MEMORIES_FOR_PORTRAIT", sum(1 for _t, m in world.col.rows.values() if m.get("user_id") == UID) + 1)
+
+
+def test_dreaming_dry_run_writes_nothing_and_makes_the_same_prompts_as_a_real_run(dreaming):
+    """Every model prompt, as text, is the same in a practice run as in a real one, the Sunday portrait included (it reads that night's
+    synthesis insight: a practice run keeps the refused ingest's row in memory for it). Failing before (36ec56d39): the practice portrait
+    prompt lacked the insight."""
+    rows = dict(dreaming.col.rows)
+    real, real_writes, real_calls = _run(_dream(False), dreaming, dry=False)
+    real_prompts, dreaming.prompts[:] = list(dreaming.prompts), []
+    dreaming.col.rows.clear()
+    dreaming.col.rows.update(rows)                     # the store as it was before the real run
+    with nd.scope():
+        dry, dry_writes, dry_calls = _run(_dream(True), dreaming, dry=True)
+        ledger = nd.summary()
+    assert dreaming.prompts == real_prompts and real_prompts
+    portrait = [p for p in real_prompts if "deep, warm understanding of a person" in p]
+    assert (len(portrait) == 1 and "vegetable garden" in portrait[0]) is (dreaming.day == "sunday")
+    assert real_writes, "control: the real run reaches a writer"
+    assert dry_writes == [], dry_writes
+    sunday = dreaming.day == "sunday"
+    assert ("concept" in dry_calls) is sunday and ("synthesis" in dry_calls) is sunday
+    assert ("svc.ingest" in real_writes) is sunday, "control: on Sunday the real synthesis ingest succeeds"
+    assert sum(ledger.values()) >= 1, ledger
+
+
+def test_without_the_in_memory_rows_the_sunday_portrait_is_not_made(dreaming, monkeypatch):
+    """The negative control (the code before round 3): with refused ingests kept nowhere, the practice Sunday loses the portrait call."""
+    if dreaming.day != "sunday":
+        pytest.skip("the portrait is a Sunday phase")
+    monkeypatch.setattr(nd, "_shadow_ingest", lambda *a, **k: None)
+    with nd.scope():
+        _run(_dream(True), dreaming, dry=True)
+    assert not [p for p in dreaming.prompts if "deep, warm understanding of a person" in p]
+
+
+def test_dreaming_negative_control_guards_and_doors_removed(dreaming, monkeypatch):
+    real_skip = nd.skip
+    monkeypatch.setattr(nd, "skip", lambda kind, n=1: False if kind.startswith("night_write.") else real_skip(kind, n))
+    monkeypatch.setattr(nd, "read_only_memory", lambda s: s)
+    monkeypatch.setattr(db_pool, "_dry_run_refuses", lambda _sql: False)          # and the database door (a weekday's writes are SQL)
+    monkeypatch.setattr(nd, "read_only_sql", lambda _name, fn: fn)
+    with nd.scope():
+        _out, writes, _calls = _run(_dream(True), dreaming, dry=True)
+    assert writes, "with the night-write guard and the doors gone, the dry run reaches a writer"
+
+
+@pytest.mark.parametrize("dry", [False, True], ids=["real", "practice"])
+def test_dreaming_runs_inside_its_own_night_cycle(world, monkeypatch, dry):
+    """``run_dreaming_cycle`` carries ``night_cycle``: its phases see the cycle start. Failing before (ec861bfbc): the decorator was on a day helper."""
+    import erase_watermark as ew
+
+    pin_day(monkeypatch, False)
+    seen = []
+
+    async def rem(_uid):
+        seen.append(ew._cycle.get())
+        return {}
+    monkeypatch.setattr(md, "_rem_reinforce_pass", rem)
+    with nd.scope(dry):
+        _run(lambda: md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=dry), world, dry=dry)
+    assert len(seen) == 1 and seen[0] is not None and ew._cycle.get() is None
+
+
+@pytest.mark.parametrize("dry", [False, True], ids=["real", "practice"])
+@pytest.mark.parametrize("sunday", [False, True], ids=["wednesday", "sunday"])
+def test_weekly_phases_run_only_on_the_weekly_night(world, monkeypatch, dry, sunday):
+    """The function's own day rule decides (no stand-in). Failing before (ec861bfbc): an unawaited coroutine was the day test, so they ran nightly."""
+    pin_day(monkeypatch, sunday)
+    calls = []
+
+    for name in ("deep_sleep", "synthesis"):
+        monkeypatch.setattr(md, f"_{name}_pass", lambda _uid, n=name: asyncio.sleep(0, calls.append(n) or {}))
+    with nd.scope(dry):
+        _run(lambda: md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=dry), world, dry=dry)
+    assert calls == (["deep_sleep", "synthesis"] if sunday else [])
+
+
+def test_a_tick_scheduled_inside_a_practice_cycle_never_writes(world, monkeypatch):
+    """A real memory search schedules a background access tick. Inside ``run_dreaming_cycle(dry_run=True)`` it is suppressed at its source,
+    and the scope waits for its own tasks: the store is untouched when the cycle returns AND after the loop has run every pending task.
+    Failing before (42701341): the scope ended first and the tick wrote once the guard was off."""
+    import threading
+
+    class TickSvc(FakeSvc):
+        _schedule_tick = memory_service.MemoryService._schedule_tick
+        _track_background_task = memory_service.MemoryService._track_background_task
+
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._background_tasks, self._pending_lock, self._pending_ticks = set(), threading.Lock(), {}
+
+        async def search(self, text, user_id=None, limit=5, **_k):
+            self._schedule_tick(user_id, ["today-0"], name="memory_tick_access_search", query=text)
+            return []
+
+        async def tick_access(self, user_id, ids, query=None):
+            await asyncio.sleep(0.05)
+            self._col.update(ids=ids, metadatas=[{}])
+    monkeypatch.setattr(memory_service, "_service_singleton", TickSvc(world.rec, world.col))
+    pin_day(monkeypatch, False)
+
+    async def rem(uid):
+        await memory_service.get_memory_service().search("garden", user_id=uid)
+        return {}
+    monkeypatch.setattr(md, "_rem_reinforce_pass", rem)
+    world.rec.raising = False
+
+    async def go():
+        await md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=True)
+        at_return = list(world.rec.writes)
+        await asyncio.sleep(0.2)
+        return at_return
+    with armed():
+        at_return = asyncio.run(go())
+    assert at_return == [] and world.rec.writes == [] and not nd.active()
+
+
+
+def test_reject_ledger_keeps_counts_in_memory(monkeypatch, tmp_path):
+    import memory_reject_ledger as rl
+
+    path = str(tmp_path / "ledger.json")
+    monkeypatch.setattr(rl, "_MEM", {"h": {"k": 1}})
+    with nd.scope():
+        rl._flush_locked(path, force=True)
+        assert not os.path.exists(path) and rl._MEM == {"h": {"k": 1}} and nd.summary() == {"file.reject_ledger": 1}
+    rl._flush_locked(path, force=True)
+    assert os.path.exists(path), "control: a real flush writes the file"
 
 
 # ── the CLIs ──
