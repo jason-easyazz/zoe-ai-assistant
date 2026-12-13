@@ -112,16 +112,19 @@ def caller_base_s(raw: "Optional[str]") -> "Optional[float]":
     return b if b is not None and math.isfinite(b) and 0 < b <= MAX_CALLER_BASE_S else None
 
 
-def call_timeouts(profile: "dict[str, Any]", caller_base: "Optional[float]") -> "tuple[float, float]":
+def call_timeouts(profile: "dict[str, Any]", caller_base: "Optional[float]", speed_scale: float = 1.0) -> "tuple[float, float]":
     """(thinking call, thinking-off retry) upstream timeouts. The guarantee: a caller whose own timeout is B waits W = B x s (s = ``timeout_scale``,
     the same for every caller); with B known the proxy spends at most
         first + retry = (B x (s - 1) - m) + B = W - m <= W,   m = min(5 s, 0.02 B) > 0 for the proxy's own work,
     so the thinking call AND its retry both end before the caller gives up, for ANY B > 0 (s >= 2, so the first call always gets at least B - m). At the
     profile base (600 s) the first call keeps at least its full thinking room. B unknown (no header): the profile base is assumed, which is the old behaviour and
-    is only guaranteed for a 600 s caller. Each value bounds one blocking socket read; llama-server sends a non-streamed reply in one piece after the work."""
+    is only guaranteed for a 600 s caller. Each value bounds one blocking socket read; llama-server sends a non-streamed reply in one piece after the work.
+    ``speed_scale`` (k, the window's measured-decode-speed factor, ``night_window.digest_timeout_scale``) multiplies the base first: the caller's wait is
+    W = B x ceil(k x s, 0.1) >= (B x k) x s, so the guarantee above holds with B x k in place of B. k = 1 is the unscaled behaviour."""
     if caller_base is None:
-        return upstream_timeout_s(profile), float(profile["base_timeout_s"])
-    return caller_base * (timeout_scale(profile) - 1) - min(5.0, 0.02 * caller_base), caller_base
+        return upstream_timeout_s(profile) * speed_scale, float(profile["base_timeout_s"]) * speed_scale
+    b = caller_base * speed_scale
+    return b * (timeout_scale(profile) - 1) - min(5.0, 0.02 * b), b
 
 
 def thinking_off(payload: "dict[str, Any]") -> bool:
@@ -209,7 +212,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             px.bump(stream_refused=1)
             return self._send(400, _error("night proxy: stream:true is not supported (no night job streams)"), "application/json")
         tune = chat and isinstance(payload, dict) and not px.profile.get("passthrough")
-        first_s, retry_s = call_timeouts(px.profile, caller_base_s(self.headers.get(CALLER_TIMEOUT_HEADER))) if tune else (None, None)
+        first_s, retry_s = call_timeouts(px.profile, caller_base_s(self.headers.get(CALLER_TIMEOUT_HEADER)), px.speed_scale) if tune else (None, None)
         if tune and thinking_off(payload):                # the job's own choice: sent unchanged, reply stripped, never retried
             px.bump(think_kept_off=1, calls=1)
             status, data, ctype, _bad = self._tuned(raw, retry_s)        # no thinking room was added: the caller's (or the profile's) base timeout
@@ -302,9 +305,11 @@ class NightLLMProxy:
     """``with NightLLMProxy(upstream, profile) as px:`` serves on ``px.url`` (127.0.0.1, an ephemeral port) until the block ends.
     Requests are served on threads; the counters are locked."""
 
-    def __init__(self, upstream: str, profile: str, stats_path: Optional[str] = None, port: int = 0):
+    def __init__(self, upstream: str, profile: str, stats_path: Optional[str] = None, port: int = 0, speed_scale: float = 1.0):
         if profile not in PROFILES:
             raise ValueError(f"unknown profile {profile!r} ({', '.join(PROFILES)})")
+        if not (isinstance(speed_scale, (int, float)) and math.isfinite(speed_scale) and speed_scale > 0):
+            raise ValueError("speed_scale must be a finite number > 0")
         u = urllib.parse.urlsplit(upstream)
         if u.scheme != "http" or not u.hostname:
             raise ValueError("upstream must be an http:// URL")
@@ -312,6 +317,7 @@ class NightLLMProxy:
         self.profile_name, self.profile = profile, PROFILES[profile]
         self.timeout_s, self.timeout_scale = upstream_timeout_s(self.profile), timeout_scale(self.profile)
         self.base_timeout_s = float(self.profile["base_timeout_s"])          # a call with no thinking room (the retry, a job's own thinking-off call)
+        self.speed_scale = float(speed_scale)             # the measured-speed factor the caller's wait already carries: upstream deadlines get it too
         self.stats_path, self._want_port = stats_path, port
         self._lock = threading.Lock()
         self._c: "dict[str, int]" = {k: 0 for k in COUNTERS}
@@ -326,7 +332,7 @@ class NightLLMProxy:
 
     def stats(self) -> "dict[str, Any]":
         with self._lock:
-            return {"profile": self.profile_name, "upstream_timeout_s": self.timeout_s, "timeout_scale": self.timeout_scale, **self._c}
+            return {"profile": self.profile_name, "upstream_timeout_s": self.timeout_s, "timeout_scale": self.timeout_scale, "speed_scale": self.speed_scale, **self._c}
 
     def write_stats(self) -> None:
         if not self.stats_path:
@@ -368,11 +374,12 @@ def main(argv: "Optional[list[str]]" = None) -> int:
     ap.add_argument("--profile", required=True, choices=sorted(PROFILES))
     ap.add_argument("--stats", default=None, help="JSON stats file (counts and lengths only), rewritten after every request")
     ap.add_argument("--port", type=int, default=0, help="loopback port (0 = ephemeral)")
+    ap.add_argument("--speed-scale", type=float, default=1.0, help="the measured-decode-speed factor the callers' waits carry (upstream deadlines get it too)")
     a = ap.parse_args(argv)
     done = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: done.set())
-    with NightLLMProxy(a.upstream, a.profile, a.stats, a.port) as px:
+    with NightLLMProxy(a.upstream, a.profile, a.stats, a.port, a.speed_scale) as px:
         print(f"NIGHT_LLM_PROXY profile={a.profile} url={px.url} upstream_timeout_s={px.timeout_s:.0f} timeout_scale={px.timeout_scale}", flush=True)
         done.wait()
     return 0

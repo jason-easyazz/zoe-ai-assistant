@@ -5,6 +5,7 @@ import http.client
 import http.server
 import importlib.util
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -371,3 +372,62 @@ def test_a_thinking_call_slower_than_its_budget_is_a_502_inside_the_callers_wait
     assert len(up.seen) == 1 and (st["retries"], st["upstream_errors"], st["calls_failed"]) == (0, 1, 1)
     first, _retry = nlp.call_timeouts(nlp.PROFILES["26b-tuned"], 0.5)
     assert first <= took < wait
+
+
+# ── the measured-speed factor reaches the upstream deadlines (the window passes ``digest_timeout_scale`` as ``speed_scale``) ──
+
+@pytest.mark.parametrize("speed", [1, 3, 8])
+@pytest.mark.parametrize("base", [0.5, 10.0, 45.0, 600.0])
+def test_with_a_speed_scale_both_upstream_calls_fit_inside_the_callers_scaled_wait(base, speed):
+    """The caller waits B x ceil(k x s, 0.1) (``night_window.run_jobs``); the proxy's thinking call plus its retry must end inside that, and at k > 1 the thinking
+    call gets k times the room it got unscaled."""
+    p = nlp.PROFILES["26b-tuned"]
+    first, retry = nlp.call_timeouts(p, base, speed)
+    wait = base * math.ceil(speed * nlp.timeout_scale(p) * 10) / 10
+    assert first > 0 and retry == base * speed and first + retry <= wait
+    assert nlp.call_timeouts(p, base, 1) == nlp.call_timeouts(p, base)                     # k = 1 is the unscaled behaviour
+    if speed > 1:
+        assert first > nlp.call_timeouts(p, base)[0] * (speed - 0.1)
+
+
+def _scaled_call(up, base_s, speed):
+    """One job call through a real 26b-tuned proxy built with ``speed_scale``; the caller waits B x ceil(k x s, 0.1), as the window scales its jobs."""
+    px = nlp.NightLLMProxy(up.url, "26b-tuned", speed_scale=speed).start()
+    wait = base_s * math.ceil(speed * px.timeout_scale * 10) / 10
+    t0 = time.monotonic()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", px.port, timeout=wait)
+        conn.request("POST", "/v1/chat/completions", body=json.dumps(JOB).encode(),
+                     headers={"Content-Type": "application/json", nlp.CALLER_TIMEOUT_HEADER: str(base_s)})
+        resp = conn.getresponse()
+        out = (resp.status, resp.read())
+        conn.close()
+    finally:
+        px.stop()
+    return out, time.monotonic() - t0, wait, px.stats()
+
+
+@pytest.mark.parametrize("speed, ok", [(3, True), (1, False)])
+def test_a_thinking_call_that_fits_the_scaled_deadline_succeeds_at_scale_above_one_and_times_out_at_one(speed, ok):
+    """A SLOW fake llama-server answers a valid thinking reply after 1.2 s; the caller's base is 0.5 s. Unscaled, the thinking call's deadline is
+    0.5 x 1.4 - 0.01 = 0.69 s: cut (502, no retry). With the window's speed factor k = 3 (the caller waits 0.5 x 7.2 = 3.6 s) the deadline is 1.5 x 1.4 - 0.03 =
+    2.07 s: the call succeeds, with its thinking, on the first try.
+    Failing before (run once on origin/main 60d4e941a): ``NightLLMProxy`` took no speed factor, so every call got the k = 1 deadline (the 26B cut every thinking call)."""
+    up = FakeUpstream([(200, reply('{"facts": 1}', reasoning="r" * 40))], delays=(1.2,))
+    try:
+        (status, data), took, wait, st = _scaled_call(up, 0.5, speed)
+    finally:
+        up.close()
+    assert len(up.seen) == 1 and st["speed_scale"] == speed and took < wait
+    if ok:
+        assert status == 200 and json.loads(data)["choices"][0]["message"]["content"] == '{"facts": 1}'
+        assert (st["calls_ok"], st["retries"], st["upstream_errors"], st["reasoning_chars_stripped"]) == (1, 0, 0, 40)
+    else:
+        assert status == 502 and "upstream unreachable (TimeoutError)" in data.decode()
+        assert (st["calls_failed"], st["retries"], st["upstream_errors"]) == (1, 0, 1)
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf")])
+def test_an_absurd_speed_scale_is_refused(bad):
+    with pytest.raises(ValueError):
+        nlp.NightLLMProxy("http://127.0.0.1:9", "26b-tuned", speed_scale=bad)
