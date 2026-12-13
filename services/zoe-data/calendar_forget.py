@@ -9,11 +9,20 @@
 ANOTHER member's event that sits in a calendar the forgotten member owns is never deleted: it is DETACHED (``calendar_id`` set to
 NULL, so it stays that member's own event with its attendees and alarms) before the calendar row goes.
 
-Not here: an ENTITY forget ("forget everything about X") of a person named in someone else's event (``memory_forget_cascade``).
+``redact_entity`` is the ENTITY forget's calendar step ("forget about X", run by ``memory_forget_cascade._run`` as the
+``calendar_events`` step, with the cascade's own matcher): every event of the forgetting member (soft-deleted ones too, synced
+copies too) whose title, place, description, links or metadata name X keeps its date, time, owner, visibility, attendees and
+alarms, and loses the words: each span naming X becomes ``[forgotten]`` (``forget_match.MARKER``, the chat-title redaction's
+marker); a title left with nothing but the marker and punctuation becomes "Event". Only the member's OWN events, as the
+cascade's attendee step: the forget ledger is per member.
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
+from datetime import datetime
+from typing import Any
 
 import user_erase_gate as erase_gate
 from connected_accounts import _no_store
@@ -22,6 +31,9 @@ logger = logging.getLogger(__name__)
 
 # the forgotten member's OWN rows only: an event is erased because it is THEIRS, never because of whose calendar it sits in
 _EVENTS = "SELECT id FROM events WHERE user_id = ?"
+#: the event columns that hold words (``metadata`` is JSON: its string values are redacted, its keys and shape kept)
+_TEXT_COLUMNS = ("title", "location", "description", "url", "conference_url")
+_UNTITLED = "Event"
 _DETACH = ("UPDATE events SET calendar_id = NULL WHERE user_id <> ? "
            "AND calendar_id IN (SELECT id FROM calendars WHERE user_id = ?)")
 
@@ -51,4 +63,51 @@ async def forget_user(user_id: str) -> int:
         logger.error("CALENDAR forget failed (%s): rows NOT erased", type(exc).__name__)
         raise
     logger.info("CALENDAR forget rows=%d", n)
+    return n
+
+
+def _redact_json(rx: Any, value: Any, marker: str) -> Any:
+    if isinstance(value, str):
+        return rx.sub(marker, value)
+    if isinstance(value, list):
+        return [_redact_json(rx, v, marker) for v in value]
+    if isinstance(value, dict):
+        return {k: _redact_json(rx, v, marker) for k, v in value.items()}
+    return value
+
+
+def _redact_metadata(rx: Any, raw: Any, marker: str) -> Any:
+    """``events.metadata`` with every string value redacted (JSON text in, JSON text out); text that is not JSON is redacted whole."""
+    if not raw or not rx.search(str(raw)):
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return rx.sub(marker, str(raw))
+    return json.dumps(_redact_json(rx, parsed, marker))
+
+
+async def redact_entity(db: Any, user_id: str, rx: Any) -> int:
+    """The forget cascade's ``calendar_events`` step: redact the forgotten name from the member's events, in place. ``rx`` has
+    ``.search`` / ``.sub`` (the cascade's name pattern, or the forget ledger's pattern on a retry). Events changed. Raises on a
+    store error (the cascade records the step as failed and leaves it pending for ``retry_pending``)."""
+    from forget_match import MARKER
+
+    cur = await db.execute("SELECT id, " + ", ".join(_TEXT_COLUMNS) + ", metadata FROM events WHERE user_id = ?", (user_id,))
+    rows = list(await cur.fetchall())
+    now = datetime.utcnow().isoformat() + "Z"
+    n = 0
+    for r in rows:
+        old = list(r[1:])
+        new = [rx.sub(MARKER, str(v)) if v and rx.search(str(v)) else v for v in old[:-1]]
+        new.append(_redact_metadata(rx, old[-1], MARKER))
+        if new == old:
+            continue
+        if new[0] != old[0] and not re.search(r"\w", str(new[0] or "").replace(MARKER, "")):
+            new[0] = _UNTITLED                                     # nothing of the title is left but the name
+        await db.execute("UPDATE events SET title = ?, location = ?, description = ?, url = ?, conference_url = ?, metadata = ?, "
+                         "updated_at = ? WHERE id = ? AND user_id = ?", (*new, now, r[0], user_id))
+        n += 1
+    if n:
+        await db.commit()
     return n

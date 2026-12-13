@@ -39,7 +39,7 @@ FEED, UPSERT_HOME = "calendar_feed.py", "connected_accounts.py"       # the feed
 #: by RELATIVE PATH (never by file name: ``routers/calendar.py`` is scanned), each with why nobody is acting
 NOT_A_PERSON = {
     "calendar_feed.py": "reconciles a subscribed read-only feed: the system's own",
-    "calendar_forget.py": "the eraser for a member's calendar",
+    "calendar_forget.py": "the eraser for a member's calendar, and the entity forget's redaction of a forgotten name in events",
     "memory_forget_cascade.py": "the eraser for a forgotten person's attendee rows",
 }
 #: ... and WHERE in each of the three, by function, with the exact number of write statements: an exempt module is not a blank
@@ -48,6 +48,8 @@ NOT_A_PERSON_WRITERS = {
     ("calendar_feed.py", "_ensure_calendar"): 1, ("calendar_feed.py", "_link_members"): 1, ("calendar_feed.py", "_mark_success"): 1,
     ("calendar_feed.py", "_sync_once"): 1, ("calendar_feed.py", "_write_items"): 1,
     ("calendar_forget.py", "forget_user"): 7, ("calendar_forget.py", "<module>"): 1,       # (the module's docstring names one)
+    # the entity forget's calendar_events step: ONE in-place redaction of the words of the member's own event (nobody is acting)
+    ("calendar_forget.py", "redact_entity"): 1,
     ("memory_forget_cascade.py", "_run"): 2,
 }
 

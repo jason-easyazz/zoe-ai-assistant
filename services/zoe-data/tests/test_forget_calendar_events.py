@@ -1,0 +1,154 @@
+"""An ENTITY forget ("forget about X") reaches the calendar: the name is redacted from the member's events, the appointment stays.
+
+The cascade's ``calendar_events`` step (``calendar_forget.redact_entity``) uses the cascade's own matcher (``_name_re`` ->
+``memory_forgotten.name_pattern``; ``LedgerPattern`` on a retry) over the forgetting member's OWN events, like the attendee step:
+
+  * a matching event loses the name from its title, location, description and metadata strings (``[forgotten]``, the chat-title
+    marker); a title of nothing else becomes "Event"; date, time, owner and visibility stay; a soft-deleted event is redacted too;
+  * a non-matching event, and another member's event, are byte-identical afterwards;
+  * a word that only CONTAINS the name is not redacted, exactly as the cascade's matcher leaves it in an open loop;
+  * a step that fails is left pending in the forget ledger and ``retry_pending`` finishes it later, without the name.
+
+The member erase half (every event of a forgotten member goes, calendar-less ones included) is pinned in
+``test_feed_plumbing_stage0.py``. Names are invented. Everything runs on an in-memory SQLite database.
+
+Negative controls (run by hand, then restored): drop the ``calendar_events`` step call from ``memory_forget_cascade._run`` ->
+``test_entity_forget_redacts_the_name_and_keeps_the_appointment`` fails; make ``_name_re`` a bare substring regex ->
+``test_a_word_that_only_contains_the_name_is_not_redacted`` fails; drop ``calendar_events`` from ``ALL_LABELS`` ->
+``test_a_failed_redaction_is_left_pending_and_the_retry_finishes_it`` fails.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+import memory_forget_cascade as cascade
+import memory_forgotten
+from forgotten_support import USER, OTHER, ledger_env, open_forgotten_db  # noqa: F401 - ledger_env is an autouse fixture
+from test_forget_cascade_fail_loud import _FlakyDb
+
+pytestmark = pytest.mark.ci_safe
+
+NAME = "Quillon Marsh"
+
+_EVENTS_DDL = """
+CREATE TABLE events (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, start_date TEXT NOT NULL, start_time TEXT,
+    end_time TEXT, location TEXT, description TEXT, url TEXT, conference_url TEXT, metadata TEXT,
+    visibility TEXT NOT NULL DEFAULT 'family', deleted INTEGER DEFAULT 0, calendar_id TEXT, source TEXT NOT NULL DEFAULT 'local',
+    external_uid TEXT, read_only INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT 'seed');
+CREATE TABLE event_attendees (id TEXT PRIMARY KEY, event_id TEXT NOT NULL, user_id TEXT NOT NULL, person_id TEXT,
+    person_link_source TEXT, display_name TEXT, email TEXT, updated_at TEXT);
+CREATE TABLE event_alarms (id TEXT PRIMARY KEY, event_id TEXT NOT NULL, user_id TEXT NOT NULL, trigger_offset INTEGER);
+"""
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_pause(monkeypatch):
+    monkeypatch.setattr(cascade, "RETRY_DELAY_S", 0)
+
+
+async def _db():
+    db = await open_forgotten_db()
+    await db.executescript(_EVENTS_DDL)
+    rows = [
+        # id, owner, title, date, start, end, location, description, metadata, visibility, deleted, source, external_uid
+        ("ev-dinner", USER, f"Dinner with {NAME}", "2026-12-20", "18:30", "20:00", f"{NAME}'s place",
+         "Bring Quillon-Marsh the book", json.dumps({"description": f"Ask {NAME} about the boat", "k": 1}), "personal", 0,
+         "local", None),
+        ("ev-bare", USER, NAME, "2026-12-21", "09:00", None, None, None, None, "family", 0, "local", None),
+        ("ev-gone", USER, f"Call {NAME}", "2026-12-22", None, None, None, None, None, "family", 1, "local", None),
+        ("ev-synced", USER, f"{NAME} visit", "2026-12-23", "10:00", None, None, None, None, "family", 0, "ics", "uid-1@example.org"),
+        ("ev-other", USER, "Dentist", "2026-12-24", "11:00", None, "Zorbleton Clinic", "Check-up", '{"k": 2}', "family", 0,
+         "local", None),
+        ("ev-substring", USER, "Quillon Marshland walk", "2026-12-25", None, None, "Marshfield", "Quillons and marshes", None,
+         "family", 0, "local", None),
+        ("ev-not-mine", OTHER, f"Lunch with {NAME}", "2026-12-26", "12:00", None, None, None, None, "family", 0, "local", None),
+    ]
+    for r in rows:
+        await db.execute(
+            "INSERT INTO events (id, user_id, title, start_date, start_time, end_time, location, description, metadata, visibility, "
+            "deleted, source, external_uid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", r)
+    await db.execute("INSERT INTO event_alarms (id, event_id, user_id, trigger_offset) VALUES ('al-1', 'ev-dinner', ?, -900)", (USER,))
+    await db.commit()
+    return db
+
+
+async def _row(db, event_id: str) -> dict:
+    cur = await db.execute("SELECT * FROM events WHERE id = ?", (event_id,))
+    row = await cur.fetchone()
+    return dict(zip([d[0] for d in cur.description], row))
+
+
+@pytest.mark.asyncio
+async def test_entity_forget_redacts_the_name_and_keeps_the_appointment():
+    db = await _db()
+    try:
+        before = {e: await _row(db, e) for e in ("ev-dinner", "ev-bare", "ev-gone", "ev-synced", "ev-other", "ev-not-mine")}
+        res = await cascade.cascade_forget(USER, NAME, db=db)
+        assert "calendar_events" not in res.failed and res.events == 4
+
+        dinner = await _row(db, "ev-dinner")
+        assert dinner["title"] == "Dinner with [forgotten]"
+        assert dinner["location"] == "[forgotten]'s place"
+        assert dinner["description"] == "Bring [forgotten] the book"                         # separator-blind, like the cascade
+        assert json.loads(dinner["metadata"]) == {"description": "Ask [forgotten] about the boat", "k": 1}
+        for col in ("user_id", "start_date", "start_time", "end_time", "visibility", "deleted", "source"):
+            assert dinner[col] == before["ev-dinner"][col], col
+        assert [tuple(r) for r in await (await db.execute("SELECT id FROM event_alarms")).fetchall()] == [("al-1",)]   # alarms stay
+
+        assert (await _row(db, "ev-bare"))["title"] == "Event"                               # nothing else was in the title
+        gone = await _row(db, "ev-gone")
+        assert gone["title"] == "Call [forgotten]" and gone["deleted"] == 1                  # soft-deleted: still redacted
+        synced = await _row(db, "ev-synced")
+        assert synced["title"] == "[forgotten] visit" and synced["external_uid"] == "uid-1@example.org"
+
+        assert await _row(db, "ev-other") == before["ev-other"]                              # byte-identical, updated_at too
+        assert await _row(db, "ev-not-mine") == before["ev-not-mine"]                        # another member's event: their forget
+        everything = json.dumps([await _row(db, e) for e in ("ev-dinner", "ev-bare", "ev-gone", "ev-synced")])
+        assert "quillon" not in everything.lower() and "marsh" not in everything.lower()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_word_that_only_contains_the_name_is_not_redacted():
+    db = await _db()
+    try:
+        await db.execute("INSERT INTO open_loops (user_id, loop_text) VALUES (?, 'Book the Quillon Marshland walk')", (USER,))
+        await db.commit()
+        before = await _row(db, "ev-substring")
+        res = await cascade.cascade_forget(USER, NAME, db=db)
+        assert not res.failed
+        assert await _row(db, "ev-substring") == before
+        # the same text in another store the cascade reads is left alone by the same matcher (the loop stays open)
+        cur = await db.execute("SELECT resolved FROM open_loops WHERE loop_text LIKE '%Marshland%'")
+        assert [bool(r[0]) for r in await cur.fetchall()] == [False]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_redaction_is_left_pending_and_the_retry_finishes_it(monkeypatch, ledger_env):
+    db = await _db()
+    try:
+        assert await memory_forgotten.add(USER, NAME, actor=USER)          # what memory_forget_entity does before the cascade
+        res = await cascade.cascade_forget(USER, NAME, db=_FlakyDb(db, "conference_url"))
+        assert res.failed == ["calendar_events"] and not res.complete
+        assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == ["calendar_events"]
+        assert (await _row(db, "ev-dinner"))["title"] == f"Dinner with {NAME}"              # still naming them
+
+        def boom(_name):
+            raise AssertionError("the retry used the name")
+
+        monkeypatch.setattr(memory_forgotten, "name_pattern", boom)
+        monkeypatch.setattr(cascade, "_name_re", boom)
+        out = await cascade.retry_pending(USER, db=db)
+        assert out is not None and not out.failed and out.events == 4
+        assert (await _row(db, "ev-dinner"))["title"] == "Dinner with [forgotten]"
+        assert (await _row(db, "ev-bare"))["title"] == "Event"
+        assert (await _row(db, "ev-gone"))["title"] == "Call [forgotten]"
+        assert (await _row(db, "ev-not-mine"))["title"] == f"Lunch with {NAME}"
+        assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == []         # the marker went with the work
+    finally:
+        await db.close()

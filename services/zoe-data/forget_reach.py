@@ -134,10 +134,12 @@ TABLES: tuple[Store, ...] = (
     _t("event_attendees", WORDS, REACHED, "delete_user removes the attendees of every event of the member (calendar_forget.forget_user, owner "
        "decision 2026-12-13: calendar-less local events included); the entity forget anonymises an attendee row naming the entity.",
        member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
-    _t("events", WORDS, GAP, "delete_user removes every event of the member, with its attendees and alarms (calendar_forget.forget_user, owner "
-       "decision 2026-12-13: calendar-less local events included). Still a gap: the entity forget leaves an event whose title, place or "
-       "description names the entity; it scrubs only legacy metadata.attendees.", member="calendar_forget.forget_user",
-       entity="memory_forget_cascade._run"),
+    _t("events", WORDS, REACHED, "delete_user removes every event of the member, with its attendees and alarms (calendar_forget.forget_user, "
+       "owner decision 2026-12-13: calendar-less local events included). The entity forget (cascade step calendar_events) redacts the name "
+       "in place from every text column of the member's own events (title, location, description, url, conference_url, metadata string "
+       "values), soft-deleted and synced copies included; the appointment stays. Not words: provider ids (external_uid / external_id / "
+       "etag) are kept as-is. Known limit: a provider re-sync of a changed synced event can bring the provider's own text back.",
+       member="calendar_forget.forget_user", entity="calendar_forget.redact_entity"),
     _t("memory_forgotten", METADATA, OUT_OF_SCOPE,
        "The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a "
        "time). It must survive a forget to keep the forget enforced."),
