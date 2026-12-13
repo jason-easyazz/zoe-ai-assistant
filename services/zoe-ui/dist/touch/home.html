@@ -5170,7 +5170,7 @@
   // before a spoken change must never repaint over that change's own refresh).
   function evcFetch(e,flash){var seq=_evcSeq,rev=e.rev,q=++e.rq;
     return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
-      if(r&&r.state==='unavailable')return;      // the read failed (not "gone"): the card stays and the re-check asks again
+      if(r&&r.state==='unavailable'){evcBlank(e);return;}      // the read failed (not "gone"): the card stays, WITHOUT its words, and the re-check asks again
       if(!r||r.state!=='open'||!r.data){evcHide();return;}
       if(e.rev!==rev||q<e.rdone)return;
       e.rdone=q;
@@ -5181,7 +5181,11 @@
       // timeout, and counting it here would keep the card up long after Zoe stopped listening (the re-check still ends a card the server closed)
       if(c.window_ms!=null&&!c.listening){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
       e.flash=(flash||[]).slice();evcRender();})
-    .catch(function(err){if(_evc===e&&/404|403/.test(String(err&&err.message)))evcHide();});}
+    .catch(function(err){if(_evc!==e)return;if(/404|403/.test(String(err&&err.message)))evcHide();else evcBlank(e);});}
+  // A read that did not succeed says nothing about whether the event is still there (a close can have been lost): the words
+  // come off the screen until a read succeeds again. The card itself stays, so nothing jumps and the re-check goes on.
+  function evcBlank(e){var m=document.getElementById('estModal');if(_evc!==e||!m||!e.f)return;e.f=null;e.editor=null;
+    m.innerHTML='<div class="evcard"><div class="evcstat">Checking…</div></div>';m.classList.add('on');m.onclick=null;}
   // The safety net: a close push can be lost, so the drawn card re-checks itself by id.
   function evcCheckLoop(e){evcTimer(e,'tCheck',EVC_RECHECK_MS,function(){evcFetch(e).then(function(){if(_evc===e)evcCheckLoop(e);});});}
   function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderAddedCard||!p.card_id)return false;

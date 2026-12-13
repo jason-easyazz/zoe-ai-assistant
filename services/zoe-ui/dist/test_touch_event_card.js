@@ -359,6 +359,22 @@ async function check(name, fn) {
         slow(); await settle();                                     // the older poll answers last
         assert.strictEqual(b.modal.textContent, shown, 'the older poll repainted over the spoken change');
     });
+    await check('a re-read that FAILS takes the words off the screen until a read succeeds again', async () => {
+        let mode = 'ok';
+        const b = panel((m) => {
+            if (m !== 'GET') return { status: 'ok' };
+            if (mode === 'down') return Promise.reject(new Error('500'));
+            return { status: 'ok', state: 'open', data: ITEM() };
+        });
+        b.card.push(OPEN); await settle();
+        assert(/Quiz night/.test(b.modal.textContent));
+        mode = 'down';
+        b.runTimers(2100); await settle();
+        assert(b.modal.querySelector('.evcard') && !/Quiz night/.test(b.modal.textContent), 'the last-drawn words stayed after a failed read');
+        mode = 'ok';
+        b.runTimers(2100); await settle();
+        assert(/Quiz night/.test(b.modal.textContent), 'a successful read did not repaint');
+    });
     await check('Done while changes are still on their way waits for them: the last value is written BEFORE the close', async () => {
         const waiting = [];
         const b = panel((m, url, body) => {

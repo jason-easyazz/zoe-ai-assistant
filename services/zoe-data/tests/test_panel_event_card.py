@@ -1111,6 +1111,41 @@ def test_a_cancelled_turn_still_finishes_its_started_save(world, monkeypatch):
     assert again.forgotten and again.line == core.FORGOTTEN_LINE
 
 
+def test_a_retry_of_a_turn_a_forget_covered_never_starts_a_second_save(world, monkeypatch):
+    """A forget lands while the turn's save is still running, then the daemon retries the same utterance: the turn stays
+    KNOWN (marked forgotten), so the retry starts no second create (which would snapshot AFTER the forget and keep the
+    forgotten words) and is told only the neutral line. Control: with the turn's entry dropped by the forget, the retry
+    creates the event a second time."""
+    import intent_router
+
+    real = intent_router._execute_calendar_create_direct
+    hold: dict = {}
+    creates = []
+
+    async def _create(intent, user_id):
+        creates.append(user_id)
+        if len(creates) == 1:
+            hold["started"].set()
+            await hold["go"].wait()
+        return await real(intent, user_id)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+
+    async def scene():
+        hold["started"], hold["go"] = asyncio.Event(), asyncio.Event()
+        first = asyncio.create_task(core.add(pec.KIND, PANEL, world.ANN, _req(), turn_key="t-forgot", listening=True))
+        await hold["started"].wait()
+        core.forget_member(world.ANN)                      # the forget, while the save is still running
+        retry = await core.add(pec.KIND, PANEL, world.ANN, _req(), turn_key="t-forgot", listening=True)
+        hold["go"].set()
+        return retry, await first
+
+    retry, first = asyncio.run(scene())
+    assert creates == [world.ANN], "the retry started a second save"
+    assert retry.forgotten and retry.line == core.OK_LINE and not retry.card_id
+    assert first.forgotten and not first.card_id and world.sent == []
+
+
 def test_dismiss_words_are_not_removal_words():
     for said in ("close the window", "Dismiss the panel.", "close it", "stop", "hide the card please"):
         assert pec.is_dismiss(said), said

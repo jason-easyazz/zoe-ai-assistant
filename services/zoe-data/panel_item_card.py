@@ -118,7 +118,7 @@ class Card:
 
 
 _CARDS: dict[str, Card] = {}
-_TURNS: dict[str, tuple] = {}         # turn key -> (owner, started_at, the first call's answer): a retried turn never saves twice
+_TURNS: dict[str, tuple] = {}         # turn key -> (owner, started_at, the first call's answer, forgotten): a retried turn never saves twice
 _FORGOTTEN: dict[str, float] = {}
 _TASKS: set = set()
 
@@ -166,7 +166,7 @@ def _sweep(now: float) -> None:
     for cid, c in list(_CARDS.items()):
         if now - c.last_at > CAP_S:      # a closed card is kept until then, so a late revision is answered truthfully
             _CARDS.pop(cid, None)
-    for k, (_owner, at, _fut) in list(_TURNS.items()):
+    for k, (_owner, at, _fut, _gone) in list(_TURNS.items()):
         if now - at > CAP_S:
             _TURNS.pop(k, None)
 
@@ -310,9 +310,11 @@ def forget_member(user_id: Optional[str]) -> int:
             c.line = ""
             if not c.closed:
                 _close(c)
-    for k, (owner, _at, _fut) in list(_TURNS.items()):
+    # The member's turns stay KNOWN (marked forgotten, their answer dropped): a save still running would otherwise be started
+    # a second time by a retry of the same utterance, with a snapshot taken after this forget. The retry gets the neutral line.
+    for k, (owner, at, _fut, _gone) in list(_TURNS.items()):
         if owner == uid:
-            _TURNS.pop(k, None)
+            _TURNS[k] = (owner, at, None, True)
     return n
 
 
@@ -351,10 +353,13 @@ async def add(kind: str, panel_id: str, owner: str, request: dict, *, turn_key: 
     owner = str(owner or "").strip()
     _sweep(time.monotonic())
     if turn_key and turn_key in _TURNS:
-        return await asyncio.shield(_TURNS[turn_key][2])
+        _o, _at, first, gone = _TURNS[turn_key]
+        if gone or first is None:
+            return Added(line=OK_LINE, forgotten=True)      # a retry of a turn a forget has since covered: nothing is saved again
+        return await asyncio.shield(first)
     fut = asyncio.get_running_loop().create_future()
     if turn_key:
-        _TURNS[turn_key] = (owner, time.monotonic(), fut)
+        _TURNS[turn_key] = (owner, time.monotonic(), fut, False)
     # A started save runs to its end even when the turn that asked for it is cancelled (the panel dropped the stream): the row
     # may already be written, so its erase post-check, its card and the retried turn's answer must still happen.
     mark = seen(owner)      # read NOW, before the task is scheduled: an erase that finishes before the task starts must still be seen
