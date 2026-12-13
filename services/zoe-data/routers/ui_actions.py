@@ -851,7 +851,17 @@ async def _item_card(request: Request, user: dict, panel_id: str, card_id: str):
 from panel_principal import require_member_or_panel  # noqa: E402 - the card's routes: a member or the panel, then the owner rule
 
 
-@router.get("/panel/item-card")
+async def _item_cards_on() -> None:
+    """Runs BEFORE the sign-in check: with no item-card type switched on these routes answer exactly as an unknown path does
+    (404, whoever asks), so the flag off is main's behaviour for every caller."""
+    import panel_item_card as _pic
+
+    _pic.adapter("")      # loads the registered types
+    if not any(a.enabled() for a in _pic._TYPES.values()):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@router.get("/panel/item-card", dependencies=[Depends(_item_cards_on)])
 async def item_card_read(
     request: Request,
     panel_id: str = Query(""),
@@ -866,7 +876,7 @@ async def item_card_read(
     return {"status": "ok", "state": state, **({"data": data} if data else {})}
 
 
-@router.post("/panel/item-card")
+@router.post("/panel/item-card", dependencies=[Depends(_item_cards_on)])
 async def item_card_act(
     request: Request,
     user: dict = Depends(require_member_or_panel),

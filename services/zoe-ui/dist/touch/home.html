@@ -5166,11 +5166,14 @@
   // Fetch THIS card's item by id and paint it; "gone" (closed, removed, erased) clears the card at once.
   // A snapshot read before the person's latest touch change (e.rev moved) is stale: dropped, the change's own push refetches.
   // One read while a change is still on its way keeps the person's values over the server's.
-  function evcFetch(e,flash){var seq=_evcSeq,rev=e.rev;
+  // Reads are applied in the order they were BEGUN: one that answers after a newer read was applied is dropped (a poll begun
+  // before a spoken change must never repaint over that change's own refresh).
+  function evcFetch(e,flash){var seq=_evcSeq,rev=e.rev,q=++e.rq;
     return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
       if(r&&r.state==='unavailable')return;      // the read failed (not "gone"): the card stays and the re-check asks again
       if(!r||r.state!=='open'||!r.data){evcHide();return;}
-      if(e.rev!==rev)return;
+      if(e.rev!==rev||q<e.rdone)return;
+      e.rdone=q;
       var pend=evcPending(e);
       var c=r.data.card||{};e.f=Object.assign({},r.data,pend);e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
       if(e.editor==='when'&&!Object.keys(pend).length){_dtInit(e.f.date,e.f.time||null);e.dt0=_dtGet();}      // the steppers follow a spoken change
@@ -5188,7 +5191,7 @@
     if(evdLive())evdClose();
     _evcSeq++;
     var e={pid:String(p.panel_id||''),cid:String(p.card_id),f:null,guessed:[],editor:null,st:'added',line:'',flash:[],until:null,
-      rev:0,want:{},busy:null,dt0:null};
+      rev:0,want:{},busy:null,dt0:null,rq:0,rdone:0};
     _evc=e;
     evcTimer(e,'tEnd',EVC_FIRST_MS,evcEnd);      // no voice event at all (no follow-up window on this path): it ends
     evcFetch(e);evcCheckLoop(e);return true;}

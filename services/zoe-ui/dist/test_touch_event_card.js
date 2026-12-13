@@ -342,6 +342,23 @@ async function check(name, fn) {
         late(); await settle();                                     // ... and the older read answers after it
         assert(b.modal.querySelector('.evlen[data-min="90"]').classList.contains('on'), 'the acknowledged length was painted over by an older read');
     });
+    await check('a poll begun before a spoken change never repaints over that change\'s own refresh', async () => {
+        let slow = null, n = 0;
+        const b = panel((m) => {
+            if (m !== 'GET') return { status: 'ok' };
+            n++;
+            if (n === 2) return new Promise((r) => { slow = () => r({ status: 'ok', state: 'open', data: ITEM() }); });      // the poll: 16:00
+            return { status: 'ok', state: 'open', data: ITEM(n >= 3 ? { time: '18:00' } : {}) };
+        });
+        b.card.push(OPEN); await settle();
+        b.runTimers(2100); await settle();                          // the re-check begins a read (held back)
+        assert(slow, 'no poll was begun');
+        b.card.push({ panel_id: 'panel-test', op: 'changed', card_id: 'c1', kind: 'event', fields: ['time'] }); await settle();
+        assert(/6:00|18:00|6 PM/i.test(b.modal.textContent), 'the spoken change was not painted');
+        const shown = b.modal.textContent;
+        slow(); await settle();                                     // the older poll answers last
+        assert.strictEqual(b.modal.textContent, shown, 'the older poll repainted over the spoken change');
+    });
     await check('Done while changes are still on their way waits for them: the last value is written BEFORE the close', async () => {
         const waiting = [];
         const b = panel((m, url, body) => {

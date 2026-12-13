@@ -660,6 +660,25 @@ def test_routes_are_404_with_the_flag_off(world, monkeypatch):
     assert e.value.status_code == 404
 
 
+def test_with_the_flag_off_an_unsigned_caller_gets_the_unknown_paths_404_not_a_sign_in_error(monkeypatch):
+    """The flag check is a route dependency that runs BEFORE the sign-in dependency: flag off, both routes answer 404 to a
+    caller with no session at all, as main does for a path it does not have. Control: flag on, the same caller reaches the
+    sign-in check (401 or 403), so the 404 came from the flag."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import routers.ui_actions as ui
+
+    app = FastAPI()
+    app.include_router(ui.router)
+    client = TestClient(app, raise_server_exceptions=False)
+    monkeypatch.delenv(pec.ENV, raising=False)
+    assert client.get("/api/ui/panel/item-card?panel_id=p&card_id=c").status_code == 404
+    assert client.post("/api/ui/panel/item-card", json={"panel_id": "p", "card_id": "c", "op": "close"}).status_code == 404
+    monkeypatch.setenv(pec.ENV, "1")
+    assert client.get("/api/ui/panel/item-card?panel_id=p&card_id=c").status_code in (401, 403)
+
+
 # ── kept from the Confirm era: the save's own receipt, a rolled-back row, a failure after the write ───────────────────────────
 def test_an_independent_create_during_the_save_is_never_taken_as_the_cards(world, monkeypatch):
     """Another create by the same member lands while the card's save awaits: only the card's OWN receipt turn names its row, so
