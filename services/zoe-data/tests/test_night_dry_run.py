@@ -401,74 +401,56 @@ def test_scope_is_reentrant_and_off_is_a_no_op():
     assert not nd.active() and not nd.skip("a")
 
 
-# ── the mode's lifetime: overlapping calls and late tasks (round 3) ───────────────────────────────────────────────────────
+# ── the mode is context-scoped (round 5) ───────────────────────────────────────────────────────────────────────────────
 
-def test_a_task_started_by_a_late_task_still_runs_inside_the_mode():
-    """A grandchild task runs inside the mode. Failing before (40b570970): the scope snapshot its tasks once."""
+def test_a_write_outside_the_scope_goes_through_while_a_task_from_inside_still_runs():
+    """The task started inside keeps the mode for its whole life (its write is counted, not made); work outside the scope is never
+    affected. Failing before (2ab18891d): the process-wide mode stayed on for everything while that task ran."""
     seen = []
 
-    async def grandchild():
-        await asyncio.sleep(0.1)
-        seen.append(nd.active())
-
-    async def child():
-        await asyncio.sleep(0.02)
-        asyncio.get_running_loop().create_task(grandchild())
-
-    async def go():
-        async with nd.async_scope():
-            asyncio.get_running_loop().create_task(child())
-        seen.append(("after", nd.active()))
-    asyncio.run(go())
-    assert seen == [True, ("after", False)]
-
-
-def test_overlapping_scopes_with_late_tasks_release_the_mode():
-    """Overlapping calls, each leaving a late task, release the mode. Failing before: 58db32560 never released, 40b570970 took no hold."""
-    seen = []
-
-    async def late(length):
-        await asyncio.sleep(length)
-        seen.append(nd.active())
-
-    async def call(start, length):
-        await asyncio.sleep(start)
-        async with nd.async_scope():
-            asyncio.get_running_loop().create_task(late(length))
-
-    async def go():
-        await asyncio.gather(call(0, 0.05), call(0.01, 0.1))     # the second entered while the mode was on, and outlives the first
-        seen.append(("after", nd.active()))
-    asyncio.run(go())
-    assert seen == [True, True, ("after", False)] and nd._HOLDS == 0
-
-
-def test_a_scope_cancelled_while_it_waits_drops_its_hold():
-    """Failing before (58db32560): a cancel during the wait skipped the release and the hold leaked for the life of the process."""
-    async def forever():
-        await asyncio.sleep(3600)
-
-    async def call():
-        async with nd.async_scope():
-            asyncio.get_running_loop().create_task(forever())
-
-    async def go():
-        t = asyncio.get_running_loop().create_task(call())
+    async def late():
         await asyncio.sleep(0.05)
-        assert nd.active()
-        t.cancel()
-        await asyncio.gather(t, return_exceptions=True)
-        return nd.active()
-    assert asyncio.run(go()) is False and nd._HOLDS == 0
+        seen.append(("late", nd.skip("db.insert.t")))
+
+    async def go():
+        async with nd.async_scope():
+            task = asyncio.get_running_loop().create_task(late())
+        seen.append(("outside", nd.skip("db.insert.t")))
+        await task
+    asyncio.run(go())
+    assert seen == [("outside", False), ("late", True)] and not nd.active()
+
+
+def test_overlapping_scopes_are_independent():
+    async def call(n):
+        async with nd.async_scope():
+            nd.would("a", n)
+            await asyncio.sleep(0.02)
+            return nd.summary()
+
+    async def go():
+        return await asyncio.gather(call(1), call(2))
+    assert asyncio.run(go()) == [{"a": 1}, {"a": 2}] and not nd.active()
+
+
+def test_threads_carry_the_mode_where_the_store_sends_them():
+    """``to_thread`` copies the context; ``run_in_executor`` does not, so the store's executor path carries it (``carry``)."""
+    async def go():
+        async with nd.async_scope():
+            loop = asyncio.get_running_loop()
+            return (await asyncio.to_thread(nd.active), await loop.run_in_executor(None, nd.active),
+                    await loop.run_in_executor(None, nd.carry(nd.active)),
+                    await memory_service.MemoryService._run_sync(nd.active))
+    assert asyncio.run(go()) == (True, False, True, True)
 
 
 def test_every_way_out_leaves_the_mode_off():
-    """The class check: every way out of every scope leaves active() False and no hold."""
+    """Every way out of every scope leaves active() False."""
     with nd.scope():
         pass
     with pytest.raises(ValueError), nd.scope():
         raise ValueError
-    assert not nd.active() and nd._HOLDS == 0
+    assert not nd.active()
 
     async def body(how):
         async with nd.async_scope():
@@ -481,7 +463,7 @@ def test_every_way_out_leaves_the_mode_off():
             asyncio.run(body(how))
         except (ValueError, asyncio.CancelledError):
             pass
-        assert not nd.active() and nd._HOLDS == 0, how
+        assert not nd.active(), how
 
 
 # ── a cold practice run opens no store for writing (round 3) ───────────────────────────────────────────────────────────

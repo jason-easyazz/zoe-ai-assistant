@@ -6,118 +6,110 @@ doors refuse every write whatever code reaches them: ``db_pool`` (every connecti
 whatever pool it comes from; the SQL classifier only feeds the count), ``memory_service.get_memory_service`` (a read-only proxy) and
 ``_palace_client`` (read-only collections; a missing store reads empty and is not created; an existing one is never migrated).
 
-The state is PROCESS-wide (executor threads and background tasks see it). A CLI calls ``enable()`` BEFORE it opens its pool. An entry
-function uses ``async_scope()``: overlapping calls each hold the mode, and on exit (also when cancelled) a scope waits, with no time
-limit, until no task started inside it is running, then drops its hold. The store's access ticks are suppressed at their source.
+The mode is CONTEXT-scoped (a ``ContextVar``): a scope's tasks and ``to_thread`` calls carry it for their whole life, work outside is
+never affected, overlapping scopes are independent. ``loop.run_in_executor`` does not copy the context: the store's executor paths
+(``memory_service._run_sync``, ``memory_digest``'s write helper) wrap their callable with ``carry()``. A CLI calls ``enable()`` (the
+whole process) BEFORE it opens its pool. The store's access ticks are suppressed at their source.
 ``summary()`` is counts by kind only, never a fact, a name or a turn.
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
+import contextvars
 import inspect
 import re
 import threading
 from collections import Counter
 from typing import Any, Callable, Iterator
 
-_ACTIVE = False
-_ENABLED = False                              # enable(): on for the rest of the process
-_HOLDS = 0                                    # open scopes (overlapping practice calls each hold one)
-_LEDGER: "Counter[str]" = Counter()
+class _Run:
+    """One practice run's state: its ledger (counts by kind). Carried by the context, so it follows every task and ``to_thread`` call
+    started inside the run, for their whole life, and nothing outside it."""
+
+    __slots__ = ("ledger",)
+
+    def __init__(self) -> None:
+        self.ledger: "Counter[str]" = Counter()
+
+
+_MODE: "contextvars.ContextVar[_Run | None]" = contextvars.ContextVar("night_dry_run", default=None)
+_ENABLED: "_Run | None" = None                # enable(): the whole process (a CLI's --dry-run)
 _LOCK = threading.Lock()
 
 
+def _run() -> "_Run | None":
+    return _MODE.get() or _ENABLED
+
+
 def active() -> bool:
-    """Is this process in a practice run?"""
-    return _ACTIVE
+    """Is this context (this task, this thread's carried context, or an enabled process) in a practice run?"""
+    return _run() is not None
 
 
 def enable() -> None:
     """Turn the practice mode on for the rest of this process (a CLI's ``--dry-run``; call it before ``init_pool``)."""
-    global _ACTIVE, _ENABLED
-    _ACTIVE = _ENABLED = True
-
-
-def _hold() -> bool:
-    """Take one hold on the mode; True when it was off (the caller starts a fresh ledger)."""
-    global _ACTIVE, _HOLDS
-    fresh = not _ACTIVE
-    if fresh:
-        with _LOCK:
-            _LEDGER.clear()
-    _HOLDS += 1
-    _ACTIVE = True
-    return fresh
-
-
-def _release() -> None:
-    """Drop one hold: the mode stays on while the process is enabled or any scope still holds it."""
-    global _ACTIVE, _HOLDS
-    _HOLDS = max(0, _HOLDS - 1)
-    _ACTIVE = _ENABLED or _HOLDS > 0
+    global _ENABLED
+    _ENABLED = _ENABLED or _Run()
 
 
 @contextlib.contextmanager
 def scope(on: bool = True) -> Iterator[None]:
-    """The mode for a block (tests, the lab). ``on=False`` is a no-op. Re-entrant and overlap-safe: every scope holds the mode until
-    it exits; the scope that turned it on starts a fresh ledger."""
-    if not on:
+    """The mode for this context (tests, the lab, an entry function). ``on=False`` is a no-op; inside a practice run it changes nothing
+    and shares that run's ledger. Tasks started inside keep the mode for their whole life; work outside is never affected."""
+    if not on or active():
         yield
         return
-    _hold()
+    token = _MODE.set(_Run())
     try:
         yield
     finally:
-        _release()
-
-
-_DRAINING: "set[asyncio.Task]" = set()        # tasks that are themselves draining a scope: never waited on by another scope
+        _MODE.reset(token)
 
 
 @contextlib.asynccontextmanager
 async def async_scope(on: bool = True) -> "Any":
-    """``scope()`` for an entry function. It holds the mode while it runs; on exit (also when cancelled) it waits, with no time limit,
-    until no task started inside it is still running (re-scanning, so a task's own children count; another scope's drain is not
-    waited on), then drops its hold. A practice run that never finishes stays visible; the mode never stays on after every scope ends."""
-    if not on:
+    """``scope()`` for an entry function (no waiting: a task it started carries the mode by itself)."""
+    with scope(on):
         yield
-        return
-    before, me = asyncio.all_tasks(), asyncio.current_task()
-    _hold()
-    try:
-        yield
-    finally:
-        _DRAINING.add(me)
+
+
+def carry(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn`` with this context's practice run, for an executor thread (``loop.run_in_executor`` does not copy the context, unlike
+    ``asyncio.to_thread``). Only this mode is carried, no other context variable."""
+    run = _MODE.get()
+    if run is None:
+        return fn
+
+    def call(*a: Any, **k: Any) -> Any:
+        token = _MODE.set(run)
         try:
-            while True:
-                new = {t for t in asyncio.all_tasks() - before if t is not me and t not in _DRAINING and not t.done()}
-                if not new:
-                    break
-                await asyncio.wait(new, return_when=asyncio.FIRST_COMPLETED)
+            return fn(*a, **k)
         finally:
-            _DRAINING.discard(me)
-            _release()
+            _MODE.reset(token)
+    return call
 
 
 def would(kind: str, n: int = 1) -> None:
-    """Count ``n`` writes of ``kind`` that the practice run did not make."""
-    with _LOCK:
-        _LEDGER[str(kind)] += max(0, int(n))
+    """Count ``n`` writes of ``kind`` that the practice run did not make (nothing outside a practice run)."""
+    run = _run()
+    if run is not None:
+        with _LOCK:
+            run.ledger[str(kind)] += max(0, int(n))
 
 
 def skip(kind: str, n: int = 1) -> bool:
-    """A job's write site: True (and counted) when this is a practice run, so the caller skips the write; False otherwise."""
-    if not _ACTIVE:
+    """A job's write site: True (and counted) in a practice run, so the caller skips the write; False otherwise."""
+    if not active():
         return False
     would(kind, n)
     return True
 
 
 def summary() -> "dict[str, int]":
-    """``{kind: count}`` of every write the practice run refused, sorted."""
+    """``{kind: count}`` of every write this practice run refused, sorted."""
+    run = _run()
     with _LOCK:
-        return dict(sorted(_LEDGER.items()))
+        return dict(sorted(run.ledger.items())) if run else {}
 
 
 def line(job: str) -> str:
