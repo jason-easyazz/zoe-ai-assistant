@@ -6,7 +6,9 @@ proxy is a double, and the proxy's own test uses the loopback fake llama-server 
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import types
 import http.client
 import json
 import sys
@@ -33,19 +35,25 @@ def _norm(argv, tmp):
 
 # ── the 12b profile is main's ──
 
-@pytest.mark.parametrize("label,kw", [("night", {}), ("retries", {"llm_dies_first": 2})])
-def test_the_12b_profile_runs_mains_jobs_in_mains_order_with_mains_args_and_retries(tmp_path, monkeypatch, label, kw):
-    """``fixtures/night_12b_main.json`` was captured from origin/main (ac6f292a7) through this same harness: every job's argv, timeout and model env, in order, and
-    every 12B start (a night whose first two starts fail = the three-attempt ladder with its GPU-layer drop)."""
-    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
-    w, host, cfg = P.night(tmp_path, "12b", cfg_kw=dict(P.ALL_JOBS), job_s=60.0, **kw)
+CAPTURES = {"night": {}, "retries": {"llm_dies_first": 2}}          # a normal night; a night whose first two starts fail (the three-attempt ladder, its GPU-layer drop)
+
+
+def capture_12b(tmp, kw):
+    """A 12b night through the fake host: every job's argv, timeout and model env in order, every model start, every job's outcome. The fixture is this, run on main."""
+    w, host, cfg = P.night(tmp, "12b", cfg_kw=dict(P.ALL_JOBS), job_s=60.0, **kw)
     rc = w.run()
-    got = {"rc": rc, "llm": [_norm(a, tmp_path) for a in P.llm_starts(host)],
-           "jobs": [{"argv": _norm(j["argv"], tmp_path), "timeout": j["timeout"],
-                     "env": {k: j["env"].get(k) for k in ("GEMMA_SERVER_URL", "ZOE_DIGEST_LLM_TIMEOUT_SCALE", "MEMORY_DIGEST_MODEL")}} for j in host.jobs_run],
-           "status": [[r["name"], r["backend"], r["status"]] for r in w.jobs]}
-    assert got == MAIN_12B[label]
     assert "profile" not in w.rec and P.FakeProxy.made == []
+    return {"rc": rc, "llm": [_norm(a, tmp) for a in P.llm_starts(host)],
+            "jobs": [{"argv": _norm(j["argv"], tmp), "timeout": j["timeout"],
+                      "env": {k: j["env"].get(k) for k in ("GEMMA_SERVER_URL", "ZOE_DIGEST_LLM_TIMEOUT_SCALE", "MEMORY_DIGEST_MODEL")}} for j in host.jobs_run],
+            "status": [[r["name"], r["backend"], r["status"]] for r in w.jobs]}
+
+
+@pytest.mark.parametrize("label", sorted(CAPTURES))
+def test_the_12b_profile_runs_mains_jobs_in_mains_order_with_mains_args_and_retries(tmp_path, monkeypatch, label):
+    """``fixtures/night_12b_main.json`` (its ``_note`` names the main commit and how to regenerate it) = ``capture_12b`` run on origin/main."""
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
+    assert capture_12b(tmp_path, CAPTURES[label]) == MAIN_12B[label]
 
 
 def test_the_12b_profile_has_no_thinking_order_or_moe_retry_of_its_own():
@@ -56,11 +64,45 @@ def test_the_12b_profile_has_no_thinking_order_or_moe_retry_of_its_own():
 
 # ── 1. thinking per job ──
 
-SUN_UTC = dt.datetime(2026, 12, 13, 18, 0, tzinfo=dt.timezone.utc).timestamp()     # a Sunday in UTC: dreaming's weekly phases run
-MON_UTC = SUN_UTC + 86400.0
+WEEKLY = dt.datetime(2026, 12, 13, 18, 30, tzinfo=dt.timezone.utc).timestamp()      # Monday 02:30 in Perth: the night that starts on the local Sunday evening
+DAILY = WEEKLY + 86400.0
 
 
-def test_the_26b_thinks_only_in_the_jobs_the_bench_shows_a_gain_and_dreaming_only_on_its_weekly_night():
+def _digest_is_sunday_expr():
+    """``memory_digest.run_dreaming_cycle``'s own ``is_sunday = ...`` expression, read from its source (never imported: zoe-data's import is heavy)."""
+    tree = ast.parse((P.REPO / "services" / "zoe-data" / "memory_digest.py").read_text())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "run_dreaming_cycle")
+    (node,) = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and [getattr(t, "id", "") for t in n.targets] == ["is_sunday"]]
+    return compile(ast.Expression(node.value), "memory_digest.is_sunday", "eval")
+
+
+@pytest.mark.parametrize("zone", ["Australia/Perth", "America/Los_Angeles"])
+def test_the_windows_weekly_night_is_dreamings_own_rule_in_an_eastern_and_a_western_zone(monkeypatch, zone):
+    monkeypatch.setenv("ZOE_TIMEZONE", zone)
+    sys.path.insert(0, str(P.REPO / "services" / "zoe-data"))
+    try:
+        from time_utils import today_for_zoe_tz
+    finally:
+        sys.path.remove(str(P.REPO / "services" / "zoe-data"))
+    expr, seen = _digest_is_sunday_expr(), set()
+    start = dt.datetime(2026, 12, 12, 0, 0, tzinfo=dt.timezone.utc)
+    for h in range(0, 24 * 4, 1):                                  # every hour from Saturday to Tuesday (UTC), across both zones' weekly boundaries
+        at = start + dt.timedelta(hours=h)
+
+        class Pinned(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+        fake = types.SimpleNamespace(datetime=Pinned, timezone=dt.timezone, timedelta=dt.timedelta)
+        theirs = eval(expr, {"datetime": fake, "today_for_zoe_tz": today_for_zoe_tz})  # noqa: S307 - dreaming's own expression, from the repo
+        assert nw.dreaming_weekly_night(at.timestamp()) == theirs, (zone, at)
+        seen.add(theirs)
+    assert seen == {True, False}
+
+
+def test_the_26b_thinks_only_in_the_jobs_the_bench_shows_a_gain_and_dreaming_only_on_its_weekly_night(monkeypatch):
+    monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
+    SUN_UTC, MON_UTC = WEEKLY, DAILY
     for t in (SUN_UTC, MON_UTC):
         assert P26.thinks("night_mind", t) and P26.thinks("self_review", t) and not P26.thinks("digest", t)
         assert P26.thinks("struggle_proposals", t) and P26.thinks("omi_day_review", t)           # unlisted: the proxy's default, as on main
@@ -111,12 +153,13 @@ def _thinking_per_job(w):
     return seen
 
 
-def test_a_26b_night_sets_thinking_per_job_and_the_report_says_which_model_thought(tmp_path):
+def test_a_26b_night_sets_thinking_per_job_and_the_report_says_which_model_thought(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
     w, host, cfg = P.full_night(tmp_path)
     seen = _thinking_per_job(w)
     assert w.run() == nw.EXIT_OK, w.outcome
     on_model = {n: t for n, t in seen if t is not None and n != "extract_prepass"}          # extract_prepass: its script is absent here, so skipped (not noted)
-    weekly = dt.datetime.fromtimestamp(host.jobs_run[0]["t"], dt.timezone.utc).weekday() == 6
+    weekly = nw.dreaming_weekly_night(host.jobs_run[0]["t"])
     assert on_model == {"digest": False, "night_mind": True, "self_review": True, "struggle_proposals": True, "dreaming": weekly, "omi_cleanread": True, "omi_day_review": True}
     jobs = w.rec["profile"]["jobs"]
     assert {j["job"]: (j["model"], j["thinking"]) for j in jobs} == {n: ("26b-tuned", t) for n, t in on_model.items()}
@@ -204,3 +247,16 @@ def test_a_26b_that_dies_mid_night_with_the_12b_unusable_runs_nothing_more_says_
     md = next(cfg.report_dir.glob("*.md")).read_text()
     assert "night model down mid-night:** the 26b-tuned model stopped answering /health before job extract_prepass" in md          # the next job in the order
     assert T.wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
+
+
+if __name__ == "__main__":          # regenerate the fixture: run THIS file from a checkout of main, ``python3 tests/unit/test_night_26b_jobs.py <main sha>`` (fake host, temp dirs only)
+    import os
+    import tempfile
+    os.environ["ZOE_ROUTER_SELFTRAIN"] = "off"
+    out = {"_note": f"capture_12b() of tests/unit/test_night_26b_jobs.py run on origin/main {sys.argv[1] if len(sys.argv) > 1 else '?'}; regenerate: copy that file into a checkout "
+                    "of main and run it with python3 and the commit sha; machine-compared, so minified"}
+    for name, kw in CAPTURES.items():
+        tmp = Path(tempfile.mkdtemp())
+        nw.bk.Window.HARNESS_LOCK = str(tmp / "harness.lock")
+        out[name] = capture_12b(tmp, kw)
+    print(json.dumps(out, sort_keys=True, separators=(",", ":")))

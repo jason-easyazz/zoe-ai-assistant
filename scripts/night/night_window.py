@@ -185,7 +185,7 @@ class NightProfile:
     server_args: tuple = ()              # (flag, value) set or replaced LAST on the llama-server command
     proxy: str = ""                      # a ``night_llm_proxy.PROFILES`` key; "" = no proxy (the jobs talk to the server directly)
     job_thinking: tuple = ()             # ((job, "on" | "off" | "weekly"), ...) through the proxy; an unlisted job keeps the proxy's default (on). "weekly" = on only on the
-                                         # night dreaming runs its weekly phases (its own predicate: the UTC weekday is Sunday), off otherwise
+                                         # night dreaming runs its weekly phases (``dreaming_weekly_night``), off otherwise
     job_order: tuple = ()                # the order the jobs run in (unlisted ones after, in the unit's order); () = the unit's order
     retry_cpu_moe_step: int = 0          # the LAST load attempt raises --n-cpu-moe by this (more experts on the CPU) instead of dropping GPU layers; 0 = drop GPU layers
 
@@ -196,7 +196,7 @@ class NightProfile:
     def thinks(self, job: str, now: float) -> bool:
         """Does ``job`` think tonight (``now`` = epoch seconds)? Only meaningful behind a proxy (the 12b's server runs ``--reasoning off``)."""
         mode = dict(self.job_thinking).get(job, "on")
-        return mode == "on" or (mode == "weekly" and dt.datetime.fromtimestamp(now, dt.timezone.utc).weekday() == 6)
+        return mode == "on" or (mode == "weekly" and dreaming_weekly_night(now))
 
     def ordered(self, jobs: "list[Any]") -> "list[Any]":
         """``jobs`` (each with a ``name``) in this profile's order; the same list, untouched, for a profile with no order of its own (the 12b)."""
@@ -204,6 +204,22 @@ class NightProfile:
             return jobs
         rank = {n: i for i, n in enumerate(self.job_order)}
         return sorted(jobs, key=lambda j: rank.get(j.name, len(rank)))
+
+
+#: dreaming's weekly night: the household-local date this many hours back is a Sunday (``memory_digest.run_dreaming_cycle``'s ``is_sunday``; a parity test drives both)
+DREAMING_WEEKLY_BACK_H = 6
+
+
+def dreaming_weekly_night(now: float) -> bool:
+    """Does dreaming run its weekly phases at ``now`` (epoch seconds)? The SAME zone helper dreaming calls (``time_utils.today_for_zoe_tz``: ``ZOE_TIMEZONE``,
+    which the jobs inherit from the window's env, else its default) on the instant ``DREAMING_WEEKLY_BACK_H`` hours back. Only the 26B's thinking choice reads it."""
+    zd = str(REPO / "services" / "zoe-data")
+    sys.path.insert(0, zd)
+    try:
+        from time_utils import today_for_zoe_tz
+    finally:
+        sys.path.remove(zd)
+    return today_for_zoe_tz(dt.datetime.fromtimestamp(now, dt.timezone.utc) - dt.timedelta(hours=DREAMING_WEEKLY_BACK_H)).weekday() == 6
 
 
 DEFAULT_NIGHT_PROFILE = "12b"
