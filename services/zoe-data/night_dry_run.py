@@ -1,4 +1,8 @@
-"""The night jobs' PRACTICE MODE: every read and every model call as in a real run, and NO write.
+"""The night jobs' PRACTICE MODE: NO write, and the same model calls as a real run; reads are approximate.
+
+The guarantee is exactly this: (1) nothing is written; (2) every model call a real run makes is made, with the same prompts; (3) reads are
+APPROXIMATE: a read that only follows a suppressed write is skipped with it (the neighbour rows REM reads inside its night write, a
+synthesis row's post-check and re-read after its refused ingest). The purpose is model-call timing for a new night model, not read parity.
 
 Three night jobs (the digest, dreaming, the pendant clean read) had no way to run without changing the household's stores, so a new
 night model could not be rehearsed on them in daylight. ``--dry-run`` on their CLIs (or ``dry_run=True`` on their entry functions)
@@ -17,13 +21,17 @@ Two layers, so a write is refused even where nobody thought to put a guard:
 
 The state is PROCESS-wide, not a context variable: the memory store runs its calls on executor threads and schedules background
 ticks, and neither inherits a context. A CLI calls ``enable()`` once, BEFORE it opens the database pool, and never turns it off (a
-background write scheduled during the run cannot land after it). Tests and the lab use ``scope()``.
+background write scheduled during the run cannot land after it). An entry function's ``dry_run=True`` uses ``async_scope()``: the
+memory store's deferred access ticks are suppressed at their source (counted as ``memory.tick_access``), and before the scope ends it
+waits for every task started inside it; a task still running after ``LATE_TASK_WAIT_S`` keeps the mode ON until it finishes, so nothing
+started in a practice run ever runs outside it. Tests use ``scope()`` (each test's own event loop ends inside it).
 
 ``summary()`` is counts by kind only: ``memory.ingest``, ``db.update.omi_segments``, ``store.upsert``, ``file.reject_ledger`` ...
 Never a fact, a name or a turn (the logs are privacy-swept).
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import re
@@ -32,6 +40,9 @@ from collections import Counter
 from typing import Any, Callable, Iterator
 
 _ACTIVE = False
+_ENABLED = False                              # enable(): on for the rest of the process
+_LATE: "set[asyncio.Task]" = set()           # tasks started in an async_scope that outlived its wait: the mode stays on until they end
+LATE_TASK_WAIT_S = 60.0
 _LEDGER: "Counter[str]" = Counter()
 _LOCK = threading.Lock()
 
@@ -43,8 +54,19 @@ def active() -> bool:
 
 def enable() -> None:
     """Turn the practice mode on for the rest of this process (a CLI's ``--dry-run``; call it before ``init_pool``)."""
+    global _ACTIVE, _ENABLED
+    _ACTIVE = _ENABLED = True
+
+
+def _off() -> None:
+    """End a scope: the mode stays on while the process is enabled or a late task from a practice run is still running."""
     global _ACTIVE
-    _ACTIVE = True
+    _ACTIVE = _ENABLED or bool(_LATE)
+
+
+def _late_done(task: "asyncio.Task") -> None:
+    _LATE.discard(task)
+    _off()
 
 
 @contextlib.contextmanager
@@ -62,7 +84,32 @@ def scope(on: bool = True) -> Iterator[None]:
     try:
         yield
     finally:
-        _ACTIVE = False
+        _off()
+
+
+@contextlib.asynccontextmanager
+async def async_scope(on: bool = True) -> "Any":
+    """``scope()`` for an entry function: before the mode ends, every task started inside it is awaited (bounded); one still running
+    keeps the mode ON until it ends. Nothing a practice run started can write after it returns."""
+    global _ACTIVE
+    if not on or _ACTIVE:
+        yield
+        return
+    before = asyncio.all_tasks()
+    with _LOCK:
+        _LEDGER.clear()
+    _ACTIVE = True
+    try:
+        yield
+    finally:
+        new = {t for t in asyncio.all_tasks() - before if t is not asyncio.current_task() and not t.done()}
+        if new:
+            await asyncio.wait(new, timeout=LATE_TASK_WAIT_S)
+        for t in new:
+            if not t.done():
+                _LATE.add(t)
+                t.add_done_callback(_late_done)
+        _off()
 
 
 def would(kind: str, n: int = 1) -> None:

@@ -5659,6 +5659,9 @@ class MemoryService:
         vs 44-58 ms without, against the fallback's 0.40 s budget. Coalescing keeps a burst of packets (the harness, a busy
         household) to one write per user instead of two per packet. Same final metadata: ``access_count`` +1 per read that
         returned the row, the same distinct-query bookkeeping; only ``last_accessed`` is the flush time."""
+        import night_dry_run
+        if night_dry_run.skip("memory.tick_access"):     # a night job's practice run: the tick is a write, suppressed at its source
+            return
         delay = _tick_defer_s()
         if delay <= 0.0:
             coro = self._tick_access(user_id, ids) if query is None else self.tick_access(user_id, ids, query=query)

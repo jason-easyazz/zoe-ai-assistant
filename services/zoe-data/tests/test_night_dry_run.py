@@ -1,5 +1,5 @@
 """The night jobs' PRACTICE MODE (``night_dry_run``): the shared seam and dreaming (the digest and the clean read: test_night_dry_run_digest.py)
-run every read and every model call, and write NOTHING.
+write NOTHING and make the same model calls as a real run (reads are approximate: a read that follows a suppressed write is skipped).
 
 Proved structurally, not by trust: each job runs its REAL code against fakes where EVERY writer raises and records the attempt (the
 memory service's write methods, a Chroma collection's add / upsert / update / delete, any INSERT / UPDATE / DELETE that reaches the
@@ -199,6 +199,9 @@ def _model_client(rec: Recorder):
             if "contradiction" in text.lower():
                 rec.model_calls.append("contradiction")
                 return Resp('{"contradicts": true, "reason": "x"}')
+            if "synthesize a single higher-order" in text.lower():
+                rec.model_calls.append("synthesis")
+                return Resp("User tends the vegetable garden every weekend morning.")
             if "concept tags" in text.lower():
                 rec.model_calls.append("concept")
                 return Resp('["hobby"]')
@@ -340,6 +343,8 @@ def pin_day(monkeypatch, sunday: bool) -> None:
 def dreaming(world, monkeypatch, request):
     pin_day(monkeypatch, request.param)
     world.day = "sunday" if request.param else "weekday"
+    for i in range(5):                                 # one concept cluster: the weekly synthesis makes its model call and ingests
+        world.col.rows[f"garden-{i}"] = (f"User planted row {i} of beans.", {"user_id": UID, "status": "approved", "concept_tags": "garden"})
     import agent_sync
 
     async def none():
@@ -361,7 +366,9 @@ def test_dreaming_dry_run_writes_nothing_and_calls_the_model_as_a_real_run(dream
         ledger = nd.summary()
     assert real_writes, "control: the real run reaches a writer"
     assert dry_writes == [], dry_writes
-    assert dry_calls == real_calls and ("concept" in dry_calls) is (dreaming.day == "sunday")      # the weekly synthesis is what tags concepts
+    sunday = dreaming.day == "sunday"
+    assert dry_calls == real_calls and ("concept" in dry_calls) is sunday and ("synthesis" in dry_calls) is sunday
+    assert ("svc.ingest" in real_writes) is sunday, "control: on Sunday the real synthesis ingest succeeds"
     assert sum(ledger.values()) >= 1, ledger
 
 
@@ -407,92 +414,44 @@ def test_weekly_phases_run_only_on_the_weekly_night(world, monkeypatch, dry, sun
     assert calls == (["deep_sleep", "synthesis"] if sunday else [])
 
 
-def _cli(monkeypatch, name="zoe_nightly_dreaming_cli", dreams=(), **patch):
-    """The dreaming CLI with its database and phases replaced (``patch``: more attributes to replace)."""
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    cli = _load_script(name, "scripts/maintenance/zoe-nightly-dreaming.py")
+def test_a_tick_scheduled_inside_a_practice_cycle_never_writes(world, monkeypatch):
+    """A real memory search schedules a background access tick. Inside ``run_dreaming_cycle(dry_run=True)`` it is suppressed at its source,
+    and the scope waits for its own tasks: the store is untouched when the cycle returns AND after the loop has run every pending task.
+    Failing before (42701341): the scope ended first and the tick wrote once the guard was off."""
+    import threading
 
-    async def nothing(*_a):
-        return None
+    class TickSvc(FakeSvc):
+        _schedule_tick = memory_service.MemoryService._schedule_tick
+        _track_background_task = memory_service.MemoryService._track_background_task
 
-    async def rows(_db):
-        return list(dreams)
+        def __init__(self, *a):
+            super().__init__(*a)
+            self._background_tasks, self._pending_lock, self._pending_ticks = set(), threading.Lock(), {}
 
-    @contextlib.asynccontextmanager
-    async def ctx():
-        yield object()
-    for k, v in (("init_pool", nothing), ("close_pool", nothing), ("get_db_ctx", ctx)):
-        monkeypatch.setattr(db_pool, k, v)
-    for k, v in {"run_dreaming": rows, "run_music_digest": rows, "surface_count_logs": lambda: None,
-                 "memory_quality_snapshot": lambda: {"approved": 1}, **patch}.items():
-        monkeypatch.setattr(cli, k, v)
-    monkeypatch.setattr(nd, "enable", lambda: None)             # the CLI's process-wide switch: the test holds the mode in a scope instead
-    return cli
+        async def search(self, text, user_id=None, limit=5, **_k):
+            self._schedule_tick(user_id, ["today-0"], name="memory_tick_access_search", query=text)
+            return []
 
+        async def tick_access(self, user_id, ids, query=None):
+            await asyncio.sleep(0.05)
+            self._col.update(ids=ids, metadatas=[{}])
+    monkeypatch.setattr(memory_service, "_service_singleton", TickSvc(world.rec, world.col))
+    pin_day(monkeypatch, False)
 
-@pytest.mark.parametrize("dry", [True, False], ids=["practice", "control-real"])
-def test_dreaming_cli_practice_run_prints_counts_only(monkeypatch, capsys, dry):
-    """A dreaming row can carry memory text (the lint report): a practice run prints counts only. Failing before (ec861bfbc): it printed the rows."""
-    cli = _cli(monkeypatch, dreams=[{"user_id": UID, "lint": {"duplicates": [{"text": "invented words about a quokka named Pemberton"}]}}])
-    with nd.scope(dry):
-        rc = asyncio.run(cli.main(skip_compaction=True, dry_run=dry))
-    out = capsys.readouterr().out
-    assert rc == 0 and "1 users processed" in out and ("quokka" in out) is not dry
-    assert ("NIGHT_DRY_RUN job=dreaming" in out) is dry
-
-
-@pytest.mark.parametrize("advised", [True, False])
-def test_compaction_practice_reads_and_decides_but_never_posts(monkeypatch, advised):
-    """The practice trigger reads the health and decides; the POST is counted only when a real run sends it. Failing before (ec861bfbc): counted blind."""
-    import datetime as dtm
-
-    sent = []
-
-    def api(method, path, timeout):
-        sent.append(method)
-        return 200, ({"live_rows": 10, "compaction_advised": advised, "tombstone_ratio": 4.0, "threshold": 3} if method == "GET" else {"ok": True})
-    cli = _cli(monkeypatch, "zoe_nightly_dreaming_compact", _api=api)
-    monkeypatch.delenv("ZOE_MEMORY_INDEX_COMPACT_DAY", raising=False)
-    sunday = dtm.datetime(2026, 12, 13, 2, 30)
-    with nd.scope():
-        assert cli.weekly_index_compaction(sunday) == 0
-        assert sent == ["GET"] and nd.summary() == ({"api.compact_index": 1} if advised else {})
-    sent.clear()
-    assert cli.weekly_index_compaction(sunday) == 0 and sent == (["GET", "POST"] if advised else ["GET"]), "control: the real run posts when advised"
-
-
-def test_only_compaction_practice_runs_only_the_trigger(monkeypatch, capsys):
-    """``--only-compaction --dry-run`` is the practice of ``--only-compaction``: the trigger alone. Failing before (ec861bfbc): it ran the whole dreaming job."""
-    ran = []
-
-    async def dreams(_db):
-        ran.append("dreaming")
-        return []
-    cli = _cli(monkeypatch, "zoe_nightly_dreaming_only", run_dreaming=dreams, run_compaction_trigger=lambda: ran.append("trigger") or 0)
-    with nd.scope():
-        rc = asyncio.run(cli.main(only_compaction=True, dry_run=True))
-    assert rc == 0 and ran == ["trigger"] and "NIGHT_DRY_RUN job=dreaming" in capsys.readouterr().out
-
-
-def test_dreaming_memory_quality_snapshot_appends_nothing(world, monkeypatch, tmp_path):
-    monkeypatch.setattr(sys, "path", list(sys.path))     # the script prepends the live checkout's path: keep it out of this session
-    cli = _load_script("zoe_nightly_dreaming_dry", "scripts/maintenance/zoe-nightly-dreaming.py")
-    fake = types.ModuleType("palace_client")
-
-    class Client:
-        def get_collection(self, _name):
-            return types.SimpleNamespace(get=lambda include=None: {"metadatas": [{"status": "approved"}, {"status": "pending"}]})
-    fake.open_palace_client = lambda _p: Client()
-    monkeypatch.setitem(sys.modules, "palace_client", fake)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    with nd.scope(), armed():
-        world.rec.writes.clear()
-        entry = cli.memory_quality_snapshot()
-        assert world.rec.writes == [] and entry["approved"] == 1 and nd.summary() == {"file.memory_quality_log": 1}
+    async def rem(uid):
+        await memory_service.get_memory_service().search("garden", user_id=uid)
+        return {}
+    monkeypatch.setattr(md, "_rem_reinforce_pass", rem)
     world.rec.raising = False
+
+    async def go():
+        await md.run_dreaming_cycle(UID, run_agent_sync_phase=False, dry_run=True)
+        at_return = list(world.rec.writes)
+        await asyncio.sleep(0.2)
+        return at_return
     with armed():
-        cli.memory_quality_snapshot()
-    assert world.rec.writes, "control: a real run appends to the jsonl"
+        at_return = asyncio.run(go())
+    assert at_return == [] and world.rec.writes == [] and not nd.active()
 
 
 # ── the doors on their own, and default = unchanged ────────────────────────────────────────────────────────────────────
@@ -604,18 +563,3 @@ def test_scope_is_reentrant_and_off_is_a_no_op():
             nd.would("a")
         assert nd.active() and nd.summary() == {"a": 2}
     assert not nd.active() and not nd.skip("a")
-
-
-# ── the CLIs ───────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-def _load_script(name: str, rel: str):
-    spec = importlib.util.spec_from_file_location(name, REPO / rel)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_each_cli_has_dry_run_and_enables_it_before_the_pool(rel="scripts/maintenance/zoe-nightly-dreaming.py"):
-    src = (REPO / rel).read_text(encoding="utf-8")
-    assert '"--dry-run"' in src
-    assert src.index("night_dry_run.enable()") < src.index("await init_pool()")

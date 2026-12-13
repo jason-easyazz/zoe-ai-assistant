@@ -1820,7 +1820,7 @@ class NightWindow(bk.Window):
         self.profile_name = cfg.night_profile or DEFAULT_NIGHT_PROFILE      # the profile being loaded: --night-profile, or 12b after a fallback
         self.profile_sizes: "dict[str, int]" = {}                            # a fixed profile's arithmetic entry (its RESIDENT bytes)
         #: the night proxy's constructor (a seam: the tests hand in a double); started only by a profile with a proxy, stopped on every way out of ``run_jobs``
-        self.proxy_factory: "Callable[[str, str, str], Any]" = lambda upstream, profile, stats: nlp.NightLLMProxy(upstream, profile, stats)
+        self.proxy_factory: "Callable[[str, str, str, float], Any]" = lambda upstream, profile, stats, speed: nlp.NightLLMProxy(upstream, profile, stats, speed_scale=speed)
         self.night_lost = ""                           # non-empty = the 12B never loaded on this night (after the one retry): the morning ALARM says why
 
     # ── bookkeeping ──
@@ -2545,10 +2545,14 @@ class NightWindow(bk.Window):
     # ── named night profiles: the same-night fallback to the 12b ──
     def profile_unusable(self) -> str:
         """Why tonight's fixed profile cannot be tried ('' = it can): its model file is missing, the build cannot run it (or ``--version`` does not confirm b11194), its
-        own breaker is tripped, or its tensor table is unreadable. Called in preflight, BEFORE anything is stopped. Sets ``profile_sizes`` (the arithmetic's RESIDENT bytes) when usable."""
+        own breaker is tripped, or its tensor table is unreadable (an EMPTY file is malformed, not missing: it counts for the breaker). Called in preflight, BEFORE anything is stopped. Sets ``profile_sizes`` (the arithmetic's RESIDENT bytes) when usable."""
         cfg, prof = self.cfg, self.profile
         path = cfg.model_path(prof.name)
-        if not self.host.file_size(path):
+        try:
+            size = self.host.file_size(path)
+        except Exception as exc:  # noqa: BLE001 - a size probe that raises (not just returns None) still falls back, before anything is stopped (its type only)
+            return f"its model file {path} could not be checked ({type(exc).__name__})"
+        if size is None:
             return f"its model file {path} is not on disk"
         if not cfg.binary or "b9733" in cfg.binary or "build-jetson-new" in cfg.binary:
             return f"it needs the b11194 llama.cpp build (--reasoning, --n-cpu-moe); the binary is {cfg.binary or 'the parked unit binary'}"
@@ -2567,16 +2571,18 @@ class NightWindow(bk.Window):
             self.record_load(False, why)                   # a 26B failure for ITS breaker, as an unreadable tensor table is
             self.load_recorded = False
             return why
-        if prof.n_cpu_moe is None:
-            self.profile_sizes = {prof.name: self.host.file_size(path) or 0}
-            return ""
         try:
-            split = self.resident_split(path, prof.n_cpu_moe)
+            if not size:
+                raise ValueError("an empty GGUF")          # present but 0 bytes: MALFORMED (no tensor table), so it counts for the breaker, not as missing
+            split = self.resident_split(path, prof.n_cpu_moe) if prof.n_cpu_moe is not None else None
         except Exception as exc:  # noqa: BLE001 - ANY failure of the probe falls back (its type only: a message could carry a path or file bytes)
             why = f"its tensor table could not be read ({type(exc).__name__})"
             self.record_load(False, why)                   # a 26B failure for ITS breaker (the profile is still 26b here) ...
             self.load_recorded = False                     # ... and not this run's record: the 12b's own load still records itself
             return why
+        if split is None:                                  # no MoE split: the whole file counts
+            self.profile_sizes = {prof.name: size}
+            return ""
         self.profile_sizes = {prof.name: split["resident"]}
         self.event(f"night profile {prof.name}: {split['total'] / MIB:.0f} MiB file = {split['experts_cpu'] / MIB:.0f} MiB experts on the CPU (mmap'd page cache) "
                    f"+ {split['resident'] / MIB:.0f} MiB resident; the arithmetic counts the resident part")
@@ -2906,7 +2912,7 @@ class NightWindow(bk.Window):
                 self.exec_job(job, "12B", self.cfg.port, model_name, scale)
             return
         stats = self.cfg.night_dir / f"{self.run_id}-proxy-stats.json"
-        px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats))
+        px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats), scale)    # the speed scale reaches the proxy's upstream deadlines too
         try:
             px.start()                    # inside the try: start() has its serving thread up before it writes the stats file, and a failed write must still stop it
             jscale = math.ceil(scale * px.timeout_scale * 10) / 10            # the measured decode speed times the proxy's thinking room + one retry

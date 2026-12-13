@@ -44,8 +44,8 @@ GOLDEN_JOBS = [
 class FakeProxy:
     made: "list[FakeProxy]" = []
 
-    def __init__(self, upstream, profile, stats):
-        self.upstream, self.profile, self.stats_path = upstream, profile, stats
+    def __init__(self, upstream, profile, stats, speed_scale=None):
+        self.upstream, self.profile, self.stats_path, self.speed_scale = upstream, profile, stats, speed_scale
         self.port, self.timeout_scale, self.started, self.stopped = 41777, 2.4, False, False
         FakeProxy.made.append(self)
 
@@ -158,6 +158,7 @@ def test_a_26b_tuned_night_runs_its_jobs_through_the_proxy_and_stops_it(tmp_path
     assert px.started and px.stopped and px.profile == "26b-tuned" and px.upstream == f"http://127.0.0.1:{cfg.port}"
     on_model = assert_every_model_job_uses_the_proxy(w, host, cfg)
     scale = nw.digest_timeout_scale(w.speed.get("decode_tps"))
+    assert px.speed_scale == scale > 1                     # the measured-speed factor the jobs' waits carry reaches the proxy's upstream deadlines too
     assert {j["env"]["ZOE_DIGEST_LLM_TIMEOUT_SCALE"] for j in on_model} == {str(math.ceil(scale * 2.4 * 10) / 10)}
     assert w.rec["profile"] == {"asked": "26b-tuned", "chosen": "26b-tuned", "ran": "26b-tuned"} and w.rec["proxy"]["retries"] == 1
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 0
@@ -201,8 +202,8 @@ def test_the_real_proxy_is_shut_down_when_its_first_stats_write_fails(tmp_path):
     import night_llm_proxy as nlp
     made = []
 
-    def factory(upstream, profile, _stats):
-        made.append(nlp.NightLLMProxy(upstream, profile, str(tmp_path / "no-such-dir" / "stats.json")))     # start() binds and serves, then the write raises
+    def factory(upstream, profile, _stats, speed):
+        made.append(nlp.NightLLMProxy(upstream, profile, str(tmp_path / "no-such-dir" / "stats.json"), speed_scale=speed))     # start() binds and serves, then the write raises
         return made[-1]
     w, host, cfg = night(tmp_path, "26b-tuned")
     w.proxy_factory = factory
@@ -264,6 +265,41 @@ def test_a_missing_26b_file_falls_back_before_anything_is_stopped(tmp_path):
     assert w.run() == nw.EXIT_OK, w.outcome
     assert at_fallback == [True] and "not on disk" in w.rec["profile"]["fallback"]
     assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and FakeProxy.made == []
+
+
+@pytest.mark.parametrize("how", ["raises", "permission"])
+def test_a_26b_size_probe_that_raises_falls_back_before_anything_is_stopped(tmp_path, how):
+    """The size probe sat outside the guarded path: a ``file_size`` that RAISES (a host double, a path the stat refuses) crashed preflight instead of falling back.
+    Failing before (run once on origin/main 60d4e941a): the exception escaped ``run()``."""
+    w, host, cfg = night(tmp_path, "26b-tuned")
+    orig_size = host.file_size
+
+    def size(path):
+        if path == F26:
+            raise (ValueError("household words") if how == "raises" else PermissionError(13, "denied"))
+        return orig_size(path)
+    host.file_size = size
+    at_fallback = []
+    orig = w.fall_back_profile
+    w.fall_back_profile = lambda why: (at_fallback.append(stopped_nothing(host)), orig(why))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert at_fallback == [True] and "could not be checked" in w.rec["profile"]["fallback"] and "household" not in json.dumps(w.rec)
+    assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and FakeProxy.made == []
+
+
+def test_an_empty_26b_file_is_malformed_not_missing_and_counts_for_its_breaker(tmp_path):
+    """An EMPTY GGUF is on disk but has no tensor table: the fallback names the tensor table and the 26B's breaker counts it (a missing file does not).
+    Failing before (run once on origin/main 60d4e941a): the fallback said 'not on disk' and the breaker file was never written."""
+    w, host, cfg = night(tmp_path, "26b-tuned")
+    host.sizes[F26] = 0
+    at_fallback = []
+    orig = w.fall_back_profile
+    w.fall_back_profile = lambda why: (at_fallback.append(stopped_nothing(host)), orig(why))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert at_fallback == [True] and "tensor table" in w.rec["profile"]["fallback"] and "not on disk" not in w.rec["profile"]["fallback"]
+    assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and FakeProxy.made == []
+    assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1
+    assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0
 
 
 def test_repeated_26b_failures_trip_only_its_own_breaker_then_the_window_starts_on_12b_directly(tmp_path):
