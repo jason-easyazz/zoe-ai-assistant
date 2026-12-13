@@ -281,3 +281,37 @@ def test_the_caller_timeout_header_bounds_both_upstream_calls_and_is_not_forward
     assert seen == list(nlp.call_timeouts(nlp.PROFILES["26b-tuned"], 15.0)) and sum(seen) <= 15.0 * px.timeout_scale
     assert len(up.headers) == 2 and "content-type" in up.headers[0]                                   # both upstream calls were recorded with their headers
     assert all(nlp.CALLER_TIMEOUT_HEADER.lower() not in h for h in up.headers)                          # ... and neither carried the caller's header
+
+
+def test_the_clean_read_through_a_real_26b_tuned_proxy_gets_the_profile_and_the_upstream_answer(monkeypatch, tmp_path):
+    """End to end on loopback: ``omi_repass_clean.llm_from_url`` (its real httpx client, scaled as the window scales it) -> a REAL ``NightLLMProxy`` on the
+    26b-tuned profile -> a fake llama-server. The clean read sends ``enable_thinking: false`` itself, so the profile's rule for that request is: sent to the
+    server UNCHANGED (no thinking budget, no added token room), never retried, the reply's ``reasoning_content`` stripped, and the upstream call held to the
+    caller's own base from ``X-Zoe-Timeout-S`` (90 s), which is not forwarded. The caller gets the server's answer.
+    Negative control (run once): the same test on the ``12b`` profile fails (the upstream call gets no caller-base timeout: [None] != [90.0])."""
+    import asyncio
+    import omi_repass_clean as orc
+    monkeypatch.setenv("ZOE_DIGEST_LLM_TIMEOUT_SCALE", str(nlp.timeout_scale(nlp.PROFILES["26b-tuned"])))
+    timeouts = []
+    orig = nlp._Handler._upstream
+
+    def spy(self, method, body, timeout_s=None):
+        timeouts.append(timeout_s)
+        return orig(self, method, body, timeout_s)
+
+    monkeypatch.setattr(nlp._Handler, "_upstream", spy)
+    up = FakeUpstream([(200, reply("we went to the shops", reasoning="r" * 25))])
+    try:
+        with nlp.NightLLMProxy(up.url, "26b-tuned", stats_path=str(tmp_path / "stats.json")) as px:
+            text = "we um went to the the shops"
+            answer = asyncio.run(orc.llm_from_url(px.url, "night-model")(text))
+            st = px.stats()
+    finally:
+        up.close()
+    assert answer == "we went to the shops"
+    assert len(up.seen) == 1 and up.seen[0][0] == "/v1/chat/completions"
+    assert up.sent(0) == orc.request(text, "night-model")                                          # the job's own request, unchanged (thinking kept off)
+    assert up.sent(0)["chat_template_kwargs"] == {"enable_thinking": False} and "thinking_budget_tokens" not in up.sent(0)
+    assert nlp.CALLER_TIMEOUT_HEADER.lower() not in up.headers[0]
+    assert timeouts == [90.0]                                                                        # the caller's base, from its header
+    assert (st["calls"], st["calls_ok"], st["think_kept_off"], st["think_added"], st["retries"], st["reasoning_chars_stripped"]) == (1, 1, 1, 0, 0, 25)
