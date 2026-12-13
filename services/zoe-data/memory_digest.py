@@ -2759,6 +2759,56 @@ async def run_digest_for_all_active_users(db=None, cutoff=None) -> list[dict]:
     return results
 
 
+_WINDOW_REPORT_SCAN_FILES = 8                  # newest reports (by mtime) the gate will look at
+_WINDOW_REPORT_MAX_BYTES = 512 * 1024          # a larger report is doubt, not data
+
+
+def window_digest_finished(now=None, report_dir=None, max_age_h: float = 8.0) -> bool:
+    """True only when tonight's night-window report says its digest stage FINISHED (status ``ok`` or ``idle``), so the 03:00 loop need not run the digest again.
+
+    Reads the report the window already writes (``NIGHT_REPORT_DIR`` or ``~/.zoe/night-reports``, ``*.json``): a ``mode: night`` report whose ``started`` (local ISO) is
+    within ``max_age_h`` before ``now`` and whose ``jobs`` hold a ``digest`` job with a finished status. FAIL OPEN: a missing, unreadable, malformed, stale or
+    future-dated report, or a digest that did not finish, returns False and the loop runs the digest as it always did. Never raises.
+    BOUNDED: only the newest ``_WINDOW_REPORT_SCAN_FILES`` files by mtime are looked at, and a file over ``_WINDOW_REPORT_MAX_BYTES`` counts as doubt (skipped).
+    It does blocking file I/O, so the async loop must call it through ``asyncio.to_thread``.
+    """
+    import datetime as _dtm
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+
+    try:
+        now_dt = now or _dtm.datetime.now()
+        rdir = _Path(report_dir) if report_dir else _Path(_os.environ.get("NIGHT_REPORT_DIR") or _os.path.expanduser("~/.zoe/night-reports"))
+        days = {now_dt.strftime("%Y-%m-%d"), (now_dt - _dtm.timedelta(days=1)).strftime("%Y-%m-%d")}
+        stamped = []
+        for f in rdir.glob("*.json"):
+            try:
+                stamped.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        for _mt, f in sorted(stamped, key=lambda t: t[0], reverse=True)[:_WINDOW_REPORT_SCAN_FILES]:
+            if f.name[:10] not in days:
+                continue
+            try:
+                if f.stat().st_size > _WINDOW_REPORT_MAX_BYTES:
+                    continue
+                d = _json.loads(f.read_text())
+                if not isinstance(d, dict) or d.get("mode") != "night":
+                    continue
+                age_h = (now_dt - _dtm.datetime.fromisoformat(str(d.get("started")))).total_seconds() / 3600.0
+                if not (0.0 <= age_h <= max_age_h):
+                    continue
+                for j in d.get("jobs") or []:
+                    if isinstance(j, dict) and j.get("name") == "digest" and j.get("status") in ("ok", "idle"):
+                        return True
+            except (OSError, ValueError, TypeError):
+                continue
+    except Exception:  # noqa: BLE001 - fail open: the digest runs
+        return False
+    return False
+
+
 async def run_nightly_digest_pass(db=None) -> dict:
     """Selection + per-user digest + input probe, all against ONE cutoff instant.
 
@@ -3599,8 +3649,11 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
     """
     import datetime
+    from time_utils import today_for_zoe_tz
 
-    is_sunday = datetime.datetime.utcnow().weekday() == 6
+    # The weekly night is the one that STARTS on the household's local Sunday evening (the small hours of Monday): take the local date six hours back,
+    # so a 02:30 Monday run reads as Sunday in the HOUSEHOLD zone (``ZOE_TIMEZONE``, else ``time_utils``' own default; the UTC weekday was right only by the accident of an eastern zone).
+    is_sunday = today_for_zoe_tz(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=6)).weekday() == 6
     result: dict = {"user_id": user_id}
 
     rem = await _rem_reinforce_pass(user_id)
