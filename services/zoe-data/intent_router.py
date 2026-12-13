@@ -2003,6 +2003,8 @@ _PART_OF_DAY_TODAY_RE = re.compile(
 
 def _split_part_of_day(body: str) -> tuple[str, str]:
     """(words without the closing part of day, its HH:MM) - or (body, "") when it does not close the words that way."""
+    if re.search(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\bat\s+\d", body, flags=re.IGNORECASE):
+        return body, ""      # a clock time is said somewhere ("at 9pm tomorrow morning"): not ours, the NLU filler reads it as before
     m = _PART_OF_DAY_AFTER_DAY_RE.match(body)
     if m:
         head = m.group("head")
@@ -3702,7 +3704,7 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             if not row:
                 cursor = await db.execute(
                     "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
-                    " WHERE " + who_sql + " AND " + scope_sql + " AND li.text LIKE ? ESCAPE '\\'"
+                    " WHERE " + who_sql + " AND " + scope_sql + " AND LOWER(li.text) LIKE LOWER(?) ESCAPE '\\'"
                     " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC",
                     (user_id, scope_arg, f"%{_escape_like_pattern(item)}%"),
                 )

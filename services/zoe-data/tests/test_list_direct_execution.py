@@ -427,3 +427,45 @@ async def test_list_remove_an_open_match_is_taken_before_a_ticked_one(monkeypatc
     db = _like_db(monkeypatch, rows)
     result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
     assert not result.startswith("Which one") and len(_ticked(db)) == 1 and "i2" in _ticked(db)[0]
+
+
+@pytest.mark.asyncio
+async def test_list_remove_fallback_finds_a_differently_cased_twin_through_the_sql_itself(monkeypatch):
+    """The fallback's own SQL runs here against a store where LIKE is CASE-SENSITIVE (as on Postgres): "apple" must still
+    reach "Apples", so the same-item rule can pick it over "apple juice". Control: the statement without LOWER() finds only
+    "apple juice" and that one is ticked."""
+    import sqlite3
+
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA case_sensitive_like = ON")
+    con.execute("CREATE TABLE lists (id TEXT, user_id TEXT, list_type TEXT, visibility TEXT, deleted INTEGER, created_at TEXT)")
+    con.execute("CREATE TABLE list_items (id TEXT, list_id TEXT, text TEXT, completed INTEGER, deleted INTEGER)")
+    con.execute("INSERT INTO lists VALUES ('l1', 'family-admin', 'shopping', 'family', 0, '2026-01-01')")
+    con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 0, 0)", [("i1", "apple juice"), ("i2", "Apples")])
+    db = _FakeListDB([None, None])
+    real_execute = db.execute
+    seen = []
+
+    async def execute(sql, params=()):
+        if "LIKE" in sql:
+            db.calls.append((sql, tuple(params)))
+            rows = [dict(r) for r in con.execute(sql, tuple(params)).fetchall()]
+            seen.append(sorted(r["text"] for r in rows))
+
+            class _Rows(_Cursor):
+                async def fetchall(self):
+                    return rows
+
+            return _Rows()
+        return await real_execute(sql, params)
+
+    db.execute = execute
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "apple", "list_type": "shopping"}), "family-admin")
+    assert seen == [["Apples", "apple juice"]], seen
+    assert not result.startswith("Which one") and len(_ticked(db)) == 1 and "i2" in _ticked(db)[0]
+    like = [sql for sql, _ in db.calls if "LIKE" in sql][0]
+    assert [r["text"] for r in con.execute(like.replace("LOWER(li.text) LIKE LOWER(?)", "li.text LIKE ?"),
+                                           db.calls[[i for i, c in enumerate(db.calls) if "LIKE" in c[0]][0]][1]).fetchall()] == ["apple juice"]
