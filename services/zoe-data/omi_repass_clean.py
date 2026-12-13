@@ -306,16 +306,9 @@ async def pending_segments(db, limit: int = 2000) -> list:
 
 
 async def run(*, llm: Optional[Callable[[str], Any]], budget_s: float = 0.0, now: Callable[[], float] = time.monotonic, limit: int = 2000,
-              db_factory: Optional[Callable[[], Any]] = None, dry_run: bool = False) -> dict:
+              db_factory: Optional[Callable[[], Any]] = None) -> dict:
     """Clean every pending segment inside ``budget_s`` (0 = unbounded). Each write is ordered against the erase gate and the forget ledger, and lands only while
-    the verbatim is unchanged. Returns the counts-only summary (+ ``status``).
-
-    ``dry_run``: a practice run (``night_dry_run``): the same reads, model calls, guard and forget-ledger redaction, and NO ``UPDATE``; ``would_write`` counts
-    the rows it would have updated. Default False = unchanged."""
-    import night_dry_run
-    if dry_run and not night_dry_run.active():
-        with night_dry_run.scope():
-            return await run(llm=llm, budget_s=budget_s, now=now, limit=limit, db_factory=db_factory)
+    the verbatim is unchanged. Returns the counts-only summary (+ ``status``)."""
     import omi_recordings as omi
     import user_erase_gate as erase_gate
     if db_factory is None:
@@ -340,14 +333,9 @@ async def run(*, llm: Optional[Callable[[str], Any]], budget_s: float = 0.0, now
                     shown = await omi._redact_forgotten(uid, r["text"], strict=True)
                 except Exception:  # noqa: BLE001 - forget ledger unreadable: no display twin is stored (the raw line stays as it was)
                     continue
-                if night_dry_run.skip("db.update.omi_segments"):
-                    continue
                 await db.execute("UPDATE omi_segments SET clean_text = ?, clean_how = ? WHERE id = ? AND user_id = ? AND text = ?", (shown, r["how"], sid, uid, text))
                 await db.commit()
     out = summary(results)
     out["status"] = stop or ("nothing_to_do" if not todo else "ok")
     out["left"] = max(0, len(todo) - len(results))
-    if night_dry_run.active():
-        out["dry_run"] = True
-        out["would_write"] = night_dry_run.summary().get("db.update.omi_segments", 0)
     return out

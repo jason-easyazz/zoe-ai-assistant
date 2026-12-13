@@ -170,6 +170,10 @@ def weekly_index_compaction(now_local: datetime.datetime | None = None) -> int:
     print(reason, file=(sys.stderr if blocked else sys.stdout))
     if not run:
         return 1 if blocked else 0
+    import night_dry_run
+    if night_dry_run.skip("api.compact_index"):        # a practice run: the health GET and the decision ran; the POST is counted, never sent
+        print("practice run: the compaction request is NOT sent")
+        return 0
     try:
         status, result = _api("POST", "/api/memories/maintenance/compact-index", timeout=900)
     except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -204,7 +208,8 @@ def parse_args(argv: list[str] | None = None):
     group.add_argument("--only-compaction", action="store_true",
                        help="only the weekly drawers-index compaction trigger (needs zoe-data up)")
     ap.add_argument("--dry-run", action="store_true",
-                    help="practice run (night_dry_run): the same reads and model calls, NO write; the compaction trigger is skipped")
+                    help="practice run (night_dry_run): the same reads and model calls, NO write; the compaction trigger reads the index health "
+                         "and decides, and its POST is counted, never sent; output is counts only")
     return ap.parse_args(argv)
 
 
@@ -225,11 +230,10 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
     import night_dry_run
     if dry_run:
         night_dry_run.enable()                  # BEFORE the pool opens: the pool is then read only at the server too
-        if only_compaction or not skip_compaction:
-            night_dry_run.would("api.compact_index")      # a POST to zoe-data: never sent in a practice run
-        skip_compaction, only_compaction = True, False
     if only_compaction:
         rc = run_compaction_trigger()
+        if dry_run:
+            print(night_dry_run.line("dreaming"))
         if not rc:
             print("\nzoe-nightly-dreaming: compaction trigger complete")
         return rc
@@ -258,7 +262,7 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
             try:
                 dreaming_results = await run_dreaming(db)
                 print(f"Dreaming cycle complete: {len(dreaming_results)} users processed")
-                for row in dreaming_results:
+                for row in ([] if dry_run else dreaming_results):     # a row can carry memory text (the lint report): a practice run prints counts only
                     print(json.dumps(row, indent=2))
             except Exception as exc:
                 print(f"Dreaming cycle failed: {exc}", file=sys.stderr)
@@ -268,7 +272,7 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
             try:
                 music_results = await run_music_digest(db)
                 print(f"Music taste digest complete: {len(music_results)} users processed")
-                for row in music_results:
+                for row in ([] if dry_run else music_results):
                     print(json.dumps(row, indent=2))
             except Exception as exc:
                 print(f"Music taste digest failed: {exc}", file=sys.stderr)
