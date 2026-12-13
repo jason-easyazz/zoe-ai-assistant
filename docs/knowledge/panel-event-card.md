@@ -107,6 +107,10 @@ id), `parse` (a spoken revision), `touch_fields`. The event adapter is `panel_ev
 
 ## Known limits
 
+- **Must not be switched on before PR 2924 is on main.** A correction on the card that makes a household-visible event a health
+  event ("call it Physio", the Health chip) goes through the brain's `calendar_update_event` tool, which until that PR leaves
+  the event household-visible. The fix lives in the tool (it changes main with this flag off), so it is its own PR; this
+  card's own test of it returns here once that PR has landed.
 - The `calendar_create` executor stores title, day, time and category; a spoken length or place in the first request is not
   written (main's behaviour). Both can be set on the card afterwards (the update tool writes `end_time` and `location`).
 - A spoken change made in a conversation window counts as a follow-up (that is the window it came in).
