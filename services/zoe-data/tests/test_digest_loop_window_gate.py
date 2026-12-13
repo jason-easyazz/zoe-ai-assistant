@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import os
+import threading
 
 import pytest
 
@@ -97,3 +99,46 @@ def test_finished_window_skips_only_the_digest_and_records_it(monkeypatch):
 
 def test_unfinished_window_runs_the_digest_then_the_other_phases(monkeypatch):
     assert _drive(monkeypatch, False) == ["digest", "notice", "measure"]
+
+
+def test_a_finished_report_beyond_the_newest_n_is_not_read(tmp_path):
+    _report(tmp_path, name="2026-12-14-0001.json")                         # finished and tonight, but the OLDEST by mtime
+    old = tmp_path / "2026-12-14-0001.json"
+    os.utime(old, (1_000, 1_000))
+    for i in range(memory_digest._WINDOW_REPORT_SCAN_FILES):               # N newer files, none of them a finished night
+        _report(tmp_path, name=f"2026-12-10-{i}.json", mode="trial")
+    assert memory_digest.window_digest_finished(NOW, tmp_path) is False
+    os.utime(old, None)                                                    # newest again: seen
+    assert memory_digest.window_digest_finished(NOW, tmp_path) is True
+
+
+def test_an_oversized_report_is_doubt_and_the_digest_runs(tmp_path):
+    _report(tmp_path)
+    f = tmp_path / "2026-12-14.json"
+    d = json.loads(f.read_text())
+    d["pad"] = "x" * (memory_digest._WINDOW_REPORT_MAX_BYTES + 1)
+    f.write_text(json.dumps(d))
+    assert memory_digest.window_digest_finished(NOW, tmp_path) is False
+
+
+def test_the_loop_reads_the_reports_off_the_event_loop(monkeypatch):
+    seen = {}
+    loop_thread = threading.get_ident()
+
+    def fake_finished(*a, **k):
+        seen["thread"] = threading.get_ident()
+        return False
+
+    async def fake_pass(db=None):
+        return {"results": [], "input_seen": False, "newest_turn_age_hours": None}
+
+    async def nop():
+        return {}
+
+    import evolution_notice
+    monkeypatch.setattr(memory_digest, "run_nightly_digest_pass", fake_pass)
+    monkeypatch.setattr(memory_digest, "window_digest_finished", fake_finished)
+    monkeypatch.setattr(evolution_notice, "run_evolution_notice", nop)
+    monkeypatch.setattr(evolution_notice, "run_measure_phase", nop)
+    asyncio.run(system._nightly_memory_pass())
+    assert seen["thread"] != loop_thread

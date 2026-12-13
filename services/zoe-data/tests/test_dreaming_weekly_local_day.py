@@ -35,8 +35,9 @@ def _pin_clock(monkeypatch, utc_instant: dt.datetime) -> None:
     monkeypatch.setattr(time_utils, "datetime", _Fixed)   # time_utils bound the class at import
 
 
-def _run_cycle(monkeypatch, utc_instant: dt.datetime, zone: str) -> dict:
-    monkeypatch.setenv("ZOE_TIMEZONE", zone)
+def _run_cycle(monkeypatch, utc_instant: dt.datetime, zone: "str | None") -> dict:
+    if zone is not None:
+        monkeypatch.setenv("ZOE_TIMEZONE", zone)
     calls: list[str] = []
 
     async def nop(*a, **k):
@@ -88,3 +89,17 @@ EAST, WEST = "Etc/GMT-8", "Etc/GMT+8"      # UTC+8 and UTC-8, no DST
 ])
 def test_weekly_phase_follows_the_local_sunday_night(monkeypatch, zone, instant, expected):
     assert _run_cycle(monkeypatch, instant, zone)["weekly"] == expected
+
+
+def _run_cycle_default(monkeypatch, utc_instant):
+    return _run_cycle(monkeypatch, utc_instant, None)
+
+
+def test_unset_zone_follows_the_zone_time_utils_defaults_to(monkeypatch):
+    """With ZOE_TIMEZONE unset the decision follows time_utils' own default zone (read from it, not restated here)."""
+    monkeypatch.delenv("ZOE_TIMEZONE", raising=False)
+    default = time_utils.zoe_timezone()
+    sunday_evening = dt.datetime(2026, 12, 13, 20, 30, tzinfo=default)      # a Sunday 20:30 in the default zone: six hours back is still Sunday
+    saturday_night = dt.datetime(2026, 12, 12, 20, 30, tzinfo=default)
+    assert _run_cycle_default(monkeypatch, sunday_evening.astimezone(UTC))["weekly"] == WEEKLY
+    assert _run_cycle_default(monkeypatch, saturday_night.astimezone(UTC))["weekly"] == []

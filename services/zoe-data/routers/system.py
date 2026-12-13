@@ -483,7 +483,7 @@ async def _nightly_memory_pass():
     """The 03:00 body: the digest (skipped ONLY when tonight's night-window report says its own digest finished; any doubt runs it), then the evolution phases."""
     try:
         from memory_digest import run_nightly_digest_pass, window_digest_finished  # type: ignore[import]
-        if window_digest_finished():
+        if await asyncio.to_thread(window_digest_finished):      # blocking file reads: off the event loop
             from memory_metrics import record_digest_skipped_by_window  # type: ignore[import]
             record_digest_skipped_by_window()
             logger.info("memory_digest: skipped - tonight's night window already ran the digest (its report says it finished)")
