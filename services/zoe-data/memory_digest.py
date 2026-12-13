@@ -3598,9 +3598,10 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 4 (Portrait)    — runs weekly (Sunday): synthesizes user portrait in SQLite
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
     """
-    import datetime
+    from time_utils import today_for_zoe_tz
 
-    is_sunday = datetime.datetime.utcnow().weekday() == 6
+    # The household's LOCAL weekday (the night window starts in the small hours, when the UTC date is still the day before).
+    is_sunday = today_for_zoe_tz().weekday() == 6
     result: dict = {"user_id": user_id}
 
     rem = await _rem_reinforce_pass(user_id)
