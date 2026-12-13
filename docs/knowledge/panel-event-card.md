@@ -70,7 +70,8 @@ signed in as someone else never counts. Reading the card follows the same rule.
   durable `erase_watermark` that `MemoryService.delete_user` writes before it erases) and read again after it. A member erase
   running before the create: nothing is written ("I can't add that just now"). A member erase that landed during the create:
   the row it CREATED is hard-erased by id (`calendar_forget.erase_event`), no card opens and only "Okay, I've let that go." is
-  said; the removal is tried twice, and a failure is logged at ERROR and said ("Something went wrong there..."). There is no
+  said; the removal is tried twice, and a failure (an unreachable store included: `erase_event` never reports one as
+  "nothing to erase") is logged at ERROR and said ("Something went wrong there..."). There is no
   durable retry marker (main's guarded writers have none either: `erase_watermark.guarded_write` raises on a failed undo); the
   row left behind is a calendar-less local event of the member, which main's member delete does not reach until the separate
   forget PR lands (see Known limits). Any other forget (an entity forget, `forget_member`'s stamp) during the create: the row stays, like main's own spoken create, but no card opens and the line names nothing.

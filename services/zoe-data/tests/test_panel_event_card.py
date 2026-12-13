@@ -523,6 +523,79 @@ def test_a_blip_in_the_removal_of_a_lost_create_is_retried_once(world, monkeypat
     assert not any(r.levelname == "ERROR" for r in caplog.records)
 
 
+@pytest.mark.parametrize("down", [
+    lambda: sqlite3.OperationalError("no such table: events"),
+    lambda: RuntimeError("Database pool not initialised"),
+])
+def test_an_unreachable_store_is_never_reported_as_erased(world, monkeypatch, down):
+    """The REAL ``calendar_forget.erase_event`` with its store unreachable in the shapes ``connected_accounts._no_store``
+    recognises ("no such table", a pool never initialised): a create that lost the race says the erase-failed line, never the
+    let-go line, and the row is still there. Control: the old ``erase_event`` (a ``_no_store`` error returned as 0 rows) says
+    the let-go line with the row still there."""
+    import calendar_forget
+    import db_compat
+    import db_pool
+    import intent_router
+
+    real = intent_router._execute_calendar_create_direct
+
+    async def _create(intent, user_id):
+        out = await real(intent, user_id)
+        _bump(user_id)
+        monkeypatch.setattr(db_compat, "get_compat_db", _unreachable)      # the store goes away after the write
+        return out
+
+    @asynccontextmanager
+    async def _unreachable():
+        raise down()
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(db_pool, "pool_ever_initialised", lambda: False)
+    assert calendar_forget._no_store(down())                                # the shape _no_store swallows
+    monkeypatch.setattr(intent_router, "execute_intent", _create)
+    out = _add(world)
+    assert out.line == core.ERASE_FAILED_LINE and out.forgotten
+    assert _row(world, "Zorbleton night") is not None
+
+    # control: the old shape (a _no_store error swallowed as "0 rows") answers the WRONG line with the row still there
+    async def _old(user_id, event_id):
+        try:
+            return await real_erase(user_id, event_id)
+        except Exception as exc:  # noqa: BLE001
+            if calendar_forget._no_store(exc):
+                return 0
+            raise
+
+    real_erase = calendar_forget.erase_event
+    monkeypatch.setattr(calendar_forget, "erase_event", _old)
+    world.con.execute("DELETE FROM events")
+    world.con.commit()
+    monkeypatch.setattr(db_compat, "get_compat_db", _pooled_of(world))
+    out = _add(world)
+    assert out.line == core.FORGOTTEN_LINE and _row(world, "Zorbleton night") is not None
+
+
+def _pooled_of(w):
+    """The world's own pooled connection again (after a test swapped it out)."""
+    import calendar_scenarios as cs
+
+    class _Tx(cs._Pooled):
+        def transaction(self):
+            @asynccontextmanager
+            async def tx():
+                yield
+                w.con.commit()
+            return tx()
+
+    pooled = _Tx(w.con, [])
+
+    @asynccontextmanager
+    async def _p():
+        yield pooled
+
+    return _p
+
+
 def test_a_member_delete_after_the_create_closes_the_card_and_the_row_is_the_members_like_any_other(world):
     """C, stated as a test: main's member delete (``calendar_forget.forget_user``) does not remove a member's local, calendar-less
     event made BEFORE it (the known gap, ledgered in ``forget_reach``); main's own spoken create leaves the same row. A separate

@@ -58,8 +58,9 @@ async def forget_user(user_id: str) -> int:
 
 async def erase_event(user_id: str, event_id: str) -> int:
     """HARD-delete ONE event of ``user_id`` (its alarms, attendees and the row itself) under the member's erase gate: a panel
-    just-added card's create that lost the race with a member erase (``panel_item_card.add``). Rows removed. Raises on any
-    failure but "nothing stored"; the caller never reports a failed erase as done."""
+    just-added card's create that lost the race with a member erase (``panel_item_card.add``). Rows removed. Raises on ANY
+    failure, an unreachable store included (the row it is asked to erase was just written, so "nothing stored" is never true
+    here); the caller never reports a failed erase as done."""
     uid, eid = str(user_id or "").strip(), str(event_id or "").strip()
     if not uid or not eid:
         return 0
@@ -75,8 +76,8 @@ async def erase_event(user_id: str, event_id: str) -> int:
                         cur = await db.execute(sql, (eid, uid))
                         n += int(getattr(cur, "rowcount", 0) or 0)
     except Exception as exc:  # noqa: BLE001
-        if _no_store(exc):
-            return 0
+        # NOT ``_no_store``-swallowed (unlike ``forget_user``): the card just WROTE this row, so a store that cannot be reached
+        # now (no pool, a missing table) means the row may still be there, never that it is gone.
         logger.error("CALENDAR event erase failed (%s): row NOT erased", type(exc).__name__)
         raise
     logger.info("CALENDAR event erase rows=%d", n)
