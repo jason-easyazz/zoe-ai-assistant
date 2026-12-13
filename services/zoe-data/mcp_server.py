@@ -2405,16 +2405,15 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         if "all_day" in args:
             updates.append("all_day=?")
             params.append(1 if args["all_day"] else 0)
-        if {"title", "category"}.intersection(args) and str(current.get("visibility") or "") == "family":
+        if {"title", "category"}.intersection(args):
             # A conversation's correction that makes the event a HEALTH one gets the privacy a health event has when it is
-            # created (conversational_visibility, ZOE_CALENDAR_HEALTH_PRIVATE): the household no longer sees it. Never the
-            # other way: nothing is widened, and an event that is already narrower than family is left as it is.
+            # created (conversational_visibility, ZOE_CALENDAR_HEALTH_PRIVATE): the household no longer sees it. Decided from
+            # the NEW words only, and applied by the UPDATE itself against the row's visibility AT WRITE TIME (no read-then-
+            # write gap): only a family-visible row is narrowed; nothing is ever widened, personal and busy rows stay as they are.
             from calendar_service import conversational_visibility
 
-            if conversational_visibility(str(args.get("title", current.get("title") or "")),
-                                         str(args.get("category", current.get("category") or ""))) == "personal":
-                updates.append("visibility=?")
-                params.append("personal")
+            if conversational_visibility(str(args.get("title") or ""), str(args.get("category") or "")) == "personal":
+                updates.append("visibility=CASE WHEN visibility='family' THEN 'personal' ELSE visibility END")
         if not updates:
             return {"error": "No fields to update"}
         from calendar_service import INSTANT_INPUTS, derive_instants
