@@ -1,33 +1,15 @@
-"""The night jobs' PRACTICE MODE: NO write, and the same model calls as a real run; reads are approximate.
+"""The night jobs' PRACTICE MODE: nothing is written; the jobs on top of it make the same model calls as a real run, reads approximate
+(a read that only follows a suppressed write is skipped with it). Purpose: model-call timing for a new night model, not read parity.
 
-The guarantee is exactly this: (1) nothing is written; (2) every model call a real run makes is made, with the same prompts; (3) reads are
-APPROXIMATE: a read that only follows a suppressed write is skipped with it (the neighbour rows REM reads inside its night write, a
-synthesis row's post-check and re-read after its refused ingest). The purpose is model-call timing for a new night model, not read parity.
+Two layers: (1) a job's own write sites ask ``skip(kind)`` (counted by kind, the job carries on as if it had written); (2) the storage
+doors refuse every write whatever code reaches them: ``db_pool`` (every connection acquired in the mode is READ ONLY at Postgres,
+whatever pool it comes from; the SQL classifier only feeds the count), ``memory_service.get_memory_service`` (a read-only proxy) and
+``_palace_client`` (read-only collections; a missing store reads empty and is not created; an existing one is never migrated).
 
-Three night jobs (the digest, dreaming, the pendant clean read) had no way to run without changing the household's stores, so a new
-night model could not be rehearsed on them in daylight. ``--dry-run`` on their CLIs (or ``dry_run=True`` on their entry functions)
-turns this mode on. It is plumbing only: product policy stays where it is.
-
-Two layers, so a write is refused even where nobody thought to put a guard:
-
-1. **The job's own write sites** ask ``skip(kind)``: in a practice run it counts the write it WOULD have made (by kind, never the
-   text) and the job carries on exactly as if it had (a would-be supersede still ends that fact's handling, as the real one does).
-2. **The storage doors** refuse every write in the process whatever code reaches them: ``db_pool`` (a write statement on an
-   ``AsyncpgCompat`` connection is counted and answered empty; a pool opened while the mode is on is READ ONLY at the server,
-   ``default_transaction_read_only``, so a raw connection's write fails at Postgres), ``memory_service.get_memory_service`` (a
-   proxy: reads pass, every other method is counted and refused) and ``memory_service._palace_client`` (the Chroma client: every
-   collection it hands out refuses ``add`` / ``upsert`` / ``update`` / ``delete`` / ``modify``), and the file writers the jobs
-   reach (the reject ledger, the memory-quality jsonl, the agent-sync files).
-
-The state is PROCESS-wide, not a context variable: the memory store runs its calls on executor threads and schedules background
-ticks, and neither inherits a context. A CLI calls ``enable()`` once, BEFORE it opens the database pool, and never turns it off (a
-background write scheduled during the run cannot land after it). An entry function's ``dry_run=True`` uses ``async_scope()``: the
-memory store's deferred access ticks are suppressed at their source (counted as ``memory.tick_access``), and before the scope ends it
-waits until no task started inside it is running (re-scanning, so a task's own children count); past ``LATE_TASK_WAIT_S`` a watcher
-keeps the mode ON until they end, so nothing started in a practice run ever runs outside it. Overlapping practice calls each hold it. Tests use ``scope()`` (each test's own event loop ends inside it).
-
-``summary()`` is counts by kind only: ``memory.ingest``, ``db.insert.open_loops``, ``store.upsert``, ``file.reject_ledger`` ...
-Never a fact, a name or a turn (the logs are privacy-swept).
+The state is PROCESS-wide (executor threads and background tasks see it). A CLI calls ``enable()`` BEFORE it opens its pool. An entry
+function uses ``async_scope()``: overlapping calls each hold the mode, and on exit (also when cancelled) a scope waits, with no time
+limit, until no task started inside it is running, then drops its hold. The store's access ticks are suppressed at their source.
+``summary()`` is counts by kind only, never a fact, a name or a turn.
 """
 from __future__ import annotations
 
@@ -42,8 +24,7 @@ from typing import Any, Callable, Iterator
 _ACTIVE = False
 _ENABLED = False                              # enable(): on for the rest of the process
 _SHADOW: "dict[str, list]" = {}             # user -> the rows this practice run's refused ingests would have stored (in memory only)
-_HOLDS = 0                                    # open scopes (overlapping practice calls each hold one) and late-task watchers
-LATE_TASK_WAIT_S = 60.0
+_HOLDS = 0                                    # open scopes (overlapping practice calls each hold one)
 _LEDGER: "Counter[str]" = Counter()
 _LOCK = threading.Lock()
 
@@ -73,7 +54,7 @@ def _hold() -> bool:
 
 
 def _release() -> None:
-    """Drop one hold: the mode stays on while the process is enabled or any scope or late-task watcher still holds it."""
+    """Drop one hold: the mode stays on while the process is enabled or any scope still holds it."""
     global _ACTIVE, _HOLDS
     _HOLDS = max(0, _HOLDS - 1)
     _ACTIVE = _ENABLED or _HOLDS > 0
@@ -93,43 +74,32 @@ def scope(on: bool = True) -> Iterator[None]:
         _release()
 
 
-async def _drain(before: "set[asyncio.Task]", deadline: "float | None") -> bool:
-    """Wait until no task started since ``before`` is still running, re-scanning after every wait (a task may start another one while
-    it is awaited). True when none is left; False at ``deadline``."""
-    loop = asyncio.get_running_loop()
-    while True:
-        new = {t for t in asyncio.all_tasks() - before if t is not asyncio.current_task() and not t.done()}
-        if not new:
-            return True
-        left = None if deadline is None else deadline - loop.time()
-        if left is not None and left <= 0:
-            return False
-        await asyncio.wait(new, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-
-
-async def _watch_late(before: "set[asyncio.Task]") -> None:
-    try:
-        await _drain(before, None)
-    finally:
-        _release()
+_DRAINING: "set[asyncio.Task]" = set()        # tasks that are themselves draining a scope: never waited on by another scope
 
 
 @contextlib.asynccontextmanager
 async def async_scope(on: bool = True) -> "Any":
-    """``scope()`` for an entry function: before its hold ends, ``_drain`` (bounded); past the bound a watcher holds the mode until the
-    tasks end. Nothing a practice run started writes after it returns; an overlapping call holds the mode on its own."""
+    """``scope()`` for an entry function. It holds the mode while it runs; on exit (also when cancelled) it waits, with no time limit,
+    until no task started inside it is still running (re-scanning, so a task's own children count; another scope's drain is not
+    waited on), then drops its hold. A practice run that never finishes stays visible; the mode never stays on after every scope ends."""
     if not on:
         yield
         return
-    before = asyncio.all_tasks()
+    before, me = asyncio.all_tasks(), asyncio.current_task()
     _hold()
     try:
         yield
     finally:
-        if await _drain(before, asyncio.get_running_loop().time() + LATE_TASK_WAIT_S):
+        _DRAINING.add(me)
+        try:
+            while True:
+                new = {t for t in asyncio.all_tasks() - before if t is not me and t not in _DRAINING and not t.done()}
+                if not new:
+                    break
+                await asyncio.wait(new, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            _DRAINING.discard(me)
             _release()
-        else:
-            asyncio.create_task(_watch_late(before | {asyncio.current_task()}), name="night_dry_run_late_watch")   # the hold moves to it
 
 
 def would(kind: str, n: int = 1) -> None:

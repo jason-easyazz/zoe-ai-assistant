@@ -529,3 +529,35 @@ def test_dreaming_memory_quality_snapshot_appends_nothing(world, monkeypatch, tm
     with armed():
         cli.memory_quality_snapshot()
     assert world.rec.writes, "control: a real run appends to the jsonl"
+
+
+# ── seam checks that live with the jobs (moved from part 1 for its size ceiling) ─────────────────────────────────────────
+
+def test_an_access_tick_is_suppressed_at_its_source():
+    """``MemoryService._schedule_tick`` (the real code) starts no task in a practice run and counts the tick."""
+    import threading
+
+    svc = types.SimpleNamespace(_background_tasks=set(), _pending_lock=threading.Lock(), _pending_ticks={})
+    svc._track_background_task = lambda coro, name: (coro.close(), started.append(name))
+    svc._tick_access = svc.tick_access = lambda *a, **k: asyncio.sleep(0)
+    started = []
+    with nd.scope():
+        memory_service.MemoryService._schedule_tick(svc, UID, ["row-1"], name="memory_tick_access_search", query="garden")
+        assert started == [] and nd.summary() == {"memory.tick_access": 1}
+    memory_service.MemoryService._schedule_tick(svc, UID, ["row-1"], name="memory_tick_access_search", query="garden")
+    assert started == ["memory_tick_access_search"], "control: a real read ticks"
+
+
+def test_a_real_up_to_date_store_is_unchanged_by_a_practice_open(monkeypatch, tmp_path):
+    """The real chromadb (skipped where it is not installed): a store made outside practice mode, reopened cold inside it, keeps every file
+    byte for byte."""
+    chromadb = pytest.importorskip("chromadb")
+    palace = tmp_path / "palace"
+    chromadb.PersistentClient(path=str(palace)).get_or_create_collection("c")
+    snap = {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()}
+    monkeypatch.setattr(memory_service, "_AUDIT_CLIENTS", {})
+    from chromadb.api.shared_system_client import SharedSystemClient
+    SharedSystemClient.clear_system_cache()
+    with nd.scope():
+        memory_service._palace_client(str(palace)).get_collection("c").count()
+    assert {p: p.read_bytes() for p in palace.rglob("*") if p.is_file()} == snap
