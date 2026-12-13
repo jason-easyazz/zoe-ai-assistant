@@ -406,7 +406,7 @@ async def test_list_remove_open_matches_behind_many_ticked_ones_are_still_seen(m
     result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
     assert result == "Which one: almond milk or oat milk?" and _ticked(db) == []
     read = [sql for sql, _ in db.calls if "li.completed FROM list_items" in sql][0]
-    assert "LIMIT" not in read.upper() and "LIKE" not in read.upper()      # the whole list is read; Python decides
+    assert "LIMIT" not in read.upper()      # no cut in SQL; Python decides among what could be meant
 
 
 @pytest.mark.asyncio
@@ -448,3 +448,51 @@ async def test_list_remove_only_a_ticked_match_is_re_ticked_as_on_main(monkeypat
     db = _like_db(monkeypatch, rows)
     result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
     assert result == "Removed milk from your list." and len(_ticked(db)) == 1 and "d1" in _ticked(db)[0]
+
+
+@pytest.mark.asyncio
+async def test_list_remove_a_plural_never_ticks_an_item_that_only_contains_the_singular(monkeypatch):
+    """"remove apples" with only "apple juice" open: the juice does not contain the spoken words and is not the same item, so
+    nothing is ticked (as on main). item_key decides whole-item equality only, never "contains"."""
+    rows = [{"id": "i1", "list_id": "l1", "text": "apple juice", "completed": 0}]
+    db = _like_db(monkeypatch, rows)
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "apples", "list_type": "shopping"}), "family-admin")
+    assert _ticked(db) == [] and "wasn't on your" in result
+
+
+@pytest.mark.asyncio
+async def test_list_remove_fallback_sql_returns_what_could_be_meant_and_nothing_else(monkeypatch):
+    """The fallback's own statement, run against a store where LIKE is case-sensitive (as on Postgres): for "apples" it
+    returns apple, Apples and apples juice (the stem, case-blind) and not bread; the item_key twin is then the one ticked."""
+    import sqlite3
+
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA case_sensitive_like = ON")
+    con.execute("CREATE TABLE lists (id TEXT, user_id TEXT, list_type TEXT, visibility TEXT, deleted INTEGER, created_at TEXT)")
+    con.execute("CREATE TABLE list_items (id TEXT, list_id TEXT, text TEXT, completed INTEGER, deleted INTEGER)")
+    con.execute("INSERT INTO lists VALUES ('l1', 'family-admin', 'shopping', 'family', 0, '2026-01-01')")
+    con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 0, 0)",
+                    [("i1", "apples juice"), ("i2", "Apple"), ("i3", "bread"), ("i4", "APPLES sauce")])
+    db = _FakeListDB([None, None])
+    real_execute, seen = db.execute, []
+
+    async def execute(sql, params=()):
+        if "li.completed FROM list_items" in sql:
+            db.calls.append((sql, tuple(params)))
+            got = [dict(r) for r in con.execute(sql, tuple(params)).fetchall()]
+            seen.append(sorted(r["text"] for r in got))
+
+            class _Rows(_Cursor):
+                async def fetchall(self):
+                    return got
+
+            return _Rows()
+        return await real_execute(sql, params)
+
+    db.execute = execute
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "apples", "list_type": "shopping"}), "family-admin")
+    assert seen == [["APPLES sauce", "Apple", "apples juice"]], seen
+    assert not result.startswith("Which one") and len(_ticked(db)) == 1 and "i2" in _ticked(db)[0]

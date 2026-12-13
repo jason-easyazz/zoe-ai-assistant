@@ -3710,29 +3710,32 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             )
             row = await cursor.fetchone()
             if not row:
-                # No exact match: read the list's items ONCE (same who/scope predicates) and decide in Python, so nothing the
-                # words could mean is hidden by a SQL filter (case, plural, a cut).
-                cursor = await db.execute(
-                    "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
-                    " WHERE " + who_sql + " AND " + scope_sql + " AND li.deleted=0 AND l.deleted=0"
-                    " ORDER BY l.created_at ASC, li.id ASC",
-                    (user_id, scope_arg),
-                )
+                # No exact match: ONE read of the items that could be meant, then Python decides. The SQL keeps to the words as
+                # spoken OR their item_key stem ("apples" -> "apple"), case-blind, so "apple", "Apples" and "apples juice" all
+                # come back and unrelated items do not; no LIMIT (a cut could hide the one meant).
                 from list_service import find_matching_item as _same_item, item_key as _item_key
 
+                want = item.strip().lower()
+                stem = _item_key(item) or want
+                cursor = await db.execute(
+                    "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
+                    " WHERE " + who_sql + " AND " + scope_sql
+                    + " AND (LOWER(li.text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(li.text) LIKE LOWER(?) ESCAPE '\\')"
+                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC",
+                    (user_id, scope_arg, f"%{_escape_like_pattern(item)}%", f"%{_escape_like_pattern(stem)}%"),
+                )
                 rows = [dict(r) for r in await cursor.fetchall()]
-                want, want_key = item.strip().lower(), _item_key(item)
 
-                def _holds(r) -> bool:      # the item's text contains the words (as said, or by item_key: "apples" in "apple juice")
-                    text = str(r.get("text") or "")
-                    return bool(text.strip()) and (want in text.lower() or (bool(want_key) and want_key in _item_key(text)))
+                def _holds(r) -> bool:      # the item's text contains the words AS SPOKEN (case-blind), as main's fallback did
+                    return want in str(r.get("text") or "").lower()
 
                 open_rows = [r for r in rows if not r.get("completed") and str(r.get("text") or "").strip()]
                 # 1. An open item that IS the words by item_key ("apples": apple; "apple": Apples) is the one meant, no question.
+                #    item_key is used for THIS only: whole-item equality, never "contains".
                 row = _same_item(open_rows, item)
                 if row is None:
-                    # 2. Otherwise the open items that CONTAIN the words: one is taken (an open one before a ticked one);
-                    #    several DIFFERENT ones (by item_key) -> tick nothing, ask which ("remove oat milk" then matches exactly).
+                    # 2. Otherwise the open items that CONTAIN the spoken words: one is taken; several DIFFERENT ones (by
+                    #    item_key) -> tick nothing, ask which ("remove oat milk" then matches exactly).
                     held = [r for r in open_rows if _holds(r)]
                     names: dict = {}
                     for r in held:
@@ -3740,7 +3743,7 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
                     if len(names) > 1:
                         shown = list(names.values())[:4]
                         return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
-                    row = (held or [r for r in rows if _holds(r)] or [None])[0]      # 3. else a ticked one, as main re-ticked it
+                    row = (held or [r for r in rows if r.get("completed") and _holds(r)] or [None])[0]      # 3. else a ticked one, as main
             if not row:
                 # Same ITEM spelled differently (plural / case / STT punctuation): list_service.item_key decides.
                 from list_service import find_matching_item
