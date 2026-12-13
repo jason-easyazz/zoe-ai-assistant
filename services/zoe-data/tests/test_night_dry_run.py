@@ -339,6 +339,7 @@ def pin_day(monkeypatch, sunday: bool) -> None:
 @pytest.fixture(params=[False, True], ids=["weekday", "sunday"])
 def dreaming(world, monkeypatch, request):
     pin_day(monkeypatch, request.param)
+    world.day = "sunday" if request.param else "weekday"
     import agent_sync
 
     async def none():
@@ -360,17 +361,19 @@ def test_dreaming_dry_run_writes_nothing_and_calls_the_model_as_a_real_run(dream
         ledger = nd.summary()
     assert real_writes, "control: the real run reaches a writer"
     assert dry_writes == [], dry_writes
-    assert dry_calls == real_calls and "concept" in dry_calls
-    assert any(k.startswith("night_write.") for k in ledger), ledger
+    assert dry_calls == real_calls and ("concept" in dry_calls) is (dreaming.day == "sunday")      # the weekly synthesis is what tags concepts
+    assert sum(ledger.values()) >= 1, ledger
 
 
 def test_dreaming_negative_control_guards_and_doors_removed(dreaming, monkeypatch):
     real_skip = nd.skip
     monkeypatch.setattr(nd, "skip", lambda kind, n=1: False if kind.startswith("night_write.") else real_skip(kind, n))
     monkeypatch.setattr(nd, "read_only_memory", lambda s: s)
+    monkeypatch.setattr(db_pool, "_dry_run_refuses", lambda _sql: False)          # and the database door (a weekday's writes are SQL)
+    monkeypatch.setattr(nd, "read_only_sql", lambda _name, fn: fn)
     with nd.scope():
         _out, writes, _calls = _run(_dream(True), dreaming, dry=True)
-    assert writes, "with the night-write guard and the memory door gone, the dry run reaches a writer"
+    assert writes, "with the night-write guard and the doors gone, the dry run reaches a writer"
 
 
 @pytest.mark.parametrize("dry", [False, True], ids=["real", "practice"])
