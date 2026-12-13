@@ -29,10 +29,10 @@ def reply(content: str = "", reasoning: str = "", finish: str = "stop") -> bytes
 
 
 class FakeUpstream:
-    """Answers each POST with the next scripted (status, bytes), recording every raw request body."""
+    """Answers each POST with the next scripted (status, bytes), recording every raw request body (``seen``) and its headers (``headers``, lower-cased names)."""
 
     def __init__(self, replies: "list[tuple[int, bytes]]"):
-        self.replies, self.seen = list(replies), []
+        self.replies, self.seen, self.headers = list(replies), [], []
         up = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -42,6 +42,7 @@ class FakeUpstream:
                 return
 
             def do_POST(self):  # noqa: N802
+                up.headers.append({k.lower(): v for k, v in self.headers.items()})
                 up.seen.append((self.path, self.rfile.read(int(self.headers.get("Content-Length") or 0))))
                 status, data = up.replies.pop(0) if up.replies else (200, reply("{}"))
                 self.send_response(status)
@@ -257,6 +258,7 @@ def test_a_missing_or_absurd_caller_timeout_header_is_ignored(raw):
 
 
 def test_the_caller_timeout_header_bounds_both_upstream_calls_and_is_not_forwarded(run, monkeypatch):
+    """Negative control (run once): the proxy forwarding the header (``x-zoe-timeout-s`` added to its forwarded names in ``_Handler._upstream``) fails the last assert."""
     seen = []
     orig = nlp._Handler._upstream
 
@@ -277,3 +279,5 @@ def test_the_caller_timeout_header_bounds_both_upstream_calls_and_is_not_forward
         px.stop()
         up.close()
     assert seen == list(nlp.call_timeouts(nlp.PROFILES["26b-tuned"], 15.0)) and sum(seen) <= 15.0 * px.timeout_scale
+    assert len(up.headers) == 2 and "content-type" in up.headers[0]                                   # both upstream calls were recorded with their headers
+    assert all(nlp.CALLER_TIMEOUT_HEADER.lower() not in h for h in up.headers)                          # ... and neither carried the caller's header
