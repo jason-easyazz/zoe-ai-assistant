@@ -633,4 +633,18 @@ Daytime paths stay main's because only the window's job environment ever sets th
 Switch (in `services/zoe-data/.env`, read by the unit at the next start): `ZOE_NIGHT_MODEL_PROFILE=26b-tuned`.
 **Rollback (one line):** `sed -i 's/^ZOE_NIGHT_MODEL_PROFILE=.*/ZOE_NIGHT_MODEL_PROFILE=12b/' ~/assistant/services/zoe-data/.env`
 
-Not yet: the jobs' own WALL timeouts (`job_timeout_s`) do not know the thinking room, and digest / dreaming / clean-read have no dry-run seam on the 26B (the next PR). Unverified on the box: no 26B night has run through this code.
+Not yet: the jobs' own WALL timeouts (`job_timeout_s`) do not know the thinking room, and the dreaming practice run (section 25) has not yet run on the 26B. Unverified on the box: no 26B night has run through this code.
+
+## 25. Practice runs: the shared no-write seam, and dreaming (2026-12-11; fixed 2026-12-13)
+
+A night job could not be rehearsed in daylight without a non-writing mode. The seam is `services/zoe-data/night_dry_run.py` (contract: `services/zoe-data/AGENTS.md`, "Night jobs' practice mode"); dreaming is its first user: `scripts/maintenance/zoe-nightly-dreaming.py --dry-run` makes every read and every model call exactly as a real run does, and NO write. The digest and the clean read use the same seam in a follow-up PR.
+
+| Job | What a practice run does not write (counted by kind instead) |
+|---|---|
+| dreaming | every night write through `erase_watermark.guarded_write` (`night_write.<phase>`: REM, deep sleep, synthesis links, open loops, portrait, card, now card, notes, anticipation, selector), the memory service's writes (synthesis and music ingests: `memory.*`), any Chroma or SQL write that reaches the doors (`store.*`, `db.<verb>.<table>`), agent sync's files, the memory-quality jsonl (`file.memory_quality_log`), and the compaction POST (`api.compact_index`, counted only when the real run would send it: the trigger still reads the index health and decides) |
+
+It prints one counts-only line, `NIGHT_DRY_RUN job=dreaming would_write=N kinds=k:n,...`, and **no result rows** (a dreaming row can carry memory text: the lint report's duplicate rows). The flags keep their meaning: `--skip-compaction --dry-run` skips the trigger, `--only-compaction --dry-run` runs the trigger alone. **Two layers**, so a write nobody guarded is still refused: the job's own write sites, and the storage doors (`db_pool`'s connection wrapper and a READ-ONLY pool at the server, the memory-service proxy, the Chroma client). The mode is process-wide and the CLI turns it on before the database pool opens. The weekly phases follow the real weekly-night rule in a practice run too; `run_dreaming_cycle` keeps its `erase_watermark.night_cycle` start in both modes.
+
+**What the rehearsal tool (`scripts/night/night_rehearsal.py` in the lab) must change to use the seam:** run dreaming with `--dry-run` instead of skipping it; take the would-write counts from the `NIGHT_DRY_RUN` line; never run a practice job against the household stores while a real night window holds them (the night gate applies as for any job); and pass the timeout scale and, for the 26b, the proxy URL as the window does (section 23). A Sunday's weekly phases are rehearsed on a Sunday night (or in tests, on a pinned clock).
+
+**Limits.** Reads inside a night-write closure (the neighbour rows REM reads to link) are skipped with the write. A read the SQL classifier mistakes for a write (a string-free `SELECT` naming a write verb as a bare word, e.g. `FOR UPDATE`) answers empty in a practice run: fail-closed. A raw asyncpg connection (`bounded_conn`) is not wrapped: its write fails at Postgres (read-only pool), which the job logs as an error.

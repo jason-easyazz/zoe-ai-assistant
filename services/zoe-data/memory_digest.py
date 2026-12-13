@@ -13,6 +13,7 @@ Scheduled by routers/system.py at 3am daily.
 Manual trigger: POST /api/memories/digest?user_id=jason
 """
 import memory_actor
+import night_dry_run
 import asyncio
 import functools
 import json
@@ -3586,7 +3587,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
 
 
 @_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
-async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True) -> dict:
+async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True, *, dry_run: bool = False) -> dict:
     """Run the full dreaming cycle for a user.
 
     Called by nightly-training-cycle.sh after run_memory_digest.
@@ -3597,7 +3598,13 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 3 (Synthesis)   — runs weekly (Sunday): long-term synthesis
     Phase 4 (Portrait)    — runs weekly (Sunday): synthesizes user portrait in SQLite
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
+
+    ``dry_run``: a practice run (``night_dry_run``): every phase's reads and model calls, no write (each night write's
+    ``erase_watermark.guarded_write`` and the storage doors refuse and count it). Default False = unchanged.
     """
+    if dry_run and not night_dry_run.active():      # inside this call's own night cycle: the inner call keeps the outer, earlier start
+        with night_dry_run.scope():
+            return await run_dreaming_cycle(user_id, db, run_agent_sync_phase)
     import datetime
 
     is_sunday = datetime.datetime.utcnow().weekday() == 6
