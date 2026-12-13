@@ -91,19 +91,11 @@ def dry_summary(results: list, *, input_seen) -> dict:
 
 
 async def main(check: bool, dry_run: bool = False) -> int:
-    """``dry_run``: stdout is exactly ONE counts-only line (``NIGHT_DRY_RUN job=digest ...``); everything else (the NIGHT_JOB line, the
-    counts loggers, errors) goes to stderr, at this one choke point. The verdict is the exit code."""
-    if not dry_run:
-        return await _main(check, False)
-    import contextlib
-    import night_dry_run
-
-    out = sys.stdout
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            return await _main(check, True)
-    finally:                                          # also when the job raises: the counts so far, still one line
-        print(night_dry_run.line("digest"), file=out, flush=True)
+    rc = await _main(check, dry_run)
+    if dry_run:
+        import night_dry_run
+        print(night_dry_run.line("digest"), flush=True)
+    return rc
 
 
 async def _main(check: bool, dry_run: bool) -> int:

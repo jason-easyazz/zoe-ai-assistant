@@ -227,19 +227,11 @@ def run_compaction_trigger() -> int:
 
 
 async def main(skip_compaction: bool = False, only_compaction: bool = False, dry_run: bool = False) -> int:
-    """``dry_run``: stdout is exactly ONE counts-only line (``NIGHT_DRY_RUN job=dreaming ...``); everything else this run prints
-    (headings, the snapshot, progress, the trigger's lines, the counts loggers) goes to stderr, at this one choke point."""
-    if not dry_run:
-        return await _main(skip_compaction, only_compaction, False)
-    import contextlib
-    import night_dry_run
-
-    out = sys.stdout
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            return await _main(skip_compaction, only_compaction, True)
-    finally:                                          # also when the job raises: the counts so far, still one line
-        print(night_dry_run.line("dreaming"), file=out, flush=True)
+    rc = await _main(skip_compaction, only_compaction, dry_run)
+    if dry_run:
+        import night_dry_run
+        print(night_dry_run.line("dreaming"), flush=True)
+    return rc
 
 
 async def _main(skip_compaction: bool, only_compaction: bool, dry_run: bool) -> int:

@@ -100,20 +100,11 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
 
 
 def main() -> int:
-    import night_dry_run
-
-    try:
-        rc, summary = asyncio.run(amain())
-    except BaseException:
-        if night_dry_run.enabled():                   # a practice run that raised: its counts line still ends stdout
-            print(night_dry_run.line("cleanread"), flush=True)
-        raise
-    report = line(summary) if summary.get("status") != "error" else f"NIGHT_JOB omi_cleanread status=error {summary.get('setup_error', '')}"
-    if summary.get("dry_run"):                        # a practice run: stdout is exactly its counts line; the NIGHT_JOB line goes to stderr
-        print(report, file=sys.stderr)
+    rc, summary = asyncio.run(amain())
+    print(line(summary) if summary.get("status") != "error" else f"NIGHT_JOB omi_cleanread status=error {summary.get('setup_error', '')}")
+    if summary.get("dry_run"):
+        import night_dry_run
         print(night_dry_run.line("cleanread"))
-    else:
-        print(report)
     return rc
 
 
