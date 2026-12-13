@@ -222,6 +222,15 @@ def dreaming_weekly_night(now: float) -> bool:
     return today_for_zoe_tz(dt.datetime.fromtimestamp(now, dt.timezone.utc) - dt.timedelta(hours=DREAMING_WEEKLY_BACK_H)).weekday() == 6
 
 
+def job_thinking(rec: "dict[str, Any]", before: "Optional[dict]", after: "Optional[dict]") -> str:
+    """Did a started job's model calls think: ``on``, ``off`` or ``no model calls``. Behind the proxy, from its counts over the job (a request's own thinking-off
+    shows as off); without one (the 12b, which serves ``--reasoning off``), from the model's own prompt-token count over the job."""
+    if before is None or after is None:
+        return "off" if (rec.get("tokens_prompt") or 0) > 0 else "no model calls"
+    d = {k: int(after.get(k) or 0) - int(before.get(k) or 0) for k in ("think_added", "think_job_off", "think_kept_off")}
+    return "on" if d["think_added"] else "off" if d["think_job_off"] or d["think_kept_off"] else "no model calls"
+
+
 DEFAULT_NIGHT_PROFILE = "12b"
 NIGHT_PROFILES = {
     "12b": NightProfile("12b"),
@@ -2961,7 +2970,7 @@ class NightWindow(bk.Window):
                 jobs = [j for n in only for j in jobs if j.name == n]
             for job in jobs:
                 self.guard()
-                self.note_job_model(self.exec_job(job, "12B", self.cfg.port, model_name, scale), "off")
+                self.exec_noted(job, self.cfg.port, model_name, scale, None)
             return
         stats = self.cfg.night_dir / f"{self.run_id}-proxy-stats.json"
         px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats), scale)    # the speed scale reaches the proxy's upstream deadlines too
@@ -2977,11 +2986,7 @@ class NightWindow(bk.Window):
                 if not self.model_answers():          # the night model died or hung between jobs: the rest of the night goes to the 12b (``mid_night_fallback``)
                     break
                 px.job_thinking = prof.thinks(rest[0].name, self.host.now())
-                c0 = px.stats()
-                rec = self.exec_job(rest.pop(0), "12B", px.port, model_name, jscale)
-                c1 = px.stats()
-                d = {k: int(c1.get(k) or 0) - int(c0.get(k) or 0) for k in ("think_added", "think_job_off", "think_kept_off")}
-                self.note_job_model(rec, "on" if d["think_added"] else "off" if d["think_job_off"] or d["think_kept_off"] else "no model calls")
+                self.exec_noted(rest.pop(0), px.port, model_name, jscale, px)
         finally:                          # EVERY way out (a job's abort, the floor guard, the cap): the proxy stops and its counts reach the report
             px.stop()
             self.rec["proxy"] = {**px.stats(), "stats_file": str(stats)}
@@ -2989,11 +2994,20 @@ class NightWindow(bk.Window):
         if rest:
             self.mid_night_fallback(rest)
 
-    def note_job_model(self, rec: "dict[str, Any]", thinking: str) -> None:
-        """AFTER the job: which model ran it and whether its calls thought (the proxy's own counts over the job: a request's own thinking-off shows as off), in the
-        report's profile section (only a non-default profile has one; a 12b night's report is unchanged). A job that did not start (skipped, no time) is not listed."""
-        if "profile" in self.rec and rec.get("status") not in ("skipped", "no time", "not run"):
-            self.rec["profile"].setdefault("jobs", []).append({"job": rec["name"], "model": self.profile_name, "thinking": thinking, "status": rec.get("status")})
+    def exec_noted(self, job: JobSpec, port: int, model_name: str, scale: float, px: Any) -> None:
+        """``exec_job`` on the night model, then, on EVERY way out (its outcome, a guard's abort, any exception), the job's line in the report's profile section
+        (only a non-default profile has one; a 12b night's report is unchanged): which model ran it, its status and whether its calls thought. A job that did not
+        start (skipped, no time) is not listed."""
+        n0, c0 = len(self.jobs), (px.stats() if px is not None else None)
+        try:
+            self.exec_job(job, "12B", port, model_name, scale)
+        finally:
+            rec = self.jobs[n0] if len(self.jobs) > n0 else None
+            if rec is not None and "profile" in self.rec and rec["status"] not in ("skipped", "no time"):
+                exc = sys.exc_info()[1]
+                status = rec["status"] if rec["status"] != "not run" or exc is None else f"raised {type(exc).__name__}"
+                self.rec["profile"].setdefault("jobs", []).append({"job": rec["name"], "model": self.profile_name, "status": status,
+                                                                   "thinking": job_thinking(rec, c0, px.stats() if px is not None else None)})
 
     def model_answers(self) -> bool:
         """ONE /health request to the night model (``curl -m 3``, no loop): the cheap check between jobs."""

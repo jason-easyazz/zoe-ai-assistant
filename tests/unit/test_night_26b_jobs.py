@@ -249,6 +249,14 @@ def _model_dies_after(host, job_names):
 def test_a_26b_that_dies_mid_night_hands_the_rest_to_the_12b_once_and_the_report_says_why(tmp_path):
     w, host, cfg = P.full_night(tmp_path)
     _model_dies_after(host, ["zoe-night-mind.py", "zoe-self-review.py"])       # the 26B dies after night mind; the 12b then dies after the self-review
+    orig = host.run_watched
+
+    def no_calls(argv, *a, **k):                                             # on the 12b, the struggle proposals make no model call (no prompt tokens)
+        res = orig(argv, *a, **k)
+        if any("zoe-struggle-proposals.py" in x for x in argv):
+            host.tokens -= 1000
+        return res
+    host.run_watched = no_calls
     assert w.run() == nw.EXIT_OK, w.outcome
     assert [P.model_of(a) for a in P.llm_starts(host)] == [F26, cfg.model_path("qat")]       # ONE switch: the 12b's death starts nothing else
     (px,) = P.FakeProxy.made
@@ -262,6 +270,8 @@ def test_a_26b_that_dies_mid_night_hands_the_rest_to_the_12b_once_and_the_report
     assert p["asked"] == "26b-tuned" and p["ran"] == "12b" and "stopped answering /health before job self_review" in p["fallback"]
     assert p["mid_night"] == ["self_review", "struggle_proposals", "dreaming", "omi_cleanread", "omi_day_review"]
     assert [(j["job"], j["model"]) for j in p["jobs"]][:3] == [("digest", "26b-tuned"), ("night_mind", "26b-tuned"), ("self_review", "12b")]
+    after = {j["job"]: j["thinking"] for j in p["jobs"] if j["model"] == "12b"}
+    assert after["struggle_proposals"] == "no model calls" and after["self_review"] == after["dreaming"] == "off"      # one rule before and after the switch
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1 and json.loads(w.failures_path_for("12b").read_text())["count"] == 0
     md = next(cfg.report_dir.glob("*.md")).read_text()
     assert "FELL BACK to 12b:** the 26b-tuned model stopped answering" in md and "mid-night switch to 12b** for: self_review" in md
@@ -309,3 +319,24 @@ def regenerate(sha: str) -> str:
         nw.bk.Window.HARNESS_LOCK = str(tmp / "harness.lock")
         out[name] = capture_12b(tmp, kw)
     return json.dumps(out, sort_keys=True, separators=(",", ":"))
+
+
+def test_every_started_job_is_listed_once_with_its_true_outcome_however_it_ended(tmp_path):
+    """ok, timeout, failed, no model calls, then a guard's abort mid-job: each started job exactly once, with its status and thinking; nothing after the abort."""
+    w, host, cfg = P.night(tmp_path, "26b-tuned", cfg_kw=dict(P.ALL_JOBS), job_s=60.0, job_rc={"zoe-night-mind.py": 124, "zoe-self-review.py": 1})
+    seen = _thinking_per_job(w, host)
+    counted = host.run_watched
+
+    def run(argv, *a, **k):
+        if any("zoe-struggle-proposals.py" in x for x in argv):              # no model call: the proxy counts nothing for it
+            return P.T.FakeHost.run_watched(host, argv, *a, **k)
+        if any("zoe-nightly-dreaming.py" in x for x in argv):
+            host.job_mem_drop = 50_000.0                                     # far under the floor while dreaming runs: the guard aborts it
+        return counted(argv, *a, **k)
+    host.run_watched = run
+    assert w.run() == nw.EXIT_ABORTED, w.outcome
+    switch = dict(n for n in seen if n[1] is not None)
+    got = [(j["job"], j["status"], j["thinking"]) for j in w.rec["profile"]["jobs"]]
+    assert got == [("digest", "ok", "off"), ("night_mind", "timeout", "on"), ("self_review", "failed(rc 1)", "on"),
+                   ("struggle_proposals", "ok", "no model calls"), ("dreaming", "killed", "on" if switch["dreaming"] else "off")]
+    assert not {"omi_cleanread", "omi_day_review"} & {j["job"] for j in w.rec["profile"]["jobs"]}
