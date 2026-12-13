@@ -479,21 +479,15 @@ def _record_memory_loop(loop: str, results, *, input_seen: bool | None = None,
         }
 
 
-async def _memory_digest_loop():
-    """Wait until 3am, then run LLM digest for all active users daily."""
-    import datetime
-    _attach_memory_loop_log_handler()
-    # Initial delay: sleep until next 3am
-    while True:
-        now = datetime.datetime.now()
-        next_run = now.replace(hour=3, minute=0, second=0, microsecond=0)
-        if next_run <= now:
-            next_run += datetime.timedelta(days=1)
-        delay_s = (next_run - now).total_seconds()
-        logger.info("memory_digest: next run in %.0f minutes", delay_s / 60)
-        await asyncio.sleep(delay_s)
-        try:
-            from memory_digest import run_nightly_digest_pass  # type: ignore[import]
+async def _nightly_memory_pass():
+    """The 03:00 body: the digest (skipped ONLY when tonight's night-window report says its own digest finished; any doubt runs it), then the evolution phases."""
+    try:
+        from memory_digest import run_nightly_digest_pass, window_digest_finished  # type: ignore[import]
+        if await asyncio.to_thread(window_digest_finished):      # blocking file reads: off the event loop
+            from memory_metrics import record_digest_skipped_by_window  # type: ignore[import]
+            record_digest_skipped_by_window()
+            logger.info("memory_digest: skipped - tonight's night window already ran the digest (its report says it finished)")
+        else:
             # One cutoff instant for selection AND the input probe (see
             # run_nightly_digest_pass) — a turn landing mid-pass cannot make
             # the probe contradict selection.
@@ -512,22 +506,38 @@ async def _memory_digest_loop():
                 summary.get("attempted"), summary.get("skipped"), summary.get("errors"),
                 input_seen,
             )
-        except Exception as exc:
-            logger.error("memory_digest: nightly loop error: %s", exc, exc_info=True)
-        # Phase 6: Evolution NOTICE pass
-        try:
-            from evolution_notice import run_evolution_notice  # type: ignore[import]
-            ev_result = await run_evolution_notice()
-            logger.info("evolution_notice: phase 6 complete — %s", ev_result)
-        except Exception as exc:
-            logger.warning("evolution_notice: phase 6 error (non-fatal): %s", exc)
-        # Phase 6b: Evolution MEASURE pass (close 48h monitoring windows)
-        try:
-            from evolution_notice import run_measure_phase  # type: ignore[import]
-            measure_result = await run_measure_phase()
-            logger.info("evolution_measure: phase 6b complete — %s", measure_result)
-        except Exception as exc:
-            logger.warning("evolution_measure: phase 6b error (non-fatal): %s", exc)
+    except Exception as exc:
+        logger.error("memory_digest: nightly loop error: %s", exc, exc_info=True)
+    # Phase 6: Evolution NOTICE pass
+    try:
+        from evolution_notice import run_evolution_notice  # type: ignore[import]
+        ev_result = await run_evolution_notice()
+        logger.info("evolution_notice: phase 6 complete — %s", ev_result)
+    except Exception as exc:
+        logger.warning("evolution_notice: phase 6 error (non-fatal): %s", exc)
+    # Phase 6b: Evolution MEASURE pass (close 48h monitoring windows)
+    try:
+        from evolution_notice import run_measure_phase  # type: ignore[import]
+        measure_result = await run_measure_phase()
+        logger.info("evolution_measure: phase 6b complete — %s", measure_result)
+    except Exception as exc:
+        logger.warning("evolution_measure: phase 6b error (non-fatal): %s", exc)
+
+
+async def _memory_digest_loop():
+    """Wait until 3am, then run LLM digest for all active users daily."""
+    import datetime
+    _attach_memory_loop_log_handler()
+    # Initial delay: sleep until next 3am
+    while True:
+        now = datetime.datetime.now()
+        next_run = now.replace(hour=3, minute=0, second=0, microsecond=0)
+        if next_run <= now:
+            next_run += datetime.timedelta(days=1)
+        delay_s = (next_run - now).total_seconds()
+        logger.info("memory_digest: next run in %.0f minutes", delay_s / 60)
+        await asyncio.sleep(delay_s)
+        await _nightly_memory_pass()
 
 
 def start_memory_digest_background():
