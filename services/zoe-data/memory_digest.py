@@ -1459,14 +1459,14 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
     Args:
         user_id: The user to run the digest for.
         db:      asyncpg database connection (optional — opens its own if None).
-        dry_run: a PRACTICE run (``night_dry_run``): every read and model call as in a real run, no write; each write it would have
+        dry_run: a PRACTICE run (``night_dry_run``): no write, the same model calls, reads approximate; each write it would have
                  made is counted by kind (``night_dry_run.summary()``). Default False = unchanged.
 
     Returns:
         dict with keys: user_id, extracted, new, skipped_duplicates, error (if any).
     """
     if dry_run and not night_dry_run.active():
-        with night_dry_run.scope():
+        async with night_dry_run.async_scope():        # waits for every task it started: nothing writes after the practice run returns
             return await run_memory_digest(user_id, db)
     result: dict = {
         "user_id": user_id,

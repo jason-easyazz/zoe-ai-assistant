@@ -61,7 +61,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     ap.add_argument("--budget-s", type=float, default=0.0)
     ap.add_argument("--limit", type=int, default=2000)
     ap.add_argument("--allow-remote", action="store_true")
-    ap.add_argument("--dry-run", action="store_true", help="practice run: same reads and model calls, no UPDATE (night_dry_run)")
+    ap.add_argument("--dry-run", action="store_true", help="practice run: same model calls, no UPDATE; stdout is one counts line (night_dry_run)")
     args = ap.parse_args(argv)
 
     import omi_repass_clean as oc
@@ -100,10 +100,13 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
 
 def main() -> int:
     rc, summary = asyncio.run(amain())
-    print(line(summary) if summary.get("status") != "error" else f"NIGHT_JOB omi_cleanread status=error {summary.get('setup_error', '')}")
-    if summary.get("dry_run"):
+    text = line(summary) if summary.get("status") != "error" else f"NIGHT_JOB omi_cleanread status=error {summary.get('setup_error', '')}"
+    if summary.get("dry_run"):                        # a practice run: stdout is exactly its counts line; the NIGHT_JOB line goes to stderr
         import night_dry_run
-        print(night_dry_run.line("cleanread"))         # the practice run's counts line, as every practice job prints
+        print(text, file=sys.stderr)
+        print(night_dry_run.line("cleanread"))
+    else:
+        print(text)
     return rc
 
 

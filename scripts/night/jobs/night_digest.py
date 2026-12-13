@@ -11,7 +11,7 @@ Output is COUNTS ONLY (never fact text): one ``NIGHT_JOB digest ...`` line the w
 
     night_digest.py            run the pass
     night_digest.py --check    import everything, open the database, run NO model call and change nothing
-    night_digest.py --dry-run  PRACTICE: the same selection, reads and model calls, NO write (night_dry_run): no memory row, no
+    night_digest.py --dry-run  PRACTICE: the same selection and model calls, reads approximate, NO write (night_dry_run): no memory row, no
                                supersede, no run record; the evolution NOTICE and MEASURE phases are skipped and counted
                                (no model call; their writes include the Multica board); prints a NIGHT_DRY_RUN counts line
 
@@ -89,6 +89,21 @@ def dry_summary(results: list, *, input_seen) -> dict:
 
 
 async def main(check: bool, dry_run: bool = False) -> int:
+    """``dry_run``: stdout is exactly ONE counts-only line (``NIGHT_DRY_RUN job=digest ...``); everything else (the NIGHT_JOB line, the
+    counts loggers, errors) goes to stderr, at this one choke point. The verdict is the exit code."""
+    if not dry_run:
+        return await _main(check, False)
+    import contextlib
+    import night_dry_run
+
+    out = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr):
+        rc = await _main(check, True)
+    print(night_dry_run.line("digest"), file=out, flush=True)
+    return rc
+
+
+async def _main(check: bool, dry_run: bool) -> int:
     import night_dry_run
     if dry_run:
         night_dry_run.enable()                  # BEFORE the pool opens: the pool is then read only at the server too
@@ -126,8 +141,6 @@ async def main(check: bool, dry_run: bool = False) -> int:
             rc, out = await run_digest_body(run_pass=memory_digest.run_nightly_digest_pass, record=memory_metrics.record_digest_run,
                                             evolution=run_evolution_notice, measure=run_measure_phase)
         print("NIGHT_JOB digest " + json.dumps(out, sort_keys=True, default=str) + f" model={model_endpoint()}")
-        if dry_run:
-            print(night_dry_run.line("digest"))
         return rc
     except Exception as exc:  # noqa: BLE001
         print(f"NIGHT_JOB digest failed: {type(exc).__name__}", file=sys.stderr)
@@ -139,6 +152,6 @@ async def main(check: bool, dry_run: bool = False) -> int:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="import, open the database, no model call, no change")
-    ap.add_argument("--dry-run", action="store_true", help="practice run: same reads and model calls, no write (night_dry_run)")
+    ap.add_argument("--dry-run", action="store_true", help="practice run: same model calls, no write; stdout is one counts line (night_dry_run)")
     _a = ap.parse_args()
     raise SystemExit(asyncio.run(main(_a.check, _a.dry_run)))

@@ -310,11 +310,11 @@ async def run(*, llm: Optional[Callable[[str], Any]], budget_s: float = 0.0, now
     """Clean every pending segment inside ``budget_s`` (0 = unbounded). Each write is ordered against the erase gate and the forget ledger, and lands only while
     the verbatim is unchanged. Returns the counts-only summary (+ ``status``).
 
-    ``dry_run``: a practice run (``night_dry_run``): the same reads, model calls, guard and forget-ledger redaction, and NO ``UPDATE``; ``would_write`` counts
+    ``dry_run``: a practice run (``night_dry_run``): the same model calls, guard and forget-ledger redaction (reads approximate), and NO ``UPDATE``; ``would_write`` counts
     the rows it would have updated. Default False = unchanged."""
     import night_dry_run
     if dry_run and not night_dry_run.active():
-        with night_dry_run.scope():
+        async with night_dry_run.async_scope():         # waits for every task it started: nothing writes after the practice run returns
             return await run(llm=llm, budget_s=budget_s, now=now, limit=limit, db_factory=db_factory)
     import omi_recordings as omi
     import user_erase_gate as erase_gate

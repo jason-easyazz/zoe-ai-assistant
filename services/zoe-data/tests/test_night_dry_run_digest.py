@@ -1,17 +1,20 @@
-"""The digest's and the clean read's PRACTICE runs (``night_dry_run``; the seam and dreaming: test_night_dry_run.py, whose fakes these reuse):
-every read and every model call, and NO write. Invented placeholder text only."""
+"""The practice runs' CLIs (dreaming, the digest, the clean read) and the digest's and clean read's entry functions (``night_dry_run``;
+the seam and the dreaming cycle: test_night_dry_run.py, whose fakes these reuse): NO write, the same model calls, and in a practice run
+each CLI's stdout is exactly its one counts line. Invented placeholder text only."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib.util
 import sys
+import types
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_night_dry_run as T  # noqa: E402
-from test_night_dry_run import Wrote, _load_script, _run, armed, world  # noqa: E402,F401 - ``world``: the shared fixture
+from test_night_dry_run import Wrote, _run, armed, world  # noqa: E402,F401 - ``world``: the shared fixture
 
 import db_pool  # noqa: E402
 import memory_digest as md  # noqa: E402
@@ -20,6 +23,18 @@ import night_dry_run as nd  # noqa: E402
 pytestmark = pytest.mark.ci_safe
 
 UID, REPO = T.UID, T.REPO
+
+
+def _load_script(name: str, rel: str):
+    spec = importlib.util.spec_from_file_location(name, REPO / rel)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def one_line(out: str, job: str) -> bool:
+    """A practice CLI's whole stdout: exactly one ``NIGHT_DRY_RUN job=<job>`` line."""
+    return out.splitlines() == [out.strip()] and out.startswith(f"NIGHT_DRY_RUN job={job} ")
 
 
 # ── the digest ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -189,7 +204,7 @@ def test_a_digest_rehearsal_skips_both_evolution_phases_and_counts_each(monkeypa
     with nd.scope():
         assert asyncio.run(cli.main(False, True)) == 0
     out = capsys.readouterr().out
-    assert calls == [] and "digest.evolution_measure:1" in out and "digest.evolution_notice:1" in out
+    assert calls == [] and one_line(out, "digest") and "digest.evolution_measure:1" in out and "digest.evolution_notice:1" in out
     assert asyncio.run(cli.main(False, False)) == 0 and calls == ["notice", "measure"]
 
 
@@ -206,10 +221,104 @@ def test_the_clean_read_cli_prints_its_practice_counts_line(monkeypatch, capsys,
     with nd.scope(dry):
         assert cli.main() == 0
     out = capsys.readouterr().out
-    assert ("NIGHT_DRY_RUN job=cleanread would_write=2" in out) is dry
+    assert (one_line(out, "cleanread") and "would_write=2" in out) if dry else out.startswith("NIGHT_JOB omi_cleanread")
 
 
-@pytest.mark.parametrize("rel", ["scripts/night/jobs/night_digest.py", "scripts/maintenance/zoe-omi-cleanread.py"])
+@pytest.mark.parametrize("rel", ["scripts/night/jobs/night_digest.py", "scripts/maintenance/zoe-omi-cleanread.py",
+                                 "scripts/maintenance/zoe-nightly-dreaming.py"])
 def test_each_cli_has_dry_run_and_enables_it_before_the_pool(rel):
     src = (REPO / rel).read_text(encoding="utf-8")
     assert '"--dry-run"' in src and src.index("night_dry_run.enable()") < src.index("await init_pool()")
+
+
+# ── the dreaming CLI ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _cli(monkeypatch, name="zoe_nightly_dreaming_cli", dreams=(), **patch):
+    """The dreaming CLI with its database and phases replaced (``patch``: more attributes to replace)."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    cli = _load_script(name, "scripts/maintenance/zoe-nightly-dreaming.py")
+
+    async def nothing(*_a):
+        return None
+
+    async def rows(_db):
+        return list(dreams)
+
+    @contextlib.asynccontextmanager
+    async def ctx():
+        yield object()
+    for k, v in (("init_pool", nothing), ("close_pool", nothing), ("get_db_ctx", ctx)):
+        monkeypatch.setattr(db_pool, k, v)
+    for k, v in {"run_dreaming": rows, "run_music_digest": rows, "surface_count_logs": lambda: None,
+                 "memory_quality_snapshot": lambda: {"approved": 1}, **patch}.items():
+        monkeypatch.setattr(cli, k, v)
+    monkeypatch.setattr(nd, "enable", lambda: None)             # the CLI's process-wide switch: the test holds the mode in a scope instead
+    return cli
+
+
+@pytest.mark.parametrize("dry", [True, False], ids=["practice", "control-real"])
+def test_dreaming_cli_practice_run_prints_counts_only(monkeypatch, capsys, dry):
+    """A dreaming row can carry memory text (the lint report): a practice run prints counts only. Failing before (ec861bfbc): it printed the rows."""
+    cli = _cli(monkeypatch, dreams=[{"user_id": UID, "lint": {"duplicates": [{"text": "invented words about a quokka named Pemberton"}]}}])
+    with nd.scope(dry):
+        rc = asyncio.run(cli.main(skip_compaction=True, dry_run=dry))
+    out = capsys.readouterr().out
+    if dry:                                            # stdout is exactly the counts line (round 2: headings, snapshot and progress went there too)
+        assert rc == 0 and one_line(out, "dreaming")
+    else:
+        assert rc == 0 and "1 users processed" in out and "quokka" in out
+
+
+@pytest.mark.parametrize("advised", [True, False])
+def test_compaction_practice_reads_and_decides_but_never_posts(monkeypatch, advised):
+    """The practice trigger reads the health and decides; the POST is counted only when a real run sends it. Failing before (ec861bfbc): counted blind."""
+    import datetime as dtm
+
+    sent = []
+
+    def api(method, path, timeout):
+        sent.append(method)
+        return 200, ({"live_rows": 10, "compaction_advised": advised, "tombstone_ratio": 4.0, "threshold": 3} if method == "GET" else {"ok": True})
+    cli = _cli(monkeypatch, "zoe_nightly_dreaming_compact", _api=api)
+    monkeypatch.delenv("ZOE_MEMORY_INDEX_COMPACT_DAY", raising=False)
+    sunday = dtm.datetime(2026, 12, 13, 2, 30)
+    with nd.scope():
+        assert cli.weekly_index_compaction(sunday) == 0
+        assert sent == ["GET"] and nd.summary() == ({"api.compact_index": 1} if advised else {})
+    sent.clear()
+    assert cli.weekly_index_compaction(sunday) == 0 and sent == (["GET", "POST"] if advised else ["GET"]), "control: the real run posts when advised"
+
+
+def test_only_compaction_practice_runs_only_the_trigger(monkeypatch, capsys):
+    """``--only-compaction --dry-run`` is the practice of ``--only-compaction``: the trigger alone. Failing before (ec861bfbc): it ran the whole dreaming job."""
+    ran = []
+
+    async def dreams(_db):
+        ran.append("dreaming")
+        return []
+    cli = _cli(monkeypatch, "zoe_nightly_dreaming_only", run_dreaming=dreams, run_compaction_trigger=lambda: ran.append("trigger") or 0)
+    with nd.scope():
+        rc = asyncio.run(cli.main(only_compaction=True, dry_run=True))
+    out = capsys.readouterr().out
+    assert rc == 0 and ran == ["trigger"] and one_line(out, "dreaming")
+
+
+def test_dreaming_memory_quality_snapshot_appends_nothing(world, monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "path", list(sys.path))     # the script prepends the live checkout's path: keep it out of this session
+    cli = _load_script("zoe_nightly_dreaming_dry", "scripts/maintenance/zoe-nightly-dreaming.py")
+    fake = types.ModuleType("palace_client")
+
+    class Client:
+        def get_collection(self, _name):
+            return types.SimpleNamespace(get=lambda include=None: {"metadatas": [{"status": "approved"}, {"status": "pending"}]})
+    fake.open_palace_client = lambda _p: Client()
+    monkeypatch.setitem(sys.modules, "palace_client", fake)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with nd.scope(), armed():
+        world.rec.writes.clear()
+        entry = cli.memory_quality_snapshot()
+        assert world.rec.writes == [] and entry["approved"] == 1 and nd.summary() == {"file.memory_quality_log": 1}
+    world.rec.raising = False
+    with armed():
+        cli.memory_quality_snapshot()
+    assert world.rec.writes, "control: a real run appends to the jsonl"
