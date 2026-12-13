@@ -436,6 +436,13 @@ def test_part_of_day_never_overrides_a_clock_time_or_a_date_only_default():
 
     today = _date(2026, 12, 13)
     assert _extract_simple_reminder_slots("remind me to call mum on Thursday night at 9pm", today=today) is None  # NLU, as before
+    # only "<title> [on] <day> <part of day>" with a title that says nothing else about WHEN is read here; the rest is main's path
+    for said in ("remind me to call mum next Thursday night", "remind me to call mum this Thursday night",
+                 "remind me to call mum every Thursday night", "remind me to call mum the following Thursday night",
+                 "remind me to call mum 21:00 tomorrow night", "remind me to call mum 9 o'clock tomorrow morning",
+                 "remind me to call mum 9 oclock tomorrow morning", "remind me to call mum at nine tomorrow morning",
+                 "remind me to call mum Wednesday or Thursday night", "remind me to call mum in two days tonight"):
+        assert _extract_simple_reminder_slots(said, today=today) is None, said
     # a clock time ANYWHERE keeps the whole sentence with the NLU filler: the closing part of day is never mapped over it
     assert _extract_simple_reminder_slots("remind me to call mum at 9pm tomorrow morning", today=today) is None
     assert _extract_simple_reminder_slots("remind me to call mum at 9 tonight", today=today) is None

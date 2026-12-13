@@ -1993,27 +1993,34 @@ def _spoken_day_words(phrase: str) -> str:
 #: The household clock time a spoken part of day means for a reminder (owner decision 2026-12-13). Local time, 24-hour HH:MM.
 PART_OF_DAY_TIMES = {"morning": "08:00", "afternoon": "15:00", "evening": "18:00", "night": "20:00"}
 _DAY_WORDS = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
-# "<words> on thursday night" / "<words> tomorrow morning" / "<words> today evening" (head keeps the day) ...
+# The ONLY shapes read here: "<title> [on] <weekday|today|tomorrow> <part of day>", "<title> tonight", "<title> this
+# <morning|afternoon|evening>". Everything else keeps the path it had (the NLU filler).
 _PART_OF_DAY_AFTER_DAY_RE = re.compile(
-    rf"^(?P<head>.+\s(?:(?:on\s+)?(?:{_DAY_WORDS})|today|tomorrow))\s+(?P<pod>morning|afternoon|evening|night)$", re.IGNORECASE)
-# ... "<words> tonight" and "<words> this evening" (today).
+    rf"^(?P<title>.+?)\s+(?:on\s+)?(?P<day>{_DAY_WORDS}|today|tomorrow)\s+(?P<pod>morning|afternoon|evening|night)$", re.IGNORECASE)
 _PART_OF_DAY_TODAY_RE = re.compile(
-    r"^(?P<head>.+?)\s+(?:tonight|this\s+(?P<pod>morning|afternoon|evening))$", re.IGNORECASE)
+    r"^(?P<title>.+?)\s+(?:tonight|this\s+(?P<pod>morning|afternoon|evening))$", re.IGNORECASE)
+# ... and only when the title before it says nothing about WHEN: no number at all ("21:00", "9 o'clock", "at 9pm"), no other
+# day or part of day, no day modifier ("next", "this", "last", "every", "the following"). Any of these means the sentence
+# says more about time than a closing part of day, and that is not this parser's to read.
+_TITLE_SAYS_WHEN_RE = re.compile(
+    rf"\d|\b(?:{_DAY_WORDS}|today|tomorrow|tonight|yesterday|morning|afternoon|evening|night|noon|midday|midnight|next|this|last|"
+    r"every|each|following|coming|o'?clock|am|pm|a\.m\.?|p\.m\.?|half|quarter|past|weeks?|months?|years?|days?|hours?|"
+    r"min(?:ute)?s?|weekend|weekday|fortnight|daily|weekly|monthly|one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
+    r"twelve)\b", re.IGNORECASE)
 
 
 def _split_part_of_day(body: str) -> tuple[str, str]:
-    """(words without the closing part of day, its HH:MM) - or (body, "") when it does not close the words that way."""
-    if re.search(r"\b\d{1,2}(?::\d{2})?\s*(?:am|pm)\b|\bat\s+\d", body, flags=re.IGNORECASE):
-        return body, ""      # a clock time is said somewhere ("at 9pm tomorrow morning"): not ours, the NLU filler reads it as before
+    """(words without the closing part of day, its HH:MM) - or (body, "") when the words are not exactly one of the shapes
+    above with a title that says nothing else about when."""
     m = _PART_OF_DAY_AFTER_DAY_RE.match(body)
-    if m:
-        head = m.group("head")
+    if m and not _TITLE_SAYS_WHEN_RE.search(m.group("title")):
+        day = m.group("day")
         # "call mum Thursday night": with the part of day said, the bare weekday is plainly the day ("... on Thursday")
-        head = re.sub(rf"(?<!\bon)\s+({_DAY_WORDS})$", r" on \1", head, flags=re.IGNORECASE)
-        return head, PART_OF_DAY_TIMES[m.group("pod").lower()]
+        tail = f"on {day}" if day.lower() not in ("today", "tomorrow") else day
+        return f"{m.group('title')} {tail}", PART_OF_DAY_TIMES[m.group("pod").lower()]
     m = _PART_OF_DAY_TODAY_RE.match(body)
-    if m:
-        return m.group("head") + " today", PART_OF_DAY_TIMES[(m.group("pod") or "night").lower()]
+    if m and not _TITLE_SAYS_WHEN_RE.search(m.group("title")):
+        return m.group("title") + " today", PART_OF_DAY_TIMES[(m.group("pod") or "night").lower()]
     return body, ""
 
 
