@@ -23,7 +23,7 @@ and `services/zoe-data/tests/test_forget_reach_inventory.py` (`ci_safe`) fails w
 
 | path | trigger | entry point | reaches |
 |---|---|---|---|
-| **member** | admin `POST /api/users/{id}/forget` (right to be forgotten) | `MemoryService.delete_user` | the palace + audit trail (physically erased), exact words, night mind, struggle rows, restraint, reply sources, commitments, pendant recordings/voices/devices, day reviews, the contact model and learned voiceprints, connected accounts with their secrets and sync runs, the member's own email addresses / phone numbers, their calendars and every event of theirs with its attendees and alarms (feed plumbing Stage 0, 2026-11-13; calendar-less local events since the owner decision of 2026-12-13), and (since A6) the text layer of the local utterance logs |
+| **member** | admin `POST /api/users/{id}/forget` (right to be forgotten) | `MemoryService.delete_user` | the palace + audit trail (physically erased), exact words, night mind, struggle rows, restraint, reply sources, commitments, pendant recordings/voices/devices, day reviews, the contact model and learned voiceprints, connected accounts with their secrets and sync runs, the member's own email addresses / phone numbers, their calendars and synced events (feed plumbing Stage 0, 2026-11-13; calendar-less local events are an owner decision), and (since A6) the text layer of the local utterance logs |
 | **entity** | "forget Dana" | `intent_router.memory_forget_entity` -> `memory_forget_cascade.cascade_forget` (+ `forget_redact.on_forget`) | the same stores by name, plus the derived rows (portrait, card, loops, candidates, people + edges, attendees), the verbatim transcript (redacted in place), the contact model, and the local text logs (cascade step `text_logs`) |
 
 A store can be reached by one path and not the other; that asymmetry is what `status: gap` records.
@@ -138,7 +138,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: forget_reach.py -->
 
-144 stores: 76 reached, 31 out of scope, 37 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
+144 stores: 75 reached, 31 out of scope, 38 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
@@ -191,8 +191,8 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `proactive_candidates` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
 | `people` | pg_table | words | gap | entity: `memory_forget_cascade._run` | Entity forget soft-deletes the person row (kept with deleted=1); delete_user does not touch people. |
 | `person_relationships` | pg_table | derived | gap | entity: `memory_forget_cascade._run` | Entity forget closes the edges (valid_to); delete_user does not. |
-| `event_attendees` | pg_table | words | reached | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the attendees of every event of the member (calendar_forget.forget_user, owner decision 2026-12-13: calendar-less local events included); the entity forget anonymises an attendee row naming the entity. |
-| `events` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes every event of the member, with its attendees and alarms (calendar_forget.forget_user, owner decision 2026-12-13: calendar-less local events included). Still a gap: the entity forget leaves an event whose title, place or description names the entity; it scrubs only legacy metadata.attendees. |
+| `event_attendees` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items). |
+| `events` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. The entity forget scrubs only legacy metadata.attendees. |
 | `memory_forgotten` | pg_table | metadata | out_of_scope | - | The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a time). It must survive a forget to keep the forget enforced. |
 | `chat_sessions` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions. |
 | `chat_messages` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts the span in place (forget_redact.on_forget); delete_user does not delete messages (owner decision pending), but every background transcript miner skips the member's turns at or before their erase watermark (erase_watermark.keep_after). |

@@ -72,9 +72,8 @@ signed in as someone else never counts. Reading the card follows the same rule.
   the row it CREATED is hard-erased by id (`calendar_forget.erase_event`), no card opens and only "Okay, I've let that go." is
   said; the removal is tried twice, and a failure is logged at ERROR and said ("Something went wrong there..."). There is no
   durable retry marker (main's guarded writers have none either: `erase_watermark.guarded_write` raises on a failed undo); the
-  row left behind is the member's own event, which a re-run of the member delete removes (`calendar_forget.forget_user` reaches
-  every event of the member). Any other forget (an entity forget, `forget_member`'s
-  stamp) during the create: the row stays, like main's own spoken create, but no card opens and the line names nothing.
+  row left behind is a calendar-less local event of the member, which main's member delete does not reach until the separate
+  forget PR lands (see Known limits). Any other forget (an entity forget, `forget_member`'s stamp) during the create: the row stays, like main's own spoken create, but no card opens and the line names nothing.
 - A revision or removal re-checks that the card is open, and that its requester has not been forgotten, IMMEDIATELY before
   its SQL (`panel_event_card._CheckedDb`: the brain's calendar tool runs on a connection that checks before each writing
   statement). A forget during a revision is never announced: before the SQL the write does not happen; after it the row is
@@ -83,11 +82,13 @@ signed in as someone else never counts. Reading the card follows the same rule.
   synchronous) closes their open cards and drops their words from memory. A forget landing while Zoe's line is made: the
   line names nothing, and that turn is neither saved to the chat nor mined for memory (an entity forget moves no erase
   generation, so main's gate on the memory passes would not catch it, and the chat save has none).
-- What main itself does to a calendar row: a member delete (`calendar_forget.forget_user`) removes the member's calendars and
-  EVERY event of theirs with its attendees and alarms, calendar-less local events such as a spoken or card-made create included
-  (owner decision 2026-12-13); an entity forget ("forget everything about X") scrubs only legacy `metadata.attendees` and
-  anonymises attendee rows, never an event whose title names X (a ledgered gap in `forget_reach.py`). The card's saved row is
-  such a local event, so a forget treats it exactly as main's own spoken create.
+- What main itself does to a calendar row today: a member delete (`calendar_forget.forget_user`) removes the member's calendars,
+  their events in them and their synced events, NOT a calendar-less local event such as a spoken or card-made create (ledgered
+  as the `events` / `event_attendees` gaps in `forget_reach.py`); an entity forget ("forget everything about X") scrubs only
+  legacy `metadata.attendees` and anonymises attendee rows, never an event whose title names X. The card's saved row is such a
+  local event, so a card-made event that exists BEFORE a member delete stands after it, exactly as main's own spoken create
+  would, until the separate forget PR lands (Known limits). Only the race (an erase landing during the create) is the card's
+  own to handle, by the hard erase by id above.
 - A retried turn with the same key, even while the first call runs, gets the first call's answer (one row). A started save
   runs to its end even if its turn is cancelled (the panel dropped the stream): the erase post-check, the card and the
   retried turn's answer still happen.
@@ -111,6 +112,11 @@ id), `parse` (a spoken revision), `touch_fields`. The event adapter is `panel_ev
   event ("call it Physio", the Health chip) goes through the brain's `calendar_update_event` tool, which until that PR leaves
   the event household-visible. The fix lives in the tool (it changes main with this flag off), so it is its own PR; this
   card's own test of it returns here once that PR has landed.
+- **Must not be switched on before the member-delete forget PR (branch `fix/forget-erases-events`) is on main.** A card-made
+  event is a calendar-less local event of the requester, and main's member delete (`calendar_forget.forget_user`) does not
+  reach those today: an event made before a member delete, or one whose race erase failed twice, would outlive the delete.
+  That fix changes main's forget with this flag off, so it is its own PR; when it lands, the row assertions in
+  `test_panel_event_card.py` that pin today's gap flip.
 - The `calendar_create` executor stores title, day, time and category; a spoken length or place in the first request is not
   written (main's behaviour). Both can be set on the card afterwards (the update tool writes `end_time` and `location`).
 - A spoken change made in a conversation window counts as a follow-up (that is the window it came in).

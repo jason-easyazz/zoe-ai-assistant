@@ -484,11 +484,13 @@ def test_a_failed_removal_of_a_lost_create_is_said_and_logged(world, monkeypatch
     assert out.line == core.ERASE_FAILED_LINE and out.forgotten
     assert len(calls) == 2 and calls[0] == calls[1]                     # tried twice, then said
     assert any(r.levelname == "ERROR" and "NOT removed" in r.getMessage() for r in caplog.records)
-    # what the failure leaves is the member's own event: a re-run of the member delete removes it (owner decision 2026-12-13)
+    # what the failure leaves is the member's own calendar-less local event. KNOWN GAP on this branch: main's member delete
+    # (``calendar_forget.forget_user``) does not reach a calendar-less local event, so a re-run leaves it too; a separate PR
+    # (branch ``fix/forget-erases-events``) makes the member delete reach it, and must land before the card flag is switched on.
     rid = calls[0]
     assert _row(world, event_id=rid) is not None
     asyncio.run(calendar_forget.forget_user(world.ANN))
-    assert _row(world, event_id=rid) is None
+    assert _row(world, event_id=rid) is not None
 
 
 def test_a_blip_in_the_removal_of_a_lost_create_is_retried_once(world, monkeypatch, caplog):
@@ -521,10 +523,12 @@ def test_a_blip_in_the_removal_of_a_lost_create_is_retried_once(world, monkeypat
     assert not any(r.levelname == "ERROR" for r in caplog.records)
 
 
-def test_a_member_delete_after_the_create_closes_the_card_and_removes_the_members_event(world):
-    """Owner decision 2026-12-13: main's member delete (``calendar_forget.forget_user``) removes EVERY event of the member, a
-    calendar-less local one such as the card's included, with its attendees and alarms. The card closes, drops its words and
-    accepts no further change. Another member's card-made event (calendar-less, local) is untouched."""
+def test_a_member_delete_after_the_create_closes_the_card_and_the_row_is_the_members_like_any_other(world):
+    """C, stated as a test: main's member delete (``calendar_forget.forget_user``) does not remove a member's local, calendar-less
+    event made BEFORE it (the known gap, ledgered in ``forget_reach``); main's own spoken create leaves the same row. A separate
+    PR (branch ``fix/forget-erases-events``) closes the gap; when it is on main these row assertions flip. The card adds
+    nothing: it closes, drops its words, and accepts no further change. Another member's card and card-made event (calendar-less,
+    local) are untouched."""
     import calendar_forget
     import forget_redact
 
@@ -543,10 +547,10 @@ def test_a_member_delete_after_the_create_closes_the_card_and_removes_the_member
     forget_redact.clear_calendar_memo(world.ANN)
     asyncio.run(calendar_forget.forget_user(world.ANN))
     card = core.get(out.card_id)
-    assert card.closed and card.line == "" and _row(world, event_id=rid) is None
+    assert card.closed and card.line == "" and _row(world, event_id=rid) is not None      # the known gap (see the docstring)
     for table in ("event_attendees", "event_alarms"):
         left = {r[0] for r in world.con.execute(f"SELECT event_id FROM {table}").fetchall()}
-        assert rid not in left and bid in left, table
+        assert rid in left and bid in left, table                                       # main's member delete leaves both
     assert _row(world, event_id=bid) is not None and not core.get(other.card_id).closed      # BOB's: untouched
     assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
 

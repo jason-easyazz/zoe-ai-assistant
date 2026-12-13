@@ -271,9 +271,10 @@ def forget_member(user_id: Optional[str]) -> int:
 
 async def _erase_created(ad: Adapter, owner: str, ids: list) -> bool:
     """A create that lost the race with a member erase removes what it wrote, by id, hard. True when every row is gone. Each
-    erase is tried twice (a blip); a second failure is logged at ERROR and the caller SAYS it failed. No durable retry marker,
-    as main's guarded writers keep none (``erase_watermark.guarded_write`` raises on a failed undo): the row left is the member's
-    own event, which a re-run of the member delete removes (``calendar_forget.forget_user`` reaches every event of the member)."""
+    erase is tried twice (a blip); after two failures it is logged at ERROR and the caller SAYS it failed. No durable retry
+    marker, as main's guarded writers keep none (``erase_watermark.guarded_write`` raises on a failed undo). The row left is a
+    calendar-less local event of the member, which main's member delete (``calendar_forget.forget_user``) does not reach today;
+    a separate PR (branch ``fix/forget-erases-events``) makes the member delete reach it."""
     ok = True
     for item_id in ids:
         for attempt in (1, 2):

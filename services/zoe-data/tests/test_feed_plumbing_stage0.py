@@ -343,9 +343,9 @@ def test_forget_me_reaches_accounts_secrets_runs_identities_and_calendars(db, mo
     assert ("forget_user", "ann") in spy.calls
     for table in ("connected_accounts", "sync_runs", "member_identities", "calendars", "event_attendees", "event_alarms"):
         assert {r[0] for r in db.rows(f"SELECT user_id FROM {table}")} == {"ben"}, table
-    # every event of Ann's is gone, her calendar-less local one included (owner decision 2026-12-13); Ben's two stay
-    assert {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-sync-ben", "ev-local-ben"}
-    assert removed == 5
+    # the synced event and everything in Ann's calendar are gone; her calendar-less local event stays (ledgered owner decision)
+    assert {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-local-ann", "ev-sync-ben", "ev-local-ben"}
+    assert removed == 4
     # negative control: an unmigrated store is "nothing to erase", not an error
     db.conn.execute("DROP TABLE member_identities")
     assert run(mi.forget_user("ben")) == 0
@@ -385,24 +385,7 @@ def test_forget_never_deletes_another_members_event_in_my_calendar(db):
     run(calendar_forget.forget_user("ann"))
     assert db.rows("SELECT user_id, calendar_id FROM events WHERE id = 'ev-ben-in-ann'") == [("ben", None)]
     assert db.rows("SELECT id FROM event_attendees") == [("att-ben",)] and db.rows("SELECT id FROM event_alarms") == [("al-ben",)]
-    assert db.rows("SELECT id FROM calendars") == [] and {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-ben-in-ann"}
-
-
-def test_forget_removes_my_calendar_less_local_events_with_their_attendees_and_alarms(db):
-    """Owner decision 2026-12-13: a forgotten member's calendar-less local events (voice, panel, screen) go, with their attendees and
-    alarms. Ben's own calendar-less local event, with its attendee and alarm, is untouched. Negative control: the old selection
-    (only events in the member's calendars or synced) leaves ev-local-ann and fails the first assert."""
-    for uid in ("ann", "ben"):
-        db.conn.execute("INSERT INTO events (id, user_id, title, source) VALUES (?, ?, 'Spoken event', 'local')", (f"ev-loc-{uid}", uid))
-        db.conn.execute("INSERT INTO event_attendees (id, event_id, user_id, display_name, email, created_at, updated_at) "
-                        "VALUES (?, ?, ?, 'Guest Example', 'guest@example.org', 'x', 'x')", (f"att-loc-{uid}", f"ev-loc-{uid}", uid))
-        db.conn.execute("INSERT INTO event_alarms (id, event_id, user_id, created_at) VALUES (?, ?, ?, 'x')",
-                        (f"al-loc-{uid}", f"ev-loc-{uid}", uid))
-    db.conn.commit()
-    removed = run(calendar_forget.forget_user("ann"))
-    assert {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-loc-ben"}
-    assert db.rows("SELECT id FROM event_attendees") == [("att-loc-ben",)] and db.rows("SELECT id FROM event_alarms") == [("al-loc-ben",)]
-    assert removed == 3
+    assert db.rows("SELECT id FROM calendars") == [] and {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-local-ann", "ev-ben-in-ann"}
 
 
 # -- review round 2, item 1: a sync never outlives a disconnect ---------------------------------------------------------------------
