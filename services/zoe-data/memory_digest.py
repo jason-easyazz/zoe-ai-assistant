@@ -1453,16 +1453,21 @@ async def run_turn_digest(
 
 @erase_gate.scheduled_at_call("user_id")      # an on-demand run is scheduled when called; the nightly pass's earlier snapshot wins
 @_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
-async def run_memory_digest(user_id: str, db=None) -> dict:
+async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> dict:
     """Extract facts from today's chat history and write to MemPalace + memory_items.
 
     Args:
         user_id: The user to run the digest for.
         db:      asyncpg database connection (optional — opens its own if None).
+        dry_run: a PRACTICE run (``night_dry_run``): every read and model call as in a real run, no write; each write it would have
+                 made is counted by kind (``night_dry_run.summary()``). Default False = unchanged.
 
     Returns:
         dict with keys: user_id, extracted, new, skipped_duplicates, error (if any).
     """
+    if dry_run and not night_dry_run.active():
+        with night_dry_run.scope():
+            return await run_memory_digest(user_id, db)
     result: dict = {
         "user_id": user_id,
         "extracted": 0,
@@ -1476,7 +1481,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
         # hook indexes each turn as it is said, this closes any gap it left). Bounded, never raises.
         try:
             import exact_words
-            await exact_words.backfill_recent(user_id)
+            if not night_dry_run.skip("digest.exact_words_backfill"):
+                await exact_words.backfill_recent(user_id)
         except Exception:  # noqa: BLE001
             pass
         chat_text = await _load_todays_messages(user_id, db)
@@ -1565,7 +1571,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         if "attributed" in verdict.reasons:
                             _count_drop("digest", "observation_attributed_to_user")
                         result["observations_held"] = result.get("observations_held", 0) + 1
-                        if _passes_quality_gate(verdict.text):
+                        if _passes_quality_gate(verdict.text) and not night_dry_run.skip("digest.held_observation"):
                             try:
                                 # stored PENDING (never served) - or, when it disputes something the owner said, as the
                                 # disputed candidate the authority wall always made of it (the owner is asked)
@@ -1609,6 +1615,9 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
 
                 if drops_value(existing_fact, fact):
                     continue        # never replace a row with one that holds less (QA round 10): both stay
+                if night_dry_run.skip("digest.supersede"):
+                    superseded_any = True       # the real supersede ends this fact's handling: so does the practice one
+                    break
                 try:
                     new_ref = await svc.review(
                         candidate.id,
@@ -1664,6 +1673,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                 _count_drop("digest", "dedup_reconcile", gate=False)
                 logger.info("memory_digest: dedup-skip kept=%s cand=%s", target_id, _log_redaction.utterance_tag(fact))
                 continue
+            if op == "update" and target_id and night_dry_run.skip("digest.reconcile_supersede"):
+                continue
             if op == "update" and target_id:
                 try:
                     new_ref = await svc.review(
@@ -1684,6 +1695,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         continue
                 except Exception as exc:
                     logger.warning("memory_digest: supersede failed (%s) — plain ingest", _log_redaction.exc_tag(exc))
+            if night_dry_run.skip("digest.ingest"):
+                continue
             try:
                 ref = await svc.ingest(
                     fact,
@@ -1843,6 +1856,8 @@ async def _emotional_memory_pass(user_id: str, chat_text: str, svc) -> int:
                 continue
         except Exception:
             pass
+        if night_dry_run.skip("digest.emotional_ingest"):
+            continue
         try:
             ref = await svc.ingest(
                 moment,
@@ -2061,6 +2076,8 @@ async def _redact_forgotten_transcript(user_id: str, db=None) -> None:
     The same healthy pass finishes any forget cascade that could not reach a derived store when the member asked (portrait, card,
     loops, contacts ...): ``memory_forget_cascade.retry_pending`` re-runs just those steps from the ledger hashes, so no name is
     needed and the member never has to say the forget again."""
+    if night_dry_run.skip("digest.forget_redact_sweep"):
+        return                  # a practice run changes no transcript; the transcript filter (_skip_forgotten_turns) still holds
     try:
         import forget_redact
         await forget_redact.sweep_transcripts(user_id, db=db)
