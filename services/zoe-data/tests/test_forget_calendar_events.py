@@ -93,7 +93,7 @@ async def test_entity_forget_redacts_the_name_and_keeps_the_appointment():
         assert dinner["location"] == "[forgotten]'s place"
         assert dinner["description"] == "Bring [forgotten] the book"                         # separator-blind, like the cascade
         assert json.loads(dinner["metadata"]) == {"description": "Ask [forgotten] about the boat", "k": 1}
-        for col in ("user_id", "start_date", "start_time", "end_time", "visibility", "deleted", "source"):
+        for col in ("user_id", "start_date", "start_time", "end_time", "visibility", "deleted", "source", "updated_at"):
             assert dinner[col] == before["ev-dinner"][col], col
         assert [tuple(r) for r in await (await db.execute("SELECT id FROM event_alarms")).fetchall()] == [("al-1",)]   # alarms stay
 
@@ -157,6 +157,60 @@ async def test_an_edit_made_during_the_redaction_is_never_overwritten():
         assert state["done"] and row["title"] == "Dinner out" and row["location"] == "The Zorb Rooms"
         assert row["description"] == "Bring [forgotten] the book"
         assert "quillon" not in json.dumps(row).lower()
+    finally:
+        await db.close()
+
+
+async def test_an_event_that_gains_the_name_during_the_scan_is_caught_by_the_next_scan():
+    """The step is done only when a fresh scan finds nothing left. While the first pass is writing, a new event naming X is
+    created and an event already passed over is edited to name X: both are redacted by the following scan. Control: a single
+    scan leaves both."""
+    import calendar_forget
+
+    db = await _db()
+    try:
+        real, state = db.execute, {"done": False}
+
+        class _Late:
+            def __getattr__(self, k):
+                return getattr(db, k)
+
+            async def execute(self, sql, params=()):
+                if sql.startswith("UPDATE events SET") and not state["done"]:
+                    state["done"] = True
+                    await real("INSERT INTO events (id, user_id, title, start_date) VALUES ('ev-late', ?, ?, '2026-12-24')",
+                               (USER, f"Lunch with {NAME}"))
+                    await real("UPDATE events SET location = ? WHERE id = 'ev-other'", (f"{NAME}'s shed",))
+                return await real(sql, params)
+
+        await calendar_forget.redact_entity(_Late(), USER, cascade._name_re(NAME))
+        assert state["done"]
+        assert (await _row(db, "ev-late"))["title"] == "Lunch with [forgotten]"
+        assert (await _row(db, "ev-other"))["location"] == "[forgotten]'s shed"
+    finally:
+        await db.close()
+
+
+async def test_a_name_that_keeps_coming_back_fails_the_step():
+    import calendar_forget
+
+    db = await _db()
+    try:
+        real, n = db.execute, {"i": 0}
+
+        class _Flood:
+            def __getattr__(self, k):
+                return getattr(db, k)
+
+            async def execute(self, sql, params=()):
+                if sql.startswith("UPDATE events SET"):
+                    n["i"] += 1
+                    await real("INSERT INTO events (id, user_id, title, start_date) VALUES (?, ?, ?, '2026-12-25')",
+                               (f"ev-flood-{n['i']}", USER, f"Again {NAME}"))
+                return await real(sql, params)
+
+        with pytest.raises(RuntimeError):
+            await calendar_forget.redact_entity(_Flood(), USER, cascade._name_re(NAME))      # left pending by the cascade
     finally:
         await db.close()
 
