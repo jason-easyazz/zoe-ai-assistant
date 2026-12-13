@@ -67,16 +67,17 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     import omi_repass_clean as oc
     from typed_env import env_str
 
-    if env_str("ZOE_OMI_CLEAN_READ", "off").strip().lower() != "on":
-        return 0, {"status": "flag_off"}
     import night_dry_run
+    practice = {"dry_run": True} if args.dry_run else {}       # every way out of a practice run reports as one (NIGHT_DRY_RUN line)
     if args.dry_run:
         night_dry_run.enable()                 # BEFORE the pool opens: the pool is then read only at the server too
+    if env_str("ZOE_OMI_CLEAN_READ", "off").strip().lower() != "on":
+        return 0, {"status": "flag_off", **practice}
     from db_pool import close_pool, init_pool
     try:
         await init_pool()
     except Exception as exc:  # noqa: BLE001
-        return 1, {"status": "error", "setup_error": type(exc).__name__}
+        return 1, {"status": "error", "setup_error": type(exc).__name__, **practice}
     primary = oc.llm_from_url(_loopback(args.model_url, args.allow_remote), args.model_name) if args.model_url else None
     second = oc.llm_from_url(_loopback(args.fallback_url, args.allow_remote), args.model_name) if args.fallback_url else None
 

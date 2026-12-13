@@ -203,12 +203,12 @@ async def _under_owner_lock(svc: Any, user_id: str, fn: Callable[[], Any]) -> An
     loop = asyncio.get_running_loop()
     locks = getattr(svc, "_user_locks", None)
     for attempt in range(_WRITE_TRIES):
-        await loop.run_in_executor(None, _wait_for_maintenance_gate)
+        await loop.run_in_executor(None, night_dry_run.carry(_wait_for_maintenance_gate))   # run_in_executor copies no context
         try:
             if locks is None:
-                return await loop.run_in_executor(None, _bounded)
+                return await loop.run_in_executor(None, night_dry_run.carry(_bounded))
             async with locks.setdefault(user_id, asyncio.Lock()):
-                return await loop.run_in_executor(None, _bounded)
+                return await loop.run_in_executor(None, night_dry_run.carry(_bounded))
         except MemoryServiceError:
             if attempt == _WRITE_TRIES - 1:
                 raise

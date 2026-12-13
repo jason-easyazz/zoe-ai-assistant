@@ -5216,7 +5216,8 @@ class MemoryService:
         # Every executor call holds a collection lease for its whole duration, so the
         # index compaction can drain in-flight work before it swaps the collection.
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _leased_call, fn, *args)
+        import night_dry_run    # run_in_executor does not copy the context: a practice run's mode goes with the call (carry)
+        return await loop.run_in_executor(None, night_dry_run.carry(_leased_call), fn, *args)
 
     def _track_background_task(self, coro, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)

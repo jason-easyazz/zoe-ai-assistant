@@ -45,11 +45,29 @@ def _digest(dry):
     return lambda: md.run_memory_digest(UID, dry_run=dry)
 
 
-def test_digest_dry_run_writes_nothing_and_calls_the_model_as_a_real_run(world):
+def _record_prompts(world, monkeypatch):
+    """Every model prompt, as TEXT, into ``world.prompts``."""
+    world.prompts = []
+    inner = md.httpx.AsyncClient
+
+    class Recording(inner):
+        async def post(self, url, json=None, **k):
+            if isinstance(json, dict) and json.get("messages"):
+                world.prompts.append("\n".join(str(m.get("content", "")) for m in json["messages"]))
+            return await super().post(url, json=json, **k)
+    import httpx
+    for mod in (md.httpx, httpx):
+        monkeypatch.setattr(mod, "AsyncClient", Recording)
+
+
+def test_digest_dry_run_writes_nothing_and_calls_the_model_as_a_real_run(world, monkeypatch):
+    _record_prompts(world, monkeypatch)
     real, real_writes, real_calls = _run(_digest(False), world, dry=False)
+    real_prompts, world.prompts[:] = list(world.prompts), []
     with nd.scope():
         dry, dry_writes, dry_calls = _run(_digest(True), world, dry=True)
         ledger = nd.summary()
+    assert world.prompts == real_prompts and real_prompts               # the prompts as text, not their labels
     assert real_writes, "control: the real run reaches a writer"
     assert dry_writes == [], dry_writes
     assert dry_calls == real_calls and "facts" in dry_calls
@@ -120,7 +138,7 @@ def _clean_read(world, monkeypatch, dry):
     llm_calls = []
 
     async def llm(text):
-        llm_calls.append(len(text))
+        llm_calls.append(text)                          # the text the model would read, not its length
         return text
 
     @contextlib.asynccontextmanager
@@ -205,17 +223,7 @@ def dreaming(world, monkeypatch, request):
 def _portrait_world(world, monkeypatch):
     """The fake store serves ``load_for_prompt`` from its rows (ranked as the real one ranks them), a real ingest stores its row, and every
     model prompt is recorded as TEXT (``world.prompts``), so a portrait built from that night's synthesis insight can be compared."""
-    world.prompts = []
-    inner = md.httpx.AsyncClient
-
-    class Recording(inner):
-        async def post(self, url, json=None, **k):
-            if isinstance(json, dict) and json.get("messages"):
-                world.prompts.append("\n".join(str(m.get("content", "")) for m in json["messages"]))
-            return await super().post(url, json=json, **k)
-    import httpx
-    for mod in (md.httpx, httpx):
-        monkeypatch.setattr(mod, "AsyncClient", Recording)
+    _record_prompts(world, monkeypatch)
 
     async def load_for_prompt(user_id, limit=20, **_k):
         rows = [memory_service.MemoryRef(i, t, dict(m)) for i, (t, m) in world.col.rows.items() if m.get("user_id") == user_id]
@@ -411,7 +419,7 @@ def test_a_digest_rehearsal_skips_both_evolution_phases_and_counts_each(monkeypa
     with nd.scope():
         assert asyncio.run(cli.main(False, True)) == 0
     out = capsys.readouterr().out
-    assert calls == [] and one_line(out, "digest") and "digest.evolution_measure:1" in out and "digest.evolution_notice:1" in out
+    assert calls == [] and one_line(out, "digest") and "digest.evolution_measure:1" in out and "digest.evolution_notice:1" in out and "digest.run_record:1" in out
     assert asyncio.run(cli.main(False, False)) == 0 and calls == ["notice", "measure"]
 
 
@@ -585,3 +593,31 @@ def test_init_pool_is_read_only_only_in_a_practice_run(monkeypatch):
     assert seen[0] == {"min_size": 2, "max_size": 10, "command_timeout": 30}
     assert seen[1]["server_settings"] == {"default_transaction_read_only": "on"}
 
+
+def test_a_practice_reject_never_reaches_the_process_buffer_or_the_metric(monkeypatch, tmp_path):
+    """Failing before (92ae15c35): a practice reject went into the process-wide buffer (flushed to the ledger file by a later real one)
+    and bumped the real quality metric."""
+    import memory_metrics
+    import memory_reject_ledger as rl
+
+    bumped = []
+    monkeypatch.setattr(memory_metrics, "memory_quality_reject_count",
+                        types.SimpleNamespace(labels=lambda **k: types.SimpleNamespace(inc=lambda: bumped.append(k))))
+    monkeypatch.setattr(rl, "_MEM", {})
+    monkeypatch.setattr(rl, "_path", lambda: None)
+    with nd.scope():
+        rl.record_reject("digest", "dedup")
+        assert rl._MEM == {} and bumped == [] and nd.summary() == {"file.reject_ledger": 1}
+    rl.record_reject("digest", "dedup")
+    assert sum(sum(b.values()) for b in rl._MEM.values()) == 1 and len(bumped) == 1, "control: a real reject is counted"
+
+
+def test_the_clean_read_reports_a_practice_run_on_every_way_out(monkeypatch):
+    """Failing before (92ae15c35): with the feature off (or the pool failing) the practice run's summary lost ``dry_run``."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    cli = _load_script("zoe_omi_cleanread_early", "scripts/maintenance/zoe-omi-cleanread.py")
+    monkeypatch.setenv("ZOE_OMI_CLEAN_READ", "off")
+    monkeypatch.setattr(nd, "enable", lambda: None)
+    with nd.scope():
+        rc, summary = asyncio.run(cli.amain(["--dry-run"]))
+    assert rc == 0 and summary == {"status": "flag_off", "dry_run": True}

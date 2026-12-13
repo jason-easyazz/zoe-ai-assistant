@@ -78,7 +78,9 @@ async def run_digest_body(*, run_pass, record, evolution, measure) -> tuple[int,
 def dry_summary(results: list, *, input_seen) -> dict:
     """``record_digest_run``'s summary for a practice run, computed WITHOUT recording (no gauge, no in-process last-run state)."""
     import memory_metrics as mm
+    import night_dry_run
 
+    night_dry_run.would("digest.run_record")        # the record a real run makes (gauges, last-run state): counted, not made
     users = len(results or [])
     effects = mm._sum_effects(results, mm._DIGEST_EFFECT_KEYS)
     rows = mm._classify_rows(results)
