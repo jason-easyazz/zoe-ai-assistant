@@ -356,28 +356,16 @@ def test_compat_connection_passes_reads_and_refuses_writes(world):
         asyncio.run(go())
 
 
-def test_init_pool_is_read_only_only_in_a_practice_run(monkeypatch):
-    seen = []
-
-    class Pool:
-        def is_closing(self):
-            return False
-
-    async def create_pool(*a, **k):
-        seen.append(k)
-        return Pool()
-    monkeypatch.setattr(db_pool.asyncpg, "create_pool", create_pool)
-    monkeypatch.setenv("POSTGRES_URL", "postgresql://u@127.0.0.1:9/x")
-
-    async def go():
-        monkeypatch.setattr(db_pool, "_pool", None)
-        await db_pool.init_pool()
-    asyncio.run(go())
+def test_every_connection_acquired_in_the_mode_is_read_only_at_postgres():
+    """``db_pool._acquire`` (every pool path, one opened before the mode too) makes the session's transactions READ ONLY in a practice
+    run; outside it the connection is untouched. The server side is pinned by test_night_dry_run_postgres.py."""
+    sent = []
+    conn = types.SimpleNamespace(execute=lambda sql: asyncio.sleep(0, sent.append(sql)))
+    pool = types.SimpleNamespace(acquire=lambda: asyncio.sleep(0, conn), get_size=lambda: 1, get_idle_size=lambda: 0)
+    assert asyncio.run(db_pool._acquire(pool)) is conn and sent == []
     with nd.scope():
-        asyncio.run(go())
-    monkeypatch.setattr(db_pool, "_pool", None)
-    assert seen[0] == {"min_size": 2, "max_size": 10, "command_timeout": 30}
-    assert seen[1]["server_settings"] == {"default_transaction_read_only": "on"}
+        asyncio.run(db_pool._acquire(pool))
+    assert sent == ["SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"]
 
 
 def test_memory_and_palace_doors(world, monkeypatch, tmp_path):
