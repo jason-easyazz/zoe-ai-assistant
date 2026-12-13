@@ -88,8 +88,11 @@ whose time ran out answers `gone` to anyone).
   the member's like any other row.
 - A forget or member delete of the requester (`forget_redact.clear_calendar_memo` -> `panel_item_card.forget_member`,
   synchronous) closes their open cards and drops their words from memory. A forget landing while Zoe's line is made: the
-  line names nothing, and that turn is neither saved to the chat nor mined for memory (an entity forget moves no erase
-  generation, so main's gate on the memory passes would not catch it, and the chat save has none).
+  line names nothing. The turn is neither saved to the chat nor mined for memory when that forget is ABOUT it
+  (`panel_item_card.forget_touches`): a member erase of the requester, or an entity forget whose name the event's title or the
+  turn's words mention, by the forget's own matcher (the tombstone, then the salted ledger, `memory_forgotten.matches`; an
+  entity forget moves no erase generation, so main's gate on the memory passes would not catch it, and the chat save has
+  none). An unrelated entity forget keeps the turn (saved with the neutral line). A ledger that cannot be read drops it.
 - What main itself does to a calendar row today: a member delete (`calendar_forget.forget_user`) removes the member's calendars,
   their events in them and their synced events, NOT a calendar-less local event such as a spoken or card-made create (ledgered
   as the `events` / `event_attendees` gaps in `forget_reach.py`); an entity forget ("forget everything about X") scrubs only

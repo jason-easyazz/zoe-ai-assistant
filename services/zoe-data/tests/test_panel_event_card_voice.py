@@ -260,12 +260,54 @@ def test_the_card_exists_before_zoe_speaks_and_nothing_is_queued_in_ui_actions(c
     assert seen and seen[0] == 1 and queued == [] and card_world.forms == []
 
 
-def test_a_forget_during_the_added_line_stores_nothing_of_the_turn(card_world, monkeypatch):
-    """The forget lands while "Added: ..." is made. Neither the chat save nor the memory passes are scheduled with the turn's
-    words (an ENTITY forget moves no erase generation, so main's gate on the memory passes would not catch it, and chat
-    persistence has none). Control: no forget -> both are scheduled (the ordinary path)."""
+def _forget_kinds(kind):
+    """What lands while "Added: ..." is made. Each stamps the card module the way the real forget does
+    (``forget_redact.clear_calendar_memo``); an entity forget writes its tombstone and ledger entry FIRST, as
+    ``intent_router`` memory_forget_entity does."""
     import forget_redact
+    import memory_forgotten
+    import memory_tombstones
+    import user_erase_gate as gate
 
+    async def run():
+        if kind == "member_erase":
+            gate._generation[OWNER] = gate.generation(OWNER) + 1
+        elif kind == "matching_tombstone":
+            memory_tombstones.add(OWNER, "quiz")                     # names the event's title
+        elif kind == "matching_ledger":
+            await memory_forgotten.add(OWNER, "quiz")
+        elif kind == "matching_words":
+            await memory_forgotten.add(OWNER, "zzqcal")              # names the turn's own words
+        elif kind == "unrelated":
+            memory_tombstones.add(OWNER, "shed")
+            await memory_forgotten.add(OWNER, "shed")
+        forget_redact.clear_calendar_memo(OWNER)
+    return run
+
+
+@pytest.fixture
+def ledger(monkeypatch):
+    import memory_forgotten
+    import memory_tombstones
+
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, "invented-test-salt-for-the-card-0123456789")
+    memory_forgotten.reset_state()
+    memory_forgotten.set_backend(memory_forgotten.MemoryBackend())
+    monkeypatch.setattr(memory_tombstones, "_tombstones", {})
+    yield
+    memory_forgotten.set_backend(None)
+    memory_forgotten.reset_state()
+
+
+@pytest.mark.parametrize("kind,dropped", [
+    ("unrelated", False), ("matching_tombstone", True), ("matching_ledger", True), ("matching_words", True),
+    ("member_erase", True),
+])
+def test_only_a_forget_about_the_turn_drops_its_history(card_world, monkeypatch, ledger, kind, dropped):
+    """A forget lands while "Added: ..." is made: the line names nothing either way. The chat save and the memory passes are
+    dropped only when the forget is about this turn: a member erase, or an entity forget whose name is in the event's title or
+    the turn's words (the forget's own matcher: tombstone, then the salted ledger). An unrelated entity forget ("the shed")
+    keeps the turn. Control: no forget -> both scheduled. Negative control: ``test_the_old_any_forget_rule_drops_an_unrelated_turn``."""
     monkeypatch.setenv(pec.ENV, "1")
     saved, mined = [], []
 
@@ -282,16 +324,47 @@ def test_a_forget_during_the_added_line_stores_nothing_of_the_turn(card_world, m
     assert saved and mined                                            # control: the ordinary turn is stored and mined
     saved.clear(), mined.clear()
     real = voice_tts.synthesize
+    forget = _forget_kinds(kind)
 
     async def _synth(payload, caller=None):
         if str(payload.get("text") or "").startswith("Added: Quiz"):
-            forget_redact.clear_calendar_memo(OWNER)
+            await forget()
         return await real(payload, caller=caller)
 
     monkeypatch.setattr(voice_tts, "synthesize", _synth)
     out = asyncio.run(_turn(f"{TRIGGER} again please"))
-    assert out["reply"] == core.OK_LINE and saved == [] and mined == []
+    assert out["reply"] == core.OK_LINE                               # the line names nothing either way
+    if dropped:
+        assert saved == [] and mined == []
+    else:
+        assert len(saved) == 1 and len(mined) == 1 and "Quiz" not in repr(saved)      # kept, and the kept reply names nothing
 
+
+def test_the_old_any_forget_rule_drops_an_unrelated_turn(card_world, monkeypatch, ledger):
+    """Negative control: with the old rule (any forget since the mark drops the turn) the unrelated forget loses the turn."""
+    monkeypatch.setenv(pec.ENV, "1")
+    saved: list = []
+
+    async def _save(*a, **k):
+        saved.append(a)
+
+    async def _any(s, texts):
+        return core.forgot_since(s) or await core.member_erased_since(s)
+
+    monkeypatch.setattr(voice_tts, "_schedule_voice_chat_save", _save)
+    monkeypatch.setattr(voice_tts, "_run_voice_memory_passes", lambda *a, **k: asyncio.sleep(0))
+    monkeypatch.setattr(core, "forget_touches", _any)
+    real = voice_tts.synthesize
+    forget = _forget_kinds("unrelated")
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").startswith("Added: Quiz"):
+            await forget()
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    assert saved == []                                                 # the old rule: the unrelated forget dropped the turn
 
 
 def test_a_typed_turn_or_a_wake_ends_or_extends_a_voice_card_through_the_real_routes(card_world, monkeypatch):

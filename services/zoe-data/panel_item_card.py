@@ -269,6 +269,32 @@ async def member_erased_since(s: Seen) -> bool:
         return False
 
 
+async def forget_touches(s: Seen, texts) -> bool:
+    """Since ``s``, did a forget land that THIS turn is about? What decides whether a card turn's chat save and memory passes are
+    dropped (``routers/voice_tts.py``). True for (1) a member erase of the member (``member_erased_since``: in process or the
+    durable watermark), or (2) an entity forget (``forgot_since``) whose name one of ``texts`` (the event's title, the turn's
+    words) mentions, by the forget's own matcher: the tombstone, then the salted ledger (``memory_forgotten.matches``, the check
+    every forgotten-name reader uses; ``MemoryService._names_forgotten``). Both are written before the forget stamps this module
+    (``intent_router`` memory_forget_entity -> ``forget_redact.on_forget``). An unrelated forget is False: the turn is kept. A
+    check that cannot be made (the ledger unreadable) is True: dropped, as any forget was before."""
+    if await member_erased_since(s):
+        return True
+    if not forgot_since(s):
+        return False
+    try:
+        import memory_forgotten
+        from memory_tombstones import matching_tombstone
+
+        for t in texts:
+            t = str(t or "")
+            if t and (matching_tombstone(s.member, t) or await memory_forgotten.matches(s.member, t, strict=True)):
+                return True
+        return False
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("item card: forgotten-name check unavailable (%s): the turn is dropped", type(exc).__name__)
+        return True
+
+
 def forget_member(user_id: Optional[str]) -> int:
     """A forget or member delete (``forget_redact.clear_calendar_memo``, synchronous): stamps it (a write or a line in flight sees
     it), closes the member's open cards and drops their words. What was saved is the member's calendar like any other row: the

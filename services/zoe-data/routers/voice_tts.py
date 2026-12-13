@@ -5475,18 +5475,20 @@ async def voice_command(
                         reply_text = _added.line
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         if _added.forgotten or _pic.forgot_since(_card_mark):
-                            # a forget overtook the save or the line: none of the item's words are said, shown or stored
-                            # (an entity forget moves no erase generation, so the memory passes' gate would not catch it,
-                            # and the chat save has none)
+                            # a forget overtook the save or the line: none of the item's words are said or shown
                             if not _added.forgotten:
                                 reply_text = _pic.OK_LINE
                                 _cal_audio = await synthesize({"text": reply_text}, caller=caller)
-                            return {
-                                "ok": True, "panel_id": panel_id, "reply": reply_text,
-                                "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
-                                "content_type": _cal_audio.media_type,
-                            }
-                        if _added.card_id:
+                            # ... and the turn is not stored when the forget is about it: a member erase, or an entity forget
+                            # naming the event's title or the turn's words (an entity forget moves no erase generation, so the
+                            # memory passes' gate would not catch it, and the chat save has none). An unrelated forget keeps it.
+                            if await _pic.forget_touches(_card_mark, (text, _cal_form_data.get("title"))):
+                                return {
+                                    "ok": True, "panel_id": panel_id, "reply": reply_text,
+                                    "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
+                                    "content_type": _cal_audio.media_type,
+                                }
+                        elif _added.card_id:
                             _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
