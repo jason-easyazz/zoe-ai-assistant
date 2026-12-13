@@ -73,9 +73,20 @@ async def forget_user(user_id: str) -> int:
     return n
 
 
+def _sub(rx: Any, text: str, marker: str) -> str:
+    """``text`` with every span naming the entity replaced by ``marker``. The marker ALREADY in the text is never searched: a
+    name that happens to occur inside the marker's own word (forgetting "forgotten") would otherwise match its own replacement
+    on every later scan and the step would never settle. Idempotent: ``_sub(_sub(t)) == _sub(t)`` for any name."""
+    return marker.join(rx.sub(marker, part) for part in text.split(marker))
+
+
+def _names(rx: Any, text: str, marker: str) -> bool:
+    return any(rx.search(part) for part in text.split(marker))
+
+
 def _redact_json(rx: Any, value: Any, marker: str) -> Any:
     if isinstance(value, str):
-        return rx.sub(marker, value)
+        return _sub(rx, value, marker)
     if isinstance(value, list):
         return [_redact_json(rx, v, marker) for v in value]
     if isinstance(value, dict):
@@ -92,7 +103,7 @@ def _redact_metadata(rx: Any, raw: Any, marker: str) -> Any:
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return rx.sub(marker, str(raw)) if rx.search(str(raw)) else raw
+        return _sub(rx, str(raw), marker) if _names(rx, str(raw), marker) else raw
     redacted = _redact_json(rx, parsed, marker)
     return json.dumps(redacted) if redacted != parsed else raw
 
@@ -101,10 +112,12 @@ _REDACT_TRIES = 3      # compare-and-swap attempts on one row
 _REDACT_SCANS = 4      # scans of the member's events; the last one must find nothing left
 
 def _redacted(rx: Any, old: list, marker: str) -> list:
-    new = [rx.sub(marker, str(v)) if v and rx.search(str(v)) else v for v in old[:-1]]
+    new = [_sub(rx, str(v), marker) if v and _names(rx, str(v), marker) else v for v in old[:-1]]
     new.append(_redact_metadata(rx, old[-1], marker))
     if new[0] != old[0] and not re.search(r"\w", str(new[0] or "").replace(marker, "")):
-        new[0] = _UNTITLED                                     # nothing of the title is left but the name
+        # nothing of the title is left but the name: the plain fallback, unless the fallback word IS the name (forgetting
+        # "Event"), when the marker itself is the title: the replacement never holds the name, so the next scan finds nothing
+        new[0] = marker if rx.search(_UNTITLED) else _UNTITLED
     return new
 
 

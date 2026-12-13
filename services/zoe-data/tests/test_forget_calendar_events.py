@@ -279,3 +279,35 @@ async def test_a_failed_redaction_is_left_pending_and_the_retry_finishes_it(monk
         assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == []         # the marker went with the work
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,title,expected", [
+    ("forgotten", "Call forgotten about the fence", "Call [forgotten] about the fence"),   # the name is a word of the marker
+    ("forgotten", "forgotten", "Event"),                                                    # ... and the whole title
+    ("Event", "Event", "[forgotten]"),                                                      # the name is the fallback title
+    ("Event", "Event with the neighbours", "[forgotten] with the neighbours"),
+])
+async def test_a_name_found_in_the_replacement_text_still_settles(name, title, expected):
+    """The redaction never searches what it wrote: the marker already in a row is skipped, and a title that was nothing but the
+    name falls back to "Event" unless "Event" IS the name, when the marker is the title. One run redacts; a second finds
+    nothing. Control run: searching the stored text whole (``rx.sub`` on the row), every scan re-matches the marker or the
+    fallback, and the step raises "the name kept appearing" for the first three cases (the fourth settles either way)."""
+    import calendar_forget
+
+    db = await _db()
+    try:
+        await db.execute(
+            "INSERT INTO events (id, user_id, title, start_date, description, metadata, visibility, deleted, source) "
+            "VALUES ('ev-self', ?, ?, '2026-12-27', ?, ?, 'personal', 0, 'local')",
+            (USER, title, f"Ring {name} back", json.dumps({"note": f"about {name}"})))
+        await db.commit()
+        rx = cascade._name_re(name)
+        assert await calendar_forget.redact_entity(db, USER, rx) == 1
+        row = await _row(db, "ev-self")
+        assert row["title"] == expected
+        assert row["description"] == "Ring [forgotten] back" and json.loads(row["metadata"]) == {"note": "about [forgotten]"}
+        assert await calendar_forget.redact_entity(db, USER, rx) == 0          # settled: nothing left to redact
+        assert await _row(db, "ev-self") == row
+    finally:
+        await db.close()
