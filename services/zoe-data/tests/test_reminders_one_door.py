@@ -826,7 +826,6 @@ async def test_cancel_that_is_per_member_and_never_reaches_a_guest_or_a_timer(sa
     ({}, (None, None)),
     # a hint counts only when ALL of it was read: "next week at 3pm" is not "3 pm today"
     ({"when_hint": "next week at 3pm"}, (None, None)),
-    ({"when_hint": "friday afternoon"}, (None, None)),
     ({"date": "friday", "when_hint": "next week at 3pm"}, (None, None)),           # ... whatever the slots say
     ({"when_hint": "sometime soonish"}, (None, None)),
 ])
@@ -857,11 +856,21 @@ async def test_an_accepted_offer_with_a_day_slot_and_a_time_hint_fires_at_that_t
     ("friday", ("friday", None)),                       # unchanged
     ("friday at 3pm", ("friday", "15:00")),             # the time is read, not dropped
     ("on friday at 3:30pm", ("on friday", "15:30")),
-    ("friday morning", (None, None)),                   # clock wording we cannot read: refused, never "a day with the time dropped"
-    ("friday at 3", (None, None)),
+    ("friday at 3", (None, None)),                      # clock wording we cannot read: refused, never "a day with the time dropped"
 ])
 def test_a_weekday_hint_keeps_its_clock_time_or_is_refused(hint, expected):
     assert pending_suggestions._suggested_when("book the vet", {"when_hint": hint}) == expected
+
+
+@pytest.mark.parametrize("hint,clock", [("friday morning", "08:00"), ("friday afternoon", "15:00"),
+                                        ("friday evening", "18:00"), ("friday night", "20:00")])
+def test_a_weekday_hint_with_a_part_of_the_day_takes_the_owners_time(hint, clock):
+    """Owner decision 2026-12-13: morning 08:00, afternoon 15:00, evening 18:00, night 20:00. Before it these hints were refused
+    (``(None, None)``): the day is now that Friday and the time the owner's, never "a day with the time dropped"."""
+    from datetime import date
+
+    day, when = pending_suggestions._suggested_when("book the vet", {"when_hint": hint})
+    assert when == clock and date.fromisoformat(day).weekday() == 4
 
 
 @pytest.mark.asyncio
@@ -874,10 +883,15 @@ async def test_an_accepted_weekday_hint_with_a_time_makes_a_reminder_at_that_tim
     assert out["ok"] is True
     (row,) = state.reminders.values()
     assert row["due_time"] == "15:00" and date.fromisoformat(row["due_date"]).weekday() == 4       # a Friday, at 15:00
-    state2 = _PgState(slots='{"title": "book the vet", "when_hint": "friday morning"}')
+    state2 = _PgState(slots='{"title": "book the vet", "when_hint": "friday morning"}')       # a part of the day: the owner's time
     _accept_world(monkeypatch, state2)
+    assert (await pending_suggestions.execute_suggestion("sug-1", A))["ok"] is True
+    (row2,) = state2.reminders.values()
+    assert row2["due_time"] == "08:00" and date.fromisoformat(row2["due_date"]).weekday() == 4
+    state3 = _PgState(slots='{"title": "book the vet", "when_hint": "friday at 3"}')          # unreadable clock wording: still refused
+    _accept_world(monkeypatch, state3)
     assert await pending_suggestions.execute_suggestion("sug-1", A) == {"ok": False, "error": "reminder_needs_time"}
-    assert state2.reminders == {} and state2.resolved == 0
+    assert state3.reminders == {} and state3.resolved == 0
 
 
 # ── "cancel that" over the CHAT route, end to end (found live after #2686: it went to the brain, which could not cancel) ─────
