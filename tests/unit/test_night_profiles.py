@@ -311,8 +311,9 @@ def test_the_flag_registry_lists_exactly_the_profiles():
     assert tuple(spec.allowed) == tuple(nw.NIGHT_PROFILES) and spec.default == nw.DEFAULT_NIGHT_PROFILE
 
 
-def make_gguf(align=None, *, n_tensors=None, last_off=None, names=None, payload=192, offsets=None) -> bytes:
-    """A tiny GGUF v3: three 64-byte tensors (two experts, one attention), optionally a general.alignment KV, a lying tensor count or a bad last offset."""
+def make_gguf(align=None, *, n_tensors=None, last_off=None, names=None, payload=192, offsets=None, shapes=None, types=None) -> bytes:
+    """A tiny GGUF v3: three tensors 64 bytes apart (two experts, one attention; each F32 [4] = 16 bytes unless ``shapes`` / ``types`` say otherwise), optionally a
+    general.alignment KV, a lying tensor count or a bad last offset."""
     import struct
 
     def s(x):
@@ -324,7 +325,8 @@ def make_gguf(align=None, *, n_tensors=None, last_off=None, names=None, payload=
     table = b""
     for i, n in enumerate(names):
         off = offsets[i] if offsets else i * 64 if (last_off is None or i < len(names) - 1) else last_off
-        table += s(n) + struct.pack("<I", 1) + struct.pack("<Q", 4) + struct.pack("<I", 0) + struct.pack("<Q", off)
+        shape = shapes[i] if shapes else [4]
+        table += s(n) + struct.pack("<I", len(shape)) + b"".join(struct.pack("<Q", d) for d in shape) + struct.pack("<I", types[i] if types else 0) + struct.pack("<Q", off)
     raw = head + table
     return raw + b"\0" * (-len(raw) % (align or 32)) + b"\1" * payload
 
@@ -373,3 +375,41 @@ def test_an_unreadable_26b_tensor_table_falls_back_to_12b_before_any_stop_and_co
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1               # a 26B failure for its breaker
     assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0
 
+
+# ── the tensor table is checked against each tensor's own dims x type (review on #2919) ──
+#: three tensors, dims x type sized, each bad in one way a gap-only probe accepted (every one of these has a nonempty payload covering 3/4 of the file and more)
+BAD_TABLES = {
+    "duplicate-offsets": dict(offsets=[0, 0, 64]),                               # two F32 [4] tensors at offset 0: the first one's gap is 0, not 16
+    "overlap": dict(offsets=[0, 8, 64]),                                         # 16 bytes at 0 and 16 bytes at 8 overlap
+    "dims-need-more-than-gap": dict(shapes=[[4], [32], [4]]),                     # F32 [32] = 128 bytes in a 64-byte gap
+    "unknown-type": dict(types=[0, 99, 0]),                                      # GGML type 99 does not exist
+}
+
+
+def test_a_good_quantised_gguf_passes_with_the_gap_split(tmp_path):
+    """Q4_K [256] = 144 bytes, Q8_0 [64] = 68 bytes, BF16 [8] = 16 bytes (gguf-py GGML_QUANT_SIZES), each in a 160-byte gap: the probe accepts it and splits by gap.
+    Negative control (run once): GGML_TYPE_SIZES[12] set to (256, 400) makes the Q4_K tensor need 400 bytes in its 160-byte gap and this test raises ValueError."""
+    path = tmp_path / "good.gguf"
+    path.write_bytes(make_gguf(offsets=[0, 160, 320], shapes=[[256], [64], [8]], types=[12, 8, 30], payload=480))
+    assert nw.gguf_resident_split(str(path), 25) == {"total": path.stat().st_size, "experts_cpu": 160, "resident": 320}
+
+
+@pytest.mark.parametrize("bad", list(BAD_TABLES))
+def test_a_tensor_table_that_does_not_fit_its_dims_and_types_falls_back_before_any_stop_and_counts_for_the_breaker(tmp_path, bad):
+    """Each table the gap-only probe passed is refused (ValueError), the 26B night falls back to the 12b BEFORE anything is stopped, and the 26B's breaker counts it.
+    Negative controls (each run once): with the ``size < nbytes`` check removed, duplicate-offsets / overlap / dims-need-more-than-gap fail here (DID NOT RAISE
+    ValueError); with an unknown type read as (1, 1) instead of refused, unknown-type does too."""
+    path = tmp_path / "bad.gguf"
+    path.write_bytes(make_gguf(**BAD_TABLES[bad]))
+    with pytest.raises(ValueError):
+        nw.gguf_resident_split(str(path), 25)
+    w, host, cfg = night(tmp_path, "26b-tuned")
+    w.resident_split = lambda _p, n: nw.gguf_resident_split(str(path), n)
+    at_fallback = []
+    orig = w.fall_back_profile
+    w.fall_back_profile = lambda why: (at_fallback.append(stopped_nothing(host)), orig(why))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert at_fallback == [True] and "tensor table" in w.rec["profile"]["fallback"]
+    assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and FakeProxy.made == []
+    assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1
+    assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0

@@ -193,6 +193,12 @@ NIGHT_PROFILES = {
     "26b-tuned": NightProfile("26b-tuned", model_file="models/gemma4-26b-night/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", ngl=99, ctx=8192, kv="q8_0", n_cpu_moe=25,
                               server_args=(("--reasoning", "on"), ("--reasoning-budget", str(nlp.PROFILES["26b-tuned"]["think_budget"]))), proxy="26b-tuned"),
 }
+#: GGML tensor type id -> (elements per block, bytes per block): gguf-py ``GGMLQuantizationType`` / ``GGML_QUANT_SIZES`` (llama.cpp gguf-py/gguf/constants.py, QK_K = 256).
+#: A tensor's bytes = elements / block x bytes per block (ggml_nbytes); an id not listed here is a file this probe cannot vouch for, so it is malformed.
+GGML_TYPE_SIZES = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36), 10: (256, 84), 11: (256, 110),
+                   12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18),
+                   21: (256, 110), 22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2),
+                   34: (256, 54), 35: (256, 66), 39: (32, 17), 40: (64, 36), 41: (128, 18), 42: (64, 18), 43: (1, 1)}
 #: llama.cpp's expert-tensor pattern (``LLM_FFN_EXPS_REGEX``, common/common.h, b11194) and a tensor's layer (``blk.<i>.``)
 EXPERT_TENSOR_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")
 LAYER_RE = re.compile(r"blk\.(\d+)\.")
@@ -202,7 +208,8 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
     """Bytes of a GGUF's tensor data that stay RESIDENT with ``--n-cpu-moe N`` (everything but the experts of layers < N, which stay mmap'd page cache the kernel can drop)
     and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError (OSError when unreadable) on
     anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold, more than 8 dims,
-    an offset outside the data section, no tensors, no resident bytes, or tensor data under a quarter of the file."""
+    an offset outside the data section, a tensor type llama.cpp does not know, a row that is not whole blocks, a tensor whose dims x type need more bytes than its gap
+    (a duplicate offset, an overlap, an undersized gap), no tensors, no resident bytes, or tensor data under a quarter of the file."""
     import struct
     scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     total = os.path.getsize(path)
@@ -259,16 +266,26 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
             dims = u("I")
             if dims > 8:
                 raise ValueError(f"{path}: a tensor with {dims} dimensions")
-            f.seek(8 * dims, 1)
-            u("I")
-            infos.append((u("Q"), name))
+            shape = [u("Q") for _ in range(dims)]
+            ttype = u("I")
+            if ttype not in GGML_TYPE_SIZES:
+                raise ValueError(f"{path}: a tensor of unknown type {ttype}")
+            blck, tsize = GGML_TYPE_SIZES[ttype]
+            if shape and shape[0] % blck:
+                raise ValueError(f"{path}: a tensor row of {shape[0]} is not a whole number of {blck}-element blocks")
+            elems = math.prod(shape)
+            if elems // blck * tsize > total:
+                raise ValueError(f"{path}: a tensor larger than the file")
+            infos.append((u("Q"), elems // blck * tsize, name))
         data = -(-f.tell() // align) * align
     infos.sort()
-    if data > total or any(off > total - data for off, _ in infos):
+    if data > total or any(off > total - data for off, _, _ in infos):
         raise ValueError(f"{path}: a tensor offset lies outside the data section")
     out = {"total": total, "experts_cpu": 0, "resident": 0}
-    for i, (off, name) in enumerate(infos):
+    for i, (off, nbytes, name) in enumerate(infos):
         size = (infos[i + 1][0] if i + 1 < len(infos) else total - data) - off
+        if size < nbytes:       # a duplicate offset (gap 0), an overlap, or a gap (or the file's end) too small for the tensor's own dims x type
+            raise ValueError(f"{path}: a tensor's {nbytes} bytes do not fit the {size} bytes before the next one")
         layer = LAYER_RE.search(name)
         cpu = bool(EXPERT_TENSOR_RE.search(name)) and layer is not None and int(layer.group(1)) < n_cpu_moe     # an expert not attributable to a layer is counted resident
         out["experts_cpu" if cpu else "resident"] += size
