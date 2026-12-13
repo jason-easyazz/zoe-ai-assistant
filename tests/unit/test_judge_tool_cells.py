@@ -125,6 +125,23 @@ def one_call_problems(cell: dict) -> list:
             if tools.count(t) > max(1, n(t))]
 
 
+def test_doing_it_twice_never_gets_full_marks():
+    """A calls check is ONE expected call. For every cell that expects a call, the right answer made twice (the same
+    reminder created twice, the item added twice) must lose marks: "at least one call matched" is not a pass. Control: with
+    the per-tool count rule removed from judge_cells.failed_checks every one of these still scores 1.0."""
+    seen = 0
+    for cell in _cells():
+        cell = cell if isinstance(cell, jc.JudgeCell) else jc.parse_cell(cell)
+        if not any(c["type"] == "calls" for c in cell.checks) or not (cell.oracle.get("calls") or []):
+            continue
+        twice = copy.deepcopy(cell.oracle)
+        twice["calls"] = twice["calls"] + copy.deepcopy(twice["calls"])
+        assert jc.score_act(cell, twice)["score"] < 1.0, f"{cell.id}: the same calls made twice still score full marks"
+        assert jc.score_act(cell, cell.oracle)["score"] == 1.0, cell.id
+        seen += 1
+    assert seen >= 10
+
+
 def test_the_executor_scan_finds_the_writers_and_not_the_readers():
     w = writing_tools()
     assert {"set_timer", "list_remove", "remember_fact", "memory_retire", "home", "people", "journal"} <= w

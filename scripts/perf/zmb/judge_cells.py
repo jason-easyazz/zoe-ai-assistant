@@ -435,7 +435,21 @@ def failed_checks(cell: JudgeCell, act: "dict[str, Any]") -> "list[int]":
     """Indexes of the cell's checks that ``act`` fails."""
     start = copy.deepcopy(cell.start_store)
     after = _after(cell, act, start)
-    return [i for i, c in enumerate(cell.checks) if not _one(c, act, start, after)]
+    bad = [i for i, c in enumerate(cell.checks) if not _one(c, act, start, after)]
+    # EXACTLY the calls the cell asks for, per tool: a ``calls`` check is one expected call, so a tool called more often than
+    # the cell has ``calls`` checks for it (the same reminder created twice, a second add) fails every ``calls`` check on
+    # that tool. "At least one call matched" must never be full marks for doing it twice.
+    made: "dict[str, int]" = {}
+    for c in act.get("calls") or []:
+        made[c.get("name")] = made.get(c.get("name"), 0) + 1
+    asked: "dict[str, int]" = {}
+    for c in cell.checks:
+        if c["type"] == "calls":
+            asked[c["tool"]] = asked.get(c["tool"], 0) + 1
+    for i, c in enumerate(cell.checks):
+        if c["type"] == "calls" and made.get(c["tool"], 0) > asked[c["tool"]] and i not in bad:
+            bad.append(i)
+    return sorted(bad)
 
 
 def score_act(cell: JudgeCell, act: "dict[str, Any]") -> "dict[str, Any]":
