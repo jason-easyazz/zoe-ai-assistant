@@ -162,6 +162,11 @@ COMPUTE_MIB = 600.0                      # compute buffers (the bake-off's figur
 FREED_FACTOR = 0.8
 #: the llama.cpp build the speed sweep's winner ran on (the live 4B's build; the parked unit points at the older b9733)
 WINNER_BINARY = f"{HOME}/llama.cpp-b11194/build-jetson/bin/llama-server"
+#: the build a non-default profile needs (``--reasoning``, ``--n-cpu-moe``), confirmed from the binary itself before anything stops. ``llama-server --version`` prints
+#: (to stderr, measured on the box's b11194 binary 2026-12-13) ``version: 0.5.0-dev (build 11194, commit <hash>)``; it loads no model.
+REQUIRED_BUILD = 11194
+BUILD_RE = re.compile(r"^version: \S+ \(build (\d+), commit ", re.M)
+BUILD_CHECK_TIMEOUT_S = 5.0
 MODEL_FILES = {"qat": "models/gemma4-12b-qat/gemma-4-12b-it-qat-q4_0.gguf", "q4km": "models/gemma4-12b/gemma-4-12B-it-Q4_K_M.gguf"}
 CTX_OPTIONS = (32768, 16384, 8192)
 
@@ -208,7 +213,7 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
     """Bytes of a GGUF's tensor data that stay RESIDENT with ``--n-cpu-moe N`` (everything but the experts of layers < N, which stay mmap'd page cache the kernel can drop)
     and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError (OSError when unreadable) on
     anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold, more than 8 dims,
-    an offset outside the data section, a tensor type llama.cpp does not know, a row that is not whole blocks, a tensor whose dims x type need more bytes than its gap
+    an offset outside the data section, a zero dimension, two tensors at one offset, a tensor type llama.cpp does not know, a row that is not whole blocks, a tensor whose dims x type need more bytes than its gap
     (a duplicate offset, an overlap, an undersized gap), no tensors, no resident bytes, or tensor data under a quarter of the file."""
     import struct
     scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
@@ -274,6 +279,8 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
             if shape and shape[0] % blck:
                 raise ValueError(f"{path}: a tensor row of {shape[0]} is not a whole number of {blck}-element blocks")
             elems = math.prod(shape)
+            if elems <= 0:                      # a zero dimension: a tensor of 0 bytes would let a duplicate offset past the size check below
+                raise ValueError(f"{path}: a tensor with a zero dimension")
             if elems // blck * tsize > total:
                 raise ValueError(f"{path}: a tensor larger than the file")
             infos.append((u("Q"), elems // blck * tsize, name))
@@ -282,6 +289,8 @@ def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
     if data > total or any(off > total - data for off, _, _ in infos):
         raise ValueError(f"{path}: a tensor offset lies outside the data section")
     out = {"total": total, "experts_cpu": 0, "resident": 0}
+    if any(infos[i + 1][0] <= infos[i][0] for i in range(len(infos) - 1)):
+        raise ValueError(f"{path}: two tensors share an offset")       # offsets STRICTLY increase, whatever the tensors' sizes
     for i, (off, nbytes, name) in enumerate(infos):
         size = (infos[i + 1][0] if i + 1 < len(infos) else total - data) - off
         if size < nbytes:       # a duplicate offset (gap 0), an overlap, or a gap (or the file's end) too small for the tensor's own dims x type
@@ -2525,8 +2534,8 @@ class NightWindow(bk.Window):
 
     # ── named night profiles: the same-night fallback to the 12b ──
     def profile_unusable(self) -> str:
-        """Why tonight's fixed profile cannot be tried ('' = it can): its model file is missing, the build cannot run it, its own breaker is tripped, or its tensor table is
-        unreadable. Called in preflight, BEFORE anything is stopped. Sets ``profile_sizes`` (the arithmetic's RESIDENT bytes) when usable."""
+        """Why tonight's fixed profile cannot be tried ('' = it can): its model file is missing, the build cannot run it (or ``--version`` does not confirm b11194), its
+        own breaker is tripped, or its tensor table is unreadable. Called in preflight, BEFORE anything is stopped. Sets ``profile_sizes`` (the arithmetic's RESIDENT bytes) when usable."""
         cfg, prof = self.cfg, self.profile
         path = cfg.model_path(prof.name)
         if not self.host.file_size(path):
@@ -2537,6 +2546,17 @@ class NightWindow(bk.Window):
         if not cfg.exploratory and not cfg.retry_load and n >= cfg.max_load_failures:
             return (f"BREAKER: it failed to load on the last {n} windows on this boot ({self.failures_path_for(prof.name).name}); starting on 12b directly. "
                     "--retry-load or a reboot tries it again")
+        try:
+            build = self.llama_build(cfg.binary)
+        except Exception as exc:  # noqa: BLE001 - missing, hung, non-zero exit: the build is unconfirmed (its type only)
+            build, err = None, type(exc).__name__
+        else:
+            err = "" if build is not None else "no build in its --version"
+        if build != REQUIRED_BUILD:
+            why = f"its llama.cpp build could not be confirmed as b{REQUIRED_BUILD} ({err or f'build {build}'}): {cfg.binary}"
+            self.record_load(False, why)                   # a 26B failure for ITS breaker, as an unreadable tensor table is
+            self.load_recorded = False
+            return why
         if prof.n_cpu_moe is None:
             self.profile_sizes = {prof.name: self.host.file_size(path) or 0}
             return ""
@@ -2551,6 +2571,14 @@ class NightWindow(bk.Window):
         self.event(f"night profile {prof.name}: {split['total'] / MIB:.0f} MiB file = {split['experts_cpu'] / MIB:.0f} MiB experts on the CPU (mmap'd page cache) "
                    f"+ {split['resident'] / MIB:.0f} MiB resident; the arithmetic counts the resident part")
         return ""
+
+    def llama_build(self, binary: str) -> "Optional[int]":
+        """The build number ``binary --version`` reports (None when it reports none). Raises on a missing binary, a hang past ``BUILD_CHECK_TIMEOUT_S`` or a non-zero
+        exit. Runs the binary with its own directory as the library path (as the night unit does); ``--version`` loads no model. A seam: the tests replace it."""
+        env = {**os.environ, "LD_LIBRARY_PATH": str(Path(binary).parent)}
+        r = subprocess.run([binary, "--version"], capture_output=True, text=True, errors="replace", timeout=BUILD_CHECK_TIMEOUT_S, env=env, check=True)
+        m = BUILD_RE.search(r.stdout + "\n" + r.stderr)
+        return int(m.group(1)) if m else None
 
     def resident_split(self, path: str, n_cpu_moe: int) -> "dict[str, int]":
         """Seam over ``gguf_resident_split`` (it reads the file's header directly; the tests replace this)."""

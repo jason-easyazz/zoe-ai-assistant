@@ -73,6 +73,7 @@ def night(tmp_path, profile=None, *, with_26b=True, **kw):
         host.sizes[F26] = 15_000_000_000
     w.proxy_factory = FakeProxy
     w.resident_split = lambda path, n: {"total": 15_000_000_000, "experts_cpu": 15_000_000_000 - RESIDENT, "resident": RESIDENT}
+    w.llama_build = lambda binary: nw.REQUIRED_BUILD          # the build check runs a real binary; tests that exercise it replace this with the real method
     return w, host, cfg
 
 
@@ -383,6 +384,7 @@ BAD_TABLES = {
     "overlap": dict(offsets=[0, 8, 64]),                                         # 16 bytes at 0 and 16 bytes at 8 overlap
     "dims-need-more-than-gap": dict(shapes=[[4], [32], [4]]),                     # F32 [32] = 128 bytes in a 64-byte gap
     "unknown-type": dict(types=[0, 99, 0]),                                      # GGML type 99 does not exist
+    "zero-dim-duplicate": dict(offsets=[0, 0, 64], shapes=[[0], [4], [4]]),      # a 0-byte tensor sharing offset 0: passes a size-only check (gap 0 >= 0 bytes)
 }
 
 
@@ -398,7 +400,8 @@ def test_a_good_quantised_gguf_passes_with_the_gap_split(tmp_path):
 def test_a_tensor_table_that_does_not_fit_its_dims_and_types_falls_back_before_any_stop_and_counts_for_the_breaker(tmp_path, bad):
     """Each table the gap-only probe passed is refused (ValueError), the 26B night falls back to the 12b BEFORE anything is stopped, and the 26B's breaker counts it.
     Negative controls (each run once): with the ``size < nbytes`` check removed, duplicate-offsets / overlap / dims-need-more-than-gap fail here (DID NOT RAISE
-    ValueError); with an unknown type read as (1, 1) instead of refused, unknown-type does too."""
+    ValueError); with an unknown type read as (1, 1) instead of refused, unknown-type does too; with BOTH the zero-dimension refusal and the strictly-increasing
+    offsets check removed, zero-dim-duplicate fails (DID NOT RAISE)."""
     path = tmp_path / "bad.gguf"
     path.write_bytes(make_gguf(**BAD_TABLES[bad]))
     with pytest.raises(ValueError):
@@ -413,3 +416,67 @@ def test_a_tensor_table_that_does_not_fit_its_dims_and_types_falls_back_before_a
     assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and FakeProxy.made == []
     assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1
     assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0
+
+
+# ── the 26B's llama.cpp build is confirmed from the binary itself (``--version``) before anything stops ──
+REAL_VERSION = "version: 0.5.0-dev (build 11194, commit 0123abcde)"          # the shape the box's b11194 llama-server prints to stderr
+
+
+def fake_binary(tmp_path, body: str) -> str:
+    """A stand-in llama-server: a shell script under tmp_path (it never starts anything)."""
+    b = tmp_path / "bin" / "llama-server"
+    b.parent.mkdir(exist_ok=True)
+    b.write_text("#!/bin/sh\n" + body + "\n")
+    b.chmod(0o755)
+    return str(b)
+
+
+BAD_BUILDS = {
+    "other-build": "echo 'version: 0.5.0-dev (build 9733, commit 0123abcde)' >&2",
+    "hangs": "exec sleep 30",
+    "fails": "echo '" + REAL_VERSION + "' >&2; exit 1",
+    "no-version-line": "echo 'llama_server: initializing ...' >&2",
+}
+
+
+@pytest.mark.parametrize("bad", list(BAD_BUILDS) + ["missing"])
+def test_an_unconfirmed_llama_build_falls_back_before_any_stop_and_counts_for_the_breaker(tmp_path, monkeypatch, bad):
+    """A binary that reports another build, hangs past the check's timeout, exits non-zero, prints no version line, or does not exist: the 26B night falls back to
+    the 12b BEFORE anything is stopped and its breaker counts it. Negative control (run once): with the ``build != REQUIRED_BUILD`` refusal removed, all five
+    cases fail."""
+    monkeypatch.setattr(nw, "BUILD_CHECK_TIMEOUT_S", 0.5)
+    binary = str(tmp_path / "bin" / "absent") if bad == "missing" else fake_binary(tmp_path, BAD_BUILDS[bad])
+    w, host, cfg = night(tmp_path, "26b-tuned", cfg_kw={"binary": binary})
+    host.present.add(binary)                     # the host's own existence check passes ("missing" = gone or unexecutable by the time --version runs)
+    w.llama_build = nw.NightWindow.llama_build.__get__(w)
+    at_fallback = []
+    orig = w.fall_back_profile
+    w.fall_back_profile = lambda why: (at_fallback.append(stopped_nothing(host)), orig(why))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert at_fallback == [True] and "could not be confirmed as b11194" in w.rec["profile"]["fallback"]
+    assert [model_of(a) for a in llm_starts(host)] == [cfg.model_path("qat")] and FakeProxy.made == []
+    assert json.loads(w.failures_path_for("26b-tuned").read_text())["count"] == 1
+    assert json.loads(w.failures_path_for("12b").read_text())["count"] == 0
+
+
+def test_the_right_llama_build_is_confirmed_and_the_26b_starts(tmp_path, monkeypatch):
+    """The b11194 line on stderr confirms the build: no fallback, the 26B is the first start. Negative control (run once): REQUIRED_BUILD set to 11195 makes this
+    fail."""
+    monkeypatch.setattr(nw, "BUILD_CHECK_TIMEOUT_S", 0.5)
+    binary = fake_binary(tmp_path, "echo 'srv  llama_server: initializing ...' >&2; echo '" + REAL_VERSION + "' >&2")
+    w, host, cfg = night(tmp_path, "26b-tuned", cfg_kw={"binary": binary})
+    host.present.add(binary)
+    w.llama_build = nw.NightWindow.llama_build.__get__(w)
+    assert w.llama_build(binary) == 11194
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert "fallback" not in w.rec["profile"] and model_of(llm_starts(host)[0]) == F26
+
+
+def test_the_12b_default_never_runs_the_build_check(tmp_path):
+    """The default profile's preflight is unchanged: the build check is never called (the golden above pins its command). Negative control (run once): calling
+    llama_build unconditionally in preflight makes this fail."""
+    w, host, cfg = night(tmp_path, None)
+    calls = []
+    w.llama_build = lambda binary: calls.append(binary) or nw.REQUIRED_BUILD
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert calls == []
