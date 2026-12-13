@@ -112,6 +112,79 @@ async def test_entity_forget_redacts_the_name_and_keeps_the_appointment():
 
 
 @pytest.mark.asyncio
+async def test_a_name_escaped_inside_the_metadata_json_is_still_found():
+    """The metadata is PARSED before it is searched: a name stored with a JSON escape (``Quill\\u006fn``) is invisible in the
+    serialised text and plain in the value. Control: searching the serialised text first leaves it there and reports success."""
+    import calendar_forget
+
+    db = await _db()
+    try:
+        raw = '{"note": "Ask Quill\\u006fn Marsh about the boat", "n": 2}'
+        assert NAME not in raw and json.loads(raw)["note"].startswith(f"Ask {NAME}")
+        await db.execute("INSERT INTO events (id, user_id, title, start_date, metadata) VALUES ('ev-esc', ?, 'Plover', '2026-12-23', ?)",
+                         (USER, raw))
+        await db.commit()
+        assert await calendar_forget.redact_entity(db, USER, cascade._name_re(NAME)) >= 1
+        row = await _row(db, "ev-esc")
+        assert json.loads(row["metadata"]) == {"note": "Ask [forgotten] about the boat", "n": 2} and row["title"] == "Plover"
+    finally:
+        await db.close()
+
+
+async def test_an_edit_made_during_the_redaction_is_never_overwritten():
+    """Each row is written only if it still holds what was read. Someone edits the event between the step's read and its
+    write (a new place; the name taken out of the title by hand): the stale write changes nothing, the row is read again, and
+    only what still names X is redacted. The edit's place stands and its title is not put back. Control: an unconditional
+    UPDATE writes the stale title and place over the edit."""
+    import calendar_forget
+
+    db = await _db()
+    try:
+        real, state = db.execute, {"done": False}
+
+        class _Racing:
+            def __getattr__(self, k):
+                return getattr(db, k)
+
+            async def execute(self, sql, params=()):
+                if sql.startswith("UPDATE events SET") and "ev-dinner" in params and not state["done"]:
+                    state["done"] = True
+                    await real("UPDATE events SET title = 'Dinner out', location = 'The Zorb Rooms' WHERE id = 'ev-dinner'")
+                return await real(sql, params)
+
+        assert await calendar_forget.redact_entity(_Racing(), USER, cascade._name_re(NAME)) >= 1
+        row = await _row(db, "ev-dinner")
+        assert state["done"] and row["title"] == "Dinner out" and row["location"] == "The Zorb Rooms"
+        assert row["description"] == "Bring [forgotten] the book"
+        assert "quillon" not in json.dumps(row).lower()
+    finally:
+        await db.close()
+
+
+async def test_a_row_that_keeps_changing_fails_the_step_instead_of_overwriting():
+    import calendar_forget
+
+    db = await _db()
+    try:
+        real, n = db.execute, {"i": 0}
+
+        class _Churning:
+            def __getattr__(self, k):
+                return getattr(db, k)
+
+            async def execute(self, sql, params=()):
+                if sql.startswith("UPDATE events SET") and "ev-dinner" in params:
+                    n["i"] += 1
+                    await real("UPDATE events SET location = ? WHERE id = 'ev-dinner'", (f"{NAME} hall {n['i']}",))
+                return await real(sql, params)
+
+        with pytest.raises(RuntimeError):
+            await calendar_forget.redact_entity(_Churning(), USER, cascade._name_re(NAME))
+        assert (await _row(db, "ev-dinner"))["location"].startswith(NAME)      # never overwritten with stale words
+    finally:
+        await db.close()
+
+
 async def test_a_word_that_only_contains_the_name_is_not_redacted():
     db = await _db()
     try:

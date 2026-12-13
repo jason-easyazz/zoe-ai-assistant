@@ -49,7 +49,7 @@ NOT_A_PERSON_WRITERS = {
     ("calendar_feed.py", "_sync_once"): 1, ("calendar_feed.py", "_write_items"): 1,
     ("calendar_forget.py", "forget_user"): 7, ("calendar_forget.py", "<module>"): 1,       # (the module's docstring names one)
     # the entity forget's calendar_events step: ONE in-place redaction of the words of the member's own event (nobody is acting)
-    ("calendar_forget.py", "redact_entity"): 1,
+    ("calendar_forget.py", "redact_entity"): 4,   # the read, the compare-and-swap write, the re-read of a row that changed (and its docstring)
     ("memory_forget_cascade.py", "_run"): 2,
 }
 

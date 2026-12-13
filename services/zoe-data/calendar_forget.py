@@ -77,37 +77,67 @@ def _redact_json(rx: Any, value: Any, marker: str) -> Any:
 
 
 def _redact_metadata(rx: Any, raw: Any, marker: str) -> Any:
-    """``events.metadata`` with every string value redacted (JSON text in, JSON text out); text that is not JSON is redacted whole."""
-    if not raw or not rx.search(str(raw)):
+    """``events.metadata`` with every string value redacted (JSON text in, JSON text out). The JSON is PARSED first and its
+    string values are searched, never the serialised text (an escaped name, ``Jos\\u00e9``, is invisible there); it is written
+    back only when a value changed. Text that is not JSON is redacted whole."""
+    if not raw:
         return raw
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return rx.sub(marker, str(raw))
-    return json.dumps(_redact_json(rx, parsed, marker))
+        return rx.sub(marker, str(raw)) if rx.search(str(raw)) else raw
+    redacted = _redact_json(rx, parsed, marker)
+    return json.dumps(redacted) if redacted != parsed else raw
+
+
+_REDACT_TRIES = 3
+
+def _redacted(rx: Any, old: list, marker: str) -> list:
+    new = [rx.sub(marker, str(v)) if v and rx.search(str(v)) else v for v in old[:-1]]
+    new.append(_redact_metadata(rx, old[-1], marker))
+    if new[0] != old[0] and not re.search(r"\w", str(new[0] or "").replace(marker, "")):
+        new[0] = _UNTITLED                                     # nothing of the title is left but the name
+    return new
 
 
 async def redact_entity(db: Any, user_id: str, rx: Any) -> int:
     """The forget cascade's ``calendar_events`` step: redact the forgotten name from the member's events, in place. ``rx`` has
-    ``.search`` / ``.sub`` (the cascade's name pattern, or the forget ledger's pattern on a retry). Events changed. Raises on a
-    store error (the cascade records the step as failed and leaves it pending for ``retry_pending``)."""
+    ``.search`` / ``.sub`` (the cascade's name pattern, or the forget ledger's pattern on a retry). Events changed. Each row is
+    written only if it still holds exactly what was read (an edit made meanwhile is never overwritten with stale words, and a
+    name the edit removed is never put back): a row that changed is read again and redacted afresh, a few times. Raises on a
+    store error, or when a row keeps changing (the cascade records the step as failed and leaves it pending for
+    ``retry_pending``)."""
     from forget_match import MARKER
 
-    cur = await db.execute("SELECT id, " + ", ".join(_TEXT_COLUMNS) + ", metadata FROM events WHERE user_id = ?", (user_id,))
-    rows = list(await cur.fetchall())
+    cols = (*_TEXT_COLUMNS, "metadata")
+    read = "SELECT id, " + ", ".join(cols) + " FROM events WHERE user_id = ?"
+    # compare-and-swap on every column the step read: a row somebody edited meanwhile is not written (0 rows), never overwritten
+    write = ("UPDATE events SET " + ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ? WHERE id = ? AND user_id = ? AND "
+             + " AND ".join(f"COALESCE({c}, '') = ?" for c in cols))
+
+    cur = await db.execute(read, (user_id,))
+    rows = [list(r) for r in await cur.fetchall()]
     now = datetime.utcnow().isoformat() + "Z"
     n = 0
     for r in rows:
-        old = list(r[1:])
-        new = [rx.sub(MARKER, str(v)) if v and rx.search(str(v)) else v for v in old[:-1]]
-        new.append(_redact_metadata(rx, old[-1], MARKER))
-        if new == old:
-            continue
-        if new[0] != old[0] and not re.search(r"\w", str(new[0] or "").replace(MARKER, "")):
-            new[0] = _UNTITLED                                     # nothing of the title is left but the name
-        await db.execute("UPDATE events SET title = ?, location = ?, description = ?, url = ?, conference_url = ?, metadata = ?, "
-                         "updated_at = ? WHERE id = ? AND user_id = ?", (*new, now, r[0], user_id))
-        n += 1
+        eid, old = r[0], list(r[1:])
+        for attempt in range(_REDACT_TRIES):
+            new = _redacted(rx, old, MARKER)
+            if new == old:
+                break
+            cur = await db.execute(write, (*new, now, eid, user_id, *[("" if v is None else v) for v in old]))
+            if int(getattr(cur, "rowcount", 1) or 0) != 0:
+                n += 1
+                break
+            cur = await db.execute(read + " AND id = ?", (user_id, eid))      # it changed under us: read it again
+            again = await cur.fetchone()
+            if again is None:
+                break                                                  # gone meanwhile: nothing left to redact
+            old = list(again)[1:]
+        else:
+            if n:
+                await db.commit()
+            raise RuntimeError("calendar event kept changing during the redaction")
     if n:
         await db.commit()
     return n
