@@ -432,9 +432,15 @@ def made_by(panel_id: Optional[str], utt: str) -> bool:
 def note_turn(panel_id: Optional[str], *, window_turn: bool, at: Optional[float] = None, utt: str = "") -> None:
     """EVERY voice turn on this panel (``voice_command``, before anything else answers it): a turn that is not a follow-up or
     conversation-window turn (a new wake word, a typed turn, any other kind) ends listening for its voice cards; a follow-up
-    that ARRIVED (``at``, the upload's arrival) while the card was still listening keeps it open for that turn's answer."""
+    keeps a card that is STILL listening open for that turn's answer. "Still" is judged NOW (never earlier than the turn's
+    arrival ``at``): a card whose listening has ended is never opened again by a turn that arrived in time but is handled
+    late. ``at`` comes from the request: a value that is not a number extends nothing."""
     now = time.monotonic()
-    at = now if at is None else float(at)
+    try:
+        when: Optional[float] = now if at is None else max(float(at), now)
+    except (TypeError, ValueError):
+        logger.info("item card: a turn's arrival time was not a number (%s)", type(at).__name__)
+        when = None
     for c in list(_CARDS.values()):
         if c.panel_id != panel_id or not c.listening or c.closed:
             continue
@@ -442,7 +448,7 @@ def note_turn(panel_id: Optional[str], *, window_turn: bool, at: Optional[float]
             continue
         if not window_turn:
             _close(c)
-        elif _open(c, at):
+        elif when is not None and _open(c, when):
             c.deadline = max(c.deadline or 0.0, now + LISTEN_TURN_S)
 
 

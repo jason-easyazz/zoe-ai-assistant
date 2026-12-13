@@ -310,6 +310,28 @@ def test_a_follow_up_that_arrived_in_time_keeps_the_card_for_its_answer(world):
     assert not core._open(card)
 
 
+def test_a_follow_up_handled_after_listening_ended_never_reopens_the_card(world):
+    """It ARRIVED while the card was listening, but is handled after listening ended: the card stays ended (the page has
+    closed it by then). Control: judged at the arrival time, the ended card is opened again for another turn."""
+    out = _add(world, listening=True)
+    core.shown(out.card_id)
+    card = core.get(out.card_id)
+    arrived = time.monotonic() - 3
+    card.deadline = time.monotonic() - 1                  # listening ended after the upload arrived, before it is handled
+    core.note_turn(PANEL, window_turn=True, at=arrived)
+    assert not core._open(card) and card.deadline < time.monotonic()
+
+
+@pytest.mark.parametrize("bad", ["soon", "", [], {}, object()])
+def test_a_malformed_arrival_time_is_survived_and_extends_nothing(world, bad):
+    out = _add(world, listening=True)
+    core.shown(out.card_id)
+    card = core.get(out.card_id)
+    before = card.deadline
+    core.note_turn(PANEL, window_turn=True, at=bad)       # must not raise inside the voice command
+    assert card.deadline == before
+
+
 def test_the_page_closing_it_ends_revisions(world):
     out = _add(world)
     assert core.close(out.card_id, world.BOB).status == "not_yours"
