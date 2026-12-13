@@ -3599,11 +3599,11 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 4 (Portrait)    — runs weekly (Sunday): synthesizes user portrait in SQLite
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
 
-    ``dry_run``: a practice run (``night_dry_run``): every phase's reads and model calls, no write (each night write's
+    ``dry_run``: a practice run (``night_dry_run``): no write, the same model calls, reads approximate (each night write's
     ``erase_watermark.guarded_write`` and the storage doors refuse and count it). Default False = unchanged.
     """
     if dry_run and not night_dry_run.active():      # inside this call's own night cycle: the inner call keeps the outer, earlier start
-        with night_dry_run.scope():
+        async with night_dry_run.async_scope():
             return await run_dreaming_cycle(user_id, db, run_agent_sync_phase)
     import datetime
 

@@ -31,9 +31,6 @@ def memory_quality_snapshot() -> dict:
         statuses[status] = statuses.get(status, 0) + 1
 
     entry = {"ts": time.time(), "date": time.strftime("%Y-%m-%d"), **statuses}
-    import night_dry_run
-    if night_dry_run.skip("file.memory_quality_log"):        # a practice run reads the store, appends nothing
-        return entry
     log = pathlib.Path.home() / "training" / "data" / "memory-quality-log.jsonl"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a", encoding="utf-8") as handle:
@@ -170,10 +167,6 @@ def weekly_index_compaction(now_local: datetime.datetime | None = None) -> int:
     print(reason, file=(sys.stderr if blocked else sys.stdout))
     if not run:
         return 1 if blocked else 0
-    import night_dry_run
-    if night_dry_run.skip("api.compact_index"):        # a practice run: the health GET and the decision ran; the POST is counted, never sent
-        print("practice run: the compaction request is NOT sent")
-        return 0
     try:
         status, result = _api("POST", "/api/memories/maintenance/compact-index", timeout=900)
     except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -207,9 +200,6 @@ def parse_args(argv: list[str] | None = None):
                        help="memory snapshot + dreaming + music digest only (zoe-data is down)")
     group.add_argument("--only-compaction", action="store_true",
                        help="only the weekly drawers-index compaction trigger (needs zoe-data up)")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="practice run (night_dry_run): the same reads and model calls, NO write; the compaction trigger reads the index health "
-                         "and decides, and its POST is counted, never sent; output is counts only")
     return ap.parse_args(argv)
 
 
@@ -226,14 +216,9 @@ def run_compaction_trigger() -> int:
     return 0
 
 
-async def main(skip_compaction: bool = False, only_compaction: bool = False, dry_run: bool = False) -> int:
-    import night_dry_run
-    if dry_run:
-        night_dry_run.enable()                  # BEFORE the pool opens: the pool is then read only at the server too
+async def main(skip_compaction: bool = False, only_compaction: bool = False) -> int:
     if only_compaction:
         rc = run_compaction_trigger()
-        if dry_run:
-            print(night_dry_run.line("dreaming"))
         if not rc:
             print("\nzoe-nightly-dreaming: compaction trigger complete")
         return rc
@@ -262,7 +247,7 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
             try:
                 dreaming_results = await run_dreaming(db)
                 print(f"Dreaming cycle complete: {len(dreaming_results)} users processed")
-                for row in ([] if dry_run else dreaming_results):     # a row can carry memory text (the lint report): a practice run prints counts only
+                for row in dreaming_results:
                     print(json.dumps(row, indent=2))
             except Exception as exc:
                 print(f"Dreaming cycle failed: {exc}", file=sys.stderr)
@@ -272,7 +257,7 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
             try:
                 music_results = await run_music_digest(db)
                 print(f"Music taste digest complete: {len(music_results)} users processed")
-                for row in ([] if dry_run else music_results):
+                for row in music_results:
                     print(json.dumps(row, indent=2))
             except Exception as exc:
                 print(f"Music taste digest failed: {exc}", file=sys.stderr)
@@ -284,8 +269,6 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
         elif run_compaction_trigger():
             return 1
 
-        if dry_run:
-            print(night_dry_run.line("dreaming"))
         print("\nzoe-nightly-dreaming: complete")
         return 0
     finally:
@@ -295,4 +278,4 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
 if __name__ == "__main__":
     _args = parse_args()
     raise SystemExit(asyncio.run(main(skip_compaction=_args.skip_compaction,
-                                      only_compaction=_args.only_compaction, dry_run=_args.dry_run)))
+                                      only_compaction=_args.only_compaction)))
