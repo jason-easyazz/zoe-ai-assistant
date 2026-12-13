@@ -496,3 +496,53 @@ async def test_list_remove_fallback_sql_returns_what_could_be_meant_and_nothing_
     result = await _execute_list_remove_direct(Intent("list_remove", {"item": "apples", "list_type": "shopping"}), "family-admin")
     assert seen == [["APPLES sauce", "Apple", "apples juice"]], seen
     assert not result.startswith("Which one") and len(_ticked(db)) == 1 and "i2" in _ticked(db)[0]
+
+
+@pytest.mark.asyncio
+async def test_remove_milk_behind_eight_ticked_milks_asks_and_writes_nothing_then_the_named_one_is_ticked(monkeypatch):
+    """The acceptance fixture from review (issue 2819, 2026-12-13), run through the resolver's own SQL on SQLite: eight
+    already-ticked "milk" rows sit before open "oat milk" and "almond milk". "remove milk" must offer the choice between the
+    two OPEN items, write nothing and leave no success receipt; then "remove oat milk" ticks the oat row and only that row."""
+    import sqlite3
+
+    import write_receipts
+
+    con = sqlite3.connect(":memory:")
+    con.row_factory = sqlite3.Row
+    con.execute("CREATE TABLE lists (id TEXT, user_id TEXT, list_type TEXT, visibility TEXT, deleted INTEGER, created_at TEXT)")
+    con.execute("CREATE TABLE list_items (id TEXT, list_id TEXT, text TEXT, completed INTEGER, deleted INTEGER)")
+    con.execute("INSERT INTO lists VALUES ('l1', 'family-admin', 'shopping', 'family', 0, '2026-01-01')")
+    con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 1, 0)", [(f"t{n}", f"milk {n}") for n in range(8)])
+    con.executemany("INSERT INTO list_items VALUES (?, 'l1', ?, 0, 0)", [("oat", "oat milk"), ("almond", "almond milk")])
+    db = _FakeListDB([])
+    real_execute = db.execute
+
+    async def execute(sql, params=()):
+        if sql.lstrip().upper().startswith("SELECT") and "FROM list_items li JOIN lists l" in sql:
+            db.calls.append((sql, tuple(params)))
+            got = [dict(r) for r in con.execute(sql, tuple(params)).fetchall()]
+
+            class _Rows(_Cursor):
+                async def fetchone(self):
+                    return got[0] if got else None
+
+                async def fetchall(self):
+                    return got
+
+            return _Rows()
+        return await real_execute(sql, params)
+
+    db.execute = execute
+    receipts = []
+    monkeypatch.setattr(write_receipts, "record", lambda *a, **k: receipts.append(a))
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+
+    asked = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
+    assert asked in ("Which one: oat milk or almond milk?", "Which one: almond milk or oat milk?")
+    assert _ticked(db) == [] and receipts == []
+    assert [sql for sql, _ in db.calls if sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))] == []
+
+    done = await _execute_list_remove_direct(Intent("list_remove", {"item": "oat milk", "list_type": "shopping"}), "family-admin")
+    assert not done.startswith("Which one")
+    assert len(_ticked(db)) == 1 and "oat" in _ticked(db)[0] and "almond" not in _ticked(db)[0]
