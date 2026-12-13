@@ -224,8 +224,8 @@ def test_only_the_requester_may_revise_remove_or_read(world):
         assert asyncio.run(core.read(out.card_id, who))[0] == "not_yours", who
     assert _row(world, event_id=rid)["start_time"].startswith("16:00") and _row(world, event_id=rid)["deleted"] == 0
     # an unidentified tap that the route bound to the card's own panel counts as the requester's; a member never does
-    assert asyncio.run(core.revise(out.card_id, "guest", {"time": "09:00"}, panel_tap=True)).status == "ok"
-    assert asyncio.run(core.revise(out.card_id, world.BOB, {"time": "10:00"}, panel_tap=True)).status == "not_yours"
+    assert asyncio.run(core.revise(out.card_id, "guest", {"time": "09:00"}, panel=PANEL, panel_tap=True)).status == "ok"
+    assert asyncio.run(core.revise(out.card_id, world.BOB, {"time": "10:00"}, panel=PANEL, panel_tap=True)).status == "not_yours"
     assert _row(world, event_id=rid)["start_time"].startswith("09:00")
 
 
@@ -313,7 +313,7 @@ def test_a_follow_up_that_arrived_in_time_keeps_the_card_for_its_answer(world):
 def test_the_page_closing_it_ends_revisions(world):
     out = _add(world)
     assert core.close(out.card_id, world.BOB).status == "not_yours"
-    assert core.close(out.card_id, "guest", panel_tap=True).status == "ok"
+    assert core.close(out.card_id, "guest", panel=PANEL, panel_tap=True).status == "ok"
     assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "09:00"})).status == "closed"
 
 
@@ -894,10 +894,78 @@ def test_a_guest_shaped_tap_from_another_panel_is_refused_by_the_routes(world, m
     assert _row(world, "Zorbleton night")["deleted"] == 0
 
 
+# ── the guest rule, bounded: the card's own panel, inside its window (``panel_item_card.may_act``) ───────────────────────────
+@pytest.mark.parametrize("who", GUEST_SHAPED)
+def test_a_guest_shaped_caller_acts_on_a_guest_card_only_on_its_panel_inside_the_window(world, who):
+    """Owner: an unidentified follow-up on the same panel in the same listening window is the requester. (i) accepted on the
+    card's panel inside the window; (ii) refused from another panel; (iii) refused with no panel; (iv) refused once the window
+    has ended. Voice (``spoken``, the turn's panel) and the core entry points alike."""
+    out = _add(world, owner="guest-0042")
+    rid = _row(world, "Zorbleton night")["id"]
+    card = core.get(out.card_id)
+    for panel in ("panel-other", None, ""):                                                   # (ii) and (iii)
+        assert asyncio.run(core.revise(out.card_id, who, {"time": "09:00"}, panel=panel)).status == "not_yours"
+        assert asyncio.run(core.remove(out.card_id, who, panel=panel)).status == "not_yours"
+        assert asyncio.run(core.read(out.card_id, who, panel=panel))[0] == "not_yours"
+        assert core.close(out.card_id, who, panel=panel).status == "not_yours"
+    said = asyncio.run(core.spoken("panel-other", who, "change the time to 5", window_turn=True, cancel=False, confirm=False))
+    assert said is None                                                     # another panel's turn never reaches this card
+    assert _row(world, event_id=rid)["start_time"].startswith("16:00") and not card.closed
+    assert asyncio.run(core.read(out.card_id, who, panel=PANEL))[0] == "open"                 # (i)
+    assert _say(world, "change the time to 5", who).line == "Time is now 5 PM."
+    assert asyncio.run(core.revise(out.card_id, who, {"time": "18:00"}, panel=PANEL)).status == "ok"
+    assert _row(world, event_id=rid)["start_time"].startswith("18:00")
+    card.deadline = time.monotonic() - 1                                                       # (iv) the window has ended
+    assert asyncio.run(core.revise(out.card_id, who, {"time": "09:00"}, panel=PANEL)).status == "not_yours"
+    assert asyncio.run(core.remove(out.card_id, who, panel=PANEL)).status == "not_yours"
+    assert _say(world, "change the time to 9", who).line == core.CLOSED_LINE                 # told truthfully, nothing changes
+    assert _row(world, event_id=rid)["start_time"].startswith("18:00") and _row(world, event_id=rid)["deleted"] == 0
+
+
+@pytest.mark.parametrize("who", GUEST_SHAPED)
+def test_the_guest_bounds_have_teeth(world, monkeypatch, who):
+    """Negative controls. (ii): the OLD rule (``owns`` alone: any guest-shaped caller owns a guest's card) lets a guest on ANOTHER
+    panel change the row. (iv): the rule without the window bound still says a guest may act on a card whose window has ended
+    (the bounded rule refuses)."""
+    out = _add(world, owner="guest-0042")
+    rid = _row(world, "Zorbleton night")["id"]
+    card = core.get(out.card_id)
+    bounded = core.may_act
+
+    def _old(c, caller, *, panel, panel_tap=False):
+        return core.owns(c.owner, caller) or (panel_tap and core._is_guest(caller))
+
+    def _no_window(c, caller, *, panel, panel_tap=False):
+        return bool(panel) and str(panel) == c.panel_id and core._is_guest(caller) and core._is_guest(c.owner)
+
+    monkeypatch.setattr(core, "may_act", _old)
+    assert asyncio.run(core.revise(out.card_id, who, {"time": "09:00"}, panel="panel-other")).status == "ok"   # (ii): wrong
+    assert _row(world, event_id=rid)["start_time"].startswith("09:00")
+    monkeypatch.setattr(core, "may_act", bounded)
+    assert asyncio.run(core.revise(out.card_id, who, {"time": "10:00"}, panel="panel-other")).status == "not_yours"
+    assert _row(world, event_id=rid)["start_time"].startswith("09:00")
+    card.deadline = time.monotonic() - 1
+    assert _no_window(card, who, panel=PANEL)                                       # (iv): without the bound, still accepted
+    assert not bounded(card, who, panel=PANEL)                                      # bounded: refused like anyone else
+    assert core.close(out.card_id, who, panel=PANEL).status == "gone"               # nothing is left to close
+
+
+@pytest.mark.parametrize("who", GUEST_SHAPED)
+def test_a_guest_shaped_voice_never_acts_on_a_members_card_even_on_its_panel(world, who):
+    out = _add(world)
+    card = core.get(out.card_id)
+    assert not core.may_act(card, who, panel=PANEL)
+    assert asyncio.run(core.revise(out.card_id, who, {"time": "09:00"}, panel=PANEL)).status == "not_yours"
+    assert _say(world, "change the time to 5", who).line == core.NOT_YOURS_LINE
+    assert _row(world, "Zorbleton night")["start_time"].startswith("16:00")
+    # the member's own card refuses another member on any panel; the requester needs no panel
+    assert not core.may_act(card, world.BOB, panel=PANEL, panel_tap=True) and core.may_act(card, world.ANN, panel=None)
+
+
 def test_the_revision_is_written_for_the_requester_whoever_tapped(world):
     """A bound panel tap revises the REQUESTER's row (the tool acts for the card's owner, never the caller)."""
     out = _add(world)
-    assert asyncio.run(core.revise(out.card_id, "guest", {"category": "work"}, panel_tap=True)).status == "ok"
+    assert asyncio.run(core.revise(out.card_id, "guest", {"category": "work"}, panel=PANEL, panel_tap=True)).status == "ok"
     row = _row(world, "Zorbleton night")
     assert row["user_id"] == world.ANN and row["category"] == "work"
 

@@ -10,8 +10,9 @@ everything be accepted". The lifecycle, the same for every item type (``docs/kno
   twice.
 - REVISE: while the card is open, ONLY the requester may change the saved item BY ID (``Adapter.revise``) or remove it
   (``Adapter.take_off``), by voice or touch. A panel tap with no signed-in person counts as the requester: the panel is the one the
-  requester just spoke to (every card is opened by that panel's own voice turn) and the card is open for seconds. Anyone else
-  (another member, a guest, an unidentified voice) is refused with the not-yours line and changes nothing.
+  requester just spoke to (every card is opened by that panel's own voice turn) and the card is open for seconds. A guest-shaped
+  caller is bound to the card's OWN panel and its open window (``may_act``). Anyone else (another member, a guest elsewhere, an
+  unidentified voice on a member's card) is refused with the not-yours line and changes nothing.
 - CLOSE: a card opened by a voice turn through the panel's daemon (``listening``) stays open while the follow-up chain runs: the
   page closes it when listening ends and tells the server; the server also closes it on the next wake-word turn on that panel and
   never accepts a revision past ``CAP_S`` after the card's last activity. A spoken revision is accepted only as a follow-up-window
@@ -129,16 +130,36 @@ def _is_guest(user_id: Optional[str]) -> bool:
 
 
 def owns(owner: Optional[str], caller: Optional[str]) -> bool:
-    """The requester alone: the same id; a guest's card is any guest's on that panel (guest ids name no one person)."""
+    """IDENTITY only (which card a speaker's words are about, ``_newest``): the same member id; a guest-owned card matches any
+    guest-shaped caller (guest ids name no one person). Never enough to ACT on a card: that is ``may_act``, which bounds the
+    guest case to the card's own panel and its open window."""
     owner, caller = str(owner or "").strip(), str(caller or "").strip()
     if not owner:
         return False
     return _is_guest(caller) if _is_guest(owner) else caller == owner
 
 
-def may_act(card: Card, caller: Optional[str], *, panel_tap: bool) -> bool:
-    """``panel_tap``: an unidentified tap that the route has bound to THIS card's panel (``panel_principal.panel_of``)."""
-    return owns(card.owner, caller) or (panel_tap and _is_guest(caller))
+def may_act(card: Card, caller: Optional[str], *, panel: Optional[str], panel_tap: bool = False) -> bool:
+    """Who may revise, remove, close or read this card.
+
+    A member caller: the requester alone (the same id); a member never acts on another's card, and a guest-owned card is never
+    a member's.
+
+    A guest-shaped caller (``_is_guest``: a guest id, "voice-guest", "voice-daemon", "anonymous", empty, None). The owner's rule,
+    2026-12-11: "if someone adds an event to their calendar, you are not going to have a different person immediately after it
+    do anything, if no command is received to edit the card then its accepted to the person who requested the addition". So an
+    unidentified follow-up on the SAME panel in the SAME listening window is taken to be the requester, and only then:
+      1. ``panel`` (the CALLER's panel: the routes resolve it with ``panel_principal.panel_of``, the voice hook passes the turn's
+         panel) is the card's own panel. Another panel, or no panel at all (a call site that cannot know it), is refused;
+      2. the card is still open (``_open``: its listening window / seconds). After that it is refused like anyone else.
+    Inside those bounds a guest-shaped caller acts on a GUEST-owned card. On a MEMBER-owned card a guest-shaped caller acts only
+    as ``panel_tap`` (an unsigned-in tap on the card's own panel, which every card is opened by and shown on: the documented
+    touch rule); a guest-shaped VOICE is never a member's requester."""
+    if not _is_guest(caller):
+        return not _is_guest(card.owner) and owns(card.owner, caller)
+    if not panel or str(panel) != card.panel_id or not _open(card):
+        return False
+    return _is_guest(card.owner) or panel_tap
 
 
 def _sweep(now: float) -> None:
@@ -421,13 +442,14 @@ def _touch(card: Card) -> None:
         card.deadline = max(card.deadline or 0.0, card.last_at + LISTEN_IDLE_S)
 
 
-async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_tap: bool = False, line: str = "") -> Outcome:
+async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel: Optional[str] = None, panel_tap: bool = False,
+                 line: str = "") -> Outcome:
     """Change the saved item by id. The adapter checks the card is still open immediately before its SQL. A forget of the member
     during the write: nothing about the change is announced (the row is the member's like any other)."""
     card = get(card_id)
     if card is None:
         return Outcome("gone")
-    if not may_act(card, caller, panel_tap=panel_tap):
+    if not may_act(card, caller, panel=panel, panel_tap=panel_tap):
         return Outcome("not_yours", NOT_YOURS_LINE)
     if not _open(card):
         return Outcome("closed", CLOSED_LINE)
@@ -447,11 +469,11 @@ async def revise(card_id: str, caller: Optional[str], updates: dict, *, panel_ta
     return Outcome("forgotten", OK_LINE) if forgot_since(s) else Outcome("ok", line)
 
 
-async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
+async def remove(card_id: str, caller: Optional[str], *, panel: Optional[str] = None, panel_tap: bool = False) -> Outcome:
     card = get(card_id)
     if card is None:
         return Outcome("gone")
-    if not may_act(card, caller, panel_tap=panel_tap):
+    if not may_act(card, caller, panel=panel, panel_tap=panel_tap):
         return Outcome("not_yours", NOT_YOURS_LINE)
     if not _open(card):
         return Outcome("closed", CLOSED_LINE)
@@ -470,25 +492,26 @@ async def remove(card_id: str, caller: Optional[str], *, panel_tap: bool = False
     return Outcome("removed", ad.removed_line)
 
 
-def close(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> Outcome:
+def close(card_id: str, caller: Optional[str], *, panel: Optional[str] = None, panel_tap: bool = False) -> Outcome:
     """Listening ended (the page says so) or the card's Done: the item stands. Closing changes nothing, so the requester or the
-    card's own panel may do it; a write that has not reached its SQL yet sees it and stops."""
+    card's own panel may do it; a write that has not reached its SQL yet sees it and stops. A card whose time already ran out
+    is ``gone`` for everyone (nothing can change it any more; it is not marked closed, so a late revision is still told so)."""
     card = get(card_id)
-    if card is None or card.closed:
+    if card is None or card.closed or not _open(card):
         return Outcome("gone")
-    if not may_act(card, caller, panel_tap=panel_tap):
+    if not may_act(card, caller, panel=panel, panel_tap=panel_tap):
         return Outcome("not_yours", NOT_YOURS_LINE)
     _close(card)
     return Outcome("ok")
 
 
-async def read(card_id: str, caller: Optional[str], *, panel_tap: bool = False) -> tuple:
+async def read(card_id: str, caller: Optional[str], *, panel: Optional[str] = None, panel_tap: bool = False) -> tuple:
     """(state, data): ``open`` with the item's fields fetched BY ID, ``gone`` (closed, removed, erased, never known),
     ``unavailable`` (the item could not be READ just now: the card is still open), or ``not_yours``."""
     card = get(card_id)
     if card is None or not _open(card):
         return "gone", None
-    if not may_act(card, caller, panel_tap=panel_tap):
+    if not may_act(card, caller, panel=panel, panel_tap=panel_tap):
         return "not_yours", None
     try:
         fields = await adapter(card.kind).fetch(card.owner, card.item_id)
@@ -536,17 +559,17 @@ async def spoken(panel_id: Optional[str], speaker: Optional[str], text: str, *, 
     turn = None if (cancel or confirm) else ad.parse(text, fields or {})
     if not (cancel or confirm or turn is not None):
         return None
-    if not owns(card.owner, speaker):
+    if not may_act(card, speaker, panel=panel_id):      # the turn's own panel: the guest bound (see ``may_act``)
         return Spoken(NOT_YOURS_LINE, card.id, mark)
     if confirm:
-        close(card.id, speaker)
+        close(card.id, speaker, panel=panel_id)
         return Spoken(OK_LINE, card.id, mark)
     if cancel:
-        return Spoken((await remove(card.id, speaker)).line or CLOSED_LINE, card.id, mark)
+        return Spoken((await remove(card.id, speaker, panel=panel_id)).line or CLOSED_LINE, card.id, mark)
     if not turn.updates:      # the card asked which word: the requester's answer is the next follow-up
         _touch(card)
         return Spoken(turn.reply, card.id, mark)
-    out = await revise(card.id, speaker, turn.updates, line=turn.reply)
+    out = await revise(card.id, speaker, turn.updates, panel=panel_id, line=turn.reply)
     return Spoken(out.line or CLOSED_LINE, card.id, mark)
 
 

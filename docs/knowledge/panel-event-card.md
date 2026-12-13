@@ -33,11 +33,18 @@ made in real time, while that card is on the screen". Earlier designs (a card to
 
 ## Who may change it
 
-Only the requester (`panel_item_card.owns`: the same id; a guest's card any guest's on that panel). Another member, a guest or
-an unidentified voice hears "I can't change that for you. Only the person who added it can." and nothing changes. A tap on the
-panel with nobody signed in counts as the requester's: every card is opened by that panel's own voice turn and is open only
-while Zoe is still listening to it, and the route binds such a caller to its own panel (`panel_principal.panel_of`); a member
-signed in as someone else never counts. Reading the card follows the same rule.
+Only the requester (`panel_item_card.may_act`). A member: the same id. A guest-shaped caller (a guest id, "voice-guest",
+"voice-daemon", "anonymous", empty, none): owner, 2026-12-11, "if someone adds an event to their calendar, you are not going to
+have a different person immediately after it do anything, if no command is received to edit the card then its accepted to the
+person who requested the addition", so an unidentified follow-up is taken to be the requester ONLY (1) on the card's own panel
+(the caller's panel: the routes resolve it with `panel_principal.panel_of`, the voice hook passes the turn's panel; another
+panel or no panel is refused) and (2) while the card is still open (its listening window / seconds; after that it is refused
+like anyone else). Within those bounds a guest-shaped voice acts on a guest's card, never on a member's. A tap on the panel with
+nobody signed in counts as the requester's on a member's card too, within the same two bounds: every card is opened by that
+panel's own voice turn and is open only while Zoe is still listening to it. Another member, a guest elsewhere or an
+unidentified voice on a member's card hears "I can't change that for you. Only the person who added it can." and nothing
+changes; a member signed in as someone else never counts. Reading and closing the card follow the same rule (closing a card
+whose time ran out answers `gone` to anyone).
 
 ## When it closes (how the card learns that listening ended)
 

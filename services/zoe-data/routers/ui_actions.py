@@ -843,9 +843,12 @@ async def _item_card(request: Request, user: dict, panel_id: str, card_id: str):
     if card is None or ad is None or not ad.enabled() or card.panel_id != str(panel_id or ""):
         raise HTTPException(status_code=404, detail="Not found")
     tap = _panel_caller(user)
-    if tap and await panel_principal.panel_of(request, user or {}) != card.panel_id:
+    # the CALLER's own panel (a panel caller only; a member acting as themself needs none): ``panel_item_card.may_act`` binds a
+    # guest-shaped caller to the card's panel with it, so it is passed on, never the panel the request body names
+    panel = await panel_principal.panel_of(request, user or {}) if tap else None
+    if tap and panel != card.panel_id:
         raise HTTPException(status_code=403, detail="Sign in on the panel to do this")
-    return _pic, card, ad, tap
+    return _pic, card, ad, tap, panel
 
 
 from panel_principal import require_member_or_panel  # noqa: E402 - the card's routes: a member or the panel, then the owner rule
@@ -869,8 +872,8 @@ async def item_card_read(
     user: dict = Depends(require_member_or_panel),
 ):
     """The card's item, fetched BY ID: ``open`` with its fields, or ``gone`` (closed, removed, erased)."""
-    _pic, card, _ad, tap = await _item_card(request, user, panel_id, card_id)
-    state, data = await _pic.read(card.id, user.get("user_id"), panel_tap=tap)
+    _pic, card, _ad, tap, panel = await _item_card(request, user, panel_id, card_id)
+    state, data = await _pic.read(card.id, user.get("user_id"), panel=panel, panel_tap=tap)
     if state == "not_yours":
         raise HTTPException(status_code=403, detail="Only the person who added it can see this")
     return {"status": "ok", "state": state, **({"data": data} if data else {})}
@@ -884,14 +887,14 @@ async def item_card_act(
     """Body: {panel_id, card_id, op: revise | remove | close, field?, value?}. A revise changes ONE touch field of the saved
     item by id. Answers ``status`` (ok, removed, closed, gone, failed) with a line to show; 403 when it is not theirs."""
     body = await request.json()
-    _pic, card, ad, tap = await _item_card(request, user, str(body.get("panel_id") or ""), str(body.get("card_id") or ""))
+    _pic, card, ad, tap, panel = await _item_card(request, user, str(body.get("panel_id") or ""), str(body.get("card_id") or ""))
     op, uid = str(body.get("op") or ""), user.get("user_id")
     if op == "close":
-        out = _pic.close(card.id, uid, panel_tap=tap)
+        out = _pic.close(card.id, uid, panel=panel, panel_tap=tap)
     elif op == "remove":
-        out = await _pic.remove(card.id, uid, panel_tap=tap)
+        out = await _pic.remove(card.id, uid, panel=panel, panel_tap=tap)
     elif op == "revise" and str(body.get("field") or "") in ad.touch_fields:
-        out = await _pic.revise(card.id, uid, {str(body["field"]): str(body.get("value") or "")}, panel_tap=tap)
+        out = await _pic.revise(card.id, uid, {str(body["field"]): str(body.get("value") or "")}, panel=panel, panel_tap=tap)
     else:
         raise HTTPException(status_code=400, detail="Unknown change")
     if out.status == "not_yours":
