@@ -337,22 +337,35 @@ def _fold(text: str) -> str:
 
 
 #: how an effect finds the key it acts on. ``exact``: equal after normalising. ``first_containing``: the list executor's
-#: rule (zoe-data ``_execute_list_remove_direct``): an exact case-insensitive match, else the FIRST key (oldest first)
-#: that CONTAINS the text, else the first with the same plural-insensitive key; parity is pinned in
-#: tests/unit/test_judge_tool_cells.py against the real SQL and ``list_service.find_matching_item``.
+#: rule (zoe-data ``_execute_list_remove_direct``) over a store whose items are all open, keys in age order: an exact
+#: case-insensitive match; else, among the items containing the words or their plural-insensitive stem, the first that IS
+#: the same item by that key; else the items containing the words as spoken: one item (by key) is taken, oldest first,
+#: and several DIFFERENT ones pick nothing (the executor asks which); else the first with the same key anywhere. The name
+#: is kept for the cells that declare it. Parity is pinned in tests/unit/test_judge_tool_cells.py against the real SQL,
+#: ``list_service.item_key`` / ``find_matching_item`` and the executor's source.
 MATCHES = ("exact", "first_containing")
 
 
 def _match(node: "dict[str, Any]", text: str, how: str) -> str:
     if how == "exact":
         return next((k for k in node if norm(k) == norm(text)), text)
-    low = str(text).casefold()
-    for test in (lambda k: str(k).casefold() == low, lambda k: low in str(k).casefold(),
-                 lambda k: _fold(k) == _fold(text) and bool(_fold(text))):
-        hit = next((k for k in node if test(k)), None)
-        if hit is not None:
-            return hit
-    return text
+    want, key = str(text).strip().lower(), _fold(text)
+    if not want:
+        return text
+    hit = next((k for k in node if str(k).lower() == want), None)
+    if hit is not None:
+        return hit
+    stem = key or want
+    near = [k for k in node if str(k).strip() and (want in str(k).lower() or stem in str(k).lower())]
+    hit = next((k for k in near if key and _fold(k) == key), None)
+    if hit is not None:
+        return hit
+    held = [k for k in near if want in str(k).lower()]
+    if len({_fold(k) for k in held}) > 1:
+        return text                                   # several different items hold the words: the executor asks, ticks nothing
+    if held:
+        return held[0]
+    return next((k for k in node if key and _fold(k) == key), text)
 
 
 def derive_store(effects: "tuple | list", start: "dict[str, Any]", calls: list) -> "dict[str, Any]":
