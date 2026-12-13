@@ -122,11 +122,10 @@ id), `parse` (a spoken revision), `touch_fields`. The event adapter is `panel_ev
 - A correction on the card that makes a household-visible event a health event ("call it Physio", the Health chip) makes it
   private: the brain's `calendar_update_event` tool narrows it in its own UPDATE (PR 2924, on main), pinned here by
   `test_a_correction_that_makes_it_a_health_event_makes_it_private`.
-- **Must not be switched on before the member-delete forget PR (branch `fix/forget-erases-events`) is on main.** A card-made
-  event is a calendar-less local event of the requester, and main's member delete (`calendar_forget.forget_user`) does not
-  reach those today: an event made before a member delete, or one whose race erase failed twice, would outlive the delete.
-  That fix changes main's forget with this flag off, so it is its own PR; when it lands, the row assertions in
-  `test_panel_event_card.py` that pin today's gap flip.
+- A card-made event is a calendar-less local event shared with the household ('family'), the same row a spoken create
+  makes. The member delete (`calendar_forget.forget_user`, PR 2925 on main) removes a member's events that are theirs alone
+  and KEEPS household-shared ones (owner rule 2026-12-13), so a card-made event stays after its requester is deleted, and
+  so does one whose race erase failed twice (said and logged at the time). Pinned in `test_panel_event_card.py`.
 - The `calendar_create` executor stores title, day, time and category; a spoken length or place in the first request is not
   written (main's behaviour). Both can be set on the card afterwards (the update tool writes `end_time` and `location`).
 - A spoken change made in a conversation window counts as a follow-up (that is the window it came in).

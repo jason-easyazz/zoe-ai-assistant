@@ -322,8 +322,8 @@ async def _erase_created(ad: Adapter, owner: str, ids: list) -> bool:
     """A create that lost the race with a member erase removes what it wrote, by id, hard. True when every row is gone. Each
     erase is tried twice (a blip); after two failures it is logged at ERROR and the caller SAYS it failed. No durable retry
     marker, as main's guarded writers keep none (``erase_watermark.guarded_write`` raises on a failed undo). The row left is a
-    calendar-less local event of the member, which main's member delete (``calendar_forget.forget_user``) does not reach today;
-    a separate PR (branch ``fix/forget-erases-events``) makes the member delete reach it."""
+    calendar-less local event shared with the household, which the member delete (``calendar_forget.forget_user``) keeps by
+    the owner rule of 2026-12-13 (what is shared stays)."""
     ok = True
     for item_id in ids:
         for attempt in (1, 2):

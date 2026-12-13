@@ -595,6 +595,10 @@ def test_dreaming_runs_the_pass_before_the_card(monkeypatch, on):
         def utcnow(cls):
             return real(2026, 9, 28, 1, 0)
 
+        @classmethod
+        def now(cls, tz=None):
+            return real(2026, 9, 28, 1, 0, tzinfo=dt.timezone.utc).astimezone(tz) if tz else real(2026, 9, 28, 1, 0)
+
     monkeypatch.setattr(dt, "datetime", _Mon)
     res = asyncio.run(memory_digest.run_dreaming_cycle(UID, run_agent_sync_phase=False))
     assert order == ["conflicts", "card"]

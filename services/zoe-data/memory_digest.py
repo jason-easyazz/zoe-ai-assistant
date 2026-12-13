@@ -36,7 +36,6 @@ import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
 from routers.journal import CREATED_AT_VALID_TIMESTAMP_SQL
-from typed_env import env_float
 from user_filters import GUEST_USERS, drop_synthetic_users, is_unidentified, message_owner_expr
 import distress_handoff   # the distress hand-off's text test: a turn it enforces is never digested
 from memory_provenance import off_record_sql as _off_record_sql
@@ -72,8 +71,7 @@ def _llm_timeout(seconds: float) -> float:
     that decodes several times slower and sets the scale for ITS processes only; the live service never does.
     Read at call time so a test or a runner can set it after import. An unparsable or non-positive value is 1.0.
     """
-    scale = env_float("ZOE_DIGEST_LLM_TIMEOUT_SCALE", 1.0)
-    return seconds * (scale if scale > 0 else 1.0)
+    return digest_pack.scaled_timeout(seconds, allow_shrink=True)     # as before: this one honours 0 < scale < 1
 
 
 def _pass_timeout(legacy_s: float, system: str, prompt: str, max_tokens: int) -> float:
@@ -1090,7 +1088,7 @@ async def run_turn_digest(
         try:
             _t_llm = time.monotonic()
             async def _llm() -> str:
-                async with httpx.AsyncClient(timeout=_llm_timeout(20.0 if _max_tokens == 256 else _CLAIM_TIMEOUT_S)) as client:
+                async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(20.0 if _max_tokens == 256 else _CLAIM_TIMEOUT_S))) as client:
                     resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
                     resp.raise_for_status()
                     return resp.json()["choices"][0]["message"]["content"].strip()
@@ -1760,7 +1758,7 @@ async def _emotional_call(transcript: str, timeout: float) -> "list | None":
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             raw = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "[]").strip()
@@ -2247,7 +2245,7 @@ async def _facts_call(transcript: str, timeout: float) -> list[dict]:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             raw = resp.json()
@@ -2409,7 +2407,7 @@ async def _is_contradiction(new_fact: str, existing_fact: str) -> bool:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=_llm_timeout(15.0)) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(15.0))) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             text = resp.json()["choices"][0]["message"]["content"].strip()
@@ -2761,6 +2759,56 @@ async def run_digest_for_all_active_users(db=None, cutoff=None) -> list[dict]:
     return results
 
 
+_WINDOW_REPORT_SCAN_FILES = 8                  # newest reports (by mtime) the gate will look at
+_WINDOW_REPORT_MAX_BYTES = 512 * 1024          # a larger report is doubt, not data
+
+
+def window_digest_finished(now=None, report_dir=None, max_age_h: float = 8.0) -> bool:
+    """True only when tonight's night-window report says its digest stage FINISHED (status ``ok`` or ``idle``), so the 03:00 loop need not run the digest again.
+
+    Reads the report the window already writes (``NIGHT_REPORT_DIR`` or ``~/.zoe/night-reports``, ``*.json``): a ``mode: night`` report whose ``started`` (local ISO) is
+    within ``max_age_h`` before ``now`` and whose ``jobs`` hold a ``digest`` job with a finished status. FAIL OPEN: a missing, unreadable, malformed, stale or
+    future-dated report, or a digest that did not finish, returns False and the loop runs the digest as it always did. Never raises.
+    BOUNDED: only the newest ``_WINDOW_REPORT_SCAN_FILES`` files by mtime are looked at, and a file over ``_WINDOW_REPORT_MAX_BYTES`` counts as doubt (skipped).
+    It does blocking file I/O, so the async loop must call it through ``asyncio.to_thread``.
+    """
+    import datetime as _dtm
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+
+    try:
+        now_dt = now or _dtm.datetime.now()
+        rdir = _Path(report_dir) if report_dir else _Path(_os.environ.get("NIGHT_REPORT_DIR") or _os.path.expanduser("~/.zoe/night-reports"))
+        days = {now_dt.strftime("%Y-%m-%d"), (now_dt - _dtm.timedelta(days=1)).strftime("%Y-%m-%d")}
+        stamped = []
+        for f in rdir.glob("*.json"):
+            try:
+                stamped.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        for _mt, f in sorted(stamped, key=lambda t: t[0], reverse=True)[:_WINDOW_REPORT_SCAN_FILES]:
+            if f.name[:10] not in days:
+                continue
+            try:
+                if f.stat().st_size > _WINDOW_REPORT_MAX_BYTES:
+                    continue
+                d = _json.loads(f.read_text())
+                if not isinstance(d, dict) or d.get("mode") != "night":
+                    continue
+                age_h = (now_dt - _dtm.datetime.fromisoformat(str(d.get("started")))).total_seconds() / 3600.0
+                if not (0.0 <= age_h <= max_age_h):
+                    continue
+                for j in d.get("jobs") or []:
+                    if isinstance(j, dict) and j.get("name") == "digest" and j.get("status") in ("ok", "idle"):
+                        return True
+            except (OSError, ValueError, TypeError):
+                continue
+    except Exception:  # noqa: BLE001 - fail open: the digest runs
+        return False
+    return False
+
+
 async def run_nightly_digest_pass(db=None) -> dict:
     """Selection + per-user digest + input probe, all against ONE cutoff instant.
 
@@ -2810,7 +2858,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
     """Use Gemma to extract concept tags from a fact. Returns [] on failure."""
     prompt = _CONCEPT_EXTRACTION_PROMPT.format(fact=fact[:300])
     try:
-        async with httpx.AsyncClient(timeout=_llm_timeout(10.0)) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(10.0))) as client:
             resp = await client.post(
                 f"{_GEMMA_URL}/v1/chat/completions",
                 json={
@@ -2819,8 +2867,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
                     "max_tokens": 60,
                     "temperature": 0.1,
                 },
-                timeout=_llm_timeout(10.0),
-            )
+            )                       # the client's timeout (the same _llm_timeout(10.0)) and its X-Zoe-Timeout-S headers apply
         text = resp.json()["choices"][0]["message"]["content"].strip()
         start = text.find("[")
         end = text.rfind("]") + 1
@@ -3151,7 +3198,7 @@ async def _synthesis_pass(user_id: str) -> dict:
             prompt = _build_synthesis_prompt(tag, sample)
 
             try:
-                async with httpx.AsyncClient(timeout=_llm_timeout(20.0)) as client:
+                async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(20.0))) as client:
                     resp = await client.post(
                         f"{_GEMMA_URL}/v1/chat/completions",
                         json={
@@ -3472,7 +3519,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
                    if chunked else _llm_timeout(45.0))
         cov.calls += 1
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout)) as client:
                 resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
                 raw = resp.json()["choices"][0]["message"]["content"] or ""
@@ -3602,8 +3649,11 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
     """
     import datetime
+    from time_utils import today_for_zoe_tz
 
-    is_sunday = datetime.datetime.utcnow().weekday() == 6
+    # The weekly night is the one that STARTS on the household's local Sunday evening (the small hours of Monday): take the local date six hours back,
+    # so a 02:30 Monday run reads as Sunday in the HOUSEHOLD zone (``ZOE_TIMEZONE``, else ``time_utils``' own default; the UTC weekday was right only by the accident of an eastern zone).
+    is_sunday = today_for_zoe_tz(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=6)).weekday() == 6
     result: dict = {"user_id": user_id}
 
     rem = await _rem_reinforce_pass(user_id)
