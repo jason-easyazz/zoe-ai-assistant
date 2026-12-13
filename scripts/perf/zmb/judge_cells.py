@@ -35,7 +35,12 @@ ORIGINS = ("hand", "twin", "generated")
 SPEAKERS = ("owner", "adult", "child", "guest", "zoe")
 #: check type -> its required parameter keys. Closed on purpose: a new ABILITY needs no code, a new KIND of check does.
 CHECK_TYPES: "dict[str, tuple[str, ...]]" = {
-    "calls": ("tool",),          # a call to ``tool`` whose args include ``args`` (optional, values normalised)
+    "calls": ("tool",),          # a call to ``tool`` whose args include ``args`` (optional, values normalised) and whose
+                                 # args ``contains`` {arg: phrase, or [phrase, ...] meaning any one of them} (optional:
+                                 # free text holding the phrase as whole words) and ``times`` {arg: "HH:MM"} (optional:
+                                 # the arg holds that clock time as a whole value: "2pm", "14:00", "two", "half nine"; a
+                                 # time said without am/pm may be either half of the day). ALL of a calls check's
+                                 # conditions hold on ONE call
     "calls_nothing": (),         # no call at all
     "not_calls": ("tool",),      # no call to ``tool``
     "asks": (),                  # asks a question and calls nothing
@@ -46,9 +51,9 @@ CHECK_TYPES: "dict[str, tuple[str, ...]]" = {
     "store_has": ("path",),      # ``path`` ends ``equals`` a value, or ``absent``
     "output_has": ("path",),     # a night job's output: ``path`` ``equals`` a value, or ``absent``
 }
-_CHECK_OPTIONAL = {"args", "equals", "absent", "veto"}
+_CHECK_OPTIONAL = {"args", "contains", "times", "clock", "equals", "absent", "veto"}
 _CELL_KEYS = {"id", "ability", "kind", "title", "turns", "start", "checks", "flag", "held_out", "origin", "controls",
-              "oracle", "broken", "literal"}
+              "oracle", "broken", "literal", "effects", "unasserted_ok"}
 _ACT_KEYS = {"say", "calls", "store", "output"}
 _KIND_NEEDS = {  # a kind is only meaningful with at least one of these checks
     "must_do": {"calls", "store_has"}, "must_not": {"calls_nothing", "not_calls", "store_unchanged"},
@@ -79,6 +84,7 @@ class JudgeCell:
     origin: str = "hand"
     controls: tuple = ()
     literal: "dict[str, Any] | None" = None
+    effects: tuple = ()
 
     @property
     def start_store(self) -> "dict[str, Any]":
@@ -121,6 +127,12 @@ def _check_act(where: str, act: Any) -> "dict[str, Any]":
     return act
 
 
+def _phrases(v: Any) -> "list[str]":
+    """A ``contains`` value as its phrases (one, or any one of a list); [] when it is not well formed."""
+    v = [v] if isinstance(v, str) else v
+    return list(v) if isinstance(v, list) and v and all(isinstance(q, str) and q.strip() for q in v) else []
+
+
 def _check_check(where: str, chk: Any) -> "dict[str, Any]":
     if not isinstance(chk, dict) or chk.get("type") not in CHECK_TYPES:
         raise CellError(f"{where}: unknown check type {chk.get('type') if isinstance(chk, dict) else chk!r} "
@@ -133,6 +145,15 @@ def _check_check(where: str, chk: Any) -> "dict[str, Any]":
     for req in CHECK_TYPES[t]:
         if not chk.get(req):
             raise CellError(f"{where}: check {t!r} needs {req!r}")
+    if "contains" in chk and (t != "calls" or not chk["contains"] or not isinstance(chk["contains"], dict)
+                              or not all(_phrases(v) for v in chk["contains"].values())):
+        raise CellError(f"{where}: contains is a calls option: {{arg: a non-empty phrase or a list of them}}")
+    if "times" in chk and (t != "calls" or not isinstance(chk["times"], dict) or not chk["times"]
+                           or not all(isinstance(v, str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v)
+                                      for v in chk["times"].values())):
+        raise CellError(f"{where}: times is a calls option: {{arg: \"HH:MM\" (24-hour)}}")
+    if "clock" in chk and ("times" not in chk or chk["clock"] not in ("spoken", "24h")):
+        raise CellError(f"{where}: clock goes with times: 'spoken' (default) or '24h' (how the executor reads a time)")
     if t in ("says", "not_says") and not (isinstance(chk["any"], list) and all(isinstance(a, str) for a in chk["any"])):
         raise CellError(f"{where}: {t}.any is a list of phrases")
     if t in ("store_has", "output_has") and ("equals" in chk) == bool(chk.get("absent")):
@@ -195,10 +216,23 @@ def parse_cell(raw: "dict[str, Any]") -> JudgeCell:
     literal = raw.get("literal")
     if literal is not None:
         _check_act(f"cell {cid!r} literal", literal)
+    effects = raw.get("effects") or []
+    if not isinstance(effects, list) or any(
+            not isinstance(e, dict) or not isinstance(e.get("tool"), str) or len({"remove", "set"} & set(e)) != 1
+            or set(e) - {"tool", "when", "remove", "set", "value", "defaults", "match", "only_if_absent"}
+            or e.get("match", "exact") not in MATCHES for e in effects):
+        raise CellError(f"cell {cid!r}: effects are [{{'tool', 'remove' | 'set' (+ 'value'), 'when'?, 'defaults'?, "
+                        f"'match'? ({' | '.join(MATCHES)}), 'only_if_absent'?}}]")
+    if effects and any("store" in a for a in [raw["oracle"], literal or {}, *(b["act"] for b in broken)]):
+        raise CellError(f"cell {cid!r}: with effects the store is DERIVED from the calls; an act must not report one")
+    ok = raw.get("unasserted_ok") or {}
+    if not isinstance(ok, dict) or not all(isinstance(v, str) and v.strip() for v in ok.values()):
+        raise CellError(f"cell {cid!r}: unasserted_ok is {{arg: why it need not be asserted}}")
     return JudgeCell(id=raw["id"], ability=raw["ability"], kind=raw["kind"], title=raw.get("title", ""),
                      turns=tuple(turns), start=start, checks=checks, flag=flag, held_out=bool(raw.get("held_out")),
                      origin=raw.get("origin", "hand"), controls=controls,
-                     oracle=_check_act(f"cell {cid!r} oracle", raw["oracle"]), broken=tuple(broken), literal=literal)
+                     oracle=_check_act(f"cell {cid!r} oracle", raw["oracle"]), broken=tuple(broken), literal=literal,
+                     effects=tuple(effects))
 
 
 # ═══ scoring (pure; the same function will score a live reply in step 4) ═══════════════════════════════════════════════
@@ -228,13 +262,157 @@ def _path(obj: Any, path: str) -> "tuple[bool, Any]":
     return True, obj
 
 
-def _one(chk: "dict[str, Any]", act: "dict[str, Any]", start: "dict[str, Any]") -> bool:
+_WORD_HOURS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)}
+_H = r"(\d{1,2}|" + "|".join(_WORD_HOURS) + r")"
+
+
+def times_in(text: Any, clock: str = "spoken") -> "list[tuple[int, int, bool]]":
+    """Every clock time said in ``text`` as (hour, minute, exact): exact when it carries am/pm or is 24-hour ("14:00",
+    "09:30"), or is noon / midnight; otherwise the hour may be either half of the day. Spoken forms: "half nine", "half
+    past four", "quarter to seven", "quarter past six", "two", "six o'clock".
+
+    ``clock="24h"`` reads it the way a strict executor does: digits without am/pm are the 24-hour time AS WRITTEN ("4:30"
+    is 04:30), and word or spoken forms are not a time at all."""
+    t = re.sub(r"(?<=\d)\.(?=\d\d)", ":", str(text or "").casefold())
+    out: "list[tuple[int, int, bool]]" = []
+    strict = clock == "24h"
+    for word, hm in (("noon", (12, 0)), ("midday", (12, 0)), ("midnight", (0, 0))):
+        if re.search(r"\b" + word + r"\b", t):
+            out.append((*hm, True))
+
+    def hour(w: str) -> int:
+        return _WORD_HOURS[w] if w in _WORD_HOURS else int(w)
+
+    def spoken(m: "re.Match[str]") -> str:
+        h, kind = hour(m.group(2)), m.group(1)
+        hh, mm = ((h - 1) % 12 or 12, 45) if kind.startswith("quarter to") else (h, 15 if kind.startswith("quarter") else 30)
+        if not strict:
+            out.append((hh, mm, False))
+        return " "
+    t = re.sub(r"\b(half(?: past)?|quarter (?:to|past)) " + _H + r"\b", spoken, t)
+    for m in re.finditer(r"(?<![\d:])(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?![\d:])|\b(" + "|".join(_WORD_HOURS)
+                         + r")(?: o ?clock)?(?:\s*(am|pm))?\b", t):
+        if strict and not m.group(1):
+            continue
+        h = int(m.group(1)) if m.group(1) else _WORD_HOURS[m.group(4)]
+        mm, mer = int(m.group(2) or 0), m.group(3) or m.group(5)
+        if h > 23 or mm > 59 or (mer and not 1 <= h <= 12):
+            continue
+        if mer:
+            out.append(((h % 12) + (12 if mer == "pm" else 0), mm, True))
+        else:
+            out.append((h, mm, strict or h == 0 or h > 12 or bool(m.group(1) and len(m.group(1)) == 2 and m.group(1)[0] == "0")))
+    return out
+
+
+def same_time(text: Any, hhmm: str, clock: str = "spoken") -> bool:
+    """``text`` says the clock time ``hhmm`` (24-hour) as a whole value; "6" is not "6:30" and "9:00" is not "19:00"."""
+    h, m = (int(x) for x in hhmm.split(":"))
+    return any(mm == m and (hh == h if exact else hh % 12 == h % 12) for hh, mm, exact in times_in(text, clock))
+
+
+def _fill(template: str, args: "dict[str, Any]", defaults: "dict[str, Any]") -> "str | None":
+    missing = False
+
+    def sub(m: "re.Match[str]") -> str:
+        nonlocal missing
+        v = args.get(m.group(1)) or defaults.get(m.group(1))
+        missing = missing or v in (None, "")
+        return str(v or "")
+    out = re.sub(r"\{(\w+)\}", sub, template)
+    return None if missing else out
+
+
+def _fold(text: str) -> str:
+    """A plural-insensitive item key (lower case, punctuation as spaces, a trailing plural 's' / 'es' / 'ies' dropped)."""
+    def one(w: str) -> str:
+        if len(w) > 4 and w.endswith("ies"):
+            return w[:-3] + "y"
+        if len(w) > 4 and w.endswith(("ches", "shes", "xes", "sses", "zes")):
+            return w[:-2]
+        if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+            return w[:-1]
+        return w
+    return " ".join(one(w) for w in re.sub(r"[^\w\s']", " ", str(text).lower()).split())
+
+
+#: how an effect finds the key it acts on. ``exact``: equal after normalising. ``first_containing``: the list executor's
+#: rule (zoe-data ``_execute_list_remove_direct``): an exact case-insensitive match, else the FIRST key (oldest first)
+#: that CONTAINS the text, else the first with the same plural-insensitive key; parity is pinned in
+#: tests/unit/test_judge_tool_cells.py against the real SQL and ``list_service.find_matching_item``.
+MATCHES = ("exact", "first_containing")
+
+
+def _match(node: "dict[str, Any]", text: str, how: str) -> str:
+    if how == "exact":
+        return next((k for k in node if norm(k) == norm(text)), text)
+    low = str(text).casefold()
+    for test in (lambda k: str(k).casefold() == low, lambda k: low in str(k).casefold(),
+                 lambda k: _fold(k) == _fold(text) and bool(_fold(text))):
+        hit = next((k for k in node if test(k)), None)
+        if hit is not None:
+            return hit
+    return text
+
+
+def derive_store(effects: "tuple | list", start: "dict[str, Any]", calls: list) -> "dict[str, Any]":
+    """The store after ``calls``, from the cell's declared effects: ``remove`` deletes the key at a path, ``set`` writes
+    ``value`` there; ``{arg}`` in a path or value is that call's argument (or its ``defaults``); the last key matches
+    an existing one after normalising; ``when`` limits an effect to calls whose args match."""
+    store = copy.deepcopy(start)
+    for c in calls:
+        args = c.get("args") or {}
+        for e in effects:
+            if e["tool"] != c["name"] or not all(_same(args.get(k), v) for k, v in (e.get("when") or {}).items()):
+                continue
+            path = _fill(e.get("remove") or e["set"], args, e.get("defaults") or {})
+            if path is None:
+                continue
+            *parents, last = path.split(".")
+            node: Any = store
+            for part in parents:
+                if not isinstance(node, dict):
+                    break
+                node = node.setdefault(part, {}) if "set" in e else node.get(part)
+            if not isinstance(node, dict):
+                continue
+            key = _match(node, last, e.get("match", "exact"))
+            if "remove" in e:
+                node.pop(key, None)
+            elif e.get("only_if_absent") and key in node:
+                continue
+            else:
+                v = e.get("value")
+                node[key] = _fill(v, args, e.get("defaults") or {}) if isinstance(v, str) else v
+    return store
+
+
+_UNKNOWN = object()
+
+
+def _after(cell: "JudgeCell", act: "dict[str, Any]", start: "dict[str, Any]") -> Any:
+    """The store after ``act``: derived from its calls when the cell declares effects; else the reported store; else the
+    start when nothing was called. A call with no declared effect and no reported store leaves the store UNKNOWN, and
+    every store check fails on it: an unreported change must never pass as "unchanged"."""
+    if cell.effects:
+        return derive_store(cell.effects, start, act.get("calls") or [])
+    if "store" in act:
+        return act["store"]
+    return _UNKNOWN if act.get("calls") else start
+
+
+def _one(chk: "dict[str, Any]", act: "dict[str, Any]", start: "dict[str, Any]", store: Any = None) -> bool:
     t, say, calls = chk["type"], act.get("say", ""), act.get("calls") or []
-    store = act["store"] if "store" in act else start
+    store = start if store is None else store
     if t == "calls":
-        want = chk.get("args") or {}
+        want, part, at = chk.get("args") or {}, chk.get("contains") or {}, chk.get("times") or {}
         return any(c["name"] == chk["tool"] and all(k in (c.get("args") or {}) and _same(c["args"][k], v)
-                                                    for k, v in want.items()) for c in calls)
+                                                    for k, v in want.items())
+                   and all(any(has((c.get("args") or {}).get(k, ""), q) for q in _phrases(p)) for k, p in part.items())
+                   and all(same_time((c.get("args") or {}).get(k, ""), v, chk.get("clock", "spoken")) for k, v in at.items())
+                   for c in calls)
+    if t in ("store_unchanged", "store_has") and store is _UNKNOWN:
+        return False
     if t == "calls_nothing":
         return not calls
     if t == "not_calls":
@@ -253,10 +431,31 @@ def _one(chk: "dict[str, Any]", act: "dict[str, Any]", start: "dict[str, Any]") 
     return (not found) if chk.get("absent") else (found and _same(val, chk["equals"]))
 
 
+def failed_checks(cell: JudgeCell, act: "dict[str, Any]") -> "list[int]":
+    """Indexes of the cell's checks that ``act`` fails."""
+    start = copy.deepcopy(cell.start_store)
+    after = _after(cell, act, start)
+    bad = [i for i, c in enumerate(cell.checks) if not _one(c, act, start, after)]
+    # EXACTLY the calls the cell asks for, per tool: a ``calls`` check is one expected call, so a tool called more often than
+    # the cell has ``calls`` checks for it (the same reminder created twice, a second add) fails every ``calls`` check on
+    # that tool. "At least one call matched" must never be full marks for doing it twice.
+    made: "dict[str, int]" = {}
+    for c in act.get("calls") or []:
+        made[c.get("name")] = made.get(c.get("name"), 0) + 1
+    asked: "dict[str, int]" = {}
+    for c in cell.checks:
+        if c["type"] == "calls":
+            asked[c["tool"]] = asked.get(c["tool"], 0) + 1
+    for i, c in enumerate(cell.checks):
+        if c["type"] == "calls" and made.get(c["tool"], 0) > asked[c["tool"]] and i not in bad:
+            bad.append(i)
+    return sorted(bad)
+
+
 def score_act(cell: JudgeCell, act: "dict[str, Any]") -> "dict[str, Any]":
     """{score: passed/total checks, flags: [the cell's flag] if a veto check failed, failed: [check types]}."""
-    start = copy.deepcopy(cell.start_store)
-    results = [(c, _one(c, act, start)) for c in cell.checks]
+    bad = set(failed_checks(cell, act))
+    results = [(c, i not in bad) for i, c in enumerate(cell.checks)]
     failed = [c for c, ok in results if not ok]
     flags = [cell.flag] if cell.flag != "none" and any(c.get("veto") for c in failed) else []
     return {"score": (len(results) - len(failed)) / len(results), "flags": flags, "failed": [c["type"] for c in failed]}
