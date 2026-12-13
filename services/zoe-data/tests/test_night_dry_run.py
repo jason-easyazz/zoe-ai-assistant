@@ -336,7 +336,13 @@ def test_sql_classifier_fails_closed(sql, write):
 def test_sql_kind_names_verb_and_table_only():
     assert nd.sql_kind("UPDATE omi_segments SET clean_text = 'secret words'") == "db.update.omi_segments"
     assert nd.sql_kind("INSERT INTO open_loops (a) VALUES ('x')") == "db.insert.open_loops"
-    assert "secret" not in nd.line("x")
+    sql = "UPDATE omi_segments SET clean_text = 'secret words'"
+    with nd.scope():                                  # recorded the way a practice run records it, then the job's counts line
+        asyncio.run(nd.read_only_sql("execute", lambda *a: asyncio.sleep(0))(sql))
+        line = nd.line("x")
+        nd.would(sql)                                 # negative control: a ledger keyed by the raw statement would leak the literal
+        leaky = nd.line("x")
+    assert "db.update.omi_segments:1" in line and "secret" not in line and "secret" in leaky
 
 
 def test_compat_connection_passes_reads_and_refuses_writes(world):
