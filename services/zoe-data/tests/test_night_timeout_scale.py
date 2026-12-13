@@ -267,9 +267,15 @@ def _window_jobs() -> set:
     raise AssertionError("the night window's job table (Config.jobs) was not found")
 
 
-#: the calls a timeout may BE (each pinned to digest_pack.scaled_timeout by test_every_wrapper_routes_to_the_one_helper). ``timeout_for`` counts
-#: only as a METHOD (``cfg.timeout_for``): the module-level ``night_mind.timeout_for`` / ``digest_pack.timeout_for`` are unscaled.
-TIMEOUT_CALLS = {"scaled_timeout", "_llm_timeout", "_pass_timeout", "call_timeout_s"}
+#: the calls a timeout may BE, by the OWNER the scanned module's own imports and defs resolve them to (each wrapper pinned to
+#: digest_pack.scaled_timeout by test_every_wrapper_routes_to_the_one_helper); a look-alike on any other owner (``fake.scaled_timeout``) or on an owner
+#: the scan cannot resolve is red. ``timeout_for`` counts only as a METHOD (``cfg.timeout_for``, an owner that is not an import or a def): the
+#: module-level ``night_mind.timeout_for`` / ``digest_pack.timeout_for`` are unscaled.
+TIMEOUT_CALLS = {"digest_pack.scaled_timeout", "memory_digest._llm_timeout", "memory_digest._pass_timeout", "zoe-self-review.call_timeout_s"}
+#: the ONE client factory, by resolved owner
+FACTORY = "digest_pack.client_kwargs"
+#: a module attribute that IS another module (``memory_digest`` does ``import digest_pack``; pinned by test_every_wrapper_routes_to_the_one_helper)
+REEXPORTS = {"memory_digest.digest_pack": "digest_pack"}
 
 
 def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
@@ -286,6 +292,57 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         for child in ast.iter_child_nodes(node):
             parents[child] = node
 
+    # The module's own names, per scope: what each import alias / top-level def resolves to. A Name is looked up in its nearest enclosing
+    # function that binds it, then outward to the module (Python's own rule, without class scopes). A name bound in that scope to more than
+    # one origin (two different imports, an import and an assignment, a parameter or a loop target of the same name, a nested def) is
+    # ambiguous: it resolves to nothing.
+    me = Path(rel).stem
+    scope_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+    def scope_of(node):
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, scope_types):
+                return node
+        return tree
+
+    origin = {}                                                # (scope, name) -> [origin or None]
+
+    def bind(scope, name, what):
+        origin.setdefault((scope, name), []).append(what)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                bind(scope_of(node), a.asname or a.name.split(".")[0], a.name if a.asname else a.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                bind(scope_of(node), a.asname or a.name, f"{'.' * node.level}{node.module or ''}.{a.name}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bind(scope_of(node), node.name, f"{me}.{node.name}" if parents.get(node) is tree else None)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bind(scope_of(node), node.id, None)
+        elif isinstance(node, ast.arg):
+            bind(scope_of(node), node.arg, None)
+
+    def origins(e: "ast.Name") -> set:
+        scope = scope_of(e)
+        while True:
+            if (scope, e.id) in origin:
+                return set(origin[(scope, e.id)])          # the same import twice in one scope is one origin
+            if scope is tree:
+                return set()
+            scope = scope_of(scope)
+
+    def owner(e):
+        """The dotted origin of ``e`` (``digest_pack``, ``digest_pack.client_kwargs``, ``memory_digest._llm_timeout``), or None when unresolvable."""
+        if isinstance(e, ast.Name):
+            found = origins(e)
+            return found.pop() if len(found) == 1 else None
+        if isinstance(e, ast.Attribute):
+            base = owner(e.value)
+            return None if base is None else REEXPORTS.get(base, base) + "." + e.attr
+        return None
+
     def enclosing(node):
         while node in parents:
             node = parents[node]
@@ -300,9 +357,10 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
     def helper_call(e) -> bool:
         if not isinstance(e, ast.Call):
             return False
-        n = name_of(e)
-        return n in TIMEOUT_CALLS or (n == "timeout_for" and isinstance(e.func, ast.Attribute)
-                                      and getattr(e.func.value, "id", "") not in ("night_mind", "digest_pack", "nm", "dp"))
+        if owner(e.func) in TIMEOUT_CALLS:
+            return True
+        return (name_of(e) == "timeout_for" and isinstance(e.func, ast.Attribute) and isinstance(e.func.value, ast.Name)
+                and origins(e.func.value) == {None})           # a method on a bound local / parameter, never on an import, a def or an unbound name
 
     def bindings(name: str, fn) -> list:
         """EVERY binding of ``name`` in the nearest enclosing scope that binds it: ``("assign", value)`` / ``("pair", assign_node, index)``
@@ -354,7 +412,7 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
             if b[0] == "assign":
                 return timeout_ok(b[1], fn, depth + 1)
             if b[0] == "pair":
-                return b[2] == 0 and isinstance(b[1].value, ast.Call) and name_of(b[1].value) == PAIR_CALL
+                return False                                  # unpacked from a tuple: no helper returns a pair (the wait and its header travel together in client_kwargs)
             pfn, idx = b[1], b[2]
             if parents.get(pfn) is not None and enclosing(pfn) is not None:
                 return False                                  # a closure's own parameter: comes from a factory call, not checked
@@ -367,7 +425,7 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         return False
 
     def factory_ok(e, fn) -> bool:
-        if isinstance(e, ast.Call) and name_of(e) == "client_kwargs" and e.args:
+        if isinstance(e, ast.Call) and owner(e.func) == FACTORY and e.args:
             return timeout_ok(e.args[0], fn)
         if isinstance(e, ast.Name):
             b = binding(e.id, fn)
@@ -386,7 +444,7 @@ def unscaled_timeouts(src: str, rel: str = "<src>") -> list:
         if n in ("AsyncClient", "Client") or (on_httpx and n in verbs):
             wrong = bool(own) or len(spread) != 1 or not factory_ok(spread[0], enclosing(node))
         elif n in verbs:
-            wrong = bool(own)                                  # a request on a client: the client's timeout and header, untouched
+            wrong = bool(own) or bool(spread)                  # a request on a client: the client's timeout and header, untouched (no ** either)
         elif n == "urlopen" or (on_httpx and n == "Timeout"):
             wrong = True                                       # only inside a named exception (or inside client_kwargs itself)
         else:
@@ -411,14 +469,21 @@ def test_every_night_job_timeout_goes_through_the_helper():
     assert bad == {}, bad
 
 
-F = "import httpx, digest_pack\nasync def f(c, x):\n"
+F = "import httpx, digest_pack\nfrom memory_digest import _llm_timeout, _pass_timeout\nasync def f(c, x):\n"
 GOOD = [
     F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(digest_pack.scaled_timeout(45.0), connect=8.0)) as c:\n        pass\n",
     F + "    t = _llm_timeout(9.0)\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        await c.post('u', json={})\n",
     F + "    if x:\n        t = digest_pack.scaled_timeout(45)\n    else:\n        t = digest_pack.scaled_timeout(9)\n"
         "    kw = digest_pack.client_kwargs(t)\n    async with httpx.AsyncClient(**kw) as c:\n        pass\n",
-    "import httpx, digest_pack\nasync def g(t):\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        pass\n"
-    "async def h():\n    await g(_pass_timeout(45.0, '', '', 64))\n",
+    "import httpx, digest_pack\nfrom memory_digest import _pass_timeout\nasync def g(t):\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n"
+    "        pass\nasync def h():\n    await g(_pass_timeout(45.0, '', '', 64))\n",
+    # aliases the scan follows: an import alias, from-imports, and a module attribute that is digest_pack (conversation_notes' shape)
+    "import httpx\nimport digest_pack as dp\nasync def f():\n    async with httpx.AsyncClient(**dp.client_kwargs(dp.scaled_timeout(90.0), connect=8.0)) as c:\n"
+    "        await c.post('u', json={})\n",
+    "import httpx\nfrom digest_pack import client_kwargs as ck, scaled_timeout\nasync def f():\n    async with httpx.AsyncClient(**ck(scaled_timeout(9.0))) as c:\n"
+    "        pass\n",
+    "import httpx\nimport memory_digest as md\nasync def f(text):\n    timeout = md._pass_timeout(45.0, '', text, 64)\n"
+    "    async with httpx.AsyncClient(**md.digest_pack.client_kwargs(timeout)) as c:\n        pass\n",
 ]
 RED = {
     "a bare number": F + "    async with httpx.AsyncClient(timeout=45.0) as c:\n        pass\n",
@@ -440,7 +505,30 @@ RED = {
     "a per-request timeout": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0))) as c:\n"
                              "        await c.post('u', timeout=digest_pack.scaled_timeout(9.0))\n",
     "a hand-built httpx.Timeout": F + "    t = httpx.Timeout(_llm_timeout(9.0), connect=8.0)\n",
+    # a timeout unpacked from a tuple: this branch referenced a PAIR_CALL constant the factory refactor removed, so it raised NameError instead of saying red
+    # (control run 2026-12-13: with the old branch restored, this case errors with NameError: name 'PAIR_CALL' is not defined)
+    "a timeout unpacked from a tuple": F + "    t, h = digest_pack.night_timeout(45.0)\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(t)) as c:\n        pass\n",
     "two spreads": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0)), **x) as c:\n        pass\n",
+    # Controls run 2026-12-13: with the old final-name match restored, the six (i) look-alikes below (all but "timeout_for on a module", which the
+    # old rule already caught) and GOOD[5] fail; with requests allowed a ** spread again, the two (ii) entries fail.
+    # (i) a helper matched by its final name only: the owner must resolve, through the module's own imports, to digest_pack / the pinned wrappers
+    "a look-alike factory owner": F + "    async with httpx.AsyncClient(**fake.client_kwargs(digest_pack.scaled_timeout(45.0))) as c:\n        pass\n",
+    "an imported look-alike factory": "import httpx, digest_pack\nimport fake\nasync def f():\n"
+                                      "    async with httpx.AsyncClient(**fake.client_kwargs(digest_pack.scaled_timeout(45.0))) as c:\n        pass\n",
+    "a look-alike timeout owner": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(fake.scaled_timeout(45.0))) as c:\n        pass\n",
+    "a from-import of a look-alike": "import httpx, digest_pack\nfrom fake import scaled_timeout\nasync def f():\n"
+                                     "    async with httpx.AsyncClient(**digest_pack.client_kwargs(scaled_timeout(45.0))) as c:\n        pass\n",
+    "a wrapper name with no owner": "import httpx, digest_pack\nasync def f():\n"
+                                    "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0))) as c:\n        pass\n",
+    "a shadowed digest_pack": F + "    digest_pack = x\n    async with httpx.AsyncClient(**digest_pack.client_kwargs(digest_pack.scaled_timeout(45.0))) as c:\n"
+                              "        pass\n",
+    "timeout_for on a module": "import httpx, digest_pack\nimport night_mind as nm\nasync def f():\n"
+                               "    async with httpx.AsyncClient(**digest_pack.client_kwargs(nm.timeout_for(100, 64, 3.6))) as c:\n        pass\n",
+    # (ii) a ** spread on a request: it can carry its own timeout / headers past the client's
+    "a ** spread on a request": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0))) as c:\n"
+                                "        await c.post('u', **x)\n",
+    "the factory spread on a request": F + "    async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(9.0))) as c:\n"
+                                       "        await c.post('u', **digest_pack.client_kwargs(_llm_timeout(5.0)))\n",
 }
 
 
@@ -461,6 +549,7 @@ def test_every_wrapper_routes_to_the_one_helper():
     for fn in (md._llm_timeout, nm.Config.timeout_for, odr.Config.timeout_for, cli.call_timeout_s):
         assert "digest_pack.scaled_timeout(" in inspect.getsource(fn), fn
     assert "_llm_timeout(" in inspect.getsource(md._pass_timeout)
+    assert md.digest_pack is digest_pack                                   # REEXPORTS: the scan reads ``md.digest_pack.client_kwargs`` as the factory
 
 
 # ── X-Zoe-Timeout-S: every night caller tells the proxy its own base ──────────────────────────────────────────────────
@@ -510,12 +599,48 @@ def _callers():
         ]
         for name, call in steps:
             names.append(name)
+            _Capture.step = name
             try:
                 await call()
             except Exception:  # noqa: BLE001 - the fixed reply fits no parser; only the client each caller built matters here
                 pass
     asyncio.run(drive())
     return names
+
+
+class _Ctor(_Capture):
+    """Records (caller, positional args, EVERY keyword) per client."""
+
+    def __init__(self, *a, **k):
+        _Capture.seen.append((getattr(_Capture, "step", None), a, dict(k)))
+
+
+#: at scale 1, each of the eleven night clients: (its base wait in seconds, its connect timeout or None). The base is main's (pinned against the old
+#: formulas above); a client with a connect timeout gets ``httpx.Timeout(base, connect=8.0)``, one without the bare number, as before.
+SCALE_ONE_CLIENTS = {
+    "contradiction": (15.0, None), "concept_tags": (10.0, None), "facts": (45.0, None), "emotional": (30.0, None), "notes": (45.0, None),
+    "portrait": (90.0, None), "clean_read": (90.0, 8.0),
+    # rate-derived (the fixed inputs _callers drives: 160 max tokens at 6.5 tok/s, a 16-token prompt at 180 tok/s; night mind / day review at 3.6 / 136)
+    "struggle": (20.0 + 160 / 6.5 * 1.5 + 16 / 180.0, 8.0), "self_review": (20.0 + 160 / 6.5 * 1.5 + 16 / 180.0, 8.0), "night_mind": (37.8, 8.0),
+    "day_review": (270.0, 8.0),
+}
+
+
+def test_at_scale_one_every_client_is_built_with_exactly_mains_arguments(monkeypatch):
+    """Scale 1 (the default): each of the eleven clients is built ONCE with no positional argument and ONE keyword, ``timeout`` (no headers, nothing
+    else); its connect timeout is 8 s exactly where main set one (and read = write = pool = the base wait), and its wait is main's base."""
+    names = _drive_with(monkeypatch, _Ctor)
+    seen = _Capture.seen
+    assert names == list(SCALE_ONE_CLIENTS) and [step for step, _a, _k in seen] == names, seen
+    for step, args, kw in seen:
+        base, connect = SCALE_ONE_CLIENTS[step]
+        assert args == () and set(kw) == {"timeout"}, (step, args, kw)
+        t = kw["timeout"]
+        if connect is None:
+            assert type(t) is float and t == base, (step, t)
+        else:
+            assert isinstance(t, httpx.Timeout) and t.connect == connect, (step, t)
+            assert t.read == t.write == t.pool and type(t.read) is float and math.isclose(t.read, base, rel_tol=1e-12), (step, t)
 
 
 def _drive_with(monkeypatch, cls):

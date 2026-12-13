@@ -1990,6 +1990,41 @@ def _spoken_day_words(phrase: str) -> str:
     return " ".join(w.capitalize() if w.lower() in months else w for w in words.split(" "))
 
 
+#: The household clock time a spoken part of day means for a reminder (owner decision 2026-12-13). Local time, 24-hour HH:MM.
+PART_OF_DAY_TIMES = {"morning": "08:00", "afternoon": "15:00", "evening": "18:00", "night": "20:00"}
+_DAY_WORDS = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+# The ONLY shapes read here: "<title> [on] <weekday|today|tomorrow> <part of day>", "<title> tonight", "<title> this
+# <morning|afternoon|evening>". Everything else keeps the path it had (the NLU filler).
+_PART_OF_DAY_AFTER_DAY_RE = re.compile(
+    rf"^(?P<title>.+?)\s+(?:on\s+)?(?P<day>{_DAY_WORDS}|today|tomorrow)\s+(?P<pod>morning|afternoon|evening|night)$", re.IGNORECASE)
+_PART_OF_DAY_TODAY_RE = re.compile(
+    r"^(?P<title>.+?)\s+(?:tonight|this\s+(?P<pod>morning|afternoon|evening))$", re.IGNORECASE)
+# ... and only when the title before it says nothing about WHEN: no number at all ("21:00", "9 o'clock", "at 9pm"), no other
+# day or part of day, no day modifier ("next", "this", "last", "every", "the following"). Any of these means the sentence
+# says more about time than a closing part of day, and that is not this parser's to read.
+_TITLE_SAYS_WHEN_RE = re.compile(
+    rf"\d|\b(?:{_DAY_WORDS}|today|tomorrow|tonight|yesterday|morning|afternoon|evening|night|noon|midday|midnight|next|this|last|"
+    r"every|each|following|coming|o'?clock|am|pm|a\.m\.?|p\.m\.?|half|quarter|past|weeks?|months?|years?|days?|hours?|"
+    r"min(?:ute)?s?|weekend|weekday|fortnight|daily|weekly|monthly|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|hundred|"
+    r"couple|few)\b", re.IGNORECASE)
+
+
+def _split_part_of_day(body: str) -> tuple[str, str]:
+    """(words without the closing part of day, its HH:MM) - or (body, "") when the words are not exactly one of the shapes
+    above with a title that says nothing else about when."""
+    m = _PART_OF_DAY_AFTER_DAY_RE.match(body)
+    if m and not _TITLE_SAYS_WHEN_RE.search(m.group("title")):
+        day = m.group("day")
+        # "call mum Thursday night": with the part of day said, the bare weekday is plainly the day ("... on Thursday")
+        tail = f"on {day}" if day.lower() not in ("today", "tomorrow") else day
+        return f"{m.group('title')} {tail}", PART_OF_DAY_TIMES[m.group("pod").lower()]
+    m = _PART_OF_DAY_TODAY_RE.match(body)
+    if m and not _TITLE_SAYS_WHEN_RE.search(m.group("title")):
+        return m.group("title") + " today", PART_OF_DAY_TIMES[(m.group("pod") or "night").lower()]
+    return body, ""
+
+
 def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     """Fast slots for common reminder phrases, including bounded relative durations.
 
@@ -2025,6 +2060,10 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
             break
     if not body:
         return None
+    # A part of day closing the words ("on Thursday night", "tomorrow morning", "tonight", "this evening") is a time of day.
+    # It is read here, only when it trails a day word, and only when no clock time is said (a clock time stays with the
+    # parsers below). Anything else naming a part of day ("in the morning") still goes to the NLU filler, as before.
+    body, part_of_day_time = _split_part_of_day(body)
     if re.search(r"\bin\s+\d+\s+(?:min(?:ute)?s?|hours?|days?|weeks?)\b", body, flags=re.IGNORECASE):
         return None
     if re.search(
@@ -2146,6 +2185,7 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     title = re.sub(r"^(?:to|for|about)\s+", "", title, flags=re.IGNORECASE).strip()
     if not title:
         return None
+    time_value = time_value or part_of_day_time
 
     if date.startswith("?"):          # a day this year already gone by a few days: asked about, no date set (see _reminder_day)
         slots = {"title": title, "date_unclear": date[1:]}
@@ -3665,18 +3705,46 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             cursor = await db.execute(
                 "SELECT li.id, li.list_id FROM list_items li JOIN lists l ON li.list_id = l.id"
                 " WHERE " + who_sql + " AND " + scope_sql + " AND LOWER(li.text)=LOWER(?)"
-                " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
+                # an OPEN row before a ticked one of the same name: the item just offered ("oat milk") is the one that comes off
+                " AND li.deleted=0 AND l.deleted=0 ORDER BY COALESCE(li.completed, 0) ASC, l.created_at ASC, li.id ASC LIMIT 1",
                 (user_id, scope_arg, item),
             )
             row = await cursor.fetchone()
             if not row:
+                # No exact match: ONE read of the items that could be meant, then Python decides. The SQL keeps to the words as
+                # spoken OR their item_key stem ("apples" -> "apple"), case-blind, so "apple", "Apples" and "apples juice" all
+                # come back and unrelated items do not; no LIMIT (a cut could hide the one meant).
+                from list_service import find_matching_item as _same_item, item_key as _item_key
+
+                want = item.strip().lower()
+                stem = _item_key(item) or want
                 cursor = await db.execute(
-                    "SELECT li.id, li.list_id FROM list_items li JOIN lists l ON li.list_id = l.id"
-                    " WHERE " + who_sql + " AND " + scope_sql + " AND li.text LIKE ? ESCAPE '\\'"
-                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
-                    (user_id, scope_arg, f"%{_escape_like_pattern(item)}%"),
+                    "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
+                    " WHERE " + who_sql + " AND " + scope_sql
+                    + " AND (LOWER(li.text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(li.text) LIKE LOWER(?) ESCAPE '\\')"
+                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC",
+                    (user_id, scope_arg, f"%{_escape_like_pattern(item)}%", f"%{_escape_like_pattern(stem)}%"),
                 )
-                row = await cursor.fetchone()
+                rows = [dict(r) for r in await cursor.fetchall()]
+
+                def _holds(r) -> bool:      # the item's text contains the words AS SPOKEN (case-blind), as main's fallback did
+                    return want in str(r.get("text") or "").lower()
+
+                open_rows = [r for r in rows if not r.get("completed") and str(r.get("text") or "").strip()]
+                # 1. An open item that IS the words by item_key ("apples": apple; "apple": Apples) is the one meant, no question.
+                #    item_key is used for THIS only: whole-item equality, never "contains".
+                row = _same_item(open_rows, item)
+                if row is None:
+                    # 2. Otherwise the open items that CONTAIN the spoken words: one is taken; several DIFFERENT ones (by
+                    #    item_key) -> tick nothing, ask which ("remove oat milk" then matches exactly).
+                    held = [r for r in open_rows if _holds(r)]
+                    names: dict = {}
+                    for r in held:
+                        names.setdefault(_item_key(r["text"]), str(r["text"]).strip())
+                    if len(names) > 1:
+                        shown = list(names.values())[:4]
+                        return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
+                    row = (held or [r for r in rows if r.get("completed") and _holds(r)] or [None])[0]      # 3. else a ticked one, as main
             if not row:
                 # Same ITEM spelled differently (plural / case / STT punctuation): list_service.item_key decides.
                 from list_service import find_matching_item
