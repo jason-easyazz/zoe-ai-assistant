@@ -161,6 +161,15 @@ class FakeSvc:
     async def history(self, *a, **k):
         return []
 
+    async def ingest(self, text, user_id=None, **k):        # as the real ingest: its final write goes through guarded_write
+        import erase_watermark as ew
+
+        async def write():
+            self._rec.hit("svc.ingest")
+            return ["new-1"]
+        await ew.guarded_write(user_id, k.get("source") or "ingest", write, lambda _c: asyncio.sleep(0))
+        return Ref("new-1")
+
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
