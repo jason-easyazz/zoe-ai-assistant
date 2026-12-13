@@ -3255,6 +3255,7 @@ async def _synthesis_pass(user_id: str) -> dict:
                     created_ids=created_ids,
                     acting=memory_actor.AUTOMATIC,
                 )
+                night_dry_run.note_sources(user_id, source_ids)      # a practice run's in-memory insight is served only while these live
                 if ref:
                     # The SOURCE post-check, beside ingest's own member-mark post-check (erase_watermark.guarded_write): ingest
                     # released the owner lock before writing, so a forget/reject of a source can land in the gap. Same rule:

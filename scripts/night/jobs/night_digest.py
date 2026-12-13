@@ -99,10 +99,11 @@ async def main(check: bool, dry_run: bool = False) -> int:
     import night_dry_run
 
     out = sys.stdout
-    with contextlib.redirect_stdout(sys.stderr):
-        rc = await _main(check, True)
-    print(night_dry_run.line("digest"), file=out, flush=True)
-    return rc
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            return await _main(check, True)
+    finally:                                          # also when the job raises: the counts so far, still one line
+        print(night_dry_run.line("digest"), file=out, flush=True)
 
 
 async def _main(check: bool, dry_run: bool) -> int:

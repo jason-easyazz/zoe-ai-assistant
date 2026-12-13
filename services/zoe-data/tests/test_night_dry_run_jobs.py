@@ -588,10 +588,13 @@ def test_init_pool_is_read_only_only_in_a_practice_run(monkeypatch):
         await db_pool.init_pool()
     asyncio.run(go())
     with nd.scope():
-        asyncio.run(go())
+        asyncio.run(go())                                 # a scope's first init creates an ORDINARY pool (round 3, fix 6)
+    monkeypatch.setattr(nd, "_ENABLED", nd._Run())        # enable(): the whole process
+    asyncio.run(go())
     monkeypatch.setattr(db_pool, "_pool", None)
-    assert seen[0] == {"min_size": 2, "max_size": 10, "command_timeout": 30}
-    assert seen[1]["server_settings"] == {"default_transaction_read_only": "on"}
+    plain = {"min_size": 2, "max_size": 10, "command_timeout": 30}
+    assert seen[0] == seen[1] == plain, "failing before (f8c9f851f): the scope's init cached a read-only global pool"
+    assert seen[2]["server_settings"] == {"default_transaction_read_only": "on"}
 
 
 def test_a_practice_reject_never_reaches_the_process_buffer_or_the_metric(monkeypatch, tmp_path):
@@ -621,3 +624,71 @@ def test_the_clean_read_reports_a_practice_run_on_every_way_out(monkeypatch):
     with nd.scope():
         rc, summary = asyncio.run(cli.amain(["--dry-run"]))
     assert rc == 0 and summary == {"status": "flag_off", "dry_run": True}
+
+
+def test_a_practice_connection_whose_read_only_set_fails_is_never_handed_out():
+    """Failing before (f8c9f851f): a failed (or cancelled) SET left the connection with its caller, writable."""
+    closed = []
+
+    async def refuse(sql):
+        raise RuntimeError("set failed")
+    conn = types.SimpleNamespace(execute=refuse, terminate=lambda: closed.append("terminated"))
+    pool = types.SimpleNamespace(acquire=lambda: asyncio.sleep(0, conn), release=lambda c: asyncio.sleep(0, closed.append("released")),
+                                 get_size=lambda: 1, get_idle_size=lambda: 0)
+    with nd.scope(), pytest.raises(RuntimeError):
+        asyncio.run(db_pool._acquire(pool))
+    assert closed == ["terminated", "released"]
+
+
+@pytest.mark.parametrize("sql", ["SELECT set_config('default_transaction_read_only', 'off', false)", "RESET ALL",
+                                 "SELECT nextval('s')", "SELECT setval('s', 1)"])
+def test_session_changes_and_sequence_calls_count_as_writes(sql):
+    """Failing before (f8c9f851f): ``SELECT set_config(...)`` passed the classifier as a read."""
+    assert nd.is_write_sql(sql)
+
+
+def test_an_in_memory_insight_is_not_served_once_a_source_is_forgotten(dreaming, monkeypatch):
+    """A forget between the synthesis and the portrait: the practice portrait must not read an insight built on the forgotten row.
+    Negative control: with the liveness check removed the insight is served."""
+    if dreaming.day != "sunday":
+        pytest.skip("the portrait is a Sunday phase")
+    real_synth = md._synthesis_pass
+
+    async def synth_then_forget(uid):
+        out = await real_synth(uid)
+        text, meta = dreaming.col.rows["garden-0"]
+        dreaming.col.rows["garden-0"] = (text, {**meta, "status": "rejected"})      # the member forgot one source
+        return out
+    monkeypatch.setattr(md, "_synthesis_pass", synth_then_forget)
+    with nd.scope():
+        _run(_dream(True), dreaming, dry=True)
+    assert not any("vegetable garden" in p for p in dreaming.prompts if "deep, warm understanding of a person" in p)
+    dreaming.prompts.clear()
+    dreaming.col.rows["garden-0"] = ("User planted row 0 of beans.", {"user_id": UID, "status": "approved", "concept_tags": "garden"})
+    monkeypatch.setattr(nd, "_live_sources", lambda svc, uid, ids: set(ids))
+    with nd.scope():
+        _run(_dream(True), dreaming, dry=True)
+    assert any("vegetable garden" in p for p in dreaming.prompts), "control: without the check the forgotten row's insight is served"
+
+
+def test_an_in_memory_row_is_scrubbed_as_a_real_ingest():
+    """Failing before (f8c9f851f): the in-memory row kept the raw text the real ingest would have redacted."""
+    async def go():
+        nd._shadow_ingest("The member's door code is 4321", user_id=UID, source="synthesis")
+        return nd._run().shadow[UID][0][0].text
+    with nd.scope():
+        text = asyncio.run(go())
+    assert "4321" not in text and "[REDACTED]" in text
+
+
+@pytest.mark.parametrize("rel,job", [("scripts/night/jobs/night_digest.py", "digest"), ("scripts/maintenance/zoe-nightly-dreaming.py", "dreaming")])
+def test_a_practice_cli_that_raises_still_ends_with_its_counts_line(monkeypatch, capsys, rel, job):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    cli = _load_script(f"raises_{job}", rel)
+
+    async def boom(*_a):
+        raise RuntimeError("job failed")
+    monkeypatch.setattr(cli, "_main", boom)
+    with nd.scope(), pytest.raises(RuntimeError):
+        asyncio.run(cli.main(False, dry_run=True) if job == "dreaming" else cli.main(False, True))
+    assert one_line(capsys.readouterr().out, job)

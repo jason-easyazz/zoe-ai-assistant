@@ -235,10 +235,11 @@ async def main(skip_compaction: bool = False, only_compaction: bool = False, dry
     import night_dry_run
 
     out = sys.stdout
-    with contextlib.redirect_stdout(sys.stderr):
-        rc = await _main(skip_compaction, only_compaction, True)
-    print(night_dry_run.line("dreaming"), file=out, flush=True)
-    return rc
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            return await _main(skip_compaction, only_compaction, True)
+    finally:                                          # also when the job raises: the counts so far, still one line
+        print(night_dry_run.line("dreaming"), file=out, flush=True)
 
 
 async def _main(skip_compaction: bool, only_compaction: bool, dry_run: bool) -> int:
