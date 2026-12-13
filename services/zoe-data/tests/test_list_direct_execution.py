@@ -367,3 +367,63 @@ async def test_list_remove_same_item_spelled_differently_wins_over_the_ask(monke
     assert not result.startswith("Which one")
     ticked = [params for sql, params in db.calls if "UPDATE list_items SET completed=1" in sql]
     assert len(ticked) == 1 and "i2" in ticked[0] and "i1" not in ticked[0]
+
+
+def _like_db(monkeypatch, rows):
+    """A fake list DB whose LIKE fallback returns ``rows`` (the exact-match SELECT misses)."""
+    db = _FakeListDB([None, None])
+
+    class _Rows(_Cursor):
+        async def fetchall(self):
+            return rows
+
+    real_execute = db.execute
+
+    async def execute(sql, params=()):
+        if "LIKE" in sql:
+            db.calls.append((sql, tuple(params)))
+            return _Rows()
+        return await real_execute(sql, params)
+
+    db.execute = execute
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+    return db
+
+
+def _ticked(db):
+    return [params for sql, params in db.calls if "UPDATE list_items SET completed=1" in sql]
+
+
+@pytest.mark.asyncio
+async def test_list_remove_open_matches_behind_many_ticked_ones_are_still_seen(monkeypatch):
+    """The fallback reads EVERY match (no cut in SQL): ten ticked matches first, then two different open ones -> she asks.
+    Control: with a LIMIT before the filter the open ones are never read and something is ticked."""
+    rows = [{"id": f"d{n}", "list_id": "l1", "text": f"old milk {n}", "completed": 1} for n in range(10)]
+    rows += [{"id": "i1", "list_id": "l1", "text": "almond milk", "completed": 0},
+             {"id": "i2", "list_id": "l1", "text": "oat milk", "completed": 0}]
+    db = _like_db(monkeypatch, rows)
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
+    assert result == "Which one: almond milk or oat milk?" and _ticked(db) == []
+    like = [sql for sql, _ in db.calls if "LIKE" in sql][0]
+    assert "LIMIT" not in like.upper()
+
+
+@pytest.mark.asyncio
+async def test_list_remove_the_same_item_twice_is_one_item_not_a_question(monkeypatch):
+    """"almond milk" and "Almond milks" are ONE item by list_service.item_key: no ask, the first open one is ticked."""
+    rows = [{"id": "i1", "list_id": "l1", "text": "almond milk", "completed": 0},
+            {"id": "i2", "list_id": "l1", "text": "Almond milks", "completed": 0}]
+    db = _like_db(monkeypatch, rows)
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
+    assert not result.startswith("Which one")
+    assert len(_ticked(db)) == 1 and "i1" in _ticked(db)[0]
+
+
+@pytest.mark.asyncio
+async def test_list_remove_an_open_match_is_taken_before_a_ticked_one(monkeypatch):
+    rows = [{"id": "d1", "list_id": "l1", "text": "old milk", "completed": 1},
+            {"id": "i2", "list_id": "l1", "text": "oat milk", "completed": 0}]
+    db = _like_db(monkeypatch, rows)
+    result = await _execute_list_remove_direct(Intent("list_remove", {"item": "milk", "list_type": "shopping"}), "family-admin")
+    assert not result.startswith("Which one") and len(_ticked(db)) == 1 and "i2" in _ticked(db)[0]

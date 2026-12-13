@@ -411,6 +411,8 @@ async def test_on_day_reminder_skips_llm_extractor_without_stray_on(monkeypatch,
     "text,date,time_",
     [
         ("remind me to call mum on Thursday night", "2026-12-17", "20:00"),
+        ("remind me to call mum Thursday night", "2026-12-17", "20:00"),      # the owner's own words: a bare weekday
+        ("remind me to take the bins out Friday morning", "2026-12-18", "08:00"),
         ("remind me to bring the bins tomorrow morning", "2026-12-14", "08:00"),
         ("remind me to lock the door tonight", "2026-12-13", "20:00"),
         ("remind me to water the plants this afternoon", "2026-12-13", "15:00"),

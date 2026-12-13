@@ -2005,7 +2005,10 @@ def _split_part_of_day(body: str) -> tuple[str, str]:
     """(words without the closing part of day, its HH:MM) - or (body, "") when it does not close the words that way."""
     m = _PART_OF_DAY_AFTER_DAY_RE.match(body)
     if m:
-        return m.group("head"), PART_OF_DAY_TIMES[m.group("pod").lower()]
+        head = m.group("head")
+        # "call mum Thursday night": with the part of day said, the bare weekday is plainly the day ("... on Thursday")
+        head = re.sub(rf"(?<!\bon)\s+({_DAY_WORDS})$", r" on \1", head, flags=re.IGNORECASE)
+        return head, PART_OF_DAY_TIMES[m.group("pod").lower()]
     m = _PART_OF_DAY_TODAY_RE.match(body)
     if m:
         return m.group("head") + " today", PART_OF_DAY_TIMES[(m.group("pod") or "night").lower()]
@@ -3700,24 +3703,25 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
                 cursor = await db.execute(
                     "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
                     " WHERE " + who_sql + " AND " + scope_sql + " AND li.text LIKE ? ESCAPE '\\'"
-                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 8",
+                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC",
                     (user_id, scope_arg, f"%{_escape_like_pattern(item)}%"),
                 )
-                rows = [dict(r) for r in await cursor.fetchall()]
-                row = rows[0] if rows else None
-                # No exact match and SEVERAL different open items fit the words ("milk": almond milk, oat milk): tick nothing,
-                # ask which. One fuzzy match is taken as before; the answer ("remove oat milk") then hits the exact match above.
-                candidates: list[str] = []
-                for r in rows:
-                    text = str(r.get("text") or "").strip()
-                    if text and not r.get("completed") and text.lower() not in [c.lower() for c in candidates]:
-                        candidates.append(text)
-                if len(candidates) > 1:
-                    # ... unless one of them IS the item, spelled differently ("apple": Apples, apple juice): that one, no ask.
-                    from list_service import find_matching_item as _same_item
-                    same = _same_item([r for r in rows if not r.get("completed")], item)
+                from list_service import find_matching_item as _same_item, item_key as _item_key
+
+                rows = [dict(r) for r in await cursor.fetchall()]      # every match: a list is small, and a cut could hide the one meant
+                open_rows = [r for r in rows if not r.get("completed") and str(r.get("text") or "").strip()]
+                # One fuzzy match is taken as before (an open one first). SEVERAL different open items fit the words ("milk":
+                # almond milk, oat milk): tick nothing, ask which; the answer ("remove oat milk") hits the exact match above.
+                # "Different" is by item_key ("almond milk" and "Almond milks" are ONE item), and an open item that IS the
+                # words spelled differently ("apple": Apples, apple juice) is the one meant, no ask.
+                row = (open_rows or rows or [None])[0]
+                names: dict = {}
+                for r in open_rows:
+                    names.setdefault(_item_key(r["text"]), str(r["text"]).strip())
+                if len(names) > 1:
+                    same = _same_item(open_rows, item)
                     if same is None:
-                        shown = candidates[:4]
+                        shown = list(names.values())[:4]
                         return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
                     row = same
             if not row:
