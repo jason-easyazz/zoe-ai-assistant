@@ -1,6 +1,5 @@
-"""The jobs' PRACTICE runs (``night_dry_run``; the seam: test_night_dry_run.py, whose fakes these reuse): dreaming, the digest and the
-clean read, their entry functions and their CLIs. NO write, the same model prompts as a real run, and in a practice run each CLI's
-stdout is exactly its one counts line. Invented placeholder text only."""
+"""The jobs' PRACTICE runs (``night_dry_run``; fakes from test_night_dry_run.py): dreaming, digest, clean read, their entry functions
+and CLIs. NO write, the same model prompts as a real run, one counts line on a practice CLI's stdout. Invented placeholder text only."""
 from __future__ import annotations
 
 import asyncio
@@ -221,13 +220,12 @@ def dreaming(world, monkeypatch, request):
 
 
 def _portrait_world(world, monkeypatch):
-    """The fake store serves ``load_for_prompt`` from its rows (ranked as the real one ranks them), a real ingest stores its row, and every
-    model prompt is recorded as TEXT (``world.prompts``), so a portrait built from that night's synthesis insight can be compared."""
+    """The fake store serves ``load_for_prompt`` from its rows (the real ranking), a real ingest stores its row, prompts are recorded as text."""
     _record_prompts(world, monkeypatch)
 
     async def load_for_prompt(user_id, limit=20, **_k):
         rows = [memory_service.MemoryRef(i, t, dict(m)) for i, (t, m) in world.col.rows.items() if m.get("user_id") == user_id]
-        return memory_service.rank_for_prompt(rows, limit)
+        return nd.rank_for_prompt(rows, user_id, limit)
 
     async def ingest(text, user_id=None, **k):
         world.rec.hit("svc.ingest")
@@ -242,9 +240,7 @@ def _portrait_world(world, monkeypatch):
 
 
 def test_dreaming_dry_run_writes_nothing_and_makes_the_same_prompts_as_a_real_run(dreaming):
-    """Every model prompt, as text, is the same in a practice run as in a real one, the Sunday portrait included (it reads that night's
-    synthesis insight: a practice run keeps the refused ingest's row in memory for it). Failing before (36ec56d39): the practice portrait
-    prompt lacked the insight."""
+    """Every prompt, as text, matches a real run, the Sunday portrait included. Failing before (36ec56d39): it lacked the insight."""
     rows = dict(dreaming.col.rows)
     real, real_writes, real_calls = _run(_dream(False), dreaming, dry=False)
     real_prompts, dreaming.prompts[:] = list(dreaming.prompts), []
@@ -317,9 +313,7 @@ def test_weekly_phases_run_only_on_the_weekly_night(world, monkeypatch, dry, sun
 
 
 def test_a_tick_scheduled_inside_a_practice_cycle_never_writes(world, monkeypatch):
-    """A real memory search schedules a background access tick. Inside ``run_dreaming_cycle(dry_run=True)`` it is suppressed at its source,
-    and the scope waits for its own tasks: the store is untouched when the cycle returns AND after the loop has run every pending task.
-    Failing before (42701341): the scope ended first and the tick wrote once the guard was off."""
+    """A search's access tick inside a practice cycle never writes, at return or later. Failing before (42701341): it wrote late."""
     import threading
 
     class TickSvc(FakeSvc):
@@ -354,7 +348,6 @@ def test_a_tick_scheduled_inside_a_practice_cycle_never_writes(world, monkeypatc
     with armed():
         at_return = asyncio.run(go())
     assert at_return == [] and world.rec.writes == [] and not nd.active()
-
 
 
 def test_reject_ledger_keeps_counts_in_memory(monkeypatch, tmp_path):
@@ -412,8 +405,7 @@ def _digest_cli(monkeypatch, calls):
 
 
 def test_a_digest_rehearsal_skips_both_evolution_phases_and_counts_each(monkeypatch, capsys):
-    """The evolution phases make no model call and write proposal rows and the Multica board: a rehearsal skips both, counted by name.
-    The control: a real run calls both."""
+    """Both evolution phases (no model call; they write proposals and the Multica board) are skipped and counted; a real run calls both."""
     calls = []
     cli = _digest_cli(monkeypatch, calls)
     with nd.scope():
@@ -557,8 +549,7 @@ def test_an_access_tick_is_suppressed_at_its_source():
 
 
 def test_a_real_up_to_date_store_is_unchanged_by_a_practice_open(monkeypatch, tmp_path):
-    """The real chromadb (skipped where it is not installed): a store made outside practice mode, reopened cold inside it, keeps every file
-    byte for byte."""
+    """Real chromadb (skipped without it): a store reopened cold in practice mode keeps every file byte for byte."""
     chromadb = pytest.importorskip("chromadb")
     palace = tmp_path / "palace"
     chromadb.PersistentClient(path=str(palace)).get_or_create_collection("c")
@@ -598,8 +589,7 @@ def test_init_pool_is_read_only_only_in_a_practice_run(monkeypatch):
 
 
 def test_a_practice_reject_never_reaches_the_process_buffer_or_the_metric(monkeypatch, tmp_path):
-    """Failing before (92ae15c35): a practice reject went into the process-wide buffer (flushed to the ledger file by a later real one)
-    and bumped the real quality metric."""
+    """Failing before (92ae15c35): a practice reject reached the process buffer (flushed later) and the real metric."""
     import memory_metrics
     import memory_reject_ledger as rl
 
@@ -648,8 +638,7 @@ def test_session_changes_and_sequence_calls_count_as_writes(sql):
 
 
 def test_an_in_memory_insight_is_not_served_once_a_source_is_forgotten(dreaming, monkeypatch):
-    """A forget between the synthesis and the portrait: the practice portrait must not read an insight built on the forgotten row.
-    Negative control: with the liveness check removed the insight is served."""
+    """A source forgotten before the portrait: its insight is not served (control: without the liveness check it is)."""
     if dreaming.day != "sunday":
         pytest.skip("the portrait is a Sunday phase")
     real_synth = md._synthesis_pass

@@ -350,9 +350,15 @@ def _with_shadow(load: Callable[..., Any], svc: Any) -> Callable[..., Any]:
                 extra.append(row)
         if not extra:
             return rows
-        from memory_service import rank_for_prompt
-        return rank_for_prompt(list(rows) + extra, limit)
+        return rank_for_prompt(list(rows) + extra, user_id, limit)
     return call
+
+
+def rank_for_prompt(rows: list, user_id: str, limit: int) -> list:
+    """``load_for_prompt``'s own order (``MemoryService._metadata_read``, unchanged) over these rows."""
+    import types
+    from memory_service import MemoryService
+    return MemoryService._metadata_read(types.SimpleNamespace(_visible_rows=lambda _u, _now: list(rows)), user_id, limit)
 
 
 class ReadOnlyMemory:

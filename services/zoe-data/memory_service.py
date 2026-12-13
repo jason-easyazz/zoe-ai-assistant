@@ -1335,35 +1335,6 @@ def _promote_event_metadata(md: dict[str, Any], extra: dict[str, Any]) -> None:
             md[key] = _metadata_value(value)
 
 
-def rank_for_prompt(filtered: list, limit: int, now: "datetime.datetime | None" = None) -> list:
-    """``load_for_prompt``'s order (confidence decayed by age, 70-day half-life, plus a little for use; best first; at most ``limit``):
-    module level, so a practice run's in-memory rows (``night_dry_run``) rank exactly as stored ones."""
-    now = now or datetime.datetime.now(datetime.timezone.utc)
-    HALF_LIFE_DAYS = 70.0
-    LAMBDA = math.log(2) / HALF_LIFE_DAYS
-
-    def _score(ref: MemoryRef) -> tuple[float, str]:
-        md = ref.metadata
-        try:
-            conf = float(md.get("confidence", 0.7) or 0.7)
-        except (TypeError, ValueError):
-            conf = 0.7
-        try:
-            access_count = int(md.get("access_count", 0) or 0)
-        except (TypeError, ValueError):
-            access_count = 0
-        added_at = md.get("added_at") or ""
-        try:
-            dt = _parse_aware_datetime(added_at)
-            age_days = max(0.0, (now - dt).total_seconds() / 86400.0) if dt else 0.0
-        except Exception:
-            age_days = 0.0
-        score = conf * math.exp(-LAMBDA * age_days) + 0.1 * math.log1p(access_count)
-        return (score, added_at)
-
-    return sorted(filtered, key=_score, reverse=True)[:limit]
-
-
 @dataclass(frozen=True)
 class MemoryRef:
     """Opaque reference returned by MemoryService."""
@@ -5304,7 +5275,31 @@ class MemoryService:
         now = datetime.datetime.now(datetime.timezone.utc)
         filtered = self._visible_rows(user_id, now)
 
-        return rank_for_prompt(filtered, limit, now)
+        import math
+        HALF_LIFE_DAYS = 70.0
+        LAMBDA = math.log(2) / HALF_LIFE_DAYS
+
+        def _score(ref: MemoryRef) -> tuple[float, str]:
+            md = ref.metadata
+            try:
+                conf = float(md.get("confidence", 0.7) or 0.7)
+            except (TypeError, ValueError):
+                conf = 0.7
+            try:
+                access_count = int(md.get("access_count", 0) or 0)
+            except (TypeError, ValueError):
+                access_count = 0
+            added_at = md.get("added_at") or ""
+            try:
+                dt = _parse_aware_datetime(added_at)
+                age_days = max(0.0, (now - dt).total_seconds() / 86400.0) if dt else 0.0
+            except Exception:
+                age_days = 0.0
+            score = conf * math.exp(-LAMBDA * age_days) + 0.1 * math.log1p(access_count)
+            return (score, added_at)
+
+        filtered.sort(key=_score, reverse=True)
+        return filtered[:limit]
 
     def _recent_read(
         self, user_id: str, window_s: float, limit: int, emotional_first: bool
