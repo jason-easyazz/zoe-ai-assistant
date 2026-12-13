@@ -337,30 +337,50 @@ def test_an_oracle_that_omits_what_the_ask_names_is_caught():
 
 # ── the derived list removal matches the way the executor does (parity) ──────────────────────────────────────────────
 def _executor_pick(items: list, text: str) -> "str | None":
-    """The item ``_execute_list_remove_direct`` ticks off: its exact and LIKE queries run on SQLite, then
-    ``list_service.find_matching_item``, in that order (pinned below against the executor's source)."""
+    """The item ``_execute_list_remove_direct`` ticks off from open ``items`` (oldest first): its exact query, then its LIKE
+    read (the words or their item_key stem) decided in Python - the same item by ``list_service.item_key``, else the items
+    holding the words (several different ones: it asks, so None), then ``find_matching_item`` over the list (pinned below
+    against the executor's source)."""
     import sqlite3
 
     import intent_router
     import list_service
 
+    item = text.strip()
     db = sqlite3.connect(":memory:")
     db.execute("CREATE TABLE li (id INTEGER PRIMARY KEY, text TEXT)")
     db.executemany("INSERT INTO li (text) VALUES (?)", [(t,) for t in items])
-    row = db.execute("SELECT text FROM li WHERE LOWER(text)=LOWER(?) ORDER BY id ASC LIMIT 1", (text,)).fetchone()
-    if not row:
-        row = db.execute("SELECT text FROM li WHERE text LIKE ? ESCAPE '\\' ORDER BY id ASC LIMIT 1",
-                         (f"%{intent_router._escape_like_pattern(text)}%",)).fetchone()
-    if not row:
-        hit = list_service.find_matching_item([{"text": t} for t in items], text)
-        row = (hit["text"],) if hit else None
-    return row[0] if row else None
+    row = db.execute("SELECT text FROM li WHERE LOWER(text)=LOWER(?) ORDER BY id ASC LIMIT 1", (item,)).fetchone()
+    if row:
+        return row[0]
+    want, stem = item.lower(), list_service.item_key(item) or item.lower()
+    rows = [{"text": t} for (t,) in db.execute(
+        "SELECT text FROM li WHERE (LOWER(text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(text) LIKE LOWER(?) ESCAPE '\\')"
+        " ORDER BY id ASC", (f"%{intent_router._escape_like_pattern(item)}%", f"%{intent_router._escape_like_pattern(stem)}%"))]
+    open_rows = [r for r in rows if r["text"].strip()]
+    hit = list_service.find_matching_item(open_rows, item)
+    if hit is None:
+        held = [r for r in open_rows if want in r["text"].lower()]
+        if len({list_service.item_key(r["text"]) for r in held}) > 1:
+            return None                                                   # "Which one: ...?" - nothing ticked
+        hit = (held or [None])[0]
+    if hit is None:
+        hit = list_service.find_matching_item([{"text": t} for t in items], item)
+    return hit["text"] if hit else None
 
 
 @pytest.mark.parametrize("items, text", [
-    (["oat milk", "almond milk"], "milk"), (["almond milk", "oat milk"], "milk"), (["oat milk", "almond milk"], "Almond Milk"),
-    (["eggs"], "egg"), (["egg"], "eggs"), (["Bread", "breadcrumbs"], "bread"), (["breadcrumbs", "bread"], "bread"),
-    (["batteries"], "battery"), (["boxes"], "box"), (["tea"], "coffee"), (["100% juice"], "100%"), (["a_b"], "a_b"),
+    (["oat milk", "almond milk"], "Almond Milk"), (["eggs"], "egg"), (["egg"], "eggs"), (["Bread", "breadcrumbs"], "bread"),
+    (["breadcrumbs", "bread"], "bread"), (["batteries"], "battery"), (["boxes"], "box"), (["tea"], "coffee"),
+    (["100% juice"], "100%"), (["a_b"], "a_b"),
+    # several items hold the words and none is it: the executor asks which and ticks nothing
+    (["oat milk", "almond milk"], "milk"), (["almond milk", "oat milk"], "milk"), (["oat milk", "almond milk", "soy milk"], "milk"),
+    # several hold the words but they are ONE item by item_key: the oldest is taken
+    (["oat milk", "Oat Milks"], "milk"),
+    # an item that IS the words by item_key beats an older item that only contains them
+    (["apple juice", "Apples"], "apple"), (["milk chocolate", "dark chocolate", "chocolates"], "chocolate"),
+    # one item holds the words: taken, even when another is the same item only after punctuation is dropped
+    (["oat-milk", "oat milk bar"], "oat milk"), (["peanut butter"], "butter"),
 ])
 def test_the_list_removal_effect_picks_what_the_executor_picks(items, text):
     node = {t: True for t in items}
@@ -368,12 +388,22 @@ def test_the_list_removal_effect_picks_what_the_executor_picks(items, text):
     assert (picked if picked in node else None) == _executor_pick(items, text)
 
 
-def test_the_executor_still_matches_exact_then_substring_then_item_key_oldest_first():
+def test_several_different_items_holding_the_words_pick_nothing():
+    node = {"oat milk": True, "almond milk": True}
+    assert jc._match(node, "milk", "first_containing") not in node
+    assert jc.derive_store([{"tool": "list_remove", "remove": "lists.{item}", "match": "first_containing"}],
+                           {"lists": dict(node)}, [{"name": "list_remove", "args": {"item": "milk"}}]) == {"lists": node}
+
+
+def test_the_executor_still_matches_exact_then_item_key_then_one_holder_else_asks():
     import inspect
 
     import intent_router
 
     src = inspect.getsource(intent_router._execute_list_remove_direct)
-    marks = [src.index(m) for m in ("LOWER(li.text)=LOWER(?)", "li.text LIKE ? ESCAPE", "find_matching_item(")]
-    assert marks == sorted(marks) and src.count("ORDER BY l.created_at ASC, li.id ASC LIMIT 1") == 2, (
+    marks = [src.index(m) for m in (
+        "LOWER(li.text)=LOWER(?)", "LOWER(li.text) LIKE LOWER(?) ESCAPE", "row = _same_item(open_rows, item)",
+        "held = [r for r in open_rows if _holds(r)]", "names.setdefault(_item_key(r[\"text\"])", "if len(names) > 1:",
+        'return f"Which one:', "find_matching_item(await cursor.fetchall(), item)")]
+    assert marks == sorted(marks) and src.count("ORDER BY l.created_at ASC, li.id ASC") == 2, (
         "the list executor's matching changed: update judge_cells._match('first_containing') and this pin together")

@@ -41,8 +41,9 @@ invented names before it becomes a cell, and a lint refuses an `@`, a web addres
 **The store after a reply is derived, never trusted.** A cell may declare `effects` (how a tool changes the store:
 `remove` or `set` a path such as `lists.{list_type}.{item}`, optionally `when` some arguments match, `only_if_absent`, and
 `match: first_containing` where the executor matches loosely - the list executor ticks off an exact match, else the
-OLDEST item containing the words, else a plural-insensitive match, without asking; parity with the real SQL and
-`list_service.find_matching_item` is pinned in `tests/unit/test_judge_tool_cells.py`); the store is then
+same item by its plural-insensitive key, else the one item containing the words (oldest first); when several DIFFERENT
+items contain them it asks which and ticks nothing; parity with the real SQL and `list_service.item_key` /
+`find_matching_item` is pinned in `tests/unit/test_judge_tool_cells.py`); the store is then
 computed from the reply's calls and an act may not report one. Without declared effects, a reply that calls a tool and
 reports no store leaves the store UNKNOWN and every store check fails on it, so an unreported removal can never pass
 as "unchanged". A must-do cell's `unasserted_ok` names any argument the oracle sets that no check asserts, with why.
