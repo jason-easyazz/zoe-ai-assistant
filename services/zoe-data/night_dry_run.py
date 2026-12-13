@@ -301,25 +301,19 @@ def _refused(kind: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
-def _shadow_ingest(text: Any = None, *_a: Any, user_id: Any = None, **k: Any) -> None:
-    """Keep the row a refused ingest would have stored, IN MEMORY, so a later prompt in the same practice run (the Sunday portrait reads
-    that night's synthesis insights) is the one a real run builds. The text passes the real ingest's scrub (``scrub_pii``, as for a
-    memory fact: ``contact=False``); a text it would reject is not kept. Other ingest gates (a duplicate) are not re-run."""
-    import datetime
-    from memory_service import MemoryRef, scrub_pii
+def _shadow(ref: Any) -> None:
+    """Keep the row a practice ingest would have stored, IN MEMORY, so a later prompt in the same practice run (the Sunday portrait reads
+    that night's synthesis insights) is the one a real run builds. ``ref`` is what the REAL ingest decided: every gate it has (opt-out,
+    off the record, consent, scrub, forget ...) already ran, and only its final write was skipped (``erase_watermark.guarded_write``)."""
+    from memory_service import MemoryRef
 
     run = _run()
-    if run is None or not text or not user_id or str(k.get("status") or "approved") != "approved":
+    md = dict(getattr(ref, "metadata", None) or {})
+    if run is None or not getattr(ref, "text", None) or str(md.get("status") or "approved") != "approved":
         return
-    clean, reject = scrub_pii(str(text), contact=False)
-    if reject:
-        return
-    md = {"user_id": str(user_id), "status": "approved", "source": k.get("source") or "", "memory_type": k.get("memory_type") or "",
-          "confidence": k.get("confidence", 0.7), "access_count": 0,
-          "added_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     with _LOCK:
-        rows = run.shadow.setdefault(str(user_id), [])
-        rows.append([MemoryRef(f"dry-run-{len(rows)}", clean, md), None])          # [row, the source ids it came from]
+        rows = run.shadow.setdefault(str(md.get("user_id") or ""), [])
+        rows.append([MemoryRef(f"dry-run-{len(rows)}", ref.text, {**md, "access_count": 0}), None])   # [row, its source ids]
 
 
 def note_sources(user_id: str, ids: "list[str]") -> None:
@@ -377,8 +371,8 @@ class ReadOnlyMemory:
             return lambda *a, **k: read_only_collection(attr(*a, **k))
         if name == "ingest":
             async def ingest(*a: Any, **k: Any) -> None:
-                would("memory.ingest")
-                _shadow_ingest(*a, **k)
+                # the REAL ingest decides; its final write is skipped in a practice run, what it would store is kept in memory only
+                _shadow(await attr(*a, **k))              # (its skipped write is counted there: night_write.<source>)
             return ingest
         if name == "load_for_prompt":
             return _with_shadow(attr, self._svc)

@@ -384,6 +384,7 @@ def test_memory_and_palace_doors(world, monkeypatch, tmp_path):
     with nd.scope():
         svc = memory_service.get_memory_service()
         assert isinstance(svc, nd.ReadOnlyMemory)
+        world.svc.ingest = lambda *a, **k: asyncio.sleep(0)       # the real ingest decides (here: refuses); the proxy answers None
         assert asyncio.run(svc.ingest("x", user_id=UID)) is None
         assert asyncio.run(svc.search("x", user_id=UID))
         svc._collection().upsert(ids=["a", "b"], documents=["x", "y"], metadatas=[{}, {}])
@@ -392,7 +393,7 @@ def test_memory_and_palace_doors(world, monkeypatch, tmp_path):
         ro.get_or_create_collection("absent-but-listed").delete(ids=["a"])
         assert ro.get_collection("drawers").get(ids=["today-0"])["ids"] == ["today-0"]
         assert world.rec.writes == []
-        assert nd.summary() == {"memory.ingest": 1, "store.delete": 1, "store.update": 1, "store.upsert": 2}
+        assert nd.summary() == {"store.delete": 1, "store.update": 1, "store.upsert": 2}
 
 
 def test_scope_is_reentrant_and_off_is_a_no_op():

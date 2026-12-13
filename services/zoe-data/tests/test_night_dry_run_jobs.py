@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_night_dry_run as T  # noqa: E402
 from test_night_dry_run import FakeSvc, Wrote, _run, armed, world  # noqa: E402,F401 - ``world``: the shared fixture
 
+from test_memory_authority_matrix import UID as MATRIX_UID, svc  # noqa: E402,F401 - a real MemoryService on an in-memory store
 import db_pool  # noqa: E402
 import memory_digest as md  # noqa: E402
 import memory_service  # noqa: E402
@@ -227,12 +228,17 @@ def _portrait_world(world, monkeypatch):
         rows = [memory_service.MemoryRef(i, t, dict(m)) for i, (t, m) in world.col.rows.items() if m.get("user_id") == user_id]
         return nd.rank_for_prompt(rows, user_id, limit)
 
-    async def ingest(text, user_id=None, **k):
-        world.rec.hit("svc.ingest")
-        rid = f"new-{len(world.col.rows)}"
-        world.col.rows[rid] = (text, {"user_id": user_id, "status": "approved", "source": k.get("source") or "",
-                                      "memory_type": k.get("memory_type") or "", "confidence": k.get("confidence", 0.7)})
-        return T.Ref(rid, text)
+    async def ingest(text, user_id=None, **k):        # the real ingest's shape: its final write goes through guarded_write
+        import erase_watermark as ew
+        rid, md = f"new-{len(world.col.rows)}", {"user_id": user_id, "status": "approved", "source": k.get("source") or "",
+                                                 "memory_type": k.get("memory_type") or "", "confidence": k.get("confidence", 0.7)}
+
+        async def write():
+            world.rec.hit("svc.ingest")
+            world.col.rows[rid] = (text, md)
+            return [rid]
+        await ew.guarded_write(user_id, k.get("source") or "ingest", write, lambda _c: asyncio.sleep(0))
+        return memory_service.MemoryRef(rid, text, dict(md))
     world.svc.load_for_prompt, world.svc.ingest = load_for_prompt, ingest
     import user_portrait
     # the portrait's minimum is one above the stored rows: only the night's synthesis insight lets it run (the threshold case)
@@ -264,7 +270,7 @@ def test_without_the_in_memory_rows_the_sunday_portrait_is_not_made(dreaming, mo
     """The negative control (the code before round 3): with refused ingests kept nowhere, the practice Sunday loses the portrait call."""
     if dreaming.day != "sunday":
         pytest.skip("the portrait is a Sunday phase")
-    monkeypatch.setattr(nd, "_shadow_ingest", lambda *a, **k: None)
+    monkeypatch.setattr(nd, "_shadow", lambda ref: None)
     with nd.scope():
         _run(_dream(True), dreaming, dry=True)
     assert not [p for p in dreaming.prompts if "deep, warm understanding of a person" in p]
@@ -660,14 +666,31 @@ def test_an_in_memory_insight_is_not_served_once_a_source_is_forgotten(dreaming,
     assert any("vegetable garden" in p for p in dreaming.prompts), "control: without the check the forgotten row's insight is served"
 
 
-def test_an_in_memory_row_is_scrubbed_as_a_real_ingest():
-    """Failing before (f8c9f851f): the in-memory row kept the raw text the real ingest would have redacted."""
+@pytest.mark.parametrize("refusal", ["none", "opted_out", "off_the_record", "pii"])
+def test_a_practice_row_is_kept_only_when_the_real_ingest_would_store_it(svc, monkeypatch, refusal):
+    """The REAL ingest decides (its own opt-out, off-the-record and scrub gates); only its write is skipped. "none" is the control: the
+    same call keeps one row, so a refusal that is not honoured fails here. Failing before (4de672ec7): the in-memory path ran its own
+    scrub only, so an opted-out or off-the-record insight was kept."""
+    import memory_actor
+    import memory_provenance
+
+    text = "User's door code is 4321" if refusal == "pii" else "User tends the vegetable garden every weekend morning."
+    monkeypatch.setattr(memory_service, "_user_opted_out", lambda _u: asyncio.sleep(0, refusal == "opted_out"))
+    monkeypatch.setattr(memory_provenance, "blocks_write", lambda *a: refusal == "off_the_record")
+
     async def go():
-        nd._shadow_ingest("The member's door code is 4321", user_id=UID, source="synthesis")
-        return nd._run().shadow[UID][0][0].text
+        await nd.ReadOnlyMemory(svc).ingest(text, user_id=MATRIX_UID, source="synthesis", memory_type="insight", confidence=0.85,
+                                            status="approved", acting=memory_actor.AUTOMATIC)
+        return [row.text for row, _src in nd._run().shadow.get(MATRIX_UID, [])]
     with nd.scope():
-        text = asyncio.run(go())
-    assert "4321" not in text and "[REDACTED]" in text
+        kept = asyncio.run(go())
+    assert svc._col.rows == {}, "nothing is written"
+    if refusal == "none":
+        assert kept == [text]
+    elif refusal == "pii":
+        assert len(kept) <= 1 and all("4321" not in t for t in kept)        # the real scrub: redacted or refused, never raw
+    else:
+        assert kept == []
 
 
 @pytest.mark.parametrize("rel,job", [("scripts/night/jobs/night_digest.py", "digest"), ("scripts/maintenance/zoe-nightly-dreaming.py", "dreaming")])
