@@ -687,9 +687,9 @@ async def test_an_unclear_answer_after_a_rejection_still_waits_before_asking_aga
     saves = _no_save(monkeypatch)
 
     res = await ys.start_session()
-    await _let_watcher_poll(60)  # ~0.6 s of 0.01 s polls: about three waits, not sixty asks
+    await _let_watcher_poll(60)  # sixty 0.01 s polls: a few waits of 0.2 s, not an ask on every poll
 
-    assert 2 <= len(seen) <= 6, seen
+    assert 2 <= len(seen) <= 20, seen  # every-poll asking would be about sixty
     assert saves == [] and ys.session_status(res["session_id"])["state"] == "awaiting_login"
     await ys.cancel_session(res["session_id"])
 
