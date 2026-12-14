@@ -13,7 +13,7 @@ from collections import Counter
 import pytest
 
 from zoe_os import confirmations as C
-from zoe_os import door, home_door, lists, lookups_door, messages_door, wire
+from zoe_os import door, home_door, lists, lookups_door, memory_door, messages_door, wire
 from zoe_os.capability import ADULT, CHILD, GUEST, Person
 from zoe_os.client import Client
 from zoe_os.kernel import Kernel
@@ -28,8 +28,9 @@ H = C.args_hash({"entity": LOCK, "act": "open"})
 #: home verbs are ``<kind>.<act>.<who>`` (``home_door``): a lock is always for adults; the lamp is set for everyone and the plug
 #: (a ``switch.*``, which the household may call any kind) for the household, so a child may use it and a guest may not
 OPEN, CLOSE, LAMP_ON, LAMP_OFF, PLUG_ON = "lock.open.adults", "lock.close.adults", "light.on.everyone", "light.off.everyone", "plug.on.household"
+LAMP_SET = "light.set.everyone"
 SET_DEVICE = "device.set.plug.household"
-ACTS = [*home_door.VERBS, *messages_door.VERBS, *lists.VERBS, *lookups_door.VERBS]
+ACTS = [*home_door.VERBS, *messages_door.VERBS, *lists.VERBS, *lookups_door.VERBS, *memory_door.VERBS]
 DENIED = {"say": "Denied. It did not run. Do not run it again or ask again; a new request needs a fresh ask."}
 
 
@@ -480,22 +481,55 @@ def test_two_concurrent_confirms_run_the_action_once(box):
 
 # ---- 9. uncertain until read -----------------------------------------------------------------------------------------------------
 def test_a_target_whose_write_may_have_landed_takes_no_write_until_its_state_is_read(box):
-    """Control run: with the ``uncertain_targets`` check dropped from ``Door.ask`` every ``uncertain_target`` here is "ok"."""
+    """Control run: with the ``uncertain_targets`` check dropped from ``Door.ask`` every ``uncertain_target`` here is "ok".
+    (A SET, not an off: a stop always works on a fenced target, ``test_a_stop_always_works_on_a_fenced_target...``.)"""
     k = box.k
     go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP)
     assert k.door.report("door", go["ask"], None, sent=1)["outcome"] == "uncertain"       # it left; nothing came back
-    assert why(k.door.ask, "door", "home", LAMP_OFF, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
+    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
     assert why(k.door.ask, "door", "home", LAMP_ON, KID, target=LAMP, started_by="routine") == door.UNCERTAIN_TARGET
     assert why(box.ask, verb=LAMP_ON, target=LAMP) == door.UNCERTAIN_TARGET            # and no question is asked about it
     assert why(k.door.ask, "door", "home", LAMP_ON, OWNER, target="light.demo_lamp_0002") == "ok"
     assert why(k.door.ask, "door", "home", LAMP_ON, "member-zzz", target=LAMP) == door.UNKNOWN_PERSON     # the table's no comes first
     assert why(box.c.read, "lister", "home", LAMP) == door.NOT_IN_MANIFEST               # a skill with no home verb lifts nothing
-    assert why(k.door.ask, "door", "home", LAMP_OFF, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
+    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
     for bad in (("lists", LAMP), ("nowhere", LAMP), ("home", "not an id"), ("home", None)):
         with pytest.raises(ValueError):
             box.c.read("door", *bad)
     assert box.c.read("door", "home", LAMP) == {"cleared": 1} and box.c.read("door", "home", LAMP) == {"cleared": 0}
-    assert why(k.door.ask, "door", "home", LAMP_OFF, OWNER, target=LAMP) == "ok"
+    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == "ok"
+
+
+def test_a_stop_always_works_on_a_fenced_target_and_every_other_home_write_waits_for_the_read(box):
+    """Every home verb, against a target whose last write ended uncertain. "Stop always works" (owner invariant): the acts of
+    production's never-held-up quiet stops (``QUIET_FREE``: off, quieter) pass on every kind but a lock or a cover (those
+    could open the house); everything else is refused until the state is read. Control run: with ``verb not in
+    spec.unfenced`` dropped from ``Door.ask`` every stop here is ``uncertain_target``."""
+    k = box.k
+    assert set(home_door.UNFENCED) == {v for v in home_door.VERBS if v.split(".")[1] in ("off", "quieter")
+                                       and not v.startswith(("lock.", "cover."))}
+    assert {"media.off.everyone", "media.quieter.adults", "light.off.household", "scene.off"} <= set(home_door.UNFENCED)
+    assert not any(home_door.opens(v) for v in home_door.UNFENCED)
+    go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP)
+    k.door.report("door", go["ask"], None, sent=1)                   # uncertain: LAMP is fenced
+    for verb in home_door.VERBS:
+        want = "ok" if verb in home_door.UNFENCED else door.UNCERTAIN_TARGET
+        assert why(k.door.ask, "door", "home", verb, OWNER, target=LAMP) == want, verb
+    assert box.db.execute("SELECT COUNT(*) FROM uncertain_targets").fetchone()[0] == 1          # a stop does not lift it
+
+
+def test_a_record_write_left_open_by_a_dead_kernel_fences_its_target_from_its_own_receipt(box):
+    """An ask made with ``started_by`` (``door_ask_by``) and no confirmation row, open when the kernel died: its target is
+    fenced at the next start. An older caller's plain ``door_ask`` is not (as before the record). Control run: with the
+    ``fence_of(...)`` argument dropped from ``Dispatcher.recover``'s ``_close_intent`` call the lamp is not fenced."""
+    k = box.k
+    k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP, started_by="member_spoken")
+    k.door.ask("door", "home", LAMP_ON, OWNER, target="light.demo_lamp_0002")
+    box.restart()
+    assert [e.payload["outcome"] for e in box.k.recovered] == ["uncertain", "uncertain"]
+    assert why(box.k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
+    assert why(box.k.door.ask, "door", "home", LAMP_SET, OWNER, target="light.demo_lamp_0002") == "ok"
+    assert why(box.k.door.ask, "door", "home", LAMP_OFF, OWNER, target=LAMP) == "ok"             # and a stop still works
 
 
 def test_only_an_uncertain_end_fences_and_only_a_fenced_areas_target(box):
@@ -532,6 +566,25 @@ def test_an_area_forget_removes_that_persons_rows_of_that_area_and_no_other(box)
     box.k.spine.forget(KID, actor=OWNER, area="home")
     assert box.states() == {look: "asked", mine: "asked"}
     assert why(box.yes, home, person=KID) == C.NO_SUCH
+
+
+ROW = "zoe_member-ova_0123456789abcdef01234567"      # an invented memory row id of OWNER's, as production mints them
+
+
+def test_a_row_keeps_only_the_target_the_door_keeps_and_a_memorys_forget_reaches_it(box):
+    """Caller text in an id-shaped target (a word) is never stored: the row keeps what the door keeps (None). A real row id is
+    kept, and production's told forget of that one memory deletes every row about it. Controls run: (a) with the
+    ``accepted_target`` line dropped from ``Confirmations.ask`` the word is stored; (b) with the ``DELETE FROM confirmations``
+    line dropped from ``Door.ask`` the row about the forgotten memory is still there."""
+    worded = box.ask(verb="memory.correct", target="asthma", area="memory", owner=OWNER, n=1)
+    real = box.ask(verb="memory.correct", target=ROW, area="memory", owner=OWNER, n=2)
+    other = box.ask(n=3)
+    targets = dict(box.db.execute("SELECT id, target FROM confirmations"))
+    assert targets[worded] is None and targets[real] == ROW
+    assert "asthma" not in json.dumps(box.db.execute("SELECT * FROM confirmations").fetchall())
+    told = box.k.door.ask("door", "memory", "memory.forget", OWNER, target=ROW, owner=OWNER)
+    box.k.door.report("door", told["ask"], "done")
+    assert box.states() == {worded: "asked", other: "asked"}
 
 
 # ---- 11. the wire ----------------------------------------------------------------------------------------------------------------

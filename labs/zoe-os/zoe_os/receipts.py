@@ -353,13 +353,16 @@ class Dispatcher:
             " VALUES (?,?,?,?,?,?,?,?)", (self.spine._clock(), skill, action, person, grant_id, accept,
                                           json.dumps(list(caused_by)), undoes)).lastrowid
 
-    def _close_intent(self, intent: int, receipt: Event, state: str | None = None) -> Event:
+    def _close_intent(self, intent: int, receipt: Event, state: str | None = None, fence: str | None = None) -> Event:
         """The receipt and the closing of its intent are one transaction. ``state``: the end, in that same transaction, of
-        the confirmation row (if any) whose action this intent was (``door.settle``)."""
+        the confirmation row (if any) whose action this intent was (``door.settle``); ``fence``: a target its uncertain end
+        fences even with no row (``Door.fence_of``)."""
         def close(seq: int) -> None:
             self.spine._db.execute("UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, intent))
             if state is not None:
                 settle(self.spine._db, intent, state, self.spine._clock)
+            if fence is not None:
+                self.spine._db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (fence, self.spine._clock()))
         return self.spine._kernel_append(receipt, close)
 
     def _accept_used(self, seq: int) -> bool:
@@ -372,9 +375,10 @@ class Dispatcher:
                 "verified": False, "outcome": "uncertain",
                 "error": "the kernel stopped between sending the write and storing the receipt"}
 
-    def recover(self) -> list[Event]:
+    def recover(self, fence_of: Callable | None = None) -> list[Event]:
         """Called once when the kernel starts. Every intent left open gets an ``uncertain``
-        receipt and an audit finding. Nothing is re-run and no driver is called."""
+        receipt and an audit finding. Nothing is re-run and no driver is called. ``fence_of(action, receipt payload)``
+        (``Door.fence_of``): the target an open door write's uncertain end fences, from its own receipt."""
         out: list[Event] = []
         with self.spine._lock:
             rows = self.spine._db.execute(
@@ -387,7 +391,8 @@ class Dispatcher:
                     payload["undoes"] = undoes
                 ev = self._close_intent(intent, Event(      # a confirmation left ``executing`` ends ``uncertain`` here too
                     Kind.ACTION_RECEIPT, KERNEL, subject=person, caused_by=causes, payload=payload),
-                    "did_not_run" if action in READ_ONLY else "uncertain")
+                    "did_not_run" if action in READ_ONLY else "uncertain",
+                    fence_of(action, self.spine._get(causes[0]).payload) if fence_of and causes and action not in READ_ONLY else None)
                 self.spine._kernel_append(Event(
                     Kind.AUDIT_FINDING, KERNEL, subject=person, caused_by=(ev.seq,),
                     visibility=Visibility.KERNEL,

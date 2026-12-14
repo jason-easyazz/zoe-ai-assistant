@@ -158,5 +158,9 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     return Decision(True) if restricted_may(verb, None if panel else actor, target, level) else Decision(False, ADULTS_ONLY)
 
 
-AREA = Area("home", VERBS, decide, target="entity", sees_target=True, fenced=True, guarded=tuple(
+#: A STOP ALWAYS WORKS, even on a target the kernel is unsure of (``Area.unfenced``): the acts of production's never-held-up
+#: quiet stops (``QUIET_FREE``: off, quieter), on every kind, except one that could open the house (``opens``: a lock or a cover).
+STOP_ACTS = frozenset(v.partition(".")[2] for v in QUIET_FREE)
+UNFENCED = tuple(v for v in VERBS if v.split(".")[1] in STOP_ACTS and not opens(v))
+AREA = Area("home", VERBS, decide, target="entity", sees_target=True, fenced=True, unfenced=UNFENCED, guarded=tuple(
     v for v in VERBS if v.partition(".")[0] in SECURE_KINDS or v.startswith(SET_DEVICE + ".")))   # nobody-started work: never these

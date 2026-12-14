@@ -87,6 +87,9 @@ class Confirmations:
         if not isinstance(args_hash, str) or not _HASH.match(args_hash) or type(ttl_s) is not int or not 0 < ttl_s <= MAX_TTL_S \
                 or started_by not in _door.STARTED_BY:
             raise ValueError("malformed confirmation")
+        spec = self.door.areas.get(area) if isinstance(area, str) else None
+        if spec is not None:            # only the shape the door keeps: never caller text (an unknown area: the door refuses)
+            target = _door.accepted_target(spec, target, owner)
         row = {"skill": skill, "area": area, "verb": verb, "person": person, "via": via, "target": target,
                "parts": json.dumps(list(parts) if isinstance(parts, (list, tuple)) else None), "owner": owner,
                "visibility": visibility, "turn": turn, "started_by": started_by}

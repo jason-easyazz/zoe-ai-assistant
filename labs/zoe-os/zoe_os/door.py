@@ -111,6 +111,8 @@ class Area:
     #: True: a target whose last write ended ``uncertain`` takes no further write until production reports it READ its state
     #: (``uncertain_targets``, ``confirmations.Confirmations.read``): the kernel does not guess what a device did.
     fenced: bool = False
+    #: the verbs a fenced target still takes: a stop always works (home control: ``home_door.UNFENCED``).
+    unfenced: tuple = ()
 
 
 def _id(value, *, optional: bool = True) -> str | None:
@@ -128,6 +130,15 @@ def _stamps(value) -> dict:
     if not isinstance(value, dict) or len(value) > MAX_STAMPS:
         raise ValueError("malformed stamps")
     return {_id(member, optional=False): erase_stamp(stamp) for member, stamp in value.items()}
+
+
+def accepted_target(spec: Area, target, owner):
+    """The target as the door keeps it: id-shaped, and dropped (None) when it is not a real id of the area
+    (``Area.target_shape``: it could be caller text). The ONE place both the door and a confirmation row take it from."""
+    target = _id(target)
+    if target is not None and spec.target_shape is not None and not spec.target_shape(target, _id(owner)):
+        return None                  # not a real id of this area: never decided on, never written
+    return target
 
 
 def settle(db, intent: int, state: str, clock) -> None:
@@ -172,13 +183,13 @@ class Door:
                 or (parts and spec.parts is None) or (target is not None and spec.target is None) \
                 or (owner is not None and not spec.owner) or (turn is not None and not spec.turn):
             raise ValueError("malformed ask")       # a field this area does not have: rejected, nothing read or written
-        target, owner, turn = _id(target), _id(owner), _id(turn)
-        if target is not None and spec.target_shape is not None and not spec.target_shape(target, owner):
-            target = None                # not a real id of this area (it could be caller text): never decided on, never written
+        target, owner, turn = accepted_target(spec, target, owner), _id(owner), _id(turn)
         parts = [_id(i, optional=False) for i in parts]
         visibility = visibility or PRIVATE
         stamps = _stamps(stamps)
         with self.spine._lock:
+            if verb in spec.forgets and target is not None:      # production forgot this one row: no question about it outlives it
+                self.spine._db.execute("DELETE FROM confirmations WHERE area = ? AND target = ?", (spec.name, target))
             people = self.enforcer.store.people
             # made before a forget of the acting person or the owner: decided, but nothing that names anyone is written
             named = [m for m in (None if via == PANEL else person, owner) if m]
@@ -201,7 +212,7 @@ class Door:
                 verdict = Decision(False, UNKNOWN_PERSON)
             if verdict.allowed and started_by in NOBODY and (question or verb in spec.guarded):
                 verdict = Decision(False, NOBODY_ASKED)      # nobody started this: it does not run and nobody is asked
-            if verdict.allowed and spec.fenced and target is not None and self.spine._db.execute(
+            if verdict.allowed and spec.fenced and target is not None and verb not in spec.unfenced and self.spine._db.execute(
                     "SELECT 1 FROM uncertain_targets WHERE target = ?", (target,)).fetchone():
                 verdict = Decision(False, UNCERTAIN_TARGET)  # its last write may or may not have landed: read it first
             if not verdict.allowed:
@@ -303,6 +314,14 @@ class Door:
 
             ev = self.spine._kernel_append(self._event(person if person in self.enforcer.store.people else None, payload, causes), close)
             return {"seq": ev.seq, "outcome": told}
+
+    def fence_of(self, action: str, receipt: dict) -> str | None:
+        """The target an ``uncertain`` end of this allowed receipt fences: a fenced area's write asked with the record's
+        ``door_ask_by`` (it carries ``started_by``). An older caller's ``door_ask`` is never fenced (as before the record)."""
+        spec = self.verbs.get(action)
+        if spec is None or not spec.fenced or action in spec.unfenced or "started_by" not in receipt:
+            return None
+        return receipt.get(spec.target)
 
     @staticmethod
     def _event(person: str | None, payload: dict, causes: tuple = ()) -> Event:

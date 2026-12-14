@@ -439,3 +439,25 @@ def test_each_kernel_decides_from_its_own_roster_when_two_are_built_in_one_proce
     finally:
         k1.close()
         k2.close()
+
+
+def test_a_role_changed_in_the_file_ends_that_members_open_confirmations_and_changing_it_back_revives_none(built):
+    """Through the daemon's own roster re-read (no hand call): a child made a guest and then a child again cannot use a yes
+    asked before the change. Negative control: the ``withdraw_pending`` loop removed from ``apply_roster`` -> the yes after
+    the change back is accepted."""
+    from zoe_os import confirmations as C
+
+    daemon, k, srv, state = built
+    plug, h = "switch.demo_plug_0001", "0" * 64
+    common = {"surface": "panel-hall", "args_hash": h, "started_by": "member_spoken", "target": plug}
+    with k.spine._lock:
+        kid = k.confirmations.ask("brain", "home", "plug.on.household", KID, utterance="u1", question="q1", turn="t1", **common)
+        mine = k.confirmations.ask("brain", "home", "plug.on.household", OWNER, utterance="u2", question="q2", turn="t2", **common)
+    for role in ("guest", "child"):
+        write(state, [{"id": OWNER, "role": "adult"}, {"id": KID, "role": role, "guardians": [OWNER]}])
+        with k.spine._lock:
+            srv.sync_roster()
+    with pytest.raises(Refused) as exc:
+        k.confirmations.answer("brain", "yes", "a1", KID, surface="panel-hall", question="q1", confirmation=kid["confirmation"])
+    assert str(exc.value) == C.ACCESS_CHANGED
+    assert k.confirmations.state("brain", mine["confirmation"])["state"] == "asked"       # an unchanged member's question stands

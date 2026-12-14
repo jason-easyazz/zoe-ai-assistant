@@ -60,12 +60,12 @@ class Kernel:
         self.grants._ids = itertools.count(1 + self.spine._db.execute(
             "SELECT COUNT(*) FROM events WHERE kind = 'grant_change'").fetchone()[0])
         self.actions = Dispatcher(self.spine, self.enforcer)
-        self.recovered = self.actions.recover()     # intents a dead kernel left open: uncertain
         # the one door: decides and records a change to something production holds (a list, a reminder); holds none of it
         self.door = Door(self.spine, self.enforcer, (lists.AREA, remind_door.AREA, alarm_door.ALARMS, alarm_door.TIMERS,
                                                      calendar_door.AREA, notes_door.NOTES, notes_door.JOURNAL,
                                                      people_door.AREA, music_door.AREA, home_door.AREA, memory_door.AREA, lookups_door.AREA,
                                                      messages_door.AREA, routines_door.AREA))
+        self.recovered = self.actions.recover(self.door.fence_of)     # intents a dead kernel left open: uncertain (fenced)
         self.spine._area_records = self.door.records         # what an AREA forget erases (``spine.forget(area=...)``)
         self.spine._door_verbs = frozenset(self.door.verbs)  # ... and what a door record is (``Spine._beyond_doors``)
         self.lists = lists.ListDoor(self.door)
