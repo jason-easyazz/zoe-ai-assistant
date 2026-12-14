@@ -407,6 +407,64 @@ async def test_w2_the_session_title_the_save_set_is_redacted_too(ledger_env, cha
 
 
 @pytest.mark.asyncio
+async def test_w2_a_guest_sessions_title_made_from_these_words_is_redacted_but_no_other(ledger_env, chat_db, saver):
+    """Review of #2937 (round 4): a member's turn in a guest-owned kiosk session can title that session from its words; the forget's
+    scan reaches titles by session owner only, so the save's check redacts it - only when the title is the one made from these
+    words."""
+    from chat_session_title import derive_session_title
+    await mf.add(USER, NAME, actor=USER)
+    said = "lunch with Marisol tomorrow"
+    await chat_db.execute("INSERT INTO chat_sessions (id, user_id, title) VALUES ('k1', 'guest', ?), ('k2', 'guest', 'Marisol visit')",
+                          (derive_session_title(said),))
+    await chat_db.commit()
+    assert await saver("k1", "user", said, user_id=USER, message_id="m8")
+    assert await saver("k2", "user", said, user_id=USER, message_id="m9")
+    titles = {r[0]: r[1] for r in await (await chat_db.execute("SELECT id, title FROM chat_sessions")).fetchall()}
+    assert "Marisol" not in titles["k1"] and "[forgotten]" in titles["k1"]
+    assert titles["k2"] == "Marisol visit"                                # not made from these words: left to its owner's forget
+
+
+@pytest.mark.asyncio
+async def test_w2_the_scan_redacts_metadata_on_a_row_with_no_content_and_never_writes_stale_metadata(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (round 4): the scan's compare-and-set covers content AND metadata (NULL-safe; production content is NOT NULL,
+    so the row with nothing but metadata is an empty one here)."""
+    await chat_db.execute("INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at) VALUES "
+                          "('m8', 's1', 'assistant', '', '{\"note\": \"about Marisol\"}', datetime('now')), "
+                          "('m9', 's1', 'assistant', 'same words', '{\"note\": \"Marisol and Dmitri\"}', datetime('now'))")
+    await chat_db.commit()
+    await forget_redact.redact_transcripts(USER, NAME, db=chat_db)
+    got = await _chat(chat_db)
+    assert "Marisol" not in got["m8"][4] and "[forgotten]" in got["m8"][4]
+    # a second forget's scan read m9's metadata before the first one wrote: its stale write must not restore the first name
+    real, hit = chat_db.execute, []
+
+    async def racing(sql, *a, **k):
+        if sql.startswith("UPDATE chat_messages SET content = ?, metadata = ?") and not hit:
+            hit.append(1)
+            await real("UPDATE chat_messages SET metadata = '{\"note\": \"[forgotten] and Dmitri again\"}' WHERE id = 'm9'")
+        return await real(sql, *a, **k)
+    await chat_db.execute("UPDATE chat_messages SET metadata = '{\"note\": \"Marisol and Dmitri again\"}' WHERE id = 'm9'")
+    monkeypatch.setattr(chat_db, "execute", racing)
+    await forget_redact.redact_transcripts(USER, "Dmitri", db=chat_db)
+    assert hit and (await _chat(chat_db))["m9"][4] == '{"note": "[forgotten] and [forgotten] again"}'
+
+
+@pytest.mark.asyncio
+async def test_w2_the_scans_title_write_retries_when_the_title_changed_under_it(ledger_env, chat_db, monkeypatch):
+    real, hit = chat_db.execute, []
+
+    async def racing(sql, *a, **k):
+        if sql.startswith("UPDATE chat_sessions SET title = ?") and not hit:
+            hit.append(1)
+            await real("UPDATE chat_sessions SET title = 'Lunch with Marisol and Sam' WHERE id = 's1'")
+        return await real(sql, *a, **k)
+    monkeypatch.setattr(chat_db, "execute", racing)
+    await forget_redact.redact_transcripts(USER, NAME, db=chat_db)
+    titles = {r[0]: r[1] for r in await (await chat_db.execute("SELECT id, title FROM chat_sessions")).fetchall()}
+    assert hit and titles["s1"] == "Lunch with [forgotten] and Sam"
+
+
+@pytest.mark.asyncio
 async def test_w2_the_after_save_check_never_loses_the_turn_and_is_a_no_op_with_nothing_forgotten(ledger_env, chat_db, saver, monkeypatch):
     assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
     assert (await _chat(chat_db))["m8"][3] == "Marisol rang"                             # nothing forgotten: untouched

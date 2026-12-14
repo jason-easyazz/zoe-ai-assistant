@@ -1420,7 +1420,7 @@ async def _save_chat_message(
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
-        await _redact_if_forgotten(row_id, meta.get("user_id"), session_id)   # AFTER the commit, with the connection given back
+        await _redact_if_forgotten(row_id, meta.get("user_id"), session_id, clean_content)   # AFTER the commit, with the connection given back
         return True
     except Exception as _sme:
         # Warning, not debug: a dropped save means the reply the user saw is
@@ -1432,7 +1432,7 @@ async def _save_chat_message(
         return False
 
 
-async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) -> None:
+async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str, said: str = "") -> None:
     """A row committed WHILE a forget ran can miss that forget's transcript redaction (``forget_redact.on_forget`` scans the rows
     committed by then; a voice turn's user row is written in the background, so "forget about Sam" can land between the turn's
     arrival and its insert). Checked AFTER the commit against the ledger, which the forget writes BEFORE it scans: either the scan
@@ -1458,6 +1458,7 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) 
         if not wanted:
             return
         from db_pool import get_db_ctx
+        from user_filters import is_unidentified as _unidentified_owner
         spans = title_spans = 0
         async with get_db_ctx() as db:
             for _ in range(3):
@@ -1479,10 +1480,15 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) 
                 await db.commit()
                 spans = spans or n
             for _ in range(3):
-                rows = await db.execute_fetchall("SELECT title FROM chat_sessions WHERE id = ? AND user_id = ?", (session_id, owner))
+                rows = await db.execute_fetchall("SELECT title, user_id FROM chat_sessions WHERE id = ?", (session_id,))
                 if not rows:
                     break
-                title = str(rows[0][0] or "")
+                title, sess_owner = str(rows[0][0] or ""), rows[0][1]
+                # the owner's own session; or a guest-owned (kiosk) session whose title was made from these very words - the
+                # forget's scan only reaches titles by session owner, so nothing else would ever redact that one. Never another
+                # MEMBER's session, whatever its title says.
+                if sess_owner != owner and not (_unidentified_owner(sess_owner) and title == derive_session_title(said)):
+                    break
                 found, _near = _mf.spans_in(owner, title, wanted, near=False)
                 if not found:
                     break

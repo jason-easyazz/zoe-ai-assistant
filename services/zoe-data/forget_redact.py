@@ -105,7 +105,8 @@ async def redact_transcripts(user_id: str, name: str, *, db=None) -> "tuple[int,
                     break
                 # compare-and-set on the text read: a save's own after-commit redaction (routers.chat._redact_if_forgotten) may have
                 # rewritten the row since this page was read, and writing the stale text back would un-redact what it took out
-                await db.execute("UPDATE chat_messages SET content = ?, metadata = ? WHERE id = ? AND content = ?", (c2, m2, rid, content))
+                await db.execute("UPDATE chat_messages SET content = ?, metadata = ? WHERE id = ? AND COALESCE(content, '') = ? "
+                                 "AND COALESCE(metadata, '') = ?", (c2, m2, rid, str(content or ""), str(meta or "")))
                 changed = changed or (n1 + n2)
                 now = [tuple(r) for r in await (await db.execute("SELECT content, metadata FROM chat_messages WHERE id = ?", (rid,))).fetchall()]
                 if not now:
@@ -118,11 +119,20 @@ async def redact_transcripts(user_id: str, name: str, *, db=None) -> "tuple[int,
             break
         after = str(page[-1][0])
     for sid, title in await _titles(db, user_id, needle):
-        t2, n = rx.subn(MARKER, str(title or ""))
-        if n:
-            await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (t2, sid, title))   # compare-and-set, as above
+        changed = 0
+        for _try in range(3):
+            t2, n = rx.subn(MARKER, str(title or ""))
+            if not n:
+                break
+            await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND COALESCE(title, '') = ?", (t2, sid, str(title or "")))   # compare-and-set, as above
+            changed = changed or n
+            now = [tuple(r) for r in await (await db.execute("SELECT title FROM chat_sessions WHERE id = ?", (sid,))).fetchall()]
+            if not now:
+                break
+            title = now[0][0]
+        if changed:
             rows += 1
-            spans += n
+            spans += changed
     commit = getattr(db, "commit", None)
     if callable(commit):
         await commit()
