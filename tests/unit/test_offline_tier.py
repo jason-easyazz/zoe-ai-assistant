@@ -3,7 +3,7 @@
 ``tools/ci/offline_tier.json`` selects the tests a Zoe box runs with no network; ``tools/ci/offline_guard.py``
 refuses a non-loopback socket; ``tools/ci/offline_tier.py`` lists, verifies and measures. This file pins:
 
-* the manifest is sound (its files exist, are ``ci_safe`` and sit in their lane, and it states a budget);
+* the manifest is sound (its files exist, USE the ``ci_safe`` marker and sit in their lane, and it states a budget);
 * the guard can say red: synthetic tests that connect or resolve off-box FAIL even when they swallow the
   error, loopback and AF_UNIX stay usable, and ``verify`` exits 1 naming the test; a write under ``HOME`` or a
   started program outside the base set fails ``verify`` too;
@@ -161,7 +161,39 @@ def test_committed_manifest_is_sound():
         p = REPO / f
         assert p.is_file(), f"{f}: selected file is gone - re-run `tools/ci/offline_tier.py select`"
         assert f.startswith(tier.LANES[lane]["root"] + "/"), f"{f} is not in lane {lane}"
-        assert "ci_safe" in p.read_text(encoding="utf-8"), f"{f} lost its ci_safe marker"
+        assert tier.has_ci_safe_marker(p), f"{f} lost its ci_safe marker"
     assert guard.tier_files() == frozenset(f for _, f in files)      # the lanes arm the guard for exactly these
     assert man["modules"]["covered"] + len(man["uncovered"]) == man["modules"]["total"]
     assert sum(len(v["covers"]) for fs in man["lanes"].values() for v in fs.values()) == man["modules"]["covered"]
+
+
+def _collected_ci_safe(root: Path) -> set[str]:
+    """What pytest itself selects under ``-m ci_safe`` in ``root``: the ground truth the marker helper must match."""
+    import subprocess
+    import sys
+    r = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", "ci_safe", "-p", "no:cacheprovider",
+                        "-c", str(root / "pytest.ini"), "--rootdir", str(root), str(root)],
+                       capture_output=True, text=True, cwd=root, timeout=120)
+    assert r.returncode in (0, 5), r.stdout + r.stderr
+    return {line.split("::")[0] for line in r.stdout.splitlines() if "::" in line}
+
+
+def test_marker_detection_matches_what_pytest_collects(tmp_path):
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers =\n    ci_safe: x\n", encoding="utf-8")
+    files = {
+        "test_module_mark.py": "import pytest\npytestmark = pytest.mark.ci_safe\ndef test_a(): pass\n",
+        "test_decorated.py": "import pytest\n@pytest.mark.ci_safe\ndef test_a(): pass\ndef test_b(): pass\n",
+        # The control: the word is present, the marker is not. A text scan counts these; pytest does not.
+        "test_comment_only.py": "# ci_safe: we plan to mark this later\ndef test_a(): pass\n",
+        "test_string_only.py": 'NOTE = "pytest.mark.ci_safe"\ndef test_a(): assert NOTE\n',
+        "test_docstring_only.py": '"""Not ci_safe yet."""\ndef test_a(): pass\n',
+    }
+    for name, body in files.items():
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    collected = _collected_ci_safe(tmp_path)
+    assert collected == {"test_module_mark.py", "test_decorated.py"}, collected      # pytest's own answer
+    by_helper = {n for n in files if tier.has_ci_safe_marker(tmp_path / n)}
+    assert by_helper == collected                                                   # comment / string / docstring: not counted
+    assert all("ci_safe" in b for b in files.values())                              # ...though a text scan would count all five
+    (tmp_path / "test_broken.py").write_text("def (:\n", encoding="utf-8")
+    assert not tier.has_ci_safe_marker(tmp_path / "test_broken.py")

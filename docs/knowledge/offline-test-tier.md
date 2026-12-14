@@ -69,7 +69,7 @@ env knob (product code), so a harness in a child process is covered too.
 
 ### Not offline findings, recorded so nobody re-derives them
 
-- 24 files carry the text `ci_safe` but select no test (deselected or skipped at module level) and 2 more skip
+- 24 files use the `ci_safe` marker but select no test (deselected or skipped at module level) and 2 more skip
   every test: under the slim list their packages or model files are absent. They neither ran nor reached out.
 - `test_restore_drill.py` (2 tests) and `test_rotate_service_logs.py` (1) fail in this container online too; the
   container runs as root and at least the second relies on a permission failure. Unverified elsewhere.
@@ -88,20 +88,33 @@ modules that have no function or class at all.
 
 | | |
 |---|---|
-| files | 117 of 1,146 (114 zoe-data lane, 3 `tests/unit`) |
-| tests | 2,740 passed, 10 skipped |
+| files | 115 of 1,146 (112 zoe-data lane, 3 `tests/unit`) |
+| tests | 2,725 passed, 10 skipped |
 | `verify`, two lane processes, empty netns | 101 s (97.5 + 3.8), peak RSS 271 MB |
 | plain pytest, both lanes in ONE process | 70 s; also under a 2,048 MB address-space cap |
 | stated budget | **600 s, 1,024 MB peak RSS** (about 6x the x86 time; the ARM time is unmeasured) |
-| coverage | 489 of 499 `services/zoe-data` modules (tests and alembic excluded) |
+| coverage | 466 of 481 `services/zoe-data` modules (tests and alembic excluded) |
 
 The coverage map is the manifest itself: each file's `covers` lists the modules it is the designated cover for,
-and `uncovered` gives the reason for each of the 10 modules left: `palace_embed.py` (its only test skips under
+and `uncovered` gives the reason for each of the 15 modules left: five whose covering file left main (`zoe_memory_admission.py`, `zoe_memory_contract.py`, `zoe_memory_layers.py`, `zoe_memory_router.py`, `zoe_observation_trace.py`), `palace_embed.py` (its only test skips under
 the slim list) and nine that no `ci_safe` test executes at all (`database.py`, `intent_classifier_llm.py`,
 `ui_orchestrator.py`, `voice_turn.py`, `routers/capability_matrix.py`, `routers/change_notices.py`,
 `routers/voice_settings.py`, `proactive/adapters/__init__.py`, `proactive/triggers/people_health.py`).
 Covered means "executed at least once", not "well tested": the tier is a smoke floor, the full `ci_safe` lanes
 stay the real check wherever they can run.
+
+### Refresh of 2026-12-14 (pruned, not re-measured)
+
+Two selected files (`test_capability_profile_edit_outcome_workflow.py`, `test_zoe_capability_profile_promotion_handoff.py`)
+were deleted from main, so `verify` reported them missing. The manifest was pruned of them (117 -> 115 files, 2,740 ->
+2,725 tests, 489/499 -> 466/481 modules) rather than re-measured; `measured_s`, the budget and the rest are the
+2026-11-14 numbers. The 481 is the module set that measurement saw and that still exists: main now has 535, and the
+54 added since are unclassified until the next `measure` + `select`. Only a full measurement can add files.
+
+Marker detection: `ci_safe_files` and the soundness test decide membership by parsing for a `...ci_safe` attribute
+(`has_ci_safe_marker`), not by grepping the word, so a comment, string or docstring does not count. It is still not
+a collection (a module-level skip still counts as marked); `measure` runs pytest per file and the tier keeps only
+files that ran tests. `test_offline_tier.py` checks the helper against pytest's own `-m ci_safe` collection.
 
 ## 3. Using it
 
@@ -150,7 +163,7 @@ A stale manifest only makes the tier thinner or slower; a deleted tier file fail
 ```
 
 `--offline-tier` collects only the manifest's files and guards every one of them; both lanes run in one process
-(measured: 2,740 passed in 70 s, inside an empty network namespace, with a throwaway `HOME` and
+(measured before the 2026-12-14 prune: 2,740 passed in 70 s, inside an empty network namespace, with a throwaway `HOME` and
 `prlimit --as` 2,048 MB, the lab's sandbox ceiling). The same argv is a fast `detect_cmd`. The exit code is
 pytest's. Run from the worktree root (`python -m pytest` puts it on `sys.path`; no `PYTHONPATH` needed).
 

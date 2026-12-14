@@ -117,12 +117,25 @@ def run_pytest(lane: str, targets: list[str], mode: str, prefix: list[str], time
         return out
 
 
+def has_ci_safe_marker(path: Path) -> bool:
+    """True when the file USES the marker: a ``...ci_safe`` attribute (``pytest.mark.ci_safe``, as ``pytestmark``, a
+    decorator or ``pytest.param(marks=...)``). Parsed, not grepped: the word in a comment or a string does not count.
+    Not a collection: a file whose module-level skip or ``-k``/``-m`` deselection leaves no test still counts here;
+    ``measure`` runs pytest per file and the tier only takes files that actually ran tests.
+    """
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (SyntaxError, ValueError):
+        return False
+    return any(isinstance(n, ast.Attribute) and n.attr == "ci_safe" for n in ast.walk(tree))
+
+
 def ci_safe_files(lane: str) -> list[str]:
-    """Test files of a lane that carry the marker (a text scan; pytest then deselects per test)."""
+    """Test files of a lane that use the marker (see ``has_ci_safe_marker``; pytest then deselects per test)."""
     root = REPO / LANES[lane]["root"]
     skip = root / "samantha_live"
     return sorted(str(p.relative_to(REPO)) for p in root.rglob("test_*.py")
-                  if skip not in p.parents and "ci_safe" in p.read_text(encoding="utf-8", errors="replace"))
+                  if skip not in p.parents and has_ci_safe_marker(p))
 
 
 # --- measure --------------------------------------------------------------------------------------------

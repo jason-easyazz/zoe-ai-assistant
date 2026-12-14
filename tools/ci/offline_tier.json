@@ -14,10 +14,15 @@
   "routers/change_notices.py": "no ci_safe test executes it",
   "routers/voice_settings.py": "no ci_safe test executes it",
   "ui_orchestrator.py": "no ci_safe test executes it",
-  "voice_turn.py": "no ci_safe test executes it"
+  "voice_turn.py": "no ci_safe test executes it",
+  "zoe_memory_admission.py": "no offline test selected (its covering file was removed from main; not re-measured)",
+  "zoe_memory_contract.py": "no offline test selected (its covering file was removed from main; not re-measured)",
+  "zoe_memory_layers.py": "no offline test selected (its covering file was removed from main; not re-measured)",
+  "zoe_memory_router.py": "no offline test selected (its covering file was removed from main; not re-measured)",
+  "zoe_observation_trace.py": "no offline test selected (its covering file was removed from main; not re-measured)"
  },
  "measured_on": {"machine": "x86_64", "python": "3.12.3", "cpus": 4, "commit": "f340bdb"},
- "modules": {"total": 499, "covered": 489},
+ "modules": {"total": 481, "covered": 466},
  "lanes": {
   "zoe-data": {
    "services/zoe-data/tests/test_alarms.py": {"s": 5.1, "rss_mb": 129, "tests": 192, "covers": ["alarm_music.py", "routers/alarms.py"]},
@@ -31,7 +36,6 @@
    "services/zoe-data/tests/test_calendar_note_direct_execution.py": {"s": 1.56, "rss_mb": 98, "tests": 17, "covers": ["routers/journal.py", "routers/notes.py", "routers/people.py"]},
    "services/zoe-data/tests/test_capabilities_honest.py": {"s": 0.34, "rss_mb": 42, "tests": 7, "covers": ["agent_safety.py", "agent_sync.py", "research_evidence.py"]},
    "services/zoe-data/tests/test_capability_gap.py": {"s": 0.45, "rss_mb": 45, "tests": 47, "covers": ["capability_gap.py"]},
-   "services/zoe-data/tests/test_capability_profile_edit_outcome_workflow.py": {"s": 0.45, "rss_mb": 47, "tests": 11, "covers": ["zoe_capability_profile_edit_outcome.py", "zoe_capability_profile_pr_edit_gate.py", "zoe_capability_profile_ticket_gate.py", "zoe_capability_profile_ticket_writer.py"]},
    "services/zoe-data/tests/test_chat_stream_lifecycle.py": {"s": 1.34, "rss_mb": 102, "tests": 9, "covers": ["anticipation.py", "chat_session_title.py", "chat_stream_protocol.py", "expert_dispatch.py", "routers/chat.py", "turn_forget.py", "untrusted_content.py", "user_portrait.py", "zoe_ui_components.py"]},
    "services/zoe-data/tests/test_contact_backfill_llm.py": {"s": 0.56, "rss_mb": 52, "tests": 6, "covers": ["contact_backfill.py", "own_name.py", "pending_suggestions.py", "people_graph.py", "person_extractor.py"]},
    "services/zoe-data/tests/test_conversation_notes.py": {"s": 8.01, "rss_mb": 144, "tests": 79, "covers": ["conversation_notes_backfill.py"]},
@@ -132,7 +136,6 @@
    "services/zoe-data/tests/test_voice_vad_context.py": {"s": 0.49, "rss_mb": 60, "tests": 7, "covers": ["voice_vad.py"]},
    "services/zoe-data/tests/test_warmth_probes.py": {"s": 0.73, "rss_mb": 44, "tests": 17, "covers": ["emotional_turn_guard.py", "household_locale.py", "mirror_guard.py", "narration_filter.py", "warmth_probes.py"]},
    "services/zoe-data/tests/test_web_search_provider.py": {"s": 0.4, "rss_mb": 45, "tests": 20, "covers": ["web_search_provider.py"]},
-   "services/zoe-data/tests/test_zoe_capability_profile_promotion_handoff.py": {"s": 0.41, "rss_mb": 47, "tests": 4, "covers": ["hindsight_memory.py", "hindsight_retain_candidates.py", "hindsight_retain_executor.py", "zoe_capability_profile.py", "zoe_capability_profile_multica_handoff.py", "zoe_capability_profile_patch_writer.py", "zoe_capability_profile_promotion.py", "zoe_capability_profile_promotion_handoff.py", "zoe_capability_trust_review.py", "zoe_capability_trust_update.py", "zoe_capability_utils.py", "zoe_evolution_outcome_admission.py", "zoe_evolution_outcome_memory.py", "zoe_evolution_outcome_retain.py", "zoe_memory_admission.py", "zoe_memory_contract.py", "zoe_memory_layers.py", "zoe_memory_router.py", "zoe_observation_trace.py"]},
    "services/zoe-data/tests/test_zoe_memory_prompt_packet_measure.py": {"s": 0.52, "rss_mb": 45, "tests": 8, "covers": ["date_locale.py", "forget_match.py", "live_store_guard.py", "memory_authority.py", "memory_forgotten.py", "memory_service.py", "memory_temporal.py", "mempalace_baseline.py", "own_words.py", "zoe_memory_prompt_packet_measure.py", "zoe_memory_router_runtime.py"]}
   },
   "unit": {
