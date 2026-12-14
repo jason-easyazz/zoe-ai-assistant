@@ -19,6 +19,8 @@ Routes:
   GET  /api/ha/entities       — list entities for a domain / area
   GET  /api/ha/state/{entity} — get current state of a single entity
 """
+import home_control
+import kernel_door
 import logging
 import os
 import re
@@ -28,6 +30,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+import home_opening
 import panel_principal
 from auth import get_current_user
 from log_throttle import log_throttled, log_upstream_failure
@@ -66,6 +69,7 @@ _ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 async def _require_caller(request: Request, user: dict = Depends(get_current_user)) -> dict:
     """A signed-in member or the panel (``panel_principal.may_control_home``); anyone else gets 403."""
     if await panel_principal.may_control_home(request, user):
+        panel_principal._note_actor(user)
         return user
     log_throttled(
         logger, logging.WARNING, f"ha-refused:{request.method}",
@@ -85,10 +89,10 @@ async def _bridge_get(path: str) -> dict:
 
 
 async def _bridge_post(path: str, body: dict) -> dict:
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        r = await client.post(f"{_HA_BRIDGE}{path}", json=body)
-        r.raise_for_status()
-        return r.json()
+    # ``send`` asks the adults-only check for the caller of this request (``home_opening.note_turn`` in the route below)
+    r = await home_control.send(_HA_BRIDGE, path, body, timeout=_TIMEOUT, via="panel_route")
+    r.raise_for_status()
+    return r.json()
 
 
 # ── routes ────────────────────────────────────────────────────────────────────
@@ -133,7 +137,7 @@ async def get_entity_state(entity_id: str, caller: dict = Depends(_require_calle
 
 
 @router.post("/control")
-async def ha_control(payload: HAControlPayload, caller: dict = Depends(_require_caller)):
+async def ha_control(payload: HAControlPayload, caller: dict = Depends(_require_caller), request: Request = None):
     """
     Call a HA service directly from the touch panel.
 
@@ -162,11 +166,22 @@ async def ha_control(payload: HAControlPayload, caller: dict = Depends(_require_
     if not service:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
 
+    # Unlocking or opening needs an adult member or a verified voice session (home_opening.py): the one sender
+    # (``home_control.send``) asks, for THIS caller on THIS request (noted here), and sends nothing otherwise. On whatever ZOE_OS_HOME says:
+    # the Zoe OS kernel's home door is asked only after that has passed, and both must agree.
+    # Known and left as is: on main the bridge has no mapping for lock, unlock, open, close or arm / disarm, so today those
+    # reach Home Assistant for NOBODY (400 from the bridge, a 502 here). This decides who MAY ask; the mapping comes in a later
+    # PR.
+    home_opening.note_turn(caller, request)
     try:
         body = {"entity_id": entity_id, "action": service, "data": params}
-        result = await _bridge_post("/devices/control", body)
+        result = await _bridge_post(home_control.DEVICE, body)
         logger.info("ha/control entity=%s service=%s caller=%s", entity_id, service, caller.get("user_id"))
         return {"ok": True, "entity_id": entity_id, "service": service, "result": result}
+    except home_opening.Refused:     # adults only: nothing was sent
+        raise HTTPException(status_code=403, detail=home_opening.REFUSAL)
+    except kernel_door.Refused:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): the one app handler answers 403
+        raise
     except httpx.ConnectError:
         raise HTTPException(status_code=503, detail="HA bridge offline")
     except httpx.HTTPStatusError as exc:

@@ -20,9 +20,53 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# A6 step 2: the tiers import their modules lazily, and after start-up 27 of them (~430 ms on the Orin) were still cold, so the
+# first turns paid those imports ON the event loop. warm() imports them all once, off the loop (main.lifespan schedules it in a
+# thread; the first resolve() before it finishes runs it in a thread too). The module list is read from this file, so it never drifts.
+_WARM = False
+_WARM_LOCK = threading.Lock()
+
+
+def _lazy_modules() -> list[str]:
+    import ast
+
+    with open(__file__, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    names: list[str] = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Import):
+                    names += [a.name for a in n.names]
+                elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                    names.append(n.module)
+    return list(dict.fromkeys(names))
+
+
+def warm() -> int:
+    """Import every module the tiers import lazily (blocking: call it in a thread). Idempotent; never raises; returns the count."""
+    global _WARM
+    import importlib
+
+    with _WARM_LOCK:
+        if _WARM:
+            return 0
+        n = 0
+        try:
+            for name in _lazy_modules():
+                try:
+                    importlib.import_module(name)
+                    n += 1
+                except Exception:  # noqa: BLE001 - a tier that cannot import fails on its own path, as before
+                    pass
+        finally:
+            _WARM = True
+        return n
 
 # Read intents whose `execute_intent` returns a finished spoken/printed string and
 # are idempotent (safe to short-circuit at Tier-0). Writes / forms / panel /
@@ -63,7 +107,8 @@ CHANNEL_PROFILES: dict[str, dict[str, Any]] = {
     # answered from the ACCOUNT (identity_facts), never recalled from memory. Voice/
     # livekit are deliberately NOT listed: their scope gate runs after resolve() and
     # personal facts must not bypass it (same reason as _VOICE_TIER0_DEFER_INTENTS).
-    "chat":     {"run_tier0": True,  "allow_writes": False, "identity_tier": True},
+    # calendar_reask: "No, Friday" right after a typed calendar answer re-reads the calendar for Friday (see _calendar_reask_tier).
+    "chat":     {"run_tier0": True,  "allow_writes": False, "identity_tier": True, "calendar_reask": True},
     "voice":    {"run_tier0": True,  "allow_writes": True,
                  "defer_domains": frozenset({"people", "memory"}),
                  "tier0_defer_intents": _VOICE_TIER0_DEFER_INTENTS},
@@ -114,6 +159,7 @@ _INTENT_ROUTER_DOMAINS: dict[str, frozenset[str]] = {
     "memory_remember": frozenset({"memory", "people"}),
     "note_create": frozenset({"notes", "memory", "journal"}),
     "note_search": frozenset({"notes", "memory"}),
+    "note_list": frozenset({"notes"}),
     "journal_create": frozenset({"journal", "notes"}),
     "music_play": frozenset({"music"}), "music_control": frozenset({"music"}),
     "music_favorite": frozenset({"music"}),
@@ -151,6 +197,8 @@ _INTENT_UNGATED: dict[str, str] = {
     "pending_offer_accept": "reply to a pending offer (context follow-up)",
     "pending_offer_dismiss": "reply to a pending offer (context follow-up)",
     "people_same_person_reply": "reply to a same-person question (context follow-up)",
+    "reminder_cancel": ("\"cancel that\" about the reminder this conversation just made (context follow-up), or an explicit "
+                        "\"cancel my reminder to <thing>\" (whole-utterance shape)"),
     # operator / system / engineering commands: explicit command syntax, no router class
     "status_check": "system command",
     "extend_capability": "system command",
@@ -336,12 +384,14 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
         return True
 
 
-async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozenset()):
+async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozenset(),
+                 remember_session: Optional[str] = None):
     """Deterministic regex read shortcut. Returns a `DispatchResult` or `None`.
 
     `defer_intents` lists intent names this caller must NOT short-circuit at
     Tier-0 (e.g. voice defers user-scoped reads so its downstream scope gate stays
     authoritative); those fall through to the brain lane.
+    `remember_session` (a ``calendar_reask`` channel only): a calendar read answered here is remembered for that session.
     """
     try:
         from intent_router import detect_intent, execute_intent
@@ -360,10 +410,13 @@ async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozen
         # The head is the authority over a keyword claim (INTENT_GATE).
         if not intent_gate(intent.name, text, lane="tier0"):
             return None
+        gen0 = _erase_gen(user_id) if (remember_session and intent.name == "calendar_show") else None     # BEFORE the read
         reply = await execute_intent(intent, user_id)
         reply = (reply or "").strip()
         if not reply:
             return None
+        if remember_session and intent.name == "calendar_show":
+            _remember_calendar_read(user_id, remember_session, intent, gen0)
         import expert_dispatch as _xd
 
         return _xd.DispatchResult(
@@ -375,6 +428,164 @@ async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozen
     except Exception as exc:  # never let the shortcut break a turn
         logger.warning("fast_tiers tier0 failed (non-fatal): %s", exc)
         return None
+
+
+# "No, Friday" right after a TYPED calendar answer: the voice lane's calendar re-ask (#2813, skybridge_service) on the typed lane.
+# Typed chat answers "What's on Thursday?" from the Tier-0 read above, so the panel's Skybridge context never holds the memo, and
+# the bare "No, Friday" that follows was claimed by the hold-the-fact tier as a dispute of a stored fact ("I've got Thursday noted,
+# and that's what you told me."). A channel whose profile says ``calendar_reask`` keeps the SAME memo, in the same shape
+# (``skybridge_service._remember_calendar_read``), per member AND session; the next turn only - ``_take_calendar_read`` pops it at
+# every turn's start - is checked by the same rule (``skybridge_service._calendar_reask_intent``: the lexicon's re-ask words, the
+# ``ZOE_CALENDAR_FOLLOWUP_TTL_S`` window) and, when it is a re-ask, gets the same Tier-0 read for the day named. A READ: nothing is
+# written and nothing of the turn is mined (routers/chat.py hands ``calendar_reask=True`` to the persistence task when it schedules it). No memo, or not a re-ask: the turn goes on untouched.
+# Privacy (review on #2840): the memo names a member, a session and a date range. It is kept member -> session -> entry so the
+# forget hook that already clears the other per-turn caches drops a member's whole map (``forget_redact.clear_turn_caches``,
+# listed in ``forget_reach``); EVERY expired entry is swept on each write and each read, so none outlives the window by more than
+# one access; and each entry carries the member's erase generation taken BEFORE its calendar read began (``user_erase_gate``):
+# an erase that ran while the read was in flight means the memo is not installed, and a memo from before an erase is never used.
+_CALENDAR_READS: dict[str, dict[str, dict]] = {}
+_REASK_MEMO_CAP = 512
+
+
+def _memo_ttl_s() -> float:
+    """The re-ask window (``ZOE_CALENDAR_FOLLOWUP_TTL_S``, the registered flag #2813's recogniser uses), in seconds."""
+    try:
+        from typed_env import flag
+        return max(0.0, float(flag("ZOE_CALENDAR_FOLLOWUP_TTL_S")))
+    except Exception:  # noqa: BLE001
+        return 90.0
+
+
+#: member -> how many times this module was told to forget them (``forget_member``). EVERY forget path reaches it - the whole-member
+#: erase and the entity forget alike, whatever ZOE_FORGET_REDACT says - which the erase gate's own generation does not (an entity
+#: forget does not advance it). A memo is installed and used only if neither counter moved since BEFORE its read began.
+_FORGETS: dict[str, int] = {}
+
+
+def forget_member(user_id: str) -> int:
+    """Forget hook (``forget_redact``): drop this member's calendar-read memos and mark that a forget ran, so a calendar read
+    that was in flight cannot put a memo back. Returns how many entries went. Never raises."""
+    try:
+        uid = str(user_id or "")
+        _FORGETS[uid] = _FORGETS.get(uid, 0) + 1
+        return len(_CALENDAR_READS.pop(uid, None) or {})
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _erase_gen(user_id: str) -> tuple:
+    """The member's forget state now, (erase generation, this module's forget count): taken before a calendar read starts,
+    checked when its memo is installed and when it is used."""
+    uid = str(user_id or "")
+    try:
+        import user_erase_gate
+        return (int(user_erase_gate.generation(uid)), _FORGETS.get(uid, 0))
+    except Exception:  # noqa: BLE001
+        return (-1, -1)
+
+
+def _erased_since(user_id: str, gen0) -> bool:
+    try:
+        import user_erase_gate
+        uid = str(user_id or "")
+        if not isinstance(gen0, tuple) or len(gen0) != 2 or gen0[0] < 0:
+            return True
+        return (user_erase_gate.generation(uid), _FORGETS.get(uid, 0)) != gen0 or user_erase_gate.in_progress(uid)
+    except Exception:  # noqa: BLE001 - unknown is treated as erased: no memo
+        return True
+
+
+def _sweep_calendar_reads(now: Optional[float] = None) -> None:
+    """Drop every entry older than the window, for every member."""
+    import time as _t
+    now = _t.monotonic() if now is None else now
+    ttl = _memo_ttl_s()
+    for uid in list(_CALENDAR_READS):
+        sessions = _CALENDAR_READS.get(uid) or {}
+        for sid in [sid for sid, e in sessions.items() if now - float(e.get("at", 0.0)) > ttl]:
+            sessions.pop(sid, None)
+        if not sessions:
+            _CALENDAR_READS.pop(uid, None)
+
+
+def _remember_calendar_read(user_id: str, session_id: str, intent: Any, gen0) -> None:
+    """Keep the range a Tier-0 calendar read covered for this member's session (skybridge_service's memo). ``gen0``: the
+    member's erase generation from BEFORE that read began; if an erase ran since, nothing is kept. Never raises."""
+    try:
+        import time as _t
+        import skybridge_service as _sb
+        from intent_router import _calendar_show_scope
+        from time_utils import today_for_zoe_tz
+
+        _sweep_calendar_reads()
+        uid, sid = str(user_id or ""), str(session_id)
+        if _erased_since(uid, gen0):
+            return
+        start, end, scope = _calendar_show_scope(str((intent.slots or {}).get("qualifier", "")), today_for_zoe_tz())
+        ctx: dict = {}
+        _sb._remember_calendar_read(_sb.SkybridgeIntent("calendar", "show", scope, start, end),
+                                    {"handled": True, "skybridge_context": ctx})
+        if ctx:
+            while sum(len(v) for v in _CALENDAR_READS.values()) >= _REASK_MEMO_CAP:
+                _CALENDAR_READS.pop(next(iter(_CALENDAR_READS)))
+            _CALENDAR_READS.setdefault(uid, {})[sid] = {"ctx": ctx, "gen": gen0, "at": _t.monotonic()}
+    except Exception as exc:  # noqa: BLE001 - a memo that is not kept only means no re-ask
+        logger.debug("fast_tiers calendar memo not kept (%s)", type(exc).__name__)
+
+
+def _take_calendar_read(user_id: str, session_id: str, kwargs: dict) -> Optional[dict]:
+    """This turn's start on a ``calendar_reask`` channel: the memo the previous turn left (popped - it covers ONE turn), else None.
+    Expired entries of every member are swept here too; a memo from before an erase of this member is dropped, not used.
+    Any other channel touches nothing."""
+    if not session_id or kwargs.get("phase") == "domain" or not profile_for(kwargs.get("channel")).get("calendar_reask"):
+        return None
+    try:
+        import expert_dispatch as _xd
+
+        # ZOE_EXPERT_ENABLED off: this ONE flag read and nothing else - no window read, no sweep, no memo touched. (No memo can
+        # be written while it is off either: only a Tier-0 read writes one, and Tier-0 sits behind the same switch.)
+        if not _xd.is_enabled():
+            return None
+        _sweep_calendar_reads()
+        uid = str(user_id or "")
+        sessions = _CALENDAR_READS.get(uid) or {}
+        entry = sessions.pop(str(session_id), None)
+        if not sessions:
+            _CALENDAR_READS.pop(uid, None)
+        if entry is None or _erased_since(uid, entry.get("gen")):
+            return None
+        return entry.get("ctx")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _calendar_reask_tier(text: str, user_id: str, session_id: str, memo: dict):
+    """The previous turn was a calendar read and this one re-asks for one other day: the same Tier-0 read for that day. NEVER raises."""
+    try:
+        import expert_dispatch as _xd
+
+        # The same switch the resolver's Tier-0 read sits behind (ZOE_EXPERT_ENABLED): with it off there is no fast calendar
+        # read on this lane, so a memo left from before it was switched off answers nothing and the turn goes on as before.
+        if not _xd.is_enabled():
+            return None
+        import skybridge_service as _sb
+        from conversation_cues import calendar_reask_day
+
+        if _sb._calendar_reask_intent(text, memo) is None:
+            return None
+        from intent_router import Intent, execute_intent
+
+        intent = Intent("calendar_show", {"qualifier": calendar_reask_day(text)})
+        gen0 = _erase_gen(user_id)                                # BEFORE the read
+        reply = ((await execute_intent(intent, user_id)) or "").strip()
+        if not reply:
+            return None
+        _remember_calendar_read(user_id, session_id, intent, gen0)      # "No, Saturday" after that is a re-ask too
+        return _xd.DispatchResult(domain="calendar", reply=reply, intent="calendar_show", tier="calendar_reask")
+    except Exception as exc:  # never let the tier break a turn
+        logger.warning("fast_tiers calendar re-ask failed (non-fatal): %s", exc)
+        return None
+
 
 
 async def _person_half_tier(text: str, user_id: str, session_id: str, speaker_verified: Optional[bool] = None, *, dry: bool = False):
@@ -671,6 +882,7 @@ async def resolve(
             t0 = await _tier0(
                 text, user_id,
                 defer_intents=prof.get("tier0_defer_intents", frozenset()),
+                **({"remember_session": session_id} if prof.get("calendar_reask") and session_id else {}),
             )
             if t0 is not None:
                 return t0
@@ -941,10 +1153,28 @@ def _calc_tier(text: str, user_id: str, session_id: str):
         return None
 
 
+def _that_has_moved_on(user_id: str, session_id: str, res) -> None:
+    """A tier answered this turn, so the caller never reaches ``intent_router.detect_and_extract_intent``, which is where a
+    turn about something else ends the reminder "cancel that" binding. End it here by the same rule: a later "cancel that" in
+    this conversation must not delete a reminder set before this turn. (A tier that itself set or cancelled a reminder keeps
+    it.) Never raises; ``intent_router`` is only looked up, never imported (not loaded = no binding exists)."""
+    try:
+        import sys
+
+        router = sys.modules.get("intent_router")
+        if router is not None and session_id and getattr(res, "intent", "") not in ("reminder_create", "reminder_cancel"):
+            router._forget_reminder_just_set(user_id, "", str(session_id))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @_functools.wraps(_resolve_core)
 async def resolve(text: str, user_id: str, session_id: str, **kwargs):  # noqa: F811 - the documented wrapper
+    if not _WARM:
+        await asyncio.to_thread(warm)  # cold: the tiers' first imports run off the loop (A6 step 2)
     res = await _resolve_tiers(text, user_id, session_id, **kwargs)
     if res is not None:
+        _that_has_moved_on(user_id, session_id, res)
         try:  # failure capture (ZOE_STRUGGLE_OUTCOMES, default off): WHICH tier answered - one deque append, never raises
             import struggle_detector as _sd
 
@@ -952,6 +1182,51 @@ async def resolve(text: str, user_id: str, session_id: str, **kwargs):  # noqa: 
         except Exception:  # noqa: BLE001
             pass
     return res
+
+
+def _routines_wanted() -> bool:
+    """Both routines flags on (``ZOE_ROUTINES=on`` and ``ZOE_ROUTINE_VOICE`` shadow | on), read once per turn. Checked BEFORE the
+    tier is imported: a flag-off turn never loads ``routines_tier`` / ``routines_store`` or compiles their patterns."""
+    try:
+        from typed_env import flag
+
+        return (str(flag("ZOE_ROUTINES") or "off").strip().lower() == "on"
+                and str(flag("ZOE_ROUTINE_VOICE") or "off").strip().lower() in ("shadow", "on"))
+    except Exception:  # noqa: BLE001 - an unreadable flag is off
+        return False
+
+
+def _routines_turn_begins(session_id: str) -> None:
+    """Every turn's start (flags on only, nothing imported otherwise): the routines walk survives only when the routines tier itself
+    sees the next turn (``routines_tier.turn_begins``), so a turn answered by a tier above it ends the walk."""
+    if not _routines_wanted():
+        import sys                                    # flags off: never import; but a tier loaded earlier still sees the turn pass
+        loaded = sys.modules.get("routines_tier")
+        if loaded is not None:
+            try:
+                loaded.turn_begins(session_id)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    try:
+        import routines_tier as _rt
+
+        _rt.turn_begins(session_id)
+    except Exception:  # noqa: BLE001 - never breaks a turn
+        pass
+
+
+async def _routines_tier(text: str, user_id: str, session_id: str, kwargs: dict):
+    """The routines tier, imported only when its flags are on (see ``_routines_wanted``). Never raises."""
+    if not _routines_wanted():
+        return None
+    try:
+        import routines_tier as _rt
+
+        return await _rt.tier(text, user_id, session_id, channel=kwargs.get("channel"),
+                              extra_ctx=kwargs.get("extra_ctx"), allow_writes=kwargs.get("allow_writes") is not False)
+    except Exception:  # noqa: BLE001 - the tier never breaks a turn
+        return None
 
 
 async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
@@ -973,9 +1248,17 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
     # `phase="domain"` is the second half of a split run (the caller ran `phase="conversation"` already): the wrapper tiers
     # (distress, provenance, feedback, self-model) are part of the conversation half, so they must not run - or count the turn - twice.
     if kwargs.get("phase") != "domain":
+        _routines_turn_begins(session_id)
+        calendar_memo = _take_calendar_read(user_id, session_id, kwargs)
         answered = await _distress_tier(text, user_id, kwargs)
         if answered is not None:
             return answered
+        # "No, Friday" right after a typed calendar answer: the read for Friday, before the feedback / correction / hold-the-fact
+        # tiers can take it for a dispute of a stored fact. Only when the previous turn left a calendar memo.
+        if calendar_memo is not None:
+            answered = await _calendar_reask_tier(text, user_id, session_id, calendar_memo)
+            if answered is not None:
+                return answered
         if kwargs.get("phase") != "conversation" and await _offer_reply_deferred():
             return None
         # Feedback FIRST (after distress): a verdict is recorded even when a later stage answers it ("that's wrong, it's Thursday" after
@@ -1106,6 +1389,12 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
                                        extra_ctx=kwargs.get("extra_ctx"), allow_writes=kwargs.get("allow_writes") is not False)
         except Exception:  # noqa: BLE001 - the tier never breaks a turn
             answered = None
+        if answered is not None:
+            return answered
+        # routines (ZOE_ROUTINES + ZOE_ROUTINE_VOICE, both default OFF = returns before any work): "done" / "skip" / "later" to the
+        # step Zoe just named, "what's next?", a one-off line ("remind me to take the drill to work tomorrow", only when a routine
+        # fits; a clock time steps aside to the reminder path), "I'm off" with an undone take-with line. medical_safety.detect first.
+        answered = await _routines_tier(text, user_id, session_id, kwargs)
         if answered is not None:
             return answered
         # intercom (ZOE_INTERCOM, default OFF = returns before any work): "tell the kitchen dinner's ready", "announce: ...", "call the

@@ -8,10 +8,9 @@ timestamp: 2026-10-12T00:00:00Z
 
 # Converse, do not mirror
 
-**Status 2026-10-12: built; the prompt text is a PROVISIONAL candidate; NOT yet measured on the live 4B** (the harness refuses to run while a
-voice landing is in flight, and the landing queue held the box all evening - see "Measured"). Do not flip `ZOE_MANNER_BLOCK` until
-`scripts/perf/converse_ab.py --phase report ... --ship V0` prints `VERDICT ... KEEP` on the held-out half. The guard (`ZOE_MIRROR_GUARD`) is safe
-in its default `shadow`.
+**Status 2026-10-12 (as written then): built; the prompt text is a PROVISIONAL candidate; NOT yet measured on the live 4B.** Superseded since: the code
+defaults are `ZOE_MANNER_BLOCK=off` and `ZOE_MIRROR_GUARD=shadow` (`services/zoe-data/flag_registry.py`), and the registry notes the live setting of both as
+`on` (the registry's note, not a reading of the live box). The "do not flip until KEEP" gate below is the original plan, not a current instruction.
 
 ## The failure (owner, 2026-10-12)
 

@@ -112,8 +112,8 @@ Model steps on the Jetson hold `/tmp/zoe-voice-harness.lock`, run `nice -n 10`, 
    daemon would refuse it). Re-run `fetch_speaker_models.sh verify` on the Pi after any ORT upgrade.
 3. **Migrate, then deploy zoe-data:** `bash scripts/deploy/migrate.sh` (0051, additive, rerun-safe) BEFORE the restart - the new queries read
    `model_id`. Still nothing changes: the flag is unset.
-4. **Deploy the daemon:** `bash scripts/setup/deploy-pi-voice.sh` (it now also ships `zoe_speaker_resnet34.py`, the artifacts JSON and
-   `fetch_speaker_models.sh`). Its verification reads the daemon's speaker state FAIL-CLOSED: in `resnet34` it waits (`RESNET34_READY_TIMEOUT_S`, 45 s) for `ready`; a daemon reporting a different mode than `.env.voice` configures fails; an unreadable state passes only when `.env.voice` proves the legacy mode. Replay-gate it as any voice-path change (`scripts/maintenance/voice_regression_probe.py` under the harness lock).
+4. **Deploy the daemon:** `python3 scripts/setup/panel_care.py deploy` (it now also ships `zoe_speaker_resnet34.py`, the artifacts JSON and
+   `fetch_speaker_models.sh`). Its verification waits (`--ready-timeout`, 120 s) for `/health` `status` `ok` - in `resnet34` the daemon reports `degraded` until the embedder is ready - and reverts the deploy otherwise. The old script's extra check (the daemon's mode against the mode `.env.voice` configures) was not carried over; read `speaker_model` in `panel_care.py check` instead. Replay-gate it as any voice-path change (`scripts/maintenance/voice_regression_probe.py` under the harness lock).
 5. **Turn on `dual`** on both hosts (`ZOE_SPEAKER_MODEL=dual` in zoe-data's env and the Pi's `.env.voice`; restart both). On the Pi,
    `curl -s localhost:7777/health` must show `speaker_resnet34: ready` (otherwise `refused: <reason>`).
 6. **Re-enrol at the panel - no ssh, no command.** Recordings are not kept, so a Resemblyzer profile cannot be converted; a fresh sitting is
