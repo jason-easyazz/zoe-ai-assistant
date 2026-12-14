@@ -1411,14 +1411,16 @@ async def _save_chat_message(
     # asyncpg "another operation is in progress" errors that dropped saves.
     try:
         from db_pool import get_db_ctx
+        row_id = message_id or uuid.uuid4().hex
         async with get_db_ctx() as db:
             await db.execute(
                 "INSERT INTO chat_messages (id, session_id, role, content, metadata) "
                 "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                ((message_id or uuid.uuid4().hex), session_id, role, clean_content, metadata),
+                (row_id, session_id, role, clean_content, metadata),
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
+            await _redact_if_forgotten(db, row_id, meta.get("user_id"), clean_content)
         return True
     except Exception as _sme:
         # Warning, not debug: a dropped save means the reply the user saw is
@@ -1428,6 +1430,33 @@ async def _save_chat_message(
             role, session_id, _sme,
         )
         return False
+
+
+async def _redact_if_forgotten(db, row_id: str, owner: str | None, content: str) -> None:
+    """A row committed WHILE a forget ran can miss that forget's transcript redaction (``forget_redact.on_forget`` scans the rows
+    committed by then; a voice turn's user row is written in the background, so "forget about Sam" can land between the turn's
+    arrival and its insert). Checked AFTER the commit, against the ledger the forget writes BEFORE it scans: either the scan saw
+    this row, or this check sees the ledger entry. Exact words only (``near=False``), as the nightly ``sweep_transcripts`` does:
+    this is that sweep for one row, run now instead of tonight. A no-op (one cached set lookup) for an owner with nothing
+    forgotten; a failure here is logged by class and never un-saves the row (the nightly sweep still redacts it)."""
+    if not owner:
+        return
+    try:
+        import forget_match as _fm
+        import forget_redact as _fr
+        import memory_forgotten as _mf
+
+        if not _fr.enabled():
+            return
+        found = await _mf.spans(owner, content, near=False)
+        if not found:
+            return
+        new, n = _fm.redact(content, found)
+        await db.execute("UPDATE chat_messages SET content = ? WHERE id = ?", (new, row_id))
+        await db.commit()
+        logger.info("FORGET_REDACT user=%s rows=1 spans=%d (saved after a forget)", owner, n)
+    except Exception as exc:  # noqa: BLE001 - never lose the saved turn; tonight's sweep_transcripts covers a miss
+        logger.warning("chat save: forgotten-name check after the insert failed (%s)", type(exc).__name__)
 
 
 async def _touch_chat_session(db, *, session_id: str, content: str, user_id: str | None = None) -> None:
