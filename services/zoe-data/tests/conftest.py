@@ -139,6 +139,11 @@ import pytest  # noqa: E402
 
 # No test may reach the LIVE brain's llama-server (:11434): the nightly runner and agent worktrees share this box with it, and a
 # test's prompt swaps the household's voice prefix out of the one slot (2026-12-05 deep dive). Real transports only; fakes untouched.
+# Found the same way as ``forget_session`` above (services/zoe-data on the path): this conftest is also loaded from a copy outside the
+# tree (tests/unit/test_capture_erase_isolation.py), where its own directory is not services/zoe-data/tests.
+_SUITE_TESTS_DIR = os.path.join(os.path.dirname(os.path.abspath(_forget_session.__file__)), "tests")
+if _SUITE_TESTS_DIR not in sys.path:
+    sys.path.append(_SUITE_TESTS_DIR)
 import live_brain_guard  # noqa: E402
 
 live_brain_guard.install(os.path.join(ZOE_TEST_STORE_DIR, "live-brain-offenders.txt"))
