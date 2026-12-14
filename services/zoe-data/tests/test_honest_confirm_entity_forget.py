@@ -52,11 +52,11 @@ class _FakeSvc:
         q = query.lower()
         return [r for r in self.rows if q in r.text.lower()][:limit]
 
-    async def list_by_status(self, *, user_id, status="pending", limit=100, offset=0):
+    async def list_by_status(self, *, user_id, status="pending", limit=100, offset=0, strict=False):
         rows = [r for r in self.rows if r.metadata.get("status") == status]
         return rows[offset:offset + limit]
 
-    async def review(self, mem_id, *, decision, actor, edits=None, note=None):
+    async def review(self, mem_id, *, decision, actor, edits=None, note=None, **_kw):
         assert decision == "archive", "entity forget must soft-archive, never delete"
         self.archived.append(mem_id)
         for r in self.rows:

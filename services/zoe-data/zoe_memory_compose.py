@@ -432,7 +432,8 @@ def _dossier_line(p: dict[str, Any], facts: list[str]) -> str:
     if contact:
         segs.append(contact)
 
-    return f"{head} — {' · '.join(segs)}" if segs else head
+    # "about <Name>": a contact's notes are facts about THAT person, never the member's own notes or facts.
+    return f"about {head}: {' · '.join(segs)}" if segs else f"about {head}"
 
 
 def _build_lines(data: dict[str, list[dict[str, Any]]], portrait: str) -> tuple[list[str], list[dict[str, Any]]]:
@@ -452,11 +453,11 @@ def _build_lines(data: dict[str, list[dict[str, Any]]], portrait: str) -> tuple[
             lines.append(f"- {_clip(desc, _DOSSIER_MAX_CHARS)} {CITE_PEOPLE}")
         else:
             notes = (p.get("notes") or "").strip()
-            desc = name
+            desc = f"about {name}"
             if rel:
                 desc += f" ({rel})"
             if notes:
-                desc += f" — {notes}"
+                desc += f": {notes}"
             lines.append(f"- {_clip(desc)} {CITE_PEOPLE}")
         refs.append({"source": "people", "name": name, "relationship": rel or None})
 

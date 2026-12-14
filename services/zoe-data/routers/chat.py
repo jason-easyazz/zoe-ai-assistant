@@ -22,10 +22,15 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
+import kernel_door
+import local_text_logs
+import lookup_door
 import panel_principal
 import untrusted_content
+import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
+from intent_router import in_conversation as _in_conversation
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -360,6 +365,7 @@ from research_evidence import (
     fetch_web_fallback,
     missing_brief_fields,
     package_needs_web_fallback,
+    refused_outcome,
 )
 from risk_policy import is_whatsapp_connect_request
 from chat_session_title import derive_session_title, title_is_weak
@@ -425,11 +431,177 @@ def _shows_form(intent_name: str, slots: dict) -> bool:
     executor's reply states the schedule, or why nothing was set."""
     if intent_name == "reminder_create" and (slots.get("recurrence") or slots.get("unsupported_recurrence")):
         return False
+    if intent_name == "reminder_create" and slots.get("date_unclear"):
+        # "the 3rd of December" said on the 7th: the executor ASKS whether next year is meant and writes nothing; the form
+        # would default the day to today.
+        return False
     if intent_name == "list_add" and (not str(slots.get("list_type") or "").strip() or slots.get("list_phrase")):
         # A list the user NAMED ("my pharmacy list", "the christmas shopping list"): the direct executor adds to that list
         # or ASKS which list - a form defaulting to the type's list must never stand in for it (QA 2026-11-06).
         return False
     return intent_name in _FORM_INTENTS
+
+
+# ── Typed creates: an honest reply, and (flag) the write itself for a client with no form ─────────────────────────────────
+# A form-intent turn used to answer with a blurb ("Here's your note - add your content and save it.") and write nothing. Only
+# the desktop chat page renders those forms; the panel's ask box, the dashboard orb and any API client saw a reply that read
+# like the job was in hand, and nothing was ever saved (live 2026-12-07, demo account). Two parts:
+#   * ALWAYS: the reply says plainly that nothing is saved yet, and what is still needed (``_form_reply``).
+#   * ``ZOE_CHAT_TYPED_DIRECT_WRITES`` (default OFF = the form, as before): a COMPLETE note / journal / list / reminder / timer
+#     create from a client that cannot render the form is executed by ``execute_intent`` - the same executors, kernel doors and
+#     write receipts as the voice lane - and the reply is the executor's ("Saved your note."). A calendar create always keeps
+#     the form: a typed event is never written without a confirm (see "a bare day word never creates an event").
+_TYPED_DIRECT_WRITE_INTENTS: frozenset[str] = frozenset({
+    "note_create",
+    "journal_create",
+    "list_add",
+    "reminder_create",
+    "timer_create",
+})
+
+# intent -> (what it is, what "done" is, the form's button)
+_FORM_WORDS: dict[str, tuple[str, str, str]] = {
+    "calendar_create": ("event", "on your calendar", "Create Event"),
+    "note_create":     ("note", "saved", "Save Note"),
+    "journal_create":  ("journal entry", "saved", "Save Entry"),
+    "list_add":        ("list item", "on your list", "Add Item"),
+    "reminder_create": ("reminder", "set", "Set Reminder"),
+    "timer_create":    ("timer", "started", "Start Timer"),
+}
+
+
+def _client_renders_forms(body: object) -> bool:
+    """Does the client that sent this chat request render the create forms (``zoe.ui_component`` ``*_form``)? The desktop chat
+    page does, and says so with ``context.mode == "main_chat"`` (it is the only client sending that); any other client may opt
+    in with ``"ui_forms": true``. Everything else - the panel's ask box, the orb, the API, a bridge - cannot."""
+    if not isinstance(body, dict):
+        return False
+    if body.get("ui_forms") is True:
+        return True
+    ctx = body.get("context")
+    return isinstance(ctx, dict) and ctx.get("mode") == "main_chat"
+
+
+def _form_needs(intent_name: str, slots: dict, said: str = "") -> str:
+    """What a create still needs before it could be saved, in words; "" when the words already carry it all."""
+    slots = slots or {}
+    if intent_name == "note_create":
+        return "" if str(slots.get("content") or "").strip() else "what the note should say"
+    if intent_name == "journal_create":
+        return "" if str(slots.get("content") or "").strip() else "what to write in it"
+    if intent_name == "list_add":
+        return "" if _normalized_list_items(slots) else "what to add"
+    if intent_name == "reminder_create":
+        if not str(slots.get("title") or "").strip():
+            return "what to remind you about"
+        # "When" was SAID only if there is a time, or a day other than today: the simple reminder parser fills in today's date
+        # when none was said, and that default must not make "remind me to call the plumber" look complete (review 2026-12-08).
+        if slots.get("time"):
+            return ""
+        day = str(slots.get("date") or "").strip()
+        if day and day != _today_iso():
+            return ""
+        # today's date: SAID ("remind me today to ...") or only the parser's default? The member's own word decides.
+        # ... and only OUTSIDE the thing to be reminded about: "remind me to review today's notes" names no day
+        # (review 2026-12-08), so the title's own words are set aside first, and a possessive "today's" never counts.
+        return "" if (day and _said_today(said, str(slots.get("title") or ""))) else "when to remind you"
+    if intent_name == "timer_create":
+        try:
+            ok = float(slots.get("minutes") or slots.get("duration") or 0) > 0
+        except (TypeError, ValueError):
+            ok = False
+        # The parser fills in 5 minutes when no length was said, and that default must not start a timer from a bare
+        # "set a timer" (review 2026-12-08, the same class as the default date above): with the member's words in hand,
+        # a length counts only if they said one.
+        if ok and str(said or "").strip() and not _said_a_length(said):
+            ok = False
+        return "" if ok else "how long the timer is for"
+    if intent_name == "calendar_create":
+        if not str(slots.get("title") or slots.get("event") or "").strip():
+            return "what the event is"
+        return "" if str(slots.get("date") or "").strip() else "which day it's on"
+    return ""
+
+
+_DAY_WORDS = (r"today|tonight|this (?:morning|afternoon|evening)|"
+              r"(?:on )?(?:the )?\d{1,2}(?:st|nd|rd|th)\b|"
+              r"(?:mon|tues|wednes|thurs|fri|satur|sun)day|"
+              r"january|february|march|april|may|june|july|august|september|october|november|december")
+
+
+def _said_today(said: str, title: str = "") -> bool:
+    """Did the member SAY a day that turned out to be today? "today" / "tonight" / "this evening", or a day named another way
+    ("on the 21st", "on Friday", a month) that the parser resolved to today's date (review 2026-12-08: "remind me to pay rent
+    on the 21st", said on the 21st, must not be asked when). Never the possessive "today's", and never a word inside the
+    reminder's own title."""
+    if not _typed_direct_writes_on():
+        # Flag off: the form's wording is exactly what it was before the wider day words: the title is set aside as typed
+        # (no space folding) and only the word "today" counts.
+        words = str(said or "")
+        title = str(title or "").strip()
+        if title:
+            words = re.sub(re.escape(title), " ", words, flags=re.IGNORECASE)
+        return bool(re.search(r"\btoday\b(?!['\u2019]s)", words, flags=re.IGNORECASE))
+    # The parser collapses runs of spaces inside the title; the utterance may still hold them ("ring  May"). Both are
+    # brought to single spaces first, or the title would not be found and its own words would count as a said day.
+    words = re.sub(r"\s+", " ", str(said or "")).strip()
+    title = re.sub(r"\s+", " ", str(title or "")).strip()
+    if title:
+        words = re.sub(re.escape(title), " ", words, flags=re.IGNORECASE)
+    words = re.sub(r"\btoday['\u2019]s\b", " ", words, flags=re.IGNORECASE)
+    return bool(re.search(r"\b(?:" + _DAY_WORDS + r")\b", words, flags=re.IGNORECASE))
+
+
+_LENGTH_UNITS = r"(?:minutes?|mins?|hours?|hrs?|seconds?|secs?)"
+
+
+def _said_a_length(said: str) -> bool:
+    """Did the member say how long? A number (digits, or a spoken number word the timer parser reads) NEXT TO a unit
+    ("5 minutes", "a twenty five minute timer"), or a bare number closing a "for ..." ("set a timer for ten"). A number that is
+    part of a name ("a timer called room 2") is not a length (review 2026-12-08)."""
+    from intent_router import _TIMER_MINUTES_PAT
+
+    words = str(said or "")
+    num = r"(?<![A-Za-z])" + _TIMER_MINUTES_PAT
+    if not _typed_direct_writes_on():
+        # Flag off: the form's wording is exactly what it was before the unit rule (any number counts as a length).
+        return bool(re.search(num + r"(?![A-Za-z])", words, flags=re.IGNORECASE))
+    if re.search(num + r"[\s-]*" + _LENGTH_UNITS + r"\b", words, flags=re.IGNORECASE):
+        return True
+    return bool(re.search(r"\bfor\s+" + _TIMER_MINUTES_PAT + r"\s*[.!?]?\s*$", words, flags=re.IGNORECASE))
+
+
+def _today_iso() -> str:
+    """Today's date as the reminder parser writes its default (``intent_router._parse_date("today")``)."""
+    from intent_router import _parse_date
+
+    return str(_parse_date("today") or "")
+
+
+def _typed_direct_writes_on() -> bool:
+    from typed_env import env_bool
+
+    return env_bool("ZOE_CHAT_TYPED_DIRECT_WRITES", False)
+
+
+def _typed_create_writes_now(intent_name: str, slots: dict, *, renders_forms: bool, said: str = "") -> bool:
+    """True when this form-intent turn is executed instead of shown as a form (``ZOE_CHAT_TYPED_DIRECT_WRITES``): a complete
+    non-calendar create from a client that cannot render the form."""
+    return (intent_name in _TYPED_DIRECT_WRITE_INTENTS and not renders_forms
+            and not _form_needs(intent_name, slots, said) and _typed_direct_writes_on())
+
+
+def _form_reply(intent_name: str, slots: dict, *, renders_forms: bool, said: str = "") -> str:
+    """The reply that goes with a create shown as a form. It never says or implies the thing is done: nothing is written until
+    the form is confirmed, and a client that cannot show the form is told where it can be confirmed."""
+    noun, state, button = _FORM_WORDS.get(intent_name, ("request", "saved", "Save"))
+    needs = _form_needs(intent_name, slots, said)
+    if needs:
+        where = " Fill it in on the form, then press " + button + "." if renders_forms else " Say it again with that included."
+        return f"Nothing's {state} yet: I still need {needs}.{where}"
+    if renders_forms:
+        return f"Here's your {noun}. It isn't {state} yet: check it, then press {button}."
+    return f"That {noun} isn't {state} yet: it needs confirming on the form in Zoe's chat page."
 
 
 # Long-running intents that should route through the Multica board when available.
@@ -504,14 +676,6 @@ _FORM_COMPONENT_MAP: dict[str, tuple[str, callable]] = {
     "timer_create":    ("timer_create_form",   _build_timer_form_props),
 }
 
-_FORM_BLURB: dict[str, str] = {
-    "calendar_create": "Here's your event — fill in the details and create it when you're ready.",
-    "note_create":     "Here's your note — add your content and save it.",
-    "journal_create":  "Here's your journal entry — write your thoughts and save.",
-    "list_add":        "Here's your list item — confirm the details and add it.",
-    "reminder_create": "Here's your reminder — check the details and set it.",
-    "timer_create":    "",   # timer tile speaks for itself
-}
 # Hand-off sentinels the legacy zoe_agent brain can still emit (its escalate_to_*
 # tools are never offered live, but stay defined). OpenClaw / Hermes are removed, so a
 # sentinel is answered honestly in place, never streamed raw or handed anywhere.
@@ -904,7 +1068,11 @@ def _extract_memory_candidates(user_message: str, assistant_response: str):
     ]
 
 
-async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str):
+# The member's erase generation is read HERE, when the turn queues this task (``ensure_future(_persist_memory_candidates(...))``):
+# every memory write the passes below make is dropped if the member is erased after that (``user_erase_gate.scheduled``).
+@_erase_gate.scheduled_at_call("user_id")
+async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str,
+                                     *, calendar_reask: bool = False):
     """Single post-turn memory hook.
 
     Runs two passes in parallel:
@@ -951,8 +1119,9 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         import turn_forget as _tf
 
         with _tf.capture_scope(user_id, _capture_words(user_message)):
+            # the keyword is passed only when set: every other turn calls the implementation exactly as before
             ok = bool(await _persist_memory_candidates_impl(
-                user_id, session_id, user_message, assistant_response))
+                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {})))
     finally:
         memory_capture_stats.completed(user_id, ok=ok)
 
@@ -969,7 +1138,7 @@ def _capture_words(user_message: str) -> str:
 
 
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
-                                          assistant_response: str) -> bool:
+                                          assistant_response: str, *, calendar_reask: bool = False) -> bool:
     """True when every memory pass ran cleanly (or there was nothing to capture);
     False when any pass raised — logged here, counted by the wrapper."""
     # Nobody identified (the guest session or any other sentinel - "guest" only used to be checked): no durable memory pass
@@ -989,6 +1158,12 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
             return True
     except Exception:
         pass  # never let the guard break extraction itself
+    # "No, Friday" right after a calendar answer was answered by re-reading the calendar for Friday (fast_tiers' calendar
+    # re-ask): the words name the day to look at, never a fact about the person, so nothing of the turn is mined. The turn itself
+    # says so when it SCHEDULES this task (``calendar_reask``): the answer belongs to that one turn, however late this runs and
+    # whatever the member's later turns were - nothing is looked up by reply text, session or time.
+    if calendar_reask:
+        return True
     # BM5: an off-the-record turn reaches no extractor, no digest, no person extractor, no suggestion detector (the audit
     # line is written where the turn was marked; nothing here logs the words).
     try:
@@ -1167,7 +1342,9 @@ async def _save_chat_message(
 
     Returns True only when the row was actually committed (False for empty
     content or a swallowed DB failure), so callers can decide whether the
-    reply still needs a recovery save.
+    reply still needs a recovery save. The insert is idempotent on ``message_id``
+    (primary key, ``ON CONFLICT DO NOTHING``): a second writer of the same id
+    gets True for the row the first one committed, and writes nothing.
 
     Mirrors the OpenClaw gateway pattern: the caller sends only the new message;
     the server owns the transcript. Zoe Agent reads this table for conversation
@@ -1201,7 +1378,7 @@ async def _save_chat_message(
         import memory_provenance as _mp
 
         if user_id and role == "user":
-            if count_turn:   # the voice lane saves the same user turn twice (at its start and with the reply): count it once
+            if count_turn:   # the voice lane has two writers of one user row (arrival + recovery, ONE id): only the first counts
                 _mp.note_user_turn(user_id, clean_content, session_id)
                 try:   # what "forget that" points at: the owner's previous TURN, never the newest memory write (turn_forget)
                     import turn_forget as _tf
@@ -1211,6 +1388,14 @@ async def _save_chat_message(
                     pass
             if _mp.claim_turn(user_id, clean_content):
                 meta["off_record"] = True
+            else:
+                # A FORGET COMMAND is an instruction, never a fact: the transcript readers (idle consolidation, the nightly digest,
+                # the fast-path context, exact words) must never mine it or hand it back - a topic forget writes no ledger entry,
+                # so "forget that I told you about my brother" itself was re-mined into a row about the brother (QA round 10a).
+                import turn_forget as _tf_cmd
+
+                if _tf_cmd.is_forget_instruction(_capture_words(clean_content)):
+                    meta["off_record"] = True
         elif user_id and role == "assistant" and _mp.reply_is_off_record(user_id):
             meta["off_record"] = True
     except Exception:  # noqa: BLE001 - bookkeeping must never lose a saved turn
@@ -1281,6 +1466,7 @@ INTENT_LABELS = {
     "people_search": "Contacts",
     "note_create": "Notes",
     "note_search": "Notes",
+    "note_list": "Notes",
     "weather": "Weather",
     "journal_create": "Journal",
     "journal_streak": "Journal",
@@ -1352,11 +1538,17 @@ async def _build_research_package(
     """Build research package and attach screenshot evidence when possible."""
     fallback_rows: list[dict] = []
     web_lookup: dict = {}
+    refused = False
     pkg = build_package(query=query, response_text=response_text, backend=backend)
     if package_needs_web_fallback(pkg):
         # B10.0: the outcome says WHY rows may be empty (blocked / error / off /
         # nothing found) so the package is honest instead of placeholder-shaped.
-        outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
+        try:
+            outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (a caller the roster does not name): nothing
+            outcome = refused_outcome(exc)      # was sent; the package says so and the turn goes on, as for any failed lookup
+            refused = True
         fallback_rows = outcome.results
         web_lookup = outcome.as_dict()
         pkg = build_package(
@@ -1367,6 +1559,8 @@ async def _build_research_package(
             web_lookup=web_lookup,
         )
     source = (pkg.get("sources") or [""])[0]
+    if refused:      # FINAL for this turn's research: no screenshot either (the browser is another way out of the box)
+        return pkg
     if not source:
         # Nothing to photograph: the lookup was off / blocked / errored / empty
         # AND the reply cited no source of its own. `_capture_research_screenshot`
@@ -1454,6 +1648,15 @@ async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: st
         await db.commit()
 
 
+def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
+    """Name this chat turn for a retry-stable reminder request id (reminder_turn_id); no client_msg_id = no id (main's create)."""
+    try:
+        from reminder_turn_id import bind_turn
+        bind_turn("chat", user_id, session_id, client_msg_id or "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def chat_stream_generator(
     message: str,
     session_id: str,
@@ -1461,8 +1664,12 @@ async def chat_stream_generator(
     *,
     req_panel_id: str | None = None,
     channel: str = "chat",
+    client_msg_id: str | None = None,
+    ui_forms: bool = False,
 ):
+    # ui_forms: the client renders the create forms (_client_renders_forms) - only then is "confirm it on the form" an answer
     user_id = user["user_id"]
+    _bind_reminder_turn(user_id, session_id, client_msg_id)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -1654,7 +1861,8 @@ async def chat_stream_generator(
                 _fp_comp = (getattr(_fp_res, "ui", None) or {}).get("zoe_component")
                 if _fp_comp:
                     yield emit(CustomEvent(name="zoe.component", value=_fp_comp))
-                asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, _fp_reply))
+                asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, _fp_reply,
+                                                                 calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask"))
                 asyncio.ensure_future(_save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id, message_id=_claim_mid()))
                 yield emit(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id))
                 # Close out the run row (opened status="running" at the top); every
@@ -1747,7 +1955,9 @@ async def chat_stream_generator(
                 )
                 _classified = await _classify(message_for_processing, context=_chat_ctx, timeout=2.0)
                 if _classified and _classified.confidence >= CONFIDENCE_EXECUTE_THRESHOLD:
-                    intent = _classified
+                    # the detector's own rule for an intent found in a conversation (intent_router.in_conversation): it carries
+                    # this chat's id, so a reminder it makes is filed under THIS chat, and any other intent ends "cancel that"
+                    intent = _in_conversation(_classified, user_id, session_id)
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
@@ -1758,7 +1968,8 @@ async def chat_stream_generator(
                 logger.debug("Tier 0.5 classifier failed (non-fatal): %s", _e)
 
         if intent:
-            logger.info("Intent matched: %s slots=%s", intent.name, getattr(intent, "slots", None))
+            # Slot NAMES only: the values are the member's own words (a reminder's title, a note's text, what to cancel).
+            logger.info("Intent matched: %s slots=%s", intent.name, sorted(getattr(intent, "slots", None) or {}))
             logger.info("intent_outcome=matched intent=%s", intent.name)
             # Panel navigation is intentionally NOT fired from the web chat path.
             # _broadcast_intent_nav is preserved for voice and touch-panel request paths.
@@ -1787,7 +1998,13 @@ async def chat_stream_generator(
             yield emit(ToolCallEndEvent(type=EventType.TOOL_CALL_END, tool_call_id=tool_call_id))
 
             # ── Form-based intents: show a generative UI tile instead of silently executing ──
-            if _shows_form(intent.name, slots):
+            if _shows_form(intent.name, slots) and _typed_create_writes_now(intent.name, slots, renders_forms=ui_forms, said=message):
+                # ZOE_CHAT_TYPED_DIRECT_WRITES: a complete create from a client with no form runs the executor below
+                # (execute_intent - the voice lane's executors and kernel doors), never a form nobody can confirm.
+                logger.info("intent_outcome=matched_direct_write intent=%s", intent.name)
+                # (a typed timer's store is already loaded: main.py's lifespan awaits skybridge_service.preload_timers(), which
+                # reads the snapshot on a worker thread before the app serves; nothing here reads a file on the loop)
+            elif _shows_form(intent.name, slots):
                 logger.info("intent_outcome=matched_form intent=%s", intent.name)
                 _comp_name, _prop_builder = _FORM_COMPONENT_MAP[intent.name]
                 _form_props = _prop_builder(slots)
@@ -1807,13 +2024,13 @@ async def chat_stream_generator(
                         value={"component": _comp_name, "props": _form_props},
                     )
                 )
-                _blurb = _FORM_BLURB.get(intent.name, "")
-                if _blurb:
-                    yield emit(TextMessageStartEvent(type=EventType.TEXT_MESSAGE_START, message_id=assistant_message_id, role="assistant"))
-                    async for line in iter_text_message_chunks(enc, recorder, assistant_message_id, _blurb):
-                        yield line
-                    yield emit(TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, message_id=assistant_message_id))
-                    asyncio.ensure_future(_save_chat_message(session_id, "assistant", _blurb, user_id=user_id, message_id=_claim_mid()))
+                # Never a promise: the text says nothing is saved yet, and what is still needed (_form_reply).
+                _blurb = _form_reply(intent.name, slots, renders_forms=ui_forms, said=message)
+                yield emit(TextMessageStartEvent(type=EventType.TEXT_MESSAGE_START, message_id=assistant_message_id, role="assistant"))
+                async for line in iter_text_message_chunks(enc, recorder, assistant_message_id, _blurb):
+                    yield line
+                yield emit(TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, message_id=assistant_message_id))
+                asyncio.ensure_future(_save_chat_message(session_id, "assistant", _blurb, user_id=user_id, message_id=_claim_mid()))
                 return  # skip the standard execute_intent path
 
             # ── Touch Panel intents: AG-UI status cards ───────────────────────
@@ -2365,6 +2582,10 @@ def _resolve_channel(body: dict) -> str:
 @router.post("/")
 async def chat(request: Request, user: dict = Depends(resolve_acting_user), stream: bool = True):
     body = await request.json()
+    # The turn's erase epoch, read where typed words enter this process - or the one a messaging bridge carries back from the
+    # transcription of a voice note (``erase_token``; any other value only makes the turn's writes refuse). Every erasable write
+    # of the turn checks its append against it. In memory only.
+    local_text_logs.begin_turn(body.get("erase_token") if isinstance(body, dict) else None)
     message = body.get("message", "")
     user_id = user["user_id"]
     req_panel_id: str | None = body.get("panel_id") or None
@@ -2392,6 +2613,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
     traffic_class.refine_for_session(session_id)   # a QA/demo-minted session is not household traffic (only ever demotes)
     await _ensure_user_and_chat_session(session_id, user_id)
 
+    # an id the client minted ONCE for this message and resends on a retry: a retried reminder create is then the same request
+    _client_msg_id = body.get("client_msg_id") if isinstance(body.get("client_msg_id"), str) else None
     if stream:
         # Wrap the generator with a per-session lock so parallel SSE connections
         # for the same session don't interleave long-running agent calls — and so
@@ -2403,6 +2626,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 user,
                 req_panel_id=req_panel_id,
                 channel=req_channel,
+                client_msg_id=_client_msg_id,
+                ui_forms=_client_renders_forms(body),
             ),
             media_type="text/event-stream",
             headers={
@@ -2434,6 +2659,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             }
         try:
             approval_token, message_for_processing = _extract_approval_token(message)
+            _bind_reminder_turn(user_id, session_id, _client_msg_id)
             # Persist the user turn on the non-stream path as well. The stream
             # path does this inside chat_stream_generator; without this the
             # nightly digest would see an empty chat_messages table for any
@@ -2506,7 +2732,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                     _fp_reply = _fp_res.reply
                     asyncio.ensure_future(
                         _persist_memory_candidates(
-                            user_id, session_id, message_for_processing, _fp_reply
+                            user_id, session_id, message_for_processing, _fp_reply,
+                            calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask",
                         )
                     )
                     await _save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id)

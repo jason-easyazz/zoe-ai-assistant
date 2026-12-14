@@ -88,7 +88,8 @@ NOT_CLAIMS_EN = [
     "Sure thing. What should I call the meeting?",
     "I've added Marcus to your contacts.",                      # not a kind this guard owns
     # "I've turned the lights on." is a DEVICE claim since 2026-11-07 (it needs a device receipt: test_garbled_light_first_turn.py)
-    "I've set the lights to blue.",
+    # "I've set the lights to blue." is a DEVICE set claim since 2026-12-06 (live: "I'm setting the aircon to 23" with nothing sent;
+    # test_write_claim_kinds.py)
     "Did I add it to your list?",
     # review (#2004, P1) - the same passive, said honestly: a read of what is ALREADY there, or a denial
     "It is scheduled for Friday.",
@@ -442,6 +443,11 @@ async def test_add_item_to_list_records_a_receipt_for_new_and_replayed_adds(monk
         return None
 
     monkeypatch.setattr(list_service, "find_list_id", fake_find)
+
+    async def fake_find_with_name(db, *, user_id, list_type, name):      # add_item_to_list resolves through find_list (id + name)
+        return "list-1", name
+
+    monkeypatch.setattr(list_service, "find_list", fake_find_with_name)
     monkeypatch.setattr(list_service, "_find_recent_duplicate", no_dup)
     out = await list_service.add_item_to_list(_FakeDB(), user_id="jason", list_type="shopping", list_name="Shopping",
                                               text="oat milk", new_list_visibility="family", dedup_window_s=10)

@@ -71,9 +71,10 @@ an opted-out member gets nothing stored from any feed (no row, no candidate, no 
 ## Forget reach
 
 `MemoryService.delete_user` (fail closed) runs `connected_accounts.forget_user` (secrets, sync runs, accounts),
-`member_identities.forget_user` and `calendar_forget.forget_user` (the member's calendars, their OWN events in them - another member's event there is detached and kept - every synced event of the
-member, their attendees and alarms). Registered in [forget-reach.md](forget-reach.md). Still open (owner decision): the member's
-calendar-less local events, and their reminders, lists, notes, journal and transactions, which default to household visibility.
+`member_identities.forget_user` and `calendar_forget.forget_user` (the member's calendars and the events that are theirs alone - in their
+calendars, synced, or calendar-less, local and not shared with the household (owner rule 2026-12-13) - with their attendees and alarms; another member's event in
+one of their calendars is detached and kept). Registered in [forget-reach.md](forget-reach.md). Still open (owner decision): the
+member's reminders, lists, notes, journal and transactions, which default to household visibility.
 
 ## Stage 1 core: the calendar subscription engine (`calendar_feed.py`, alembic 0079)
 

@@ -45,6 +45,16 @@ what-are-you-running-on, what-can't-you-do, who-made-you, who-are-you, what-did-
 * **"can you X?" is answered only for an X on the closed unsupported list** ("No - I can't order or buy anything for you. I can add it
   to your shopping list, though. Want me to?"). "Can you set a timer?" is a request and goes on to the router and the brain untouched;
   so does "can you read me a book" and "can you call me Bob".
+* **"can you X?" about an OPTIONAL ability (2026-12-05)**: an X that asks for a `dark_flags` ability in the language file's
+  `dark_asks` (the ability's own word - "google" - or one of its verbs with one of its objects: "look stuff up on the internet")
+  is answered "Not yet - I can't look things up on the live web right now. It isn't switched on here." while that ability is
+  off, and handed to the brain (which then holds the tool) while it is on. The on/off check (`dark_ability_on`) reads the flag
+  at the moment of asking, never the cached `facts()`, so a description that has not refreshed can neither grant nor deny it;
+  the tool itself (`/api/system/web-search`) also reads the flag live and 404s while off. Only `web_lookup` has `dark_asks`
+  today (en only; a language without them hands the ask to the brain as before). Pinned by `tests/scenarios/test_capabilities.py`
+  (held-out wording; on / off / description stale in both directions; worst-case brain). What the real brain says when the
+  ability is ON is not covered there (the brain is a stub); once PR #2795's sidecar block (`ZOE_CAPABILITY_BLOCK`, cached up to
+  `ZOE_CAPABILITY_BLOCK_TTL_MS`) lands, a stale block can still only mislead the brain's WORDS, never the tool.
 * **"are you always listening?"** is the wake-word truth: she listens for the wake word on the device; nothing is recorded or sent
   before it; after it the audio goes to this box, never the cloud; the web voice session listens while it is open. Two clauses are added
   only while true: short clips are kept for testing (`ZOE_VOICE_SAVE_AUDIO`). When background capture is on (zoe-data's own `AMBIENT_CAPTURE_ENABLED`, or an
@@ -69,12 +79,16 @@ check and a handful of anchored regexes on a turn that is not a self-question, a
 shadow identity over a 70-message seed set (results identical to the core, the core sees exactly the same arguments, the IO functions
 raise if touched).
 
-## Not done: injecting the block into the brain's packet
+## The block in the brain's packet (`ZOE_CAPABILITY_BLOCK`, default off; 2026-12-05)
 
-The block is built and capped for it (`build_block`), but the seam into `zoe_flue_client.py` is not wired: that file is owned by the
-latency work. Every self-question the detector recognises is answered deterministically instead; an unrecognised phrasing ("so what
-are your talents then?") still reaches the 4B with no self-knowledge. The follow-up is one `build_block()` call as a sidecar-suffix or
-a block after the user's words on a turn the detector flags. Ledgered in `open-problems.md`.
+`self_model.brain_block()` serves the static block (no `Live`: no clock, counts or probes; capped at `BRAIN_BLOCK_CHARS` = 1,400, which
+drops the hardware line and the memory rules first) at `GET /api/system/self-block` (internal token only). The Flue sidecar fetches it
+in the background (`labs/flue-zoe-brain-2x/src/capability-block.ts`, one household-wide entry, content-hash version, fail-open, bound
+per turn) and appends it right after the soul and doctrines, ahead of the locale, manner, register and per-member blocks, so the
+prefix every member shares grows by it and stays shared (the wake warm renders it too). Flag off: empty text, prompt byte-identical.
+An unrecognised phrasing ("so what are your talents then?") now reaches the 4B with the block in front of it. Flag state is read when
+the block is built (the service's environment), so a flag flip shows after the sidecar's refresh (`ZOE_CAPABILITY_BLOCK_TTL_MS`,
+5 minutes) once zoe-data has restarted with it.
 
 ## Limits (honest)
 

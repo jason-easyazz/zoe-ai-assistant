@@ -134,7 +134,8 @@ async def _file(facts, uid):
     with mock.patch.object(memory_service, "_user_opted_out", not_opted_out):
         for fact, said in facts:
             before = {r.id for st in ("approved", "pending") for r in await s.list_by_status(user_id=uid, status=st)}
-            await s.ingest(fact, user_id=uid, source="turn_digest", source_excerpt=said, anchor_text=said)
+            await s.ingest(fact, user_id=uid, source="turn_digest", source_excerpt=said, anchor_text=said,
+                           acting=__import__("memory_actor").AUTOMATIC)
             rows = [r for st in ("approved", "pending") for r in await s.list_by_status(user_id=uid, status=st) if r.id not in before]
             out.append((rows[0].text, dict(rows[0].metadata or {})) if rows else (None, {}))
     return out
@@ -183,6 +184,10 @@ async def _run(case):
 
             for m, want_ev, (text, meta) in zip(ms, exp["events"], filed):
                 is_event = meta.get("memory_type") == "event"
+                if want_ev == {"unfiled": True}:        # a present emergency the converter declines: an automatic writer files nothing
+                    if text is not None:
+                        fails.append("filed, expected nothing filed")
+                    continue
                 if want_ev is None:
                     if is_event or text != m["fact"]:
                         fails.append("event filed or text changed")
