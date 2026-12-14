@@ -1066,6 +1066,9 @@ produces a "Job failed" that looks like a hard failure while the service is actu
 
 ## Brain build + flags — B0.4: llama.cpp b11194, FlashAttention on, q8_0 K+V (2026-09-27)
 
+> **Build moved 2026-12-05 to b13004** (`~/llama.cpp-b13004/build-jetson`, commit `a105b19`; same flags, same cmake set; first token
+> ~12% sooner, decode ~8% faster, long-input prefill ~29% faster - [A/B](llama-cpp-bump-b13004-ab.md)). b11982 stays on disk for rollback.
+>
 > **Build moved 2026-10-30 to b11982** (`~/llama.cpp-b11982/build-jetson`, commit `8a199ad31`; same flags, same cmake set;
 > +6% prompt processing, otherwise equal - [A/B](llama-cpp-bump-b11982-ab.md), [switch runbook](llama-cpp-b11982-switch-runbook.md)).
 > The recipe below is the b11194 record; for b11982 substitute the tag. b11194 stays on disk for rollback.
@@ -1512,8 +1515,8 @@ succeeds (`healed leaked stream volume`). The honest trade (research §5): a tru
   TTS, so it measures only that the Silero loader and the STT/brain path are unchanged (phase 1
   touches neither). Its PASS is a necessary no-regression check, not evidence the duck works.
 - **Pi lab (operator, panel on; research §6.3).** Deploy the daemon from a worktree
-  (`scripts/setup/deploy-pi-voice.sh` — ships the daemon + `zoe_voice_announce.py`, leaves the unit alone, verifies; or rsync BOTH `scripts/setup/zoe_voice_daemon.py` and `zoe_voice_announce.py` to
-  `zoe-pi:/home/pi/.zoe-voice/`), add `BARGE_DUCK_ENABLED=1` to `/home/pi/.zoe-voice/.env.voice`,
+  (`python3 scripts/setup/panel_care.py deploy` — ships the daemon set, leaves the unit alone, verifies, reverts itself on a failed check;
+  runbook `docs/knowledge/panel-care.md`), add `BARGE_DUCK_ENABLED=1` to `/home/pi/.zoe-voice/.env.voice`,
   `systemctl --user restart zoe-voice`, then: (1) confirm the duck is audible —
   `pactl list sink-inputs` while a reply plays must show the aplay stream and its volume drop
   on a barge, the sink volume unchanged; (2) play one ~20 s reply and inject three sets through the
@@ -1594,7 +1597,7 @@ daemon, so these probes are the evidence; the ear check is part of the owner's p
 **Panel config as code (same change).** `scripts/setup/zoe-voice.env.example` now lists every key
 the panel reads with the live tuned values (it held 14 of the panel's 46 keys; 36 lived only on the
 Pi); `scripts/maintenance/panel_env_drift.py` reports drift (names only, secrets masked at parse).
-`/health` reports `build` (written by `deploy-pi-voice.sh`), `code_sha256` and `wake_model_sha256`;
+`/health` reports `build` (written by `panel_care.py deploy`), `code_sha256` and `wake_model_sha256`;
 `zoe_ground_truth.sh` compares the code sha with the checkout (PANEL VOICE DAEMON). The custom wake
 model is pinned in `models.lock` and backed up to `~/.zoe/backups/panel/` (off-box: artefacts tier).
 
@@ -1735,11 +1738,10 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
 - `_PLAYOUT` (the barge ledger) is untouched. The instrument keeps its own playout model, because noting
   `_PLAYOUT` with duck off would grow it without a reset.
 - **Deploy (owner-run, Pi step is manual):** after the replay gate and landing, from a clean worktree at the merged commit
-  (never the live checkout) run `DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh`, then
-  `bash scripts/setup/deploy-pi-voice.sh` (rsync keeps `.bak-<ts>`, restarts `zoe-voice`, verifies). No `.env.voice`
+  (never the live checkout) run `python3 scripts/setup/panel_care.py deploy --dry-run`, then
+  `python3 scripts/setup/panel_care.py deploy` (keeps a backup set in `~/.zoe-voice/.panel-care-backups/<ts>/`, restarts `zoe-voice`, verifies, reverts itself on a failed check). No `.env.voice`
   change: there is no flag. Read the lines with `ssh zoe-pi "grep -E 'PCM_WRITE|FIRST_SOUND' /home/pi/.zoe-voice/voice.log"`.
-  **Rollback:** `cp -p /home/pi/.zoe-voice/zoe_voice_daemon.py.bak-<ts> /home/pi/.zoe-voice/zoe_voice_daemon.py` then
-  `systemctl --user restart zoe-voice` (the deploy script prints the exact commands). Nothing server-side changes.
+  **Rollback:** a failed deploy reverts itself; by hand, follow "Roll back by hand" in `docs/knowledge/panel-care.md` (copy the files from the backup set under `.panel-care-backups/<ts>/`, then `systemctl --user restart zoe-voice`). Nothing server-side changes.
 - Pinned by `tests/unit/test_voice_daemon_first_sound_log.py`. It covers field order, sentinels, underrun
   arithmetic, close carry on wake and follow-up, talk counting, no text, the two existing lines byte-identical, and
   identical playback, POSTs and barge decisions with the instrument stubbed out or raising.
@@ -1853,8 +1855,8 @@ new fields, and an old server ignores them, so the order is only a convenience.
    git -C /home/zoe/assistant fetch origin
    git -C /home/zoe/assistant worktree add ~/.worktrees/voice-capture origin/main
    cd ~/.worktrees/voice-capture
-   DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh     # plan only, touches nothing
-   bash scripts/setup/deploy-pi-voice.sh               # rsync (keeps .bak-<ts>), restart, verify active + /health + md5
+   python3 scripts/setup/panel_care.py deploy --dry-run     # plan only, touches nothing
+   python3 scripts/setup/panel_care.py deploy               # stage, parse-check, back up, swap, restart, verify; reverts on failure
    ```
    No `.env.voice` change is needed (the defaults are the new behaviour; `RECORD_SECONDS_MAX=12`
    is already pinned there).
@@ -1877,9 +1879,9 @@ new fields, and an old server ignores them, so the order is only a convenience.
 - *Long speech, back to the flat 12 s cap with no redeploy:* in `.env.voice` set
   `RECORD_SECONDS_HARD_MAX=12 CONV_RECORD_SECONDS_HARD_MAX=12 RECORD_SNAP_S=0 ZOE_CONTINUE_WINDOW_S=0`,
   then `ssh zoe-pi "systemctl --user restart zoe-voice"`.
-- *Whole daemon:* the deploy script printed the exact commands; they are
-  `cp -p /home/pi/.zoe-voice/zoe_voice_daemon.py.bak-<ts> /home/pi/.zoe-voice/zoe_voice_daemon.py`
-  (same for `zoe_voice_announce.py`) and `systemctl --user restart zoe-voice`. A server rollback needs
+- *Whole daemon:* the deploy prints the backup set it made; restore the files from it as in "Roll back by hand" in
+  `docs/knowledge/panel-care.md` (`cp -p ~/.zoe-voice/.panel-care-backups/<ts>/<file> ~/.zoe-voice/<file>` for each file, including
+  `zoe_voice_announce.py`), then `systemctl --user restart zoe-voice`. A server rollback needs
   nothing on the Pi: an old server ignores the new fields.
 
 ## Panel cut-offs — the pause after the chime, and the continuation (2026-11-06)
@@ -1919,7 +1921,7 @@ for the protocol and the recommended values (speculate at 640 ms, close at ~1.4 
 dated name on its time-of-day part as before. Old `HHMMSS_mmm.wav` names are still read.
 
 **Operator deploy.** Server first (blessed voice-path deploy, poll `/health`), then the Pi daemon from a clean
-worktree at the merged commit with `scripts/setup/deploy-pi-voice.sh` (`DRY_RUN=1` first) — the recipe under
+worktree at the merged commit with `python3 scripts/setup/panel_care.py deploy` (`--dry-run` first) — the recipe under
 *Long speech is one turn → Operator deploy* above. No `.env.voice` change is needed for fix 1. Fix 2 is the owner's
 step after the replay gate + a lab check. Rollback for fix 1: `POST_WAKE_NO_SPEECH_S=0` in `/home/pi/.zoe-voice/.env.voice`, then `systemctl --user restart zoe-voice`.
 Pinned by `tests/unit/test_voice_daemon_panel_cutoffs.py` (negative controls: the old window closes before the

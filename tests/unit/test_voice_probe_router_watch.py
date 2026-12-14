@@ -97,6 +97,17 @@ def test_owner_label_overrides_baseline():
     assert w["chat_now_tool"] == 1 and w["chat_now_tool_clips"] == ["c-recall-1"]
 
 
+def test_partial_owner_label_merges_per_field_with_the_baseline():
+    """A label naming only router_domain keeps the baseline's router_tool (and vice versa), like check_clip."""
+    owner = {"c-recall-2": {"router_domain": "memory"},          # tool omitted: still expected recall_memory
+             "c-time": {"router_domain": None}}                  # tool omitted: still get_time, NOT chat
+    rows = [_row("c-recall-2"), _row("c-time", "get_time", "time")]
+    w = _watch(rows, owner=owner, ids=["c-recall-2", "c-time"])
+    assert (w["recall_memory_expected"], w["recall_memory_handed_back"]) == (1, 1)
+    assert w["handed_back_clips"] == ["c-recall-2"]
+    assert (w["chat_expected"], w["chat_now_tool"]) == (0, 0)
+
+
 def test_unlabelled_rows_and_missing_clips_are_unjudged():
     rows = [{"cid": "c-recall-1", "verdict": "OK"}]       # a legacy replay with no route labels
     w = _watch(rows, ids=["c-recall-1", "c-chat-1"])

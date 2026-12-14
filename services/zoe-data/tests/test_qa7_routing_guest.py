@@ -303,7 +303,8 @@ def test_stream_form_equals_batch_form_for_the_new_rules():
     for step in (1, 2, 3, 5, 7, 11):
         ps = rp.PolishStream(rp.closer_lexicon_for("im overwhelmed"), True, strict_cap=True, stock=True)
         out = "".join(ps.feed(text[i:i + step]) for i in range(0, len(text), step)) + ps.finish()
-        assert out == batch, step
+        # a sentence's trailing space streams with it (first sound, #2806); a dropped last sentence leaves it at the end
+        assert (out.rstrip() if ps.dropped_at_end else out) == batch, step
 
 
 # ── 6. a stranger's remember / forget / who ──────────────────────────────────────────────────────────
@@ -385,7 +386,8 @@ def test_a_held_question_stays_held_when_the_next_sentence_is_a_dropped_stock_li
     text = "That sounds heavy. What feels worst? I'm here to listen."
     for step in (1, 2, 3, 5, 8):
         ps = rp.PolishStream(rp.closer_lexicon_for("x"), True, strict_cap=True, stock=True)
-        assert "".join(ps.feed(text[i:i + step]) for i in range(0, len(text), step)) + ps.finish() == "That sounds heavy.", step
+        got = "".join(ps.feed(text[i:i + step]) for i in range(0, len(text), step)) + ps.finish()
+        assert (got.rstrip() if ps.dropped_at_end else got) == "That sounds heavy.", step
 
 
 def test_questions_held_under_the_strict_breaker_are_still_scrubbed():

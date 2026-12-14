@@ -14,6 +14,8 @@ import { startBrainHarness, waitFor, type BrainHarness } from './helpers/harness
 const BLOCK = 'Name: Sam\nDiet: vegetarian\nCurrent: training for a 10k in May (noted 29 Sep)';
 const stub = { hits: [] as string[], status: 200, body: { version: 'v1', text: BLOCK } as object };
 const server = createServer((req, res) => {
+  // only the user-model card answers; anything else (the "about me" block) is absent, so it never joins these prompts
+  if (new URL(req.url ?? '/', 'http://s').pathname !== '/api/memories/user-model') { res.writeHead(404).end(); return; }
   stub.hits.push(`${new URL(req.url ?? '/', 'http://s').searchParams.get('user_id')}|${req.headers['x-internal-token']}`);
   res.writeHead(stub.status, { 'content-type': 'application/json' }).end(JSON.stringify(stub.body));
 });

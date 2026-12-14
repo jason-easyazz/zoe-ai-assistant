@@ -2,7 +2,7 @@
 
 Loaded BY PATH from scripts/setup/zoe_voice_daemon.py, and only when
 PANEL_PLATFORM=mac (or auto on Darwin). The Pi never imports this file, which is
-why deploy-pi-voice.sh ships nothing new. Design + what it can and cannot prove:
+why panel_care.py ships nothing new. Design + what it can and cannot prove:
 docs/knowledge/mac-virtual-panel.md.
 
 Why this shape

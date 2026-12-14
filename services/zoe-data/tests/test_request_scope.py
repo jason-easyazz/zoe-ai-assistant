@@ -238,8 +238,8 @@ class _GateStandIn:
         await self.app(scope, receive, send)
 
 
-def _gated(route_setup) -> TestClient:
-    _GateStandIn.calls = []
+def _gated(route_setup, monkeypatch) -> TestClient:
+    monkeypatch.setattr(_GateStandIn, "calls", [])                       # a fresh list per test, restored after it (repo rule: no bare class mutation)
 
     def setup(app):
         route_setup(app)
@@ -248,7 +248,7 @@ def _gated(route_setup) -> TestClient:
     return app_with(setup)
 
 
-def test_a_failed_scope_setup_serves_the_inner_layers_own_response_unscoped(marks, caplog):
+def test_a_failed_scope_setup_serves_the_inner_layers_own_response_unscoped(marks, caplog, monkeypatch):
     doors_on()
 
     def boom():
@@ -257,13 +257,13 @@ def test_a_failed_scope_setup_serves_the_inner_layers_own_response_unscoped(mark
     scenarios._set(os_shadow, "stamp_snapshot", boom)
 
     with caplog.at_level(logging.WARNING, logger="middleware.request_scope"):
-        resp = _gated(lambda app: None).get("/blocked")
+        resp = _gated(lambda app: None, monkeypatch).get("/blocked")
     assert (resp.status_code, resp.text) == (403, "gate says no")        # the gate's answer, not a 500
     assert _GateStandIn.calls == [1]                                       # the app ran once
     assert "OSError" in caplog.text and "snapshot unavailable" not in caplog.text
 
 
-def test_an_error_raised_by_the_app_itself_still_propagates_and_the_app_runs_once(marks):
+def test_an_error_raised_by_the_app_itself_still_propagates_and_the_app_runs_once(marks, monkeypatch):
     doors_on()
     ran = []
 
@@ -274,7 +274,7 @@ def test_an_error_raised_by_the_app_itself_still_propagates_and_the_app_runs_onc
             raise RuntimeError("app error")
 
     with pytest.raises(RuntimeError, match="app error"):
-        _gated(setup).get("/explode")
+        _gated(setup, monkeypatch).get("/explode")
     assert ran == [1] and _GateStandIn.calls == [1]
     assert kernel_door._SCOPE.get() is None                                # the scope was exited
 
@@ -353,7 +353,7 @@ def test_the_request_scope_is_the_outermost_middleware_main_adds():
     middleware and any route (auth included)."""
     src = (SVC / "main.py").read_text("utf-8")
     added = [line.strip() for line in src.splitlines() if line.strip().startswith("app.add_middleware(")]
-    assert added[-1] == "app.add_middleware(RequestScopeMiddleware)" and len(added) == 4
+    assert added[-1] == "app.add_middleware(RequestScopeMiddleware)" and len(added) == 5
     mw = (SVC / "middleware" / "request_scope.py").read_text("utf-8")
     assert "BaseHTTPMiddleware" not in mw.split('"""')[2]
 
