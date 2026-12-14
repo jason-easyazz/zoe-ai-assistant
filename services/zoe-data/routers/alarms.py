@@ -67,9 +67,14 @@ async def list_alarms(request: Request, user: dict = Depends(require_member_or_p
 @router.get("/ringing")
 async def ringing_now(request: Request, user: dict = Depends(require_member_or_panel), db=Depends(get_db)):
     v, now = viewer_of(user), time.time()
-    live = [a for a in await alarms.ringing(db) if alarms.can_silence(a, v)]
-    if v.panel:   # ALARM_RING_SEEN: the first panel read after a ring-set change logs how late it came (never raises)
-        alarm_ring_lateness.seen_by_panel()
+    # ALARM_RING_SEEN: take the marker BEFORE reading, so a change landing mid-read is credited to the next read, not this one
+    marker = alarm_ring_lateness.begin_read() if v.panel else None
+    try:
+        live = [a for a in await alarms.ringing(db) if alarms.can_silence(a, v)]
+    except BaseException:
+        alarm_ring_lateness.abandon_read(marker)
+        raise
+    alarm_ring_lateness.finish_read(marker)
 
     def shown(a: dict) -> dict:
         """The ring screen needs the time, snooze and which tone to play - not what a PERSONAL alarm is called or which music it wakes

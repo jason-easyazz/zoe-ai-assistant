@@ -115,5 +115,60 @@ def test_over_http_the_panel_read_logs_and_the_response_is_unchanged(box, monkey
     first = c.get("/api/alarms/ringing").json()
     (line,) = _lines(caplog)
     assert LINE_RE.match(line) and line.startswith("ALARM_RING_SEEN event=rang ")
-    monkeypatch.setattr(arl, "seen_by_panel", lambda **k: None)
+    monkeypatch.setattr(arl, "finish_read", lambda *a, **k: None)
     assert c.get("/api/alarms/ringing").json() == first            # behaviour-neutral: the same ring state either way
+
+
+def test_deleting_an_idle_alarm_is_not_a_ring_set_change():
+    clk = Clock()
+    arl.changed("deleted", {"id": "idle1"}, clock=clk)            # never rang in this process: not a ringing-set change
+    assert arl._pending is None
+    arl.changed("rang", {"id": "r1"}, clock=clk)
+    arl.seen_by_panel(clock=clk)
+    arl.changed("dismissed", {"id": "r1"}, clock=clk)
+    arl.seen_by_panel(clock=clk)
+    arl.changed("deleted", {"id": "r1"}, clock=clk)               # it stopped ringing already: deleting it changes nothing
+    assert arl._pending is None
+    arl.changed("rang", {"id": "r2"}, clock=clk)
+    arl.seen_by_panel(clock=clk)
+    arl.changed("deleted", {"id": "r2"}, clock=clk)               # deleted WHILE ringing: counts
+    assert arl._pending is not None
+
+
+def test_a_change_between_marker_and_read_is_credited_to_the_next_read(caplog):
+    caplog.set_level(logging.INFO, logger="alarm_ring_lateness")
+    clk = Clock()
+    arl.changed("rang", {"id": "a"}, clock=clk)
+    marker = arl.begin_read()                                     # the read starts: marker first
+    clk.t += 0.5
+    arl.changed("dismissed", {"id": "a"}, clock=clk)              # lands mid-read: this read's snapshot may not hold it
+    arl.finish_read(marker, clock=clk)
+    assert _lines(caplog) == ["ALARM_RING_SEEN event=rang ms=500 changes=1"]
+    assert arl._pending is not None and arl._pending[1] == "dismissed"   # still owed to the next read
+
+
+def test_a_failed_read_puts_the_marker_back():
+    clk = Clock()
+    arl.changed("rang", {"id": "a"}, clock=clk)
+    marker = arl.begin_read()
+    arl.abandon_read(marker)
+    assert arl._pending is not None and arl._pending[2] == 1
+
+
+def test_a_missed_read_is_reported_at_the_summary_tick_without_a_later_event(caplog):
+    caplog.set_level(logging.INFO, logger="alarm_ring_lateness")
+    clk = Clock()
+    arl.changed("rang", {"id": "a"}, clock=clk)
+    arl.report_stale(clock=clk)                                   # not stale yet: silent
+    assert _lines(caplog) == []
+    clk.t += arl.STALE_MS / 1000 + 1
+    arl.report_stale(clock=clk)
+    assert _lines(caplog) == ["ALARM_RING_SEEN event=rang ms=-1 changes=1"] and arl._pending is None
+
+
+def test_the_sql_memo_summary_tick_reports_a_stale_change(monkeypatch):
+    import db_pool
+    seen = []
+    monkeypatch.setattr(arl, "report_stale", lambda **k: seen.append(1))
+    db_pool._sql_memo_fill({})
+    assert seen == [1]

@@ -606,6 +606,11 @@ def _sql_memo_fill(c: dict) -> None:
     info = _adapt_sql_memo.cache_info()
     if info.hits < _SQL_MEMO_BASE[0] or info.misses < _SQL_MEMO_BASE[1]:
         _SQL_MEMO_BASE[:] = [0, 0]     # cache_clear() reset the counters
+    try:   # a ring change nobody read is reported at this tick (ALARM_RING_SEEN ms=-1); no timer or thread
+        import alarm_ring_lateness
+        alarm_ring_lateness.report_stale()
+    except Exception:  # noqa: BLE001
+        pass
     c["hits"], c["misses"], c["size"] = info.hits - _SQL_MEMO_BASE[0], info.misses - _SQL_MEMO_BASE[1], info.currsize
     _SQL_MEMO_BASE[:] = [info.hits, info.misses]
 

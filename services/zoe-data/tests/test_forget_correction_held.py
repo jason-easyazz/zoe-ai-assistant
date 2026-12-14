@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import value_correction as vc
+from test_erase_outruns_digest import env  # noqa: F401  (fixture: a MemoryService over a fake collection)
 
 pytestmark = pytest.mark.ci_safe
 
@@ -229,11 +230,55 @@ def test_forget_that_logs_held_and_is_unchanged(monkeypatch, caplog):
     assert reply.startswith("Done") and _held(lines, "last") == 0
 
 
-def test_the_member_erase_calls_the_instrument_after_its_caches():
-    """delete_user needs every store; pinned by source order instead: the instrument runs after the in-process caches go."""
-    src = (SVC / "memory_service.py").read_text()
-    body = src[src.index("forget_redact.clear_turn_caches(user_id)"):]
-    assert 'value_correction.log_held_after_forget("member", user_id)' in body[:2000]
+def _assert_member_erase_order(events):
+    """The member erase must call the instrument once, and only after the in-process caches were cleared."""
+    assert events.count(("held", "member")) == 1, events
+    assert "caches" in events and events.index("caches") < events.index(("held", "member")), events
+
+
+def _member_erase_events(env, monkeypatch):
+    """Run the REAL ``MemoryService.delete_user`` (the existing erase fakes) and record the order of the two calls."""
+    import forget_redact
+    from test_erase_outruns_digest import UID as MEMBER
+
+    svc, _col = env
+    events = []
+    real_clear, real_held = forget_redact.clear_turn_caches, vc.log_held_after_forget
+
+    def clear(uid):
+        events.append("caches")
+        return real_clear(uid)
+
+    def held(path, uid, **k):
+        events.append(("held", path))
+        return real_held(path, uid, **k)
+    monkeypatch.setattr(forget_redact, "clear_turn_caches", clear)
+    monkeypatch.setattr(vc, "log_held_after_forget", held)
+    run(svc.delete_user(MEMBER, actor="test", reason="synthetic erase"))
+    return events
+
+
+def test_the_member_erase_reports_held_after_its_caches(env, monkeypatch, caplog):
+    """Behavioural: a real member erase fires the counter once, AFTER clear_turn_caches, and the line is well-formed."""
+    caplog.set_level(logging.INFO, logger="value_correction")
+    events = _member_erase_events(env, monkeypatch)
+    _assert_member_erase_order(events)
+    assert any(LINE_RE.match(m) and " path=member " in m for m in _lines(caplog))
+
+
+def test_the_member_erase_check_fails_without_the_call(env, monkeypatch):
+    """Control: with the instrument call removed (patched to a no-op that records nothing) the same check must fail."""
+    import memory_service
+    import value_correction
+    monkeypatch.setattr(value_correction, "log_held_after_forget", lambda *a, **k: None)
+    events = []
+    import forget_redact
+    monkeypatch.setattr(forget_redact, "clear_turn_caches", lambda uid: events.append("caches"))
+    run(env[0].delete_user(__import__("test_erase_outruns_digest").UID, actor="test", reason="synthetic erase"))
+    with pytest.raises(AssertionError):
+        _assert_member_erase_order(events)
+    with pytest.raises(AssertionError):
+        _assert_member_erase_order([("held", "member"), "caches"])   # and a call BEFORE the caches fails too
 
 
 def _held(lines, path):
