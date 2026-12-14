@@ -91,6 +91,30 @@ async def test_a_known_bug_that_passes_is_an_unexpected_pass(make_household, tmp
     assert summary["cases"][0]["status"] == "unexpected_pass" and not summary["ok"]
 
 
+async def test_a_crash_in_a_known_bug_case_is_an_error_not_a_known_fail(make_household):
+    case = {"id": "x.y.z", "theme": "x", "known_bug": "synthetic", "steps": [{"as": "ari", "http": ["GET", "/api/nope"], "save": {"v": "no.such.path"}}]}
+    summary = qa_round.summarise("ctl", "lab", [await qa_round.run_case_lab(case, make_household)])
+    assert summary["cases"][0]["status"] == "error" and "error:" in summary["cases"][0]["why"] and not summary["ok"]
+    assert qa_round.scorecard_line(summary) == "QA_ROUND round=ctl mode=lab x=0/1"
+
+
+async def test_a_known_bug_whose_expectation_fails_is_still_a_known_fail(make_household):
+    case = {**copy.deepcopy(_case("lists.fridge.panel_items")), "known_bug": "synthetic control"}
+    case["steps"][-1]["expect"] = [{"status": 418}]
+    summary = qa_round.summarise("ctl", "lab", [await qa_round.run_case_lab(case, make_household)])
+    assert summary["cases"][0]["status"] == "known_fail" and summary["ok"]
+
+
+def test_a_missing_path_fails_every_check_instead_of_reading_as_empty():
+    err = {"detail": "forbidden"}
+    for exp in ({"path": "timers", "len": 0}, {"path": "timers", "equals": []}, {"path": "timers", "truthy": False},
+                {"path": "a.b", "not_contains": "x"}, {"path": "events.*.title", "equals": []}):
+        assert "missing" in (qa_round.check(exp, 403, err, "{}") or ""), exp
+    assert qa_round.check({"path": "timers", "len": 0}, 200, {"timers": []}, "{}") is None
+    assert qa_round.check({"path": "x", "truthy": False}, 200, {"x": None}, "{}") is None       # present-but-null is not missing
+    assert qa_round.pick([1], "3") is qa_round.MISSING
+
+
 def test_live_mode_prints_only_turns_and_no_http_step():
     data = qa_round.load_round(SEEDED)
     turns = qa_round.live_turns(data)

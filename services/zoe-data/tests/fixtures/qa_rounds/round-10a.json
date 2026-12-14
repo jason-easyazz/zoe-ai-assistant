@@ -52,9 +52,11 @@
   {"id": "timers.cancel.never_rings", "theme": "timers", "title": "a cancelled timer is gone and never said",
    "steps": [
     {"as": "ari", "voice": "set a timer for 3 minutes", "save": {"tid": "cards.0.props.timer_id"}},
+    {"as": "bo", "voice": "set a timer for 5 minutes called pasta", "save": {"keep": "cards.0.props.timer_id"}},
     {"as": "guest", "http": ["POST", "/api/skybridge/timers/cancel"], "body": {"timer_id": "${tid}"}, "expect": [{"path": "ok", "equals": false}]},
     {"as": "ari", "http": ["POST", "/api/skybridge/timers/cancel"], "body": {"timer_id": "${tid}"}, "expect": [{"path": "ok", "equals": true}]},
-    {"as": "panel", "http": ["GET", "/api/skybridge/timers"], "expect": [{"path": "timers", "len": 0}]}]},
+    {"as": "panel", "http": ["GET", "/api/skybridge/timers"], "expect": [{"path": "timers", "len": 1}]},
+    {"advance_clock": ["${tid}", "${keep}"], "expect": [{"path": "announcements", "len": 1}, {"path": "announcements.0.message", "equals": "Your Pasta timer is done."}]}]},
   {"id": "alarms.ring.dismiss", "theme": "alarms", "title": "a member's alarm rings at the panel, unlabelled, and the panel dismisses it",
    "steps": [
     {"as": "ari", "http": ["POST", "/api/alarms"], "body": {"time_hhmm": "06:30", "repeat": "once", "label": "Lab early start"}, "save": {"aid": "alarm.id"}},
@@ -84,6 +86,9 @@
     {"as": "ari", "http": ["POST", "/api/reminders/"], "body": {"title": "Lab pills", "due_date": "2099-11-20", "visibility": "personal"}},
     {"as": "bo", "http": ["POST", "/api/calendar/events"], "body": {"title": "Lab clinic", "start_date": "2026-11-20", "visibility": "personal"}},
     {"as": "ari", "voice": "set a timer for 4 minutes"},
+    {"as": "ari", "http": ["POST", "/api/alarms"], "body": {"time_hhmm": "06:00", "repeat": "once", "label": "Lab guest alarm"}, "expect": [{"status": 200}]},
+    {"as": "ari", "http": ["GET", "/api/alarms"], "expect": [{"path": "alarms.*.label", "equals": ["Lab guest alarm"]}]},
+    {"as": "guest", "http": ["GET", "/api/alarms"], "expect": [{"text_not_contains": "Lab"}]},
     {"as": "guest", "http": ["GET", "/api/lists/personal"], "expect": [{"text_not_contains": "Lab"}]},
     {"as": "guest", "http": ["GET", "/api/reminders/"], "expect": [{"text_not_contains": "Lab"}]},
     {"as": "guest", "http": ["GET", "/api/calendar/events"], "query": {"start_date": "2026-11-16", "end_date": "2026-11-30"}, "expect": [{"text_not_contains": "Lab"}]},

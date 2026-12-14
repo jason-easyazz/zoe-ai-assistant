@@ -348,6 +348,19 @@ class LabHousehold:
         hit[1]["expires_at"] = time.time() - 1
         await sky._ring_when_done(sky._timers, timer_id)
 
+    async def advance_clock(self, *timer_ids: str) -> None:
+        """Move the clock past every running timer's due time, then give each listed id its ring pass (a cancelled id too: it must
+        find nothing to ring). Unlike ``ring_timer`` it does not insist the timer still exists."""
+        import time
+
+        import skybridge_service as sky
+
+        for timers in sky._timers._by_owner.values():
+            for t in timers:
+                t["expires_at"] = time.time() - 1
+        for tid in timer_ids:
+            await sky._ring_when_done(sky._timers, tid)
+
     async def tick_alarms(self, at: float):
         import alarms
 

@@ -152,12 +152,38 @@ async def test_a_name_before_the_word_timer_is_the_timers_label(hh):
 
 
 async def test_a_cancelled_timer_never_rings(hh):
+    import skybridge_service as sky
+
     out = await hh.voice("ari", "set a timer for 3 minutes")
     tid = out["cards"][0]["props"]["timer_id"]
+    keep = (await hh.voice("bo", "set a timer for 5 minutes called pasta"))["cards"][0]["props"]["timer_id"]
     assert hh.http("guest", "POST", "/api/skybridge/timers/cancel", {"timer_id": tid}).json()["ok"] is False
     assert hh.http("ari", "POST", "/api/skybridge/timers/cancel", {"timer_id": tid}).json()["ok"] is True
-    assert hh.http("panel", "GET", "/api/skybridge/timers").json()["timers"] == []
-    assert hh.announcements() == []
+    assert [t["id"] for t in hh.http("panel", "GET", "/api/skybridge/timers").json()["timers"]] == [keep]
+    assert tid not in sky._timers._rings                                  # its ring task is gone too
+    assert hh.announcements() == []                                       # nothing yet: neither is due
+    await hh.advance_clock(tid, keep)                                     # the clock passes BOTH due times
+    # control: the timer that was not cancelled rings, so "no ring" for the cancelled one is not a broken lab
+    assert [a["message"] for a in hh.announcements()] == ["Your Pasta timer is done."]
+
+
+async def test_the_clock_advance_does_ring_a_cancel_that_left_the_timer_behind(hh, monkeypatch):
+    """Negative control for the test above: a cancel that says ok but leaves the timer running must be CAUGHT by the advance."""
+    import skybridge_service as sky
+
+    tid = (await hh.voice("ari", "set a timer for 3 minutes"))["cards"][0]["props"]["timer_id"]
+    real = sky._timers.cancel_by_id
+
+    def bad_cancel(owner, timer_id, *, by=None):
+        hit = real(owner, timer_id, by=by)
+        if hit is not None:
+            sky._timers._by_owner.setdefault("ghost", []).append(hit)       # says ok, the timer still runs
+        return hit
+
+    monkeypatch.setattr(sky._timers, "cancel_by_id", bad_cancel)
+    assert hh.http("ari", "POST", "/api/skybridge/timers/cancel", {"timer_id": tid}).json()["ok"] is True
+    await hh.advance_clock(tid)
+    assert [a["message"] for a in hh.announcements()] == ["Your timer is done."]       # ... and the advance catches it
 
 
 # ── alarms ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -211,6 +237,17 @@ def test_the_fridge_rule_the_panel_edits_items_but_never_deletes_the_list(hh):
 
 
 # ── a guest sees nothing ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+async def test_a_guest_cannot_read_an_alarm_a_member_can(hh):
+    aid = hh.http("ari", "POST", "/api/alarms", {"time_hhmm": "06:00", "repeat": "once", "label": "Lab guest alarm"}).json()["alarm"]["id"]
+    mine = hh.http("ari", "GET", "/api/alarms")                                         # control: the owner CAN read it
+    assert mine.status_code == 200 and [a["id"] for a in mine.json()["alarms"]] == [aid]
+    assert mine.json()["alarms"][0]["label"] == "Lab guest alarm"
+    theirs = hh.http("guest", "GET", "/api/alarms")
+    assert theirs.status_code in (200, 403), theirs.status_code
+    assert not (theirs.json().get("alarms") if theirs.status_code == 200 else None)
+    assert "Lab" not in theirs.text and aid not in theirs.text
+
 
 async def test_a_guest_sees_nothing_of_the_household(hh):
     _list(hh, "ari", "Lab private", "personal")

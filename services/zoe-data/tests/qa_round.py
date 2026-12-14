@@ -9,7 +9,8 @@ which fails the CI round like ``xfail(strict=True)``), ``expect_note`` (what the
 
 Step kinds (lab): ``{"as": who, "http": [METHOD, path], "body": {...}, "query": {...}}`` (real HTTP), ``{"as", "say": text,
 "card": {"id", "title", "day"}}`` (typed Skybridge, the card path), ``{"as", "voice": text}`` (a spoken turn at the panel),
-``{"ring_timer": "${var}"}``, ``{"tick_alarm": "${var}"}``, ``{"detect": text}`` (the pure safety floors: ``medical`` /
+``{"ring_timer": "${var}"}``, ``{"advance_clock": ["${var}", ...]}`` (every running timer falls due; the listed ids get their
+ring pass, so a cancelled one is shown NOT to ring), ``{"tick_alarm": "${var}"}``, ``{"detect": text}`` (the pure safety floors: ``medical`` /
 ``distress`` tiers). A step may ``save`` values (``{"var": "dotted.path"}``) and ``expect`` checks: ``{"status": 200}`` or
 ``{"path": "a.b" | "a.*.c", <op>: value}`` with op one of ``equals``, ``contains``, ``not_contains``, ``len``, ``truthy``
 (bool), ``text_not_contains`` (the whole response body). ``${var}`` is substituted in every string.
@@ -33,7 +34,20 @@ import sys
 from pathlib import Path
 from typing import Any
 
-STATUSES = ("pass", "fail", "known_fail", "unexpected_pass", "not_run")
+STATUSES = ("pass", "fail", "known_fail", "unexpected_pass", "error", "not_run")
+
+
+class _Missing:
+    """A path that is not in the response (an error body, a renamed field): never an empty collection, never a value."""
+
+    def __repr__(self) -> str:
+        return "<missing>"
+
+    def __bool__(self) -> bool:
+        return False
+
+
+MISSING = _Missing()
 _VAR = re.compile(r"\$\{(\w+)\}")
 
 
@@ -60,15 +74,25 @@ def _sub(value: Any, env: dict) -> Any:
 
 
 def pick(obj: Any, path: str) -> Any:
-    """``a.b.0.c``; ``*`` maps over a list (``events.*.title``)."""
+    """``a.b.0.c``; ``*`` maps over a list (``events.*.title``). A path that is not there is ``MISSING``, never None / empty."""
+    if obj is MISSING:
+        return MISSING
     if path in ("", "."):
         return obj
     head, _, rest = path.partition(".")
     if head == "*":
-        return [pick(o, rest) for o in (obj or [])]
+        if not isinstance(obj, list):
+            return MISSING
+        got = [pick(o, rest) for o in obj]
+        return MISSING if any(g is MISSING for g in got) else got
     if isinstance(obj, list):
-        return pick(obj[int(head)], rest)
-    return pick((obj or {}).get(head), rest)
+        try:
+            return pick(obj[int(head)], rest)
+        except (ValueError, IndexError):
+            return MISSING
+    if isinstance(obj, dict) and head in obj:
+        return pick(obj[head], rest)
+    return MISSING
 
 
 def check(expect: dict, status: int, body: Any, text: str) -> str | None:
@@ -78,6 +102,8 @@ def check(expect: dict, status: int, body: Any, text: str) -> str | None:
     if "text_not_contains" in expect:
         return None if expect["text_not_contains"] not in text else f"response carries {expect['text_not_contains']!r}"
     got = pick(body, expect.get("path", ""))
+    if got is MISSING:
+        return f"{expect.get('path', '')} is missing from the response (status {status})"
     if "equals" in expect:
         return None if got == expect["equals"] else f"{expect['path']} = {got!r}, expected {expect['equals']!r}"
     if "contains" in expect:
@@ -118,6 +144,9 @@ async def _lab_step(hh, step: dict) -> tuple[int, Any, str]:
     if "ring_timer" in step:
         await hh.ring_timer(step["ring_timer"])
         return 200, {"announcements": hh.announcements()}, json.dumps(hh.announcements())
+    if "advance_clock" in step:
+        await hh.advance_clock(*step["advance_clock"])
+        return 200, {"announcements": hh.announcements()}, json.dumps(hh.announcements())
     if "tick_alarm" in step:
         fire_at = hh.db.rows("SELECT next_fire_at FROM alarms WHERE id = ?", (step["tick_alarm"],))[0]["next_fire_at"]
         events = await hh.tick_alarms(fire_at + 1)
@@ -140,12 +169,15 @@ async def run_case_lab(case: dict, make_household) -> dict:
     hh = make_household()
     env: dict[str, Any] = {}
     why = None
+    errored = False
     try:
         for n, raw in enumerate(case["steps"], 1):
             step = _sub(raw, env)
             status, body, text = await _lab_step(hh, step)
             for name, path in (step.get("save") or {}).items():
                 env[name] = pick(body, path)
+                if env[name] is MISSING:
+                    raise LookupError(f"save {name!r}: {path} is missing from the response (status {status})")
             for exp in step.get("expect") or []:
                 why = check(exp, status, body, text)
                 if why:
@@ -157,8 +189,11 @@ async def run_case_lab(case: dict, make_household) -> dict:
             why = f"{len(hh.brain_calls)} turn(s) fell through to the (fake) brain"
     except Exception as exc:  # noqa: BLE001 - a crashed case is a failed case, with its reason
         why = f"error: {type(exc).__name__}: {str(exc)[:160]}"
+        errored = True
     passed = why is None
-    if case.get("known_bug"):
+    if errored:  # a crash is never a known bug: it is a broken setup, whatever the case claims
+        status = "error"
+    elif case.get("known_bug"):
         status = "unexpected_pass" if passed else "known_fail"
         why = (f"known bug no longer reproduces: {case['known_bug']}" if passed else f"known bug: {case['known_bug']} ({why})")
     else:
@@ -171,7 +206,7 @@ def summarise(round_id: str, mode: str, results: list[dict]) -> dict:
     for r in results:
         themes.setdefault(r["theme"], {s: 0 for s in STATUSES})[r["status"]] += 1
     return {"round": round_id, "mode": mode, "cases": sorted(results, key=lambda r: r["id"]),
-            "themes": dict(sorted(themes.items())), "ok": not any(r["status"] in ("fail", "unexpected_pass") for r in results)}
+            "themes": dict(sorted(themes.items())), "ok": not any(r["status"] in ("fail", "unexpected_pass", "error") for r in results)}
 
 
 def markdown(summary: dict) -> str:
@@ -186,7 +221,7 @@ def scorecard_line(summary: dict) -> str:
     """One line the felt scorecard reads: ``QA_ROUND round=10a mode=lab calendar=5/5 lists=2/2 ...`` (passed/run, not_run apart)."""
     parts = [f"QA_ROUND round={summary['round']} mode={summary['mode']}"]
     for theme, c in summary["themes"].items():
-        run = c["pass"] + c["fail"] + c["known_fail"] + c["unexpected_pass"]
+        run = c["pass"] + c["fail"] + c["known_fail"] + c["unexpected_pass"] + c["error"]
         parts.append(f"{theme}={c['pass']}/{run}" + (f"+{c['not_run']}nr" if c["not_run"] else ""))
     return " ".join(parts)
 

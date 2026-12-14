@@ -27,7 +27,7 @@ user is not a member.
 ## Statuses
 
 `pass`, `fail`, `known_fail` (a case marked `known_bug` that still fails), `unexpected_pass` (a `known_bug` case that now
-passes: update the round), `not_run` (`live_only`: needs the brain and the palace, so the lab cannot judge it). Results are
+passes: update the round), `error` (the case crashed or a response path was missing: a broken setup, never a known bug; fails the round), `not_run` (`live_only`: needs the brain and the palace, so the lab cannot judge it). Results are
 sorted by case id, so `diff round-10a-lab.md round-10b-lab.md` shows exactly what moved.
 
 ## Rules
