@@ -33,7 +33,7 @@ _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
 # _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
 _vd_mark_ready() {
-  printf '%s  %s\n' "$2" "$(_vd_size "$3")" > "$1" 2>/dev/null || {
+  printf '%s  %s\n' "$2" "$(_vd_size "$3")" 2>/dev/null > "$1" || {
     err "$4 is in place and verified, but I could not write its marker file ($1), so I am reporting a failure. Remove whatever is at that path and run this again."
     return 1
   }
@@ -58,8 +58,12 @@ verified_download() {
   mkdir -p "$dir" || { err "I could not create the folder $dir, so $name was not downloaded."; return 1; }
 
   if [[ -z "$sha" ]]; then
-    warn "$name has no pinned checksum yet, so I cannot prove it is the right file; it is used as it is."
-    [[ -s "$final" ]] && { ok "$name already present, skipping"; return 0; }
+    # No pin: first install only. A file already there is never replaced by unverified bytes.
+    if [[ -s "$final" ]]; then
+      warn "$name has no pinned checksum yet, so I cannot prove the file in place is right; I kept it and downloaded nothing."
+      return 0
+    fi
+    warn "$name has no pinned checksum yet, so I cannot prove the download is the right file; it is installed unverified."
   elif [[ -s "$final" ]]; then
     # A .ready marker is only a note of a past check: it does not prove the bytes still match, so always re-hash.
     if [[ -z "$bytes" || "$(_vd_size "$final")" == "$bytes" ]] && [[ "$(_vd_hash "$final")" == "$sha" ]]; then

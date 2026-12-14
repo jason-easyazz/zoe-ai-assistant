@@ -7,7 +7,7 @@
 #   - mtp-gemma-4-E4B-it.gguf              (~60 MB)  — the MTP speculative drafter
 # Optionally also fetches the two-stage router decoder (FunctionGemma-270M).
 #
-# Safe to re-run: a file that already matches its pinned sha256 (models.lock) is not fetched again; a download goes to
+# Safe to re-run: a file that already matches its pinned sha256 (models.lock) is not fetched again (an UNSET pin: an existing file is kept, never replaced; a missing one is installed unverified, with a warning); a download goes to
 # <name>.part (resumable), is renamed only after size + sha256 match, then <name>.ready is written last. A failure is one
 # plain sentence and a non-zero exit; an existing good file is never deleted. Overrides: ZOE_MODELS_LOCK, ZOE_MODEL_BASE_URL.
 #
@@ -53,8 +53,13 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     ok "router model already present — skipping"
   else
     warn "The router decoder is not pinned (it is replaced by design), so it is not checksum-verified."
-    have_cmd hf || have_cmd huggingface-cli || die "The router download needs the 'hf' tool (pip3 install -U 'huggingface_hub[cli]'), which is not installed."
+    # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
+    if ! have_cmd hf && ! have_cmd huggingface-cli; then
+      log "Installing huggingface_hub CLI…"
+      pip3 install -U "huggingface_hub[cli]" || die "I could not install the Hugging Face tool the router download needs. Run: pip3 install -U 'huggingface_hub[cli]'"
+    fi
     HF="hf"; have_cmd hf || HF="huggingface-cli"
+    have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
     mkdir -p "$ROUTER_DIR"
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 || true
     compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || die "The router decoder download produced no model file; it is built on the box, so skip --with-router."

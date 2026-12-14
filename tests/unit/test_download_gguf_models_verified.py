@@ -3,14 +3,18 @@
 Runs the real script with a FAKE curl and FAKE df on PATH and a tiny fake models.lock in a temp dir; no network, no
 real model. Pinned behaviours: a good file passes and gets .ready; a corrupt file is refused with one plain sentence,
 no .ready and the old good file survives; a .part is resumed (curl -C -) and only renamed after the hash matches; too
-little space is refused before curl is ever called; an already-verified file is not fetched again; an UNSET pin warns
-and still downloads.
+little space is refused before curl is ever called; an already-verified file is not fetched again; an UNSET pin never replaces an existing file (it is kept, nothing is
+fetched) and only installs, with a warning, when nothing is there yet; an unwritable marker path shows only the plain
+sentence; --with-router installs the Hugging Face CLI when neither hf nor huggingface-cli is present.
 
 Negative controls run (break the code, see it fail, restore): (a) skipping the hash comparison in verified_download
 made test_corrupt_download_is_refused fail; (b) removing the free-space check made test_too_little_space_refused_before_download
 fail; (c) dropping the .ready short-circuit/hash match made test_already_verified_is_not_fetched_again fail;
 (d) reverting df to unformatted awk output made the large-free-space tests fail; (e) making lock_pin return an empty pin on a
-missing/malformed lock made the fail-closed tests fail; (f) pointing the drafter URL at MTP/ made the good-download test fail.
+missing/malformed lock made the fail-closed tests fail; (f) pointing the drafter URL at MTP/ made the good-download test fail; (g) restoring the old "UNSET installs over any file"
+branch made test_unset_pin_never_replaces_existing_file fail; (h) moving the redirect back before 2> made
+test_marker_write_failure_is_loud fail on the extra shell error line; (i) dropping the pip3 install step made
+test_router_installs_hf_cli_when_missing fail.
 """
 from __future__ import annotations
 
@@ -172,13 +176,27 @@ def _edit_lock(env, fn):
     p.write_text(json.dumps(d))  # single line on purpose: the parser must not depend on layout
 
 
-def test_unset_pin_warns_and_still_downloads_only_that_file(env):
+def test_unset_pin_installs_when_nothing_is_there(env):
+    """First install stays possible: no file yet + UNSET pin = downloaded, with a warning, no .ready marker."""
     _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
     r = env.run()
     assert r.returncode == 0, r.stderr
-    assert "no pinned checksum yet" in r.stderr
-    assert (env.models / BRAIN).exists() and not (env.models / f"{BRAIN}.ready").exists()
+    assert "no pinned checksum yet" in r.stderr and "installed unverified" in r.stderr
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES and not (env.models / f"{BRAIN}.ready").exists()
     assert (env.models / f"{MTP}.ready").exists()  # the other entry was still verified
+
+
+def test_unset_pin_never_replaces_existing_file(env):
+    """An UNSET pin must not let arbitrary downloaded bytes replace a good model: the file is kept, curl is never called
+    for it. Control: the old code (no early return for an existing file) re-downloaded and overwrote it."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"old-good-file")
+    _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert (env.models / BRAIN).read_bytes() == b"old-good-file"
+    assert not any(BRAIN in c for c in fetches(env))
+    assert "I kept it and downloaded nothing" in r.stderr
 
 
 def test_minified_valid_lock_still_verifies(env):
@@ -261,3 +279,29 @@ def test_marker_write_failure_is_loud(env):
     r = env.run()
     assert r.returncode != 0
     assert "could not write its marker" in r.stderr
+    assert "Is a directory" not in r.stderr          # bash's own redirect error must not precede the plain sentence
+    assert r.stderr.lstrip().splitlines()[0].count("could not write its marker") == 1
+
+
+def test_router_installs_hf_cli_when_missing(env, tmp_path):
+    """--with-router on a host with no hf / huggingface-cli: a (fake) pip3 is called and the router download then runs.
+    PATH is a private dir of symlinks (no real hf). Control: remove the pip3 install step; the run then dies."""
+    import shutil
+    safe = tmp_path / "safe"; safe.mkdir()
+    for t in ("bash", "env", "python3", "awk", "tail", "tr", "stat", "du", "cut", "find", "head", "rm", "mkdir", "dirname",
+              "cat", "sed", "grep", "rmdir", "date", "sort", "tput", "sleep", "touch", "ls", "basename", "readlink", "uname", "cp", "chmod", "tee"):
+        w = shutil.which(t, path=os.environ["PATH"])
+        if w and not (safe / t).exists():
+            (safe / t).symlink_to(w)
+    bindir = Path(env.env["PATH"].split(":")[0])
+    (bindir / "pip3").write_text('#!/usr/bin/env bash\necho "pip3 $*" >> "$FAKE_LOG"\n'
+        'printf \'#!/usr/bin/env bash\\nwhile [ $# -gt 0 ]; do [ "$1" = --local-dir ] && d="$2"; shift; done\\n'
+        'mkdir -p "$d"; echo x > "$d/router.gguf"\\n\' > "$FAKE_BIN/hf"\nchmod +x "$FAKE_BIN/hf"\n')
+    (bindir / "pip3").chmod(0o755)
+    env.env["PATH"] = f"{bindir}:{safe}"
+    env.env["FAKE_BIN"] = str(bindir)
+    r = subprocess.run(["bash", str(SCRIPT), "--models-dir", str(env.models), "--with-router"], env=env.env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert any(c.startswith("pip3 install") and "huggingface_hub" in c for c in calls(env))
+    assert (tmp_path / "models/functiongemma-270m/router.gguf").exists()
