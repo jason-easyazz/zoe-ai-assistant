@@ -12,7 +12,10 @@ pytestmark = pytest.mark.ci_safe
 async def test_simple_reminder_slots_skip_llm_extractor(monkeypatch):
     module = types.ModuleType("nlu_extractor")
 
+    calls = []
+
     async def fail_extract(_intent_name, _raw):
+        calls.append(_intent_name)                           # recorded, not only raised: a broad except in the router must not hide a call
         raise AssertionError("simple reminder should not call the LLM slot extractor")
 
     module.extract_slots_for_intent = fail_extract
@@ -20,16 +23,16 @@ async def test_simple_reminder_slots_skip_llm_extractor(monkeypatch):
 
     from intent_router import detect_and_extract_intent
 
-    started = time.perf_counter()
+    # The speed this test protects is "no LLM call" (the extractor stub records any call). A wall-clock budget (< 100 ms) failed on a loaded box
+    # (113.6 ms on clean main, 2026-12-13) without any extractor call, so the call itself is the assertion.
     intent = await detect_and_extract_intent("remind me to call mum tomorrow at 10am", user_id="guest")
-    latency_ms = (time.perf_counter() - started) * 1000
 
     assert intent is not None
     assert intent.name == "reminder_create"
     assert intent.slots["title"] == "call mum"
     assert intent.slots["time"] == "10:00"
     assert intent.slots["date"]
-    assert latency_ms < 100
+    assert calls == []
 
 
 @pytest.mark.asyncio
