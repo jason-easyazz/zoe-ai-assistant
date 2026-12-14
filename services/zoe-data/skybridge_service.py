@@ -2944,6 +2944,14 @@ def _log_router_gate(intent: SkybridgeIntent, decision: str, reason: str, router
     )
 
 
+def _room_voice_on() -> bool:
+    """``ZOE_ROOM_VOICE`` (default off): a spoken home command is scoped to the room of the panel that heard it, as a typed
+    one already is. Off = a spoken turn has no room, exactly as before."""
+    from typed_env import env_bool
+
+    return env_bool("ZOE_ROOM_VOICE", False)
+
+
 async def _room_eids_for_context(
     context: dict[str, Any] | None, db: Any | None
 ) -> set[str]:
@@ -2956,6 +2964,12 @@ async def _room_eids_for_context(
     wrong room — it can only decline to help.
     """
     panel_id = str((context or {}).get("panel_id") or "").strip()
+    if not panel_id and _room_voice_on():
+        # A SPOKEN turn: its stored context carries no panel id, but the voice lane names the panel that heard it as the
+        # turn's ``surface`` (owner 2026-12-09: "when someone says turn on the light, she picks the one in her room").
+        import list_service
+
+        panel_id = str(list_service.current_surface.get() or "").strip()
     if not panel_id:
         return set()
     try:
@@ -2981,7 +2995,8 @@ def _bind_turn_surface(fn):
         import list_service
 
         # ``surface``: the caller's panel id, said outright. The voice lane MUST pass it: its stored Skybridge context carries no
-        # panel id (adding one there would also room-scope its home commands). A caller that does not say falls back to
+        # panel id (adding one there would also room-scope its home commands; that scoping is now opt-in through
+        # ``ZOE_ROOM_VOICE``, which reads this surface in ``_room_eids_for_context``). A caller that does not say falls back to
         # ``context.panel_id`` (the typed panel sends one), else "" (no panel).
         surface = kw.pop("surface", None)
         ctx = kw.get("context")

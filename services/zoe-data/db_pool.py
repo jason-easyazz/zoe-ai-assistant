@@ -73,6 +73,23 @@ async def _acquire(pool, timeout_s: float | None = None):
         logger.error("db_pool: %s", msg)
         raise PoolExhaustedError(msg) from None
     _update_pool_gauges(pool)
+    import night_dry_run
+    if night_dry_run.active():
+        # A night job's practice run: every transaction on this connection is READ ONLY at Postgres (fail-closed: a write the classifier
+        # misses, e.g. ``SELECT nextval(...)``, is refused by the server), also on a pool opened before the mode. The pool's release resets
+        # the session (``RESET ALL``), so the connection is writable again for the next ordinary user.
+        try:
+            await conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        except BaseException:              # failed or cancelled: this connection is never handed out (closed, then returned)
+            try:
+                conn.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await _release_safely(pool, conn)
+            except BaseException:  # noqa: BLE001 - the original error is the one to raise
+                pass
+            raise
     return conn
 
 
@@ -186,11 +203,17 @@ async def init_pool() -> asyncpg.Pool:
             "POSTGRES_URL environment variable is not set. "
             "Cannot initialize PostgreSQL connection pool."
         )
+    import night_dry_run
+
+    # A night job's practice run (night_dry_run.enable() before this call): the pool is READ ONLY at the server, so even a raw
+    # connection's write is refused by Postgres. Otherwise the call is exactly what it was.
+    read_only = {"server_settings": {"default_transaction_read_only": "on"}} if night_dry_run.enabled() else {}   # never for a scope
     _pool = await asyncpg.create_pool(
         postgres_url,
         min_size=2,
         max_size=10,
         command_timeout=30,
+        **read_only,
     )
     _pool_loop = current_loop
     _ever_initialised = True
@@ -231,6 +254,18 @@ def _parse_status_rowcount(status: str) -> int:
         return int(status.rsplit(None, 1)[-1])
     except (AttributeError, ValueError, IndexError):
         return -1
+
+
+_SQL_METHODS = frozenset({"fetch", "fetchrow", "fetchval", "execute", "executemany"})
+
+
+def _dry_run_refuses(sql: str) -> bool:
+    """True (and counted) when a night job's practice run meets a write statement: it is never sent."""
+    import night_dry_run
+    if night_dry_run.active() and night_dry_run.is_write_sql(sql):
+        night_dry_run.would(night_dry_run.sql_kind(sql))
+        return True
+    return False
 
 
 class _Cursor:
@@ -337,6 +372,8 @@ class AsyncpgCompat:
 
     async def _do_execute(self, sql: str, params) -> _Cursor:
         sql_pg, args = _adapt_params(sql, params)
+        if _dry_run_refuses(sql_pg):                     # a night job's practice run: counted, never sent
+            return _Cursor([], rowcount=0)
         stripped = sql_pg.strip().upper().lstrip("(")
         if (
             stripped.startswith("SELECT")
@@ -365,8 +402,14 @@ class AsyncpgCompat:
         pass  # connection managed by pool
 
     def __getattr__(self, name: str):
-        """Delegate native asyncpg methods (fetch, fetchrow, fetchval, execute)."""
-        return getattr(self._conn, name)
+        """Delegate native asyncpg methods (fetch, fetchrow, fetchval, execute). In a night job's practice run a write statement
+        through them is counted and answered empty (``night_dry_run.read_only_sql``)."""
+        attr = getattr(self._conn, name)
+        if name in _SQL_METHODS:
+            import night_dry_run
+            if night_dry_run.active():
+                return night_dry_run.read_only_sql(name, attr)
+        return attr
 
     async def __aenter__(self):
         return self
