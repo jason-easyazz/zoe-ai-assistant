@@ -181,8 +181,9 @@ def test_hundred_reproducible_and_resume(setup):
     more, _ = execute(setup, max_experiments=1)
     assert (more[0]['knob'], more[0]['value']) not in {(r['knob'], r['value']) for r in rows}
     print('\n[lab] 100-experiment tally:', json.dumps(report, sort_keys=True))
-    # Retain only aggregate evidence in the worktree, no turn payloads.
-    (Path(__file__).parent / 'fake-tally.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+    # Aggregate evidence only, no turn payloads, and only under the test's own temp folder: a test never writes
+    # beside itself (that is the checkout it runs from).
+    (output / 'fake-tally.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
 
 
 def test_replay_never_starts():
