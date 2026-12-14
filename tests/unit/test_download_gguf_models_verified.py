@@ -82,6 +82,12 @@ def calls(env):
     return [line for line in env.log.read_text().splitlines() if line]
 
 
+def fetches(env):
+    """Only the downloads. A file on disk is hashed again on every run by design (the marker alone is never trusted),
+    so "not fetched again" counts curl calls, never hash calls."""
+    return [c for c in calls(env) if c.startswith("curl ")]
+
+
 def test_good_download_passes_and_writes_ready_last(env):
     r = env.run()
     assert r.returncode == 0, r.stderr
@@ -142,10 +148,11 @@ def test_too_little_space_refused_before_download(env):
 
 def test_already_verified_is_not_fetched_again(env):
     assert env.run().returncode == 0
-    n = len(calls(env))
+    n, hashed = len(fetches(env)), calls(env).count("hash")
     r = env.run()
     assert r.returncode == 0
-    assert len(calls(env)) == n
+    assert len(fetches(env)) == n
+    assert calls(env).count("hash") > hashed     # verified again from the bytes, not taken on the marker's word
     assert "already verified" in r.stdout
 
 
@@ -154,7 +161,7 @@ def test_existing_good_file_without_ready_is_adopted_not_refetched(env):
     (env.models / BRAIN).write_bytes(BRAIN_BYTES)
     (env.models / MTP).write_bytes(MTP_BYTES)
     assert env.run().returncode == 0
-    assert calls(env) == []
+    assert fetches(env) == [] and "hash" in calls(env)     # adopted because its bytes match the pin
     assert (env.models / f"{BRAIN}.ready").exists()
 
 
