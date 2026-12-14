@@ -86,27 +86,14 @@
   "job:omi_day_review",
   "job:self_review",
   "tool:activate_abilities",
-  "tool:add_calendar_event",
-  "tool:add_reminder",
-  "tool:add_to_list",
-  "tool:alarm",
-  "tool:create_note",
   "tool:get_time",
   "tool:get_weather",
-  "tool:home",
-  "tool:journal",
   "tool:list_reminders",
-  "tool:list_remove",
-  "tool:media",
   "tool:memory_retire",
-  "tool:note_search",
-  "tool:people",
   "tool:recall_memory",
   "tool:remember_emotional_moment",
-  "tool:remember_fact",
   "tool:shopping_list_add",
   "tool:show_calendar",
-  "tool:show_list",
-  "tool:web_search"
+  "tool:show_list"
  ]
 }
