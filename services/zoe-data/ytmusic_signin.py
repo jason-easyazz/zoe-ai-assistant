@@ -680,6 +680,9 @@ async def _run_watcher(session: dict[str, Any]) -> None:
                             logger.info("ytmusic sign-in: validation failed — new cookie is not "
                                         "signed in yet; will re-check")
                         session["rejected_fp"] = fingerprint
+                    if fingerprint == session.get("rejected_fp"):
+                        # Any answer but "signed in" (an unclear one too) restarts
+                        # the wait, so a rejected cookie is never asked every poll.
                         session["rejected_at"] = time.monotonic()
             await asyncio.sleep(_POLL_S)
         session["state"] = "timeout"

@@ -677,6 +677,23 @@ async def test_a_cookie_youtube_keeps_rejecting_is_never_saved(monkeypatch):
     await ys.cancel_session(res["session_id"])
 
 
+async def test_an_unclear_answer_after_a_rejection_still_waits_before_asking_again(monkeypatch):
+    # False, then None (YouTube unreachable): the wait restarts on the None too,
+    # or the rejected cookie would be asked about on every poll from then on.
+    ctx, procs = _stub_rig(monkeypatch, [], then=FRESH_COOKIES)
+    monkeypatch.setattr(ys, "SESSION_TIMEOUT_S", 30)
+    monkeypatch.setattr(ys, "_REJECTED_RETRY_S", 0.2)
+    seen = _validator(monkeypatch, False, default=None)
+    saves = _no_save(monkeypatch)
+
+    res = await ys.start_session()
+    await _let_watcher_poll(60)  # ~0.6 s of 0.01 s polls: about three waits, not sixty asks
+
+    assert 2 <= len(seen) <= 6, seen
+    assert saves == [] and ys.session_status(res["session_id"])["state"] == "awaiting_login"
+    await ys.cancel_session(res["session_id"])
+
+
 async def test_no_cookie_at_start_then_cookie_appears_is_harvested(monkeypatch):
     ctx, _procs = _stub_rig(monkeypatch, [], then=FRESH_COOKIES, after=2)
     seen = _validator(monkeypatch, True)
