@@ -143,11 +143,25 @@ def _palace_client(data_dir: str) -> Any:
                     # keep hnswlib's index-file writes free of the remains of freed text. See memory_residue.
                     import memory_residue
                     memory_residue.enable_heap_scrub()
+                import night_dry_run
+                practice = night_dry_run.active()
+                if practice and not os.path.isfile(os.path.join(key, "chroma.sqlite3")):
+                    return night_dry_run.empty_client()   # a practice run on a store that does not exist yet: empty, nothing created
                 import chromadb
                 _check_palace_format(key, getattr(chromadb, "__version__", "0"))
-                client = chromadb.PersistentClient(path=key)
+                if practice:
+                    # chromadb 1.5.9 opens with migrations "apply" (rust/sqlite/src/config.rs): an out-of-date store would be migrated,
+                    # a write. "validate" opens an up-to-date store without changing it and refuses one that needs a migration.
+                    try:
+                        client = chromadb.PersistentClient(path=key, settings=chromadb.Settings(migrations="validate"))
+                    except Exception as exc:  # noqa: BLE001 - the type only
+                        raise night_dry_run.StoreNeedsMigration(f"cannot practise on a store that needs migration ({type(exc).__name__})") from None
+                else:
+                    client = chromadb.PersistentClient(path=key)
                 _AUDIT_CLIENTS[key] = client
-    return client
+    import night_dry_run
+    # a night job's practice run: every collection this client hands out refuses writes (counted), whoever asks for it
+    return night_dry_run.read_only_client(client) if night_dry_run.active() else client
 
 
 def _check_palace_format(palace_dir: str, chromadb_version: str) -> None:
@@ -5173,7 +5187,8 @@ class MemoryService:
         # Every executor call holds a collection lease for its whole duration, so the
         # index compaction can drain in-flight work before it swaps the collection.
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _leased_call, fn, *args)
+        import night_dry_run    # run_in_executor does not copy the context: a practice run's mode goes with the call (carry)
+        return await loop.run_in_executor(None, night_dry_run.carry(_leased_call), fn, *args)
 
     def _track_background_task(self, coro, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)
@@ -5657,6 +5672,9 @@ class MemoryService:
         vs 44-58 ms without, against the fallback's 0.40 s budget. Coalescing keeps a burst of packets (the harness, a busy
         household) to one write per user instead of two per packet. Same final metadata: ``access_count`` +1 per read that
         returned the row, the same distinct-query bookkeeping; only ``last_accessed`` is the flush time."""
+        import night_dry_run
+        if night_dry_run.skip("memory.tick_access"):     # a night job's practice run: the tick is a write, suppressed at its source
+            return
         delay = _tick_defer_s()
         if delay <= 0.0:
             coro = self._tick_access(user_id, ids) if query is None else self.tick_access(user_id, ids, query=query)
@@ -6066,7 +6084,9 @@ def get_memory_service() -> MemoryService:
     global _service_singleton
     if _service_singleton is None:
         _service_singleton = MemoryService()
-    return _service_singleton
+    import night_dry_run
+    # a night job's practice run: reads are the real ones, every write method is counted and refused
+    return night_dry_run.read_only_memory(_service_singleton) if night_dry_run.active() else _service_singleton
 
 
 __all__ = ["MemoryService", "MemoryRef", "MemoryServiceError", "get_memory_service", "scrub_pii"]
