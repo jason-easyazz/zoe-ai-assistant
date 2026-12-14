@@ -26,9 +26,9 @@ PY
 }
 
 # Free bytes as a plain integer. No awk integer formatting: mawk's printf %d saturates at 2^31 (a ~4.2 GB need would be refused).
-_vd_free_bytes() { df --output=avail -B1 "$1" | tail -n 1 | tr -d '[:space:]'; }
-_vd_size() { stat -c %s "$1"; }
-_vd_hash() { sha256sum "$1" | awk '{print $1}'; }
+_vd_free_bytes() { df --output=avail -B1 "$1" 2>/dev/null | tail -n 1 | tr -d '[:space:]'; }
+_vd_size() { stat -c %s "$1" 2>/dev/null; }
+_vd_hash() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
 # _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
@@ -43,7 +43,7 @@ _vd_mark_ready() {
 verified_download() {
   local dir="$1" name="$2" url="$3" lock="$4"
   local final="$dir/$name" part="$dir/$name.part" ready="$dir/$name.ready"
-  local sha bytes got need free have
+  local sha bytes got need have
   local pin rc=0
   pin="$(lock_pin "$lock" "$name")" || rc=$?
   case "$rc" in
@@ -53,18 +53,20 @@ verified_download() {
     *) err "The model checksum list has a damaged entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
   esac
   sha="${pin%% *}"; bytes="${pin##* }"
-  [[ "$sha" == "UNSET" ]] && sha=""
-  [[ "$bytes" == "-" ]] && bytes=""
-  mkdir -p "$dir" || { err "I could not create the folder $dir, so $name was not downloaded."; return 1; }
-
-  if [[ -z "$sha" ]]; then
-    # No pin: first install only. A file already there is never replaced by unverified bytes.
+  # Both pins are required to install anything. Without them an existing file is left alone and nothing is fetched.
+  if [[ "$sha" == "UNSET" || "$bytes" == "-" ]]; then
+    local missing="checksum"; [[ "$sha" != "UNSET" ]] && missing="size"
+    [[ "$sha" == "UNSET" && "$bytes" == "-" ]] && missing="checksum and size"
     if [[ -s "$final" ]]; then
-      warn "$name has no pinned checksum yet, so I cannot prove the file in place is right; I kept it and downloaded nothing."
+      warn "$name has no pinned $missing yet, so I kept the file already in place untouched and downloaded nothing."
       return 0
     fi
-    warn "$name has no pinned checksum yet, so I cannot prove the download is the right file; it is installed unverified."
-  elif [[ -s "$final" ]]; then
+    err "$name has no pinned $missing in the model checksum list, so I will not install it without proof it is the right file."
+    return 1
+  fi
+  mkdir -p "$dir" 2>/dev/null || { err "I could not create the folder $dir, so $name was not downloaded."; return 1; }
+
+  if [[ -s "$final" ]]; then
     # A .ready marker is only a note of a past check: it does not prove the bytes still match, so always re-hash.
     if [[ -z "$bytes" || "$(_vd_size "$final")" == "$bytes" ]] && [[ "$(_vd_hash "$final")" == "$sha" ]]; then
       _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1
@@ -73,10 +75,10 @@ verified_download() {
     warn "The existing $name does not match its checksum, so I will download a fresh copy and keep the old one until it is proven good."
   fi
 
-  rm -f "$ready"
+  rm -f "$ready" 2>/dev/null
   if [[ -n "$bytes" ]]; then
     got=0; [[ -f "$part" ]] && got="$(_vd_size "$part")"
-    (( got > bytes )) && { rm -f "$part"; got=0; }
+    (( got > bytes )) && { rm -f "$part" 2>/dev/null; got=0; }
     need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
     if (( have < need )); then
       err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir. Free up space and run this again."
@@ -94,12 +96,12 @@ verified_download() {
 
   if [[ -n "$sha" ]]; then
     if [[ -n "$bytes" && "$(_vd_size "$part")" != "$bytes" ]] || [[ "$(_vd_hash "$part")" != "$sha" ]]; then
-      rm -f "$part"
+      rm -f "$part" 2>/dev/null
       err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy. Run this again, and if it repeats check the network."
       return 1
     fi
   fi
-  mv -f "$part" "$final" || { err "I could not move the finished $name into place in $dir."; return 1; }
+  mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir."; return 1; }
   if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1; fi
   ok "$name downloaded${sha:+ and verified}"
   return 0

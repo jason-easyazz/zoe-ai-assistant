@@ -176,27 +176,78 @@ def _edit_lock(env, fn):
     p.write_text(json.dumps(d))  # single line on purpose: the parser must not depend on layout
 
 
-def test_unset_pin_installs_when_nothing_is_there(env):
-    """First install stays possible: no file yet + UNSET pin = downloaded, with a warning, no .ready marker."""
-    _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
+def _plain_one_line(r):
+    lines = [l for l in r.stderr.splitlines() if l.strip()]
+    assert len(lines) == 1, r.stderr
+    return lines[0]
+
+
+@pytest.mark.parametrize("edit,missing", [
+    (lambda m: m.update(sha256="UNSET"), "checksum"),
+    (lambda m: m.pop("bytes"), "size"),
+    (lambda m: (m.update(sha256="UNSET"), m.pop("bytes")), "checksum and size"),
+])
+def test_missing_pin_never_installs_when_nothing_is_there(env, edit, missing):
+    """UNSET sha or missing size: nothing is fetched or installed, one plain sentence naming the missing pin.
+    Control: the 8833996b6 code installed the file unverified (exit 0)."""
+    _edit_lock(env, lambda d: edit(d["models"][0]))
     r = env.run()
-    assert r.returncode == 0, r.stderr
-    assert "no pinned checksum yet" in r.stderr and "installed unverified" in r.stderr
-    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES and not (env.models / f"{BRAIN}.ready").exists()
-    assert (env.models / f"{MTP}.ready").exists()  # the other entry was still verified
+    assert r.returncode != 0
+    assert f"no pinned {missing} in the model checksum list" in _plain_one_line(r)
+    assert not (env.models / BRAIN).exists() and not (env.models / f"{BRAIN}.part").exists()
+    assert fetches(env) == []
 
 
-def test_unset_pin_never_replaces_existing_file(env):
-    """An UNSET pin must not let arbitrary downloaded bytes replace a good model: the file is kept, curl is never called
-    for it. Control: the old code (no early return for an existing file) re-downloaded and overwrote it."""
+@pytest.mark.parametrize("edit", [lambda m: m.update(sha256="UNSET"), lambda m: m.pop("bytes")])
+def test_missing_pin_keeps_existing_file_untouched(env, edit):
+    """Control: the old code re-downloaded over / adopted the file without proof."""
     env.models.mkdir()
     (env.models / BRAIN).write_bytes(b"old-good-file")
-    _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
+    _edit_lock(env, lambda d: edit(d["models"][0]))
     r = env.run()
     assert r.returncode == 0, r.stderr
     assert (env.models / BRAIN).read_bytes() == b"old-good-file"
     assert not any(BRAIN in c for c in fetches(env))
-    assert "I kept it and downloaded nothing" in r.stderr
+    assert not (env.models / f"{BRAIN}.ready").exists()
+    assert "kept the file already in place untouched" in r.stderr
+
+
+NOISE = '#!/usr/bin/env bash\necho "noisy tool error one" >&2\necho "noisy tool error two" >&2\nexit 1\n'
+
+
+def _tool(env, name, body):
+    p = Path(env.env["PATH"].split(":")[0]) / name
+    p.write_text(body)
+    p.chmod(0o755)
+
+
+@pytest.mark.parametrize("case", ["mkdir", "mv", "sha256sum", "stat", "df", "curl", "marker", "corrupt"])
+def test_every_failure_is_exactly_one_plain_line(env, tmp_path, case):
+    """Each failure path prints one sentence and nothing a tool said itself. Control: on 8833996b6 mkdir, mv, sha256sum,
+    stat and df leaked their own stderr lines (mkdir/mv/sha256sum/stat/df/marker cases fail there)."""
+    if case == "mkdir":
+        (tmp_path / "blocker").write_text("a file, not a folder")
+        env.models = tmp_path / "blocker" / "models"
+    elif case == "mv":
+        _tool(env, "mv", NOISE)
+    elif case == "sha256sum":
+        _tool(env, "sha256sum", NOISE)
+    elif case == "stat":
+        _tool(env, "stat", NOISE)
+    elif case == "df":
+        _tool(env, "df", NOISE)
+    elif case == "curl":
+        _tool(env, "curl", "#!/usr/bin/env bash\nexit 22\n")
+    elif case == "marker":
+        env.models.mkdir()
+        (env.models / BRAIN).write_bytes(BRAIN_BYTES)
+        (env.models / f"{BRAIN}.ready").mkdir()
+    elif case == "corrupt":
+        env.write_lock(brain_sha="0" * 64)
+    r = subprocess.run(["bash", str(SCRIPT), "--models-dir", str(env.models)], env=env.env, capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0
+    assert "noisy tool error" not in r.stderr
+    _plain_one_line(r)
 
 
 def test_minified_valid_lock_still_verifies(env):
@@ -283,25 +334,74 @@ def test_marker_write_failure_is_loud(env):
     assert r.stderr.lstrip().splitlines()[0].count("could not write its marker") == 1
 
 
-def test_router_installs_hf_cli_when_missing(env, tmp_path):
-    """--with-router on a host with no hf / huggingface-cli: a (fake) pip3 is called and the router download then runs.
-    PATH is a private dir of symlinks (no real hf). Control: remove the pip3 install step; the run then dies."""
+def _sandbox(env, tmp_path):
+    """A PATH of symlinks with no real hf / huggingface-cli, in front of the fake tools."""
     import shutil
     safe = tmp_path / "safe"; safe.mkdir()
     for t in ("bash", "env", "python3", "awk", "tail", "tr", "stat", "du", "cut", "find", "head", "rm", "mkdir", "dirname",
-              "cat", "sed", "grep", "rmdir", "date", "sort", "tput", "sleep", "touch", "ls", "basename", "readlink", "uname", "cp", "chmod", "tee"):
+              "cat", "sed", "grep", "rmdir", "date", "sort", "tput", "sleep", "touch", "ls", "basename", "readlink", "uname",
+              "cp", "chmod", "tee"):
         w = shutil.which(t, path=os.environ["PATH"])
         if w and not (safe / t).exists():
             (safe / t).symlink_to(w)
     bindir = Path(env.env["PATH"].split(":")[0])
-    (bindir / "pip3").write_text('#!/usr/bin/env bash\necho "pip3 $*" >> "$FAKE_LOG"\n'
-        'printf \'#!/usr/bin/env bash\\nwhile [ $# -gt 0 ]; do [ "$1" = --local-dir ] && d="$2"; shift; done\\n'
-        'mkdir -p "$d"; echo x > "$d/router.gguf"\\n\' > "$FAKE_BIN/hf"\nchmod +x "$FAKE_BIN/hf"\n')
-    (bindir / "pip3").chmod(0o755)
     env.env["PATH"] = f"{bindir}:{safe}"
     env.env["FAKE_BIN"] = str(bindir)
-    r = subprocess.run(["bash", str(SCRIPT), "--models-dir", str(env.models), "--with-router"], env=env.env,
-                       capture_output=True, text=True, timeout=60)
+    return bindir
+
+
+FAKE_HF = r"""#!/usr/bin/env bash
+echo "hf $*" >> "$FAKE_LOG"
+while [ $# -gt 0 ]; do [ "$1" = --local-dir ] && d="$2"; shift; done
+mkdir -p "$d"
+case "$FAKE_HF_MODE" in
+  ok) echo x > "$d/router.gguf" ;;
+  partial) echo part > "$d/router.gguf"; exit 1 ;;
+  empty) : > "$d/router.gguf" ;;
+esac
+"""
+
+
+def _run_router(env):
+    return subprocess.run(["bash", str(SCRIPT), "--models-dir", str(env.models), "--with-router"], env=env.env,
+                          capture_output=True, text=True, timeout=60)
+
+
+def test_router_installs_hf_cli_when_missing(env, tmp_path):
+    """--with-router on a host with no hf / huggingface-cli: a (fake) pip3 is called and the router download then runs.
+    Control: remove the pip3 install step; the run then dies."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "pip3").write_text('#!/usr/bin/env bash\necho "pip3 $*" >> "$FAKE_LOG"\ncp "$FAKE_BIN/hf.real" "$FAKE_BIN/hf"\n')
+    (bindir / "pip3").chmod(0o755)
+    (bindir / "hf.real").write_text(FAKE_HF); (bindir / "hf.real").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok"
+    r = _run_router(env)
     assert r.returncode == 0, r.stderr
     assert any(c.startswith("pip3 install") and "huggingface_hub" in c for c in calls(env))
     assert (tmp_path / "models/functiongemma-270m/router.gguf").exists()
+
+
+@pytest.mark.parametrize("mode", ["partial", "empty"])
+def test_router_failure_or_empty_file_is_refused_and_cleaned(env, tmp_path, mode):
+    """A failing CLI that leaves a partial .gguf, or an empty file: non-zero, one plain sentence, file removed so the
+    next run tries again. Control: 8833996b6 ignored the exit status and counted any .gguf as success."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = mode
+    r = _run_router(env)
+    assert r.returncode != 0
+    lines = [l for l in r.stderr.splitlines() if l.strip()]
+    assert "not checksum-verified" in lines[0] and len(lines) == 2      # the standing warning, then one plain sentence
+    assert "router decoder" in lines[-1]
+    assert not list((tmp_path / "models/functiongemma-270m").glob("*.gguf"))
+    env.env["FAKE_HF_MODE"] = "ok"          # next run tries again and succeeds
+    assert _run_router(env).returncode == 0
+    assert (tmp_path / "models/functiongemma-270m/router.gguf").stat().st_size > 0
+
+
+def test_router_good_run_succeeds(env, tmp_path):
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok"
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr

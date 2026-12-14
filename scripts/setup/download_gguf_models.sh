@@ -7,9 +7,11 @@
 #   - mtp-gemma-4-E4B-it.gguf              (~60 MB)  — the MTP speculative drafter
 # Optionally also fetches the two-stage router decoder (FunctionGemma-270M).
 #
-# Safe to re-run: a file that already matches its pinned sha256 (models.lock) is not fetched again (an UNSET pin: an existing file is kept, never replaced; a missing one is installed unverified, with a warning); a download goes to
+# Safe to re-run: a file that already matches its pinned sha256 (models.lock) is not fetched again; a download goes to
 # <name>.part (resumable), is renamed only after size + sha256 match, then <name>.ready is written last. A failure is one
-# plain sentence and a non-zero exit; an existing good file is never deleted. Overrides: ZOE_MODELS_LOCK, ZOE_MODEL_BASE_URL.
+# plain sentence and a non-zero exit; an existing good file is never deleted. A file whose sha256 or size is UNSET/missing in the
+# lock is never installed: an existing one is kept untouched, a missing one is refused. The router decoder (not pinned) must
+# download with exit 0 and a non-empty .gguf, else the partial file is removed so the next run tries again. Overrides: ZOE_MODELS_LOCK, ZOE_MODEL_BASE_URL.
 #
 # Usage:
 #   scripts/setup/download_gguf_models.sh [--models-dir DIR] [--with-router]
@@ -61,8 +63,20 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     HF="hf"; have_cmd hf || HF="huggingface-cli"
     have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
     mkdir -p "$ROUTER_DIR"
-    "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 || true
+    router_fail() { rm -f "$ROUTER_DIR"/*.gguf 2>/dev/null; die "$1"; }
+    "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 \
+      || router_fail "The router decoder download failed part way, so I removed what it left behind. Run this again, or skip --with-router."
     compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || die "The router decoder download produced no model file; it is built on the box, so skip --with-router."
+    for f in "$ROUTER_DIR"/*.gguf; do
+      [[ -s "$f" ]] || router_fail "The router decoder download left an empty model file, so I removed it. Run this again, or skip --with-router."
+      # Verify against models.lock only if the lock happens to pin this file (it normally does not: the router is replaced by design).
+      if pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)" && [[ "${pin%% *}" != "UNSET" ]]; then
+        want_size="${pin##* }"; [[ "$want_size" == "-" ]] && want_size="$(_vd_size "$f")"
+        if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want_size" ]]; then
+          router_fail "The router decoder file does not match its pinned checksum, so I removed it. Run this again."
+        fi
+      fi
+    done
     ok "router model downloaded"
   fi
 fi
