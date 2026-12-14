@@ -177,8 +177,16 @@ ok "EJS solver executed -- ${solver#*] }"
 # check on the ENGINE rather than on YouTube having returned some URL
 # (cross-review, #1635). The solver-ran assertion above and the forced challenged
 # client already made this operationally sound; this makes it say what it means.
-if ! grep -qE '^https://[^ ]*googlevideo\.com/videoplayback[^ ]*[?&]n=' <<<"$out" \
-   || ! grep -qE '^https://[^ ]*googlevideo\.com/videoplayback[^ ]*[?&](sig|signature)=' <<<"$out"; then
+# Two URL shapes carry them. The direct form is `.../videoplayback?...&n=...&sig=...`.
+# Since yt-dlp 2026.12 the '${PROBE_CLIENT}' client can instead return an HLS
+# manifest, `manifest.googlevideo.com/api/manifest/hls_playlist/.../n/<v>/.../sig/<v>/...`,
+# with the same two values as PATH segments (seen 2026-12-14 on MA 2.10.16; the
+# old query-only pattern called that healthy run UNHEALTHY).
+url_has() {  # $1 = parameter-name alternation, e.g. 'n' or 'sig|signature'
+    grep -qE "^https://[^ ]*googlevideo\\.com/videoplayback[^ ]*[?&]($1)=[^&/ ]" <<<"$out" \
+      || grep -qE "^https://manifest\\.googlevideo\\.com/api/manifest/[^ ]*/($1)/[^/ ]+/" <<<"$out"
+}
+if ! url_has 'n' || ! url_has 'sig|signature'; then
     # Distinguish "YouTube changed" from "our engine broke" -- SABR enforcement
     # withholds URLs from a whole client family and is NOT a JS fault.
     if grep -q 'forcing SABR streaming' <<<"$out"; then
