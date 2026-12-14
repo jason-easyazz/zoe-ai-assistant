@@ -25,6 +25,7 @@ expert brain. Only `active` + an allow-listed domain actually fulfills.
 """
 from __future__ import annotations
 
+import memory_actor
 import logging
 from log_redaction import utterance_tag as _utag  # logs carry a tag, never fact/turn text
 import os
@@ -280,9 +281,13 @@ async def dispatch(domain: str, text: str, ctx: dict[str, Any], *, write_ok: boo
                     # This channel never binds the next turn ("yes") to a queued
                     # question, so the same-person handler must not ask one.
                     slots["no_followup"] = True
-            reply = await execute_intent(Intent(intent_name, slots), exec_user)
+            if intent_name == "reminder_cancel" and (slots or {}).get("named"):
+                # the named cancel drops THIS conversation's "the reminder just set" note, so it must know which one it is in
+                reply = await execute_intent(Intent(intent_name, slots, conversation=session_id), exec_user)
+            else:
+                reply = await execute_intent(Intent(intent_name, slots), exec_user)
     except Exception as exc:
-        logger.warning("expert_dispatch execute domain=%s intent=%s failed: %s", domain, intent_name, exc)
+        logger.warning("expert_dispatch execute domain=%s intent=%s failed: %s", domain, intent_name, type(exc).__name__)   # class only: the error can quote what was asked
         return None
 
     reply = (reply or "").strip()
@@ -462,6 +467,10 @@ def _plan(domain: str, text: str):
     # calendar / lists / reminders / timers — disambiguate SHOW (read, safe)
     # from CREATE (write) using a regex hit first, else the create-signal cue.
     det = detect_intent(text, log_miss=False)
+    if det is not None and det.name == "reminder_cancel" and (det.slots or {}).get("named"):
+        # "cancel my reminder to call the plumber": the named cancel (intent_router._execute_reminder_cancel_named, through the
+        # reminders door). Without this the table below defaulted the turn to a reminder CREATE (no show/create cue in the words).
+        return ("reminder_cancel", dict(det.slots), "direct")
     domain_intents = {
         "lists": ("list_show", "list_add"),
         "calendar": ("calendar_show", "calendar_create"),
@@ -579,7 +588,8 @@ async def _ingest_or_supersede(svc, text: str, *, user_id: str, source: str,
                                memory_type: str, confidence: float,
                                tags: list[str], anchor_text: Optional[str] = None,
                                source_excerpt: Optional[str] = None,
-                               speaker_verified: Optional[bool] = None) -> str:
+                               speaker_verified: Optional[bool] = None,
+                               acting: "memory_actor.Acting") -> str:
     """Ingest a conversational fact, merging it with an equivalent existing row.
 
     ``anchor_text`` is the user's OWN turn text the fact was mined from (user turns only):
@@ -647,6 +657,7 @@ async def _ingest_or_supersede(svc, text: str, *, user_id: str, source: str,
         memory_type=memory_type, confidence=confidence, status="approved",
         tags=tags, metadata=metadata, anchor_text=anchor_text, source_excerpt=source_excerpt,
         **({} if speaker_verified is None else {"speaker_verified": speaker_verified}),
+        acting=acting,
     )
     new_id = getattr(ref, "id", None)
     if ref is None:
@@ -656,8 +667,8 @@ async def _ingest_or_supersede(svc, text: str, *, user_id: str, source: str,
         # so the caller can reply honestly (QA review F13).
         outcome = "skip"
         try:
-            from memory_service import scrub_pii
-            _, _pii_reject = scrub_pii(text)
+            from memory_service import scrub_pii_async
+            _, _pii_reject = await scrub_pii_async(text)
             if _pii_reject:
                 outcome = "dropped"
         except Exception:
@@ -680,6 +691,10 @@ async def _ingest_or_supersede(svc, text: str, *, user_id: str, source: str,
         # candidate (and asked about), so the old row must NOT be retired here.
         logger.info("MEMORY_STORE_HELD source=%s", source)
         return "dropped"
+    if old_id and str((getattr(ref, "metadata", None) or {}).get("status") or "approved") != "approved":
+        # write, verify, retire (QA round 10): a successor that is not a served row never retires the old one
+        logger.info("MEMORY_SUPERSEDE_REFUSED source=%s old=%s reason=successor_not_served", source, old_id)
+        return "stored"
     if old_id and new_id and new_id != old_id:
         try:
             if hasattr(svc, "supersede_by"):
@@ -687,10 +702,10 @@ async def _ingest_or_supersede(svc, text: str, *, user_id: str, source: str,
                 # not a separate archive attributed to a bare model label (which the wall
                 # refuses, leaving both rows approved).
                 retired = await svc.supersede_by(user_id, old_id, new_id, actor=source,
-                                                 note="superseded by newer conversational fact") is not False
+                                                 note="superseded by newer conversational fact", acting=acting) is not False
             else:
                 retired = await svc.review(old_id, decision="archive", actor=source,
-                                           note="superseded by newer conversational fact") is not None
+                                           note="superseded by newer conversational fact", acting=acting) is not None
             if not retired:
                 # the wall refused (the new row has no standing over the old one) or the old row already moved:
                 # BOTH rows stay approved and the log must not claim a supersede that did not happen
@@ -715,6 +730,7 @@ async def store_fact(domain: str, text: str, user_id: str, session_id: str = "",
     Statements are persisted to MemPalace via MemoryService.ingest (which has
     built-in idempotency via user_turn_id, so a double-submit can't double-store)
     so they become recallable. Questions fall back to the recall expert."""
+    acting = memory_actor.member(user_id)
     text = (text or "").strip()
     if not text:
         return None
@@ -742,7 +758,7 @@ async def store_fact(domain: str, text: str, user_id: str, session_id: str = "",
         except Exception:  # noqa: BLE001 - cannot vet the text: do not delete on it
             return None
         from intent_router import Intent, execute_intent
-        return await execute_intent(Intent("memory_forget_last", {}), user_id)
+        return await execute_intent(Intent("memory_forget_last", {}), user_id, acting=acting)
     if _forget_words:
         _record_quality_reject("voice_fact", "forget_command", text)
         return None
@@ -840,7 +856,7 @@ async def store_fact(domain: str, text: str, user_id: str, session_id: str = "",
         from memory_extractor import extract_and_ingest as _mx_extract
         linked = await _mx_extract(
             text, user_id=user_id, session_id=session_id or None,
-            source="voice_fact", auto_approve=True,
+            source="voice_fact", auto_approve=True, acting=acting,
             **({} if speaker_verified is None else {"speaker_verified": speaker_verified}),
         )
     except Exception as exc:
@@ -914,7 +930,7 @@ async def store_fact(domain: str, text: str, user_id: str, session_id: str = "",
         # Neil" vs an earlier value), UPDATE/supersede it instead of stacking a
         # duplicate/contradiction. Falls through to a plain ingest on any error.
         outcome = await _ingest_or_supersede(
-            svc, text, user_id=user_id, source="voice_fact",
+            svc, text, acting=acting, user_id=user_id, source="voice_fact",
             session_id=session_id or None, user_turn_id=user_turn_id,
             memory_type="fact", confidence=0.85, tags=["voice", "self"],
             source_excerpt=utterance,

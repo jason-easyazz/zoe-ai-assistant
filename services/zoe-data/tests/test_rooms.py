@@ -335,3 +335,82 @@ def test_a_broken_lookup_degrades_to_empty_rather_than_breaking_the_turn():
             raise RuntimeError("db is on fire")
 
     assert _run(room_entity_ids_for_panel(_Exploding(), "zoe-touch-pi")) == set()
+
+
+# ── a SPOKEN turn is room-scoped only with ZOE_ROOM_VOICE (owner 2026-12-09) ──────────────────────────────────────────────────
+def _room_lookup(monkeypatch, *, flag, context, surface):
+    """``skybridge_service._room_eids_for_context`` with the panel -> room chain replaced by a recorder."""
+    import list_service
+    import routers.rooms as rooms_router
+    import skybridge_service
+
+    asked = []
+
+    async def fake(db, panel_id):
+        asked.append(panel_id)
+        return {"light.bed_ceiling"} if panel_id == "panel-bed" else set()
+
+    monkeypatch.setattr(rooms_router, "room_entity_ids_for_panel", fake)
+    if flag is None:
+        monkeypatch.delenv("ZOE_ROOM_VOICE", raising=False)
+    else:
+        monkeypatch.setenv("ZOE_ROOM_VOICE", flag)
+    token = list_service.current_surface.set(surface)
+    try:
+        got = _run(skybridge_service._room_eids_for_context(context, object()))
+    finally:
+        list_service.current_surface.reset(token)
+    return got, asked
+
+
+def test_a_spoken_turn_has_no_room_while_the_switch_is_off(monkeypatch):
+    """Flag off (the default): the voice lane's stored context has no panel id, so the room set is empty and nothing is looked
+    up, exactly as before; and the turn's surface is NOT READ AT ALL: the accessor itself is replaced by one that counts every
+    read, and the count must stay zero."""
+    import list_service
+    import routers.rooms as rooms_router
+    import skybridge_service
+
+    asked, reads = [], []
+
+    async def fake(db, panel_id):
+        asked.append(panel_id)
+        return {"light.bed_ceiling"}
+
+    class _CountingSurface:
+        def get(self, *a, **k):
+            reads.append("get")
+            return "panel-bed"
+
+    monkeypatch.setattr(rooms_router, "room_entity_ids_for_panel", fake)
+    monkeypatch.setattr(list_service, "current_surface", _CountingSurface())
+    for flag in (None, "0"):
+        if flag is None:
+            monkeypatch.delenv("ZOE_ROOM_VOICE", raising=False)
+        else:
+            monkeypatch.setenv("ZOE_ROOM_VOICE", flag)
+        got = _run(skybridge_service._room_eids_for_context({"intent": "x", "cards": []}, object()))
+        assert got == set() and asked == [] and reads == [], (flag, got, asked, reads)
+    # the same counting accessor IS read once the switch is on (so the count above is a real zero, not a dead spy)
+    monkeypatch.setenv("ZOE_ROOM_VOICE", "1")
+    assert _run(skybridge_service._room_eids_for_context({"intent": "x"}, object())) == {"light.bed_ceiling"}
+    assert reads == ["get"] and asked == ["panel-bed"]
+
+
+def test_a_spoken_turn_uses_the_panel_that_heard_it_when_the_switch_is_on(monkeypatch):
+    got, asked = _room_lookup(monkeypatch, flag="1", context={"intent": "x", "cards": []}, surface="panel-bed")
+    assert got == {"light.bed_ceiling"} and asked == ["panel-bed"]
+    # no context at all (the first spoken turn) behaves the same
+    got, asked = _room_lookup(monkeypatch, flag="1", context=None, surface="panel-bed")
+    assert got == {"light.bed_ceiling"} and asked == ["panel-bed"]
+
+
+def test_a_typed_panel_id_still_wins_and_no_surface_means_no_room(monkeypatch):
+    # the typed panel says its own id in the context: that one is used, whatever the surface, flag on or off
+    for flag in (None, "1"):
+        got, asked = _room_lookup(monkeypatch, flag=flag, context={"panel_id": "panel-bed"}, surface="panel-other")
+        assert got == {"light.bed_ceiling"} and asked == ["panel-bed"]
+    # a phone or the web chat: no panel anywhere, so no room and no lookup, even with the switch on
+    for surface in (None, "", "   "):
+        got, asked = _room_lookup(monkeypatch, flag="1", context={"intent": "x"}, surface=surface)
+        assert got == set() and asked == []

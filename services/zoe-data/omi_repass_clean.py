@@ -275,10 +275,12 @@ suggest_hook: Optional[Callable[[str, list], Any]] = None      # (recording_id, 
 
 def llm_from_url(url: str, model: str = "", *, timeout_s: float = 90.0) -> Callable[[str], Any]:
     """An async ``llm(text)`` against a llama-server's ``/v1/chat/completions`` (loopback). Raises on a transport error; returns None on an empty body."""
+    import digest_pack
     import httpx
 
     async def call(text: str) -> Optional[str]:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=8.0)) as client:
+        # times the night window's ONE timeout scale (ZOE_DIGEST_LLM_TIMEOUT_SCALE; 1.0 = unchanged), read per call
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(digest_pack.scaled_timeout(timeout_s), connect=8.0)) as client:
             resp = await client.post(url.rstrip("/") + "/chat/completions" if url.rstrip("/").endswith("/v1") else url.rstrip("/") + "/v1/chat/completions",
                                      json=request(text, model))
             resp.raise_for_status()
@@ -304,9 +306,16 @@ async def pending_segments(db, limit: int = 2000) -> list:
 
 
 async def run(*, llm: Optional[Callable[[str], Any]], budget_s: float = 0.0, now: Callable[[], float] = time.monotonic, limit: int = 2000,
-              db_factory: Optional[Callable[[], Any]] = None) -> dict:
+              db_factory: Optional[Callable[[], Any]] = None, dry_run: bool = False) -> dict:
     """Clean every pending segment inside ``budget_s`` (0 = unbounded). Each write is ordered against the erase gate and the forget ledger, and lands only while
-    the verbatim is unchanged. Returns the counts-only summary (+ ``status``)."""
+    the verbatim is unchanged. Returns the counts-only summary (+ ``status``).
+
+    ``dry_run``: a practice run (``night_dry_run``): the same model calls, guard and forget-ledger redaction (reads approximate), and NO ``UPDATE``; ``would_write`` counts
+    the rows it would have updated. Default False = unchanged."""
+    import night_dry_run
+    if dry_run:                                         # an overlapping practice call holds the mode too
+        async with night_dry_run.async_scope():         # waits for every task it started: nothing writes after the practice run returns
+            return await run(llm=llm, budget_s=budget_s, now=now, limit=limit, db_factory=db_factory)
     import omi_recordings as omi
     import user_erase_gate as erase_gate
     if db_factory is None:
@@ -331,9 +340,14 @@ async def run(*, llm: Optional[Callable[[str], Any]], budget_s: float = 0.0, now
                     shown = await omi._redact_forgotten(uid, r["text"], strict=True)
                 except Exception:  # noqa: BLE001 - forget ledger unreadable: no display twin is stored (the raw line stays as it was)
                     continue
+                if night_dry_run.skip("db.update.omi_segments"):
+                    continue
                 await db.execute("UPDATE omi_segments SET clean_text = ?, clean_how = ? WHERE id = ? AND user_id = ? AND text = ?", (shown, r["how"], sid, uid, text))
                 await db.commit()
     out = summary(results)
     out["status"] = stop or ("nothing_to_do" if not todo else "ok")
     out["left"] = max(0, len(todo) - len(results))
+    if night_dry_run.active():
+        out["dry_run"] = True
+        out["would_write"] = night_dry_run.summary().get("db.update.omi_segments", 0)
     return out

@@ -74,7 +74,7 @@ def env(monkeypatch):
             return False
 
     class _Svc:
-        async def list_by_status(self, *, user_id, status, limit):
+        async def list_by_status(self, *, user_id, status, limit, strict=False):
             assert status == "approved"
             return [r for r in st.rows if r.metadata["status"] == "approved"]
 
@@ -175,6 +175,11 @@ def test_dreaming_rebuilds_the_card_every_night_exactly_once(env, monkeypatch, d
         @classmethod
         def utcnow(cls):
             return datetime.datetime(2026, 9, day, 1, 0)
+
+        @classmethod
+        def now(cls, tz=None):
+            moment = datetime.datetime(2026, 9, day, 1, 0, tzinfo=UTC)
+            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
     monkeypatch.setattr(datetime, "datetime", _Day)
     res = asyncio.run(memory_digest.run_dreaming_cycle("sam", run_agent_sync_phase=False))
     card = res[key]["card"] if key == "portrait" else res[key]

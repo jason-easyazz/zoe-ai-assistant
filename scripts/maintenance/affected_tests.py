@@ -104,9 +104,13 @@ LANES += (
     Lane("people-mempalace", "tests/integration", None, ("services/zoe-data",), None,
          only_files=("tests/integration/test_people_mempalace_sync.py",),
          extra_args=("--override-ini=asyncio_mode=auto",)),
-    # validate.yml's "People graph invariants on CI PostgreSQL" step (skips locally without ZOE_TEST_PG_URL)
+    # validate.yml's "People graph invariants on CI PostgreSQL" step (skips locally without ZOE_TEST_PG_URL): the people graph's
+    # invariants, the reminder scheduler's per-reminder advisory lock / FOR UPDATE (``test_reminder_schedule_postgres.py``) and
+    # the one-statement saves of who may use a device and which room it is in (``test_home_devices_postgres.py``)
     Lane("people-graph-pg", "services/zoe-data/tests", None, ("services/zoe-data",), None,
-         only_files=("services/zoe-data/tests/test_people_graph_postgres.py",),
+         only_files=("services/zoe-data/tests/test_people_graph_postgres.py",
+                     "services/zoe-data/tests/test_reminder_schedule_postgres.py",
+                     "services/zoe-data/tests/test_home_devices_postgres.py"),
          extra_args=("--override-ini=asyncio_mode=auto",)),
 )
 LANE_ENV = {"ZOE_DATA_DB": ":memory:", "ZOE_MEMORY_STARTUP_STRICT": "false"}

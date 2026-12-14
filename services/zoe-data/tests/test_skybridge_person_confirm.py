@@ -69,7 +69,7 @@ def test_classify_people_create(msg, name, rel):
 async def test_resolve_people_create_success(monkeypatch):
     calls = {}
 
-    async def fake_create(intent, user_id):
+    async def fake_create(intent, user_id, **_snapshot):      # stamps_at= (the request's snapshot)
         calls["name"] = intent.slots.get("name")
         calls["rel"] = intent.slots.get("relationship")
         calls["user"] = user_id
@@ -125,7 +125,7 @@ async def test_resolve_person_offers_collapses_whitespace(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resolve_people_create_failure_surfaces_card(monkeypatch):
-    async def fake_create(intent, user_id):
+    async def fake_create(intent, user_id, **_snapshot):
         return None  # genuine failure
 
     import intent_router

@@ -106,7 +106,7 @@ FastAPI routers for every Zoe API domain: chat, calendar, lists, memories, remin
 
 Match the existing router style: APIRouter per module, explicit auth dependencies, structured error responses.
 
-SQL reaches Postgres via `db_pool._adapt_params` (placeholders + `datetime('now')`, and bare `NOW()` → `NOW()::text` as a VALUE only — an operand of `+`/`-`/`AT TIME ZONE` stays a timestamp, pinned by `../tests/test_db_pool_now_arithmetic.py`) — write portable SQL, never SQLite-only syntax (`COLLATE NOCASE` → `lower(col)`); `../tests/test_memories_people_postgres_order.py` sweeps the service for it because the SQLite-backed unit lane cannot catch it (`/api/memories/people` 500ed in prod while CI stayed green, 2026-09-25).
+SQL reaches Postgres via `db_pool._adapt_params` (placeholders + `datetime('now')`, and bare `NOW()` → `NOW()::text` as a VALUE only — an operand of `+`/`-`/`AT TIME ZONE` stays a timestamp, pinned by `../tests/test_db_pool_now_arithmetic.py`; the text rewrite is memoised per SQL string (`_adapt_sql`, 2048 entries), so it must stay a pure function of the SQL text, never of params, time or env: `../tests/test_db_pool_adapt_sql_cache.py`) — write portable SQL, never SQLite-only syntax (`COLLATE NOCASE` → `lower(col)`); `../tests/test_memories_people_postgres_order.py` sweeps the service for it because the SQLite-backed unit lane cannot catch it (`/api/memories/people` 500ed in prod while CI stayed green, 2026-09-25).
 
 ## Verification
 
@@ -115,3 +115,5 @@ Focused pytest in `../tests/` for the touched router plus a live `/health` check
 ## Child DOX Index
 
 No child AGENTS.md files.
+
+- `routines.py` — the routines card API, flag-dark behind `ZOE_ROUTINES` (off = its routes match nothing, read per request (`_Gated`): the app's own 404, as before it was mounted, before the method, the body, auth or the database; a router-level dependency gate would be too late, FastAPI parses the body first): `GET /api/routines/today`, `POST /api/routines/steps/act`. It only says WHO is asking (a member's own session, verified; the bare panel as the household, family routines only); every rule and every write is `routines_store`'s, so a tap is told to the Zoe OS kernel afterwards when `ZOE_OS_ROUTINES=kernel`. No SQL here (`tests/test_routines_card_api.py`).

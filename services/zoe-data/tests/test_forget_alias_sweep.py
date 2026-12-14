@@ -144,7 +144,7 @@ async def world(svc, monkeypatch):
     mfa.reset_state()
     erased: "list[str]" = []
 
-    async def erase_rows(user_id, ids, *, actor="", reason=""):
+    async def erase_rows(user_id, ids, *, actor="", reason="", **_kw):
         # the physical erase over the stand-in store (the byte scrub is test_memory_physical_erase's and the bench's F5/F6); here: WHICH rows go
         gone = [i for i in ids if i in svc._col.rows
                 and (svc._col.rows[i][1].get("user_id") or svc._col.rows[i][1].get("wing")) == user_id]
@@ -235,7 +235,7 @@ async def test_the_scan_reads_only_the_owners_rows_even_when_the_store_hands_bac
         return types.SimpleNamespace(id=text, text=text, metadata={"user_id": owner, "wing": owner})
 
     class _Leaky:
-        async def list_by_status(self, *, user_id, status, limit, offset):
+        async def list_by_status(self, *, user_id, status, limit, offset, strict=False):
             return [ref("Marisal is mine", USER), ref("Marisal is theirs", OTHER)] if status == "approved" and offset == 0 else []
 
     texts = [t for src, t in await mfa.collect_texts(USER, _Leaky()) if src == "memory"]
