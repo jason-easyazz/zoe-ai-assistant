@@ -226,7 +226,10 @@ def job_thinking(rec: "dict[str, Any]", before: "Optional[dict]", after: "Option
     """Did a started job's model calls think: ``on``, ``off`` or ``no model calls``. Behind the proxy, from its counts over the job (a request's own thinking-off
     shows as off); without one (the 12b, which serves ``--reasoning off``), from the model's own prompt-token count over the job."""
     if before is None or after is None:
-        return "off" if (rec.get("tokens_prompt") or 0) > 0 else "no model calls"
+        tp = rec.get("tokens_prompt")
+        if tp is None:                    # no metrics over the job (killed before a snapshot, or the model's /metrics did not answer): not evidence of no calls
+            return "unknown (no model metrics)"
+        return "off" if tp > 0 else "no model calls"
     d = {k: int(after.get(k) or 0) - int(before.get(k) or 0) for k in ("think_added", "think_job_off", "think_kept_off")}
     return "on" if d["think_added"] else "off" if d["think_job_off"] or d["think_kept_off"] else "no model calls"
 
@@ -2858,6 +2861,15 @@ class NightWindow(bk.Window):
             res = self.host.run_watched(job.argv, timeout, self.job_env(port, model_name, scale), tick, log_path, self.cfg.metrics_poll_s, **extra)
         except Aborted as exc:
             rec.update(status="killed", notes=[str(exc)], wall_s=round(self.host.mono() - t0, 1), mem_low_mib=round(low[0], 0))
+            if "profile" in self.rec:     # only a non-default profile's report reads them (its thinking line): a 12b night's abort is unchanged, no extra request
+                try:                      # the calls it made before the kill still count; best effort: a dead model leaves them None
+                    m1 = self.metrics(port)
+                    if "prompt_tokens_total" in m0 and "prompt_tokens_total" in m1:
+                        rec["tokens_prompt"] = int(m1["prompt_tokens_total"] - m0["prompt_tokens_total"])
+                    if "tokens_predicted_total" in m0 and "tokens_predicted_total" in m1:
+                        rec["tokens_predicted"] = int(m1["tokens_predicted_total"] - m0["tokens_predicted_total"])
+                except Exception:         # noqa: BLE001 - never mask the abort
+                    pass
             raise
         rec["wall_s"], rec["rc"], rec["mem_low_mib"] = round(self.host.mono() - t0, 1), res.rc, round(min(low[0], self.mem()), 0)
         m1 = self.metrics(port)
@@ -3005,7 +3017,9 @@ class NightWindow(bk.Window):
             rec = self.jobs[n0] if len(self.jobs) > n0 else None
             if rec is not None and "profile" in self.rec and rec["status"] not in ("skipped", "no time"):
                 exc = sys.exc_info()[1]
-                status = rec["status"] if rec["status"] != "not run" or exc is None else f"raised {type(exc).__name__}"
+                status = rec["status"]
+                if exc is not None and not (status == "killed" and isinstance(exc, Aborted)):      # a kill is already its own status; any other exception is said
+                    status = f"raised {type(exc).__name__}" if status == "not run" else f"{status}, then raised {type(exc).__name__}"
                 self.rec["profile"].setdefault("jobs", []).append({"job": rec["name"], "model": self.profile_name, "status": status,
                                                                    "thinking": job_thinking(rec, c0, px.stats() if px is not None else None)})
 

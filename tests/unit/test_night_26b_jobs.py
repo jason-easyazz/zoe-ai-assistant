@@ -340,3 +340,76 @@ def test_every_started_job_is_listed_once_with_its_true_outcome_however_it_ended
     assert got == [("digest", "ok", "off"), ("night_mind", "timeout", "on"), ("self_review", "failed(rc 1)", "on"),
                    ("struggle_proposals", "ok", "no model calls"), ("dreaming", "killed", "on" if switch["dreaming"] else "off")]
     assert not {"omi_cleanread", "omi_day_review"} & {j["job"] for j in w.rec["profile"]["jobs"]}
+
+
+def _kill_after_calls(host, script, metrics_dead=False):
+    """``script`` makes model calls (the fake's counter moves) and is then killed by the memory guard mid-job; with ``metrics_dead`` the model's /metrics no
+    longer answers after the kill."""
+    orig = host.run_watched
+
+    def rw(argv, *a, **k):
+        if any(script in x for x in argv):
+            host.tokens += 500
+            host.job_mem_drop = 50_000.0
+            if metrics_dead:
+                run = host.run
+                host.run = lambda av, *x, **y: P.T.bk.Result(7, "") if av[:1] == ["curl"] and av[-1].endswith("/metrics") else run(av, *x, **y)
+        return orig(argv, *a, **k)
+    host.run_watched = rw
+
+
+@pytest.mark.parametrize("metrics_dead", [False, True])
+def test_a_job_killed_on_the_12b_after_the_switch_is_never_reported_as_making_no_model_calls(tmp_path, metrics_dead):
+    """Review of #2931 (513fdd94): a kill skipped the final metrics snapshot, so a 12b job that called the model read "no model calls". The kill now takes the
+    snapshot; when the model cannot answer it, the line says it does not know."""
+    w, host, cfg = P.full_night(tmp_path)
+    _model_dies_after(host, ["zoe-night-mind.py"])
+    _kill_after_calls(host, "zoe-self-review.py", metrics_dead)
+    w.run()
+    got = {j["job"]: (j["model"], j["status"], j["thinking"]) for j in w.rec["profile"]["jobs"]}
+    assert got["self_review"] == ("12b", "killed", "unknown (no model metrics)" if metrics_dead else "off")
+    rec = next(r for r in w.jobs if r["name"] == "self_review")
+    assert (rec["tokens_prompt"] is None) if metrics_dead else rec["tokens_prompt"] == 1500
+
+
+def test_an_exception_after_a_job_set_its_status_is_still_reported(tmp_path):
+    """Review of #2931 (513fdd94): an exception raised after ``exec_job`` set a status reported that status alone; the line now says it raised."""
+    w, host, cfg = P.night(tmp_path, "26b-tuned", cfg_kw=dict(P.ALL_JOBS), job_s=60.0)
+    orig = host.read
+
+    def read(path):
+        if str(path).endswith("-night_mind-12B.log"):
+            raise OSError("log unreadable")
+        return orig(path)
+    host.read = read
+    w.run()
+    got = {j["job"]: j["status"] for j in w.rec["profile"]["jobs"]}
+    assert got["night_mind"] == "ok, then raised OSError", got
+    assert got["digest"] == "ok"
+
+
+def test_a_default_12b_nights_abort_makes_no_extra_metrics_request(tmp_path):
+    """Review of #2935: the kill's metrics snapshot is for the profile report only; a 12b night's abort is main's, with no extra (up to 5 s) request."""
+    w, host, cfg = P.night(tmp_path, "12b", cfg_kw=dict(P.ALL_JOBS), job_s=60.0)
+    _kill_after_calls(host, "zoe-self-review.py")
+    assert w.run() == nw.EXIT_ABORTED, w.outcome
+    at = max(i for i, (a, _m) in enumerate(host.cmds) if any("zoe-self-review.py" in x for x in a))
+    night = f":{cfg.port}/metrics"                                           # the night model's; the 4B's own (:11434) after the restore is main's
+    assert not [a for a, _m in host.cmds[at + 1:] if a[:1] == ["curl"] and a[-1].endswith(night)]
+
+
+def test_a_partial_metrics_answer_is_not_read_as_no_model_calls(tmp_path):
+    """Review of #2935: a /metrics answer without the prompt counter leaves the count unknown, never zero."""
+    w, host, cfg = P.full_night(tmp_path)
+    _model_dies_after(host, ["zoe-night-mind.py"])
+    _kill_after_calls(host, "zoe-self-review.py")
+    run = host.run
+
+    def partial(av, *x, **y):
+        if av[:1] == ["curl"] and av[-1].endswith("/metrics"):
+            return P.T.bk.Result(0, f"llamacpp:tokens_predicted_total {host.tokens}\n")
+        return run(av, *x, **y)
+    host.run = partial
+    w.run()
+    got = {j["job"]: (j["model"], j["status"], j["thinking"]) for j in w.rec["profile"]["jobs"]}
+    assert got["self_review"] == ("12b", "killed", "unknown (no model metrics)")
