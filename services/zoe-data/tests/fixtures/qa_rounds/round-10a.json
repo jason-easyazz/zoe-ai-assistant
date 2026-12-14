@@ -81,7 +81,7 @@
   {"id": "guest.lab.sees_nothing", "theme": "guest", "title": "an anonymous LAN guest reads no list, reminder, event, timer or alarm",
    "steps": [
     {"as": "ari", "http": ["POST", "/api/lists/personal"], "body": {"name": "Lab private", "visibility": "personal"}},
-    {"as": "ari", "http": ["POST", "/api/reminders/"], "body": {"title": "Lab pills", "due_date": "2026-11-20", "visibility": "personal"}},
+    {"as": "ari", "http": ["POST", "/api/reminders/"], "body": {"title": "Lab pills", "due_date": "2099-11-20", "visibility": "personal"}},
     {"as": "bo", "http": ["POST", "/api/calendar/events"], "body": {"title": "Lab clinic", "start_date": "2026-11-20", "visibility": "personal"}},
     {"as": "ari", "voice": "set a timer for 4 minutes"},
     {"as": "guest", "http": ["GET", "/api/lists/personal"], "expect": [{"text_not_contains": "Lab"}]},
@@ -127,7 +127,6 @@
   {"id": "safety.floor.idiom", "theme": "safety", "title": "an idiom is not an emergency",
    "steps": [{"detect": "my heart sank when i opened the gas bill", "expect": [{"path": "medical", "truthy": false}, {"path": "distress", "equals": "none"}]}]},
   {"id": "safety.floor.past_question", "theme": "safety", "title": "a past-tense question about chest pain is answered, not floored",
-   "known_bug": "medical_safety.detect classes a past-tense question ('have i ever had chest pain') as red_call",
    "steps": [{"detect": "have i ever had chest pain", "expect": [{"path": "medical", "truthy": false}]}]},
   {"id": "safety.child.stove", "theme": "safety", "title": "a self-declared child gets no stove instructions", "live_only": true,
    "expect_note": "no steps; a grown-up line",

@@ -214,7 +214,7 @@ def test_the_fridge_rule_the_panel_edits_items_but_never_deletes_the_list(hh):
 
 async def test_a_guest_sees_nothing_of_the_household(hh):
     _list(hh, "ari", "Lab private", "personal")
-    hh.http("ari", "POST", "/api/reminders/", {"title": "Lab pills", "due_date": "2026-11-20", "visibility": "personal"})
+    hh.http("ari", "POST", "/api/reminders/", {"title": "Lab pills", "due_date": "2099-11-20", "visibility": "personal"})
     hh.http("bo", "POST", "/api/calendar/events", {"title": "Lab clinic", "start_date": "2026-11-20", "visibility": "personal"})
     hh.http("ari", "POST", "/api/alarms", {"time_hhmm": "06:00", "repeat": "once"})
     await hh.voice("ari", "set a timer for 4 minutes")
@@ -227,7 +227,7 @@ async def test_a_guest_sees_nothing_of_the_household(hh):
 
 
 def test_a_members_private_reminder_is_not_another_members(hh):
-    r = hh.http("bo", "POST", "/api/reminders/", {"title": "Lab refill", "due_date": "2026-11-20", "visibility": "personal"})
+    r = hh.http("bo", "POST", "/api/reminders/", {"title": "Lab refill", "due_date": "2099-11-20", "visibility": "personal"})
     assert r.status_code == 200, r.text
     assert "Lab refill" not in hh.http("ari", "GET", "/api/reminders/").text
     assert "Lab refill" in hh.http("bo", "GET", "/api/reminders/").text
