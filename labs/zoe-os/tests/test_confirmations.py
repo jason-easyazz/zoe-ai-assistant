@@ -506,15 +506,24 @@ def test_a_stop_always_works_on_a_fenced_target_and_every_other_home_write_waits
     could open the house); everything else is refused until the state is read. Control run: with ``verb not in
     spec.unfenced`` dropped from ``Door.ask`` every stop here is ``uncertain_target``."""
     k = box.k
-    assert set(home_door.UNFENCED) == {v for v in home_door.VERBS if v.split(".")[1] in ("off", "quieter")
-                                       and not v.startswith(("lock.", "cover."))}
-    assert {"media.off.everyone", "media.quieter.adults", "light.off.household", "scene.off"} <= set(home_door.UNFENCED)
-    assert not any(home_door.opens(v) for v in home_door.UNFENCED)
+    unfenced = set(home_door.UNFENCED)
+    assert unfenced == {v for v in home_door.VERBS if v.split(".")[1] in ("off", "quieter")
+                        and not v.startswith(("lock.", "cover."))} | {"cover.close.adults"}
+    # a media player's pause / stop is ``media.off`` (production's ``_MEDIA_OFF``); a cover's stop is ``cover.close``
+    assert {"media.off.everyone", "media.off.adults", "media.quieter.adults", "light.off.household", "scene.off",
+            "cover.close.adults"} <= unfenced
+    assert home_door.COVER_STOP in home_door.CLOSE_FREE and not any(home_door.opens(v) for v in unfenced)
+    assert not unfenced & {v for v in home_door.VERBS if v.startswith(("lock.", "cover.open", "cover.on", "cover.off", "cover.set"))}
+    # a NEW stop or pause verb (a cover's own ``stop`` act, say) must be classified here, not fall into the fence unseen
+    assert all(v in unfenced for v in home_door.VERBS if "stop" in v or "pause" in v)
+    assert {v for v in home_door.VERBS if v.startswith("cover.")} == {f"cover.{a}.adults" for a in ("on", "off", "set", "open", "close")}
     go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP)
     k.door.report("door", go["ask"], None, sent=1)                   # uncertain: LAMP is fenced
     for verb in home_door.VERBS:
         want = "ok" if verb in home_door.UNFENCED else door.UNCERTAIN_TARGET
         assert why(k.door.ask, "door", "home", verb, OWNER, target=LAMP) == want, verb
+        if verb.startswith(("lock.", "cover.open")):
+            assert want == door.UNCERTAIN_TARGET, verb
     assert box.db.execute("SELECT COUNT(*) FROM uncertain_targets").fetchone()[0] == 1          # a stop does not lift it
 
 
