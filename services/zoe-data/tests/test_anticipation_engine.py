@@ -334,6 +334,37 @@ def test_a_forget_removes_derived_offers_in_any_state(dbpath):
     assert (person, topic) == (1, 1) and left == ["alarm_for_event", "child_cover", "leave", "leave"]
 
 
+def test_a_topic_forget_reaches_answered_offers(dbpath, monkeypatch):
+    import pending_suggestions
+
+    class Pg:                                   # the asyncpg face ``withdraw_matching`` talks to, over the test's sqlite
+        def __init__(self, db):
+            self.db = db
+
+        async def fetch(self, sql, *args):
+            cur = await self.db.execute(re.sub(r"\$\d+", "?", sql), args)
+            return await cur.fetchall()
+
+        async def execute(self, sql, *args):
+            await self.db.execute(re.sub(r"\$\d+", "?", sql), args)
+            await self.db.commit()
+
+    async def go(db):
+        @contextlib.asynccontextmanager
+        async def ctx():
+            yield Pg(db)
+
+        monkeypatch.setattr(pending_suggestions, "get_db_ctx", ctx)
+        await ant.generate_for_user(AVA, now=NIGHT, db=db)
+        bins = _by_rule(await ant._rows(db, AVA))["chore_night_before"]
+        await ant.answer(AVA, bins["id"], False, now=MORNING, db=db)                           # declined: resolved = 2
+        gone = await pending_suggestions.withdraw_matching(AVA, lambda text: "bins" in text.lower())
+        return gone, [r["kind"] for r in await ant._rows(db, AVA)]
+
+    gone, left = run(_with(dbpath, go))
+    assert gone == 1 and "chore_night_before" not in left and len(left) == 5
+
+
 # -- learning and the member's own controls (anticipation_learning over the stored rows) -------------------------------------------
 # Negative controls (run 2026-11-15). NOT caught: dropping ``and not tune(r["kind"]).quiet`` in pick_for_turn - the learned priority
 # shift and the re-check already keep a quiet rule's open offer from being said, so that filter is a second lock no test isolates.
