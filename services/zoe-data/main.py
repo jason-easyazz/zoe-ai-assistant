@@ -1303,8 +1303,9 @@ async def lifespan(app: FastAPI):
 
         if _warm_memo.enabled():   # ZOE_PREFIX_PREWARM_MEMBERS: with it off nothing is scheduled or read
             asyncio.create_task(asyncio.to_thread(_warm_memo.preload), name="warm_memo_preload")
-        if brain_prefix_keeper.has_prefix_state():   # roster flag on, or it warmed slot 0 before a rollback: load the forgotten-member tombstones now
-            asyncio.create_task(asyncio.to_thread(brain_prefix_keeper._ensure_tombs), name="prefix_tombstones_load")
+        # Roster flag on, or it warmed slot 0 before a rollback: load the forgotten-member tombstones now. The marker check and the load
+        # both run on a worker thread (no file call on the loop, flag on or off).
+        asyncio.create_task(asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state), name="prefix_tombstones_load")
         if brain_prefix_keeper.enabled() or brain_prefix_keeper.roster_enabled():
             asyncio.create_task(brain_prefix_keeper.run_loop(), name="brain_prefix_keeper")
     except Exception as _pk_exc:

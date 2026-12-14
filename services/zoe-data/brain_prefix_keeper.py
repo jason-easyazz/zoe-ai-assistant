@@ -341,8 +341,10 @@ def tombs_ready() -> bool:
     return _tomb_path() is None or _tombs_loaded
 
 
-def request_purge(uid: str, *, persist: bool = True) -> None:
-    """Called by every forget path and the member delete (``forget_redact.clear_turn_caches``). Flag off: one flag read, nothing else.
+def request_purge(uid: str, *, persist: bool = True, state_known: bool = False) -> None:
+    """Called by every forget path and the member delete through ``forget_redact`` (``clear_roster_purge`` with the flag on,
+    ``persist_roster_forget`` after a rollback), which pass ``state_known=True`` once they have checked ``has_prefix_state`` (off the loop).
+    Without it this checks itself (one stat: only for callers that are not on the event loop).
 
     Drops the member from the roster at once (no further warm renders their card) and queues a slot erase for the keeper's next
     pass, so the brain's live slot stops holding the forgotten prompt. What this CANNOT do: llama-server (b13004) has no API to evict
@@ -351,7 +353,7 @@ def request_purge(uid: str, *, persist: bool = True) -> None:
     superseded or until the brain restarts. It is KV tensors, not text, and only a prompt that repeats the same bytes up to the
     forgotten text can restore it (the rebuilt card no longer does). Never raises."""
     try:
-        if not has_prefix_state():   # flag off AND the roster never warmed slot 0 since the last erase: a forget is identical to main
+        if not state_known and not has_prefix_state():   # flag off AND the roster never warmed slot 0 since the last erase: identical to main
             return
         u = (uid or "").strip()
         r = _roster
@@ -394,6 +396,22 @@ def has_prefix_state() -> bool:
         return False
 
 
+async def has_prefix_state_async() -> bool:
+    """``has_prefix_state`` for the event loop: the flag is read in place, the marker stat runs on a worker thread."""
+    if roster_enabled():
+        return True
+    try:
+        return await asyncio.to_thread(has_prefix_state)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def load_tombs_if_state() -> None:
+    """Start-up (on a worker thread): load the forgotten-member tombstones when the roster flag is on or it warmed slot 0 before a rollback."""
+    if has_prefix_state():
+        _ensure_tombs()
+
+
 def _mark_warmed() -> None:
     r = _roster
     if r["marked"]:
@@ -421,8 +439,8 @@ def _clear_marker() -> None:
 def _on_forgotten_generation_end() -> None:
     """``brain_slot_guard`` hook: a generation that began before a forget has ended, and may have put the forgotten prompt in slot 0
     AFTER the erase. Pend the erase again."""
-    if not has_prefix_state():   # no roster flag and no warmed-marker: nothing of ours can be in the slot, and a forget is identical to main
-        return
+    # Runs on the loop when a turn ends: no stat here. The forget epoch only moves in ``request_purge`` once a forget found prefix state,
+    # so an epoch change already means there is state (flag on, or the warmed-marker seen off the loop by the forget).
     r = _roster
     r["purge"] = True
     r["purge_seq"] += 1
@@ -654,7 +672,11 @@ async def _roster_due(slot: dict, zoe_flue_client) -> "tuple[str, list[str]]":
         r["members"] = [m for m in await roster_members() if not _tombstoned(m)]
         r["listed_at"] = now
     members = [m for m in r["members"] if not _tombstoned(m)]
-    # 1. brain restart: task ids went backwards, or the slot never ran a task (an empty host cache either way)
+    # 1. brain restart: task ids went backwards, or the slot never ran a task (an empty host cache either way).
+    #    KNOWN LIMIT: a restart whose new process runs past the last id seen before the next poll is missed (the id did not go
+    #    backwards). b13004's ``/slots`` (server-context.cpp ``to_json`` ~842: id, n_ctx, speculative, is_processing, id_task, prompt
+    #    counts, params, next_token) carries no start time or build value, and this keeper calls no other endpoint. Such a restart is
+    #    then caught by the next idle job, a changed envelope or a consumed entry instead.
     tid = slot.get("id_task")
     if tid is None or (r["id_task"] is not None and tid < r["id_task"]):
         r["due_all"] = r["due_all"] or "brain_restart"

@@ -174,17 +174,24 @@ def clear_turn_caches(user_id: str) -> int:
 
 
 def clear_roster_purge(user_id: str) -> None:
-    """The brain prefix roster: drop the member, tombstone them and erase slot 0 (one flag read when ZOE_PREFIX_PREWARM_MEMBERS is off).
-    A cache purge, not a redaction, so every forget does it whatever ZOE_FORGET_REDACT says. Never raises."""
+    """The brain prefix roster, synchronous half (flag ON only, one flag read when off, no file check here: callers run on the loop):
+    drop the member, tombstone them and erase slot 0 at once. A rollback (flag off, warmed-marker left) is handled by the awaited
+    ``persist_roster_forget``, which checks the marker on a worker thread. A cache purge, not a redaction, so every forget does it
+    whatever ZOE_FORGET_REDACT says. Never raises."""
     try:
         import brain_prefix_keeper
-        if not brain_prefix_keeper.has_prefix_state():   # roster flag off and it never warmed slot 0: a forget is identical to main
+        if not brain_prefix_keeper.roster_enabled():
             return
-        brain_prefix_keeper.request_purge(user_id)
-        import zoe_flue_client
-        zoe_flue_client.forget_member(user_id)   # a late terminal of a pre-forget turn then has no entry to write a warm memo from
+        _roster_purge_now(user_id)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _roster_purge_now(user_id: str) -> None:
+    import brain_prefix_keeper
+    brain_prefix_keeper.request_purge(user_id, state_known=True)
+    import zoe_flue_client
+    zoe_flue_client.forget_member(user_id)   # a late terminal of a pre-forget turn then has no entry to write a warm memo from
 
 
 async def persist_roster_forget(user_id: str) -> None:
@@ -194,8 +201,10 @@ async def persist_roster_forget(user_id: str) -> None:
         import asyncio
 
         import brain_prefix_keeper
-        if not brain_prefix_keeper.has_prefix_state():
+        if not await brain_prefix_keeper.has_prefix_state_async():   # the marker stat runs on a worker thread, never on the loop
             return
+        if not brain_prefix_keeper.roster_enabled():   # rolled back: the roster had warmed slot 0, so the forget still purges and erases it
+            _roster_purge_now(user_id)
         await asyncio.to_thread(brain_prefix_keeper._persist_tombs)
         import warm_speaker
         await asyncio.to_thread(warm_speaker.forget_user, user_id)

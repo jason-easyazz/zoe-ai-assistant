@@ -1020,3 +1020,110 @@ def test_after_a_rollback_the_marker_stays_until_the_pre_forget_generation_ends(
     mid, end = asyncio.run(go())
     assert mid == (1, True)          # erased once, the marker kept: the open turn may refill the slot
     assert end == (2, False)         # its end erased again, and only then is the marker gone
+
+
+# -- round 2 review of 1284be07e: no file call from this PR's code on the event loop, flags off (forget, member delete, start-up) ----------
+
+def _loop_fs_calls(monkeypatch, tmp_path):
+    """Record every Path.exists / Path.stat / os.stat on this test's state files, with the thread it ran on."""
+    seen = _record_fs(monkeypatch, fail=False)
+    return lambda: [(n, t) for n, t, p in seen if p.startswith(str(tmp_path))]
+
+
+def _rolled_back(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)
+    monkeypatch.delenv("ZOE_FORGET_REDACT", raising=False)
+    k.reset()
+    (tmp_path / "prefix-roster-warmed").touch()                # the roster warmed slot 0 before the rollback
+    return st
+
+
+async def _drain():
+    for _ in range(3):
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+
+def test_flag_off_the_forget_path_checks_the_marker_off_the_loop_and_still_erases_slot_0(env, monkeypatch, tmp_path):
+    import threading
+
+    import forget_redact
+
+    st = _rolled_back(env, monkeypatch, tmp_path)
+    calls = _loop_fs_calls(monkeypatch, tmp_path)
+
+    async def go():
+        loop_thread = threading.get_ident()
+        await forget_redact.on_forget("adult_a", "x")
+        await _drain()
+        return loop_thread
+
+    loop_thread = asyncio.run(go())
+    assert calls(), "the marker was checked"
+    assert all(t != loop_thread for _n, t in calls()), calls()
+    assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]   # the rollback guarantee: slot 0 is still erased
+    assert not (tmp_path / "prefix-roster-warmed").exists()
+
+
+def test_flag_off_with_no_marker_the_forget_path_erases_nothing(env, monkeypatch, tmp_path):
+    import forget_redact
+
+    st = _rolled_back(env, monkeypatch, tmp_path)
+    (tmp_path / "prefix-roster-warmed").unlink()
+
+    async def go():
+        await forget_redact.on_forget("adult_a", "x")
+        await _drain()
+
+    asyncio.run(go())
+    assert ("erase",) not in st["calls"] and k._roster["tomb"] == {}
+
+
+def test_flag_off_the_member_delete_path_checks_the_marker_off_the_loop(env, monkeypatch, tmp_path):
+    """``MemoryService.delete_user`` runs ``clear_turn_caches`` then awaits ``persist_roster_forget`` (pinned below)."""
+    import inspect
+    import threading
+
+    import forget_redact
+    import memory_service
+
+    src = inspect.getsource(memory_service.MemoryService.delete_user)
+    assert src.index("forget_redact.clear_turn_caches(user_id)") < src.index("await forget_redact.persist_roster_forget(user_id)")
+    st = _rolled_back(env, monkeypatch, tmp_path)
+    calls = _loop_fs_calls(monkeypatch, tmp_path)
+
+    async def go():
+        loop_thread = threading.get_ident()
+        forget_redact.clear_turn_caches("adult_a")
+        await forget_redact.persist_roster_forget("adult_a")
+        await _drain()
+        return loop_thread
+
+    loop_thread = asyncio.run(go())
+    assert calls() and all(t != loop_thread for _n, t in calls()), calls()
+    assert ("erase",) in st["calls"]
+
+
+def test_start_up_checks_the_marker_and_loads_tombstones_off_the_loop(env, monkeypatch, tmp_path):
+    import inspect
+    import threading
+
+    import main
+
+    src = inspect.getsource(main)
+    assert "asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state)" in src
+    assert "brain_prefix_keeper.has_prefix_state()" not in src          # no direct (on-loop) check at start-up
+    _rolled_back(env, monkeypatch, tmp_path)
+    (tmp_path / "tomb.json").write_text('{"adult_a": null}')
+    calls = _loop_fs_calls(monkeypatch, tmp_path)
+
+    async def go():
+        loop_thread = threading.get_ident()
+        await asyncio.to_thread(k.load_tombs_if_state)                  # exactly what start-up schedules
+        return loop_thread
+
+    loop_thread = asyncio.run(go())
+    assert calls() and all(t != loop_thread for _n, t in calls()), calls()
+    assert k.tombs_ready() and "adult_a" in k._roster["tomb"]
