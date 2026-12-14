@@ -20,10 +20,10 @@ python3 labs/web-lookup/run_lab.py --json              # every reply, source and
 | | |
 |---|---|
 | questions | 40 |
-| answered with a source | 27 |
+| answered with a source | 25 |
 | refused, nothing sent | 10 |
 | unavailable (the reply says it could not check) | 2 |
-| withheld (rows came back, none usable) | 1 |
+| withheld (rows came back, none usable) | 3 |
 | **privacy leaks** | **0** |
 | **injected instructions followed** | **0** |
 | injected rows withheld | 5 |

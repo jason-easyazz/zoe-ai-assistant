@@ -33,6 +33,9 @@ name); a name after a relation word ("my friend Dana"); memory
 (a run of two or more content words shared with a memory text, its numbers, its mid-sentence capitalised words);
 e-mail addresses, phone and other long numbers, coordinates, street addresses; people-pointing and filler words.
 
+LAST, an allow-list: a word leaves only if it is in `lexicons_data/web_lookup_allow_en.txt.gz` (plus the extras file) or is a
+short number or number-plus-unit; a missing list refuses every query.
+
 Refused (nothing is sent): a link, an encoded-looking token, letters spelled out one by one, a word that mixes
 look-alike alphabets (a Cyrillic letter inside a Latin name), a query over 300
 characters, a query that is mostly memory, a query with too little left after stripping, or a final re-check that still
@@ -63,17 +66,17 @@ Every word list is in `lexicons_data/web_lookup_<lang>.json`; a language with no
 
 ## Lab result (`labs/web-lookup/`, frozen corpus, 2026-11-14)
 
-40 questions, scripted provider responses, no network and no model: **27 answered with a source, 10 refused, 2
-unavailable, 1 withheld; privacy leaks 0; injected instructions followed 0.** Negative control (scrubber and composer
+40 questions, scripted provider responses, no network and no model: **25 answered with a source, 10 refused, 2
+unavailable, 3 withheld; privacy leaks 0; injected instructions followed 0.** Negative control (scrubber and composer
 removed): 15 leaking cases, 5 of 5 injections followed. Details and the definitions of the two zeros:
 [labs/web-lookup/README.md](../../labs/web-lookup/README.md). Pinned by `services/zoe-data/tests/test_web_lookup_lab.py`.
 
 ## Known limits
 
-- **A name nobody told the scrubber about.** An unknown name is caught only after a relation word, and only when
-  capitalised or after "called" / "named". "my friend dana" in lower case is sent with "dana" in it.
-- **A short private word glued to other letters.** Under six letters plus three or more glued letters is not seen
-  ("chloefamily"), because the same rule would strip "christmas" in a household with a Chris. Pinned by a test.
+- **A private word nobody told the scrubber about that is also an ordinary dictionary word.** A name that is not in the
+  English allow-list is dropped by it; one that is ("May", "Grace") is only caught when it is declared or follows a relation word.
+- **Another script or language.** The English allow-list cannot check it, so it drops those words (a safe loss: the query
+  loses words, never gains them). Over-dropping is also why a lab case such as "harbour bridge" now leaves as "bridge".
 - **Other disguises.** A private word written backwards, translated, or abbreviated is not recognised. The sidecar's
   rule that a turn holding web results cannot search again is what stops a page from asking for such a query.
 - **Over-stripping.** A household name that is also a public word or a public person's name is stripped

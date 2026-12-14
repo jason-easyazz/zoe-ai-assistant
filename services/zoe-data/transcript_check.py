@@ -734,7 +734,9 @@ async def _answer_who(user_id: str, row: Any, alts: list, *, alt, word, new, via
                 await db.execute("UPDATE omi_check_items SET status = 'expired' WHERE id = ? AND status = 'open'", (row["id"],))
                 await db.commit()
                 raise CheckError("text_moved", 409)
-            async with db.transaction():       # explicit: asyncpg auto-commits each statement outside one, so a mid-way failure would leave a half-applied answer
+            import kernel_door      # a tag can MAKE a contact (the Zoe OS contacts door): its ``done`` waits for this commit
+
+            async with kernel_door.reports_after(), db.transaction():       # explicit: asyncpg auto-commits each statement outside one, so a mid-way failure would leave a half-applied answer
                 answer_label = ""
                 try:
                     if alt is not None:

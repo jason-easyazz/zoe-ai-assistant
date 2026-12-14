@@ -27,27 +27,32 @@ Never log a query. Operator doc: docs/knowledge/web-lookup.md.
 
 from __future__ import annotations
 
+import contextvars
 import ipaddress
 import threading
 from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 
+import kernel_door
 from agent_safety import is_public_ip
 from research_evidence import (
     WEB_LOOKUP_ERROR,
     WEB_LOOKUP_NO_RESULTS,
     WEB_LOOKUP_OFF,
+    WEB_LOOKUP_REFUSED,
     WEB_LOOKUP_RESULTS,
     WEB_SEARCH_TOOL_DEADLINE_S,
     WEB_SEARCH_TOOL_MAX_RESULTS,
     WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S,
     WebFallbackOutcome,
     fetch_web_fallback,
+    refused_outcome,
     web_search_tool_enabled,
 )
 from web_lookup_scrub import ScrubResult
 
-WEB_LOOKUP_REFUSED = "refused"  # the scrubber withheld the query; nothing was sent
+# WEB_LOOKUP_REFUSED ("refused", research_evidence) is shared: the scrubber withheld the query, or the Zoe OS lookups
+# door said no. Either way nothing was sent; ``detail`` carries a closed reason code, never the query.
 MAX_REDIRECTS = 3
 MAX_PROVIDER_BYTES = 512 * 1024
 MAX_ROWS = WEB_SEARCH_TOOL_MAX_RESULTS
@@ -184,10 +189,13 @@ def lookup(
     def _run() -> None:
         try:
             box["outcome"] = provider.search(scrub.query, max(1, min(int(max_results), MAX_ROWS)), deadline_s)
+        except kernel_door.Refused as exc:  # the Zoe OS lookups door said no: nothing was sent
+            box["outcome"] = refused_outcome(exc)
         except BaseException as exc:  # noqa: BLE001 - a provider failure is an honest error, never a crash
             box["error"] = type(exc).__name__
 
-    worker = threading.Thread(target=_run, name="web-lookup", daemon=True)
+    # copy_context: the lookups door reads who is asking from the request's context, which a bare Thread would not inherit.
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(_run,), name="web-lookup", daemon=True)
     worker.start()
     worker.join(deadline_s)
     name = str(getattr(provider, "name", "") or "unknown")

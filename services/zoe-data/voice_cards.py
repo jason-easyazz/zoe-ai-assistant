@@ -17,6 +17,11 @@ Frame (``voice_card``)::
     {"panel_id", "member_id", "kind": "calendar"|"lists"|"reminders"|"locked", "private": bool,
      "title", "subtitle", "items": [{"text", "meta", "done"}], "more": int, "empty", "body"}
 
+A ``lists`` frame also carries ``list_id`` and ``household`` (bool: the list is family-visible, so the kiosk's own list
+screen shows it to anyone at the panel); ids and a boolean only.
+A ``calendar`` frame also carries ``start_date`` and ``end_date`` (ISO dates: the range that was asked for), so the panel
+opens its day screen only for today.
+
 No English in the code: titles, empty lines and the spoken calendar read-back come from the lexicon's
 ``voice_session`` section. Never raises (a card is an addition to the spoken answer, not a condition of it).
 """
@@ -78,6 +83,19 @@ def _frame(panel_id: str, member_id: str, kind: str, *, subtitle: str, items: li
     }
 
 
+def _list_identity(content: dict) -> dict:
+    """Ids and one boolean so the PANEL can pick the screen: ``list_id`` of the list the card is about ("" for an overview or a
+    list the catalog does not name) and ``household`` = that list is ``visibility == 'family'``, the SAME notion the lists API
+    uses to show a list to a panel guest (``routers/lists.py``: family-visible only). No words are added."""
+    list_id = str(content.get("list_id") or "")
+    if not list_id or list_id == "lists-overview":
+        return {"list_id": "", "household": False}
+    for row in content.get("lists") or []:
+        if isinstance(row, dict) and str(row.get("id") or "") == list_id:
+            return {"list_id": list_id, "household": str(row.get("visibility") or "") == "family"}
+    return {"list_id": list_id, "household": False}
+
+
 def from_skybridge(panel_id: str, member_id: str, result: Optional[dict]) -> Optional[dict]:
     """The card for a handled Skybridge calendar / list READ, built from the rows its own cards already carry."""
     for content in _card_contents(result):
@@ -86,14 +104,21 @@ def from_skybridge(panel_id: str, member_id: str, result: Optional[dict]) -> Opt
             events = [e for e in (content.get("events") or []) if isinstance(e, dict)]
             multi = str(content.get("start_date") or "") != str(content.get("end_date") or content.get("start_date") or "")
             items = [_event_item(e, multi_day=multi) for e in events]
-            return _frame(panel_id, member_id, "calendar", subtitle=str(content.get("qualifier") or ""),
-                          items=items, total=len(items))
+            frame = _frame(panel_id, member_id, "calendar", subtitle=str(content.get("qualifier") or ""),
+                           items=items, total=len(items))
+            # The range that was asked for (ISO dates, no words), so the PANEL opens its day screen only for a read about
+            # today: that screen shows today, and a card about tomorrow must stay the card that holds tomorrow's rows.
+            start = str(content.get("start_date") or "")[:10]
+            frame.update({"start_date": start, "end_date": str(content.get("end_date") or "")[:10] or start})
+            return frame
         if source == "list_show":
             raw = [i for i in (content.get("items") or []) if isinstance(i, dict)]
             items = [{"text": str(i.get("text") or i.get("title") or "").strip(), "meta": "",
                       "done": bool(i.get("completed"))} for i in raw]
-            return _frame(panel_id, member_id, "lists", subtitle=str(content.get("list_name") or ""),
-                          items=items, total=len(items))
+            frame = _frame(panel_id, member_id, "lists", subtitle=str(content.get("list_name") or ""),
+                           items=items, total=len(items))
+            frame.update(_list_identity(content))
+            return frame
     return None
 
 

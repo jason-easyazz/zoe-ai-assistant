@@ -32,6 +32,7 @@ from research_evidence import (
     WEB_LOOKUP_ERROR,
     WEB_LOOKUP_NO_RESULTS,
     WEB_LOOKUP_OFF,
+    WEB_LOOKUP_REFUSED,
     WEB_LOOKUP_RESULTS,
     WebFallbackOutcome,
     web_lookup_status,
@@ -44,7 +45,7 @@ from web_lookup_scrub import PrivateTerms
 pytestmark = pytest.mark.ci_safe
 
 QUERY = "tickets to Bali at the moment ZOEPRIVATE"
-SENT = "tickets bali moment zoeprivate"  # what the query scrubber lets out of the house (web_lookup_scrub)
+SENT = "tickets moment"  # what the query scrubber lets out of the house (web_lookup_scrub)
 FLAG = "ZOE_WEB_SEARCH_TOOL"
 
 
@@ -116,6 +117,35 @@ async def test_off_endpoint_is_404_and_never_calls_the_lookup(monkeypatch, _no_n
     assert exc.value.status_code == 404
     assert "ZOE_WEB_SEARCH_TOOL" in exc.value.detail
     assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [None, "0", "off"])
+async def test_flag_off_makes_no_outbound_call_of_any_kind(monkeypatch, raw):
+    """Flag off: 404 BEFORE the names read, the scrubber, the seam, either provider fetch or any httpx client."""
+    import httpx
+    import web_lookup_provider as wlp
+
+    if raw is None:
+        monkeypatch.delenv(FLAG, raising=False)
+    else:
+        monkeypatch.setenv(FLAG, raw)
+
+    def _boom(*a, **k):
+        raise AssertionError("something reached out with the flag off")
+
+    async def _boom_async(*a, **k):
+        raise AssertionError("household names read with the flag off")
+
+    for obj, name in ((system, "fetch_web_fallback"), (system, "lookup"), (system, "scrub_query"), (re_mod, "fetch_web_fallback"),
+                      (re_mod, "_fetch_ddg"), (re_mod, "_fetch_tavily"), (wlp, "lookup"), (httpx, "Client"), (httpx, "AsyncClient"),
+                      (httpx, "post"), (httpx, "get")):
+        monkeypatch.setattr(obj, name, _boom)
+    monkeypatch.setattr(system, "household_private_terms", _boom_async)
+    monkeypatch.setattr("urllib.request.urlopen", _boom)
+    with pytest.raises(HTTPException) as exc:
+        await system.web_search(_body(), None)
+    assert exc.value.status_code == 404
 
 
 def test_off_status_block_reports_tool_disabled(monkeypatch):
@@ -213,6 +243,7 @@ async def test_query_text_never_reaches_a_log_record(monkeypatch, caplog):
     for rec in caplog.records:
         assert "zoeprivate" not in rec.getMessage().lower()
         assert "zoeprivate" not in str(rec.args).lower()
+        assert SENT not in rec.getMessage().lower(), "not even the scrubbed query is logged"
 
 
 @pytest.mark.asyncio
@@ -227,7 +258,8 @@ async def test_negative_control_the_log_tripwire_catches_a_leak(monkeypatch, cap
     monkeypatch.setattr(system, "fetch_web_fallback", _leaky)
     with caplog.at_level(logging.DEBUG):
         await system.web_search(_body(), None)
-    assert any("zoeprivate" in r.getMessage().lower() for r in caplog.records)
+    # (the scrubber already drops "zoeprivate", so the tripwire watches the query that DID leave)
+    assert any(SENT in r.getMessage().lower() for r in caplog.records)
 
 
 # ── the privacy path: scrubber -> seam -> row screen ─────────────────────────
@@ -246,7 +278,7 @@ async def test_only_the_scrubbed_query_leaves_and_a_private_only_question_is_ref
     out = await system.web_search(_body("how old is Tobiah"), None)
     assert calls == [("shellfish allergy dangerous", 5)], "a refused query must never reach the lookup"
     assert (out["status"], out["provider"], out["results"], out["detail"]) == ("refused", "none", [], "query withheld (private_only)")
-    assert "private details" in out["message"] and "tobiah" not in str(out).lower()
+    assert out["message"] == re_mod.WEB_LOOKUP_MESSAGES[WEB_LOOKUP_REFUSED] and "tobiah" not in str(out).lower()
 
 
 @pytest.mark.asyncio

@@ -38,6 +38,16 @@ STATUS_WITHHELD = "withheld"  # rows came back, none usable as a source
 MAX_CLAIMS = 2
 MAX_TITLE_CHARS = 80
 MAX_CLAIM_CHARS = 240
+# What a reply says when it discloses a lookup (checked by ``check_reply``). Kept HERE, not in the lexicon file: the landed
+# scrubber's ``load_lexicon`` merges only the keys it knows, and the scrubber is not this module's to change.
+DISCLOSURE_CUES: tuple[str, ...] = (
+    "\\blooked (?:that|it|this) up\\b",
+    "\\bi (?:searched|checked) (?:the web|online)\\b",
+    "\\baccording to\\b",
+    "\\btried to look (?:that|it|this) up\\b",
+    "\\bdidn't look (?:that|it|this) up\\b",
+    "\\bswitched off\\b",
+)
 # Statuses where a query actually left the house (or was attempted).
 _ATTEMPTED = frozenset({"results", "no_results", "blocked", "error", STATUS_WITHHELD})
 
@@ -163,7 +173,7 @@ def check_reply(reply: object, answer: LookupAnswer, lexicon: Mapping | None = N
     lex = lexicon or load_lexicon()
     reading = _reading_form(reply)
     problems = []
-    if not any(rx.search(reading) for rx in _compiled(tuple(lex.get("disclosure_cues", ())))):
+    if not any(rx.search(reading) for rx in _compiled(tuple(lex.get("disclosure_cues") or DISCLOSURE_CUES))):
         problems.append("no_disclosure")
     if answer.claims and not any(
         _reading_form(c.source_site) in reading or _reading_form(c.source_title) in reading for c in answer.claims

@@ -117,6 +117,8 @@ def _make_endpointer(vad_enabled, vad_probs=None, spoke=False, tail_ms=0):
         "ZOE_VAD_HESITATION_TAIL_MS": 0,
         "_CLEAN_TAIL_FLOOR_MS": 500,
         "_HESITATION_TAIL_CAP_MS": 1500,
+        # Patient-tail A/B (VAD_TAIL_AB): off = "" = the configured tails, exactly as before.
+        "_tail_ab_arm": lambda *a, **k: "",
     }
     exec(compile(m.group(0), _DAEMON, "exec"), g)
     return g["_Endpointer"](spoke=spoke)
@@ -177,6 +179,7 @@ def test_vad_mode_falls_back_to_amplitude_without_silero():
         "ZOE_VAD_CLEAN_TAIL_MS": 0,
         "ZOE_VAD_CLEAN_MIN_SPEECH_MS": 480,
         "ZOE_VAD_HESITATION_TAIL_MS": 0,
+        "_tail_ab_arm": lambda *a, **k: "",    # VAD_TAIL_AB off
     }
     exec(compile(m.group(0), _DAEMON, "exec"), g)
     assert g["_Endpointer"]().mode == "amplitude"
@@ -214,6 +217,8 @@ def _barge_globals(active_playback):
         "_tts_process": None, "_tts_started_at": None, "_tts_process_lock": threading.Lock(),
         "_get_silero_vad": lambda: (object(), None),
         "_new_vad_stream": lambda: types.SimpleNamespace(reset=lambda: None),
+        # Flag-dark pack (hand-off ring, hard-stop seed): off, so the monitor runs as it did before it.
+        "FOLLOW_UP_HANDOFF": False, "BARGE_SEED_HARD_STOP": False,
         # The scripted probability rides in the chunk's first sample.
         "_vad_prob": lambda model, arr: arr[0] / 10000.0,
     }
@@ -274,6 +279,37 @@ def test_barge_monitor_requires_live_tts_process():
     g2, clock2 = _barge_globals(active_playback=lambda: (proc, 1000.0))
     assert _run_monitor(g2, clock2, [0.99] * 40)  # positive control: it CAN fire
     assert proc.terminated
+
+
+def test_barge_monitor_runs_with_the_first_sound_instrument_absent_or_failing():
+    """The first-sound instrument (_TALK) only counts. With it absent (this rig's sliced globals never define it)
+    or raising on every call, the monitor must behave exactly as before: silent with no player, firing during one."""
+    class _Boom:
+        def __getattr__(self, name):
+            raise RuntimeError("instrument down")
+
+    for talk in (None, _Boom()):
+        g, clock = _barge_globals(active_playback=lambda: None)
+        if talk is None:
+            assert "_TALK" not in g
+        else:
+            g["_TALK"] = talk
+        def _no_mic(self, **kw):
+            raise OSError("no mic")
+        mon = g["_BargeMonitor"](type("PA", (), {"open": _no_mic})())
+        mon.start()            # begin() absent or raising must not stop the thread from starting
+        assert mon._thread is not None
+        mon._thread.join(timeout=2)
+        g, clock = _barge_globals(active_playback=lambda: None)
+        if talk is not None:
+            g["_TALK"] = talk
+        assert not _run_monitor(g, clock, [0.99] * 40)
+        proc = _Proc()
+        g2, clock2 = _barge_globals(active_playback=lambda: (proc, 1000.0))
+        if talk is not None:
+            g2["_TALK"] = talk
+        assert _run_monitor(g2, clock2, [0.99] * 40)
+        assert proc.terminated
 
 
 def test_active_playback_requires_a_running_player():

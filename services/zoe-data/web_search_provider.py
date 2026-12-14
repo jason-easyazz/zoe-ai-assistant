@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import json
 import logging
+
+import lookup_door
 from typing import Any
 
 from typed_env import env_str
@@ -131,10 +133,12 @@ def tavily_search_outcome(
             )
             if max_bytes is None:
                 resp = client.post(_TAVILY_URL, **request)
+                lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
                 status_code = resp.status_code
                 data = resp.json() if status_code == 200 else None
             else:
                 with client.stream("POST", _TAVILY_URL, **request) as resp:
+                    lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
                     status_code, body = resp.status_code, b""
                     if status_code == 200:
                         for chunk in resp.iter_bytes():

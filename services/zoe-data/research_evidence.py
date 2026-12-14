@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import lookup_door
 import logging
 import os
 import re
@@ -39,6 +40,7 @@ WEB_LOOKUP_NO_RESULTS = "no_results"
 WEB_LOOKUP_BLOCKED = "blocked"
 WEB_LOOKUP_ERROR = "error"
 WEB_LOOKUP_OFF = "off"
+WEB_LOOKUP_REFUSED = "refused"      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): nothing was sent
 
 DDG_BLOCK_MARKERS = (
     "anomaly-modal",
@@ -103,8 +105,7 @@ WEB_LOOKUP_MESSAGES = {
     WEB_LOOKUP_BLOCKED: "Web lookup unavailable right now — the search provider refused the request.",
     WEB_LOOKUP_ERROR: "Web lookup unavailable right now.",
     WEB_LOOKUP_OFF: "Web lookup is switched off.",
-    # web_lookup_provider.WEB_LOOKUP_REFUSED: the query scrubber withheld the query.
-    "refused": "Web lookup not sent — the question carries private details.",
+    WEB_LOOKUP_REFUSED: lookup_door.LookupRefused.fallback,
 }
 _STOPWORDS = {
     "the",
@@ -420,8 +421,13 @@ def _fetch_page_price(url: str, timeout_s: float) -> str:
     }
     try:
         with guarded_urlopen(url, timeout=timeout_s, headers=headers) as resp:
+            lookup_door.sent(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
             data = resp.read(350000).decode("utf-8", errors="replace")
-    except Exception:  # incl. SSRFBlocked
+    except HTTPError:
+        # An ANSWERED 4xx/5xx: the request left the box and got a reply, so it is recorded as sent (as ``_fetch_ddg`` does).
+        lookup_door.sent(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
+        return ""
+    except Exception:  # incl. SSRFBlocked, timeouts, DNS, refused: no answer, nothing recorded
         return ""
     return _extract_price_from_html_text(data)
 
@@ -453,6 +459,13 @@ def web_search_tool_enabled() -> bool:
     """Is the brain-callable web-search endpoint served (``ZOE_WEB_SEARCH_TOOL``)?"""
     raw = (os.environ.get("ZOE_WEB_SEARCH_TOOL", "0") or "0").strip().lower()
     return raw in _TRUTHY
+
+
+def refused_outcome(exc: Exception) -> WebFallbackOutcome:
+    """The honest outcome of a lookup the Zoe OS lookups door refused (``lookup_door.LookupRefused``): no rows, nothing sent,
+    ``status`` ``refused`` and the refusal's closed reason code as the detail. Every caller that must not raise (the chat
+    research package, the brain's web_search endpoint, the broker's search) answers with this."""
+    return WebFallbackOutcome(WEB_LOOKUP_REFUSED, "none", [], str(getattr(exc, "reason", "") or "refused"))
 
 
 def web_search_tool_payload(outcome: WebFallbackOutcome) -> dict[str, Any]:
@@ -602,10 +615,12 @@ def _fetch_ddg(
     hops = {} if max_redirects is None else {"max_redirects": max_redirects}
     try:
         with guarded_urlopen(url, timeout=timeout_s, headers=headers, **hops) as resp:
+            lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
             status = int(getattr(resp, "status", None) or getattr(resp, "code", None) or 200)
             body = _read_bounded_response(resp, DDG_SEARCH_HTML_MAX_BYTES).decode("utf-8", errors="replace")
     except HTTPError as exc:
         # urllib raises on 4xx/5xx; the body still carries the wall's markers.
+        lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
         status = int(exc.code)
         try:
             body = exc.read(DDG_SEARCH_HTML_MAX_BYTES).decode("utf-8", errors="replace")
@@ -737,6 +752,7 @@ def fetch_web_fallback(
     are the web-lookup seam's outbound caps (``web_lookup_provider.LiveProvider``);
     ``None`` leaves every other caller exactly as it was.
     """
+    lookup_door.check(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     q = (query or "").strip()
     if not q:
         return WebFallbackOutcome(WEB_LOOKUP_NO_RESULTS, "none", [], "empty query")
@@ -817,6 +833,7 @@ def fetch_web_fallback_results(query: str, max_results: int = 5, timeout_s: floa
     uses :func:`fetch_web_fallback`, which picks the provider and says WHY rows
     are empty.
     """
+    lookup_door.check(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     q = (query or "").strip()
     if not q:
         return []

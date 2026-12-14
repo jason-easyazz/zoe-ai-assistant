@@ -45,7 +45,9 @@ from datetime import datetime
 from typing import Iterator, Optional
 from zoneinfo import ZoneInfo
 
-from typed_env import env_float, env_str
+import httpx
+
+from typed_env import env_float, env_str, flag
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +80,19 @@ _GENERATION_PATHS = ("/v1/chat/completions", "/chat/completions", "/completion",
 _SKIP_FRAME_PREFIXES = ("httpx", "httpcore", "anyio", "asyncio", "contextlib", "brain_scheduler")
 
 STATS: dict = {"idle_4b_calls": 0, "turn": 0, "post_turn": 0, "exception": 0, "request": 0, "night_idle": 0,
-               "deferred": 0, "would_defer": 0, "by_caller": {}}
+               "deferred": 0, "would_defer": 0, "idle_runs": 0, "by_caller": {}}
 _stats_lock = threading.Lock()
 _ctx: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("brain_scheduler_label", default=None)
 _orig_send = None
 
 
-class BrainSchedulerDeferred(Exception):
-    """``enforce`` mode refused a daytime idle 4B call. An ``Exception``: every caller already treats a failed call as 'no result'."""
+class BrainSchedulerDeferred(httpx.ConnectError):
+    """``enforce`` mode refused a daytime idle 4B call.
+
+    An ``httpx.ConnectError`` (so also ``TransportError`` / ``RequestError`` / ``HTTPError`` / ``Exception``): the slot was not
+    available, which is exactly what a refused call is. That makes ``enforce`` safe for the idle callers that catch only the transport
+    errors they map to "model unreachable, try again later" (``night_mind._complete``, ``omi_day_review``) - as a bare ``Exception``
+    a daytime refusal escaped them as an unknown failure instead of their deferral path."""
 
 
 @dataclass(frozen=True)
@@ -135,6 +142,11 @@ def is_day(now: Optional[datetime] = None) -> bool:
     return lo <= t < hi if lo < hi else (t >= lo or t < hi)
 
 
+def gate_enabled() -> bool:
+    """``ZOE_BRAIN_GATE`` (default off): the same choke point also queues background calls behind a person's turn (``brain_gate``)."""
+    return bool(flag("ZOE_BRAIN_GATE"))
+
+
 def _post_turn_window_s() -> float:
     v = env_float(ENV_POST_TURN_S, DEFAULT_POST_TURN_S)
     return v if v >= 0 else DEFAULT_POST_TURN_S
@@ -177,6 +189,8 @@ def decide(label: str, *, now: Optional[datetime] = None) -> Decision:
 
 def _record(d: Decision) -> None:
     with _stats_lock:
+        if d.cls == IDLE and d.decision != "deferred":
+            STATS["idle_runs"] += 1   # an idle job that reaches the slot (any hour): the prefix keeper re-warms the member roster after it
         if d.cls == IDLE and d.reason == "night":
             STATS["night_idle"] += 1
         elif d.cls == IDLE:
@@ -272,14 +286,25 @@ def install() -> bool:
     _orig_send = httpx.AsyncClient.send
 
     async def send(self, request, *args, **kwargs):
+        gated = None   # the caller label when ZOE_BRAIN_GATE is on and this is a brain generation request
         try:
-            if mode() != "off" and is_brain_generation(request):
-                admit(_caller_label())
+            sched, gate = mode() != "off", gate_enabled()
+            if (sched or gate) and is_brain_generation(request):
+                label = _caller_label()
+                if gate:
+                    gated = label
+                if sched:
+                    admit(label)
         except BrainSchedulerDeferred:
             raise
         except Exception:  # noqa: BLE001 - fail OPEN: a scheduler fault must never break (or change) a brain request
             logger.debug("brain_scheduler: classification failed; request passed through", exc_info=True)
-        return await _orig_send(self, request, *args, **kwargs)
+        if gated is None:
+            return await _orig_send(self, request, *args, **kwargs)
+        import brain_gate   # lazy: brain_gate imports brain_slot_guard, which imports this module
+
+        return await brain_gate.send_through(gated, lambda: _orig_send(self, request, *args, **kwargs),
+                                             stream=bool(kwargs.get("stream")))
 
     httpx.AsyncClient.send = send
     return True

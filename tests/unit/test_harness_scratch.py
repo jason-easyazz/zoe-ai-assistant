@@ -628,3 +628,104 @@ def test_arm_env_still_accepts_ordinary_flag_names(name):
 def test_arm_env_refuses_path_and_shell_shaped_values(value):
     with pytest.raises(hs.Refused):
         hs.validate_arm_env({"ZOE_RECALL_EVERY_TURN": value})
+
+
+# -- service_env: the harness sees what systemd hands the live zoe-data (2026-12-06) -----------------------------------------------
+
+UNIT_FILES_OUT = (
+    "EnvironmentFiles={svc}/.env (ignore_errors=no)\n"
+    "EnvironmentFiles={home}/hermes.env (ignore_errors=yes)\n"
+    "EnvironmentFiles={home}/switch-on.env (ignore_errors=no)\n")
+
+
+def _unit(tmp_path, monkeypatch, *, files_out=None, environment="Environment=ZOE_FROM_UNIT=u ZOE_BOTH=unit PATH=/x\n", systemctl=True):
+    root = tmp_path / "repo"
+    svc = root / "services" / "zoe-data"
+    svc.mkdir(parents=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    (root / ".env").write_text("ZOE_ROOT_ONLY=1\nZOE_BOTH=root\n")
+    (svc / ".env").write_text("POSTGRES_URL=postgresql://live\nZOE_BOTH=svc\nZOE_ROUTER_POLICY=off\nZOE_OS_HOME=off\n")
+    (home / "hermes.env").write_text("ZOE_HERMES=h\nZOE_BOTH=hermes\n")
+    (home / "switch-on.env").write_text("ZOE_ROUTER_POLICY=agree\nZOE_OS_HOME=kernel\nZOE_OS_LISTS=kernel\nZOE_SECRET_VALUE_TOKEN=do-not-log-me\n")
+    out = (UNIT_FILES_OUT if files_out is None else files_out).format(svc=svc, home=home)
+
+    def show(prop, unit=hs.UNIT_NAME):
+        if not systemctl:
+            return None
+        return out if prop == "EnvironmentFiles" else environment
+
+    monkeypatch.setattr(hs, "_systemctl_show", show)
+    monkeypatch.delenv(hs.UNIT_ENV_VAR, raising=False)
+    return svc
+
+
+def test_service_env_follows_the_units_files_in_order_and_the_last_wins(tmp_path, monkeypatch):
+    """Negative control: the old two-file read (root .env then service .env) -> ZOE_ROUTER_POLICY=off, red."""
+    svc = _unit(tmp_path, monkeypatch)
+    env = hs.service_env(svc, log=lambda m: None)
+    assert env["ZOE_ROUTER_POLICY"] == "agree" and env["ZOE_OS_HOME"] == "kernel"        # switch-on.env, loaded last, wins
+    assert env["ZOE_BOTH"] == "hermes" and env["ZOE_HERMES"] == "h"                       # a later file beats an earlier one
+    assert "ZOE_ROOT_ONLY" not in env                                                    # the unit never loads the repo-root .env
+
+
+def test_an_environment_file_overrides_environment_equals(tmp_path, monkeypatch):
+    """systemd: EnvironmentFile= settings override Environment=. Negative control: apply Environment= last -> ZOE_BOTH=unit, red."""
+    svc = _unit(tmp_path, monkeypatch)
+    env = hs.service_env(svc, log=lambda m: None)
+    assert env["ZOE_FROM_UNIT"] == "u" and env["ZOE_BOTH"] == "hermes"
+
+
+def test_ignore_errors_suffix_is_parsed_and_a_missing_file_adds_nothing(tmp_path, monkeypatch):
+    """Negative control: keep the suffix in the path -> the files do not exist, nothing loads, red."""
+    out = "EnvironmentFiles=/nope/a.env (ignore_errors=yes)\nEnvironmentFiles=/nope/b.env (ignore_errors=no)\n"
+    assert hs.parse_unit_environment_files(out) == [Path("/nope/a.env"), Path("/nope/b.env")]
+    assert hs.parse_unit_environment_files(None) == [] and hs.parse_unit_environment_files("") == []
+    svc = _unit(tmp_path, monkeypatch, files_out=UNIT_FILES_OUT + "EnvironmentFiles=/nope/c.env (ignore_errors=yes)\n")
+    assert hs.service_env(svc, log=lambda m: None)["ZOE_OS_HOME"] == "kernel"
+
+
+def test_without_systemctl_the_two_checkout_files_are_read_and_the_log_says_so(tmp_path, monkeypatch):
+    """Negative control: raise when systemctl is absent -> red."""
+    svc = _unit(tmp_path, monkeypatch, systemctl=False)
+    lines: list = []
+    env = hs.service_env(svc, log=lines.append)
+    assert env["ZOE_ROOT_ONLY"] == "1" and env["ZOE_BOTH"] == "svc" and env["ZOE_ROUTER_POLICY"] == "off"
+    assert any("checkout .env files only" in m for m in lines)
+
+
+def test_a_unit_that_does_not_load_this_service_dir_is_not_used(tmp_path, monkeypatch):
+    """A worktree or temp service dir the unit does not describe must not inherit the live unit's flags."""
+    svc = _unit(tmp_path, monkeypatch, files_out="EnvironmentFiles=/elsewhere/.env (ignore_errors=no)\n")
+    assert hs.service_env(svc, log=lambda m: None)["ZOE_ROUTER_POLICY"] == "off"
+
+
+def test_the_opt_out_variable_restores_the_old_read(tmp_path, monkeypatch):
+    svc = _unit(tmp_path, monkeypatch)
+    monkeypatch.setenv(hs.UNIT_ENV_VAR, "0")
+    assert hs.service_env(svc, log=lambda m: None)["ZOE_OS_HOME"] == "off"
+
+
+def test_the_source_log_names_files_never_values(tmp_path, monkeypatch, capsys):
+    """Negative control: log the env dict -> the value shows, red."""
+    svc = _unit(tmp_path, monkeypatch)
+    hs.service_env(svc)
+    err = capsys.readouterr().err
+    assert "switch-on.env" in err and "do-not-log-me" not in err and "kernel" not in err and "postgresql" not in err
+
+
+def test_the_scratch_stack_overrides_still_win_over_the_units_env(tmp_path, monkeypatch):
+    """The unit env turns the house's switch-on flags ON in the scratch stack, but never a live location: the scratch HOME (so the
+    Zoe OS kernel socket directory is the scratch one, with no kernel behind it: every ask is 'not checked'), DB, tokens and every
+    house URL stay the harness's. Negative control: let live_env update the env after the overrides -> red."""
+    svc = _unit(tmp_path, monkeypatch)
+    live = hs.service_env(svc, log=lambda m: None)
+    live.update({"ZOE_OS_SHADOW_DIR": "/home/zoe/.zoe/os-shadow", "ZOE_HA_BRIDGE_URL": "http://192.168.1.9:8007", "HOME": "/home/zoe",
+                 "ZOE_INTERNAL_TOKEN": "live-internal"})
+    z = hs.harness_env(live, root=tmp_path / "root", dsn="postgresql://scratch@127.0.0.1:1/s", token="scratch-t", brain_token="b",
+                       flue_url="http://127.0.0.1:2", self_url="http://127.0.0.1:3")
+    assert (z["ZOE_OS_LISTS"], z["ZOE_ROUTER_POLICY"]) == ("kernel", "agree")
+    assert "ZOE_OS_HOME" not in z      # the home door's flag NAME ends in _HOME, which LOCATION_RE drops: it stays off here (safe)
+    assert z["HOME"] == str(tmp_path / "root" / "home") and "ZOE_OS_SHADOW_DIR" not in z
+    assert z["ZOE_HA_BRIDGE_URL"] == hs.BLACK_HOLE and z["ZOE_INTERNAL_TOKEN"] == "scratch-t"
+    assert z["POSTGRES_URL"].startswith("postgresql://scratch")
