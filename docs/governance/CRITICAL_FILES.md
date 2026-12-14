@@ -154,6 +154,8 @@ and do not delete them casually outside it.
 ### Legacy — zoe-core (RETIRED, Docker tree)
 Kept in-repo for reference only. **Do not treat as live stack** — not started by current `docker-compose.yml`.
 
+> Checked 2026-12-08: only the old Docker FastAPI monolith (the tree below) is retired. `services/zoe-core/` now holds the Pi-agent brain lane (see `services/zoe-core/README.md`), selected with `ZOE_BRAIN_BACKEND=core`; the code default is `flue`. Do not delete that directory.
+
 ```
 services/zoe-core/
 ├── main.py                      # Legacy FastAPI (retired)

@@ -132,13 +132,29 @@ reported, never erased); unlinked idle / digest rows in the same session are rep
 (`MemoryService.review(archive)` then `erase_rows`). Still open: a topic forget reaches less than an entity forget
 ([open-problems.md](open-problems.md)).
 
+## Calendar events (2026-12-13)
+
+- **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and
+  alarms: in their calendars, synced, and calendar-less local ones that are not shared. A calendar-less local event they shared
+  with the household is kept (owner rule 2026-12-13: shared is no longer just theirs). Another member's event in one of their calendars is
+  detached and kept.
+- **Entity forget** ("forget about X", cascade step `calendar_events` -> `calendar_forget.redact_entity`): the name is REDACTED in
+  place, with the cascade's own matcher, from every event of the forgetting member (soft-deleted and synced copies too): title,
+  location, description, url, conference_url and the string values of `metadata`. Each span becomes `[forgotten]` (the chat-title
+  marker); a title with nothing else left becomes "Event". Date, time, owner, visibility, attendees and alarms stay. A failed step is
+  left pending and finished by `retry_pending` from the ledger alone.
+- **Known limits.** Scope is the forgetting member's OWN events, like the attendee step (the forget ledger is per member): another
+  member's event naming X is not redacted by this member's forget. A synced (read-only feed) event is redacted locally only: when the
+  provider's copy CHANGES, the next sync rewrites the row from the provider's text and the name can come back (nothing is written to
+  the provider). Provider ids (`external_uid`, `external_id`, `etag`) are kept as-is.
+
 ## The inventory
 
 Generated from `forget_reach.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: forget_reach.py -->
 
-146 stores: 76 reached, 32 out of scope, 38 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
+146 stores: 78 reached, 32 out of scope, 36 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
@@ -191,8 +207,8 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `proactive_candidates` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
 | `people` | pg_table | words | gap | entity: `memory_forget_cascade._run` | Entity forget soft-deletes the person row (kept with deleted=1); delete_user does not touch people. |
 | `person_relationships` | pg_table | derived | gap | entity: `memory_forget_cascade._run` | Entity forget closes the edges (valid_to); delete_user does not. |
-| `event_attendees` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items). |
-| `events` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. The entity forget scrubs only legacy metadata.attendees. |
+| `event_attendees` | pg_table | words | reached | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the attendees of each event of the member it deletes (calendar_forget.forget_user; owner rule 2026-12-13: an event shared with the household is kept, attendees included); the entity forget anonymises an attendee row naming the entity. |
+| `events` | pg_table | words | reached | member: `calendar_forget.forget_user` / entity: `calendar_forget.redact_entity` | delete_user removes the member's events that are theirs alone, with their attendees and alarms (calendar_forget.forget_user, owner rule 2026-12-13: a calendar-less local event shared with the household is kept). The entity forget (cascade step calendar_events) redacts the name in place from every text column of the member's own events (title, location, description, url, conference_url, metadata string values), soft-deleted and synced copies included; the appointment stays. Not words: provider ids (external_uid / external_id / etag) are kept as-is. Known limit: a provider re-sync of a changed synced event can bring the provider's own text back. |
 | `memory_forgotten` | pg_table | metadata | out_of_scope | - | The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a time). It must survive a forget to keep the forget enforced. |
 | `chat_sessions` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions. |
 | `chat_messages` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts the span in place (forget_redact.on_forget); delete_user does not delete messages (owner decision pending), but every background transcript miner skips the member's turns at or before their erase watermark (erase_watermark.keep_after). |
@@ -217,7 +233,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `member_identities` | pg_table | metadata | reached | member: `member_identities.forget_user` | - |
 | `event_alarms` | pg_table | metadata | out_of_scope | - | No words and no biometrics: ids, flags, times or counters only. |
 | `ambient_memory` | pg_table | words | gap | - | Ambient captured memory text; neither path reaches it. |
-| `notifications` | pg_table | words | reached | member: `notifications_store.forget_user` | - |
+| `notifications` | pg_table | words | reached | member: `notifications_store.forget_user` / entity: `notifications_store.erase_entity` | - |
 | `music_listening_events` | pg_table | metadata | out_of_scope | - | Listening history: titles/artists, no household words; the music journal has its own controls. |
 | `proactive_deliveries` | pg_table | derived | reached | member: `member_derived_forget.forget_user` | - |
 | `proactive_outcome_edges` | pg_table | derived | reached | member: `outcome_edges.erase_user` | - |

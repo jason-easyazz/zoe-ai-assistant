@@ -220,9 +220,9 @@ SENDERS = {
     ("browser_broker.py", "fetch_page_text"): (2, "WEB_FETCH"),
     ("contact_backfill.py", "_llm_extract_people"): (1, _MODEL),
     ("conversation_notes.py", "_complete._llm_call"): (1, _MODEL),
+    ("digest_pack.py", "client_kwargs"): (1, _MODEL),      # the ONE place a night model client's timeout is built (scaled; loopback only)
     ("greploop_guard.py", "_run_cheap_agent"): (1, _ENG),
     ("greptile_client.py", "_mcp_call"): (1, _ENG),
-    ("hindsight_memory.py", "HindsightMemoryClient._request"): (1, _LOCAL),
     ("home_control.py", "send"): (2, _HA),              # the door off: main's send verbatim; the door on: the same send, asked first
     ("home_runnables.py", "_read"): (1, _HA),           # what a scene or script does, read from the bridge (a read, never a send)
     ("intent_classifier_llm.py", "classify_intent_with_context"): (1, _MODEL),
@@ -278,12 +278,12 @@ SENDERS = {
     ("music_service.py", "_ma_info"): (1, _MA),
     ("music_service.py", "_ma_response"): (1, _MA),
     ("music_service.py", "_potoken_reachable"): (1, _MA),
-    ("night_mind.py", "_complete"): (2, _MODEL),
+    ("night_mind.py", "_complete"): (1, _MODEL),      # its client is built by digest_pack.client_kwargs (listed)
     ("night_mind.py", "probe_model"): (2, _MODEL),
     ("nlu_extractor.py", "_call_with_tool"): (1, _MODEL),
     ("omi_day_review.py", "_brain_slots_busy"): (1, _MODEL),
-    ("omi_day_review.py", "_complete"): (2, _MODEL),
-    ("omi_repass_clean.py", "llm_from_url.call"): (2, _MODEL),
+    ("omi_day_review.py", "_complete"): (1, _MODEL),  # its client is built by digest_pack.client_kwargs (listed)
+    ("omi_repass_clean.py", "llm_from_url.call"): (1, _MODEL),      # its client is built by digest_pack.client_kwargs (listed)
     ("omnigent_issue_executor.py", "_api"): (1, _ENG),
     ("os_shadow.py", "_Conn.__init__"): (1, "the Zoe OS kernel's own socket"),
     ("person_extractor_llm.py", "process_text_llm._llm"): (1, _MODEL),

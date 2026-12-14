@@ -73,7 +73,7 @@ Generated from `household_text.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: household_text.py -->
 
-105 stores: a per-subject forget reaches 49, delete-my-data reaches 51, both 42, neither 47.
+105 stores: a per-subject forget reaches 50, delete-my-data reaches 51, both 43, neither 47.
 
 | store | class | location (pattern) | text | forget reaches | delete-my-data reaches | status | retention | owner | evidence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -108,8 +108,8 @@ Generated from `household_text.py`; do not edit by hand.
 | `proactive_candidates` | primary | `pg:proactive_candidates` | things Zoe might raise (derived text) | `memory_forget_cascade._run` | `member_derived_forget.forget_user` | reached | no age limit: kept until deleted | commitments.py, proactive/selector.py | - |
 | `people` | primary | `pg:people` | people the household talks about (names, notes) | `memory_forget_cascade._run` | - | gap | no age limit: kept until deleted | people_service.py, contacts_store.py | - |
 | `person_relationships` | primary | `pg:person_relationships` | who is related to whom | `memory_forget_cascade._run` | - | gap | no age limit: kept until deleted | people_graph.py | - |
-| `event_attendees` | primary | `pg:event_attendees` | attendee names and emails | `memory_forget_cascade._run` | `calendar_forget.forget_user` | gap | no age limit: kept until deleted | calendar_service.py | - |
-| `events` | primary | `pg:events` | calendar event titles, places, descriptions | `memory_forget_cascade._run` | `calendar_forget.forget_user` | gap | no age limit: kept until deleted | calendar_service.py | - |
+| `event_attendees` | primary | `pg:event_attendees` | attendee names and emails | `memory_forget_cascade._run` | `calendar_forget.forget_user` | reached | no age limit: kept until deleted | calendar_service.py | - |
+| `events` | primary | `pg:events` | calendar event titles, places, descriptions | `calendar_forget.redact_entity` | `calendar_forget.forget_user` | reached | no age limit: kept until deleted | calendar_service.py | - |
 | `chat_sessions` | primary | `pg:chat_sessions` | chat titles | `forget_redact.on_forget` | - | gap | no age limit: kept until deleted | routers/chat.py, proactive/session_utils.py | - |
 | `chat_messages` | primary | `pg:chat_messages` | the verbatim chat transcript (every channel) | `forget_redact.on_forget` | - | gap | no age limit: kept until deleted | routers/chat.py, proactive/session_utils.py | - |
 | `chat_feedback` | primary | `pg:chat_feedback` | a corrected response | - | - | gap | no age limit: kept until deleted | conversation_feedback.py | - |
@@ -128,7 +128,7 @@ Generated from `household_text.py`; do not edit by hand.
 | `person_gift_ideas` | primary | `pg:person_gift_ideas` | gift ideas for a person | - | - | gap | no age limit: kept until deleted | person_extractor.py, routers/people.py | - |
 | `calendars` | primary | `pg:calendars` | calendar names and descriptions | - | `calendar_forget.forget_user` | reached | no age limit: kept until deleted | skybridge_service.py, calendar_forget.py | - |
 | `ambient_memory` | primary | `pg:ambient_memory` | ambient captured text | - | - | gap | no age limit: kept until deleted | routers/voice_tts.py | - |
-| `notifications` | primary | `pg:notifications` | notification text | - | `notifications_store.forget_user` | reached | no age limit: kept until deleted | notifications_store.py (distress_handoff.py, omi_recordings.py, ...) | - |
+| `notifications` | primary | `pg:notifications` | notification text | `notifications_store.erase_entity` | `notifications_store.forget_user` | reached | no age limit: kept until deleted | notifications_store.py (distress_handoff.py, omi_recordings.py, ...) | - |
 | `proactive_deliveries` | primary | `pg:proactive_deliveries` | delivery ledger (keys; text is in the candidate) | - | `member_derived_forget.forget_user` | reached | no age limit: kept until deleted | proactive/ledger.py | - |
 | `proactive_outcome_edges` | primary | `pg:proactive_outcome_edges` | outcome edges (opaque ids) | - | `outcome_edges.erase_user` | reached | no age limit: kept until deleted | proactive/outcome_edges.py | - |
 | `proactive_ledger_lines` | primary | `pg:proactive_ledger_lines` | the spoken proactive line | - | `member_derived_forget.forget_user` | reached | no age limit: kept until deleted | proactive/lines.py | - |

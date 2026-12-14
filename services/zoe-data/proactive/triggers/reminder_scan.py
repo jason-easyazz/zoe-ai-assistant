@@ -400,11 +400,39 @@ def late_text(due_time_raw, title: str, run_at: datetime | None = None) -> str:
     return f"{LATE_NOTE}{clock}: {title}" if clock else f"{_LATE_NOTE_NO_TIME}{title}"
 
 
+#: What ``reminders._due_words`` can say: a clock ("9 PM", "9:30 AM") and, for another day, " yesterday" or " on Monday". No ": " (the
+#: separator before the reminder's own words), so an older, longer title ("Call: Dana") can never be read as part of the due words.
+_DUE_WORDS_RX = r"\d{1,2}(?::\d{2})? [AP]M(?: yesterday| on [A-Z][a-z]+)?"
+
+
+def _said_late_matches(message: str, title: str) -> bool:
+    """Is ``message`` a reminder fired late, as ``reminders._fire_reminder`` words it (a ``voice_phrases`` ``reminder_late`` /
+    ``reminder_late_retry`` line around this reminder's own words)? Built from the phrase file's templates, so a reworded template
+    still matches. The reminder's own words are the current title, with or without the recovered-reminder note in front of it."""
+    import voice_phrases
+
+    own = r"(?:" + re.escape(LATE_NOTE) + r"(?:[01]\d|2[0-3]):[0-5]\d: |" + re.escape(_LATE_NOTE_NO_TIME) + r")?" + re.escape(title)
+    for phrase_id in ("reminder_late", "reminder_late_retry"):
+        try:
+            templates = voice_phrases.variants(phrase_id)
+        except Exception:  # noqa: BLE001 - an unreadable phrase file matches nothing (the title is stored instead)
+            continue
+        for template in templates:
+            rx = re.escape(template).replace(re.escape("{due}"), _DUE_WORDS_RX).replace(re.escape("{reminder}"), own)
+            if re.fullmatch(rx, message, flags=re.S):
+                return True
+    return False
+
+
 def late_text_matches(message: str, due_time_raw, title: str) -> bool:
-    """Is ``message`` the late wording of THIS reminder as it is now (same formatter, current title and time)? A date-only row has no
-    stored time to rebuild from, so its HH:MM is read back from the message and must be a plain clock time."""
+    """Is ``message`` the late wording of THIS reminder as it is now (same formatter, current title and time)? Either the recovered
+    reminder's own note (``late_text``; rows stored by an earlier build carry only this) or a fired-late line wrapped around it
+    (``_said_late_matches``). A date-only row has no stored time to rebuild from, so its HH:MM is read back from the message and must be
+    a plain clock time."""
     if not message:
         return False
+    if _said_late_matches(message, title):
+        return True
     if due_time_raw:
         return message == late_text(due_time_raw, title)
     m = re.fullmatch(re.escape(LATE_NOTE) + r"([01]\d|2[0-3]):([0-5]\d): " + re.escape(title), message, flags=re.S)

@@ -142,6 +142,23 @@ async def _names_forgotten(user_id: str, text: str, conn: Any = None) -> bool:
         return True
 
 
+class _Unreadable(Exception):
+    """The forgotten-name lookup itself failed (not "the name is forgotten")."""
+
+
+async def _forgotten_or_raise(user_id: str, text: str) -> bool:
+    """``_names_forgotten`` without the fail-closed collapse: True / False when the lookup answered, ``_Unreadable`` when it failed."""
+    if not (text or "").strip():
+        return False
+    try:
+        import memory_forgotten
+        import memory_tombstones
+
+        return bool(memory_tombstones.matching_tombstone(user_id, text) or await memory_forgotten.matches(user_id, text))
+    except Exception as exc:  # noqa: BLE001
+        raise _Unreadable from exc
+
+
 def _parse(raw: Any) -> dict:
     try:
         d = json.loads(raw) if isinstance(raw, str) and raw else (raw or {})
@@ -186,7 +203,7 @@ def _receipts_out(touch_on: Optional[bool] = None) -> str:
 async def create_with_reason(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
                  sensitive: bool = False, scheduled_at: Optional[int] = None, conn: Any = None) -> tuple[Optional[str], str]:
     """Same as ``create`` but returns ``(id, reason)``: reason is ``created``, ``duplicate``, ``failed`` (a DB error: worth retrying) or a
-    deliberate decline (``off``, ``not_member``, ``erased``, ``forgotten``, ``no_member``). One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
+    deliberate decline (``off``, ``not_member``, ``erased``, ``forgotten``, ``no_member``), or ``lookup_failed`` (the forgotten-name lookup itself failed: nothing created, retry). One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
     since scheduled, a member with no household account, a forgotten name in the words, a duplicate ``dedupe_id``, a DB error).
     ``scheduled_at`` = the erase generation when the creator was scheduled (default now). The member rule is ``omi_devices.assign``'s:
     the erase gate first (an erase in progress or since scheduled refuses), then the account must still exist and not be a guest,
@@ -211,9 +228,15 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
             if not live:
                 logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
                 return None, "erased"
-            if conn is None and await _names_forgotten(uid, f"{title} {message}"):
-                logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
-                return None, "forgotten"
+            if conn is None:
+                try:
+                    named = await _forgotten_or_raise(uid, f"{title} {message}")
+                except _Unreadable:
+                    logger.info("NOTIFY event=dropped reason=lookup_failed type=%s", type)
+                    return None, "lookup_failed"      # still not created (fail closed), but NOT a definite "forgotten": a caller may retry
+                if named:
+                    logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
+                    return None, "forgotten"
 
             async def _work(db):
                 if conn is not None and _erased():
@@ -1020,6 +1043,37 @@ async def forget_user(user_id: str) -> int:
     _REFRESHED.pop(uid, None)
     logger.info("NOTIFY forget rows=%d", n)
     return n
+
+
+async def erase_entity(user_id: str, rx, *, strict: bool = False) -> int:
+    """Entity forget ("forget Dana"): delete the member's notification rows whose title or words name the forgotten entity (``rx``, the
+    cascade's whole-word name pattern), whoever wrote them and whatever the flag says. Takes the member's erase gate without staling
+    their other writes (a create in flight lands first and is removed, or is refused by the forgotten ledger at its own write).
+    Returns the count; 0 on any failure (logged), or, with ``strict``, the failure RAISES (the cascade records it)."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    try:
+        n = 0
+        async with erase_gate.erasing(uid, bump=False):
+            async with _db() as db:
+                cur = await db.execute("SELECT id, title, message FROM notifications WHERE user_id = ?", (uid,))
+                for r in await cur.fetchall():
+                    if rx.search(f"{r['title'] or ''} {r['message'] or ''}"):
+                        await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (str(r["id"]), uid))
+                        n += 1
+                if n:
+                    await db.commit()
+        return n
+    except Exception as exc:  # noqa: BLE001
+        from conversation_notes import _no_store
+
+        if _no_store(exc):
+            return 0
+        if strict:
+            raise
+        logger.warning("NOTIFY entity forget failed (%s): rows NOT erased", exc.__class__.__name__)
+        return 0
 
 
 def reset() -> None:

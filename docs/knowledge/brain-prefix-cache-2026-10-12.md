@@ -77,7 +77,18 @@ Fix: `services/zoe-data/warm_speaker.py` keeps `{panel_id: [member_id, epoch_s]}
 Alerting: `PANEL_KV_MISS` already classifies by RE-PREFILLED tokens (`first_prompt_n > ZOE_PANEL_KV_MISS_TOKENS`, default 500), so the 18:54 turn (1087 re-prefilled, 2154 cached) WAS logged as `kind=first` and `kv_miss_alert` tried to send; the Telegram send failed ("alert not delivered", attempt 1/3, reason unlogged). The log line now carries the sender's reason (token redacted). Probe: `measure_cold_first_turn.py` no longer names the member to the warm; it writes the member to a throwaway memo file, empties every in-process memo, and takes `likely` from `warm_speaker.get` (an unreadable memo is an `error`; the judge refuses a result without `memo_restart`).
 
 
-## Addendum 2026-12-05: member roster, warm memo, hot-hold, enforce, fixed voice tool set (all flags default OFF)
+## Addendum 2026-12-05: hot-hold and enforce (part 1 of the 12-05 work; both default OFF, no member data)
+
+Deep dive over 72 household voice turns (2026-11-17 .. 12-04): 13 `released_max` bursts swapped the conversation out of the one slot mid-pause.
+
+| flag | what it does | cause it removes |
+|---|---|---|
+| `ZOE_BRAIN_SLOT_HOLD_WHILE_HOT` (+ `ZOE_BRAIN_SLOT_HOLD_MAX_S`, default 1800) | `max_defer_s` never releases a post-turn helper while the conversation is hot | 13 `released_max` bursts swapping the conversation out mid-pause |
+| `ZOE_BRAIN_SCHEDULER=enforce` (existing) | a refused daytime idle call is now an `httpx.ConnectError`, so `night_mind` / `omi_day_review` take their "model unreachable, retry" path | enforce was unsafe for transport-only `except` clauses |
+
+`brain_scheduler.STATS["idle_runs"]` also counts idle calls that reach the slot (the per-member roster below reads it).
+
+## Addendum 2026-12-05, part 2: member roster, warm memo, fixed voice tool set (all flags default OFF)
 
 Deep dive over 72 household voice turns (2026-11-17 .. 12-04): 39/72 re-prefilled >= 200 tokens, 17/72 >= 1000, 62 s of avoidable
 prefill (0.86 s per turn) plus 8.7 s queued behind cold warms. Live prefill rate is 640-700 tok/s (1,142 tok = 1.78 s; 6,250 = 9.06 s).
@@ -85,8 +96,6 @@ prefill (0.86 s per turn) plus 8.7 s queued behind cold warms. Live prefill rate
 | flag | what it does | cause it removes |
 |---|---|---|
 | `ZOE_PREFIX_PREWARM_MEMBERS` | `brain_prefix_keeper` warms one prefix-only `--cache-ram` entry per enrolled adult (consented acting-model voice profile + `manner_block.is_adult`, max 4) with a one-token spill after each (llama-server saves the slot only when the next task would lose most of it or the cache holds a better start: server-slot-sched.cpp ~411-416, 454), then leaves the likely speaker or the guest in the slot. Runs after a brain restart (`/slots` `id_task` went backwards or never ran), after an idle brain job (the 21:00 composer, night passes; `brain_scheduler.STATS["idle_runs"]`), when a member's envelope key changes (checked every 10 min) and after a member's own conversation consumed their entry. Also persists the warm memo (`warm_memo.py`, `~/.zoe/warm-memo.json`: size + card version + a digest of two envelope lines, no words) so a zoe-data restart does not repeat the first warm. | 11/26 first turns warmed as a guest (12 h memo cap): 31.5 s + 8.7 s queued; 162/183 warm repeats |
-| `ZOE_BRAIN_SLOT_HOLD_WHILE_HOT` (+ `ZOE_BRAIN_SLOT_HOLD_MAX_S`, default 1800) | `max_defer_s` never releases a post-turn helper while the conversation is hot | 13 `released_max` bursts swapping the conversation out mid-pause |
-| `ZOE_BRAIN_SCHEDULER=enforce` (existing) | a refused daytime idle call is now an `httpx.ConnectError`, so `night_mind` / `omi_day_review` take their "model unreachable, retry" path | enforce was unsafe for transport-only `except` clauses |
 | `ZOE_BRAIN_VOICE_TOOLSET` (sidecar) | timers, lists, reminders, home, media always disclosed, in that order, after the core | 6 first-turn tool unlocks (0.57 s avg) + 9 mid-session growths (1.07 s avg) |
 
 Memory: an entry at ~4.6k tokens is ~49 MiB (Gemma 4 E4B: 24 own-KV layers, 4 global x 8,704 B/token kept in full + 20 SWA x 1,088
