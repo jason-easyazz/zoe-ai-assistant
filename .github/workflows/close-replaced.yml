@@ -31,7 +31,8 @@ jobs:
               if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; continue; }
               if (f) { fence = f[1]; continue; }
               if (/^\s*>/.test(raw)) continue;
-              lines.push(raw.replace(/`+[^`]*`+/g, ''));
+              // inline code becomes a placeholder, never nothing: deleting it would turn "Replaces `not` #5" into "Replaces  #5"
+              lines.push(raw.replace(/`+[^`]*`+/g, '\uFFFC'));
             }
             const START = /^\s*(?:[-*+]\s+)?(?:replaces|supersedes)\s+(#\d+(?:\s*(?:,|and|&)\s*#\d+)*)\b/i;
             const nums = [...new Set(lines.filter(l => !/\b(?:not|never|no longer)\b|n't/i.test(l))

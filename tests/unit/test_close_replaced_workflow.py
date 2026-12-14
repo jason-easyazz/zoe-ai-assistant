@@ -81,6 +81,9 @@ def test_control_a_line_that_starts_with_replaces_closes_that_pr():
     "Replaces #123 is NOT what this does.",
     "> Replaces #123 (a quote of the old PR)",
     "Use `Replaces #123` in the body to close one.",
+    "Replaces `not` #123",                       # inline code between the word and the number is not a declaration
+    "Replaces `x`#123",
+    "- Supersedes ``a`` #123",
     "```\nReplaces #123\n```",
     "~~~md\nReplaces #123\n~~~",
     "It replaces #123 in some sense, said the author.",
