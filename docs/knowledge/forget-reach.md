@@ -154,7 +154,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: forget_reach.py -->
 
-146 stores: 78 reached, 32 out of scope, 36 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
+147 stores: 79 reached, 32 out of scope, 36 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
@@ -290,6 +290,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `warm_speaker_memo` | file | metadata | reached | member: `warm_speaker.forget_user` | ~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker (a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member. |
 | `warm_memo` | file | metadata | reached | member: `warm_memo.forget_user_on_delete` | ~/.zoe/warm-memo.json (ZOE_PREFIX_PREWARM_MEMBERS only): member id -> the system-prompt size of their last real turn, zoe-data's card version and a digest of two envelope lines, so a restarted zoe-data need not repeat the wake warm (no words). Entries older than 7 days are dropped; delete_user removes the member (with the flag off only if the file exists: one stat, no load or write otherwise). |
 | `brain_host_prompt_cache` | memory | derived | out_of_scope | - | KNOWN LIMIT, owner-accepted 2026-12-06: llama-server's --cache-ram host prompt cache (ZOE_PREFIX_PREWARM_MEMBERS only) holds KV tensors, not text, in the brain's RAM, and b13004 cannot evict one entry. A forget or member delete drops the member from the roster and erases slot 0 (brain_prefix_keeper.request_purge); the residual entry leaves when superseded, evicted or on a brain restart. Same as main for normal turns. |
+| `presence_fusion_memory` | memory | metadata | reached | member: `presence_fusion.forget_user` | presence_fusion.py's in-process store (ZOE_PRESENCE_FUSION, default off): per member, the newest observation of each presence signal (kind, time, room), the room and the decided events (left/arrived/woke/room change). No words, no biometrics, nothing on disk; delete_user erases the member, and a member who turns tracking off is erased the same way. |
 | `account_secrets` | vault | config | reached | member: `connected_accounts.forget_user` | Connected-account credentials (account_secrets.py seam). No backend is configured yet, so nothing is stored; whatever backend the owner picks erases the member's secrets through connected_accounts.forget_user. |
 | `reminder_phone_ledger` | db | metadata | reached | member: `reminder_delivery.forget_user` | app_settings rows reminder_phone:<member>:<hash>:<channel> = an outcome class: the at-most-once claim of a reminder's phone send (reminder_delivery.py). Ids only, no words; delete_user removes the member's rows. |
 | `home_levels` | file | metadata | reached | member: `home_devices.forget_retired_levels` | home-levels.json beside the roster: the RETIRED per-child home-control levels (member ids and a level name, no words). Nothing reads or writes it since who may use a device became a per-device setting (home_devices); delete_user removes the whole file, and every orphaned temp copy of it (.home-levels-*, the old writer's mkstemp prefix in the same directory), if an older install left them. |

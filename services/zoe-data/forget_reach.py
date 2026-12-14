@@ -315,6 +315,10 @@ OTHER: tuple[Store, ...] = (
           "(ZOE_PREFIX_PREWARM_MEMBERS only) holds KV tensors, not text, in the brain's RAM, and b13004 cannot evict one entry. A forget or member delete "
           "drops the member from the roster and erases slot 0 (brain_prefix_keeper.request_purge); the residual entry leaves when superseded, evicted or "
           "on a brain restart. Same as main for normal turns.", markers=("--cache-ram",)),
+    Store("presence_fusion_memory", "memory", METADATA, REACHED, "presence_fusion.py's in-process store (ZOE_PRESENCE_FUSION, default off): per member, "
+          "the newest observation of each presence signal (kind, time, room), the room and the decided events (left/arrived/woke/room change). "
+          "No words, no biometrics, nothing on disk; delete_user erases the member, and a member who turns tracking off is erased the same way.",
+          member="presence_fusion.forget_user", markers=("presence_fusion",)),
     Store("account_secrets", "vault", CONFIG, REACHED, "Connected-account credentials (account_secrets.py seam). No backend is configured yet, so "
           "nothing is stored; whatever backend the owner picks erases the member's secrets through connected_accounts.forget_user.",
           member="connected_accounts.forget_user", markers=("account_secrets",)),
