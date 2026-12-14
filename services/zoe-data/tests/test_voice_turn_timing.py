@@ -143,6 +143,7 @@ def test_slot_wait_late_warm_and_idle_and_unknowable():
 
 
 def test_suffix_shape_and_old_line_unchanged_without_it(caplog):
+    zoe_flue_client._endpoint("voice-panel-demo-1")     # the turn addressed the sidecar: that is where the sid comes from
     snap = vtt.slot_snapshot()
     suffix = vtt.voice_timing_suffix(session_id="voice-panel-demo-1", snap=snap, first_audio_s=1.2346,
                                      first_tts_s=0.25, first_token_at=None)
