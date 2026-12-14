@@ -9,7 +9,7 @@ that read caught up with) and clears the note.
 That is "change committed -> a panel re-read the ring state", on ONE clock (the server's), with or without the push of #2472: before
 the push it is the 2 s poll's lateness, after it the push's (the poll stays the safety net). It is NOT ring-to-screen: the response's
 trip back and the panel's paint are not in it (the panel has no way to report its render time today without a new endpoint or
-a panel deploy). Only the FIRST panel to read is measured. Known limit: a change nobody reads is reported (ms=-1) at the next SQL-memo summary tick (about every 10 min, only while SQL runs), not at the moment it goes stale; no timer or thread is added. No read within ``STALE_MS`` logs ``ms=-1`` (no panel read the change).
+a panel deploy). Only the FIRST panel to read is measured. Known limit: a change nobody reads is reported (ms=-1) at the next SQL-memo summary tick (about every 10 min, only while SQL runs), not at the moment it goes stale: a change just under STALE_MS old waits for the next tick, so the worst case is up to two summary periods (about 20 min) after the change; no timer or thread is added. No read within ``STALE_MS`` logs ``ms=-1`` (no panel read the change).
 """
 from __future__ import annotations
 
@@ -41,7 +41,11 @@ def changes_ring_set(event: str, alarm) -> bool:
         was = aid in _ringing_ids
         _ringing_ids.discard(aid)
         return was if event == "deleted" else True
-    return event == "updated" and isinstance(alarm, dict) and alarm.get("state") == "ringing"
+    if event == "updated":
+        if aid is not None:
+            _ringing_ids.discard(aid)       # an edit of a ringing alarm stops it: a later delete must not count a second time
+        return isinstance(alarm, dict) and alarm.get("state") == "ringing"
+    return False
 
 
 def changed(event: str, alarm, *, clock=time.monotonic) -> None:

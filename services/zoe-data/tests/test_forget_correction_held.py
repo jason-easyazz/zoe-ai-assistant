@@ -266,19 +266,18 @@ def test_the_member_erase_reports_held_after_its_caches(env, monkeypatch, caplog
     assert any(LINE_RE.match(m) and " path=member " in m for m in _lines(caplog))
 
 
-def test_the_member_erase_check_fails_without_the_call(env, monkeypatch):
-    """Control: with the instrument call removed (patched to a no-op that records nothing) the same check must fail."""
-    import memory_service
-    import value_correction
-    monkeypatch.setattr(value_correction, "log_held_after_forget", lambda *a, **k: None)
-    events = []
-    import forget_redact
-    monkeypatch.setattr(forget_redact, "clear_turn_caches", lambda uid: events.append("caches"))
-    run(env[0].delete_user(__import__("test_erase_outruns_digest").UID, actor="test", reason="synthetic erase"))
-    with pytest.raises(AssertionError):
-        _assert_member_erase_order(events)
-    with pytest.raises(AssertionError):
-        _assert_member_erase_order([("held", "member"), "caches"])   # and a call BEFORE the caches fails too
+def test_the_member_erase_check_controls(env, monkeypatch):
+    """Controls for the order check. (c) is the real erase's recorded events and must pass; (a) the same events with the
+    instrument call omitted, and (b) the same events with the call moved BEFORE the caches, must each fail the check."""
+    real = _member_erase_events(env, monkeypatch)
+    held = ("held", "member")
+    assert held in real and "caches" in real
+    _assert_member_erase_order(real)                                   # (c) right order: does not raise
+    omitted = [e for e in real if e != held]                           # (a) call omitted
+    wrong = [held] + [e for e in real if e != held]                    # (b) call made before the caches
+    for bad in (omitted, wrong):
+        with pytest.raises(AssertionError):
+            _assert_member_erase_order(bad)
 
 
 def _held(lines, path):

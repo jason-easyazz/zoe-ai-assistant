@@ -172,3 +172,13 @@ def test_the_sql_memo_summary_tick_reports_a_stale_change(monkeypatch):
     monkeypatch.setattr(arl, "report_stale", lambda **k: seen.append(1))
     db_pool._sql_memo_fill({})
     assert seen == [1]
+
+
+def test_a_delete_after_an_edit_of_a_ringing_alarm_is_not_counted_twice():
+    clk = Clock()
+    arl.changed("rang", {"id": "e1"}, clock=clk)
+    arl.seen_by_panel(clock=clk)
+    arl.changed("updated", {"id": "e1", "state": "ringing"}, clock=clk)    # the edit stops it: one change
+    arl.seen_by_panel(clock=clk)
+    arl.changed("deleted", {"id": "e1"}, clock=clk)                        # no longer ringing: not a second change
+    assert arl._pending is None
