@@ -26,10 +26,11 @@ class _Run:
     """One practice run's state: its ledger (counts by kind). Carried by the context, so it follows every task and ``to_thread`` call
     started inside the run, for their whole life, and nothing outside it."""
 
-    __slots__ = ("ledger",)
+    __slots__ = ("ledger", "shadow")
 
     def __init__(self) -> None:
         self.ledger: "Counter[str]" = Counter()
+        self.shadow: "dict[str, list]" = {}          # user -> the rows this run's refused ingests would have stored (in memory only)
 
 
 _MODE: "contextvars.ContextVar[_Run | None]" = contextvars.ContextVar("night_dry_run", default=None)
@@ -44,6 +45,11 @@ def _run() -> "_Run | None":
 def active() -> bool:
     """Is this context (this task, this thread's carried context, or an enabled process) in a practice run?"""
     return _run() is not None
+
+
+def enabled() -> bool:
+    """Is the WHOLE process in a practice run (``enable()``)? Only then may a pool be created read only (a scope's pool is the process's)."""
+    return _ENABLED is not None
 
 
 def enable() -> None:
@@ -123,7 +129,8 @@ def line(job: str) -> str:
 
 _STRIP = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.S)
 _READ_START = ("SELECT", "WITH", "VALUES", "SHOW", "EXPLAIN", "TABLE", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE")
-_WRITE_WORD = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|VACUUM|REINDEX|CLUSTER|REFRESH|NOTIFY)\b",
+_WRITE_WORD = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|CREATE|ALTER|DROP|GRANT|REVOKE|COPY|VACUUM|REINDEX|CLUSTER|REFRESH|NOTIFY|"
+                         r"SET|RESET|SET_CONFIG|SETVAL|NEXTVAL|DISCARD|LOCK)\b",                 # a session change (set_config) is a write too
                          re.I)
 _TARGET = re.compile(r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM|MERGE\s+INTO|TRUNCATE(?:\s+TABLE)?|"
                      r"(?:CREATE|ALTER|DROP)\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|VIEW)(?:\s+IF\s+(?:NOT\s+)?EXISTS)?)\s+([A-Za-z_][\w.]*)", re.I)
@@ -294,6 +301,60 @@ def _refused(kind: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
+def _shadow(ref: Any) -> None:
+    """Keep the row a practice ingest would have stored, IN MEMORY, so a later prompt in the same practice run (the Sunday portrait reads
+    that night's synthesis insights) is the one a real run builds. ``ref`` is what the REAL ingest decided: every gate it has (opt-out,
+    off the record, consent, scrub, forget ...) already ran, and only its final write was skipped (``erase_watermark.guarded_write``)."""
+    from memory_service import MemoryRef
+
+    run = _run()
+    md = dict(getattr(ref, "metadata", None) or {})
+    if run is None or not getattr(ref, "text", None) or str(md.get("status") or "approved") != "approved":
+        return
+    with _LOCK:
+        rows = run.shadow.setdefault(str(md.get("user_id") or ""), [])
+        rows.append([MemoryRef(f"dry-run-{len(rows)}", ref.text, {**md, "access_count": 0}), None])   # [row, its source ids]
+
+
+def note_sources(user_id: str, ids: "list[str]") -> None:
+    """The source rows the last in-memory row of ``user_id`` came from (the synthesis pass names them). Only a row whose sources are
+    all still live feeds a later prompt. A no-op outside a practice run."""
+    run = _run()
+    rows = run.shadow.get(str(user_id)) if run else None
+    if rows and rows[-1][1] is None:
+        rows[-1][1] = list(ids)
+
+
+def _live_sources(svc: Any, user_id: str, ids: "list[str]") -> set:
+    """The sources still live NOW, by the synthesis pass's own predicate (``memory_digest._live_ids``), read through a read-only handle."""
+    from memory_digest import _live_ids
+    return _live_ids(read_only_collection(svc._collection()), user_id, ids, ["approved"] * len(ids))
+
+
+def _with_shadow(load: Callable[..., Any], svc: Any) -> Callable[..., Any]:
+    async def call(user_id: str, *a: Any, limit: int = 20, **k: Any) -> Any:
+        import asyncio
+
+        rows = await load(user_id, *a, limit=limit, **k)
+        run = _run()
+        extra = []
+        for row, sources in list(run.shadow.get(str(user_id), ())) if run else []:
+            # a forget or a member erase since the row was made drops it: no source known, or one not live, and it is not served
+            if sources and set(sources) <= await asyncio.to_thread(_live_sources, svc, str(user_id), sources):
+                extra.append(row)
+        if not extra:
+            return rows
+        return rank_for_prompt(list(rows) + extra, user_id, limit)
+    return call
+
+
+def rank_for_prompt(rows: list, user_id: str, limit: int) -> list:
+    """``load_for_prompt``'s own order (``MemoryService._metadata_read``, unchanged) over these rows."""
+    import types
+    from memory_service import MemoryService
+    return MemoryService._metadata_read(types.SimpleNamespace(_visible_rows=lambda _u, _now: list(rows)), user_id, limit)
+
+
 class ReadOnlyMemory:
     """The memory service as a practice run sees it: reads are the real ones, writes are counted and answer None."""
 
@@ -308,6 +369,13 @@ class ReadOnlyMemory:
             return attr
         if name in ("_collection", "_audit_collection"):
             return lambda *a, **k: read_only_collection(attr(*a, **k))
+        if name == "ingest":
+            async def ingest(*a: Any, **k: Any) -> None:
+                # the REAL ingest decides; its final write is skipped in a practice run, what it would store is kept in memory only
+                _shadow(await attr(*a, **k))              # (its skipped write is counted there: night_write.<source>)
+            return ingest
+        if name == "load_for_prompt":
+            return _with_shadow(attr, self._svc)
         if (name not in MEMORY_READS) if not name.startswith("_") else bool(_PRIVATE_WRITE.search(name)):
             return _refused(f"memory.{name}", attr)
         return attr

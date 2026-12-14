@@ -161,6 +161,15 @@ class FakeSvc:
     async def history(self, *a, **k):
         return []
 
+    async def ingest(self, text, user_id=None, **k):        # as the real ingest: its final write goes through guarded_write
+        import erase_watermark as ew
+
+        async def write():
+            self._rec.hit("svc.ingest")
+            return ["new-1"]
+        await ew.guarded_write(user_id, k.get("source") or "ingest", write, lambda _c: asyncio.sleep(0))
+        return Ref("new-1")
+
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
@@ -336,7 +345,13 @@ def test_sql_classifier_fails_closed(sql, write):
 def test_sql_kind_names_verb_and_table_only():
     assert nd.sql_kind("UPDATE omi_segments SET clean_text = 'secret words'") == "db.update.omi_segments"
     assert nd.sql_kind("INSERT INTO open_loops (a) VALUES ('x')") == "db.insert.open_loops"
-    assert "secret" not in nd.line("x")
+    sql = "UPDATE omi_segments SET clean_text = 'secret words'"
+    with nd.scope():                                  # recorded the way a practice run records it, then the job's counts line
+        asyncio.run(nd.read_only_sql("execute", lambda *a: asyncio.sleep(0))(sql))
+        line = nd.line("x")
+        nd.would(sql)                                 # negative control: a ledger keyed by the raw statement would leak the literal
+        leaky = nd.line("x")
+    assert "db.update.omi_segments:1" in line and "secret" not in line and "secret" in leaky
 
 
 def test_compat_connection_passes_reads_and_refuses_writes(world):
@@ -378,6 +393,7 @@ def test_memory_and_palace_doors(world, monkeypatch, tmp_path):
     with nd.scope():
         svc = memory_service.get_memory_service()
         assert isinstance(svc, nd.ReadOnlyMemory)
+        world.svc.ingest = lambda *a, **k: asyncio.sleep(0)       # the real ingest decides (here: refuses); the proxy answers None
         assert asyncio.run(svc.ingest("x", user_id=UID)) is None
         assert asyncio.run(svc.search("x", user_id=UID))
         svc._collection().upsert(ids=["a", "b"], documents=["x", "y"], metadatas=[{}, {}])
@@ -386,7 +402,7 @@ def test_memory_and_palace_doors(world, monkeypatch, tmp_path):
         ro.get_or_create_collection("absent-but-listed").delete(ids=["a"])
         assert ro.get_collection("drawers").get(ids=["today-0"])["ids"] == ["today-0"]
         assert world.rec.writes == []
-        assert nd.summary() == {"memory.ingest": 1, "store.delete": 1, "store.update": 1, "store.upsert": 2}
+        assert nd.summary() == {"store.delete": 1, "store.update": 1, "store.upsert": 2}
 
 
 def test_scope_is_reentrant_and_off_is_a_no_op():
