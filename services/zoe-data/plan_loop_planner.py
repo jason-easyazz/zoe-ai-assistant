@@ -31,6 +31,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
+import kernel_door
 import plan_loop
 import plan_loop_reply
 
@@ -231,6 +232,7 @@ Planner = Callable[[str], Awaitable[str]]
 BROKE = "Something went wrong part way through, so I can't tell you what was done. Please check before asking again."
 
 
+@kernel_door.scoped      # the entry of a turn's plan: joins the caller's request scope, or opens its own before anything awaits
 async def maybe_run(utterance: str, speaker: plan_loop.Speaker, *, started: float,
                     execute: Optional[plan_loop.Executor] = None, planner: Planner = brain_planner,
                     floors: plan_loop.Floors = plan_loop.safety_floor,
