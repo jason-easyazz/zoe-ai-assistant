@@ -79,7 +79,7 @@ are scaled while ducked and untouched after restore (`tests/unit/test_voice_daem
 **The Pi is untouched by default** (pinned): with `PANEL_PLATFORM` unset the daemon builds the same argv for
 all seven player call sites, the same request headers, the same `_SinkInputDucker`, and binds `""`. This was
 checked against the pre-change file (7 call sites x {`default`, `hw:2,0`}: identical), and the unit test holds
-the golden values. The Mac module is loaded by path only when asked for, so `deploy-pi-voice.sh` ships nothing
+the golden values. The Mac module is loaded by path only when asked for, so `panel_care.py` ships nothing
 new (`SHIPPED_FILES` unchanged).
 
 ### The wake word on Apple silicon (known limitation, mitigated)

@@ -765,6 +765,7 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
         sys.path.remove(str(LAB))
     assert tuple(os_shadow.AREAS["music"].verbs) == tuple(music_door.VERBS) and tuple(os_shadow.AREAS["home"].verbs) == tuple(home_door.VERBS)
     assert action_doors.RESTRICTED_MAY == home_door.RESTRICTED_MAY and action_doors.QUIET_FREE == home_door.QUIET_FREE
+    assert action_doors.CLOSE_FREE == home_door.CLOSE_FREE == {"lock.close", "cover.close"}
     assert tuple(action_doors.WHOS) == tuple(home_door.WHOS) and (action_doors.HOUSEHOLD, action_doors.GUEST_LEVEL) == (home_door.HOUSEHOLD, home_door.GUEST_LEVEL)
     assert tuple(home_devices.KINDS) == tuple(home_door.KINDS) and tuple(home_devices.WHOS) == tuple(home_door.WHOS)
     assert set(home_devices.SECURE_KINDS) == set(action_doors.SECURE_KINDS) == set(home_door.SECURE_KINDS)
@@ -821,6 +822,9 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
                 (kid, "unseen.open", None, False, "adults_only"),
                 (kid, "device.set.heating.everyone", "climate.hall", False, "adults_only"),
                 (kid, "lock.open.adults", "lock.front_door", True, "adults_only"),
+                (kid, "lock.close.adults", "lock.front_door", False, "allow"),         # securing the house: anyone's
+                ("guest", "cover.close.adults", "cover.garage_door", False, "allow"),
+                ("guest", "cover.open.adults", "cover.garage_door", True, "adults_only"),
                 ("guest", "other.on.adults", "switch.kettle_plug", False, "adults_only"),
                 ("guest", "heating.set.household", "climate.hall", False, "adults_only"),   # the household is not a guest
                 ("guest", "device.set.light.adults", "light.kitchen_lamp", False, "adults_only"),

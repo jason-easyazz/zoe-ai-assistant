@@ -1371,13 +1371,37 @@ async def _finish_superseded(user_id: str, session_id: str, utterance: str, valu
 
 _TWIN_WINDOW_S = 300.0
 _TWIN_OVERLAP = 0.5
+#: The twin WORK (candidate rows compared with a ref) allowed ON the event loop: per :func:`twins_of` call, or - with an
+#: ``inline_budget`` (:func:`new_inline_budget`; a forget's whole history, ``memory_space.history_of``) - in TOTAL across every
+#: call that shares it. Anything past it runs in a worker thread. The bound is on comparisons, not listing length: the worst row
+#: (same saved turn, so it reaches the content-word comparison) costs tens of microseconds, so 64 is low milliseconds at most -
+#: measured in test_memory_space_sources (the inline-budget timing test).
+TWIN_INLINE_WORK = 64
 
 
-async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False) -> list:
+def new_inline_budget() -> list:
+    """A shared, mutable on-loop allowance (``[comparisons left]``) for several :func:`twins_of` calls of one operation."""
+    return [TWIN_INLINE_WORK]
+
+
+async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False, candidates: Optional[list] = None,
+                   inline_budget: Optional[list] = None) -> list:
     """The other approved rows ONE utterance left behind (the extractor's twin and the digest's): same owner, same evidence
     excerpt or turn id, or captured within five minutes of it with most of the same content words - so "forget it" does not leave
     the fact standing in a sibling. Never raises - unless ``strict`` (a write that must not go ahead blind: forget / correct), which
-    lets a failed lookup propagate so the caller can stop BEFORE the write instead of leaving a twin behind an empty list."""
+    lets a failed lookup propagate so the caller can stop BEFORE the write instead of leaving a twin behind an empty list.
+
+    ``candidates`` (a forget of a whole history, ``memory_space.history_of``): the rows to test, given by the caller - there, EVERY
+    approved row of the owner, expired ones included, from the store's complete strict listing - instead of the newest
+    :data:`SCAN_LIMIT` approved rows: an old or expired twin is still the member's words. The twin rule matches a turn id, an
+    excerpt CONTAINED in another and a five-minute clock window, none of which a metadata ``where`` can express, so a complete
+    listing is the lookup; past the inline budget (below) that scan runs in a worker thread. Default None: every other caller is
+    unchanged.
+
+    ``inline_budget`` (:func:`new_inline_budget`): the scan runs on the loop only while the rows it compares fit what is left of
+    it, and spends it; otherwise it runs in a worker thread. Default: with ``candidates``, a fresh :data:`TWIN_INLINE_WORK` for
+    this one call; with NEITHER (every caller main had - the spoken "forget it", a correction, the screen's fix, the voice card)
+    the scan runs on the loop over the bounded :data:`SCAN_LIMIT` listing exactly as on main (no worker hop)."""
     try:
         svc = svc or _svc_default()
         meta = ref.metadata or {}
@@ -1385,39 +1409,61 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         words = mp.content_words(ref.text or "")
         excerpt = str(meta.get("source_excerpt") or "").strip().lower()
         turn = str(meta.get("user_turn_id") or "")
-        out = []
         # ``strict`` (a forget deciding what else to erase): a store failure RAISES instead of reading as "no twins"
-        listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
-        for r in await asyncio.wait_for(listing, READ_BUDGET_S):
-            if r.id == ref.id or not _owns(r.metadata or {}, user_id):
-                continue
-            m = r.metadata or {}
-            r_turn = str(m.get("user_turn_id") or "")
-            r_ex = str(m.get("source_excerpt") or "").strip().lower()
-            if turn and r_turn and r_turn != turn:
-                continue                                     # two different saved turns: a different fact, however alike the words
-            if excerpt and r_ex and excerpt not in r_ex and r_ex not in excerpt:
-                continue
-            same_turn = bool(turn and r_turn == turn) or bool(excerpt and r_ex and (excerpt in r_ex or r_ex in excerpt))
-            r_ep = _row_epoch(m)
-            near = ep is not None and r_ep is not None and abs(r_ep - ep) <= _TWIN_WINDOW_S
-            if not (same_turn or near):
-                continue
-            rw = mp.content_words(r.text or "")
-            # the same turn: most of the content words agree. Only the clock in common (no turn evidence): one row's words must lie
-            # WHOLLY inside the other's - "my son Rowan is allergic to peanuts" and "my daughter Wren is allergic to peanuts" share
-            # the predicate, not the fact (ask_to_remember.siblings_of's rule)
-            need = _TWIN_OVERLAP if same_turn else 1.0
-            if not (words and rw and len(words & rw) / min(len(words), len(rw)) >= need):
-                continue
-            # a twin restates the SAME fact. Each side's words the other lacks: when both hold a word the speaker actually SAID
-            # (it is in the utterance), they name two different things from one breath ("my bike ... my tools in the shed"), not
-            # two wordings of one claim; a word only the extractor chose ("arrives" for "flying in") is wording and stays a twin
-            said = mp.content_words(excerpt) | mp.content_words(r_ex)
-            if said and (words - rw) & said and (rw - words) & said:
-                continue
-            out.append(r)
-        return out
+        if candidates is None:
+            listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
+            rows = await asyncio.wait_for(listing, READ_BUDGET_S)
+
+        def scan(rows: list, said_ref: Optional[frozenset] = None) -> list:
+            # ``said_ref``: the reference excerpt's words, tokenised ONCE by a caller scanning a whole listing; None (every
+            # caller main had) tokenises it per matching row, exactly as main does
+            out = []
+            for r in rows:
+                if r.id == ref.id or not _owns(r.metadata or {}, user_id):
+                    continue
+                m = r.metadata or {}
+                r_turn = str(m.get("user_turn_id") or "")
+                r_ex = str(m.get("source_excerpt") or "").strip().lower()
+                if turn and r_turn and r_turn != turn:
+                    continue                                     # two different saved turns: a different fact, however alike the words
+                if excerpt and r_ex and excerpt not in r_ex and r_ex not in excerpt:
+                    continue
+                same_turn = bool(turn and r_turn == turn) or bool(excerpt and r_ex and (excerpt in r_ex or r_ex in excerpt))
+                r_ep = _row_epoch(m)
+                near = ep is not None and r_ep is not None and abs(r_ep - ep) <= _TWIN_WINDOW_S
+                if not (same_turn or near):
+                    continue
+                rw = mp.content_words(r.text or "")
+                # the same turn: most of the content words agree. Only the clock in common (no turn evidence): one row's words must lie
+                # WHOLLY inside the other's - "my son Rowan is allergic to peanuts" and "my daughter Wren is allergic to peanuts" share
+                # the predicate, not the fact (ask_to_remember.siblings_of's rule)
+                need = _TWIN_OVERLAP if same_turn else 1.0
+                if not (words and rw and len(words & rw) / min(len(words), len(rw)) >= need):
+                    continue
+                # a twin restates the SAME fact. Each side's words the other lacks: when both hold a word the speaker actually SAID
+                # (it is in the utterance), they name two different things from one breath ("my bike ... my tools in the shed"), not
+                # two wordings of one claim; a word only the extractor chose ("arrives" for "flying in") is wording and stays a twin
+                said = (mp.content_words(excerpt) if said_ref is None else said_ref) | mp.content_words(r_ex)
+                if said and (words - rw) & said and (rw - words) & said:
+                    continue
+                out.append(r)
+            return out
+
+        if candidates is None and inline_budget is None:
+            # every caller that main had (the spoken "forget it", a correction, the screen's fix, the voice card): main's scan, ON
+            # the loop, exactly as main ran it - over at most the SCAN_LIMIT rows the bounded listing above returned
+            return scan(rows)
+        # a caller-given listing (a forget's whole history: the owner's COMPLETE approved listing, not bounded by SCAN_LIMIT) or a
+        # shared allowance: the scan is pure CPU, on the loop only within the inline budget (a worker hop for a handful of rows
+        # costs more than the scan, and a forget of a small store with no shadow state makes NO executor hop -
+        # test_os_shadow_forget's spy on the loop); everything else OFF the loop, so no listing or history length holds the loop
+        todo = candidates if candidates is not None else rows
+        said_ref = frozenset(mp.content_words(excerpt))
+        budget = inline_budget if inline_budget is not None else new_inline_budget()
+        if len(todo) <= budget[0]:                               # decided from the length alone: nothing is copied on the loop
+            budget[0] -= len(todo)
+            return scan(todo, said_ref)
+        return await asyncio.to_thread(scan, todo, said_ref)       # the listing is the caller's, awaited: read in place
     except Exception as exc:  # noqa: BLE001
         if strict:
             raise
@@ -1455,16 +1501,51 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     return n
 
 
-async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra: str):
+async def _erase_history_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
+    """The words step of the Memories-screen forget and the guardian's forget (``memory_space.forget_row`` / ``guardian_forget``),
+    for EACH row of the history they take. :func:`_erase_words` (shared, unchanged, with the spoken "forget it") preceded by the
+    index turn BY ID through ``exact_words.finish_parked``: the saved transcript turn is found from the index entry's OWN words
+    (they can differ from the row's text and quote) and flagged ``off_record`` (taken off the record - the same flag the spoken forget
+    sets; the saved history itself stays), THEN the entry goes - so its only lead is never erased first.
+    Called only INSIDE a forget that already parked every id it will touch (``_plan_forget`` with every row's words and turn id)
+    and that applies the whole parked plan (:func:`_apply_parked_words`) before ``plan.ok()``. RAISES on a store failure."""
+    import exact_words
+
+    n = 0
+    if exp.turn_id:
+        n += await exact_words.finish_parked(user_id, [exp.turn_id], ())
+    return n + await _erase_words(user_id, exp, *extra)
+
+
+async def _apply_parked_words(user_id: str, plan: Any) -> int:
+    """Apply EVERY words id a parked plan holds (index turns, saved transcript rows, night observations / threads) by id, so
+    ``plan.ok()`` never drops an id that the text search did not reach. No plan (no shadow state) = nothing parked = 0. RAISES on a
+    store failure (the plan stays parked)."""
+    entry = getattr(plan, "entry", None) or {}
+    if not any(entry.get(k) for k in ("turns", "messages", "observations", "threads")):
+        return 0
+    import exact_words
+    import night_mind
+
+    n = await exact_words.finish_parked(user_id, entry.get("turns") or (), entry.get("messages") or ())
+    if entry.get("observations") or entry.get("threads"):
+        n += int(await night_mind.erase_ids(user_id, entry.get("observations") or (), entry.get("threads") or ()) or 0)
+    return n
+
+
+async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra: str, turn_ids=()):
     """PARK FIRST for a row forget (``forget_it``, the memories-screen forget, a guardian's): the rows about to be hidden AND the
     words that go after them, durable before the first reject (``os_shadow.plan_erase``). The caller calls ``.ok()`` when every
-    step has confirmed; anything else leaves the plan for the shadow's replay."""
+    step has confirmed; anything else leaves the plan for the shadow's replay. ``turn_ids``: the saved turns of the OTHER rows
+    taken (a forget of a whole history parks every version's turn, so the replay finds a turn whose row is already erased)."""
     import exact_words
     import os_shadow
 
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
+    # no ``turn_ids`` (the spoken "forget it"): main's turn list, exactly
+    turns = [t for t in dict.fromkeys((exp.turn_id, *turn_ids)) if t] if turn_ids else ([exp.turn_id] if exp.turn_id else ())
     return await os_shadow.plan_erase(user_id, rows=row_ids, words=lambda: exact_words.words_plan(
-        user_id, texts, [exp.turn_id] if exp.turn_id else (), night=True))
+        user_id, texts, turns, night=True))
 
 
 def _rearm(user_id: str, exp: "mp.Explained") -> None:

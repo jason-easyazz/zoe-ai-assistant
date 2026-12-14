@@ -36,7 +36,7 @@ python3 tools/audit/check_database_paths.py
 Automatically runs before every commit to prevent hardcoded paths from entering the codebase.
 
 ### 3. **Documentation Updated** ✅
-**File**: `PROJECT_STRUCTURE_RULES.md`
+**File**: `docs/governance/project-structure-rules.md`
 
 Added mandatory database path rules with correct/incorrect patterns.
 
@@ -73,7 +73,7 @@ All now properly use `os.getenv("DATABASE_PATH")`.
 
 ### Protection Layers:
 1. **Pre-commit hook** - Blocks bad code before it's committed
-2. **Documentation** - Clear examples in PROJECT_STRUCTURE_RULES.md
+2. **Documentation** - Clear examples in docs/governance/project-structure-rules.md
 3. **Audit tool** - Can be run anytime to check compliance
 4. **Related docs** - DATABASE_CONSOLIDATION_PLAN.md has additional context
 
@@ -135,7 +135,7 @@ python3 tools/audit/check_database_paths.py
 
 ## Related Documentation
 
-- **PROJECT_STRUCTURE_RULES.md** - Full project rules including database paths
+- **docs/governance/project-structure-rules.md** - Full project rules including database paths
 - **DATABASE_CONSOLIDATION_PLAN.md** - Overall database architecture plan
 - **DELETION_PREVENTION_SYSTEM.md** - Other protection mechanisms
 - **.cursorrules** - AI assistant rules (should reference this)

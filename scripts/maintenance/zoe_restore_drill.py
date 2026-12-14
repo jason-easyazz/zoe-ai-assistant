@@ -486,7 +486,7 @@ def preflight(now: datetime, floor_mb: int, wait_s: int = WAIT_BUSY_S,
     active = active or unit_active
     sleep = sleep or time.sleep
     mem_wait_s = MEM_WAIT_S if mem_wait_s is None else mem_wait_s
-    if ob.in_quiet_hours(now) or active(NIGHT_UNIT):
+    if ob.in_quiet_hours(now) or (active(NIGHT_UNIT) and not ob.night_flow_stage()):      # the night flow's own post-restore stage runs INSIDE the night unit, after the sleep
         raise ob.Refused("the night window owns the box", alert=False)
     deadline = time.monotonic() + wait_s
     while any(active(u) for u in BUSY_UNITS):

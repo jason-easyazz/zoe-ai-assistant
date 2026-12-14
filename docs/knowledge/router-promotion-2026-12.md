@@ -279,9 +279,13 @@ cd /home/zoe/assistant && python3 scripts/maintenance/verify_router_manifest.py 
   --gguf /home/zoe/models/functiongemma-router/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf
 # repoint the INSTALLED unit (~/.config/systemd/user/functiongemma-router.service): the --model path AND
 # the ExecStartPost /props name check, r2 -> gen3r5 (both lines; the template in the repo stays on r2)
-sed -i 's/functiongemma-270m-zoe-functok-r2-Q8_0\.gguf/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf/g' \
+# ALSO the memory-lock drop-in: 80-mlock.conf restates ExecStart WITH the model path, so changing only the unit starts the old
+# file and fails the new /props check (found 2026-12-05). Its --model line only:
+sed -i '/^ *--model /s/functiongemma-270m-zoe-functok-r2-Q8_0\.gguf/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf/; /^ExecStartPost=/s/functiongemma-270m-zoe-functok-r2-Q8_0\.gguf/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf/' \
   ~/.config/systemd/user/functiongemma-router.service
-grep -c gen3r5 ~/.config/systemd/user/functiongemma-router.service      # expect 2
+sed -i '/^ *--model /s/functiongemma-270m-zoe-functok-r2-Q8_0\.gguf/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf/' \
+  ~/.config/systemd/user/functiongemma-router.service.d/80-mlock.conf
+systemctl --user cat functiongemma-router.service | grep -c gen3r5      # expect 3 (unit --model, ExecStartPost, drop-in --model)
 systemctl --user daemon-reload && systemctl --user restart functiongemma-router.service
 curl -s localhost:11436/props | grep -o 'functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf' | head -1
 grep VmLck /proc/$(systemctl --user show -p MainPID --value functiongemma-router.service)/status   # ~278 MB
@@ -291,11 +295,15 @@ ROLLOUT_EXPECTED_GGUF=functiongemma-270m-zoe-functok-gen3r5 scripts/maintenance/
 Then a voice replay under `legacy` (the landing session's harness, `flock /tmp/zoe-voice-harness.lock`,
 `scripts/maintenance/voice_regression_probe.py`). Pass = said-vs-did and speed hold against the baseline.
 
+**First run, 2026-12-05:** 3 of 20 clips changed their ROUTER pick only (lane, tier and outcome unchanged): two hand back to the
+brain (a memory question, a reminder) and one picks `people` where the provenance tier answers anyway, as the step-1 claim above
+predicts. Owner decision: accept, re-baseline after step 1's own replay, and feed those three picks to the next retraining round.
+
 **Rollback (step 1):** put the r2 name back in both lines, restart the sidecar, check `/props`:
 
 ```bash
 sed -i 's/functiongemma-270m-zoe-functok-gen3r5-Q8_0\.gguf/functiongemma-270m-zoe-functok-r2-Q8_0.gguf/g' \
-  ~/.config/systemd/user/functiongemma-router.service
+  ~/.config/systemd/user/functiongemma-router.service ~/.config/systemd/user/functiongemma-router.service.d/80-mlock.conf
 systemctl --user daemon-reload && systemctl --user restart functiongemma-router.service
 ```
 

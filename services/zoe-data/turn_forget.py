@@ -469,9 +469,10 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
     from memory_service import get_memory_service, physical_erase_enabled
 
     svc = get_memory_service()
+    physical = physical_erase_enabled()
     # ``strict=True``: None is a DEFINITE not-found; a read that failed RAISES (a plain ``get`` answers None for it, and a hiccup
     # would clear the park). Both the look before the erase and the read-back after it.
-    present = []
+    present, refused = [], []
     for rid in row_ids:
         ref = await svc.get(rid, strict=True)
         if ref is None:
@@ -479,12 +480,21 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
         present.append(rid)
         if pa._owns(ref.metadata or {}, user_id):
             await pa._erase_words(user_id, memory_space._explained_for(rid, ref), ref.text or "")
-    if not physical_erase_enabled():
+            # With physical erase OFF the row stays in the store, so a parked twin or version the interrupted forget never reached
+            # is REJECTED here or it stays readable. With it ON the eraser below takes the row out of the store, exactly as before
+            # (no extra write: the record of ``main`` in ``test_memory_same_as_main``). A reject the store refuses is LEFT parked.
+            if not physical and str((ref.metadata or {}).get("status") or "").lower() != "rejected":
+                if await svc.review(rid, decision="reject", actor=user_id, note="forget_replay", acting=memory_actor.AUTOMATIC) is None:
+                    refused.append(rid)
+    if refused:
+        logger.warning("TURN_FORGET user=%s parked rows not rejected=%d (left parked)", user_id, len(refused))
+    if not physical:
         return {"rows": row_ids}
     result = await svc.erase_rows(user_id, row_ids, actor=user_id, reason="forgotten by request (finished after the shadow confirmed)", finish_missing=True, acting=memory_actor.AUTOMATIC)
     if (result.get("physical") or {}).get("ok") is False:
         return {"rows": row_ids}   # rows can be gone while their physical cleanup still needs retrying
     left = [rid for rid in present if await svc.get(rid, strict=True) is not None]      # read back: done only when the row is gone
+    left = list(dict.fromkeys([*left, *refused]))
     if not left:
         with _LOCK:
             _unerased.pop(user_id, None)

@@ -153,6 +153,9 @@ def max_abs(a: np.ndarray, b: np.ndarray) -> float:
 
 
 CALIBRATION_KEYS = ("temperature", "floors", "margin", "classes")
+# heads router_two_stage reads a calibration block from: an export without one would
+# publish a head the agree policy cannot use (refused before anything is written)
+CALIBRATED_HEADS = ("agree",)
 
 
 def calibration_meta(path: Path, classes: list[str]) -> dict:
@@ -282,6 +285,14 @@ def main(argv: list[str] | None = None) -> int:
         if not sep or not p:
             ap.error(f"--calibration needs HEAD=PATH, got {item!r}")
         cal_paths[name] = Path(p)
+    heads = args.heads.split(",")
+    stray = sorted(set(cal_paths) - set(heads))
+    if stray:
+        ap.error(f"--calibration names head(s) {stray} not in --heads {heads} (a typo would silently drop it)")
+    uncalibrated = [h for h in heads if h in CALIBRATED_HEADS and h not in cal_paths]
+    if uncalibrated and not args.check:
+        ap.error(f"head(s) {uncalibrated} serve ZOE_ROUTER_POLICY=agree and need their calibration: "
+                 f"pass --calibration {uncalibrated[0]}=PATH (nothing written)")
     if args.check and (args.fixture or args.report):
         ap.error("--check is read-only: it cannot be combined with --fixture/--report")
     if args.fixture and not args.corpus:
@@ -307,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     # set exactly as it was — a mixed pair of heads is never left behind.
     staged: list[tuple[Path, Path]] = []
     try:
-        for name in args.heads.split(","):
+        for name in heads:
             src = args.models_dir / f"router_head_{name}.joblib"
             npz, js = (Path(p) for p in rhn.sidecar_paths(str(src)))
             est = joblib.load(src)

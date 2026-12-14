@@ -296,6 +296,8 @@ class Household:
 
         memory_forgotten.set_backend(None)
         memory_tombstones.clear_all()
+        if "self_model" in sys.modules:   # a scenario may build Zoe's self-description under its own flags: never carried on
+            sys.modules["self_model"].reset()
 
     # ── the scheduler ────────────────────────────────────────────────────────
     def _register_job(self, func, run_at, job_id=None, kwargs=None):
