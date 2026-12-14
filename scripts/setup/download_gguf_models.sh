@@ -49,35 +49,50 @@ step "Gemma 4 E4B-QAT brain + MTP drafter → ${MODELS_DIR}"
 verified_download "$MODELS_DIR" "$BRAIN_FILE" "${BASE_URL}/${BRAIN_FILE}" "$LOCK" || exit 1
 verified_download "$MODELS_DIR" "$MTP_FILE" "${BASE_URL}/${MTP_FILE}" "$LOCK" || exit 1
 
+# router_check: 0 = at least one .gguf in the router folder, every one non-empty and (only if models.lock happens to pin it)
+# matching its sha256 + size. Sets ROUTER_WHY (none|empty|mismatch) on failure. Prints nothing.
+ROUTER_WHY=""
+router_check() {
+  local f pin want
+  compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || { ROUTER_WHY=none; return 1; }
+  for f in "$ROUTER_DIR"/*.gguf; do
+    [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }
+    # The router is normally unpinned (replaced by design); verify only when the lock has an entry for this file.
+    if pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)" && [[ "${pin%% *}" != "UNSET" ]]; then
+      want="${pin##* }"; [[ "$want" == "-" ]] && want="$(_vd_size "$f")"
+      if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want" ]]; then ROUTER_WHY=mismatch; return 1; fi
+    fi
+  done
+}
+router_fail() { rm -f "$ROUTER_DIR"/*.gguf 2>/dev/null; die "$1"; }
+
 if [[ "$WITH_ROUTER" == "1" ]]; then
   step "FunctionGemma-270M router decoder → ${ROUTER_DIR}"
-  if compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1; then
+  if router_check; then
     ok "router model already present — skipping"
   else
-    warn "The router decoder is not pinned (it is replaced by design), so it is not checksum-verified."
+    # An empty / failed / mismatched file from an earlier run is removed and fetched again.
+    rm -f "$ROUTER_DIR"/*.gguf 2>/dev/null
     # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
     if ! have_cmd hf && ! have_cmd huggingface-cli; then
       log "Installing huggingface_hub CLI…"
-      pip3 install -U "huggingface_hub[cli]" || die "I could not install the Hugging Face tool the router download needs. Run: pip3 install -U 'huggingface_hub[cli]'"
+      piplog="$(mktemp "${TMPDIR:-/tmp}/zoe-hf-install.XXXXXX" 2>/dev/null)" || piplog="${TMPDIR:-/tmp}/zoe-hf-install.log"
+      pip3 install -U "huggingface_hub[cli]" >"$piplog" 2>&1 \
+        || die "I could not install the Hugging Face tool the router download needs (details are in $piplog). Run: pip3 install -U 'huggingface_hub[cli]'"
     fi
     HF="hf"; have_cmd hf || HF="huggingface-cli"
     have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
-    mkdir -p "$ROUTER_DIR"
-    router_fail() { rm -f "$ROUTER_DIR"/*.gguf 2>/dev/null; die "$1"; }
+    mkdir -p "$ROUTER_DIR" 2>/dev/null || die "I could not create the folder $ROUTER_DIR, so the router decoder was not downloaded."
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 \
       || router_fail "The router decoder download failed part way, so I removed what it left behind. Run this again, or skip --with-router."
-    compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || die "The router decoder download produced no model file; it is built on the box, so skip --with-router."
-    for f in "$ROUTER_DIR"/*.gguf; do
-      [[ -s "$f" ]] || router_fail "The router decoder download left an empty model file, so I removed it. Run this again, or skip --with-router."
-      # Verify against models.lock only if the lock happens to pin this file (it normally does not: the router is replaced by design).
-      if pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)" && [[ "${pin%% *}" != "UNSET" ]]; then
-        want_size="${pin##* }"; [[ "$want_size" == "-" ]] && want_size="$(_vd_size "$f")"
-        if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want_size" ]]; then
-          router_fail "The router decoder file does not match its pinned checksum, so I removed it. Run this again."
-        fi
-      fi
-    done
-    ok "router model downloaded"
+    if ! router_check; then
+      case "$ROUTER_WHY" in
+        none) die "The router decoder download produced no model file; it is built on the box, so skip --with-router." ;;
+        empty) router_fail "The router decoder download left an empty model file, so I removed it. Run this again, or skip --with-router." ;;
+        *) router_fail "The router decoder file does not match its pinned checksum, so I removed it. Run this again." ;;
+      esac
+    fi
+    ok "router model downloaded (not checksum-verified: the router is replaced by design, so it is not pinned)"
   fi
 fi
 

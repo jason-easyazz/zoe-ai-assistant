@@ -44,7 +44,7 @@ verified_download() {
   local dir="$1" name="$2" url="$3" lock="$4"
   local final="$dir/$name" part="$dir/$name.part" ready="$dir/$name.ready"
   local sha bytes got need have
-  local pin rc=0
+  local pin rc=0 replaced=0
   pin="$(lock_pin "$lock" "$name")" || rc=$?
   case "$rc" in
     0) ;;
@@ -72,8 +72,11 @@ verified_download() {
       _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1
       ok "$name already verified, skipping"; return 0
     fi
-    warn "The existing $name does not match its checksum, so I will download a fresh copy and keep the old one until it is proven good."
+    # Never a separate early line: the fact rides on the success line or on the one failure sentence.
+    replaced=1
   fi
+  local rn=""
+  (( replaced )) && rn=" The file already there did not match its checksum and I left it untouched."
 
   rm -f "$ready" 2>/dev/null
   if [[ -n "$bytes" ]]; then
@@ -81,7 +84,7 @@ verified_download() {
     (( got > bytes )) && { rm -f "$part" 2>/dev/null; got=0; }
     need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
     if (( have < need )); then
-      err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir. Free up space and run this again."
+      err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir. Free up space and run this again.$rn"
       return 1
     fi
   fi
@@ -89,7 +92,7 @@ verified_download() {
   if [[ -z "$bytes" || ! -f "$part" || "$(_vd_size "$part")" != "$bytes" ]]; then
     local quiet=(-s); [[ -t 2 ]] && quiet=(--progress-bar)
     if ! curl -fL "${quiet[@]}" --retry 3 -C - -o "$part" "$url"; then
-      err "The download of $name stopped before it finished (network or server problem). Run this again and it will carry on from where it stopped."
+      err "The download of $name stopped before it finished (network or server problem). Run this again and it will carry on from where it stopped.$rn"
       return 1
     fi
   fi
@@ -97,12 +100,12 @@ verified_download() {
   if [[ -n "$sha" ]]; then
     if [[ -n "$bytes" && "$(_vd_size "$part")" != "$bytes" ]] || [[ "$(_vd_hash "$part")" != "$sha" ]]; then
       rm -f "$part" 2>/dev/null
-      err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy. Run this again, and if it repeats check the network."
+      err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy. Run this again, and if it repeats check the network.$rn"
       return 1
     fi
   fi
-  mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir."; return 1; }
+  mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir.$rn"; return 1; }
   if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1; fi
-  ok "$name downloaded${sha:+ and verified}"
+  ok "$name downloaded and verified$( (( replaced )) && printf " (replaced a copy that did not match its checksum)")"
   return 0
 }

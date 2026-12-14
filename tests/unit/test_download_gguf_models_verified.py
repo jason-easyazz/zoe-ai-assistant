@@ -221,7 +221,7 @@ def _tool(env, name, body):
     p.chmod(0o755)
 
 
-@pytest.mark.parametrize("case", ["mkdir", "mv", "sha256sum", "stat", "df", "curl", "marker", "corrupt"])
+@pytest.mark.parametrize("case", ["mkdir", "mv", "sha256sum", "stat", "df", "curl", "marker", "corrupt", "mismatch_then_curl_fails"])
 def test_every_failure_is_exactly_one_plain_line(env, tmp_path, case):
     """Each failure path prints one sentence and nothing a tool said itself. Control: on 8833996b6 mkdir, mv, sha256sum,
     stat and df leaked their own stderr lines (mkdir/mv/sha256sum/stat/df/marker cases fail there)."""
@@ -244,6 +244,10 @@ def test_every_failure_is_exactly_one_plain_line(env, tmp_path, case):
         (env.models / f"{BRAIN}.ready").mkdir()
     elif case == "corrupt":
         env.write_lock(brain_sha="0" * 64)
+    elif case == "mismatch_then_curl_fails":
+        env.models.mkdir()
+        (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))     # present, wrong bytes: it will be replaced
+        _tool(env, "curl", "#!/usr/bin/env bash\nexit 22\n")
     r = subprocess.run(["bash", str(SCRIPT), "--models-dir", str(env.models)], env=env.env, capture_output=True, text=True, timeout=60)
     assert r.returncode != 0
     assert "noisy tool error" not in r.stderr
@@ -390,9 +394,7 @@ def test_router_failure_or_empty_file_is_refused_and_cleaned(env, tmp_path, mode
     env.env["FAKE_HF_MODE"] = mode
     r = _run_router(env)
     assert r.returncode != 0
-    lines = [l for l in r.stderr.splitlines() if l.strip()]
-    assert "not checksum-verified" in lines[0] and len(lines) == 2      # the standing warning, then one plain sentence
-    assert "router decoder" in lines[-1]
+    assert "router decoder" in _plain_one_line(r)
     assert not list((tmp_path / "models/functiongemma-270m").glob("*.gguf"))
     env.env["FAKE_HF_MODE"] = "ok"          # next run tries again and succeeds
     assert _run_router(env).returncode == 0
@@ -405,3 +407,74 @@ def test_router_good_run_succeeds(env, tmp_path):
     env.env["FAKE_HF_MODE"] = "ok"
     r = _run_router(env)
     assert r.returncode == 0, r.stderr
+
+
+def test_mismatched_file_replaced_says_so_on_the_success_line_only(env):
+    """A mismatched file is replaced by the verified download; the fact is on the success line, never an early warning
+    (stderr stays empty). Control: b54f21755 printed a separate warning on stderr first."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert r.stderr.strip() == ""
+    assert "replaced a copy that did not match its checksum" in r.stdout
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+
+
+def test_mismatch_failure_sentence_says_old_file_untouched(env):
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))
+    _tool(env, "curl", "#!/usr/bin/env bash\nexit 22\n")
+    r = env.run()
+    assert r.returncode != 0 and "left it untouched" in _plain_one_line(r)
+    assert (env.models / BRAIN).read_bytes() == b"x" * len(BRAIN_BYTES)
+
+
+def test_router_empty_file_from_earlier_run_is_not_skipped(env, tmp_path):
+    """An empty .gguf already present BEFORE the run must be removed and fetched again, not skipped.
+    Control: b54f21755 skipped on any .gguf (compgen) and left the empty file."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok"
+    rd = tmp_path / "models/functiongemma-270m"; rd.mkdir(parents=True)
+    (rd / "router.gguf").write_bytes(b"")
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    assert (rd / "router.gguf").stat().st_size > 0
+    assert any(c.startswith("hf download") for c in calls(env))
+
+
+def test_router_good_existing_file_is_still_skipped(env, tmp_path):
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok"
+    rd = tmp_path / "models/functiongemma-270m"; rd.mkdir(parents=True)
+    (rd / "router.gguf").write_bytes(b"good")
+    assert _run_router(env).returncode == 0
+    assert not any(c.startswith("hf download") for c in calls(env))
+
+
+@pytest.mark.parametrize("case", ["pip_fails", "router_mkdir_fails", "hf_fails", "hf_empty"])
+def test_router_failures_are_exactly_one_plain_line(env, tmp_path, case):
+    """pip3 (noisy, exits 1), router mkdir, the hf CLI failing, and hf leaving an empty file: each prints one sentence,
+    no tool text, non-zero. Control: on b54f21755 pip output and mkdir's own error leaked (pip_fails and
+    router_mkdir_fails fail there) and the empty-file case still passes by design."""
+    bindir = _sandbox(env, tmp_path)
+    env.env["FAKE_HF_MODE"] = {"hf_fails": "partial", "hf_empty": "empty"}.get(case, "ok")
+    if case == "pip_fails":
+        (bindir / "pip3").write_text('#!/usr/bin/env bash\necho "noisy tool error one"\necho "noisy tool error two" >&2\nexit 1\n')
+        (bindir / "pip3").chmod(0o755)
+    else:
+        (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    if case == "router_mkdir_fails":
+        (tmp_path / "models").write_text("a file, not a folder")
+        models = tmp_path / "m2"
+    else:
+        models = env.models
+    r = subprocess.run(["bash", str(SCRIPT), "--models-dir", str(models), "--with-router"], env=env.env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0
+    assert "noisy tool error" not in r.stderr + r.stdout.split("Installing")[-1]
+    line = _plain_one_line(r)
+    if case == "pip_fails":
+        assert "details are in" in line
