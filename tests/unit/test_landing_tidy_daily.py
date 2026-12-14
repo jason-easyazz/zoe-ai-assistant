@@ -33,7 +33,7 @@ elif a[:2] == ["pr", "list"]:
     if "--draft" in a:
         if "draft" in st.get("fail_lists", []):
             sys.exit(1)
-        emit([])
+        emit([{"number": i, "title": f"d{i}", "updatedAt": "2026-01-01T00:00:00Z"} for i in range(st.get("drafts", 0))])
     elif s == "closed":
         emit([{"headRefName": b} for b in st.get("closed_heads", [])])
     else:
@@ -179,3 +179,14 @@ def test_a_failed_draft_listing_does_not_stamp_the_day_or_refresh_the_report(rig
     run(rig, state)                                     # control: with the listing working the same run stamps and refreshes
     assert list(rig["home"].glob(".tidy-daily-*"))
     assert "OLD REPORT" not in (rig["home"] / "tidy-report.txt").read_text()
+
+
+def test_a_possibly_truncated_draft_listing_does_not_stamp_the_day_or_refresh_the_report(rig):
+    """Review on #2801: the stale-draft listing is capped at 400 like the protection lists, and a full page may be incomplete."""
+    state = {"branches": ["main"], "open_heads": []}
+    (rig["home"] / "tidy-report.txt").write_text("OLD REPORT\n")
+    run(rig, dict(state, drafts=400))
+    assert not list(rig["home"].glob(".tidy-daily-*")), "a possibly truncated draft listing must not stamp the day"
+    assert (rig["home"] / "tidy-report.txt").read_text() == "OLD REPORT\n"
+    run(rig, dict(state, drafts=3))                     # control: under the cap the report lists them and the day is stamped
+    assert list(rig["home"].glob(".tidy-daily-*")) and "(3)" in (rig["home"] / "tidy-report.txt").read_text()

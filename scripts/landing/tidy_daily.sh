@@ -89,8 +89,13 @@ if [ -s "$W/del" ]; then
 fi
 
 LISTED=1
-gh pr list --state open --draft --limit 400 --json number,title,updatedAt \
-  --jq ".[]|select(.updatedAt < \"${CUT}\")|\"#\(.number) \(.updatedAt[0:10]) \(.title[0:80])\"" > "$W/stale" 2>>"$LOG" || LISTED=0
+# the same truncation guard as the protection lists: 400+ open drafts means the listing may be incomplete, so the report is not
+# refreshed and the day is not stamped complete (review on #2801)
+gh pr list --state open --draft --limit 400 --json number,title,updatedAt > "$W/drafts.json" 2>>"$LOG" || LISTED=0
+if [ "$LISTED" -eq 1 ] && [ "$(jq length "$W/drafts.json")" -ge 400 ]; then
+  log "400+ open drafts: the stale-draft listing may be incomplete"; LISTED=0
+fi
+[ "$LISTED" -eq 1 ] && { jq -r ".[]|select(.updatedAt < \"${CUT}\")|\"#\(.number) \(.updatedAt[0:10]) \(.title[0:80])\"" "$W/drafts.json" > "$W/stale" || LISTED=0; }
 if [ "$LISTED" -eq 1 ]; then
   { echo "Drafts untouched since before $CUT ($(wc -l < "$W/stale")), $(date +%F): land, close or keep?"; cat "$W/stale"; } > "$LANDING_HOME/tidy-report.txt"
   log "$(wc -l < "$W/stale") stale draft(s) listed in tidy-report.txt"
