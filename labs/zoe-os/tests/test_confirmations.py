@@ -638,12 +638,99 @@ def test_the_records_ops_over_the_socket_and_an_older_callers_ask_beside_them(bo
         srv.shutdown()
 
 
-def test_the_daemon_re_reads_the_roster_before_every_record_op_that_decides_by_person():
-    """Control run: with ``_op_confirm_answer`` removed from ``ShadowServer`` this fails."""
-    import shadow_daemon
+RECORD_OPS = ("door_ask_by", "door_outcome", "confirm_ask", "confirm_answer", "confirm_run")
 
-    for op in ("door_ask_by", "door_outcome", "confirm_ask", "confirm_answer", "confirm_run"):
-        assert getattr(shadow_daemon.ShadowServer, "_op_" + op) is not getattr(KernelServer, "_op_" + op), op
+
+@pytest.fixture
+def daemon(tmp_path_factory):
+    """The real shadow daemon's kernel and server, built in process on a temp state directory (``shadow_daemon.build``)."""
+    import tempfile
+    from pathlib import Path
+
+    import shadow_daemon
+    from test_shadow_daemon import settled
+
+    state = Path(tempfile.mkdtemp(prefix="zc"))                  # short: a socket path is <= 107 bytes
+    state.chmod(0o700)
+    settled(state)
+    roster(state, OWNER="adult", KID="child")
+    k, srv, _ = shadow_daemon.build(state)
+    yield k, srv, state
+    k.close()
+
+
+def roster(state, **roles) -> None:
+    """people.json as zoe-data writes it (a new file moved into place), ``NAME=role`` per member; names map to ids below."""
+    import os
+    ids = {"OWNER": OWNER, "KID": KID, "NEW": "member-nyx", "PLAIN": "member-pud", "LATE": "member-qix"}
+    people = [{"id": ids[n], "role": r, **({"guardians": [OWNER]} if n == "KID" else {})} for n, r in roles.items()]
+    (state / "people.json.new").write_text(json.dumps({"people": people}))
+    os.replace(state / "people.json.new", state / "people.json")
+
+
+def record_ops_see_the_file(k, srv, state) -> dict:
+    """Each record op, called through the daemon right after people.json changed: does it decide from the NEW file?"""
+    import types
+    brain, plug, seen = types.SimpleNamespace(name="brain"), "switch.demo_plug_0001", {}
+    common = {"surface": HALL, "args_hash": H, "started_by": "member_spoken"}
+
+    def op(name, **a):
+        with k.spine._lock:
+            return getattr(srv, "_op_" + name)(brain, a)
+
+    def refused(name, **a) -> bool:
+        try:
+            op(name, **a)
+        except Refused:
+            return True
+        return False
+    kid = op("confirm_ask", area="home", verb=PLUG_ON, person=KID, target=plug, utterance="u1", question="q1", turn="t1", **common)
+    own = op("confirm_ask", area="home", verb=OPEN, person=OWNER, target=LOCK, utterance="u2", question="q2", turn="t2", **common)
+    op("confirm_answer", answer="yes", answer_id="a2", person=OWNER, surface=HALL, question="q2", confirmation=own["confirmation"])
+    roster(state, OWNER="adult", KID="child", NEW="adult")                       # a member joins: they may act at once
+    seen["door_ask_by"] = not refused("door_ask_by", area="home", verb=LAMP_ON, person="member-nyx", target=LAMP,
+                                      started_by="member_spoken")
+    roster(state, OWNER="adult", KID="child", NEW="adult", PLAIN="adult")
+    seen["confirm_ask"] = not refused("confirm_ask", area="home", verb=OPEN, person="member-pud", target=LOCK, utterance="u3",
+                                      question="q3", turn="t3", **common)
+    roster(state, OWNER="adult", KID="guest", NEW="adult", PLAIN="adult")       # the child's access narrows
+    seen["confirm_answer"] = refused("confirm_answer", answer="yes", answer_id="a1", person=KID, surface=HALL, question="q1",
+                                     confirmation=kid["confirmation"])
+    roster(state, OWNER="child", KID="guest", NEW="adult", PLAIN="adult")       # the approver is no longer an adult
+    seen["confirm_run"] = refused("confirm_run", confirmation=own["confirmation"], args_hash=H)
+    go = op("door_ask_by", area="home", verb=LAMP_ON, person=OWNER, target="light.demo_lamp_0002", started_by="member_spoken")
+    roster(state, OWNER="child", KID="guest", NEW="adult", PLAIN="adult", LATE="adult")
+    op("door_outcome", ask=go["ask"], sent=1, answer="done")
+    seen["door_outcome"] = "member-qix" in srv.roster                           # the report re-read the file first
+    return seen
+
+
+def test_each_record_op_through_the_daemon_decides_from_the_roster_file_as_it_is_now(daemon):
+    """Behavioural: people.json changes between two ops and the second sees the change, for every record op the daemon
+    overrides. The control is the next test (``sync_roster`` a no-op: every one of these is False)."""
+    k, srv, state = daemon
+    assert record_ops_see_the_file(k, srv, state) == dict.fromkeys(RECORD_OPS, True)
+
+
+def test_control_with_no_roster_re_read_no_record_op_sees_the_change(daemon, monkeypatch):
+    """The negative control of the test above, kept as a test: with ``sync_roster`` a no-op, no op sees the new file."""
+    k, srv, state = daemon
+    monkeypatch.setattr(srv, "sync_roster", lambda: "")
+    assert record_ops_see_the_file(k, srv, state) == dict.fromkeys(RECORD_OPS, False)
+
+
+@pytest.mark.parametrize("name", RECORD_OPS)
+def test_the_daemon_re_reads_the_roster_before_the_record_op_runs(daemon, monkeypatch, name):
+    """Spy: ``sync_roster`` is called, and BEFORE the kernel's op (an override that called it after, or never, reads
+    ``["op", "sync"]`` or ``["op"]``). The behavioural control is ``test_control_with_no_roster_re_read...``."""
+    import types
+    k, srv, state = daemon
+    calls, real = [], getattr(KernelServer, "_op_" + name)
+    monkeypatch.setattr(srv, "sync_roster", lambda: calls.append("sync") or "")
+    monkeypatch.setattr(KernelServer, "_op_" + name, lambda self, conn, a: calls.append("op") or {})
+    with k.spine._lock:
+        getattr(srv, "_op_" + name)(types.SimpleNamespace(name="brain"), {})
+    assert calls == ["sync", "op"] and real is not None
 
 
 # ---- 12. no sequence runs a row twice --------------------------------------------------------------------------------------------
