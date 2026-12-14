@@ -478,3 +478,49 @@ def test_router_failures_are_exactly_one_plain_line(env, tmp_path, case):
     line = _plain_one_line(r)
     if case == "pip_fails":
         assert "details are in" in line
+
+
+def _router_env(env, tmp_path, mode):
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = mode
+    rd = tmp_path / "models/functiongemma-270m"; rd.mkdir(parents=True)
+    return rd
+
+
+@pytest.mark.parametrize("mode", ["ok", "partial"])
+def test_router_good_file_beside_empty_leftover_is_untouched(env, tmp_path, mode):
+    """Judge each file on its own: the empty leftover goes, the good one keeps its bytes and mtime, no download is
+    attempted (so even a CLI that would fail cannot hurt it). Control: be8564f21 deleted every .gguf when any was
+    empty, then fetched; with a failing CLI neither file was left."""
+    rd = _router_env(env, tmp_path, mode)
+    good = rd / "good.gguf"; good.write_bytes(b"working-router")
+    os.utime(good, (1_000_000_000, 1_000_000_000))
+    (rd / "empty.gguf").write_bytes(b"")
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    assert good.read_bytes() == b"working-router" and int(good.stat().st_mtime) == 1_000_000_000
+    assert not (rd / "empty.gguf").exists()
+    assert not any(c.startswith("hf download") for c in calls(env))
+
+
+def test_router_skip_line_for_unpinned_file_carries_the_note(env, tmp_path):
+    rd = _router_env(env, tmp_path, "ok")
+    (rd / "router.gguf").write_bytes(b"good")
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    skip = [l for l in r.stdout.splitlines() if "already present" in l][0]
+    assert "not checksum-verified" in skip and "not pinned" in skip
+
+
+def test_router_pinned_mismatch_removed_alone_good_one_kept(env, tmp_path):
+    """A file the lock pins that fails its check is removed on its own; an unrelated good file beside it survives."""
+    rd = _router_env(env, tmp_path, "partial")
+    (rd / "good.gguf").write_bytes(b"good")
+    (rd / "pinned.gguf").write_bytes(b"wrong")
+    _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                   "sha256": _sha(b"right"), "bytes": 5}))
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    assert (rd / "good.gguf").read_bytes() == b"good" and not (rd / "pinned.gguf").exists()
+    assert not any(c.startswith("hf download") for c in calls(env))
