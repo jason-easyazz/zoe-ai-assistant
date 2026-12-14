@@ -838,8 +838,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     except (OSError, ValueError):
         state = {}
     new, sent, all_sent, held = run_cycle(checks, state, now)   # deliver FIRST; persist "alerted" only for what was delivered
-    for text in sent:
-        print(f"[{stamp}] ALERT {text}")
+    for alert_line in sent:     # ops-only text: fixed words + service / unit names, never household words (outbox contract)
+        print(f"[{stamp}] ALERT {alert_line}")
     if held:
         print(f"[{stamp}] an earlier alert is still queued in the outbox: nothing new is sent until it is delivered")
     elif not all_sent:
