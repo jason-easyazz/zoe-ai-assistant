@@ -96,9 +96,29 @@ def test_each_entry_point_is_driven_through_its_own_code(key):
     assert key in reached, sorted(reached)
 
 
+#: Deliberate differences from the record of main (the record itself stays main's): scenario -> (text on main, text now), applied
+#: to that scenario's recorded SQL only. Everything else in the scenario (values, order, rows, receipts, answer) must still match.
+#: spoken_remove: the exact-match read takes an OPEN row before a ticked one of the same name, so the item just offered after
+#: "which one?" is the one that comes off (2026-12-13). Same row as main whenever no ticked twin exists.
+INTENDED_SINCE_MAIN = {
+    "spoken_remove": ("ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
+                      "ORDER BY COALESCE(li.completed, 0) ASC, l.created_at ASC, li.id ASC LIMIT 1"),
+}
+
+
+def _expected(name):
+    rec = ON_MAIN[name]
+    if name not in INTENDED_SINCE_MAIN:
+        return rec
+    was, now = INTENDED_SINCE_MAIN[name]
+    text = json.dumps(rec)
+    assert text.count(was) == 1, f"{name}: the intended difference no longer applies to exactly one statement"
+    return json.loads(text.replace(was, now))
+
+
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_entry_point_does_exactly_what_main_did(here, name):
-    assert here[name] == ON_MAIN[name]
+    assert here[name] == _expected(name)
 
 
 def test_the_record_holds_values_and_rows_and_each_scenario_writes():

@@ -89,7 +89,8 @@ async def _bridge_get(path: str) -> dict:
 
 
 async def _bridge_post(path: str, body: dict) -> dict:
-    r = await home_control.send(_HA_BRIDGE, path, body, timeout=_TIMEOUT)
+    # ``send`` asks the adults-only check for the caller of this request (``home_opening.note_turn`` in the route below)
+    r = await home_control.send(_HA_BRIDGE, path, body, timeout=_TIMEOUT, via="panel_route")
     r.raise_for_status()
     return r.json()
 
@@ -165,19 +166,20 @@ async def ha_control(payload: HAControlPayload, caller: dict = Depends(_require_
     if not service:
         raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
 
-    # Unlocking or opening needs an adult member or a verified voice session (home_opening.py); nothing is sent otherwise.
-    # (On whatever ZOE_OS_HOME says: the Zoe OS kernel's home door, in ``home_control.send``, is asked only after this has
-    # passed, and both must agree. The door adds to this check; it never replaces it.)
+    # Unlocking or opening needs an adult member or a verified voice session (home_opening.py): the one sender
+    # (``home_control.send``) asks, for THIS caller on THIS request (noted here), and sends nothing otherwise. On whatever ZOE_OS_HOME says:
+    # the Zoe OS kernel's home door is asked only after that has passed, and both must agree.
     # Known and left as is: on main the bridge has no mapping for lock, unlock, open, close or arm / disarm, so today those
     # reach Home Assistant for NOBODY (400 from the bridge, a 502 here). This decides who MAY ask; the mapping comes in a later
-    # PR, only once scenes, scripts and automation entities are adult-only too.
-    if await home_opening.refused(entity_id, service, params, user=caller, request=request, via="panel_route"):
-        raise HTTPException(status_code=403, detail=home_opening.REFUSAL)
+    # PR.
+    home_opening.note_turn(caller, request)
     try:
         body = {"entity_id": entity_id, "action": service, "data": params}
         result = await _bridge_post(home_control.DEVICE, body)
         logger.info("ha/control entity=%s service=%s caller=%s", entity_id, service, caller.get("user_id"))
         return {"ok": True, "entity_id": entity_id, "service": service, "result": result}
+    except home_opening.Refused:     # adults only: nothing was sent
+        raise HTTPException(status_code=403, detail=home_opening.REFUSAL)
     except kernel_door.Refused:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): the one app handler answers 403
         raise
     except httpx.ConnectError:

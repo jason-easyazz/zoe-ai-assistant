@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWED = {
     ("proactive/triggers/reminder_scan.py", "_schedule_recurring"),
     ("proactive/triggers/reminder_scan.py", "_schedule_due_reminder_locked"),
+    ("proactive/triggers/reminder_scan.py", "_recover_past_due"),     # runs inside _schedule_due_reminder_locked, under the same per-reminder lock
     ("proactive/triggers/reminder_scan.py", "schedule_reminder_at"),
     # The quiet-hours deferral of every NON-reminder notification (item ids that are not rows of ``reminders``: an issue id, "board",
     # a digest id), byte-for-byte what main did. The reminder notification takes ``schedule_reminder_at`` in the same function

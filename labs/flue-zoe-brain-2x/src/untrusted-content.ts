@@ -109,6 +109,32 @@ export const WEB_TITLE_MAX = 120;
 export const WEB_SNIPPET_MAX = 300;
 export const WEB_URL_MAX = 200;
 
+// Compatibility look-alikes (width, font and other compatibility variants) of the
+// ASCII characters the checks below look for are folded to that ASCII FIRST, since
+// every check here is written for ASCII. Per character, and only when the
+// character's Unicode compatibility form (NFKC) is exactly ONE of the ASCII
+// characters in FOLD_TARGET_RE; every other character (any script's letters and
+// punctuation, accents, combining marks) is left byte-identical, so ordinary text
+// in any language reaches the reader as it was written.
+// MIRRORED byte-for-byte by the brain (labs/flue-zoe-brain-2x/src/untrusted-content.ts)
+// and the Telegram bot (labs/flue-zoe-telegram-2x/src/untrusted.ts), and in
+// services/zoe-data/untrusted_content.py; all three are held to the shared vectors
+// in labs/flue-zoe-brain-2x/test/fixtures/untrusted-fence-vectors.json.
+const FOLD_TARGET_RE = /^[A-Za-z0-9 <>&#;\[\]\/|:_"]$/;
+const NON_ASCII_RE = /[^\u0000-\u007f]/;
+
+/** Fold compatibility look-alikes of the fence's ASCII (see FOLD_TARGET_RE) to that ASCII. */
+export function foldCompatLookalikes(raw: string): string {
+  if (!NON_ASCII_RE.test(raw)) return raw;
+  let out = '';
+  for (const ch of raw) {
+    if (ch < '\u0080') { out += ch; continue; }
+    const folded = ch.normalize('NFKC');
+    out += FOLD_TARGET_RE.test(folded) ? folded : ch;
+  }
+  return out;
+}
+
 // Tag-shaped markup: HTML tags AND chat-template / tool-call tokens
 // (`<|tool_call>`, `<tool_call|>`, `<turn|>`, `<|"|>`, `<start_of_turn>`, `<<SYS>>`).
 const TAG_RE = /<[^<>]{0,200}>/g;
@@ -124,13 +150,14 @@ const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-
 const ROLE_RE = /\b(system|assistant|user|developer|tool|model|human)\s*:/gi;
 
 /**
- * Neutralise one field of untrusted text for the fence: strip tag-shaped markup
+ * Neutralise one field of untrusted text for the fence: fold compatibility
+ * look-alikes of the checked ASCII to that ASCII (`foldCompatLookalikes`); strip tag-shaped markup
  * (raw HTML and chat-template / tool-call tokens), escaped brackets, any remaining
  * `<`/`>`, instruction brackets, control and invisible characters; collapse all
  * whitespace (no line starts inside a field); defuse role markers; cap at `max`.
  */
 export function neutraliseUntrustedText(raw: unknown, max: number): string {
-  let s = String(raw ?? '');
+  let s = foldCompatLookalikes(String(raw ?? ''));
   s = s.replace(CONTROL_RE, ' ');
   s = s.replace(ANGLE_ENTITY_RE, ' ');
   s = s.replace(TAG_RE, ' ');
@@ -198,9 +225,20 @@ export function fenceQuotedText(source: Exclude<UntrustedSource, 'web'>, raw: un
   return `${UNTRUSTED_QUOTE_PREAMBLE}\n${m.begin}\n${body}\n${m.end}`;
 }
 
+// Every line boundary Python's str.splitlines() knows, so zoe-data's copy splits identically.
+const LINE_BREAK_RE = /\r\n|[\n\r\u000b\u000c\u001c-\u001e\u0085\u2028\u2029]/;
+
+/**
+ * One line as the BEGIN-line check sees it: look-alikes folded, invisible and
+ * control characters removed, trimmed. Shared with zoe-data's `_fence_line`.
+ */
+export function fenceLine(line: string): string {
+  return foldCompatLookalikes(line).replace(CONTROL_RE, '').trim();
+}
+
 /** The untrusted source whose fence BEGIN line (a whole line) appears in `text`, if any. */
 export function untrustedSourceInText(text: string): UntrustedSource | undefined {
-  const lines = new Set(String(text ?? '').split(/\r?\n/).map((l) => l.trim()));
+  const lines = new Set(String(text ?? '').split(LINE_BREAK_RE).map(fenceLine));
   for (const [source, m] of Object.entries(UNTRUSTED_QUOTE_MARKERS)) {
     if (lines.has(m.begin)) return source as UntrustedSource;
   }

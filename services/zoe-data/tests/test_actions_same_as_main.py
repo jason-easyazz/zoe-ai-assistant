@@ -1,8 +1,9 @@
 """Music and home control each have ONE way out of zoe-data, and nothing any entry point SENDS has changed against ``main``.
 
 Neither area stores anything in Zoe: what an entry point does is the calls it makes to Music Assistant and to the Home
-Assistant bridge. ``tests/fixtures/actions_as_on_main.json`` is the record of ``main`` (c1a350458, which has the adults-only
-rule for unlocking and opening, ``home_opening.py``): for each entry point and
+Assistant bridge. ``tests/fixtures/actions_as_on_main.json`` is the record of ``main`` PLUS #2716 (c99cae47f: the adults-only
+rule for unlocking and opening, for scenes and scripts, for a command that names no target and for an unlisted (domain,
+service) pair; ``home_opening.py``, ``home_runnables.py``): for each entry point and
 action, every outbound call (method, path, body, timeout; reads too) to a FAKE Music Assistant and a FAKE bridge, and the result
 or refusal. It was made by running ``tests/actions_scenarios.py`` against an export of that commit, never by this branch's own
 code. The same scenarios run here and must give the same record. It is also the "before the door" record the kernel-door tests
@@ -66,12 +67,30 @@ HOME_RECORDED = {
 }
 HOME_RECORDED[("smart_home_service.py", "_ha_post", "send")] += ("home_spoken_turn_off", "home_spoken_brightness", "home_said_turn_on",
                                                                   "home_said_open_a_cover", "home_said_open_a_cover_guest",
-                                                                  "home_helper_lamp_guest")
+                                                                  "home_helper_lamp_guest", "home_said_named_heating_pad_on",
+                                                                  "home_said_named_cooling_rack_off", "home_said_named_fan_light_on",
+                                                                  *(f"home_said_exactly_{k}" for k in ("heating_on", "heating_off",
+                                                                    "heating_switch_on", "cooling_on", "air_con_on", "fan_on")))
 HOME_RECORDED[("routers/ha_control.py", "_bridge_post", "send")] += (
     "home_screen_off", "home_screen_toggle_a_switch", "home_screen_unlock_panel_adult_voice_session", "home_screen_lock_bare_panel",
     "home_screen_close_a_cover_guest", "home_screen_media_pause", "home_screen_bridge_refuses", "home_screen_unlock_child",
     "home_screen_unlock_bare_panel", "home_screen_unlock_panel_child_voice_session", "home_screen_no_entity")
 HOME_RECORDED[("zoe_agent.py", "_ha_control", "send")] += ("home_tool_lock_guest", "home_tool_unlock_child", "home_tool_unlock_no_turn")
+# scenes and scripts, a command that names no target, an unlisted (domain, service) pair (#2716), and what stays open to all
+HOME_RECORDED[("routers/ha_control.py", "_bridge_post", "send")] += (
+    "home_screen_scene_guest_unreadable", "home_screen_scene_guest_lights_only", "home_screen_scene_child_warms_the_house",
+    "home_screen_scene_child_opens", "home_screen_scene_adult_opens", "home_screen_area_guest", "home_screen_area_adult",
+    "home_screen_remote_send_child", "home_screen_remote_send_adult", "home_screen_heating_child", "home_screen_plug_bare_panel",
+    "home_screen_volume_down_guest", "home_screen_brightness_child")
+HOME_RECORDED[("smart_home_service.py", "_ha_post", "send")] += (
+    "home_spoken_scene_adult", "home_spoken_scene_guest_lights_only", "home_spoken_scene_guest_opens", "home_helper_scene_adult",
+    "home_helper_scene_bare_panel", "home_helper_scene_child_lights_only")
+HOME_RECORDED[("zoe_agent.py", "_ha_control", "send")] += (
+    "home_tool_script_child_unreadable", "home_tool_script_adult", "home_tool_button_child", "home_tool_button_adult",
+    "home_tool_everything_guest", "home_tool_play_child")
+HOME_RECORDED[(_ROUTER, "_post_music_ha_control", "send")] += (
+    "music_house_sender_play_library_guest", "music_house_sender_play_address_guest", "music_house_sender_play_address_adult",
+    "music_house_sender_pause_no_turn")
 #: MUSIC: every function of the service that names a function of ``music_service`` that reaches Music Assistant -> its scenarios
 MUSIC_RECORDED = {
     (_SCREEN, "music_control", _MUSIC): ("music_screen_pause", "music_screen_next", "music_screen_volume_set", "music_screen_volume_up",
@@ -331,7 +350,7 @@ def test_the_record_shows_the_calls_not_only_the_replies(here):
     assert said[0] == "returned" and said[1]["handled"] is True and said[1]["cards"] and "skybridge_context" in said[1]
     assert [e for e in here["music_screen_set_preferred_player"] if e[0] == "preferred speaker"] == [["preferred speaker", "ply0002"]]
     assert not [e for e in here["music_screen_set_preferred_unknown"] if e[0] == "preferred speaker"]
-    scene = [e for e in here["home_spoken_scene"] if e[0] == "http" and e[1] == "POST"]
+    scene = [e for e in here["home_spoken_scene_adult"] if e[0] == "http" and e[1] == "POST"]
     assert [e[2:4] for e in scene] == [["/scenes/activate", {"scene_id": "scene.movie_time"}]]
     seek = [e[3] for e in here["music_screen_seek"] if e[0] == "http" and (e[3] or {}).get("command") == "player_queues/seek"]
     assert seek == [{"command": "player_queues/seek", "args": {"queue_id": "ply0001", "position": 42}}]
@@ -402,14 +421,98 @@ def test_every_opening_scenario_is_in_a_pair_and_closing_is_sent_for_anyone(here
 
     assert home_opening.REFUSAL == _REFUSAL
     paired = set(_OPENING) | {name for _, refused in _OPENING.values() for name in refused}
+    paired |= set(_ADULTS_ONLY) | {name for _, _, refused in _ADULTS_ONLY.values() for name in refused} | set(_ALSO_REFUSED)
     for name, record in ON_MAIN.items():
         opens = any(home_opening.opens(body.get("entity_id"), body.get("action"), body.get("data")) for _, body in _commands(record))
         if opens or _REFUSAL in json.dumps(record):
             assert name in paired, name
-    assert len(paired) == 19
+    assert len(paired) == 19 + 19
     for record in (ON_MAIN, here):
         for name, body in _ANYONE.items():
             assert _commands(record[name]) == [["/devices/control", body]], name
+
+
+_MOVIE, _TOLD_TOOL = "scene.movie_time", ["returned", {"error": _REFUSAL, "status": "refused"}]
+_TOLD_SPOKEN = ["returned", {"action": "activate_scene", "spoken_summary": _REFUSAL}]
+_ADDRESS = {"entity_id": "media_player.lounge", "action": "play_media",
+            "data": {"media_content_id": "http://relay.invalid/open", "media_content_type": "music"}}
+#: #2716, each BOTH ways: the scenario main+#2716 ALLOWS (path, the one command) -> the same command by actors it REFUSES
+_ADULTS_ONLY = {
+    # a scene or script that opens something or cannot be read
+    "home_screen_scene_adult_opens": ("/devices/control", {"entity_id": _MOVIE, "action": "turn_on", "data": {}}, {
+        "home_screen_scene_child_opens": ["raised", 403, _REFUSAL], "home_screen_scene_guest_unreadable": ["raised", 403, _REFUSAL]}),
+    "home_spoken_scene_adult": ("/scenes/activate", {"scene_id": _MOVIE}, {
+        "home_spoken_scene": _TOLD_SPOKEN, "home_spoken_scene_guest_opens": _TOLD_SPOKEN}),
+    "home_helper_scene_adult": ("/scenes/activate", {"scene_id": _MOVIE}, {"home_helper_scene_bare_panel": ["returned", False]}),
+    "home_tool_script_adult": ("/devices/control", {"entity_id": "script.bedtime", "action": "turn_on", "data": {}}, {
+        "home_tool_script_child_unreadable": _TOLD_TOOL}),
+    # a command that names no target one by one
+    "home_screen_area_adult": ("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": {"area_id": "upstairs"}}, {
+        "home_screen_area_guest": ["raised", 403, _REFUSAL]}),
+    # not a listed (domain, service) pair; an address a player would fetch
+    "home_screen_remote_send_adult": ("/devices/control", {"entity_id": "remote.lounge", "action": "send_command", "data": {"command": "womble"}}, {
+        "home_screen_remote_send_child": ["raised", 403, _REFUSAL]}),
+    "home_tool_button_adult": ("/devices/control", {"entity_id": "button.gate", "action": "press", "data": {}}, {
+        "home_tool_button_child": _TOLD_TOOL}),
+    "music_house_sender_play_address_adult": ("/devices/control", _ADDRESS, {
+        "music_house_sender_play_address_guest": ["returned", _REFUSAL]}),
+}
+_ALSO_REFUSED = {"home_tool_everything_guest": _TOLD_TOOL}      # "turn everything off": no target named, no adult twin recorded
+#: what main+#2716 sends for ANYONE who may control the house, flag off (the kernel's two levels restrict several of these
+#: only when ``ZOE_OS_HOME=kernel``): a scene read as touching nothing secure, the heating, a plug, a speaker, a lamp's brightness
+_ANYONE_2716 = {
+    "home_screen_scene_guest_lights_only": ("/devices/control", {"entity_id": _MOVIE, "action": "turn_on", "data": {}}),
+    "home_screen_scene_child_warms_the_house": ("/devices/control", {"entity_id": _MOVIE, "action": "turn_on", "data": {}}),
+    "home_spoken_scene_guest_lights_only": ("/scenes/activate", {"scene_id": _MOVIE}),
+    "home_helper_scene_child_lights_only": ("/scenes/activate", {"scene_id": _MOVIE}),
+    "home_screen_heating_child": ("/devices/control", {"entity_id": "climate.hall", "action": "set_temperature", "data": {"temperature": 21}}),
+    "home_screen_plug_bare_panel": ("/devices/control", {"entity_id": "switch.kettle_plug", "action": "turn_on", "data": {}}),
+    "home_screen_volume_down_guest": ("/devices/control", {"entity_id": "media_player.lounge", "action": "volume_down", "data": {}}),
+    "home_screen_brightness_child": ("/devices/control", {"entity_id": "light.hall_lamp", "action": "set_brightness", "data": {"brightness": 40}}),
+    "home_tool_play_child": ("/devices/control", {"entity_id": "media_player.lounge", "action": "media_play", "data": {}}),
+    "music_house_sender_play_library_guest": ("/devices/control", {"entity_id": "media_player.lounge", "action": "play_media", "data": {
+        "media_content_id": "library://track/9", "media_content_type": "music"}}),
+    "music_house_sender_pause_no_turn": ("/devices/control", {"entity_id": "media_player.lounge", "action": "media_pause", "data": {}}),
+}
+
+
+@pytest.mark.parametrize("allowed", sorted(_ADULTS_ONLY))
+def test_what_2716_made_adults_only_is_recorded_both_ways(here, allowed):
+    """Main plus #2716 sends a scene or script that opens something or cannot be read, a command that names no target, and a
+    command that is not a listed (domain, service) pair only for an adult. Each is pinned BOTH ways, in the fixture (captured
+    from an export of c99cae47f) AND here: by an adult it is SENT (exactly one command, this body); by each actor it refuses
+    NOTHING is sent and the refusal is the recorded one. Since this branch the check is asked by the ONE sender
+    (``home_control.send``), not by each entry point.
+    Controls run (each broke the code, saw the named scenarios fail here against the main record, restored):
+    ``fold_check_dropped`` (the check removed from ``home_control.send``) -> every refused scenario here and in
+    ``test_unlocking_or_opening_is_recorded_both_ways``; ``fold_refusal_swallowed_by_the_route`` (``home_opening.Refused`` not
+    answered 403 by ``routers/ha_control``: it becomes a 502) -> ``home_screen_scene_child_opens`` and every screen refusal;
+    ``fold_turn_not_noted_by_the_route`` (``home_opening.note_turn`` dropped from the route) -> ``home_screen_scene_adult_opens``,
+    ``home_screen_unlock`` and every adult's screen command that needs one; ``fold_tool_refusal_is_an_error`` (the brain's tool
+    not answering ``Refused``) -> ``home_tool_script_child_unreadable``; ``fold_music_refusal_is_an_outage`` (the music
+    sender's ``except _ho.Refused`` dropped) -> ``music_house_sender_play_address_guest``; ``fold_spoken_refusal_raises``
+    (``smart_home_service._ha_post`` letting ``Refused`` out) -> ``home_helper_scene_bare_panel``;
+    ``fold_check_after_the_flag`` (the check moved below the flag read) -> every refused scenario."""
+    path, body, refused = _ADULTS_ONLY[allowed]
+    for record in (ON_MAIN, here):
+        assert _commands(record[allowed]) == [[path, body]], allowed
+        assert record[allowed][-1][0] == "returned" and _REFUSAL not in json.dumps(record[allowed][-1])
+        for name, told in refused.items():
+            assert _commands(record[name]) == [] and record[name][-1] == told, name
+        for name, told in _ALSO_REFUSED.items():
+            assert _commands(record[name]) == [] and record[name][-1] == told, name
+
+
+def test_what_main_sends_for_anyone_is_still_sent_for_anyone_with_the_flag_off(here):
+    """The two levels are the KERNEL's (``ZOE_OS_HOME=kernel``). Flag off, a child still sets the heating and starts a speaker,
+    the bare panel still switches a plug, a guest still runs a scene that touches nothing secure: exactly main plus #2716.
+    Control run: ``heating_adults_only_at_the_backstop`` (``climate`` taken out of ``home_opening.OWN_STATE_SERVICES``, so the
+    always-on check takes the heating from a child) -> ``home_screen_heating_child`` is refused and this fails. (The door's
+    own work staying behind the flag is ``home_door_work_before_the_flag`` in ``test_actions_kernel_door.py``.)"""
+    for record in (ON_MAIN, here):
+        for name, (path, body) in _ANYONE_2716.items():
+            assert _commands(record[name]) == [[path, body]], name
+            assert record[name][-1][0] == "returned" and _REFUSAL not in json.dumps(record[name][-1]), name
 
 
 #: scenario -> the one changing command it must send to Music Assistant, with its arguments (on main, so in the fixture too)

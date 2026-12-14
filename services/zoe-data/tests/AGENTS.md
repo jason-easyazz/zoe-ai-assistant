@@ -6,6 +6,7 @@ Pytest suite for the production API: router contracts, agent harness behavior, c
 
 ## Local Contracts
 
+- `cells/` holds the judge's REAL test cells (`*.json`, step-1 shape, invented text only) `_uncovered.json`, the shrink-only list of abilities that predate the coverage rule, and `_uncovered_baseline.json`, its hash-pinned twin (they shrink together; growing either needs the owner); `test_abilities.py` pins the discovery and the dynamic-intent sites. The rule itself: `tests/unit/test_judge_coverage.py`, `docs/knowledge/judge-cells.md`.
 - `test_household_text_inventory.py` permits `household_text.py` in the pendant metadata allowlists only while its import closure remains stdlib plus `forget_reach`, import/render does no store I/O, and file I/O in the module stays confined to the explicit documentation CLI. Scan only repository source; prune data/model/cache directories before descent and never follow directory symlinks.
 
 - **Importing a local service module (`routers.*`, `zoe_agent`, `mcp_server`) does NOT by itself make a test Jetson-only.** What decides it is whether the *import chain* is green under the slim dep list — many routers lazy-import their heavy engines inside functions, so importing them needs only slim deps. Prove it (see the parent [tests/AGENTS.md](../../../tests/AGENTS.md): slim venv + no network + `TZ=UTC`) and mark `ci_safe`; if the chain drags in MemPalace/torch, a live service, or a live DB, leave it unmarked and it still runs on the Jetson.
@@ -64,6 +65,7 @@ Background + plan: `docs/architecture/brain-tool-selection-reliability.md`.
 ## Child DOX Index
 
 - [samantha_live/AGENTS.md](samantha_live/AGENTS.md) — LIVE-integration proofs for the Samantha memory engine (real Gemma + real store), gated off CI, demo-users only: core loop (`test_live_core.py`), dedup/durability (`test_live_dedup.py`), and cross-user isolation / owner resolution / idle timing (`test_live_isolation.py`).
+- [scenarios/AGENTS.md](scenarios/AGENTS.md) — household scenarios (`ci_safe`): invented members speak on the panel or their phones through the REAL voice turn, against a simulated house (stateful Home Assistant / music fakes, the migrated schema in SQLite, a fixed clock, a stubbed brain), and the WORLD is checked. A behaviour finding in review becomes a scenario there.
 
 - `test_os_shadow_forget.py`, the forget-caller tests (`callers` / `entity` / `cascade_env` fixtures): behaviour only - each RUNS the caller over an in-memory store whose `erase_rows` forgets the shadow first, against the fake kernel (`forget_mode = "refuse_all"`, from the start or from the moment the eraser is entered), and each has a no-shadow-state or ordinary-failure control. Never prove a call, an order or an absence by reading source text; a structural (AST) check needs a mutation control. `STATE_CHECKS` pins what a forget costs with no shadow state.
 

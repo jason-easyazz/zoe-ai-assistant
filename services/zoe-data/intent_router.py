@@ -325,6 +325,18 @@ _SELF_IMPROVE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "cancel my reminder to call the plumber" / "delete the reminder about the bins" / "cancel the dentist reminder": a cancel of one
+# of the member's own reminders NAMED by its words (``reminder_cancel`` with ``named``). Whole utterance only.
+_REMINDER_CANCEL_NAMED_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?"
+    r"(?:cancel|delete|remove|scrap|get\s+rid\s+of|turn\s+off|switch\s+off)\s+"
+    r"(?:"
+    r"(?:my|the|that)\s+reminder\s+(?:to|about|for|called|that\s+says)\s+(?P<what>.+?)"
+    r"|(?:my|the)\s+(?P<what2>[a-z0-9'][a-z0-9' -]{0,40}?)\s+reminder"
+    r")(?:\s+(?:please|for\s+me))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
 # "forget that" / "never mind what I said" — retract the last memory written.
 _FORGET_LAST_RE = re.compile(
     r"^(?:please\s+)?"
@@ -812,7 +824,9 @@ def detect_intent(
     except Exception:  # noqa: BLE001
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
-        return Intent("memory_forget_entity", {"topic": _topic})
+        # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
+        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True, **({"many": True} if _ft.names_notes_plural(text or "") else {})}
+                                              if _ft.names_note(text or "") else {})})
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})
@@ -997,6 +1011,16 @@ def detect_intent(
     if _cal_ask is not None:
         return Intent("calendar_show", {"qualifier": _cal_ask})
 
+    # --- REMINDER CANCEL BY NAME ("cancel my reminder to call the plumber", "delete the bins reminder") ---
+    # Any of the member's OWN reminders, found by the words of its title (_execute_reminder_cancel_named); "cancel that" right
+    # after a create is the other cancel (detect_and_extract_intent, by id). An allow-listed shape: a destructive command acts
+    # only on words that can mean nothing else.
+    m = _REMINDER_CANCEL_NAMED_RE.match(t)
+    if m:
+        what = (m.group("what") or m.group("what2") or "").strip()
+        if what:
+            return Intent("reminder_cancel", {"query": what, "named": True})
+
     # --- REMINDERS CREATE (keyword classifier → LLM fills slots via detect_and_extract_intent) ---
     # Pattern 1: "remind me to/at/in/on/about X", "set a reminder to/for/at/in/on X",
     #            "reminder to/for/at X", "remember to X"
@@ -1160,6 +1184,11 @@ def detect_intent(
     m = re.match(r"^(?:search|find|look up) (?:my )?notes (?:for |about )?(.+)$", t)
     if m:
         return Intent("note_search", {"query": m.group(1).strip()})
+
+    # --- NOTES LIST ("what notes do I have?") --- the member's OWN notes table, never the memory packet
+    # (a contact's note such as an allergy is a fact about that person, not one of the member's notes).
+    if _NOTE_LIST_RE.match(t):
+        return Intent("note_list", {})
 
     # --- BROAD PEOPLE SEARCH (after notes, to avoid collision) ---
     m = re.match(r"^(?:find|look up) (.+)$", t)
@@ -1891,15 +1920,127 @@ def _extract_relative_reminder_slots(text: str) -> Optional[dict]:
     return {"title": title, "date": due.date().isoformat(), "time": due.strftime("%H:%M")}
 
 
-def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
+#: A past day said WITHOUT a year is next year's only when it is clearly gone (more than this many days ago: "the 3rd of March"
+#: said in December). A day gone only just now ("the 3rd of December" said on the 7th) is asked about, never guessed.
+_REMINDER_PAST_DAY_ASK_DAYS = 31
+
+
+def _reminder_day(phrase: str, today) -> tuple[str, str]:
+    """(ISO day, "") for a reminder's ordinal day phrase - "the 21st of December", "December the 21st", "21 dec 2027", or "the 21st"
+    alone (the next 21st on or after ``today``) - or ("", phrase) when it is a day already gone this year that may or may not
+    mean next year (the caller asks), or ("", "") when the words are not a real day (the 31st of June). Pure."""
+    import calendar as _calendar
+    from datetime import date as _date
+
+    p = re.sub(r"\s+", " ", str(phrase or "").strip().lower()).replace(",", "")
+    p = re.sub(r"^the\s+", "", p)
+    p = re.sub(r"^([a-z]+)\s+the\s+(?=\d)", r"\1 ", p)          # "december the 21st" -> "december 21st"
+    bare = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)", p)
+    if bare:
+        day = int(bare.group(1))
+        if not 1 <= day <= 31:
+            return "", ""
+        year, month = today.year, today.month
+        for _ in range(13):                                         # the next month that HAS that day (the 31st skips June)
+            if day <= _calendar.monthrange(year, month)[1] and _date(year, month, day) >= today:
+                return _date(year, month, day).isoformat(), ""
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+        return "", ""
+    iso = _parse_explicit_date(p, today)
+    try:
+        d = _date.fromisoformat(iso) if iso else None
+    except ValueError:
+        d = None
+    yearless = not re.search(r"\b\d{4}\b", p)
+    if d is None:
+        # A yearless 29th of February said in a year that has none: not "no real day". Read it in the nearest leap years.
+        if yearless and re.search(r"\b29(?:st|nd|rd|th)?\b", p) and re.search(r"\bfeb(?:ruary)?\b", p):
+            before = next((_date(y, 2, 29) for y in range(today.year, today.year - 5, -1) if _calendar.isleap(y) and _date(y, 2, 29) < today), None)
+            if before is not None and (today - before).days <= _REMINDER_PAST_DAY_ASK_DAYS:
+                return "", str(phrase).strip()                       # it has only just gone: asked about
+            ahead = next((_date(y, 2, 29) for y in range(today.year, today.year + 9) if _calendar.isleap(y) and _date(y, 2, 29) >= today), None)
+            return (ahead.isoformat(), "") if ahead else ("", "")
+        return "", ""
+    if not yearless:
+        return d.isoformat(), ""
+
+    def _same_day(year: int):
+        try:
+            return d.replace(year=year)
+        except ValueError:                                          # the 29th of February in a year that has none
+            return None
+
+    # The most recent time this day came round, in this year or the last. Gone by only a few days: it may mean that one or
+    # the next, so it is asked about, never set. That holds ACROSS a year's end too: "the 31st of December" said on the 2nd of
+    # January is two days gone, not a reminder for next December (review 2026-12-08).
+    last = d if d < today else _same_day(d.year - 1)
+    if last is not None and 0 < (today - last).days <= _REMINDER_PAST_DAY_ASK_DAYS:
+        return "", str(phrase).strip()
+    if d >= today:
+        return d.isoformat(), ""
+    nxt = next((c for c in (_same_day(d.year + k) for k in range(1, 9)) if c is not None), None)     # (a leap day skips to the next leap year)
+    return (nxt.isoformat(), "") if nxt else ("", str(phrase).strip())
+
+
+def _spoken_day_words(phrase: str) -> str:
+    """'the 3rd of december' -> '3rd of December' for a reply: the day as the member said it, month capitalised."""
+    months = {"january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+              "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+    words = re.sub(r"^(?:on\s+)?(?:the\s+)?", "", re.sub(r"\s+", " ", str(phrase or "").strip()), flags=re.IGNORECASE)
+    return " ".join(w.capitalize() if w.lower() in months else w for w in words.split(" "))
+
+
+#: The household clock time a spoken part of day means for a reminder (owner decision 2026-12-13). Local time, 24-hour HH:MM.
+PART_OF_DAY_TIMES = {"morning": "08:00", "afternoon": "15:00", "evening": "18:00", "night": "20:00"}
+_DAY_WORDS = "monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+# The ONLY shapes read here: "<title> [on] <weekday|today|tomorrow> <part of day>", "<title> tonight", "<title> this
+# <morning|afternoon|evening>". Everything else keeps the path it had (the NLU filler).
+_PART_OF_DAY_AFTER_DAY_RE = re.compile(
+    rf"^(?P<title>.+?)\s+(?:on\s+)?(?P<day>{_DAY_WORDS}|today|tomorrow)\s+(?P<pod>morning|afternoon|evening|night)$", re.IGNORECASE)
+_PART_OF_DAY_TODAY_RE = re.compile(
+    r"^(?P<title>.+?)\s+(?:tonight|this\s+(?P<pod>morning|afternoon|evening))$", re.IGNORECASE)
+# ... and only when the title before it says nothing about WHEN: no number at all ("21:00", "9 o'clock", "at 9pm"), no other
+# day or part of day, no day modifier ("next", "this", "last", "every", "the following"). Any of these means the sentence
+# says more about time than a closing part of day, and that is not this parser's to read.
+_TITLE_SAYS_WHEN_RE = re.compile(
+    rf"\d|\b(?:{_DAY_WORDS}|today|tomorrow|tonight|yesterday|morning|afternoon|evening|night|noon|midday|midnight|next|this|last|"
+    r"every|each|following|coming|o'?clock|am|pm|a\.m\.?|p\.m\.?|half|quarter|past|weeks?|months?|years?|days?|hours?|"
+    r"min(?:ute)?s?|weekend|weekday|fortnight|daily|weekly|monthly|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|hundred|"
+    r"couple|few)\b", re.IGNORECASE)
+
+
+def _split_part_of_day(body: str) -> tuple[str, str]:
+    """(words without the closing part of day, its HH:MM) - or (body, "") when the words are not exactly one of the shapes
+    above with a title that says nothing else about when."""
+    m = _PART_OF_DAY_AFTER_DAY_RE.match(body)
+    if m and not _TITLE_SAYS_WHEN_RE.search(m.group("title")):
+        day = m.group("day")
+        # "call mum Thursday night": with the part of day said, the bare weekday is plainly the day ("... on Thursday")
+        tail = f"on {day}" if day.lower() not in ("today", "tomorrow") else day
+        return f"{m.group('title')} {tail}", PART_OF_DAY_TIMES[m.group("pod").lower()]
+    m = _PART_OF_DAY_TODAY_RE.match(body)
+    if m and not _TITLE_SAYS_WHEN_RE.search(m.group("title")):
+        return m.group("title") + " today", PART_OF_DAY_TIMES[(m.group("pod") or "night").lower()]
+    return body, ""
+
+
+def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     """Fast slots for common reminder phrases, including bounded relative durations.
 
-    Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU.
+    Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU. A day named by its ordinal ("on the 21st
+    of December", "on December the 21st", "on the 21st") is read here and taken out of the title; a day of this year already
+    gone by only a few days comes back as ``date_unclear`` (the words said) and no ``date``, so the executor asks instead of
+    setting it. ``today`` is the one ``_parse_date`` has always defaulted to here (the box's date) unless a caller passes one.
     """
 
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return None
+    if today is None:
+        from datetime import date as _date
+
+        today = _date.today()
     relative_slots = _extract_relative_reminder_slots(raw)
     if relative_slots:
         return relative_slots
@@ -1919,6 +2060,10 @@ def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
             break
     if not body:
         return None
+    # A part of day closing the words ("on Thursday night", "tomorrow morning", "tonight", "this evening") is a time of day.
+    # It is read here, only when it trails a day word, and only when no clock time is said (a clock time stays with the
+    # parsers below). Anything else naming a part of day ("in the morning") still goes to the NLU filler, as before.
+    body, part_of_day_time = _split_part_of_day(body)
     if re.search(r"\bin\s+\d+\s+(?:min(?:ute)?s?|hours?|days?|weeks?)\b", body, flags=re.IGNORECASE):
         return None
     if re.search(
@@ -1970,7 +2115,8 @@ def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
     ):
         return None
     if re.search(
-        r"\bon\s+(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)?|(?:my|your|his|her|their)\s+birthday|new\s+year'?s?|christmas|easter|thanksgiving)$",
+        # (an ORDINAL day - "on the 15th" - is read by _pop_date below; a bare number "on 15" still goes to the NLU filler)
+        r"\bon\s+(?:the\s+)?(?:\d{1,2}|(?:my|your|his|her|their)\s+birthday|new\s+year'?s?|christmas|easter|thanksgiving)$",
         body,
         flags=re.IGNORECASE,
     ):
@@ -1998,34 +2144,53 @@ def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
             "january|february|march|april|may|june|july|august|september|october|november|december|"
             "jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec"
         )
+        # (pattern, by_ordinal): an ordinal-day phrase is read by _reminder_day (the next such day; a day just gone is asked about)
         date_patterns = [
-            rf"\s+on\s+(today|tomorrow|{day_names})$",
-            r"\s+(today|tomorrow)$",
-            rf"\s+on\s+((?:{month_names})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s+\d{{4}})?)$",
-            rf"\s+on\s+(\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month_names})(?:\s+\d{{4}})?)$",
-            r"\s+on\s+(\d{4}-\d{2}-\d{2})$",
-            r"\s+on\s+(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)$",
+            (rf"\s+on\s+(today|tomorrow|{day_names})$", False),
+            (r"\s+(today|tomorrow)$", False),
+            # ORDINAL days only (the suffix is REQUIRED): "December the 21st", "the 21st of December", "21st December 2027", "the 21st".
+            (rf"\s+on\s+((?:{month_names})\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)(?:,?\s+\d{{4}})?)$", True),
+            (rf"\s+on\s+((?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)\s+(?:of\s+)?(?:{month_names})(?:,?\s+\d{{4}})?)$", True),
+            (r"\s+on\s+((?:the\s+)?\d{1,2}(?:st|nd|rd|th))$", True),
+            # A PLAIN month date ("December 3", "3 December") keeps main's reading exactly: this year's date, and the executor
+            # refuses a past one. The two patterns below are main's own (review 2026-12-08: the new rule must not reach them).
+            (rf"\s+on\s+((?:{month_names})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s+\d{{4}})?)$", False),
+            (rf"\s+on\s+(\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month_names})(?:\s+\d{{4}})?)$", False),
+            (r"\s+on\s+(\d{4}-\d{2}-\d{2})$", False),
+            (r"\s+on\s+(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)$", False),
         ]
-        for pattern in date_patterns:
+        for pattern, by_ordinal in date_patterns:
             m = re.search(pattern, value, flags=re.IGNORECASE)
             if not m:
                 continue
-            parsed = _parse_date(m.group(1))
+            if by_ordinal:
+                parsed, unclear = _reminder_day(m.group(1), today)
+                if parsed or unclear:
+                    return value[:m.start()].strip(), parsed or ("?" + unclear)
+                raise ValueError("not a day")       # matched words that are no real day: never left in the title, never "today"
+            parsed = _parse_date(m.group(1), today=today)
             if parsed:
                 return value[:m.start()].strip(), parsed
         return value, ""
 
-    body, date = _pop_date(body)
-    body, time_value = _pop_time(body)
-    if not date:
+    try:
         body, date = _pop_date(body)
+        body, time_value = _pop_time(body)
+        if not date:
+            body, date = _pop_date(body)
+    except ValueError:
+        return None
 
     title = re.sub(r"\s+", " ", body).strip(" ,.-")
     title = re.sub(r"^(?:to|for|about)\s+", "", title, flags=re.IGNORECASE).strip()
     if not title:
         return None
+    time_value = time_value or part_of_day_time
 
-    slots = {"title": title, "date": date or _parse_date("today") or ""}
+    if date.startswith("?"):          # a day this year already gone by a few days: asked about, no date set (see _reminder_day)
+        slots = {"title": title, "date_unclear": date[1:]}
+    else:
+        slots = {"title": title, "date": date or _parse_date("today", today=today) or ""}
     if time_value:
         slots["time"] = time_value
     return slots
@@ -2357,7 +2522,7 @@ async def _match_pending_offer_reply(text: str, user_id: str) -> Optional["Inten
             return None
         offers = await surfaced_person_offers(user_id)
     except Exception as exc:
-        logger.debug("_match_pending_offer_reply: lookup failed: %s", exc)
+        logger.debug("_match_pending_offer_reply: lookup failed: %s", _exc_tag(exc))
         return None
     offers = [o for o in offers if o.get("id")]
     if not offers:
@@ -2545,8 +2710,7 @@ async def _detect_and_extract_intent(
                     kwargs["pi_result"] = pi_result
                 await maybe_record_pi_intent_shadow(text, **kwargs)
             except Exception as exc:
-                logger.debug("detect_and_extract_intent: Pi shadow evidence failed: %s", exc)
-
+                logger.debug("detect_and_extract_intent: Pi shadow evidence failed: %s", _exc_tag(exc))
         task = asyncio.create_task(_runner())
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
 
@@ -2576,7 +2740,7 @@ async def _detect_and_extract_intent(
                     pi_classified.intent,
                 )
         except Exception as exc:
-            logger.debug("detect_and_extract_intent: Pi/Gemma governor failed: %s", exc)
+            logger.debug("detect_and_extract_intent: Pi/Gemma governor failed: %s", _exc_tag(exc))
         return None, pi_classified
 
     # Off-panel contact-offer replies FIRST: a bare "yes"/"sure"/"no thanks"
@@ -2589,7 +2753,7 @@ async def _detect_and_extract_intent(
         if _same is not None:
             return _same
     except Exception as _same_exc:  # never let the same-person path break routing
-        logger.debug("detect_and_extract_intent: same-person match failed: %s", _same_exc)
+        logger.debug("detect_and_extract_intent: same-person match failed: %s", _exc_tag(_same_exc))
     try:
         # a bare yes / no to "Did you also mean <spelling>?" (forget-alias sweep): bound only to the question just asked aloud
         import memory_forget_alias as _mfa
@@ -2598,7 +2762,7 @@ async def _detect_and_extract_intent(
             return Intent("pending_offer_accept" if _alias_reply[1] else "pending_offer_dismiss",
                           {"suggestion_id": _alias_reply[0], "forget_alias": True})
     except Exception as _alias_exc:  # never let the alias path break routing
-        logger.debug("detect_and_extract_intent: forget-alias reply match failed: %s", _alias_exc)
+        logger.debug("detect_and_extract_intent: forget-alias reply match failed: %s", _exc_tag(_alias_exc))
     try:
         # a bare yes / no to the anticipation offer Zoe just made ("By the way - want a reminder to leave by 7:10?"); off = None, no I/O
         import anticipation as _anticipation
@@ -2611,7 +2775,7 @@ async def _detect_and_extract_intent(
     try:
         _offer_reply = await _match_pending_offer_reply(text, user_id)
     except Exception as _offer_exc:  # never let the offer path break routing
-        logger.debug("detect_and_extract_intent: offer-reply match failed: %s", _offer_exc)
+        logger.debug("detect_and_extract_intent: offer-reply match failed: %s", _exc_tag(_offer_exc))
         _offer_reply = None
     if _offer_reply is not None:
         return _offer_reply
@@ -2619,7 +2783,7 @@ async def _detect_and_extract_intent(
     try:
         _rewritten = await reminder_offer_reply_text(text, user_id, session_id=session_id)
     except Exception as _rem_exc:  # never let the offer path break routing
-        logger.debug("detect_and_extract_intent: reminder-offer binding failed: %s", _rem_exc)
+        logger.debug("detect_and_extract_intent: reminder-offer binding failed: %s", _exc_tag(_rem_exc))
         _rewritten = None
     if _rewritten:
         logger.info("offer_followup: reply %s answers a pending reminder offer", _utt_tag(text or ""))
@@ -2714,7 +2878,7 @@ async def _detect_and_extract_intent(
             logger.warning(
                 "detect_and_extract_intent: nlu_extractor failed intent=%s err=%s",
                 intent.name,
-                _exc,
+                _exc_tag(_exc),
             )
         # Extraction failed — let Pi/Gemma classify the ambiguous utterance once before Zoe Agent fallback.
         extraction_failed_latency_ms = (time.perf_counter() - started) * 1000
@@ -2759,7 +2923,7 @@ def _extract_simple_calendar_slots(text: str) -> Optional[dict]:
             slots["date"] = ((rng[1] if rng else _sky._today()) + _td(days=day_offset)).isoformat()
         return slots
     except Exception as exc:  # noqa: BLE001 - the NLU path still follows
-        logger.debug("simple calendar slots unavailable: %s", exc)
+        logger.debug("simple calendar slots unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -2952,6 +3116,15 @@ _JUST_SET_PER_MEMBER = 8               # conversations one member can have a jus
 _JUST_SET_KEY = os.urandom(32)
 
 
+def _exc_tag(exc: BaseException) -> str:
+    """What a log may say about a failure: the exception's CLASS, plus the driver's short error code when it has one (a
+    Postgres SQLSTATE, an errno). Never ``str(exc)``: a database or HTTP error can quote its parameters back, and those are
+    the member's words (a reminder's title, a note's text, a list item)."""
+    code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None) or getattr(exc, "errno", None)
+    name = type(exc).__name__
+    return f"{name}[{code}]" if isinstance(code, (str, int)) and str(code) and len(str(code)) <= 12 else name
+
+
 def _asked_digest(title: str, conversation: str = "") -> str:
     """What a note is filed under: a keyed digest of the conversation the create happened in, or (no conversation named) of
     the title as that create was asked (trimmed, case-folded). The two kinds can never collide (a different prefix is hashed)."""
@@ -3028,10 +3201,15 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     title = str(slots.get("title") or "").strip()
     if not title:
         return None
+    if slots.get("date_unclear"):
+        # "the 3rd of December" said on the 7th: it has just gone, and the next one is a guess. Ask; write nothing. No "this year"
+        # / "next year" in the words: on the 2nd of January the 31st of December went LAST year and the coming one is THIS year.
+        return (f"The {_spoken_day_words(slots['date_unclear'])} has just passed, so I haven't set that reminder. "
+                "Did you mean the next one? Say it again with the year and I'll set it.")
     try:
         from reminder_service import ReminderRefused, create_reminder_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
-        logger.warning("reminder_create direct execution unavailable: %s", exc)
+        logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
         return None
     try:
         from database import get_db_ctx
@@ -3049,6 +3227,8 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 due_time=slots.get("time") or None,
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
+                # a retrying brain tool call sends one; a voice/chat turn gets its turn's (reminder_turn_id; None = flag off or no turn identity)
+                request_id=slots.get("request_id") or _turn_request_id(),
             )
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
@@ -3065,7 +3245,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
             return exc.spoken
         raise
     except Exception as exc:
-        logger.warning("reminder_create direct execution unavailable: %s", exc)
+        logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3110,6 +3290,140 @@ async def _execute_reminder_cancel_direct(intent: Intent, user_id: str, *, stamp
         return SPOKEN["cancel_failed"]
 
 
+# Words that say nothing about WHICH reminder ("my reminder to call the plumber" is found by "call", "plumber").
+_REMINDER_QUERY_FILLER = frozenset({
+    "a", "an", "the", "my", "to", "about", "for", "of", "on", "at", "in", "me", "i", "and", "that", "this", "it", "reminder",
+    "please", "says", "called",
+})
+
+
+def _reminder_words(text: str) -> set[str]:
+    """The words of a reminder title or a cancel request, case-folded, filler dropped, a plural 's' folded ("bins" = "bin")."""
+    out = set()
+    for w in re.findall(r"[a-z0-9']+", str(text or "").casefold()):
+        w = w.strip("'")
+        if not w or w in _REMINDER_QUERY_FILLER:
+            continue
+        out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+# Word pairs that turn one reminder into its opposite. Some are filler ("on", "in"), so the word match alone cannot see them.
+_REMINDER_OPPOSITES = (
+    ("on", "off"), ("in", "out"), ("up", "down"), ("before", "after"), ("with", "without"), ("open", "close"),
+    ("start", "stop"), ("morning", "evening"), ("am", "pm"), ("buy", "sell"), ("pick", "drop"), ("inside", "outside"),
+)
+
+
+def _reminder_marks(text: str) -> set[str]:
+    """The one-letter and number words of a title or a request ("vitamin B", "bin 2"): they tell two near-twins apart, and the
+    filler list would drop some of them ("a", "i")."""
+    return {w for w in re.findall(r"[a-z0-9]+", str(text or "").casefold()) if len(w) == 1 or w.isdigit()}
+
+
+def _reminder_marks_differ(query: str, title: str) -> bool:
+    """True when the request names one mark and the title carries a DIFFERENT one: "take vitamin A" is not the "Take vitamin B"
+    reminder (review 2026-12-08: "a" is filler, so the words alone matched and the wrong reminder was deleted). A mark on one
+    side only is no conflict ("take a nap" still finds "Take nap"; "the one I set about vitamin B" still finds "Take vitamin B")."""
+    q, t = _reminder_marks(query), _reminder_marks(title)
+    if (q - t) and (t - q):
+        return True
+    # ... and the same for a word and its opposite: "turn on the heater" is not the "Turn off the heater" reminder ("on" is
+    # filler, so {turn, heater} matched the opposite action; review 2026-12-08). Only when each side has one of the pair and
+    # not the other's.
+    qw = set(re.findall(r"[a-z0-9]+", str(query or "").casefold()))
+    tw = set(re.findall(r"[a-z0-9]+", str(title or "").casefold()))
+    for a, b in _REMINDER_OPPOSITES:
+        for x, y in ((a, b), (b, a)):
+            if x in qw and y in tw and x not in tw and y not in qw:
+                return True
+    return False
+
+
+def _named_reminder_matches(query: str, rows: list[dict]) -> list[dict]:
+    """The rows whose title holds EVERY meaningful word of ``query``; one whose whole title IS the query wins alone. Pure."""
+    want = _reminder_words(query)
+    if not want:
+        return []
+    hits = [r for r in rows if want <= _reminder_words(r.get("title") or "") and not _reminder_marks_differ(query, r.get("title") or "")]
+    exact = [r for r in hits if _reminder_words(r.get("title") or "") == want]
+    return exact if len(exact) == 1 else hits
+
+
+def _reminder_when_words(row: dict) -> str:
+    """'on Mon 21 Dec at 09:00' / 'on Mon 21 Dec' / 'at 09:00' / '' for a reminder row, to tell two of the same name apart."""
+    from datetime import date as _date
+
+    parts = []
+    try:
+        if row.get("due_date"):
+            parts.append("on " + _date.fromisoformat(str(row["due_date"])[:10]).strftime("%a %-d %b"))
+    except ValueError:
+        pass
+    if row.get("due_time"):
+        parts.append("at " + str(row["due_time"])[:5])
+    return " ".join(parts)
+
+
+async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> str:
+    """"cancel my reminder to call the plumber": one of the member's OWN reminders (``user_id`` = theirs, not deleted, still
+    active) whose title holds every meaningful word asked, cancelled through the reminders door
+    (``reminder_service.delete_reminder_record``, ``own_only``: the kernel is asked when ``ZOE_OS_REMINDERS=kernel``). More than
+    one match: a question naming them, nothing cancelled. None: "I couldn't find one about <thing>", nothing cancelled. Always
+    answers; never falls through to the brain (it has no way to cancel either)."""
+    from reminder_service import SPOKEN, ReminderRefused, delete_reminder_record
+
+    query = str((intent.slots or {}).get("query") or "").strip()
+    # This conversation has moved on to the reminder NAMED here, whatever happens next (cancelled, none found, several found,
+    # refused): its "the one I just set" note is stale, and left in place a following "cancel that" would delete the reminder
+    # made earlier (review 2026-12-08). Dropped at the START, so every outcome is covered. Only THIS conversation's note goes: a
+    # reminder set in another conversation is still "that" there. A caller that names no conversation changes NOTHING (main's
+    # behaviour): its notes are title-keyed and cannot be told apart, and a stale "that" there is the lesser harm against
+    # breaking "cancel that" in every other conversation.
+    conversation = str(getattr(intent, "conversation", "") or "")
+    if conversation:
+        _forget_reminder_just_set(user_id, "", conversation)
+    if not _reminder_words(query):
+        return "Which reminder should I cancel? Tell me what it's about."
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            user = await _load_direct_execution_user(db, user_id)
+            if not user:
+                return SPOKEN["cancel_failed"]
+            # Every one of the member's reminders the service counts as active: no row cap (a cap could hide a second match and
+            # skip the "which one?" question), and no acknowledged one-off (done: the service no longer schedules it).
+            cursor = await db.execute(
+                "SELECT id, title, due_date, due_time FROM reminders"
+                " WHERE user_id = ? AND is_active = 1 AND deleted = 0"
+                " AND (COALESCE(acknowledged, 0) = 0 OR COALESCE(recurring_pattern, '') <> '')"
+                " ORDER BY due_date, due_time",
+                (user_id,),
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+            hits = _named_reminder_matches(query, rows)
+            if not hits:
+                return f"I couldn't find a reminder about {query}, so nothing has changed."
+            if len(hits) > 1:
+                shown = hits[:4]
+                listed = "; ".join(
+                    " ".join(p for p in (f"\"{str(r.get('title') or '').strip()}\"", _reminder_when_words(r)) if p) for r in shown)
+                more = f" and {len(hits) - len(shown)} more" if len(hits) > len(shown) else ""
+                return (f"You've got {len(hits)} reminders about {query}: {listed}{more}. Which one should I cancel? "
+                        "Tell me a bit more of what it says. Nothing's cancelled yet.")
+            row = hits[0]
+            await delete_reminder_record(db, user, str(row["id"]), own_only=True, stamps_at=stamps_at)
+        return SPOKEN["cancelled"].format(title=str(row.get("title") or "").strip())
+    except ReminderRefused as exc:   # the Zoe OS kernel said no: final, nothing was cancelled
+        return exc.line()
+    except HTTPException as exc:
+        return SPOKEN["cancel_not_found"] if exc.status_code == 404 else SPOKEN["cancel_failed"]
+    except Exception as exc:  # noqa: BLE001 - the store failing: say nothing changed
+        logger.warning("reminder_cancel named execution failed: %s", type(exc).__name__)
+        return SPOKEN["cancel_failed"]
+
+
 async def _execute_reminder_list_direct(intent: Intent, user_id: str) -> Optional[str]:
     """Read reminders straight from the reminders table (mirrors mcp_server's
     reminder_list query, scoped to the acting user), and an empty list formats as 'No reminders set.'
@@ -3127,7 +3441,7 @@ async def _execute_reminder_list_direct(intent: Intent, user_id: str) -> Optiona
             rows = [dict(r) for r in await cursor.fetchall()]
         return _format_response(intent, json.dumps({"reminders": rows}, default=str))
     except Exception as exc:
-        logger.warning("reminder_list direct execution unavailable: %s", exc)
+        logger.warning("reminder_list direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3214,7 +3528,7 @@ async def _execute_list_show_direct(intent: Intent, user_id: str) -> Optional[st
 
         return _format_response(intent, json.dumps({"lists": list(lists_map.values())}))
     except Exception as exc:
-        logger.warning("list_show direct execution unavailable: %s", exc)
+        logger.warning("list_show direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3227,9 +3541,7 @@ async def _notify_lists_ui(event_type: str, data: dict) -> None:
 
         await _notify_ui("lists", event_type, data)
     except Exception as exc:  # noqa: BLE001 — UI push is advisory only
-        logger.debug("lists UI notify skipped: %s", exc)
-
-
+        logger.debug("lists UI notify skipped: %s", _exc_tag(exc))
 async def _named_list(db, user_id: str, name: str, *, own_only: bool = False) -> Optional[tuple[str, str, str]]:
     """``(list_id, list_type, list_name)`` of the list the user NAMED - their own first, then a household one with exactly that
     name (``list_service.find_named_list_id``; a guest sees household lists only). ``own_only``: the member's own list or
@@ -3324,7 +3636,9 @@ async def _execute_list_add_direct(intent: Intent, user_id: str, *, stamps_at: O
         for one in outcome["outcomes"]:
             if one["deduped"]:       # already there, or a 10 s replay of the same turn: nothing was inserted, nothing to report
                 if not one.get("already"):
-                    logger.info("list add: duplicate %r within 10s on list %s — replay skipped", one["_text"], list_id)
+                    # (never the item's text: it is the member's words. Its length is enough to tell replays apart in a log.)
+                    logger.info("list add: duplicate item (%d chars) within 10s on list %s — replay skipped",
+                                len(str(one.get("_text") or "")), list_id)
                 continue
             logger.info("list_item_audit op=add actor=%s list=%s item=%s", actor, one["list_id"], one["item_id"])
             await _notify_lists_ui(
@@ -3346,7 +3660,7 @@ async def _execute_list_add_direct(intent: Intent, user_id: str, *, stamps_at: O
     except ListRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_LISTS=kernel): final, nothing was written, said plainly
         return refusal_line(exc.reason)
     except Exception as exc:
-        logger.warning("list_add direct execution unavailable: %s", exc)
+        logger.warning("list_add direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3391,18 +3705,46 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
             cursor = await db.execute(
                 "SELECT li.id, li.list_id FROM list_items li JOIN lists l ON li.list_id = l.id"
                 " WHERE " + who_sql + " AND " + scope_sql + " AND LOWER(li.text)=LOWER(?)"
-                " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
+                # an OPEN row before a ticked one of the same name: the item just offered ("oat milk") is the one that comes off
+                " AND li.deleted=0 AND l.deleted=0 ORDER BY COALESCE(li.completed, 0) ASC, l.created_at ASC, li.id ASC LIMIT 1",
                 (user_id, scope_arg, item),
             )
             row = await cursor.fetchone()
             if not row:
+                # No exact match: ONE read of the items that could be meant, then Python decides. The SQL keeps to the words as
+                # spoken OR their item_key stem ("apples" -> "apple"), case-blind, so "apple", "Apples" and "apples juice" all
+                # come back and unrelated items do not; no LIMIT (a cut could hide the one meant).
+                from list_service import find_matching_item as _same_item, item_key as _item_key
+
+                want = item.strip().lower()
+                stem = _item_key(item) or want
                 cursor = await db.execute(
-                    "SELECT li.id, li.list_id FROM list_items li JOIN lists l ON li.list_id = l.id"
-                    " WHERE " + who_sql + " AND " + scope_sql + " AND li.text LIKE ? ESCAPE '\\'"
-                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC LIMIT 1",
-                    (user_id, scope_arg, f"%{_escape_like_pattern(item)}%"),
+                    "SELECT li.id, li.list_id, li.text, li.completed FROM list_items li JOIN lists l ON li.list_id = l.id"
+                    " WHERE " + who_sql + " AND " + scope_sql
+                    + " AND (LOWER(li.text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(li.text) LIKE LOWER(?) ESCAPE '\\')"
+                    " AND li.deleted=0 AND l.deleted=0 ORDER BY l.created_at ASC, li.id ASC",
+                    (user_id, scope_arg, f"%{_escape_like_pattern(item)}%", f"%{_escape_like_pattern(stem)}%"),
                 )
-                row = await cursor.fetchone()
+                rows = [dict(r) for r in await cursor.fetchall()]
+
+                def _holds(r) -> bool:      # the item's text contains the words AS SPOKEN (case-blind), as main's fallback did
+                    return want in str(r.get("text") or "").lower()
+
+                open_rows = [r for r in rows if not r.get("completed") and str(r.get("text") or "").strip()]
+                # 1. An open item that IS the words by item_key ("apples": apple; "apple": Apples) is the one meant, no question.
+                #    item_key is used for THIS only: whole-item equality, never "contains".
+                row = _same_item(open_rows, item)
+                if row is None:
+                    # 2. Otherwise the open items that CONTAIN the spoken words: one is taken; several DIFFERENT ones (by
+                    #    item_key) -> tick nothing, ask which ("remove oat milk" then matches exactly).
+                    held = [r for r in open_rows if _holds(r)]
+                    names: dict = {}
+                    for r in held:
+                        names.setdefault(_item_key(r["text"]), str(r["text"]).strip())
+                    if len(names) > 1:
+                        shown = list(names.values())[:4]
+                        return f"Which one: {', '.join(shown[:-1])} or {shown[-1]}?"
+                    row = (held or [r for r in rows if r.get("completed") and _holds(r)] or [None])[0]      # 3. else a ticked one, as main
             if not row:
                 # Same ITEM spelled differently (plural / case / STT punctuation): list_service.item_key decides.
                 from list_service import find_matching_item
@@ -3439,7 +3781,7 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
     except ListRefused as exc:
         return refusal_line(exc.reason)
     except Exception as exc:
-        logger.warning("list_remove direct execution unavailable: %s", exc)
+        logger.warning("list_remove direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3481,7 +3823,7 @@ async def _execute_list_rename_direct(intent: Intent, user_id: str) -> Optional[
     except ListRefused as exc:
         return refusal_line(exc.reason)
     except Exception as exc:
-        logger.warning("list_rename direct execution unavailable: %s", exc)
+        logger.warning("list_rename direct execution unavailable: %s", type(exc).__name__)  # class only: the error can carry the item's words
         return None
 
 
@@ -3544,7 +3886,7 @@ async def _execute_calendar_show_direct(intent: Intent, user_id: str) -> Optiona
             rows = [{"title": o["title"], "start_date": o["date"], "start_time": o["start_time"], "all_day": o["all_day"]}
                     for o in await events_in_window(db, user_id, start, end)]
     except Exception as exc:
-        logger.warning("calendar_show direct execution unavailable: %s", exc)
+        logger.warning("calendar_show direct execution unavailable: %s", _exc_tag(exc))
         return None
 
     if not rows:
@@ -3585,9 +3927,7 @@ async def _notify_ui_channel(channel: str, event_type: str, data: dict) -> None:
 
         await _notify_ui(channel, event_type, data)
     except Exception as exc:  # noqa: BLE001 — UI push is advisory only
-        logger.debug("%s UI notify skipped: %s", channel, exc)
-
-
+        logger.debug("%s UI notify skipped: %s", channel, _exc_tag(exc))
 def _zoe_now():
     """The household wall clock (ZOE_TIMEZONE) — one seam tests can freeze."""
     from datetime import datetime
@@ -3618,14 +3958,20 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     failure (so ok:false still means real failure)."""
     slots = intent.slots or {}
     title = str(slots.get("title") or "").strip()
-    if not title:
-        return None
+    try:
+        from calendar_service import BareTitle, is_bare_title
+        if is_bare_title(title):      # a day alone is never an event: nothing is written, she asks what to call it
+            return BareTitle().line()
+    except Exception as exc:      # noqa: BLE001 - the door cannot load: the next block answers as main did
+        logger.debug("calendar title check unavailable: %s", _exc_tag(exc))
+        if not title:
+            return None
     raw_date = slots.get("date")
     now = _zoe_now()
     if raw_date:
         # household clock, not the server's date (same anchor as reminders)
         start_date = _parse_date(str(raw_date), today=now.date()) or None
-        logger.info("CALENDAR_CREATE date_raw=%r resolved=%s", str(raw_date)[:40], start_date)
+        logger.info("CALENDAR_CREATE date_raw=%s resolved=%s", _utt_tag(str(raw_date or "")), start_date)     # a tag, not the words
         if not start_date:
             # A date WAS given but couldn't be parsed — fail rather than silently
             # dropping it onto today, which would land the event on a day the user
@@ -3642,7 +3988,7 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     try:
         from calendar_service import EventRefused, conversational_visibility, create_event_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
-        logger.warning("calendar_create direct execution unavailable: %s", exc)
+        logger.warning("calendar_create direct execution unavailable: %s", _exc_tag(exc))
         return None
     try:
         from database import get_db_ctx
@@ -3677,7 +4023,7 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     except EventRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_CALENDAR=kernel): final, nothing was written, said plainly
         return exc.line()
     except Exception as exc:
-        logger.warning("calendar_create direct execution unavailable: %s", exc)
+        logger.warning("calendar_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3721,7 +4067,7 @@ async def _execute_note_create_direct(intent: Intent, user_id: str, *, stamps_at
                     "created",
                 )
             except Exception as mem_exc:  # noqa: BLE001 — memory mirror is advisory
-                logger.debug("note_create memory mirror skipped: %s", mem_exc)
+                logger.debug("note_create memory mirror skipped: %s", _exc_tag(mem_exc))
         import write_receipts
 
         write_receipts.record(user_id, "note", note_id, "note_create_direct")
@@ -3732,7 +4078,7 @@ async def _execute_note_create_direct(intent: Intent, user_id: str, *, stamps_at
     except (note_service.NoteRefused if note_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_NOTES=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
-        logger.warning("note_create direct execution unavailable: %s", exc)
+        logger.warning("note_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3780,7 +4126,7 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str, *, stamps
                     "created",
                 )
             except Exception as mem_exc:  # noqa: BLE001 — memory mirror is advisory
-                logger.debug("journal_create memory mirror skipped: %s", mem_exc)
+                logger.debug("journal_create memory mirror skipped: %s", _exc_tag(mem_exc))
         await _notify_ui_channel(
             "journal", "entry_created", {"id": entry_id, "title": title, "mood": mood},
         )
@@ -3788,7 +4134,7 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str, *, stamps
     except (journal_service.JournalRefused if journal_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_JOURNAL=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
-        logger.warning("journal_create direct execution unavailable: %s", exc)
+        logger.warning("journal_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3876,7 +4222,7 @@ async def _execute_people_create_direct(intent: Intent, user_id: str, *, stamps_
                     "created",
                 )
             except Exception as mem_exc:  # noqa: BLE001 — memory mirror is advisory
-                logger.debug("people_create memory mirror skipped: %s", mem_exc)
+                logger.debug("people_create memory mirror skipped: %s", _exc_tag(mem_exc))
         await _notify_ui_channel(
             "all", "people:created",
             {"id": person_id, "name": name, "relationship": relationship},
@@ -3888,7 +4234,7 @@ async def _execute_people_create_direct(intent: Intent, user_id: str, *, stamps_
     except people_service.ContactRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
-        logger.warning("people_create direct execution unavailable: %s", exc)
+        logger.warning("people_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4086,6 +4432,38 @@ async def _execute_same_person_reply(intent: Intent, user_id: str, *, stamps_at:
 
 
 
+_NOTE_LIST_RE = re.compile(
+    r"^(?:(?:hey |ok |okay )?zoe[, ]+)?(?:"
+    r"what(?:'s| is| are)?(?: all)?(?: of)?(?: the)? (?:notes|sticky notes) (?:do )?(?:i|we) have(?: (?:saved|stored|written|on file))?"
+    r"|what(?:'s| is| are) in my notes"
+    r"|(?:show|list|read|tell|give)(?: me)?(?: all)?(?: of)? (?:my|the) (?:sticky )?notes(?: (?:back|out))?(?: to me)?"
+    r"|(?:show|list|read) (?:me )?(?:all )?(?:the )?notes (?:i|we) (?:have|made|saved|wrote|wrote down)"
+    r"|do i have any notes"
+    r"|(?:list|show|read) (?:out )?(?:all )?(?:my )?notes"
+    r")(?: please)?[?.! ]*$"
+)
+
+
+async def _execute_note_list_direct(intent: Intent, user_id: str) -> Optional[str]:
+    """List the member's own notes (``notes.user_id`` = the author, not deleted: the same rows note_search can see).
+    Reading is never gated by the kernel notes door. Empty is a valid answer: "You don't have any notes." Returns None
+    only on a genuine failure (the brain then answers, but never from a contact's notes: see zoe_memory_compose)."""
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            cursor = await db.execute(
+                "SELECT id, title, content, category, created_at FROM notes"
+                " WHERE user_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 10",
+                (user_id,),
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+        return _format_response(intent, json.dumps({"notes": rows}, default=str))
+    except Exception as exc:
+        logger.warning("note_list direct execution unavailable: %s", type(exc).__name__)  # class only: a DB error can carry query text and note content
+        return None
+
+
 async def _execute_note_search_direct(intent: Intent, user_id: str) -> Optional[str]:
     """Search the user's notes straight from the DB (mirrors mcp_server's
     note_search query) so 'search my notes for X' surfaces the user's OWN notes.
@@ -4111,7 +4489,7 @@ async def _execute_note_search_direct(intent: Intent, user_id: str) -> Optional[
             rows = [dict(r) for r in await cursor.fetchall()]
         return _format_response(intent, json.dumps({"notes": rows}, default=str))
     except Exception as exc:
-        logger.warning("note_search direct execution unavailable: %s", exc)
+        logger.warning("note_search direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4187,7 +4565,7 @@ async def _execute_people_search_direct(intent: Intent, user_id: str) -> Optiona
         return _format_response(
             Intent("people_search", {"query": word or query}), json.dumps({"people": rows}, default=str))
     except Exception as exc:
-        logger.warning("people_search direct execution unavailable: %s", exc)
+        logger.warning("people_search direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4241,7 +4619,7 @@ _GUEST_GATED_INTENTS = (
     "people_", "person_",
     "reminder_create", "reminder_list", "reminder_cancel",
     "memory_",   # remember/store/forget/count — all personal memory
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_",   # create + streak/prompt reads — a guest's journal doesn't exist
     "transaction_create", "transaction_summary",
 )
@@ -4521,6 +4899,14 @@ def _note_forget_session(user_id: str) -> None:
         pass
 
 
+def _turn_request_id():
+    try:
+        from reminder_turn_id import turn_request_id
+        return turn_request_id()
+    except Exception:  # noqa: BLE001 - the id is a safety net; without it a create is main's
+        return None
+
+
 async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Optional[memory_actor.Acting]" = None,
                          stamps_at: Optional[dict] = None) -> Optional[str]:
     # ^ shared write funnel: fail-open to least-privilege guest, not admin, when a
@@ -4590,7 +4976,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 in_turn=True,
             )
         except (ImportError, RuntimeError, TypeError, ValueError) as _e:
-            logger.warning("good_evening composer failed: %s", _e)
+            logger.warning("good_evening composer failed: %s", _exc_tag(_e))
             return fallback
 
     if intent.name == "daily_briefing":
@@ -4691,7 +5077,8 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         # "forget what I told you about my mum's heart": rows holding the whole topic, never a fuzzy sweep (forget_topic)
         import forget_topic
         _note_forget_session(user_id)
-        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting)
+        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
+                                          note=bool(intent.slots.get("note")), many=bool(intent.slots.get("many")))
 
     if intent.name == "memory_forget_entity" and intent.slots.get("undo"):
         # "keep the contact": put back the contact(s) + edges the last forget cascade removed.
@@ -4729,7 +5116,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         try:
             from memory_service import get_memory_service, is_guest_memory_user
         except Exception as exc:
-            logger.info("memory_forget_entity: service unavailable: %s", exc)
+            logger.info("memory_forget_entity: service unavailable: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so nothing was changed."
         if is_guest_memory_user(user_id):
             # Fail closed: guests have no memory store and must not be able to
@@ -4853,7 +5240,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                         break
                     offset += len(page)
         except Exception as exc:
-            logger.info("memory_forget_entity: lookup failed: %s", exc)
+            logger.info("memory_forget_entity: lookup failed: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so nothing was changed."
         # Strict name anchoring: the row's text must contain the entity name as
         # a whole word/phrase (case-insensitive). No stemming, no similarity.
@@ -4961,7 +5348,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             except Exception as exc:
                 plan.failed()
                 logger.warning("memory_forget_entity: archive failed id=%s: %s",
-                               r.id, exc)
+                               r.id, _exc_tag(exc))
         try:
             await _erase_named(archived_ids)
         except Exception:  # noqa: BLE001 - only an unconfirmed shadow erase stops the cascade
@@ -5122,7 +5509,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_MEMORY=kernel): nothing was stored; say why
             return exc.line()
         except Exception as exc:
-            logger.warning("memory_store ingest failed: %s", exc)
+            logger.warning("memory_store ingest failed: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so I haven't saved that."
         if ref is None:
             # ingest silently drops on PII reject / dedup / opt-out. Don't claim
@@ -5178,7 +5565,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 lines.append(f"- **{title}** — `{row['status']}` ({when})")
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("agent_tasks_status: %s", exc)
+            logger.warning("agent_tasks_status: %s", _exc_tag(exc))
             return "I couldn't load agent activity right now. Check the sidebar or try again."
 
     if intent.name == "board_status":
@@ -5233,7 +5620,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 )
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("board_status: %s", exc)
+            logger.warning("board_status: %s", _exc_tag(exc))
             return "I couldn't check the task board right now. Try again in a moment."
 
     # ── Engineering Workflow ──────────────────────────────────────────────────
@@ -5282,7 +5669,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "Zoe will dispatch one bounded Hermes phase at a time and keep the ticket status in sync."
             )
         except Exception as exc:
-            logger.warning("engineering_task_create: %s", exc)
+            logger.warning("engineering_task_create: %s", _exc_tag(exc))
             return "I couldn't add that engineering task to the board right now."
 
     if intent.name == "engineering_task_status":
@@ -5313,7 +5700,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 lines.append(f"- `{ident}` — {phase} — {(issue.get('title') or '')[:80]}{pr}")
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("engineering_task_status: %s", exc)
+            logger.warning("engineering_task_status: %s", _exc_tag(exc))
             return "I couldn't check Hermes engineering status right now."
 
     if intent.name == "engineering_dispatch_pause":
@@ -5323,7 +5710,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             pause_dispatch(f"paused from chat by {user_id}")
             return "Engineering dispatch is paused. Active work can finish, but no new ticket will start."
         except Exception as exc:
-            logger.warning("engineering_dispatch_pause: %s", exc)
+            logger.warning("engineering_dispatch_pause: %s", _exc_tag(exc))
             return "I couldn't pause engineering dispatch right now."
 
     if intent.name == "engineering_dispatch_resume":
@@ -5337,7 +5724,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 else "Engineering dispatch was already running."
             )
         except Exception as exc:
-            logger.warning("engineering_dispatch_resume: %s", exc)
+            logger.warning("engineering_dispatch_resume: %s", _exc_tag(exc))
             return "I couldn't resume engineering dispatch right now."
 
     if intent.name == "engineering_ticket_move_todo":
@@ -5352,7 +5739,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "the one-ticket engineering lane."
             )
         except Exception as exc:
-            logger.warning("engineering_ticket_move_todo: %s", exc)
+            logger.warning("engineering_ticket_move_todo: %s", _exc_tag(exc))
             return "I couldn't update that Multica ticket right now."
 
     if intent.name == "engineering_ticket_split":
@@ -5370,7 +5757,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "until its children are complete."
             )
         except Exception as exc:
-            logger.warning("engineering_ticket_split: %s", exc)
+            logger.warning("engineering_ticket_split: %s", _exc_tag(exc))
             return "I couldn't split that Multica ticket right now."
 
     if intent.name == "engineering_ticket_list":
@@ -5389,7 +5776,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 )
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("engineering_ticket_list: %s", exc)
+            logger.warning("engineering_ticket_list: %s", _exc_tag(exc))
             return f"I couldn't list Multica tickets in `{status}` right now."
 
     # ── Evolution Proposals Review ─────────────────────────────────────────────
@@ -5427,7 +5814,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
 
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("evolution_proposals_review: %s", exc)
+            logger.warning("evolution_proposals_review: %s", _exc_tag(exc))
             return ("I couldn't load the evolution proposals right now. "
                     "They're stored at `/api/agent/evolution/proposals` if you want to check directly.")
 
@@ -5471,7 +5858,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                     lines.append(f"- {item.get('title','?')[:70]}")
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("board_heal: %s", exc)
+            logger.warning("board_heal: %s", _exc_tag(exc))
             return "I couldn't read the board right now. Try again in a moment."
 
     # ── User issue / complaint report ─────────────────────────────────────────
@@ -5509,7 +5896,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                     await client.attach_label(str(issue["id"]), "user-feedback")
                     return _random.choice(_acks)
         except Exception as _exc:
-            logger.warning("user_issue_report: Multica capture failed: %s", _exc)
+            logger.warning("user_issue_report: Multica capture failed: %s", _exc_tag(_exc))
         try:
             from evolution_notice import record_user_issue  # type: ignore[import]
             await record_user_issue(
@@ -5517,7 +5904,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 user_id=user_id,
             )
         except Exception as _exc:
-            logger.warning("user_issue_report: record failed: %s", _exc)
+            logger.warning("user_issue_report: record failed: %s", _exc_tag(_exc))
         return _random.choice(_acks)
 
     if intent.name == "portrait_reveal":
@@ -5527,7 +5914,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 from user_portrait import load_portrait  # type: ignore[import]
                 portrait = await load_portrait(user_id)
             except Exception as exc:
-                logger.debug("portrait_reveal: load failed: %s", exc)
+                logger.debug("portrait_reveal: load failed: %s", _exc_tag(exc))
         if portrait:
             return f"Here's how I understand you:\n\n{portrait}"
         # No portrait asked for or built yet: answer with the FACTS (the same summary as the bare "what do you know about me"),
@@ -5536,7 +5923,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             import provenance_answers as _pa  # type: ignore[import]
             facts = await _pa.handle("what do you know about me", user_id, allow_writes=False)
         except Exception as exc:
-            logger.debug("portrait_reveal: facts summary failed: %s", exc)
+            logger.debug("portrait_reveal: facts summary failed: %s", _exc_tag(exc))
             facts = None
         return facts or (
             "I don't have a deep portrait of you yet; that takes a few weeks of conversations. "
@@ -5565,7 +5952,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             else:
                 return "I tried to update my understanding but hit an issue. I'll try again tonight."
         except Exception as exc:
-            logger.warning("portrait_refresh: failed: %s", exc)
+            logger.warning("portrait_refresh: failed: %s", _exc_tag(exc))
             return "Something went wrong updating my understanding — I'll try again tonight."
 
     # === GREETING (ZOE-42, ZOE-15) ===
@@ -5606,7 +5993,10 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             if spoken:
                 return spoken
         except Exception as exc:
-            logger.warning("timer_create: failed to register real timer (falling back to spoken-only): %s", exc)
+            # Never "Starting a timer" after a failure (a promise nobody keeps), and never "nothing is running" either: the
+            # timer is created before its cards are built, so a failure after that point leaves one running. Say what is known.
+            logger.warning("timer_create: failed to register a real timer: %s", _exc_tag(exc))
+            return f"I couldn't confirm that {mins} minute timer{named} started. Check your timers."
         return f"Starting a {mins} minute timer{named}."
 
     # Route directly to the weather backend helpers for deterministic voice UX.
@@ -5669,6 +6059,8 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
 
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("after") == "reminder_create":
         return await _execute_reminder_cancel_direct(intent, user_id, stamps_at=stamps_at)       # (after a timer: as it always was, below)
+    if intent.name == "reminder_cancel" and (intent.slots or {}).get("named"):
+        return await _execute_reminder_cancel_named(intent, user_id, stamps_at=stamps_at)        # "cancel my reminder to <thing>"
 
     if intent.name == "calendar_create":
         direct_result = await _execute_calendar_create_direct(intent, user_id, stamps_at=stamps_at)
@@ -5694,6 +6086,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
     # empty (a truthiness gate would wrongly treat it as a failure).
     if intent.name == "note_search":
         direct_result = await _execute_note_search_direct(intent, user_id)
+        if direct_result is not None:
+            return direct_result
+
+    if intent.name == "note_list":
+        direct_result = await _execute_note_list_direct(intent, user_id)
         if direct_result is not None:
             return direct_result
 
@@ -5747,7 +6144,7 @@ async def _execute_tool_in_process(intent: Intent, user_id: str, tool: str, args
 
         raw = await handle_tool(tool, {**args, "_user_id": user_id})
     except Exception as exc:  # noqa: BLE001 - handle_tool already maps tool errors; this is the pool / import failing
-        logger.warning("%s in-process execution unavailable: %s", intent.name, exc)
+        logger.warning("%s in-process execution unavailable: %s", intent.name, type(exc).__name__)   # class only: an error can carry what was asked
         raw = None
     data = None
     try:
@@ -5756,7 +6153,8 @@ async def _execute_tool_in_process(intent: Intent, user_id: str, tool: str, args
         data = None
     if not isinstance(data, dict) or data.get("error"):
         if raw:
-            logger.warning("%s in-process tool %s failed: %s", intent.name, tool, str((data or {}).get("error") or raw)[:200])
+            # (the tool's error text can quote the member's words back: its length only)
+            logger.warning("%s in-process tool %s failed (error text %d chars)", intent.name, tool, len(str((data or {}).get("error") or raw or "")))
         if intent.name in _IN_PROCESS_WRITES:
             return "I couldn't save that just now, so nothing has been recorded. Please try again in a moment."
         return None
@@ -5838,7 +6236,7 @@ async def _daily_briefing_weather(user_id: str) -> Optional[dict]:
     except kernel_door.Refused:      # the Zoe OS lookups door said no: the briefing has no weather line; nothing else is tried
         return None
     except Exception as exc:
-        logger.warning("daily briefing weather direct execution unavailable: %s", exc)
+        logger.warning("daily briefing weather direct execution unavailable: %s", _exc_tag(exc))
     return None
 
 
@@ -5855,7 +6253,7 @@ async def _daily_briefing_calendar(user_id: str) -> Optional[dict]:
                                            "end_time": o["end_time"], "category": o["category"], "location": o["location"]}
                                           for o in occurrences]}
     except Exception as exc:
-        logger.warning("daily briefing calendar direct execution unavailable: %s", exc)
+        logger.warning("daily briefing calendar direct execution unavailable: %s", _exc_tag(exc))
     return None
 
 
@@ -5874,7 +6272,7 @@ async def _daily_briefing_reminders(user_id: str) -> Optional[dict]:
             rows = await cursor.fetchall()
         return {"reminders": [dict(r) for r in rows]}
     except Exception as exc:
-        logger.warning("daily briefing reminder direct execution unavailable: %s", exc)
+        logger.warning("daily briefing reminder direct execution unavailable: %s", _exc_tag(exc))
     return None
 
 
@@ -6045,7 +6443,7 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
     except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): said plainly, nothing sent
         return exc.line()
     except Exception as exc:
-        logger.warning("direct weather intent failed: %s", exc)
+        logger.warning("direct weather intent failed: %s", _exc_tag(exc))
         return None
 
 
@@ -6082,7 +6480,7 @@ async def _execute_music_setup(user_id: str) -> str:  # noqa: ARG001 — dispatc
             else:
                 offered.append(name)
     except Exception as exc:  # noqa: BLE001 — the reply must never fail on a status read
-        logger.debug("music_setup: provider catalogue unavailable: %s", exc)
+        logger.debug("music_setup: provider catalogue unavailable: %s", _exc_tag(exc))
         engine_down = True  # unknown state: never say "nothing is connected"
 
     parts = []
@@ -6189,7 +6587,7 @@ async def _list_media_players(ha_url: str) -> list[dict] | None:
             resp = await c.get(f"{ha_url}/entities?domain=media_player")
             data = resp.json() if resp.status_code < 400 else {}
     except Exception as exc:
-        logger.debug("media player resolve: HA bridge entity list unavailable (%s)", exc)
+        logger.debug("media player resolve: HA bridge entity list unavailable (%s)", _exc_tag(exc))
         return None
     entities = data.get("entities", []) if isinstance(data, dict) else (data or [])
     players = []
@@ -6404,17 +6802,18 @@ async def _post_music_ha_control(client, ha_url: str, payload: dict) -> Optional
         return _pp.HOME_CONTROL_REFUSAL
     import home_opening as _ho
 
-    # the same door as every other sender to the bridge: a "play <an address>" is adult-only (home_opening.unlisted)
-    if await _ho.refused(payload.get("entity_id"), payload.get("action"), payload.get("data"), via="music"):
-        return _ho.REFUSAL
     try:
         import home_control
 
-        response = await home_control.send(ha_url, home_control.DEVICE, payload, client=client)
+        # the same door as every other sender to the bridge: ``send`` asks the adults-only check ("play <an address>" is
+        # adult-only, home_opening.unlisted) for the caller of this turn
+        response = await home_control.send(ha_url, home_control.DEVICE, payload, client=client, via="music")
+    except _ho.Refused:                     # adults only: nothing was sent
+        return _ho.REFUSAL
     except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): nothing was sent
         return exc.line()
     except Exception as exc:
-        logger.warning("music HA control failed: %s", exc)
+        logger.warning("music HA control failed: %s", _exc_tag(exc))
         return "I couldn't reach the Home Assistant bridge to control the music."
     if response.status_code >= 400:
         logger.warning("music HA control returned HTTP %s", response.status_code)
@@ -6739,7 +7138,7 @@ async def _execute_music_intent_asked(intent: Intent, user_id: str) -> Optional[
     except kernel_door.Refused:      # the Zoe OS kernel said no: the wrapper says the sentence
         raise
     except Exception as exc:
-        logger.warning("music intent failed: %s", exc)
+        logger.warning("music intent failed: %s", _exc_tag(exc))
     return None
 
 
@@ -6868,6 +7267,15 @@ def _format_response(intent: Intent, raw_output: str) -> str:
             lines.append(f"  - {n.get('title', '?')}")
         return "\n".join(lines)
 
+    if intent.name == "note_list":
+        notes = data.get("notes", [])
+        if not notes:
+            return "You don't have any notes."
+        lines = [f"You have {len(notes)} note{'s' if len(notes) != 1 else ''}:"]
+        for n in notes:
+            lines.append(f"  - {n.get('title') or '?'}")
+        return "\n".join(lines)
+
     if intent.name == "weather":
         if "forecast" in data:
             items = data.get("forecast", [])
@@ -6980,6 +7388,105 @@ async def _execute_greeting(intent: Intent, user_id: str) -> str:
     return greetings.get(tod, f"Hi{name_suffix}! How can I help?")
 
 
+#: the smart_home slots that ask for a climate SETTING (the brain's ``home`` tool; ``intent-dispatch``): an absolute
+#: ``temperature``, a signed change ``delta`` (warmer +, cooler -), an hvac ``mode`` and a ``fan`` speed
+_CLIMATE_SLOTS = ("temperature", "delta", "mode", "fan")
+_CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_only", "fan_only": "fan_only", "auto": "auto",
+                      "heat_cool": "heat_cool", "off": "off"}
+
+
+CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
+
+
+def _climate_turns(user_id: str) -> tuple:
+    """``(turns, how)``: what the member's own recent turns asked of a climate unit (``climate_ask`` tokens,
+    ``write_intent_gate.climate_asks``) and how to use it, from ``ZOE_WRITE_INTENT_GATE``:
+    ``"on"`` - a slot no turn backs is dropped (``[]`` when no turn is noted in the window, the set is incomplete, or it cannot
+    be read: then nothing is backed);  ``"shadow"`` - the same is worked out and LOGGED, and the slots are sent as on main;
+    ``"off"`` - turns are not noted at all, so there is nothing to check against and the slots run exactly as on main."""
+    try:
+        import write_intent_gate
+
+        how = write_intent_gate.mode()
+        if how == "off":
+            return [], "off"
+        return (write_intent_gate.climate_asks(user_id) or []), ("shadow" if how == "shadow" else "on")
+    except Exception:  # noqa: BLE001 - no evidence = nothing backed
+        return [], "on"
+
+
+async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
+    """``smart_home`` with climate slots, through ``smart_home_service.resolve_smart_home`` (the one resolver, the one sender,
+    the kernel's door): a mode, then a fan speed, then a temperature or a change, each its own command, said in order. The
+    room slot names the room ("bedroom"); none = the house's one climate unit, else one question. Nothing is invented: a
+    value the unit does not take is said by the resolver, a number that is not a number is "What temperature?"."""
+    from smart_home_service import record_device_receipt, resolve_smart_home
+
+    room = str(slots.get("room") or "").replace("_", " ").strip()
+
+    def _number(value: Any) -> Optional[float]:
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return None
+        return out if out == out and abs(out) != float("inf") else None
+
+    class _I:
+        domain = "smart_home"
+        entity_id = ""
+        device_unverified = False
+        duration_seconds = 0
+        degrees = None
+        delta = None
+        setting = ""
+        temp_named = True
+
+    steps: list = []
+    mode = str(slots.get("mode") or "").strip().lower().replace(" ", "_")
+    fan = str(slots.get("fan") or "").strip().lower()
+    wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
+    if mode or fan:
+        # A mode sent to a unit that is off turns it on, and "off" turns it off. The model adds these slots to plain set-point
+        # requests (live 2026-12-06), so each is sent only when every one of the person's own recent turns asked for it.
+        import climate_ask
+
+        turns, how = _climate_turns(user_id)
+        if how != "off":                        # off = turns are not noted: main's behaviour, nothing checked
+            verdict = "CLIMATE_SLOT_DROPPED" if how == "on" else "CLIMATE_SLOT_WOULD_DROP"    # shadow observes, never drops
+            why = "not_asked" if turns else "no_turn"
+            if mode and not climate_ask.backs_mode(mode, turns):
+                logger.info("%s slot=mode reason=%s", verdict, why)                             # codes only
+                mode = mode if how == "shadow" else ""
+            if fan and not climate_ask.backs_fan(fan, turns):
+                logger.info("%s slot=fan reason=%s", verdict, why)
+                fan = fan if how == "shadow" else ""
+            if not (mode or fan or wants_degrees):
+                return CLIMATE_NOT_ASKED        # only a slot the person never asked for: nothing is sent, said plainly
+    if mode:
+        steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
+    if fan:
+        steps.append(("set_fan_mode", {"setting": fan}))
+    if slots.get("temperature") not in (None, ""):
+        steps.append(("set_temperature", {"degrees": _number(slots.get("temperature"))}))
+    elif slots.get("delta") not in (None, ""):
+        delta = _number(slots.get("delta"))
+        steps.append(("set_temperature", {"delta": delta} if delta is not None else {"degrees": None}))
+    said: list[str] = []
+    for action, fields in steps:
+        i = _I()
+        i.action, i.query = action, room
+        for key, value in fields.items():
+            setattr(i, key, value)
+        result = await resolve_smart_home(i)
+        record_device_receipt(user_id, result, "intent_router")
+        spoken = (result or {}).get("spoken_summary") or ""
+        if spoken:
+            said.append(spoken)
+        if not (result or {}).get("controlled_entities"):
+            break                           # a question, a refusal or a failure: the rest is not done behind it
+    return " ".join(said) or None
+
+
 async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[str]:
     """Route light-control intents through the REAL device resolver (ZOE-9).
 
@@ -7001,6 +7508,9 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         from smart_home_service import record_device_receipt, resolve_smart_home
 
         slots = intent.slots or {}
+        if any(slots.get(k) not in (None, "") for k in _CLIMATE_SLOTS):
+            # a temperature / change / mode / fan speed (the brain's home tool): the SAME climate resolver a spoken one uses
+            return await _execute_climate_slots(slots, user_id)
         action = slots.get("action", "turn_off")
         room = slots.get("room")
 
@@ -7030,7 +7540,7 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
     except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): its own line, never "the bridge is down"
         return exc.line()
     except Exception as exc:
-        logger.warning("smart_home intent failed: %s", exc)
+        logger.warning("smart_home intent failed: %s", _exc_tag(exc))
         # An HTTPStatusError means the bridge WAS reachable but rejected the
         # request (bad entity/room, revoked HA token, …) — the "make sure it's
         # connected" setup line would be misleading there. Duck-type via
@@ -7104,7 +7614,7 @@ async def _execute_set_volume_intent(intent: Intent) -> str:
             label = "louder" if direction == "up" else "quieter"
             return f"Got it, speaking a bit {label} now (volume at {new_vol}%)."
     except Exception as exc:
-        logger.warning("set_volume intent failed: %s", exc)
+        logger.warning("set_volume intent failed: %s", _exc_tag(exc))
         direction_word = "up" if direction != "down" else "down"
         if direction_word == "up":
             return "I'll try to speak louder. You can also adjust volume in Settings."

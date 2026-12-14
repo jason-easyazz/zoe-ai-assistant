@@ -24,7 +24,7 @@ import smart_home_service
 import zoe_agent
 from routers import ha_control
 from test_ha_control_auth import PANEL_IP, PROXY, _env, _ha, registry  # noqa: F401 - fixtures
-from test_home_opening import ADULT, BARE_PANEL, CHILD, GUEST, KID, MEMBER, NOBODY, house  # noqa: F401 - fixtures
+from test_home_opening import ADULT, BARE_PANEL, CHILD, GUEST, KID, MEMBER, NOBODY, SENT, house  # noqa: F401 - fixtures
 
 pytestmark = pytest.mark.ci_safe
 REAL_READ = home_runnables._read      # captured at import, before the conftest fixture replaces it
@@ -72,12 +72,7 @@ def reads(house, monkeypatch):
             raise httpx.ReadTimeout("")
         return DEFS.get(entity_id)
 
-    async def spoken_bridge(path, payload):
-        house["sent"].append((path, payload.get("scene_id") or payload.get("entity_id"), payload.get("action", "turn_on")))
-        return {"message": "Successfully executed", "result": {}}
-
     monkeypatch.setattr(home_runnables, "_read", read)
-    monkeypatch.setattr(smart_home_service, "_ha_post", spoken_bridge)
     return calls
 
 
@@ -154,9 +149,9 @@ async def test_the_tool_runs_an_opening_or_unreadable_one_for_an_adults_turn_onl
         assert await zoe_agent._ha_control(entity, "turn_on") == {"error": home_opening.REFUSAL, "status": "refused"}
     assert house["sent"] == []
     home_opening.note_turn(MEMBER)
-    assert await zoe_agent._ha_control(entity, "turn_on") == {"ok": True}
+    assert await zoe_agent._ha_control(entity, "turn_on") == SENT
     home_opening.note_turn(KID)
-    assert all([await zoe_agent._ha_control(e, "turn_on") == {"ok": True} for e in SAFE]) and len(house["sent"]) == 1 + len(SAFE)
+    assert all([await zoe_agent._ha_control(e, "turn_on") == SENT for e in SAFE]) and len(house["sent"]) == 1 + len(SAFE)
 
 
 # ---- the spoken scene ------------------------------------------------------------------------------------------------------------
@@ -195,10 +190,10 @@ async def test_an_ordinary_command_and_an_adult_read_nothing(reads, house):
     for turn in (KID, MEMBER):
         home_opening.note_turn(turn)
         assert (await _route(turn, "light.kitchen_lamp"))["ok"] is True
-        assert await zoe_agent._ha_control("switch.kettle_plug", "toggle") == {"ok": True}
+        assert await zoe_agent._ha_control("switch.kettle_plug", "toggle") == SENT
         assert await smart_home_service.set_device("light.kitchen_lamp", True) is True
-        assert await zoe_agent._ha_control("lock.front_door", "lock") == {"ok": True}
-    assert (await _route(MEMBER, "scene.arrive_home"))["ok"] is True and await zoe_agent._ha_control("script.let_in", "turn_on") == {"ok": True}
+        assert await zoe_agent._ha_control("lock.front_door", "lock") == SENT
+    assert (await _route(MEMBER, "scene.arrive_home"))["ok"] is True and await zoe_agent._ha_control("script.let_in", "turn_on") == SENT
     assert reads == []
 
 
@@ -351,6 +346,10 @@ async def test_a_bridge_without_the_endpoint_makes_every_scene_adult_only_and_ne
             if answers["status"] is None:
                 raise httpx.ConnectTimeout("")
             return SimpleNamespace(status_code=answers["status"], json=lambda: {"detail": "Not Found"} if answers["status"] == 404 else DEFS["scene.movie_time"])
+
+        async def post(self, url, json=None):      # a command the one sender let through (it shares this ``httpx``)
+            house["sent"].append((url, json))
+            return SimpleNamespace(status_code=200, json=lambda: dict(SENT), raise_for_status=lambda: None)
 
     monkeypatch.setattr(home_runnables, "_read", REAL_READ)
     monkeypatch.setattr(home_runnables.httpx, "AsyncClient", Client)

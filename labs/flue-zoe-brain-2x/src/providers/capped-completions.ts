@@ -120,6 +120,7 @@ import { elideStaleBlocks, elideStaleBlocksEnabled } from '../context-blocks.ts'
 import { recoverTextToolCalls } from '../text-tool-calls.ts';
 import { forwardedLocaleFromMessages, stripLocaleEnvelope, withLocaleBlock } from '../household-locale.ts';
 import { cachedUserModelSuffix, turnUserModelSuffix, withUserModelBlock } from '../user-model.ts';
+import { cachedCapabilitySuffix, turnCapabilitySuffix, withCapabilityBlock } from '../capability-block.ts';
 import { markTurnUntrusted, untrustedSourceInMessages } from '../untrusted-content.ts';
 import { activeHarness, harnessForTurn, harnessManner, harnessRenderedInto, stripRenderMark, withToolGuidance, withTurnInstructions, type Harness } from '../harness.ts';
 
@@ -228,7 +229,7 @@ export function applyCap(context: Context): Context {
  * windowing had quietly broken that. Passing the full basis restores it AND
  * makes the tool block a stable prompt prefix.
  */
-export function applyPolicies(context: Context, userModelSuffix = '', turnHarness?: Harness): Context {
+export function applyPolicies(context: Context, userModelSuffix = '', turnHarness?: Harness, capabilitySuffix = ''): Context {
   // The harness overlay (src/harness.ts, flag-dark ZOE_BRAIN_HARNESS_DIR): the TURN's harness (bound
   // on its first round, so a mid-turn reload never moves a later round), or the active one. With the
   // flag unset it is the compiled-in harness and every application below is identity.
@@ -270,9 +271,11 @@ export function applyPolicies(context: Context, userModelSuffix = '', turnHarnes
   // The manner block goes ahead of the user-model card: the bytes up to the card are the same for every member.
   // The locale line is the same for every member of the house, so it goes ahead of the manner block too.
   // The register line goes after the manner block and before the card: the stable prefix (doctrines, persona, manner) is untouched.
+  // The "about me" block (src/capability-block.ts) is the same for every member, so it goes right after the persona swap and
+  // ahead of the locale line: the shared prefix grows by it and stays shared. '' (flag off) -> unchanged.
   // The now card goes AFTER the user-model card: the bytes up to the end of the card are today's, and the card changes nightly.
   const prepared = withNowCardBlock(
-    withUserModelBlock(withRegisterBlock(withMannerBlock(withLocaleBlock(withPersonaBlock(sent, persona), locale), manner), register), userModelSuffix),
+    withUserModelBlock(withRegisterBlock(withMannerBlock(withLocaleBlock(withCapabilityBlock(withPersonaBlock(sent, persona), capabilitySuffix), locale), manner), register), userModelSuffix),
     nowCard,
   );
   // Overlay tool guidance replaces DESCRIPTIONS only (never schemas, groups or permissions), before
@@ -310,7 +313,7 @@ export function promptSections(context: Context): PromptSections {
   const uid = forwardedIdentityFromMessages(stripNowCardEnvelope(stripRegisterEnvelope(stripMannerEnvelope(stripPersonaEnvelope(unwrapped))))) || (process.env.ZOE_BRAIN_USER_ID ?? '');
   // Bound to the harness the prompt was RENDERED from (the render marker), as the provider does: a SIGHUP between render and
   // turn_request must not mix the newly active manner / tool guidance into this turn's accounting.
-  const sent = applyPolicies(context, cachedUserModelSuffix(uid.trim()), harnessRenderedInto(context.systemPrompt) ?? undefined);
+  const sent = applyPolicies(context, cachedUserModelSuffix(uid.trim()), harnessRenderedInto(context.systemPrompt) ?? undefined, cachedCapabilitySuffix());
   const tokens = (ms: Message[]) => ms.reduce((n, m) => n + estimateMessageTokens(m), 0);
   let last = sent.messages.length;
   while (last > 0 && sent.messages[last - 1].role !== 'user') last -= 1;
@@ -402,7 +405,7 @@ function cappedStream(
   options?: StreamOptions,
 ): AssistantMessageEventStream {
   bindIdentityForRound(context, options?.signal);
-  const sent = applyPolicies(context, turnUserModelSuffix(options?.signal), harnessForTurn(options?.signal, context.systemPrompt));
+  const sent = applyPolicies(context, turnUserModelSuffix(options?.signal), harnessForTurn(options?.signal, context.systemPrompt), turnCapabilitySuffix(options?.signal));
   // A call the model PRINTED as text becomes a real call of a tool disclosed to this round (src/text-tool-calls.ts).
   return recoverTextToolCalls(
     streamOpenAICompletions(model as Model<'openai-completions'>, sent, withBrainTemperature(options)),
@@ -416,7 +419,7 @@ function cappedStreamSimple(
   options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
   bindIdentityForRound(context, options?.signal);
-  const sent = applyPolicies(context, turnUserModelSuffix(options?.signal), harnessForTurn(options?.signal, context.systemPrompt));
+  const sent = applyPolicies(context, turnUserModelSuffix(options?.signal), harnessForTurn(options?.signal, context.systemPrompt), turnCapabilitySuffix(options?.signal));
   return recoverTextToolCalls(
     streamSimpleOpenAICompletions(model as Model<'openai-completions'>, sent, withBrainTemperature(options)),
     sent.tools,

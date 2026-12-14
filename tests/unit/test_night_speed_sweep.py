@@ -83,7 +83,7 @@ class SweepHost(FakeHost):
                                             "timings": {"prompt_per_second": 140.0 * gain, "predicted_per_second": decode}}))
         return super().run(argv, timeout, mutating, env)
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] == "curl":
             self.t += self.probe_s
             if self.breach_ngl is not None and self.cur and self.cur["ngl"] == self.breach_ngl:

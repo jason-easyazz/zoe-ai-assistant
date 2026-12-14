@@ -33,9 +33,7 @@ The enhanced enforcement system provides **9 automated checks** to prevent commo
 **Purpose**: Ensures essential files exist  
 **Checks**:
 - README.md exists
-- CHANGELOG.md exists
 - PROJECT_STATUS.md exists
-- QUICK-START.md exists
 - Required configuration files
 
 **Blocks**: ✅ Yes (exit 1 on failure)
@@ -103,10 +101,9 @@ The enhanced enforcement system provides **9 automated checks** to prevent commo
 ---
 
 ### 7. ✅ CHANGELOG Validation (NEW!)
-**Tool**: `tools/audit/validate_changelog.py`  
+**Tool**: `tools/audit/validate_changelog.py` (retired; CHANGELOG.md was removed, use the git log)  
 **Purpose**: Ensures CHANGELOG is maintained  
 **Checks**:
-- CHANGELOG.md exists
 - Has proper format header
 - Contains entries from current year
 - Not empty
@@ -379,10 +376,10 @@ Based on historical issues, these checks prevent:
 
 ## 📚 Related Documentation
 
-- **PROJECT_STRUCTURE_RULES.md** - Structure compliance rules
+- **docs/governance/project-structure-rules.md** - Structure compliance rules
 - **CHANGE_MANAGEMENT.md** - Conventional commits guide
 - **SECURITY_FIX_SUMMARY.md** - Authentication security details
-- **DATABASE_PROTECTION_RULES.md** - Database path enforcement
+- **docs/governance/DATABASE_PROTECTION_RULES.md** - Database path enforcement
 
 ---
 
