@@ -596,6 +596,53 @@ def test_a_row_keeps_only_the_target_the_door_keeps_and_a_memorys_forget_reaches
     assert box.states() == {worded: "asked", other: "asked"}
 
 
+KID_ROW = "zoe_member-kip_89abcdef0123456789abcdef"     # an invented memory row id of KID's
+
+
+def rows_about_memory(box) -> tuple[list, int, int]:
+    """Every confirmation row, byte for byte, and a row about OWNER's memory plus one about KID's, asked by their owners."""
+    theirs = box.ask(verb="memory.correct", target=ROW, area="memory", owner=OWNER, visibility="private", n=1)
+    kids = box.ask(KID, "memory.correct", KID_ROW, area="memory", owner=KID, visibility="private", n=2)
+    return box.db.execute("SELECT * FROM confirmations ORDER BY id").fetchall(), theirs, kids
+
+
+def test_a_members_forget_of_another_members_row_that_is_refused_deletes_none_of_their_rows(box):
+    """A child tells a forget of an adult's private memory: objected (``not_owner``), and the adult's rows are untouched.
+    Control run: on 62a9f9c28 (the delete before the checks in ``Door.ask``) the adult's row is gone."""
+    before, theirs, _ = rows_about_memory(box)
+    assert why(box.k.door.ask, "door", "memory", "memory.forget", KID, target=ROW, owner=OWNER, visibility="private") == "not_owner"
+    assert box.db.execute("SELECT * FROM confirmations ORDER BY id").fetchall() == before
+
+
+def test_a_forget_from_a_caller_whose_manifest_lacks_the_verb_deletes_nothing(box):
+    """Control run: on 62a9f9c28 the ``lister`` (no memory verb) deletes the adult's row."""
+    before, _, _ = rows_about_memory(box)
+    assert why(box.k.door.ask, "lister", "memory", "memory.forget", OWNER, target=ROW, owner=OWNER) == door.NOT_IN_MANIFEST
+    assert box.db.execute("SELECT * FROM confirmations ORDER BY id").fetchall() == before
+
+
+def test_a_refused_area_forget_deletes_nothing_and_an_allowed_one_and_an_allowed_told_forget_do(box):
+    """The area forget deletes inside ``Spine.forget``'s erase, after every check (that ordering was already right on
+    62a9f9c28, so this test passes there too: it pins the order, and the positive cases)."""
+    before, theirs, kids = rows_about_memory(box)
+    with pytest.raises(Refused):
+        box.k.spine.forget(OWNER, actor=KID, area="memory")         # a child may not forget an adult
+    assert box.db.execute("SELECT * FROM confirmations ORDER BY id").fetchall() == before
+    told = box.k.door.ask("door", "memory", "memory.forget", OWNER, target=ROW, owner=OWNER, visibility="private")
+    box.k.door.report("door", told["ask"], "done")
+    assert theirs not in box.states() and kids in box.states()       # the allowed told forget: that one memory's rows only
+    box.k.spine.forget(KID, actor=OWNER, area="memory")
+    assert kids not in box.states()
+
+
+def test_a_wire_caller_withdraws_pending_rows_only_in_areas_its_manifest_holds(box):
+    """Control run: on 62a9f9c28 (no ``skill``) the ``lister`` ends the child's home question."""
+    row = box.ask(KID, PLUG_ON, PLUG)
+    assert why(box.c.withdraw_pending, KID, "home", skill="lister") == door.NOT_IN_MANIFEST
+    assert box.c.withdraw_pending(KID, skill="lister") == {"withdrawn": 0} and box.state(row) == "asked"
+    assert box.c.withdraw_pending(KID, "home", skill="door") == {"withdrawn": 1}
+
+
 # ---- 11. the wire ----------------------------------------------------------------------------------------------------------------
 NEW_OPS = ("door_ask_by", "door_outcome", "confirm_ask", "confirm_answer", "confirm_run", "confirm_withdraw", "confirm_withdraw_pending",
            "confirm_state", "target_read")

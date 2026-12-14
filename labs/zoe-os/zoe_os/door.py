@@ -188,8 +188,6 @@ class Door:
         visibility = visibility or PRIVATE
         stamps = _stamps(stamps)
         with self.spine._lock:
-            if verb in spec.forgets and target is not None:      # production forgot this one row: no question about it outlives it
-                self.spine._db.execute("DELETE FROM confirmations WHERE area = ? AND target = ?", (spec.name, target))
             people = self.enforcer.store.people
             # made before a forget of the acting person or the owner: decided, but nothing that names anyone is written
             named = [m for m in (None if via == PANEL else person, owner) if m]
@@ -244,6 +242,9 @@ class Door:
                      json.dumps([seq]), None)).lastrowid)
                 if then is not None:
                     then(opened[0], seq)
+                if verb in spec.forgets and target is not None:  # an ALLOWED told forget of one thing, in its own receipt's
+                    self.spine._db.execute(                      # transaction: no question about it outlives it. A refused
+                        "DELETE FROM confirmations WHERE area = ? AND target = ?", (spec.name, target))   # one deletes nothing
 
             record = self.spine._kernel_append(self._event(person if known else None, payload), open_ask)
             return {"ask": opened[0], "seq": record.seq}

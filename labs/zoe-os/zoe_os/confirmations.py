@@ -9,6 +9,9 @@ buys exactly the action that was asked about, and that action is started at most
 
 A row holds IDS AND CODES ONLY (the door's rule): who, on which surface, the area, verb and target, the ids of the turn and
 utterance that asked and of the question shown or spoken, and a HASH of the exact arguments. Never the words of either.
+The target is the one the door keeps (``door.accepted_target``). SURFACE, UTTERANCE, QUESTION, TURN AND PARTS ARE OPAQUE IDS
+SUPPLIED BY THE CALLER: the kernel checks only their shape (``door._id``: 1-80 of ``[A-Za-z0-9._:@-]``); it holds no registry
+of them and does NOT check that they are free of words. "Never words" there rests on the caller passing ids.
 
 The rules, each one a test in ``tests/test_confirmations.py``:
 
@@ -188,15 +191,26 @@ class Confirmations:
                 "UPDATE confirmations SET state = ? WHERE skill = ? AND turn = ? AND state IN (?, ?)",
                 (WITHDRAWN, skill, _door._id(turn, optional=False), ASKED, CONFIRMED)).rowcount}
 
-    def withdraw_pending(self, person: str, area: str | None = None) -> dict:
+    def withdraw_pending(self, person: str, area: str | None = None, *, skill: str | None = None) -> dict:
         """``person``'s access was NARROWED (in ``area``, or everywhere): every question of theirs still open, and every yes
-        not yet run, ends now, whichever skill asked. Always safe, so any caller may say it; widening has no such op."""
+        not yet run, ends now, whichever skill asked; widening has no such op. A caller on the wire (``skill``) reaches only the
+        areas its manifest holds a verb of (``not_in_manifest`` when ``area`` is not one, before anything changes). ``skill``
+        None: the kernel's own trusted caller (the daemon's roster re-read), every area."""
         if area is not None and area not in self.door.areas:
             raise ValueError("unknown area")
+        person = _door._id(person, optional=False)
         with self.spine._lock:
+            areas = list(self.door.areas) if area is None else [area]
+            if skill is not None:
+                manifest = self.door.enforcer.store.manifests.get(skill)
+                held = set(manifest.acts) if manifest is not None else set()
+                areas = [a for a in areas if held & set(self.door.areas[a].verbs)]
+                if not areas:
+                    self._refuse(skill, None, NOT_IN_MANIFEST)
+            marks = ",".join("?" * len(areas))
             return {"withdrawn": self.db.execute(
-                "UPDATE confirmations SET state = ?, ended = ? WHERE person = ? AND state IN (?, ?) AND (? IS NULL OR area = ?)",
-                (WITHDRAWN, ACCESS_CHANGED, _door._id(person, optional=False), ASKED, CONFIRMED, area, area)).rowcount}
+                f"UPDATE confirmations SET state = ?, ended = ? WHERE person = ? AND state IN (?, ?) AND area IN ({marks})",
+                (WITHDRAWN, ACCESS_CHANGED, person, ASKED, CONFIRMED, *areas)).rowcount}
 
     def state(self, skill: str, confirmation: int) -> dict:
         with self.spine._lock:

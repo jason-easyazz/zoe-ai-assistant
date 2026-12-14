@@ -314,7 +314,7 @@ class KernelServer:
         return self.kernel.confirmations.withdraw(conn.name, a["turn"])
 
     def _op_confirm_withdraw_pending(self, conn: _Conn, a: dict) -> dict:
-        return self.kernel.confirmations.withdraw_pending(a["person"], a.get("area"))
+        return self.kernel.confirmations.withdraw_pending(a["person"], a.get("area"), skill=conn.name)
 
     def _op_confirm_state(self, conn: _Conn, a: dict) -> dict:
         return self.kernel.confirmations.state(conn.name, a["confirmation"])
