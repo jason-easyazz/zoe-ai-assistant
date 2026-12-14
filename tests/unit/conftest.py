@@ -100,6 +100,8 @@ def pytest_configure(config) -> None:
         return                                # already loaded with -p (offline_tier.py, --offline-tier)
     import importlib.util
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "ci", "offline_guard.py")
+    if not os.path.isfile(src) or config.pluginmanager.has_plugin("offline_guard"):
+        return                                # a copy of this conftest outside the repo (isolation tests), or already registered
     spec = importlib.util.spec_from_file_location("offline_guard", src)
     mod = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("offline_guard", mod)
