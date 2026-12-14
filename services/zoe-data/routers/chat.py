@@ -1420,7 +1420,7 @@ async def _save_chat_message(
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
-        if meta.get("user_id"):
+        if meta.get("user_id") and _forget_redact_on():
             # AFTER the commit, with the connection given back, and in the BACKGROUND: the caller (typed chat awaits this save) never
             # waits on the ledger; a strong reference is kept until it finishes
             task = asyncio.create_task(_redact_if_forgotten(row_id, meta["user_id"], session_id))
@@ -1438,6 +1438,15 @@ async def _save_chat_message(
 
 
 _AFTER_SAVE_CHECKS: "set[asyncio.Task]" = set()
+
+
+def _forget_redact_on() -> bool:
+    """The transcript-redaction kill switch (``ZOE_FORGET_REDACT``): off = no background check is even started."""
+    try:
+        import forget_redact as _fr
+        return _fr.enabled()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def settle_after_save_checks() -> None:

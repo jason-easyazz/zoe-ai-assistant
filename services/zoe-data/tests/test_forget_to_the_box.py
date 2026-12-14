@@ -483,6 +483,39 @@ async def test_w2_the_scans_title_write_retries_when_the_title_changed_under_it(
 
 
 @pytest.mark.asyncio
+async def test_w2_with_redaction_switched_off_no_background_check_starts(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (round 6): ``ZOE_FORGET_REDACT=off`` adds no work to the save path - no task is created."""
+    import routers.chat as rc
+    monkeypatch.setattr(rc, "_touch_chat_session", _no_touch)
+    monkeypatch.setenv("ZOE_FORGET_REDACT", "off")
+    made = []
+    real = asyncio.create_task
+    monkeypatch.setattr(rc.asyncio, "create_task", lambda *a, **k: made.append(1) or real(*a, **k))
+    assert await rc._save_chat_message("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
+    assert made == [] and not rc._AFTER_SAVE_CHECKS
+
+
+@pytest.mark.asyncio
+async def test_w2_the_nightly_sweep_never_writes_a_stale_copy_over_a_newer_redaction(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (round 6): the sweep's write is a compare-and-set too; on a miss it re-reads and redacts the newer text."""
+    await mf.add(USER, NAME, actor=USER)
+    await mf.add(USER, "Dmitri", actor=USER)
+    await chat_db.execute("INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES "
+                          "('m8', 's1', 'user', 'Marisol and Dmitri rang', datetime('now'))")
+    await chat_db.commit()
+    real, hit = chat_db.execute, []
+
+    async def racing(sql, *a, **k):
+        if sql.startswith("UPDATE chat_messages SET content = ? WHERE id = ?") and not hit:
+            hit.append(1)                                       # another writer changes the row between the sweep's read and write
+            await real("UPDATE chat_messages SET content = '[forgotten] and Dmitri rang, and Marisol again' WHERE id = 'm8'")
+        return await real(sql, *a, **k)
+    monkeypatch.setattr(chat_db, "execute", racing)
+    await forget_redact.sweep_transcripts(USER, hours=24 * 365 * 10, db=chat_db)
+    assert hit and (await _chat(chat_db))["m8"][3] == "[forgotten] and [forgotten] rang, and [forgotten] again"
+
+
+@pytest.mark.asyncio
 async def test_w2_the_after_save_check_never_loses_the_turn_and_is_a_no_op_with_nothing_forgotten(ledger_env, chat_db, saver, monkeypatch):
     assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
     assert (await _chat(chat_db))["m8"][3] == "Marisol rang"                             # nothing forgotten: untouched

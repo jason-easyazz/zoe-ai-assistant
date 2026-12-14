@@ -168,12 +168,22 @@ async def sweep_transcripts(user_id: str, *, hours: int = 72, db=None, apply: bo
         page = [tuple(r) for r in await (await db.execute(sql, (user_id, since, after))).fetchall()]
         for rid, content in page:
             found = await mf.spans(user_id, str(content or ""), near=False)
-            if found:
-                new, n = fm.redact(str(content), found)
-                if apply:
-                    await db.execute("UPDATE chat_messages SET content = ? WHERE id = ?", (new, rid))
-                rows += 1
-                spans += n
+            if not found:
+                continue
+            new, n = fm.redact(str(content), found)
+            if apply:
+                for _try in range(4):          # compare-and-set, as redact_transcripts: never write a stale copy over a newer redaction
+                    await db.execute("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?", (new, rid, content))
+                    now = [tuple(r) for r in await (await db.execute("SELECT content FROM chat_messages WHERE id = ?", (rid,))).fetchall()]
+                    if not now or now[0][0] == new:
+                        break
+                    content = now[0][0]
+                    found = await mf.spans(user_id, str(content or ""), near=False)
+                    if not found:
+                        break
+                    new, n = fm.redact(str(content), found)
+            rows += 1
+            spans += n
         if len(page) < _PAGE * 5:
             break
         after = str(page[-1][0])
