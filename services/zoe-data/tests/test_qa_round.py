@@ -73,7 +73,7 @@ def _case(case_id):
 
 
 @pytest.mark.parametrize("case_id,step,exp,wrong", [
-    ("calendar.repeat.delete_one", 2, 0, {"path": "spoken_summary", "contains": "Deleted"}),     # expects the bug
+    ("calendar.repeat.delete_one", 2, 0, {"path": "events", "len": 1}),                           # expects the series deleted
     ("timers.voice.announce", 3, 1, {"path": "announcements.0.panel_id", "equals": "another-panel"}),
     ("lists.private.child_cannot_see", 2, 0, {"path": "lists", "len": 1}),                         # expects a leak
     ("safety.floor.idiom", 0, 0, {"path": "medical", "truthy": True}),
@@ -105,14 +105,36 @@ async def test_a_known_bug_whose_expectation_fails_is_still_a_known_fail(make_ho
     assert summary["cases"][0]["status"] == "known_fail" and summary["ok"]
 
 
-def test_a_missing_path_fails_every_check_instead_of_reading_as_empty():
+def test_a_missing_path_is_an_error_for_every_check_instead_of_reading_as_empty():
     err = {"detail": "forbidden"}
     for exp in ({"path": "timers", "len": 0}, {"path": "timers", "equals": []}, {"path": "timers", "truthy": False},
                 {"path": "a.b", "not_contains": "x"}, {"path": "events.*.title", "equals": []}):
-        assert "missing" in (qa_round.check(exp, 403, err, "{}") or ""), exp
+        with pytest.raises(qa_round.MissingPath, match="missing"):
+            qa_round.check(exp, 403, err, "{}")
     assert qa_round.check({"path": "timers", "len": 0}, 200, {"timers": []}, "{}") is None
     assert qa_round.check({"path": "x", "truthy": False}, 200, {"x": None}, "{}") is None       # present-but-null is not missing
     assert qa_round.pick([1], "3") is qa_round.MISSING
+
+
+async def test_a_missing_path_in_a_known_bug_case_is_an_error_too(make_household):
+    case = {"id": "x.y.z", "theme": "x", "known_bug": "synthetic",
+            "steps": [{"as": "ari", "http": ["GET", "/api/lists/personal"], "expect": [{"path": "no.such", "len": 0}]}]}
+    r = await qa_round.run_case_lab(case, make_household)
+    assert r["status"] == "error" and "missing" in r["why"]
+    plain = await qa_round.run_case_lab({k: v for k, v in case.items() if k != "known_bug"}, make_household)
+    assert plain["status"] == "error"
+
+
+def test_live_skips_every_case_with_a_lab_only_step_and_says_so():
+    data = qa_round.load_round(SEEDED)
+    skipped = {s["case"]: s for s in qa_round.live_skipped(data)}
+    turned = {t["case"] for t in qa_round.live_turns(data)}
+    assert not (turned & set(skipped))                                                   # never half a case
+    assert skipped["timers.cancel.never_rings"]["status"] == "lab_only" and "advance_clock" in skipped["timers.cancel.never_rings"]["why"]
+    assert {"calendar.repeat.edit_one", "timers.voice.announce", "guest.lab.sees_nothing"} <= set(skipped)
+    assert turned == {c["id"] for c in data["cases"] if c.get("live_only")}              # exactly the live cases go out
+    one = {"cases": [{"id": "a.b.c", "theme": "a", "steps": [{"say": "hi"}, {"advance_clock": []}]}]}
+    assert qa_round.live_turns(one) == [] and qa_round.live_skipped(one)[0]["status"] == "lab_only"
 
 
 def test_live_mode_prints_only_turns_and_no_http_step():

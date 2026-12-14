@@ -34,6 +34,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+LAB_STEPS = ("http", "ring_timer", "advance_clock", "tick_alarm", "detect")
 STATUSES = ("pass", "fail", "known_fail", "unexpected_pass", "error", "not_run")
 
 
@@ -95,6 +96,10 @@ def pick(obj: Any, path: str) -> Any:
     return MISSING
 
 
+class MissingPath(LookupError):
+    """An expected response path is not there: the case is broken (an error body, a renamed field), whatever its kind."""
+
+
 def check(expect: dict, status: int, body: Any, text: str) -> str | None:
     """None when the expectation holds, else why not (one line)."""
     if "status" in expect:
@@ -103,7 +108,7 @@ def check(expect: dict, status: int, body: Any, text: str) -> str | None:
         return None if expect["text_not_contains"] not in text else f"response carries {expect['text_not_contains']!r}"
     got = pick(body, expect.get("path", ""))
     if got is MISSING:
-        return f"{expect.get('path', '')} is missing from the response (status {status})"
+        raise MissingPath(f"{expect.get('path', '')} is missing from the response (status {status})")
     if "equals" in expect:
         return None if got == expect["equals"] else f"{expect['path']} = {got!r}, expected {expect['equals']!r}"
     if "contains" in expect:
@@ -235,10 +240,24 @@ def write_results(summary: dict, out_dir: str | Path) -> Path:
     return out / f"{stem}.json"
 
 
+LIVE_STEPS = ("say", "voice")
+
+
+def live_skipped(data: dict) -> list[dict]:
+    """Cases ``--live`` does not send: any case with a step that is not a spoken / typed turn (http, ring_timer, advance_clock,
+    tick_alarm, detect) depends on lab setup the live harness never does, so a partial replay would judge nothing."""
+    return [{"case": c["id"], "theme": c["theme"], "status": "lab_only",
+             "why": "has lab-only steps: " + ", ".join(sorted({k for s in c["steps"] for k in s if k in LAB_STEPS}))}
+            for c in data["cases"] if not all(any(k in s for k in LIVE_STEPS) for s in c["steps"])]
+
+
 def live_turns(data: dict) -> list[dict]:
-    """The turns the private live harness sends, one dict per turn (http / lab-only steps are not part of a live round)."""
+    """The turns the private live harness sends, one dict per turn; a case with any lab-only step is skipped whole (``live_skipped``)."""
     out = []
+    skipped = {s["case"] for s in live_skipped(data)}
     for case in data["cases"]:
+        if case["id"] in skipped:
+            continue
         turns = [s for s in case["steps"] if "say" in s or "voice" in s]
         for n, s in enumerate(turns, 1):
             out.append({"case": case["id"], "theme": case["theme"], "turn": n, "as": s.get("as", "ari"),
@@ -259,6 +278,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.live:
         for t in live_turns(data):
             print(json.dumps(t))
+        for sk in live_skipped(data):
+            print(json.dumps(sk))
         return 0
     import pytest
 

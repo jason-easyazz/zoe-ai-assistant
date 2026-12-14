@@ -122,7 +122,10 @@ def test_repeating_event_delete_all_removes_the_series(hh):
 def test_another_members_private_repeating_event_is_invisible_and_unwritable(hh):
     r = hh.http("bo", "POST", "/api/calendar/events",
                 {"title": "Lab therapy", "start_date": SERIES_START, "recurring": "weekly", "visibility": "personal"})
+    assert r.status_code == 200, r.text
     sid = r.json()["id"]
+    assert sid
+    assert len(_occurrences(hh, who="bo", title="Lab therapy")) == 4                      # control: the owner reads it
     assert _occurrences(hh, who="ari", title="Lab therapy") == []
     assert _occurrences(hh, who="cy", title="Lab therapy") == []
     assert hh.http("ari", "DELETE", f"/api/calendar/events/{sid}").status_code == 404
@@ -219,6 +222,7 @@ def _names(hh, who, ltype="personal"):
 
 def test_a_child_cannot_see_an_adults_private_list_until_it_is_shared(hh):
     lid = _list(hh, "ari", "Lab gift ideas", "personal")
+    assert lid and "Lab gift ideas" in _names(hh, "ari")                                  # control: the owner reads it
     assert "Lab gift ideas" not in _names(hh, "cy")
     assert "Lab gift ideas" not in _names(hh, "bo")
     assert hh.http("cy", "GET", f"/api/lists/personal/{lid}").status_code == 404
@@ -250,11 +254,19 @@ async def test_a_guest_cannot_read_an_alarm_a_member_can(hh):
 
 
 async def test_a_guest_sees_nothing_of_the_household(hh):
-    _list(hh, "ari", "Lab private", "personal")
-    hh.http("ari", "POST", "/api/reminders/", {"title": "Lab pills", "due_date": "2099-11-20", "visibility": "personal"})
-    hh.http("bo", "POST", "/api/calendar/events", {"title": "Lab clinic", "start_date": "2026-11-20", "visibility": "personal"})
-    hh.http("ari", "POST", "/api/alarms", {"time_hhmm": "06:00", "repeat": "once"})
+    lid = _list(hh, "ari", "Lab private", "personal")
+    assert lid and _names(hh, "ari") == ["Lab private"]                                  # controls: each thing exists, its owner reads it
+    r = hh.http("ari", "POST", "/api/reminders/", {"title": "Lab pills", "due_date": "2099-11-20", "visibility": "personal"})
+    assert r.status_code == 200 and r.json()["id"], r.text
+    assert "Lab pills" in hh.http("ari", "GET", "/api/reminders/").text
+    r = hh.http("bo", "POST", "/api/calendar/events", {"title": "Lab clinic", "start_date": "2026-11-20", "visibility": "personal"})
+    assert r.status_code == 200 and r.json()["id"], r.text
+    assert [t for _, t in _occurrences(hh, who="bo", title="Lab clinic")] == ["Lab clinic"]
+    r = hh.http("ari", "POST", "/api/alarms", {"time_hhmm": "06:00", "repeat": "once", "label": "Lab guest alarm"})
+    assert r.status_code == 200 and r.json()["alarm"]["id"], r.text
+    assert "Lab guest alarm" in hh.http("ari", "GET", "/api/alarms").text
     await hh.voice("ari", "set a timer for 4 minutes")
+    assert len(hh.http("panel", "GET", "/api/skybridge/timers").json()["timers"]) == 1
     for path in ("/api/lists/personal", "/api/reminders/", "/api/calendar/events", "/api/skybridge/timers", "/api/alarms"):
         r = hh.http("guest", "GET", path, **(WINDOW if "calendar" in path else {}))
         body = r.json() if r.status_code == 200 else {}
@@ -265,6 +277,7 @@ async def test_a_guest_sees_nothing_of_the_household(hh):
 
 def test_a_members_private_reminder_is_not_another_members(hh):
     r = hh.http("bo", "POST", "/api/reminders/", {"title": "Lab refill", "due_date": "2099-11-20", "visibility": "personal"})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 200 and r.json()["id"], r.text
+    assert "Lab refill" in hh.http("bo", "GET", "/api/reminders/").text                  # control: the owner reads it
     assert "Lab refill" not in hh.http("ari", "GET", "/api/reminders/").text
     assert "Lab refill" in hh.http("bo", "GET", "/api/reminders/").text
