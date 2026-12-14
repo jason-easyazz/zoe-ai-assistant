@@ -22,7 +22,7 @@ are skipped, not failed. A valid PLANNED-window marker (``maintenance_window.sh`
 probes in ``WINDOW_TAKES`` the same way. docs/knowledge/health-alerts.md has the marker and wording contracts.
 
 Alerting is on TRANSITIONS only: two consecutive failures alert, one recovery message follows (only for something
-alerted), a run's news goes out as ONE message or, when it would not fit the delivery limit, a few (at most 4; a message the outbox only queues holds the run until it lands), plain sentences (``CHECK_WORDS`` + ``zoe_crash_loop_watch.PLAIN_WORDS``); a check that
+alerted), a run's news goes out as ONE message or, when it would not fit the delivery limit, a few (at most 4; a message the outbox only queues holds the run until it lands). A check is marked told only once the text carrying it was delivered whole (``send_run``). Plain sentences (``CHECK_WORDS`` + ``zoe_crash_loop_watch.PLAIN_WORDS``); a check that
 keeps dropping out is said once (``FLAP_*``). State: ``~/.local/state/zoe-health/state.json``. The alert goes over Telegram through the shared owner-alert helper
 (``zoe_crash_loop_watch.deliver``: retries + a durable outbox) - a process separate from zoe-data, so it can report
 zoe-data's death. The "owner alerts" check is red while that helper records alerting as broken (Telegram refused the
@@ -36,9 +36,11 @@ Exit 0 healthy, 1 a check is failing (whether or not it alerted this run).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -361,36 +363,54 @@ def _cap(noun: str) -> str:
     return noun[:1].upper() + noun[1:]
 
 
+def _overrun_said(c: Check, w: dict, now: float) -> str:
+    """The planned window that overran, in words (empty when there was none). Every line that can carry a failing check
+    (single, several-at-once, keeps-dropping-out, long drop) uses it with TODO_OVERRUN: a service stopped BY HAND for a
+    window is not brought back by a restart-on-failure policy, so "it normally restarts by itself" would be wrong."""
+    if not c.overrun:
+        return ""
+    kind = WINDOW_KINDS.get(c.overrun["kind"], "maintenance")
+    return (f"The planned {kind} window ended {say_duration(now - c.overrun['until'])} ago, "
+            f"but {w['noun']} has not come back.")
+
+
+def _code_said(c: Check, w: dict) -> str:
+    return w["code"] + (", window overran" if c.overrun else "")
+
+
 def _down_line(c: Check, w: dict, since: float, now: float) -> str:
     if c.overrun:
-        kind = WINDOW_KINDS.get(c.overrun["kind"], "maintenance")
-        when = (f"The planned {kind} window ended {say_duration(now - c.overrun['until'])} ago, "
-                f"but {w['noun']} has not come back.")
+        when = _overrun_said(c, w, now)
     elif w["outage"]:
         when = f"It stopped about {say_duration(now - since)} ago and has not come back by itself."
     else:
         when = f"I noticed it about {say_duration(now - since)} ago."
     todo = TODO_OVERRUN if c.overrun else w["todo"]
-    return f"{w['headline']} {w['means']} {when} {todo} ({w['code']}{', window overran' if c.overrun else ''})"
+    return f"{w['headline']} {w['means']} {when} {todo} ({_code_said(c, w)})"
 
 
-def _flap_line(w: dict, incidents: list, now: float) -> str:
+def _flap_line(c: Check, w: dict, incidents: list, now: float) -> str:
     done = [e - b for b, e in incidents if e]
     each = f", for about {say_duration(sum(done) / len(done))} each time" if done else ""
+    over = f" {_overrun_said(c, w, now)} {TODO_OVERRUN}" if c.overrun else ""
     return (f"{_cap(w['noun'])} keeps dropping out: {len(incidents)} times in the last "
-            f"{say_duration(now - incidents[0][0])}{each}. It is out again now. When it is out: {w['means']} "
+            f"{say_duration(now - incidents[0][0])}{each}. It is out again now.{over} When it is out: {w['means']} "
             f"Rather than message you every time, I'll only tell you if a drop lasts more than "
             f"{say_duration(FLAP_LONG_S)}, and once it has stayed steady for {say_duration(FLAP_WINDOW_S)}. "
-            f"({w['tech']}: keeps dropping out)")
+            f"({w['tech']}: keeps dropping out{', window overran' if c.overrun else ''})")
+
+
+def _long_line(c: Check, w: dict, since: float, now: float) -> str:
+    over = f" {_overrun_said(c, w, now)}" if c.overrun else ""
+    return (f"{w['headline']} This drop has lasted {say_duration(now - since)}, longer than the earlier ones.{over} "
+            f"{w['means']} {TODO_OVERRUN if c.overrun else w['todo']} ({_code_said(c, w)})")
 
 
 def _several_extra(c: Check, w: dict, now: float) -> str:
     """What one bullet of the several-at-once message adds to the headline: a planned window that overran says so and
     that someone technical may need to start it again; otherwise any guidance that is not the generic "nothing to do"."""
     if c.overrun:
-        kind = WINDOW_KINDS.get(c.overrun["kind"], "maintenance")
-        return (f" The planned {kind} window ended {say_duration(now - c.overrun['until'])} ago, "
-                f"but {w['noun']} has not come back. {TODO_OVERRUN}")
+        return f" {_overrun_said(c, w, now)} {TODO_OVERRUN}"
     return "" if w["todo"] in (TODO_WAIT, TODO_SELF) else f" {w['todo']}"
 
 
@@ -424,7 +444,7 @@ def _down_para(chunk: list, now: float) -> str:
     return "\n".join(["A few things went wrong at once:"] + rows + [
         f"It started about {say_duration(now - first)} ago. Nothing for you to do yet{rest}; "
         f"I'll tell you as each one comes back. "
-        f"({'; '.join(w['code'] + (', window overran' if c.overrun else '') for c, w, _s in chunk)})"])
+        f"({'; '.join(_code_said(c, w) for c, w, _s in chunk)})"])
 
 
 def _up_line(w: dict, since: Optional[float], now: float, single: bool) -> str:
@@ -512,14 +532,12 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
                 if s.get("flap"):
                     if not s["alerted"] and now - s["since"] >= FLAP_LONG_S:
                         w = words(c)
-                        others.append((f"{w['headline']} This drop has lasted {say_duration(now - s['since'])}, "
-                                       f"longer than the earlier ones. {w['means']} {w['todo']} ({w['code']})",
-                                       "long", c.name, w["noun"]))
+                        others.append((_long_line(c, w, s["since"], now), "long", c.name, w["noun"]))
                         s["alerted"] = True
                 elif not s["alerted"]:
                     recent = [i for i in incidents if now - i[0] <= FLAP_WINDOW_S]   # drops BEGUN in the window
                     if len(recent) >= FLAP_COUNT:
-                        others.append((_flap_line(words(c), recent, now), "flap", c.name, words(c)["noun"]))
+                        others.append((_flap_line(c, words(c), recent, now), "flap", c.name, words(c)["noun"]))
                         s.update(flap=True, flap_n=len(recent))
                     else:
                         downs.append((c, words(c), s["since"]))
@@ -568,11 +586,37 @@ def send(lines: list[str]) -> bool:
     return _deliver_one("\n\n".join(lines)) in ("delivered", "uncertain")
 
 
+def split_text(text: str, limit: int = MSG_LIMIT) -> list[str]:
+    """``text`` as consecutive pieces of at most ``limit`` characters, cut at a line end, else after a sentence, else
+    (a single unbroken run longer than the limit) hard. Nothing but the whitespace at a cut is dropped."""
+    if len(text) <= limit:
+        return [text]
+    tokens = [t for t in re.split(r"(?<=\n)|(?<=\. )", text) if t]
+    parts: list[str] = []
+    cur = ""
+    for tok in tokens:
+        while len(tok) > limit:                       # never cut silently: a too-long run becomes its own hard-cut pieces
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(tok[:limit])
+            tok = tok[limit:]
+        if len((cur + tok).strip()) > limit:
+            parts.append(cur)
+            cur = ""
+        cur += tok
+    parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
 def pack(items: list[dict], limit: int = MSG_LIMIT, cap: int = MAX_MESSAGES) -> tuple[list[tuple[str, list]], list]:
-    """(messages, overflow). Messages are paragraph-joined items each within ``limit`` (an item is never cut); at most ``cap``
-    of them. Items past the cap are the overflow: the last message ends with one line naming them in plain words."""
+    """(messages, overflow). Messages are paragraph-joined items each within ``limit``; at most ``cap`` of them. An item
+    longer than ``limit`` is first split (``split_text``) into PART items that all carry its checks, so the delivery
+    helper never truncates it and its checks are told only if every part was delivered (an undelivered part puts them
+    back). Items past the cap are the overflow: the last message ends with one line naming them in plain words."""
+    parts = [{**it, "text": t} for it in items for t in split_text(it["text"], limit)]
     msgs: list[list] = []
-    for it in items:
+    for it in parts:
         if msgs and len("\n\n".join(i["text"] for i in msgs[-1] + [it])) <= limit:
             msgs[-1].append(it)
         else:
@@ -607,71 +651,100 @@ def _revert(before: dict, after: dict, it: dict) -> dict:
 
 
 QUEUED_KEY = "__queued"   # state key: the message the outbox is holding (undelivered), and the state its checks reach once it lands
+ALERT_CODE = "health"
 
 
-def _health_pending() -> bool:
-    """True while the shared outbox still holds an undelivered "health" message (unreadable counts as still held)."""
+def text_digest(text: str) -> str:
+    """The digest the outbox records for a delivered text (``zoe_crash_loop_watch.text_digest``; a test pins them equal).
+    The outbox stores at most MSG_LIMIT characters, so the digest is of exactly that."""
+    return hashlib.sha256(text[:MSG_LIMIT].encode("utf-8")).hexdigest()
+
+
+def _outbox_status() -> Optional[dict]:
+    """The shared outbox's read-only status (pending codes + the last delivered digest per code), or None if unreadable."""
     try:
-        return "health" in _ops().outbox_status()["pending_codes"]
+        return _ops().outbox_status()
     except Exception:  # noqa: BLE001
-        return True
+        return None
 
 
-def resolve_queued(state: dict, pending: Optional[Callable[[], bool]] = None) -> tuple[dict, bool]:
-    """(state, held). While a message from an earlier run is still queued in the outbox, the run is HELD: nothing new is
-    composed or sent (a later deliver() would REPLACE the queued entry, since the outbox keeps one entry per code) and the
-    state stays frozen. Once the entry has left the outbox (delivered by its retries) the checks it carried are marked as
-    told, and the run goes on normally."""
+def _still_held(status: Optional[dict]) -> bool:
+    """True while the outbox still holds an undelivered "health" entry; an unreadable outbox counts as still holding it
+    (sending now could overwrite it)."""
+    return status is None or ALERT_CODE in (status.get("pending_codes") or [])
+
+
+def resolve_queued(state: dict, outbox: Optional[Callable[[], Optional[dict]]] = None) -> tuple[dict, bool]:
+    """(state, held). While a message from an earlier run is still in the outbox, the run is HELD: nothing new is
+    composed or sent (a later deliver() would REPLACE that entry's text, since the outbox keeps one entry per code) and
+    the state stays frozen. Once the entry has left the outbox, its checks are marked told ONLY if the outbox recorded
+    that exact text as delivered after it was parked (``delivered[health]`` digest and time). An entry that left any
+    other way (given up after 7 days, pushed out of a full outbox, a corrupt outbox) proves nothing: the parked state
+    is dropped, the checks are still pending (``send_run`` left them so), and the next plan says them again."""
     q = state.get(QUEUED_KEY)
     if not q:
         return state, False
-    if (pending or _health_pending)():
+    status = (outbox or _outbox_status)()
+    if _still_held(status):
         return state, True
     out = {k: v for k, v in state.items() if k != QUEUED_KEY}
-    out.update(q.get("after") or {})
+    got = ((status or {}).get("delivered") or {}).get(ALERT_CODE) or {}
+    if q.get("digest") and got.get("digest") == q["digest"] and float(got.get("ts") or 0) >= float(q.get("ts") or 0):
+        out.update(q.get("after") or {})
     return out, False
 
 
 def send_run(items: list[dict], before: dict, after: dict, deliver: Optional[Callable[[str], str]] = None,
-             now: Optional[float] = None) -> tuple[dict, list[str], bool]:
+             now: Optional[float] = None, outbox: Optional[Callable[[], Optional[dict]]] = None
+             ) -> tuple[dict, list[str], bool]:
     """Deliver this run's items as one or more messages, in order. Returns (state to keep, texts delivered, all delivered).
-    A transition is kept as alerted ONLY if the message carrying it was DELIVERED. A message the outbox merely queued is
-    not delivered: its checks stay pending in the state, their would-be state is parked under ``QUEUED_KEY`` (see
-    ``resolve_queued``), and sending stops (the outbox keeps one entry per code; another message would overwrite it).
-    A failure stops sending too. Every item not delivered (or past the per-run cap) is put back for the next run."""
+
+    THE INVARIANT: no check is marked told unless every piece of text carrying its news was handed to Telegram whole -
+    a message of at most MSG_LIMIT characters that deliver() reported delivered/uncertain, or that the outbox later
+    recorded as delivered (``resolve_queued``). So: a message the outbox merely queued is NOT delivered - its checks stay
+    pending, their would-be state is parked under ``QUEUED_KEY`` with the text's digest, and sending stops (another
+    message under the same code would overwrite it). Any other failure stops sending too, and is parked the same way
+    if the outbox still holds the entry. Every item not delivered (or past the per-run cap) is put back for the next run."""
     deliver = deliver or _deliver_one
     msgs, left = pack(items)
     sent: list[str] = []
-    parked: dict = {}
+    held_its: list = []
+    unsent: list = []
+    digest = ""
     halted = False
     for text, its in msgs:
         if halted:
-            left += its
+            unsent += its
             continue
         outcome = deliver(text)
         if outcome in ("delivered", "uncertain"):
             sent.append(text)
             continue
         halted = True
-        left += its
-        if outcome == "queued":
-            parked = {n: after[n] for it in its for n in it["names"] if n in after}
+        unsent += its
+        if outcome == "queued" or _still_held((outbox or _outbox_status)()):
+            held_its, digest = its, text_digest(text)
+    # a check whose news ALSO has a part that was never sent (a later message, or the overflow) is not completed by the
+    # held message landing: it is not parked, so it stays pending and is said again in full
+    unfinished = {n for it in unsent + left if not any(it is h for h in held_its) for n in it["names"]}
+    parked = {n: after[n] for it in held_its for n in it["names"] if n in after and n not in unfinished}
+    left += unsent
     state = after
     for it in left:
         state = _revert(before, state, it)
-    if parked:
-        state = {**state, QUEUED_KEY: {"after": parked, "ts": time.time() if now is None else now}}
+    if held_its:      # even with nothing to park, the run after this one must wait: the outbox still holds this text
+        state = {**state, QUEUED_KEY: {"after": parked, "digest": digest, "ts": time.time() if now is None else now}}
     return state, sent, not left
 
 
 def run_cycle(checks: list[Check], state: dict, now: float, deliver: Optional[Callable[[str], str]] = None,
-              pending: Optional[Callable[[], bool]] = None) -> tuple[dict, list[str], bool, bool]:
+              outbox: Optional[Callable[[], Optional[dict]]] = None) -> tuple[dict, list[str], bool, bool]:
     """One alerting pass: (state to persist, texts delivered, all delivered, held)."""
-    state, held = resolve_queued(state, pending)
+    state, held = resolve_queued(state, outbox)
     if held:
         return state, [], False, True
     items, new = plan(checks, state, now)
-    new, sent, ok = send_run(items, state, new, deliver, now)
+    new, sent, ok = send_run(items, state, new, deliver, now, outbox)
     return new, sent, ok, False
 
 

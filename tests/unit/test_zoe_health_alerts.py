@@ -499,59 +499,284 @@ def test_a_failed_second_message_leaves_only_what_it_carried_pending(monkeypatch
     assert st2
 
 
-def _cycle(checks, state, now, outcomes, pending):
+class FakeOutbox:
+    """The shared outbox as zoe_health sees it: at most one "health" entry (a later deliver() REPLACES its text, exactly
+    as the real outbox does) and the delivered-digest record its retries leave behind."""
+
+    def __init__(self):
+        self.entry = None              # the undelivered text the outbox holds
+        self.delivered: dict = {}
+        self.received: list[str] = []  # everything the owner actually got, in order
+        self.overwrites = 0
+
+    def status(self):
+        return {"pending_codes": ["health"] if self.entry is not None else [], "delivered": dict(self.delivered)}
+
+    def raise_(self, text, outcome, stored=True):
+        if self.entry is not None:
+            self.overwrites += 1       # the bug class: an undelivered earlier message replaced by a later one
+        if outcome in ("delivered", "uncertain"):
+            self.entry = None
+            self.received.append(text)
+            self.delivered = {"health": {"digest": clw.text_digest(text[:clw.MAX_TEXT]), "ts": self.now}}
+        elif outcome == "queued" or (outcome == "failed" and stored):
+            self.entry = text
+        return outcome
+
+    def retry_delivers(self, now):
+        self.received.append(self.entry)
+        self.delivered = {"health": {"digest": clw.text_digest(self.entry), "ts": now}}
+        self.entry = None
+
+    def gives_up(self):
+        self.entry = None              # left the outbox WITHOUT being delivered: no delivered record
+
+
+def _cycle(checks, state, now, outcomes, box, stored=True):
     """One alerting pass with scripted outcomes; returns (state, texts delivered by this pass, attempted texts, held)."""
     tried: list[str] = []
     it = iter(outcomes)
+    box.now = now
 
     def deliver(text):
         tried.append(text)
-        return next(it)
-    st, sent, _ok, held = health.run_cycle(checks, state, now, deliver=deliver, pending=lambda: pending[0])
+        return box.raise_(text, next(it), stored)
+    st, sent, _ok, held = health.run_cycle(checks, state, now, deliver=deliver, outbox=box.status)
     return st, sent, tried, held
 
 
 def test_a_queued_batch_is_never_marked_told_nor_overwritten_and_lands_exactly_once():
     checks = _every_check_failing()
     _, st = health.plan(checks, {}, now=NOW)
-    pending = [True]
-    told: list[str] = []                                       # everything the owner actually receives, in order
+    box = FakeOutbox()
     # run 2: the first message is only QUEUED in the outbox
-    st, sent, tried, held = _cycle(checks, st, NOW + 300, ["queued"], pending)
+    st, sent, tried, held = _cycle(checks, st, NOW + 300, ["queued"], box)
     assert len(tried) == 1 and sent == [] and not held
     q = st[health.QUEUED_KEY]["after"]
     assert q and all(not st[n]["alerted"] for n in q), "queued is not delivered: nothing in it is marked told"
-    queued_text = tried[0]
     # run 3: new failure appears while the batch is still queued; nothing may be sent over the queued entry
     extra = C("extra-check", False, "x", code="failing")
-    st3, sent, tried, held = _cycle(checks + [extra], st, NOW + 600, [], pending)
+    st3, sent, tried, held = _cycle(checks + [extra], st, NOW + 600, [], box)
     assert held and tried == [] and sent == [] and st3 == st, "held: no new message, state untouched"
     # the outbox's own retries deliver the queued message; the next run releases it and sends only what is left
-    pending[0] = False
-    told.append(queued_text)
-    delivered_by_retry = set(q)
-    st4, sent, tried, held = _cycle(checks + [extra], st3, NOW + 900, ["delivered"] * 4, pending)
+    box.retry_delivers(NOW + 700)
+    st4, sent, tried, held = _cycle(checks + [extra], st3, NOW + 900, ["delivered"] * 4, box)
     assert not held and health.QUEUED_KEY not in st4
-    assert all(st4[n]["alerted"] for n in delivered_by_retry), "marked told only once its message left the outbox"
-    told += sent
-    # nothing queued is lost and nothing is said twice
+    assert all(st4[n]["alerted"] for n in q), "marked told only once its message was delivered"
+    # nothing queued is lost, nothing is said twice, nothing was overwritten
     for c in checks:
-        assert sum(health.words(c)["headline"] in m for m in told) == 1, c.name
+        assert sum(health.words(c)["headline"] in m for m in box.received) == 1, c.name
+    assert box.overwrites == 0
     assert st4["extra-check"]["fails"] == 1 and not st4["extra-check"]["alerted"]       # first sight: not an outage yet
-    assert all(len(m) <= health.MSG_LIMIT for m in told)
+    assert all(len(m) <= health.MSG_LIMIT for m in box.received)
 
 
 def test_a_queued_batch_that_is_delivered_on_the_retry_run_goes_through():
     checks = _every_check_failing()
     _, st = health.plan(checks, {}, now=NOW)
-    pending = [True]
-    st, _s, tried, _h = _cycle(checks, st, NOW + 300, ["queued"], pending)
+    box = FakeOutbox()
+    st, _s, tried, _h = _cycle(checks, st, NOW + 300, ["queued"], box)
     first = tried[0]
-    pending[0] = False                                         # drained by the outbox's retry
-    st, sent, tried, held = _cycle(checks, st, NOW + 600, ["delivered"] * 4, pending)
+    box.retry_delivers(NOW + 400)                              # drained by the outbox's retry
+    st, sent, tried, held = _cycle(checks, st, NOW + 600, ["delivered"] * 4, box)
     assert not held and first not in sent
     assert all(st[c.name]["alerted"] for c in checks if health.words(c)["headline"] in first + "\n".join(sent))
     assert sum(health.words(c)["headline"] in first + "\n".join(sent) for c in checks) == len(checks)
+
+
+def test_a_queued_message_that_left_the_outbox_undelivered_is_said_again():
+    """Review PRRT_kwDOPZpkks634tvj / the "dropped queued alerts count as delivered" note: an entry that leaves the
+    outbox by GIVING UP (or pushed out of a full outbox) was never handed over, so its checks are not told. The old
+    resolve_queued marked them told as soon as the entry was gone."""
+    checks = _every_check_failing()
+    _, st = health.plan(checks, {}, now=NOW)
+    box = FakeOutbox()
+    st, _s, tried, _h = _cycle(checks, st, NOW + 300, ["queued"], box)
+    parked = set(st[health.QUEUED_KEY]["after"])
+    box.gives_up()
+    st, sent, tried, held = _cycle(checks, st, NOW + 600, ["delivered"] * 4, box)
+    assert not held and health.QUEUED_KEY not in st
+    assert parked <= {n for t in sent for c in checks if health.words(c)["headline"] in t for n in [c.name]}, \
+        "the given-up message's checks are said again"
+    assert all(st[c.name]["alerted"] for c in checks)
+    # a delivered record of a DIFFERENT text (an older message) proves nothing either
+    _, st = health.plan(checks, {}, now=NOW)
+    box = FakeOutbox()
+    st, _s, _t, _h = _cycle(checks, st, NOW + 300, ["queued"], box)
+    box.entry, box.delivered = None, {"health": {"digest": clw.text_digest("an older message"), "ts": NOW + 400}}
+    st2, _h2 = health.resolve_queued(st, box.status)
+    assert not any(st2[n]["alerted"] for n in parked)
+
+
+def test_a_failed_send_still_held_by_the_outbox_is_never_overwritten():
+    """deliver() can report "failed" after the entry was already stored (the outcome write failed): the entry is still
+    in the outbox and a drain will send it. The next run must wait, not send a new message over it."""
+    checks = _every_check_failing()
+    _, st = health.plan(checks, {}, now=NOW)
+    box = FakeOutbox()
+    st, _s, tried, _h = _cycle(checks, st, NOW + 300, ["failed"], box, stored=True)
+    assert health.QUEUED_KEY in st and not any(st[n]["alerted"] for n in st[health.QUEUED_KEY]["after"])
+    st2, sent, tried2, held = _cycle(checks, st, NOW + 600, ["delivered"] * 4, box)
+    assert held and tried2 == [] and box.overwrites == 0
+    # a failure that never reached the outbox holds nothing: the next run simply says it again
+    _, st = health.plan(checks, {}, now=NOW)
+    box = FakeOutbox()
+    st, _s, _t, _h = _cycle(checks, st, NOW + 300, ["failed"], box, stored=False)
+    assert health.QUEUED_KEY not in st
+
+
+def test_the_digest_matches_the_outbox_and_the_real_outbox_proves_delivery(tmp_path, monkeypatch):
+    """End to end through the REAL outbox (a temp file): queued, then delivered by a drain = told; queued, then given up
+    after 7 days = not told."""
+    monkeypatch.setattr(clw, "OUTBOX_PATH", str(tmp_path / "alert-outbox.json"))
+    assert health.text_digest("x" * 1500) == clw.text_digest("x" * 1000)
+    quiet = {"sleep": lambda _s: None, "log": lambda _l: None}
+    checks = _every_check_failing()[:2]
+    for ending, told in (("drain", True), ("give_up", False)):
+        (tmp_path / "alert-outbox.json").unlink(missing_ok=True)
+        _, st = health.plan(checks, {}, now=NOW)
+        st, _s, _ok, _h = health.run_cycle(
+            checks, st, NOW + 300, outbox=clw.outbox_status,
+            deliver=lambda t: clw.deliver("health", t, transport=lambda _x: "network", now=NOW + 300, **quiet)[0])
+        q = st[health.QUEUED_KEY]
+        if ending == "drain":
+            clw.drain(transport=lambda _x: "delivered", now=NOW + 3600, **quiet)
+        else:
+            clw.drain(transport=lambda _x: "network", now=NOW + clw.GIVE_UP_S + 3600, **quiet)
+        assert clw.outbox_status()["pending_codes"] == []
+        st2, held = health.resolve_queued(st, clw.outbox_status)
+        assert not held and all(bool(st2[n]["alerted"]) is told for n in q["after"]), ending
+
+
+def test_a_message_longer_than_the_limit_is_split_never_truncated_and_told_only_whole():
+    """Review PRRT_kwDOPZpkks632bnf: deliver() cuts any text at MAX_TEXT, so one over-long message used to arrive cut
+    short while its checks were marked told."""
+    many = C("containers", False, "x", code=", ".join(f"helper-{i}" for i in range(150)))
+    _, st = health.plan([many], {}, now=NOW)
+    items, new = health.plan([many], st, now=NOW + 300)
+    assert len(items) == 1 and len(items[0]["text"]) > health.MSG_LIMIT
+    sent: list[str] = []
+    state, got, ok = health.send_run(items, st, new, deliver=lambda t: sent.append(t) or "delivered")
+    assert ok and len(sent) >= 2 and all(len(m) <= health.MSG_LIMIT for m in sent)
+    assert re.sub(r"\s", "", "".join(sent)) == re.sub(r"\s", "", items[0]["text"]), "every word arrives"
+    assert state["containers"]["alerted"]
+    # the first part delivered, the second not: the check is NOT told, and the next run says all of it again
+    outcomes = iter(["delivered", "failed"])
+    state, got, ok = health.send_run(items, st, new, deliver=lambda t: next(outcomes),
+                                     outbox=lambda: {"pending_codes": [], "delivered": {}})
+    assert not ok and not state["containers"]["alerted"]
+    nxt, _ = health.plan([many], state, now=NOW + 600)
+    assert [n for it in nxt for n in it["names"]] == ["containers"]
+    # split_text keeps every character but the whitespace at a cut, and an unbroken run is hard-cut, not dropped
+    for text in ("word " * 700, "a" * 2500, "One. " * 300 + "\n" + "b" * 1200):
+        parts = health.split_text(text, 1000)
+        assert all(len(p) <= 1000 for p in parts) and re.sub(r"\s", "", "".join(parts)) == re.sub(r"\s", "", text)
+
+
+def test_several_dropping_out_summaries_at_once_fit_the_limit():
+    """The reviewer's case: three checks start "keeps dropping out" in the same run (about 1,126 characters together)."""
+    names = ["kokoro-tts :10201", "functiongemma-router :11436", "llama-server :11434"]
+    st: dict = {}
+    for b in (0, 3600):
+        for tt, ok in ((0, False), (300, False), (600, True)):
+            _, st = health.plan([C(n, ok, "x", code="no-answer") for n in names], st, now=b + tt)
+    _, st = health.plan([C(n, False, "x", code="no-answer") for n in names], st, now=4 * H)
+    items, new = health.plan([C(n, False, "x", code="no-answer") for n in names], st, now=4 * H + 300)
+    assert [i["kind"] for i in items] == ["flap"] * 3
+    assert len("\n\n".join(i["text"] for i in items)) > health.MSG_LIMIT
+    sent: list[str] = []
+    state, _g, ok = health.send_run(items, st, new, deliver=lambda m: sent.append(m) or "delivered")
+    assert ok and all(len(m) <= health.MSG_LIMIT for m in sent)
+    assert all(state[n]["flap"] for n in names)
+
+
+def test_an_already_dropping_out_service_still_gets_the_planned_window_guidance():
+    """Review PRRT_kwDOPZpkks635W6X: the long-drop line of an already-dropping-out speech service ignored the overrun and
+    said it would restart by itself; a service stopped for a planned window may need starting by hand."""
+    k = "kokoro-tts :10201"
+    st, _sent, rec = _steady_run(0.5, 0)
+    assert st[k]["flap"]
+    over = {"kind": "deploy", "until": rec + 300}
+    told: list[str] = []
+    t = rec + 600
+    while t <= rec + 600 + 2 * H:
+        lines, st = health.transitions([C(k, False, "x", code="no-answer", overrun=over)], st, now=t)
+        told += lines
+        t += 300
+    (long_line,) = told
+    assert long_line.startswith("I've lost my voice. This drop has lasted 60 minutes, longer than the earlier ones.")
+    assert "The planned update window ended" in long_line and health.TODO_OVERRUN in long_line
+    assert health.TODO_SELF not in long_line and long_line.endswith("(kokoro-tts: no-answer, window overran)")
+    # the "keeps dropping out" summary itself, when its third drop is an overrun, carries the guidance too
+    _sent, st = _replay(SAMPLE[:2], end=6 * H - 300)
+    lines: list[str] = []
+    for t in (6 * H, 6 * H + 300):
+        out, st = health.transitions([C(k, False, "x", code="no-answer", overrun={"kind": "test", "until": 6 * H - 60})],
+                                     st, now=t)
+        lines += out
+    assert len(lines) == 1 and "keeps dropping out" in lines[0]
+    assert health.TODO_OVERRUN in lines[0] and "window overran" in lines[0]
+
+
+# ── THE INVARIANT: no check is marked told unless every piece of text carrying its news reached the owner whole ──────
+
+def _told(s: dict) -> bool:
+    return bool(s.get("alerted") or s.get("flap"))
+
+
+def _norm(t: str) -> str:
+    return re.sub(r"\s", "", t)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_no_check_is_marked_told_unless_its_whole_text_was_delivered(seed):
+    """Randomised runs: checks drop, recover and flap (one with a code long enough to need splitting); every send is
+    delivered / uncertain / queued / failed (stored or not) / gave up; between runs the outbox delivers or gives up what
+    it holds. After every run: anything newly told (an outage or a dropping-out summary) and every recovery that was
+    cleared has its WHOLE item text among what the owner received, no received message is over the limit, and no
+    undelivered message was ever overwritten."""
+    import random
+    rnd = random.Random(seed)
+    checks = [("kokoro-tts :10201", "no-answer"), ("postgres", "not-ready"), ("memory", "300 MB free"),
+              ("containers", ", ".join(f"helper-{i}" for i in range(140)))]
+    down = {n: False for n, _c in checks}
+    box = FakeOutbox()
+    st: dict = {}
+    parked_texts: dict = {}
+    for step in range(400):
+        now = NOW + 300 * step
+        box.now = now
+        if box.entry is not None:
+            r = rnd.random()
+            if r < 0.4:
+                box.retry_delivers(now - 1)
+            elif r < 0.55:
+                box.gives_up()
+        for n in down:
+            if rnd.random() < 0.25:
+                down[n] = not down[n]
+        cs = [C(n, not down[n], "x", code=code if down[n] else "ok") for n, code in checks]
+        before = st
+        resolved, held = health.resolve_queued(before, box.status)
+        items = [] if held else health.plan(cs, resolved, now)[0]
+        outcomes = iter(rnd.choice(["delivered", "uncertain", "queued", "failed", "gave_up", "delivered"])
+                        for _ in range(10))
+        stored = rnd.random() < 0.5
+        st, _s, _ok, _h = health.run_cycle(cs, before, now, outbox=box.status,
+                                           deliver=lambda t: box.raise_(t, next(outcomes), stored))
+        got = _norm("".join(box.received))
+        released = set() if held else set((before.get(health.QUEUED_KEY) or {}).get("after") or {})
+        for n, _c in checks:
+            b, a = before.get(n, {}), st.get(n, {})
+            if (_told(a) and not _told(b)) or (b.get("alerted") and a.get("alerted") is False):
+                via_queue = n in released and resolved.get(n) != b      # its parked message was confirmed delivered
+                texts = parked_texts.get(n, []) if via_queue else [i["text"] for i in items if n in i["names"]]
+                assert texts, (seed, step, n)
+                assert all(_norm(t) in got for t in texts), (seed, step, n)
+        if st.get(health.QUEUED_KEY) and st.get(health.QUEUED_KEY) != before.get(health.QUEUED_KEY):
+            parked_texts = {n: [i["text"] for i in items if n in i["names"]] for n in st[health.QUEUED_KEY]["after"]}
+        assert all(len(m) <= health.MSG_LIMIT for m in box.received)
+        assert box.overwrites == 0, (seed, step)
 
 
 def test_past_the_message_cap_the_overflow_is_named_and_stays_pending(monkeypatch):

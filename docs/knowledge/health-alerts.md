@@ -19,13 +19,21 @@ more human, not like reading a log".
   never a port, an exception class, `DOWN:` or a path under home.
 - Usually ONE message per run (several new problems become one list); if a run's news would not fit the delivery
   limit (1000 characters) it is split into complete messages, at most 4, and past that the last one ends "And N more to
-  tell you next time: <plain names>" and those stay pending. A transition counts as told only when its message was
-  DELIVERED. A message the outbox merely QUEUES is not delivered: sending stops, and while it stays queued later runs
-  send nothing new (the outbox keeps one entry per code, so a new message would replace it); once it leaves the outbox
-  its checks count as told and the rest follow. ONE recovery, only for something alerted, saying how long
-  it lasted. Two consecutive failures still needed before any alert.
+  tell you next time: <plain names>" and those stay pending. One item longer than the limit is split at line or
+  sentence ends (`split_text`), never truncated by the delivery helper.
+- **The invariant:** no check is marked told unless every piece of text carrying its news was handed over whole (a
+  message of at most 1000 characters that `deliver()` reported delivered/uncertain, or that the outbox later recorded as
+  delivered). A message the outbox QUEUES (or a failed send it still holds) is not delivered: sending stops, and while
+  the outbox holds it later runs send nothing new (one entry per code, so a new message would replace it). Once it
+  leaves the outbox its checks count as told ONLY if the outbox's `delivered[health]` digest matches that exact text;
+  an entry that gave up or was pushed out proves nothing and its checks are said again. A check with another part
+  still unsent is never completed by a queued part landing. Enforced by
+  `test_no_check_is_marked_told_unless_its_whole_text_was_delivered`. ONE recovery, only for something alerted,
+  saying how long it lasted. Two consecutive failures still needed before any alert.
 - Dropping out: the 3rd alerted drop of a check within 6 h is said once as a summary; then only a drop longer than an
   hour is told, plus one closing line after 6 h with no new drop (state: `incidents`, `flap`, `flap_n`).
+  A planned window that overran keeps its guidance here too: the summary and the long-drop line name the window and
+  say someone technical may need to start it again (never "it normally restarts by itself").
 - Deterministic English, no model call. Delivery goes through the same outbox (`send_run`, `undelivered`); an undelivered
   summary is retried like an undelivered outage alert. Exact texts: `tests/unit/test_zoe_health_alerts.py`.
 

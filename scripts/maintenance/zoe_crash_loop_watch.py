@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -218,7 +219,8 @@ def _telegram_all(text: str, report=None) -> "tuple[str, int, int]":
 #
 # The outbox is ONE small JSON file, not a table: every sender (zoe-data's thread, three systemd timers) can reach it
 # with no database, while zoe-data or Postgres are the very things that may be down. It holds per alert only a fixed
-# code, timestamps, counts and the message text; a caller must pass text with NO household content (ops facts only).
+# code, timestamps, counts and the message text (and, per code, the sha256 of the last DELIVERED text, never the text);
+# a caller must pass text with NO household content (ops facts only).
 # It also keeps running totals (the durable raised-vs-delivered record), the open ``broken`` record while delivery
 # fails on a credential or a missing setting, and ``spells`` (the last SPELLS_KEPT broken spells, healed ones included)
 # that zoe-data turns into the owner's panel notification - the second channel, which does not use the Telegram
@@ -442,6 +444,9 @@ def _record(box: dict, claims: list[dict], done: list[tuple[dict, str, int]], no
         superseded = int(e.get("rev") or 0) != c["rev"]
         if res in ("delivered", "uncertain"):
             _bump(box, res)
+            # proof of WHICH text was handed over (a digest, never the text): a caller whose message was queued can tell
+            # "delivered later by a retry" from "left the outbox some other way" (gave up, pushed out). zoe_health uses it.
+            box.setdefault("delivered", {})[code] = {"digest": text_digest(c["text"]), "ts": now}
             if superseded:
                 e["next_ts"] = now
             else:
@@ -480,6 +485,11 @@ def _record(box: dict, claims: list[dict], done: list[tuple[dict, str, int]], no
             _marker(log, "queued", code, e["tries"], res, len(entries))
             out[code] = ("queued", res)
     return out
+
+
+def text_digest(text: str) -> str:
+    """sha256 of a delivered text, as recorded in the outbox's ``delivered`` map (one entry per code, the latest)."""
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
 
 
 def deliver(code: str, text: str, *, transport=None, now: "float | None" = None, sleep=time.sleep,
@@ -553,11 +563,13 @@ def drain(*, transport=None, now: "float | None" = None, sleep=time.sleep, log=N
 
 
 def outbox_status() -> dict:
-    """Read-only counts: pending, totals, the broken record and the broken spells (no message text)."""
+    """Read-only counts: pending, totals, the broken record, the broken spells and the last delivered text's digest per
+    code (no message text)."""
     if _live_outbox_under_test():
-        return {"pending": 0, "pending_codes": [], "totals": {}, "broken": None, "spells": []}
+        return {"pending": 0, "pending_codes": [], "delivered": {}, "totals": {}, "broken": None, "spells": []}
     box = _load_outbox()
     return {"pending": len(box["entries"]), "pending_codes": sorted(e.get("code", "?") for e in box["entries"]),
+            "delivered": box.get("delivered") if isinstance(box.get("delivered"), dict) else {},
             "totals": box["totals"], "broken": box.get("broken"), "spells": box.get("spells") or []}
 
 
