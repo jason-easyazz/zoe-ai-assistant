@@ -104,8 +104,8 @@ Not built yet: the panel card and the phone as surfaces (an offer waits for a ch
 
 **Forget reach.** Offers are derived data. An entity forget deletes every anticipation row, in any state, whose event
 title, sentence or arguments name the entity (`anticipation.erase_entity`, the cascade's `anticipation_offers` step); a
-topic forget deletes the open ones and the answered ones (`pending_suggestions.withdraw_matching`). The learning loop's
-votes ARE the answered rows, so a forgotten offer's vote goes with it. Inventory: [forget-reach.md](forget-reach.md).
+topic forget deletes the open ones (`pending_suggestions.withdraw_matching`, unchanged). The learning loop's votes ARE
+the answered rows, so an entity-forgotten offer's vote goes with it; a topic forget leaves answered rows (forgetting stays simple). Inventory: [forget-reach.md](forget-reach.md).
 
 ## The learning loop
 

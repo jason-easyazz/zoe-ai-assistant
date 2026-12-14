@@ -444,6 +444,7 @@ async def generate_for_user(user_id: str, *, now: Optional[datetime] = None, db:
             counts["events"] = len(events)
             for o in offers:
                 counts[o.kind] += 1
+            import erase_watermark
             if m == "on":
                 existing = await _rows(conn, uid)
                 for r in existing:
@@ -453,19 +454,33 @@ async def generate_for_user(user_id: str, *, now: Optional[datetime] = None, db:
                         await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**r["slots"], "outcome": "withdrawn"}, only_from=OPEN)
                         counts["withdrawn"] += 1
                 keys = {r["key"] for r in existing}
-                for o in offers:
-                    if o.key in keys:
-                        continue
-                    slots = {**o.slots, "surface_from": _iso(o.surface_from), "surfaced_n": 0}
-                    await conn.execute(
-                        "INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, list_type, when_hint,"
-                        " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
-                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
-                        (str(uuid.uuid4()), uid, SESSION, ACTION, (o.title or "")[:_TITLE_MAX], o.kind, _iso(o.expires_at), o.key,
-                         phrase(o.kind, o.slots, now), json.dumps(slots, sort_keys=True), _iso(now), MAX_SURFACED))
-                    keys.add(o.key)
-                    counts["stored"] += 1
-                await conn.commit()
+
+                async def write() -> list:
+                    ids = []
+                    for o in offers:
+                        if o.key in keys:
+                            continue
+                        slots = {**o.slots, "surface_from": _iso(o.surface_from), "surfaced_n": 0}
+                        ids.append(str(uuid.uuid4()))
+                        await conn.execute(
+                            "INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, list_type, when_hint,"
+                            " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
+                            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
+                            (ids[-1], uid, SESSION, ACTION, (o.title or "")[:_TITLE_MAX], o.kind, _iso(o.expires_at), o.key,
+                             phrase(o.kind, o.slots, now), json.dumps(slots, sort_keys=True), _iso(now), MAX_SURFACED))
+                        keys.add(o.key)
+                        counts["stored"] += 1
+                    await conn.commit()
+                    return ids
+
+                async def undo(ids: list) -> None:     # exactly the offers just inserted
+                    for oid in ids:
+                        await conn.execute("DELETE FROM pending_suggestions WHERE id = ?", (oid,))
+                    await conn.commit()
+                    counts["stored"] = 0
+                # offers from a calendar read before the member's erase (a night pass): checked right before and right after the inserts
+                if await erase_watermark.guarded_write(uid, "anticipation", write, undo) is None:
+                    return {**counts, "status": "erased_since_cycle"}
             await _engine_night(conn, uid, now, m, offers, counts, rules)
     except Exception as exc:  # noqa: BLE001 - the night pass must never break the digest
         logger.warning("ANTICIPATION mode=%s user=%s failed: %s", m, uid, type(exc).__name__)
@@ -534,22 +549,34 @@ async def _engine_night(conn: Any, uid: str, now: datetime, m: str, phase1: list
                 counts["withdrawn"] += 1
         keys = {r["key"] for r in existing}
         own_titles = {str(r[0]): str(r[1] or "") for r in await _all(conn, "SELECT id, title FROM events WHERE user_id = ?", (uid,))}
-        for o in fresh:
-            if o.key in keys:
-                continue
-            slots = {"engine": 1, "rule": o.rule, "template": o.template, "day": o.day, "start_date": o.day, "tool": o.tool,
-                     "args": o.args, "priority": o.priority, "sources": list(o.sources), "surface_from": _iso(o.surface_from),
-                     "surfaced_n": 0}
-            title = own_titles.get(_source_event(o.sources), "") or o.rule        # what a forget matches (the args are in the slots)
-            await conn.execute(
-                "INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, list_type, when_hint,"
-                " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
-                (str(uuid.uuid4()), uid, SESSION, ACTION, title[:_TITLE_MAX], o.rule, _iso(o.expires), o.key, o.text(now.astimezone(_tz())),
-                 json.dumps(slots, sort_keys=True), _iso(now), MAX_SURFACED))
-            keys.add(o.key)
-            counts["stored"] += 1
-        await conn.commit()
+        async def write() -> list:
+            ids = []
+            for o in fresh:
+                if o.key in keys:
+                    continue
+                slots = {"engine": 1, "rule": o.rule, "template": o.template, "day": o.day, "start_date": o.day, "tool": o.tool,
+                         "args": o.args, "priority": o.priority, "sources": list(o.sources), "surface_from": _iso(o.surface_from),
+                         "surfaced_n": 0}
+                title = own_titles.get(_source_event(o.sources), "") or o.rule        # what a forget matches (the args are in the slots)
+                ids.append(str(uuid.uuid4()))
+                await conn.execute(
+                    "INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, list_type, when_hint,"
+                    " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
+                    (ids[-1], uid, SESSION, ACTION, title[:_TITLE_MAX], o.rule, _iso(o.expires), o.key, o.text(now.astimezone(_tz())),
+                     json.dumps(slots, sort_keys=True), _iso(now), MAX_SURFACED))
+                keys.add(o.key)
+                counts["stored"] += 1
+            await conn.commit()
+            return ids
+
+        async def undo(ids: list) -> None:
+            for oid in ids:
+                await conn.execute("DELETE FROM pending_suggestions WHERE id = ?", (oid,))
+            await conn.commit()
+            counts["stored"] = 0
+        import erase_watermark
+        await erase_watermark.guarded_write(uid, "anticipation", write, undo)
     except Exception as exc:  # noqa: BLE001 - the pack is optional; phase 1's offers are already stored
         rules["error"] = 1
         logger.warning("ANTICIPATION_ENGINE mode=%s user=%s failed: %s", m, uid, type(exc).__name__)
@@ -721,7 +748,7 @@ async def _own_row(conn: Any, uid: str, row_id: str) -> Optional[dict]:
     return None
 
 
-async def _remind(conn: Any, uid: str, title: str, due_date: str, due_time: str, now: datetime) -> dict:
+async def _remind(conn: Any, uid: str, title: str, due_date: str, due_time: str, now: datetime, stamps_at: Optional[dict] = None) -> dict:
     from models import ReminderCreate
     from reminder_service import create_reminder_record
 
@@ -730,22 +757,23 @@ async def _remind(conn: Any, uid: str, title: str, due_date: str, due_time: str,
         raise LookupError("no user row")
     user = {"user_id": str(rows[0][0]), "role": str(rows[0][1] or "user"), "username": str(rows[0][2] or "")}
     return await create_reminder_record(ReminderCreate(title=title, due_date=due_date, due_time=due_time, visibility="personal"),
-                                        user=user, db=conn, now_utc=now)
+                                        user=user, db=conn, now_utc=now, stamps_at=stamps_at)
 
 
-async def _private_list(conn: Any, uid: str, name: str, items: Any) -> dict:
+async def _private_list(conn: Any, uid: str, name: str, items: Any, stamps_at: Optional[dict] = None) -> dict:
     import list_service
     import write_receipts
 
-    lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal")
+    lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal",
+                                                stamps_at=stamps_at)
     for text in items:
-        await list_service.create_item_record(conn, list_id=lst["id"], text=str(text))
+        await list_service.create_item_record(conn, list_id=lst["id"], text=str(text), user_id=uid)
     await conn.commit()
     write_receipts.record(uid, "list", lst["id"], "anticipation")
     return lst
 
 
-async def _do_engine(conn: Any, uid: str, s: dict, now: datetime) -> tuple[Optional[str], dict]:
+async def _do_engine(conn: Any, uid: str, s: dict, now: datetime, actor: Any, stamps_at: dict) -> tuple[Optional[str], dict]:
     """An engine offer's one action, with the exact arguments the rule stored (``anticipation_rules.TOOLS``)."""
     tool, a = str(s.get("tool") or ""), dict(s.get("args") or {})
     today = now.astimezone(_tz()).date()
@@ -755,23 +783,33 @@ async def _do_engine(conn: Any, uid: str, s: dict, now: datetime) -> tuple[Optio
 
         if not alarms.enabled():
             return None, {}
-        alarm = await alarms.create_alarm(conn, uid, time_hhmm=a["time_hhmm"], repeat="once", once_date=a["once_date"],
+        alarm = await alarms.create_alarm(conn, uid, actor=actor, time_hhmm=a["time_hhmm"], repeat="once", once_date=a["once_date"],
                                           label=a.get("label") or "", now=now.timestamp())
         return (f"Done - a one-off alarm for {_clock(a['time_hhmm'])} {when}. Your usual alarm stays as it is.", {"alarm_id": alarm.get("id")})
     if tool == "reminder.create":
-        rem = await _remind(conn, uid, str(a["title"]), str(a["due_date"]), str(a["due_time"]), now)
+        rem = await _remind(conn, uid, str(a["title"]), str(a["due_date"]), str(a["due_time"]), now, stamps_at)
         return f"Done - I'll remind you at {_clock(a['due_time'])} {when}.", {"reminder_id": rem.get("id")}
     if tool == "list.create":
-        lst = await _private_list(conn, uid, str(a["name"]), a.get("items") or ())
+        lst = await _private_list(conn, uid, str(a["name"]), a.get("items") or (), stamps_at)
         return "Done - I've started a private packing list with a few basics. Only you can see it.", {"list_id": lst["id"]}
     raise ValueError(f"unknown offer tool {tool!r}")
 
 
-async def _do(conn: Any, uid: str, r: dict, ev: Optional[Event], now: datetime) -> tuple[Optional[str], dict]:
-    """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``)."""
+async def _do(conn: Any, uid: str, r: dict, ev: Optional[Event], now: datetime, asked_as: Any = None, *,
+              stamps_at: Optional[dict] = None) -> tuple[Optional[str], dict]:
+    """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``). ``asked_as``: the alarms actor
+    ``answer`` made BEFORE it read the offer (its erase stamps are from then); a direct call makes one here. ``stamps_at``: the
+    snapshot ``answer`` took for the reminders / lists doors at the same moment; a direct call takes one here."""
+    import alarms as _alarms_door
+    import kernel_door
+    import list_service
+
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "lists")      # one snapshot for the two doors a "yes" can reach below
+    actor = _alarms_door.Viewer(user_id=uid)      # who a Zoe OS alarms ask is from: made first, it carries the erase stamps of NOW
     s, kind = r["slots"], r["kind"]
     if s.get("engine"):
-        return await _do_engine(conn, uid, s, now)
+        return await _do_engine(conn, uid, s, now, asked_as or actor, stamps_at)
     today = now.astimezone(_tz()).date()
     when = _day(_date(s.get("start_date")) or today, today)
     if kind == "wake":
@@ -779,28 +817,51 @@ async def _do(conn: Any, uid: str, r: dict, ev: Optional[Event], now: datetime) 
 
         if not alarms.enabled():
             return None, {}
-        alarm = await alarms.create_alarm(conn, uid, time_hhmm=s["wake_time"], repeat="once", once_date=s["start_date"],
+        alarm = await alarms.create_alarm(conn, uid, actor=asked_as or actor, time_hhmm=s["wake_time"], repeat="once", once_date=s["start_date"],
                                           label=f"{str(s.get('label') or 'Early').capitalize()} day", now=now.timestamp())
         return (f"Done - a one-off alarm for {_clock(s['wake_time'])} {when}. Your usual alarm stays as it is.",
                 {"alarm_id": alarm.get("id")})
     if kind == "leave":
-        rem = await _remind(conn, uid, f"Leave for your {s.get('label') or 'event'}", s["start_date"], s["leave_time"], now)
+        rem = await _remind(conn, uid, f"Leave for your {s.get('label') or 'event'}", s["start_date"], s["leave_time"], now, stamps_at)
         return (f"Done - I'll remind you to leave by {_clock(s['leave_time'])} {when}.", {"reminder_id": rem.get("id")})
     if kind == "packing":
         items = (PACKING_TRAVEL_DOCS if s.get("event_kind") in ("flight", "train") else ()) + PACKING_BASICS
-        lst = await _private_list(conn, uid, f"Packing: {((ev.title if ev else '') or 'trip').strip()[:60]}", items)
+        lst = await _private_list(conn, uid, f"Packing: {((ev.title if ev else '') or 'trip').strip()[:60]}", items, stamps_at)
         return ("Done - I've started a private packing list with a few basics. Only you can see it.", {"list_id": lst["id"]})
     raise ValueError(f"unknown offer kind {kind!r}")
 
 
-async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optional[datetime] = None, db: Any = None) -> str:
-    """Act on a yes / record a no. Always returns what to say; never claims a write that did not land."""
+def _alarm_reports_held():
+    """With the ALARMS door on, a Zoe OS door reached from ``answer`` (the alarm, or the reminder, a "yes" makes) reports only once
+    its block has ended. With it off, nothing is held: every other door reports as it did before alarms had a door (a reminder's
+    report goes out as its write returns). One flag read."""
+    import kernel_door
+    import os_shadow
+
+    return kernel_door.reports_after() if os_shadow.area_on("alarms") else contextlib.nullcontext()
+
+
+async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optional[datetime] = None, db: Any = None,
+                 stamps_at: Optional[dict] = None) -> str:
+    """Act on a yes / record a no. Always returns what to say; never claims a write that did not land. ``stamps_at``: the
+    snapshot of the request when its entry point took one (``execute_intent`` / ``execute_suggestion``): the alarms actor and
+    the reminders / lists doors below all carry it. A direct caller gets one taken here, before anything is read."""
+    import kernel_door
+
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "lists", "alarms", "timers")
     uid = (user_id or "").strip()
     now = now or datetime.now(timezone.utc)
     if _ASKED.get(uid, {}).get("id") == suggestion_id:
         _ASKED.pop(uid, None)
+    import alarms as _alarms_door
+
+    # who a Zoe OS alarms ask is from, made BEFORE the offer is read below: its erase stamps must not be newer than those reads
+    asked_as = _alarms_door.Viewer(user_id=uid, stamps_at=stamps_at)
     try:
-        async with _conn(db) as conn:
+        # alarms door on: a Zoe OS door reached from here (the alarm or the reminder a "yes" makes) reports only once this block
+        # has ended, never while the connection, or a transaction a caller holds on it, could still undo the row
+        async with _alarm_reports_held(), _conn(db) as conn:
             r = await _own_row(conn, uid, suggestion_id)
             if r is None or r["resolved"] != OPEN:
                 return STALE
@@ -819,7 +880,7 @@ async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optiona
             if not await _set(conn, r["id"], uid, resolved=CLAIMED, slots=s, only_from=OPEN):
                 return STALE           # a second "yes" (the card and the voice at once): only one runs the tool
             try:
-                reply, receipt = await _do(conn, uid, r, ev, now)
+                reply, receipt = await _do(conn, uid, r, ev, now, asked_as, stamps_at=stamps_at)  # type: ignore[arg-type]
             except Exception as exc:  # noqa: BLE001 - the write did not land: the offer stays open, the reply says so
                 logger.warning("ANTICIPATION_ACT user=%s kind=%s failed: %s", uid, r["kind"], type(exc).__name__)
                 await _set(conn, r["id"], uid, resolved=OPEN, slots=s, only_from=CLAIMED)
@@ -839,7 +900,7 @@ async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optiona
         return FAILED
 
 
-async def execute_if_ours(suggestion_id: str, user_id: str) -> Optional[dict]:
+async def execute_if_ours(suggestion_id: str, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[dict]:
     """The card's accept route (``pending_suggestions.execute_suggestion``): our row -> the ``execute_suggestion`` result shape;
     any other row -> None (the caller carries on). ``off`` = None with no I/O."""
     if mode() == "off":
@@ -851,7 +912,7 @@ async def execute_if_ours(suggestion_id: str, user_id: str) -> Optional[dict]:
         return None
     if r is None:
         return None
-    reply = await answer(user_id, suggestion_id, True)
+    reply = await answer(user_id, suggestion_id, True, stamps_at=stamps_at)
     ok = reply not in (FAILED, STALE, GONE)
     return {"ok": ok, "action": ACTION, "result": {"reply": reply}} if ok else {"ok": False, "error": reply}
 

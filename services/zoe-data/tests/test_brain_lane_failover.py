@@ -1973,3 +1973,61 @@ async def test_a_disconnected_turn_that_never_dialled_flue_touches_no_breaker_st
     assert (
         bd._circuit_open() is True
     ), "the fallback lane answering says nothing about flue's reachability"
+
+
+# ── never fail over after a write (turn_writes) ──────────────────────────────
+# FlueTransportError already means "not admitted", so this is the second guard: whatever the transport says, a turn
+# during which a write was dispatched for this user is not re-run on the core lane.
+# Negative control run while writing these: deleting the ``_written_since(...)`` branch in either failover wrapper makes
+# the matching test below fail (the core lane is dispatched: AssertionError from _boom_core).
+
+
+class _WroteThenRefusedClient(_RefusedClient):
+    async def post(self, *a, **k):
+        import turn_writes
+
+        turn_writes.note_write("member-f1", "list_add")
+        return await super().post(*a, **k)
+
+
+@pytest.fixture
+def _marker():
+    import turn_writes
+
+    turn_writes._counts.clear()
+    yield
+    turn_writes._counts.clear()
+
+
+@pytest.mark.asyncio
+async def test_no_oneshot_failover_after_a_write(monkeypatch, caplog, _marker):
+    import brain_dispatch as bd
+    import httpx
+    import zoe_flue_client
+
+    _flue_backend(monkeypatch)
+    monkeypatch.setenv("ZOE_BRAIN_FAILOVER", "1")
+    _boom_core(monkeypatch)
+    monkeypatch.setattr(httpx, "AsyncClient", _WroteThenRefusedClient)
+
+    with caplog.at_level(logging.INFO, logger="brain_dispatch"):
+        out = await bd.brain_oneshot("add oats", "s1", "member-f1")
+
+    assert out == zoe_flue_client._FALLBACK_TEXT
+    assert any("outcome=no_failover" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_no_streaming_failover_after_a_write(monkeypatch, _marker):
+    import brain_dispatch as bd
+    import httpx
+    import zoe_flue_client
+
+    _flue_backend(monkeypatch)
+    monkeypatch.setenv("ZOE_BRAIN_FAILOVER", "1")
+    _boom_core(monkeypatch)
+    monkeypatch.setattr(httpx, "AsyncClient", _WroteThenRefusedClient)
+
+    chunks = [c async for c in bd.brain_streaming("add oats", "s1", "member-f1")]
+
+    assert "".join(chunks).strip() == zoe_flue_client._FALLBACK_TEXT.strip()

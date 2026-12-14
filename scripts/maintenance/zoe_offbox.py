@@ -37,11 +37,14 @@ age-encrypted (``index.json.age``). The stage holds ciphertext only.
 Commands (all print no secret; read-only towards the box's data):
 
     zoe_offbox.py check            # config + tools + guards, no network
-    zoe_offbox.py backup           # nightly (zoe-offbox-backup.timer)
+    zoe_offbox.py configured       # read-only yes/no for the night flow: exit 0 configured, 6 not configured (no network, no alert)
+    zoe_offbox.py backup           # nightly: a post-restore stage of the night flow (zoe-offbox-backup.service; no timer since 2026-12-01)
     zoe_offbox.py drill [--force]  # monthly restore + checksum + retention check (zoe-backup-verify)
     zoe_offbox.py restore --identity FILE --tier T --target DIR [--snapshot ID]   # OWNER, disaster recovery
 
-Exit: 0 ok, 1 failure (alerted), 2 bad invocation / not configured, 3 refused (quiet hours, low memory).
+Exit: 0 ok, 1 failure (alerted), 2 bad invocation / not configured, 3 refused (quiet hours, low memory);
+``configured`` alone answers 6 (EXIT_NOT_CONFIGURED) for not configured, so the night flow can SKIP its off-box stage on a box
+without it instead of starting a unit that fails every night (2 stays ambiguous with argparse's bad invocation).
 """
 from __future__ import annotations
 
@@ -107,6 +110,7 @@ ZOE_TREE_EXCLUDES = (
     "omi-repass",              # the night re-pass's hypotheses (the words, 7-day retention) + worker outputs (speaker embeddings): never off-box
     "recall-gate-trace",       # the owner's opt-in recall-gate trace: raw turns + row text, 7-day retention; never off-box
     "compaction-salvage-*",    # transient emergency spill files
+    "os-shadow",               # the Zoe OS shadow's state: a disposable copy that settles before it holds data and is never copied back by hand (os_shadow.py --restore)
     "env", "secrets",          # the secrets tier owns these
 )
 # ssl/ and config/ (SECRET_TREES, below) are walked RECURSIVELY as Sources: the relay's household CA lives in ssl/relay/
@@ -493,6 +497,10 @@ class NotConfigured(Exception):
     pass
 
 
+#: ``configured``'s answer for "off-box backup is not set up on this box" (night_window.py OFFBOX_NOT_CONFIGURED_RC; a test pins the two together)
+EXIT_NOT_CONFIGURED = 6
+
+
 class Refused(Exception):
     def __init__(self, msg: str, alert: bool = True):
         super().__init__(msg)
@@ -573,7 +581,18 @@ def load_config(p: Paths) -> Config:
                   limit_upload_kib=int(vals.get("ZOE_BACKUP_LIMIT_UPLOAD_KIB", "2048") or 0))
 
 
+def night_flow_stage() -> bool:
+    """True while the night flow's post-restore stage runs this process (the flow sets NIGHT_FLOW_STAGE=1 in the user manager for the length of the stage; docs/knowledge/night-flow-plan-2026-12-01.md).
+    The 12B is gone and everything is restored by then, so the clock and the night unit being active no longer mean "the 12B owns the box" - but an OPEN sleep (the WINDOW_OPEN marker) still does."""
+    if os.environ.get("NIGHT_FLOW_STAGE") != "1":
+        return False
+    marker = Path(os.environ.get("NIGHT_DIR", str(Path.home() / ".zoe" / "night-window"))) / "WINDOW_OPEN"
+    return not marker.exists()
+
+
 def in_quiet_hours(now: datetime) -> bool:
+    if night_flow_stage():
+        return False
     t = (now.hour, now.minute)
     return QUIET_START <= t < QUIET_END
 
@@ -645,20 +664,31 @@ def backup_tier(cfg: Config, tier: str, paths: list[Path]) -> str:
 # ── alerting ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
 
-def alert(text: str) -> None:
-    """Telegram via the crash-loop watcher's sender (a separate process from zoe-data). Never carries a secret."""
+def alert(text: str) -> bool:
+    """Telegram via the crash-loop watcher's sender (a separate process from zoe-data). Never carries a secret.
+
+    Returns True when the alert was HANDED OFF: the shared ``deliver()`` returned any outcome but ``failed`` (delivered,
+    uncertain, held in the outbox for retry, or given up loudly), or alerts are switched off on purpose
+    (``ZOE_OFFBOX_NO_ALERT``). False when it was not: ``deliver()`` returned ``failed`` (the outbox could not store it -
+    it never sends unstored) or the sender could not be loaded / raised. Never raises an Exception; a caller that keeps
+    a cadence (the restore drill) records "alerted" only on True."""
     print(f"ALERT: {text}", file=sys.stderr)
     if os.environ.get("ZOE_OFFBOX_NO_ALERT"):
-        return
+        return True
     try:
         spec = importlib.util.spec_from_file_location("_clw", REPO_ROOT / "scripts" / "maintenance" /
                                                       "zoe_crash_loop_watch.py")
         mod = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
         spec.loader.exec_module(mod)
-        mod.deliver("backup", f"Zoe backup: {text}")   # the shared outbox retries it if Telegram is down
+        outcome, reason = mod.deliver("backup", f"Zoe backup: {text}")   # the shared outbox retries it if Telegram is down
     except Exception as exc:  # noqa: BLE001 - the alert path must never mask the failure it reports
         print(f"alert not delivered: {type(exc).__name__}", file=sys.stderr)
+        return False
+    if outcome == "failed":
+        print(f"alert not handed off: {reason}", file=sys.stderr)
+        return False
+    return True
 
 
 # ── commands ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -940,6 +970,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check")
+    sub.add_parser("configured", help="read-only: exit 0 configured, 6 not configured (the night flow asks before starting its off-box stage)")
     nt = sub.add_parser("notify", help="send one alert line (used by zoe-backup-verify.sh)")
     nt.add_argument("text")
     b = sub.add_parser("backup")
@@ -959,6 +990,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         alert(ns.text)
         return 0
     p = Paths.from_env()
+    if ns.cmd == "configured":
+        # "Not configured" = the owner never set it up: no offbox.env at all (the same test zoe-backup-verify.sh uses for the off-box drill). A config that EXISTS but is
+        # half-filled or unsafe answers "configured", so the run starts and fails or refuses LOUDLY, exactly as it always has. No network, no alert, nothing read but a stat.
+        if not (p.config_dir / "offbox.env").is_file():
+            print("not configured: no offbox.env (runbook: offbox-backup.md)")
+            return EXIT_NOT_CONFIGURED
+        print("configured")
+        return 0
     now = datetime.now().astimezone()
     try:
         cfg = load_config(p)

@@ -1,3 +1,4 @@
+from typing import Any
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
 from datetime import datetime
@@ -183,6 +184,8 @@ class ReminderCreate(BaseModel):
     due_time: Optional[str] = None
     recurring_pattern: Optional[str] = None
     visibility: str = "personal"
+    # A retry token (issue #2819): the same (member, request_id) twice is ONE reminder. Honoured only with ZOE_REMINDER_REQUEST_ID on.
+    request_id: Any = None        # not validated here: with the flag off it is ignored exactly as an unknown field was; reminder_service checks it when on
 
 
 class ReminderUpdate(BaseModel):
