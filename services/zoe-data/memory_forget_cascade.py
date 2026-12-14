@@ -37,6 +37,10 @@ stored anywhere new):
                               or whose name / email names the entity, loses the link AND the name and email (the row
                               stays, anonymous, so the event keeps its shape); the desktop calendar's legacy
                               ``events.metadata.attendees`` entries are dropped the same way. Undo does not relink.
+  * ``calendar_events``     - the member's OWN events (``calendar_forget.redact_entity``, soft-deleted and synced copies too): the
+                              name is REDACTED in place from the title, place, description, links and metadata (``[forgotten]``, the
+                              chat-title marker; a title of nothing else becomes "Event"); date, time, owner, visibility, attendees
+                              and alarms stay. A provider re-sync of a changed synced event can bring the provider's own text back.
 
 Every step is independent: a missing table or a DB blip in one never blocks the others. A step that fails is retried
 once, and if it still fails it is RECORDED (``CascadeResult.failed``) and logged at ERROR - never swallowed: the caller
@@ -77,10 +81,10 @@ RETRY_DELAY_S = 0.25   # one retry of a failed step after this pause (a pool bli
 #: The cascade's fixed step labels (what ``CascadeResult.failed`` holds and what a pending marker is keyed by). ``database`` is the
 #: connection itself: when it is pending every DB step is.
 DB_STEPS = frozenset(("portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
-                      "calendar_attendees", "anticipation_offers", "value_registry"))
+                      "calendar_attendees", "calendar_events", "anticipation_offers", "value_registry"))
 DB_LABELS = DB_STEPS.union(("database",))
 ALL_LABELS = ("database", "portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
-              "calendar_attendees", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
+              "calendar_attendees", "calendar_events", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
               "self_review", "night_extract", "conversation_notes", "value_registry", "value_registry_topic", "routines",
               "notifications", "os_shadow")
 #: a TOPIC forget whose registry erase failed (``forget_topic``): the retracted turns' ids cannot be stored in the ledger (hashes of
@@ -102,6 +106,7 @@ class CascadeResult:
     contacts: int = 0       # contact-model rows removed / tombstoned (0053)
     voiceprints: int = 0    # learned voiceprints erased
     attendees: int = 0
+    events: int = 0         # calendar events whose words were redacted
     offers: int = 0         # anticipation offers deleted
     person_ids: list[str] = field(default_factory=list)
     closed_at: str = ""
@@ -118,7 +123,8 @@ class CascadeResult:
 
     @property
     def touched(self) -> bool:
-        return bool(self.summary_cleared or self.people or self.contacts or self.voiceprints or self.attendees or self.offers)
+        return bool(self.summary_cleared or self.people or self.contacts or self.voiceprints or self.attendees or self.events
+                    or self.offers)
 
 
 def _now_iso() -> str:
@@ -346,8 +352,8 @@ async def _cascade(user_id: str, name: str, rx, res: CascadeResult, db) -> Casca
         logger.error("FORGET_CASCADE_INCOMPLETE user=%s steps=%s - the forget is not confirmed", user_id, ",".join(res.failed))
         await _mark_pending(user_id, res.failed)
     logger.info("memory_forget_cascade: user=%s portrait=%d card=%d loops=%d candidates=%d people=%d edges=%d contacts=%d "
-                "voiceprints=%d attendees=%d", user_id, res.portrait, res.card, res.loops, res.candidates, res.people, res.edges,
-                res.contacts, res.voiceprints, res.attendees)
+                "voiceprints=%d attendees=%d events=%d", user_id, res.portrait, res.card, res.loops, res.candidates, res.people,
+                res.edges, res.contacts, res.voiceprints, res.attendees, res.events)
     if res.complete:
         await retry_pending(user_id, db=db)         # an earlier forget's unfinished steps, now that the database answers
     return res
@@ -570,6 +576,12 @@ async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[froze
             await db.commit()
         return n
 
+    async def calendar_events() -> int:
+        import calendar_forget
+
+        # the member's own events naming the entity: the words are redacted in place, the appointment stays
+        return await calendar_forget.redact_entity(db, user_id, rx)
+
     async def anticipation_offers() -> int:
         import anticipation
 
@@ -603,6 +615,8 @@ async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[froze
         res.voiceprints = await _step("voiceprints", voiceprints, res)
     if want("calendar_attendees"):
         res.attendees = await _step("calendar_attendees", attendees, res)
+    if want("calendar_events"):
+        res.events = await _step("calendar_events", calendar_events, res)
     if want("anticipation_offers"):
         res.offers = await _step("anticipation_offers", anticipation_offers, res)
     if want("value_registry"):

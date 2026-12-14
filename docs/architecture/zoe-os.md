@@ -2,12 +2,14 @@
 type: architecture
 title: Zoe OS - one spine every part plugs into
 date: 2026-11-14
-status: design record plus a lab prototype (labs/zoe-os/). Nothing here is wired to production; no flag exists yet.
+status: design record plus a lab prototype (labs/zoe-os/). Written before the build; since then the doors and ZOE_OS_* flags exist in zoe-data (all default off in the code), see the status note below and zoe-os-cutover-plan.md.
 prototype: labs/zoe-os/ (stdlib Python, SQLite in a temp dir, a kernel process behind a Unix socket, synthetic people only)
 related: zoe-abilities.md, identity-presence-engine.md, communication-preferences.md, anticipation-loop.md, credential-vault.md
 ---
 
 # Zoe OS: one spine every part plugs into
+
+> **Status note 2026-12-08:** the 'no flag exists yet' status originally on this page is out of date. As of 2026-12-08 the code has door files in `services/zoe-data/` (`kernel_door.py`, `action_doors.py`, `lookup_door.py`, `memory_door.py`, `message_door.py`, `routine_door.py`, plus the shadow in `os_shadow.py`) and `ZOE_OS_*` switches for lists, notes, journal, reminders, alarms, calendar, people, music, home, memory, lookups, messages and routines, every one defaulting to `off` in `flag_registry.py`; the lab kernel is `labs/zoe-os/` and the unit is `scripts/setup/systemd/zoe-os-shadow-kernel.service`. What is switched on live is not recorded here; see [the cutover plan](zoe-os-cutover-plan.md).
 
 This record is written for a reader who has never seen the project. Zoe is a household assistant that runs on
 a small computer in the home: a local language model, speech in and out, a memory, calendar, lists, reminders,

@@ -886,6 +886,7 @@
     "\\bI(?:'ll|\u2019ll| will|'m going to|\u2019m going to| am going to)\\s+(?:also |just |definitely |gladly )?(?:check\\s+(?:back|in|on\\s+you|with\\s+you)|follow\\s+up|circle\\s+back|touch\\s+base|come\\s+back\\s+to\\s+(?:you|this|that|it)|ask\\s+(?:you\\s+)?(?:again|how))\\b"
    ]
   },
+  "condition_guards": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
   "guards": [
    "\\bif\\s+(?:you|i)\\b", "\\bwhen\\s+you\\b", "\\bonce\\s+you\\b", "\\bunless\\b", "\\blet\\s+me\\s+know\\b", "\\btell\\s+me\\b",
    "\\bwant\\s+me\\s+to\\b", "\\bwould\\s+you\\s+(?:like|want)\\b", "\\bshall\\s+I\\b", "\\bshould\\s+I\\b", "\\bI\\s+(?:can|could|might|may)\\b",
