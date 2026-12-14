@@ -198,6 +198,14 @@ Pinned by `tests/test_session_poison_claims.py` (a multi-turn test drives the re
 against a fake sidecar that copies its last write turn, as the live model did: flag on, turn 2 calls the tool; flag off, it
 does not).
 
+**The "yes" to "want me to try again?" (live voice, 2026-11-29).** The note said the user "was told so", not that they were
+ASKED; the sidecar's history holds the claim, never the question, so a bare "Yes" next turn answered nothing ("I don't see any
+new information"). When the line the user heard ends in a question (`write_claim_guard._offers_retry`: not a quiet emotional
+drop, not a removal / forget statement), the note's `{retry}` slot carries `correction_retry_note` ("That reply asked them
+whether to try again, so a yes now means: make that same change now with the right tool call, ..."). The newest replacement
+decides. A fixed sentence (no turn words, nothing of another member, nothing forgotten); with no retry offer the bytes are
+main's. Pinned by the section-3 tests in `tests/test_session_poison_claims.py`.
+
 **Timer status reads are NOT tool-backed.** The brain has `set_timer` but no timer list/status tool (zoe-data has
 `skybridge_service.active_timers_for`, no intent exposes it), so "how long's left on the pasta timer?" reaching the brain is
 answered from its history ("still running for 12 minutes" - invented). Ledgered in `open-problems.md`.
@@ -279,3 +287,39 @@ unrecognised voice (no durable memory pass runs), an off-the-record turn, a forg
 ("did you save ...", which asks about earlier writes) or words shorter than the digest reads (4). It never vouches for a list,
 calendar, reminder or forget claim. If the capture then fails it is counted and logged (`memory pass ... FAILED`), as before.
 Pinned by `tests/test_qa6a_memory_fixes.py`.
+
+## Every kind, one table (live test, 2026-12-06)
+
+A typed-chat run on demo users caught false list / reminder claims but passed, with no tool call and no kernel action: a journal
+entry "added" (`journal` was an untracked `other_targets` noun), a calendar event "moved" / "rescheduled" (no change verb existed), two
+forgets ("I've taken out the detail" - no target noun; "Done - I've forgotten." - the verb needed a particle), "I'm setting the aircon
+to 23" (no device noun for `set`), and bare promises ("I'll start a new list ...", "I'll set it"). On a later, unrelated turn the brain
+re-narrated the previous reminder claim and the guard answered "I didn't manage to add that".
+
+What changed, all in `lexicons_data/write_claims.json` unless named:
+
+| kind | recognised by | evidence (receipt kind, this turn) | no tool at all -> |
+|---|---|---|---|
+| list / list_removed / reminder / calendar / note / memory / forget / timer / device | as before | as before | - |
+| journal | target nouns `journal`, `entry` (a `fallback_kinds` kind) | `journal` (`routers/system.py` `intent_dispatch`, on the executor's confirmed result: `_RECEIPT_ON_SUCCESS`) | - |
+| calendar_changed / reminder_changed / timer_changed / note_changed | `action: change` verbs (`moved`, `shifted`, `rescheduled`, `changed`, promise `move` ...; `unless_next` keeps "moved on" out) -> `change_kinds` | the `*_changed` receipt (no brain tool makes one yet, so today every such claim is unbacked) | `cant_by_kind` |
+| calendar_removed / reminder_removed / timer_removed | as before | as before | `cant_by_kind` |
+| forget | also `taken out the detail` (`removal_only_targets.memory`) and a bare "I've forgotten." on a forget turn | `forget` | - |
+| device (set) | `set` / `setting` + a device noun (`fallback_kinds`: "a reminder to check the heater" stays a reminder) | `device` | - |
+| message | `sent` + message noun, `texted`, promise `text` / `send` | `message` (no writer yet) | `cant_by_kind` |
+| music | `playing`, `queued`, promise `play` | none yet | LOG ONLY (`log_only_kinds`): "now playing" also describes |
+
+"Can't yet" is data: `_kind_tools` maps a kind to the brain tools that could make it; when none is in `self_model_registry.json` the
+claim gets `cant_by_kind` ("I haven't changed your calendar - I can't move or change events yet."), otherwise `honest_by_kind`. Adding
+the tool flips the line. An imperative request naming one kind ("set the temperature to 23") supplies the kind of an untargeted promise
+("I'll set it.") the way a deferred fast-path write does.
+
+Cross-turn: the guard remembers, per session, the areas of the claim it last replaced and a HASHED fingerprint of its content words
+(30 min; no words kept). A later claim of only those areas that repeats mostly the same content (>= 60%), on a turn whose words name
+none of them and that is not a short yes ("and bread" after a replaced milk claim is new content and is replaced as usual) ("yes please" answers the retry offer and is judged as usual), is
+dropped silently (`action=dropped`); the honest line is said only if nothing else of the reply is left. Every judged claim logs
+`WRITE_CLAIM_DECISION kind=... claim=done|promise evidence=yes|no action=kept|replaced|logged|dropped`, never a word of the turn.
+
+Still open: a follow-up question answered from the false claim in the chat history ("when is my check-up?" -> the false day) is a
+recall problem, not this guard's. Pinned by `tests/test_write_claim_kinds.py` (per-kind table, the live cases, the cross-turn case,
+two negative controls, a 44-reply truthful corpus).

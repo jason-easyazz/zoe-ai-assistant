@@ -20,9 +20,9 @@ OWNER = "owner-a"
 SCHEMA = (
     "CREATE TABLE auth_users (user_id TEXT PRIMARY KEY, username TEXT, role TEXT NOT NULL, password_hash TEXT, created_at TEXT, "
     "is_active INTEGER DEFAULT 1)",
-    "CREATE TABLE passcodes (user_id TEXT, is_active INTEGER DEFAULT 1)",
+    "CREATE TABLE passcodes (user_id TEXT, is_active INTEGER DEFAULT 1, expires_at TEXT)",
     "CREATE TABLE panels (panel_id TEXT PRIMARY KEY, name TEXT NOT NULL, room_id TEXT, is_active INTEGER DEFAULT 1)",
-    "CREATE TABLE device_tokens (panel_id TEXT, revoked INTEGER DEFAULT 0)",
+    "CREATE TABLE device_tokens (panel_id TEXT, revoked INTEGER DEFAULT 0, expires_at TEXT)",
     "CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT, slug TEXT)",
     "CREATE TABLE speaker_profiles (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, sample_count INTEGER DEFAULT 0, enrolled_at TEXT, "
     "consent_at TEXT, model_id TEXT)",
@@ -33,7 +33,7 @@ SCHEMA = (
     "CREATE TABLE push_subscriptions (user_id TEXT, endpoint TEXT)",
     "CREATE TABLE user_preferences (user_id TEXT PRIMARY KEY, prefs TEXT)",
     "CREATE TABLE phone_devices (id TEXT PRIMARY KEY, user_id TEXT, revoked INTEGER DEFAULT 0)",
-    "CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, is_active INTEGER DEFAULT 1)",
+    "CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, is_active INTEGER DEFAULT 1, deleted INTEGER DEFAULT 0)",
     "CREATE TABLE lists (id TEXT PRIMARY KEY, user_id TEXT, deleted INTEGER DEFAULT 0)",
     "CREATE TABLE member_modes (user_id TEXT PRIMARY KEY, mode TEXT, minor INTEGER DEFAULT 0)",
     "CREATE TABLE connected_accounts (id TEXT PRIMARY KEY, user_id TEXT, kind TEXT, status TEXT)",
@@ -91,14 +91,14 @@ def test_probe_a_set_up_household(store, tmp_path, monkeypatch):
         f"INSERT INTO auth_users VALUES ('{OWNER}', 'o', 'admin', 'hash', '1', 1)",
         "INSERT INTO auth_users VALUES ('kid-b', 'k', 'child', 'hash', '2', 1)",
         "INSERT INTO member_modes VALUES ('kid-b', 'kid', 1)",
-        f"INSERT INTO passcodes VALUES ('{OWNER}', 1)",
+        f"INSERT INTO passcodes VALUES ('{OWNER}', 1, NULL)",
         "INSERT INTO rooms VALUES ('r1', 'Kitchen', 'kitchen')",
         "INSERT INTO panels VALUES ('panel-x1', 'Kitchen panel', 'r1', 1)",
-        "INSERT INTO device_tokens VALUES ('panel-x1', 0)",
+        "INSERT INTO device_tokens VALUES ('panel-x1', 0, NULL)",
         ("INSERT INTO speaker_profiles VALUES ('s1', ?, 3, '2026-11-14 09:00:00', '2026-11-14 09:00:00', ?)",
          (OWNER, speaker_models.RESNET34_MODEL_ID)),
         f"INSERT INTO user_preferences VALUES ('{OWNER}', '{{\"telegram_id\": \"1\"}}')",
-        f"INSERT INTO reminders VALUES ('m1', '{OWNER}', 1)",
+        f"INSERT INTO reminders VALUES ('m1', '{OWNER}', 1, 0)",
         f"INSERT INTO connected_accounts VALUES ('c1', '{OWNER}', 'calendar', 'active')",
     ]
     f = gather(store, rows, backup_dir=str(tmp_path))
@@ -111,7 +111,7 @@ def test_probe_a_set_up_household(store, tmp_path, monkeypatch):
 
 def test_probe_default_panel_name_and_missing_room(store, tmp_path):
     base = [f"INSERT INTO auth_users VALUES ('{OWNER}', 'o', 'admin', 'hash', '1', 1)",
-            "INSERT INTO panels VALUES ('panel-ab12', 'Panel-AB12', NULL, 1)", "INSERT INTO device_tokens VALUES ('panel-ab12', 0)"]
+            "INSERT INTO panels VALUES ('panel-ab12', 'Panel-AB12', NULL, 1)", "INSERT INTO device_tokens VALUES ('panel-ab12', 0, NULL)"]
     f = gather(store, base, backup_dir=str(tmp_path))
     assert f.panel_paired is True and f.panel_named is False
     g = gather(store, ["UPDATE panels SET name = 'Hall', room_id = 'gone'"], backup_dir=str(tmp_path))
@@ -119,7 +119,7 @@ def test_probe_default_panel_name_and_missing_room(store, tmp_path):
 
 
 def test_probe_revoked_token_is_not_paired(store, tmp_path):
-    f = gather(store, ["INSERT INTO panels VALUES ('p1', 'Hall', NULL, 1)", "INSERT INTO device_tokens VALUES ('p1', 1)"],
+    f = gather(store, ["INSERT INTO panels VALUES ('p1', 'Hall', NULL, 1)", "INSERT INTO device_tokens VALUES ('p1', 1, NULL)"],
                backup_dir=str(tmp_path))
     assert f.panel_paired is False
 
@@ -157,3 +157,50 @@ def test_probe_defer_round_trip_and_expiry(store, tmp_path):
     inside, after, modalities = asyncio.run(go())
     assert inside.deferred == frozenset({"backup_target"}) and after.deferred == frozenset()
     assert modalities == ["setup:backup_target"]          # never 'voice': the enrolment offer policy cannot see it
+
+
+@pytest.mark.parametrize("panel_id", [None, "p1"])
+@pytest.mark.parametrize("tokens, paired", [
+    ([(0, (NOW - timedelta(seconds=1)).isoformat())], False),
+    ([(0, NOW.isoformat())], False),
+    ([(0, (NOW + timedelta(seconds=1)).isoformat())], True),
+    ([(0, None)], True),
+    ([(1, (NOW + timedelta(days=1)).isoformat())], False),
+    ([(0, (NOW - timedelta(days=1)).isoformat()), (0, (NOW + timedelta(days=1)).isoformat())], True),
+    ([(0, "unreadable")], False),
+    ([(0, "2026-11-14 10:00:01")], True),
+    ([(0, "2026-11-14T11:00:00+01:00")], False),
+], ids=["expired", "expires-now", "valid", "no-expiry", "revoked", "expired-and-valid", "unreadable",
+        "naive-utc", "offset-expires-now"])
+def test_probe_panel_requires_a_valid_token(store, tmp_path, panel_id, tokens, paired):
+    rows = ["INSERT INTO rooms VALUES ('r1', 'Hall', 'hall')",
+            "INSERT INTO panels VALUES ('p1', 'Hall', 'r1', 1)"]
+    rows.extend(("INSERT INTO device_tokens VALUES ('p1', ?, ?)", token) for token in tokens)
+    f = gather(store, rows, panel_id=panel_id, backup_dir=str(tmp_path))
+    assert f.panel_paired is paired
+    assert f.panel_named is paired
+    named = next(s for s in fb.evaluate(f) if s.id == "panel_named")
+    assert (named.state == fb.DONE) is paired
+
+
+@pytest.mark.parametrize("expires_at, usable", [(None, True), ("2999-01-01T00:00:00", True), ("2000-01-01T00:00:00", False),
+                                                ("not a date", False)])
+def test_probe_an_expired_owner_pin_is_not_a_pin(store, tmp_path, expires_at, usable):
+    """zoe-auth refuses a passcode past its expires_at (``verify_passcode``), so the checklist must not mark the PIN step done."""
+    f = gather(store, [f"INSERT INTO auth_users VALUES ('{OWNER}', 'o', 'admin', 'hash', '1', 1)",
+                       (f"INSERT INTO passcodes VALUES ('{OWNER}', 1, ?)", (expires_at,))], backup_dir=str(tmp_path))
+    assert f.owner_pin is usable
+
+
+def test_probe_a_deleted_reminder_is_not_a_first_win(store, tmp_path):
+    """``delete_reminder`` sets ``deleted`` and leaves ``is_active``: the owner's only (deleted) reminder is not a first win."""
+    f = gather(store, [f"INSERT INTO auth_users VALUES ('{OWNER}', 'o', 'admin', 'hash', '1', 1)",
+                       f"INSERT INTO reminders VALUES ('m-del', '{OWNER}', 1, 1)"], backup_dir=str(tmp_path))
+    assert f.first_win is False
+
+
+def test_probe_one_failed_phone_channel_is_unknown_not_unlinked(store, tmp_path):
+    """Two channels read "not linked" and one read FAILS: the owner may be linked through the failed one, so the step is unknown."""
+    f = gather(store, [f"INSERT INTO auth_users VALUES ('{OWNER}', 'o', 'admin', 'hash', '1', 1)", "DROP TABLE phone_devices"],
+               backup_dir=str(tmp_path))
+    assert f.phone_linked is None

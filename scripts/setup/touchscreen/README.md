@@ -4,7 +4,7 @@ This directory stores version-controlled templates for the Zoe touchscreen kiosk
 
 ## Live panel state — current source of truth (verified 2026-06-26)
 
-`config.json` here is a **byte-exact mirror of what the `zoe-touch` panel (192.168.1.61)
+`config.json` here is a **byte-exact mirror of what the `zoe-touch` panel (<panel-address>)
 actually runs.** `start-kiosk.sh` and `systemd/zoe-kiosk.service` are the same live capture
 **plus review hardening deltas not yet deployed to the panel** (see below). How it boots today:
 

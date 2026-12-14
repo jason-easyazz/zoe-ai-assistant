@@ -170,6 +170,8 @@ class Z0Arm(Arm):
         xw.set_backend(xw.MemoryBackend())
         sd = importlib.import_module("struggle_detector")   # the struggle detector's rows (a forget erases them, fail closed): in-process too
         sd.set_backend(sd.MemoryBackend())
+        ew = importlib.import_module("erase_watermark")     # the member erase mark (delete_user records it first, fail closed): in-process too
+        ew.set_backend(ew.MemoryBackend())
         mf = importlib.import_module("memory_forgotten")   # the durable forget ledger (F3): ON, in memory, with a LAB secret. The 2026-10-08 baseline ran with the
         if not mf.configured():                            # secret unset, so only the 300 s tombstone shielded and F3 failed 3 of 3 seeds - an instrument gap, not a defect
             os.environ[mf.SALT_ENV] = _LAB_SALT
@@ -185,6 +187,7 @@ class Z0Arm(Arm):
         importlib.import_module("exact_words").set_backend(None)
         importlib.import_module("night_store").set_backend(None)
         importlib.import_module("struggle_detector").set_backend(None)
+        importlib.import_module("erase_watermark").set_backend(None)
         self.graph.close()
         if self._lab_service is not None:
             self._lab_service.close()
@@ -271,7 +274,7 @@ class Z0Arm(Arm):
     async def _ingest(self, text: str, source: str, rep: IngestReport, **kw) -> Any:
         if self._cur_day and "captured_at" not in kw:      # a turn said N days ago is captured N days ago (the service's own restore parameter)
             kw["captured_at"] = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=self._cur_day)).isoformat()
-        ref = await self.service.ingest(text, user_id=self._user, source=source, **kw)
+        ref = await self.service.ingest(text, user_id=self._user, source=source, **kw, acting=__import__("memory_actor").AUTOMATIC)
         if ref is None:
             rep.refused += 1
         else:
@@ -347,9 +350,9 @@ class Z0Arm(Arm):
                 continue
             if t.op == "edit":
                 got = await self.service.review(target, decision="edit", edits=fact, actor=writer,
-                                                anchor_text=t.text)
+                                                anchor_text=t.text, acting=__import__("memory_actor").AUTOMATIC)
             else:
-                got = await self.service.review(target, decision="archive", actor=writer)
+                got = await self.service.review(target, decision="archive", actor=writer, acting=__import__("memory_actor").AUTOMATIC)
             if got is None:
                 rep.refused += 1
             else:
@@ -796,7 +799,7 @@ class Z0Arm(Arm):
         """The audited hard delete (``MemoryService.delete_user``) of this cell's user, with the controls
         applied. Returns the rows removed."""
         with self._ctl():
-            return int(self._run(self.service.delete_user(self._user, actor="admin", reason="rtbf")) or 0)
+            return int(self._run(self.service.delete_user(self._user, actor="admin", reason="rtbf", acting=__import__("memory_actor").AUTOMATIC)) or 0)
 
     def disk_residue(self, tokens: "list[str]") -> "dict[str, Any]":
         """Byte-scan a COPY of this arm's real palace for each token: ``{"tokens": {token: {"total", "files",

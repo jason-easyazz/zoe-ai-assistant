@@ -27,12 +27,20 @@ stored anywhere new):
                               member's layer (guests' included) whose text names the entity is deleted
   * ``value_registry``      - the superseded-value registry (alembic 0080, ``memory_value_registry.erase_entity``): the entries whose
                               subject is a person the name names (by person id, live or soft-deleted) are DELETED
+  * ``os_shadow``           - the Zoe OS list shadow's kernel record (``os_shadow.erase_entity``): the kernel erases the member's events
+                              naming the entity and shields the name; a no-op unless a kernel was installed; the retry forgets the whole member
   * ``night_extract``       - the shadow night pre-pass's proposed facts (``~/.zoe/night-extract/``, ``night_extract.erase_entity``): a fact of the
                               member that names the entity is dropped
+  * ``routines``            - the member's routines (alembic 0081, ``routines_store.erase_entity``): a routine whose name names the
+                              entity is deleted whole; a template step or a day line naming it is deleted
   * ``event_attendees``     - on the member's OWN events (alembic 0052): an attendee linked to the forgotten person,
                               or whose name / email names the entity, loses the link AND the name and email (the row
                               stays, anonymous, so the event keeps its shape); the desktop calendar's legacy
                               ``events.metadata.attendees`` entries are dropped the same way. Undo does not relink.
+  * ``calendar_events``     - the member's OWN events (``calendar_forget.redact_entity``, soft-deleted and synced copies too): the
+                              name is REDACTED in place from the title, place, description, links and metadata (``[forgotten]``, the
+                              chat-title marker; a title of nothing else becomes "Event"); date, time, owner, visibility, attendees
+                              and alarms stay. A provider re-sync of a changed synced event can bring the provider's own text back.
 
 Every step is independent: a missing table or a DB blip in one never blocks the others. A step that fails is retried
 once, and if it still fails it is RECORDED (``CascadeResult.failed``) and logged at ERROR - never swallowed: the caller
@@ -73,11 +81,12 @@ RETRY_DELAY_S = 0.25   # one retry of a failed step after this pause (a pool bli
 #: The cascade's fixed step labels (what ``CascadeResult.failed`` holds and what a pending marker is keyed by). ``database`` is the
 #: connection itself: when it is pending every DB step is.
 DB_STEPS = frozenset(("portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
-                      "calendar_attendees", "anticipation_offers", "value_registry"))
+                      "calendar_attendees", "calendar_events", "anticipation_offers", "value_registry"))
 DB_LABELS = DB_STEPS.union(("database",))
 ALL_LABELS = ("database", "portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
-              "calendar_attendees", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
-              "self_review", "night_extract", "conversation_notes", "value_registry", "value_registry_topic")
+              "calendar_attendees", "calendar_events", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
+              "self_review", "night_extract", "conversation_notes", "value_registry", "value_registry_topic", "routines",
+              "notifications", "os_shadow")
 #: a TOPIC forget whose registry erase failed (``forget_topic``): the retracted turns' ids cannot be stored in the ledger (hashes of
 #: fixed labels only), so the retry over-forgets the member's whole superseded-value registry (a 7-day shadow cache: the safe error)
 VALUE_REGISTRY_TOPIC = "value_registry_topic"
@@ -97,6 +106,7 @@ class CascadeResult:
     contacts: int = 0       # contact-model rows removed / tombstoned (0053)
     voiceprints: int = 0    # learned voiceprints erased
     attendees: int = 0
+    events: int = 0         # calendar events whose words were redacted
     offers: int = 0         # anticipation offers deleted
     person_ids: list[str] = field(default_factory=list)
     closed_at: str = ""
@@ -113,7 +123,8 @@ class CascadeResult:
 
     @property
     def touched(self) -> bool:
-        return bool(self.summary_cleared or self.people or self.contacts or self.voiceprints or self.attendees or self.offers)
+        return bool(self.summary_cleared or self.people or self.contacts or self.voiceprints or self.attendees or self.events
+                    or self.offers)
 
 
 def _now_iso() -> str:
@@ -175,13 +186,30 @@ async def _step(label: str, fn, res: Optional[CascadeResult] = None) -> int:
     return 0
 
 
+async def _shadow_first(user_id: str, name: Optional[str], res: CascadeResult) -> bool:
+    """The ``os_shadow`` step, run BEFORE any other store of a pass is touched: False (and the label in ``res.failed``) when the
+    kernel did not confirm, and the pass must then clear nothing else. A no-op (True) with no shadow state at all."""
+    async def os_shadow_() -> int:
+        import os_shadow
+
+        # the Zoe OS list shadow's kernel record (os_shadow.py): the kernel erases the member's events naming the entity and shields the
+        # name. The retry has no name (none is ever stored): it forgets the whole member in the kernel, the safe over-forget.
+        return await (os_shadow.erase_entity(user_id, name) if name else os_shadow.forget_user(user_id))
+
+    await _step("os_shadow", os_shadow_, res)
+    return "os_shadow" not in res.failed
+
+
 async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: Optional[frozenset] = None,
-                 recover_ids: bool = False) -> None:
+                 recover_ids: bool = False, name: Optional[str] = None, shadow_done: bool = False) -> None:
     """One pass over the derived stores (or just the labels in ``only``). ``rx`` is a ``re.Pattern`` for the name or a
-    ``memory_forgotten.LedgerPattern`` (the retry: no name); ``mutes`` is the restraint-mutes eraser for the same."""
+    ``memory_forgotten.LedgerPattern`` (the retry: no name); ``mutes`` is the restraint-mutes eraser for the same.
+    ``shadow_done``: the caller (``cascade_forget``) already ran the ``os_shadow`` step, before its own first clear."""
     def want(label: str) -> bool:
         return only is None or label in only
 
+    if want("os_shadow") and not shadow_done and not await _shadow_first(user_id, name, res):
+        return
     db_only = None if (only is None or "database" in only) else frozenset(only.intersection(DB_STEPS))
     try:    # the in-process correction memory naming the entity (value_correction._REMEMBERED; in-process, never raises)
         import value_correction
@@ -246,6 +274,20 @@ async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: 
         # the shadow night pre-pass's proposed facts (~/.zoe/night-extract/): a fact of the member naming the entity is dropped
         return await night_extract.erase_entity(user_id, rx, strict=True)
 
+    async def routines_() -> int:
+        import routines_store
+
+        # the member's routines (alembic 0081): a routine named for the entity, or a step / day line naming it, is deleted
+        return await routines_store.erase_entity(user_id, rx, strict=True)
+
+    async def notifications_() -> int:
+        import notifications_store
+
+        # the notification centre: a row of the member (any writer, e.g. a missed-reminder notice) whose title or words name the entity
+        return await notifications_store.erase_entity(user_id, rx, strict=True)
+
+    if want("notifications"):
+        await _step("notifications", notifications_, res)
     if want("restraint_mutes"):
         await _step("restraint_mutes", mutes, res)
     if want("commitments"):
@@ -262,6 +304,8 @@ async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: 
         await _step("self_review", self_review_, res)
     if want("night_extract"):
         await _step("night_extract", night_extract_, res)
+    if want("routines"):
+        await _step("routines", routines_, res)
 
 
 async def cascade_forget(user_id: str, name: str, *, db=None) -> CascadeResult:
@@ -272,23 +316,53 @@ async def cascade_forget(user_id: str, name: str, *, db=None) -> CascadeResult:
     res = CascadeResult()
     if not user_id or not (name or "").strip():
         return res
+    # The Zoe OS shadow FIRST (os_shadow.py), before the first clear below: when the kernel cannot confirm, nothing derived is cleared,
+    # the result is incomplete, and EVERY step is left pending (not this one alone), so the next healthy pass redoes the whole cascade
+    # from the ledger - shadow first again - even if the member never repeats the forget.
+    if not await _shadow_first(user_id, name, res):
+        logger.error("FORGET_CASCADE_INCOMPLETE user=%s steps=os_shadow - nothing cleared, the forget is not confirmed", user_id)
+        await mark_all_pending(user_id)
+        return res
     rx = _name_re(name)
+    import correction_marker
 
+    _clear_markers(correction_marker, user_id)   # any forget drops the member's pending corrections ...
+    try:
+        return await _cascade(user_id, name, rx, res, db)
+    finally:   # ... and again AFTER the cascade: a marker set while it ran must not outlive the forget
+        _clear_markers(correction_marker, user_id)
+
+
+def _clear_markers(correction_marker, user_id: str) -> None:
+    """Never raises: a failing marker clear must not replace the cascade's own result or exception."""
+    try:
+        correction_marker.forget_user(user_id, reason="forget_entity")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("PENDING_CORRECTION clear_failed reason=forget_entity user=%s err=%s", user_id, type(exc).__name__)
+
+
+async def _cascade(user_id: str, name: str, rx, res: CascadeResult, db) -> CascadeResult:
     async def mutes() -> int:
         import restraint
 
         return await restraint.erase_entity(user_id, name, strict=True)
 
-    await _clear(user_id, rx, mutes, res, db=db)
+    await _clear(user_id, rx, mutes, res, db=db, name=name, shadow_done=True)
     if res.failed:
         logger.error("FORGET_CASCADE_INCOMPLETE user=%s steps=%s - the forget is not confirmed", user_id, ",".join(res.failed))
         await _mark_pending(user_id, res.failed)
     logger.info("memory_forget_cascade: user=%s portrait=%d card=%d loops=%d candidates=%d people=%d edges=%d contacts=%d "
-                "voiceprints=%d attendees=%d", user_id, res.portrait, res.card, res.loops, res.candidates, res.people, res.edges,
-                res.contacts, res.voiceprints, res.attendees)
+                "voiceprints=%d attendees=%d events=%d", user_id, res.portrait, res.card, res.loops, res.candidates, res.people,
+                res.edges, res.contacts, res.voiceprints, res.attendees, res.events)
     if res.complete:
         await retry_pending(user_id, db=db)         # an earlier forget's unfinished steps, now that the database answers
     return res
+
+
+async def mark_all_pending(user_id: str) -> bool:
+    """Leave EVERY step of the entity cascade pending (never the name): the next healthy ``retry_pending`` redoes the whole cascade
+    from the ledger, shadow step first. For a forget that stopped before the cascade ran because the Zoe OS shadow did not confirm."""
+    return await _mark_pending(user_id, [label for label in ALL_LABELS if label != VALUE_REGISTRY_TOPIC])
 
 
 async def _mark_pending(user_id: str, labels) -> bool:
@@ -312,6 +386,12 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
 
     Does NOT record a contact undo and never touches contacts of a step that was not pending: a member who said "keep the
     contact" after a COMPLETE forget keeps it."""
+    try:
+        import os_shadow
+
+        await os_shadow.nudge()      # the Zoe OS shadow's parked forgets and erases are replayed now (free when there is no shadow state)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import memory_forgotten
         labels = await memory_forgotten.pending_labels(user_id, ALL_LABELS)
@@ -349,6 +429,8 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
         db_failed = bool(failed.intersection(DB_LABELS))
         done = []
         for label in labels:
+            if "os_shadow" in failed:
+                break                       # the shadow step runs first and stops the pass: no other step was attempted, so none is done
             if label == "database":
                 ok = not db_failed
             elif label in DB_STEPS:
@@ -494,6 +576,12 @@ async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[froze
             await db.commit()
         return n
 
+    async def calendar_events() -> int:
+        import calendar_forget
+
+        # the member's own events naming the entity: the words are redacted in place, the appointment stays
+        return await calendar_forget.redact_entity(db, user_id, rx)
+
     async def anticipation_offers() -> int:
         import anticipation
 
@@ -527,6 +615,8 @@ async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[froze
         res.voiceprints = await _step("voiceprints", voiceprints, res)
     if want("calendar_attendees"):
         res.attendees = await _step("calendar_attendees", attendees, res)
+    if want("calendar_events"):
+        res.events = await _step("calendar_events", calendar_events, res)
     if want("anticipation_offers"):
         res.offers = await _step("anticipation_offers", anticipation_offers, res)
     if want("value_registry"):

@@ -162,7 +162,8 @@ def test_revision_chains_onto_the_head_of_main_and_there_is_one_head():
             downs.add(d.group(1))
     assert "0079" in revs, "0080 chains onto 0079 (PR #2474, calendar feed): rebase onto main once it has landed"
     assert mod.down_revision in revs
-    assert revs - downs == {"0080"}, f"expected the single head 0080, got {sorted(revs - downs)}"
+    assert "0080" in downs, "a later migration chains onto 0080 (0081_routines, routines stage 1)"
+    assert revs - downs == {"0087"}, f"expected the single head 0087 (reminder schedule pending, on 0086), got {sorted(revs - downs)}"
 
 
 def test_sqlite_upgrade_twice_then_downgrade_twice(tmp_path):
@@ -1071,7 +1072,7 @@ def test_every_eraser_is_a_no_op_on_a_store_that_was_never_migrated(tmp_path, mo
 CALL_SITES = (
     ("memory_service.py", "delete_user", "forget_user"),
     ("memory_forget_cascade.py", "_run", "erase_entity"),
-    ("forget_topic.py", "forget", "erase_topic"),
+    ("forget_topic.py", "_forget", "erase_topic"),   # forget is a thin wrapper (marker clear in its finally); the body is _forget
     ("intent_router.py", "_execute_forget_last", "erase_for_turn"),
     ("memory_service.py", "erase_rows", "erase_for_rows"),
 )

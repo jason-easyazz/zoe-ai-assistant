@@ -13,7 +13,8 @@ Nothing calls this module yet (wiring notes: docs/architecture/first-boot.md).
 from __future__ import annotations
 
 import logging
-import os
+
+from typed_env import env_str
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,12 +55,12 @@ async def _count(db, sql: str, params: tuple = ()) -> int:
     return int(rows[0][0] or 0) if rows else 0
 
 
-async def _safe(name: str, coro):
+async def _safe(step: str, coro):
     """Run one read; ``None`` (unknown) when it fails, never ``False``."""
     try:
         return await coro
     except Exception as exc:  # noqa: BLE001 - unknown, not "no"
-        logger.warning("first_boot_probe: %s read failed: %s", name, type(exc).__name__)
+        logger.warning("first_boot_probe: %s read failed: %s", step, type(exc).__name__)
         return None
 
 
@@ -77,15 +78,25 @@ async def _owner(db) -> tuple:
     return None, False
 
 
-async def _panel(db, panel_id: Optional[str]) -> tuple:
+async def _panel(db, panel_id: Optional[str], now: datetime) -> tuple:
     """(paired?, named and placed?) for ``panel_id``, or for every paired panel when none is named."""
-    sql = ("SELECT p.panel_id, p.name, p.room_id FROM panels p WHERE COALESCE(p.is_active, 1) = 1 AND EXISTS "
-           "(SELECT 1 FROM device_tokens t WHERE t.panel_id = p.panel_id AND COALESCE(t.revoked, 0) = 0)")
+    from routers.panel_auth import parse_token_expiry
+
+    sql = ("SELECT p.panel_id, p.name, p.room_id, t.expires_at FROM panels p "
+           "JOIN device_tokens t ON t.panel_id = p.panel_id "
+           "WHERE COALESCE(p.is_active, 1) = 1 AND COALESCE(t.revoked, 0) = 0")
     params: tuple = ()
     if panel_id:
         sql += " AND p.panel_id = ?"
         params = (panel_id,)
-    rows = await _rows(db, sql, params)
+    rows = []
+    for row in await _rows(db, sql, params):
+        try:
+            if row[3] and parse_token_expiry(row[3]) <= now:
+                continue
+        except (TypeError, ValueError):
+            continue                                      # auth refuses an unreadable expiry too
+        rows.append(row)
     if not rows:
         return False, False
     for pid, name, room_id in ((str(r[0]), str(r[1] or "").strip(), r[2]) for r in rows):
@@ -100,7 +111,7 @@ async def _time_and_place() -> bool:
 
     import household_locale
 
-    zone = (os.environ.get("ZOE_TIMEZONE") or "").strip()
+    zone = env_str("ZOE_TIMEZONE", "").strip()   # EXPLICIT only (as household_locale): the code default is not "set up"
     if not zone:
         return False                                      # the code default zone is an assumption, not a household's answer
     ZoneInfo(zone)                                        # an invalid zone raises: unknown, never "set"
@@ -108,7 +119,7 @@ async def _time_and_place() -> bool:
 
 
 async def _phone(db, owner: str) -> Optional[bool]:
-    """True when ANY channel is linked; None only when every read failed."""
+    """True when ANY channel is linked; None (unknown) when none is and ANY read failed - a failed read is never "not linked"."""
     import user_prefs
 
     async def push():
@@ -124,11 +135,13 @@ async def _phone(db, owner: str) -> Optional[bool]:
     seen = [await _safe("phone." + n, f()) for n, f in (("push", push), ("telegram", telegram), ("app", app))]
     if any(seen):
         return True
-    return None if all(s is None for s in seen) else False
+    return None if any(s is None for s in seen) else False
 
 
 async def _first_win(db, owner: str) -> bool:
-    n = await _count(db, "SELECT COUNT(*) FROM reminders WHERE user_id = ? AND COALESCE(is_active, 1) = 1", (owner,))
+    # a deleted reminder keeps is_active (routers/reminders.delete_reminder sets only ``deleted``): it is not a first win
+    n = await _count(db, "SELECT COUNT(*) FROM reminders WHERE user_id = ? AND COALESCE(is_active, 1) = 1 AND COALESCE(deleted, 0) = 0",
+                     (owner,))
     return n > 0 or await _count(db, "SELECT COUNT(*) FROM lists WHERE user_id = ? AND COALESCE(deleted, 0) = 0", (owner,)) > 0
 
 
@@ -166,11 +179,25 @@ async def _deferred(db, owner: str, now: datetime) -> frozenset:
 
 
 def _backup_configured(config_dir: Optional[str] = None) -> bool:
-    base = config_dir or os.environ.get("ZOE_OFFBOX_CONFIG_DIR") or str(Path.home() / ".config" / "zoe-backup")
+    base = config_dir or env_str("ZOE_OFFBOX_CONFIG_DIR", "") or str(Path.home() / ".config" / "zoe-backup")
     return (Path(base) / "offbox.env").is_file()
 
 
 # ── the snapshot ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+async def _owner_pin(db, owner: str) -> bool:
+    """An active passcode zoe-auth would ACCEPT: not past its ``expires_at``, judged exactly as ``core/passcode.py::verify_passcode``
+    does (naive local ``datetime.now()`` against ``fromisoformat``). An unreadable expiry is not a usable PIN."""
+    for (expires_at,) in await _rows(db, "SELECT expires_at FROM passcodes WHERE user_id = ? AND is_active = 1", (owner,)):
+        if not expires_at:
+            return True
+        try:
+            if datetime.now() <= datetime.fromisoformat(str(expires_at)):
+                return True
+        except ValueError:
+            continue
+    return False
+
 
 async def gather(*, panel_id: Optional[str] = None, db=None, now: Optional[datetime] = None,
                  backup_dir: Optional[str] = None) -> fb.Facts:
@@ -182,13 +209,11 @@ async def gather(*, panel_id: Optional[str] = None, db=None, now: Optional[datet
         async with _conn(db) as conn:
             got = await _safe("owner", _owner(conn))
             owner, has_pw = got if got is not None else (None, None)
-            paired, named = (await _safe("panel", _panel(conn, panel_id))) or (None, None)
+            paired, named = (await _safe("panel", _panel(conn, panel_id, now))) or (None, None)
             members = child = pin = voice = phone = win = cal = music = None
             deferred: frozenset = frozenset()
             if owner:
-                pin = await _safe("pin", _count(conn, "SELECT COUNT(*) FROM passcodes WHERE user_id = ? AND is_active = 1",
-                                                (owner,)))
-                pin = None if pin is None else pin > 0
+                pin = await _safe("pin", _owner_pin(conn, owner))
                 voice = await _safe("voice", _voice(owner, conn))
                 phone = await _phone(conn, owner)
                 win = await _safe("first_win", _first_win(conn, owner))

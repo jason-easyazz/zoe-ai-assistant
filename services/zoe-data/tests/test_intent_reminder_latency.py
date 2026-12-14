@@ -12,7 +12,10 @@ pytestmark = pytest.mark.ci_safe
 async def test_simple_reminder_slots_skip_llm_extractor(monkeypatch):
     module = types.ModuleType("nlu_extractor")
 
+    calls = []
+
     async def fail_extract(_intent_name, _raw):
+        calls.append(_intent_name)                           # recorded, not only raised: a broad except in the router must not hide a call
         raise AssertionError("simple reminder should not call the LLM slot extractor")
 
     module.extract_slots_for_intent = fail_extract
@@ -20,16 +23,16 @@ async def test_simple_reminder_slots_skip_llm_extractor(monkeypatch):
 
     from intent_router import detect_and_extract_intent
 
-    started = time.perf_counter()
+    # The speed this test protects is "no LLM call" (the extractor stub records any call). A wall-clock budget (< 100 ms) failed on a loaded box
+    # (113.6 ms on clean main, 2026-12-13) without any extractor call, so the call itself is the assertion.
     intent = await detect_and_extract_intent("remind me to call mum tomorrow at 10am", user_id="guest")
-    latency_ms = (time.perf_counter() - started) * 1000
 
     assert intent is not None
     assert intent.name == "reminder_create"
     assert intent.slots["title"] == "call mum"
     assert intent.slots["time"] == "10:00"
     assert intent.slots["date"]
-    assert latency_ms < 100
+    assert calls == []
 
 
 @pytest.mark.asyncio
@@ -225,7 +228,6 @@ async def test_recurring_reminder_is_parsed_deterministically(monkeypatch, text,
         "remind me to call mum at noon",
         "remind me to stretch in the morning",
         "remind me to lock the door at bedtime",
-        "remind me to lock the door tonight",
     ],
 )
 @pytest.mark.asyncio
@@ -284,7 +286,8 @@ async def test_standalone_day_reminder_still_uses_existing_extractor(monkeypatch
 @pytest.mark.parametrize(
     "text",
     [
-        "remind me to pick up the package on the 15th",
+        # ("on the 15th" is read deterministically since 2026-12-07: tests/test_typed_chat_writes.py)
+        "remind me to pick up the package on 15",
         "remind me to call mum on her birthday",
     ],
 )
@@ -405,3 +408,47 @@ async def test_on_day_reminder_skips_llm_extractor_without_stray_on(monkeypatch,
         assert intent.slots["time"] == expected_time
     else:
         assert "time" not in intent.slots
+
+
+@pytest.mark.parametrize(
+    "text,date,time_",
+    [
+        ("remind me to call mum on Thursday night", "2026-12-17", "20:00"),
+        ("remind me to call mum Thursday night", "2026-12-17", "20:00"),      # the owner's own words: a bare weekday
+        ("remind me to take the bins out Friday morning", "2026-12-18", "08:00"),
+        ("remind me to bring the bins tomorrow morning", "2026-12-14", "08:00"),
+        ("remind me to lock the door tonight", "2026-12-13", "20:00"),
+        ("remind me to water the plants this afternoon", "2026-12-13", "15:00"),
+        ("remind me to phone the vet on Friday evening", "2026-12-18", "18:00"),
+    ],
+)
+def test_part_of_day_reminder_is_read_deterministically(text, date, time_):
+    from datetime import date as _date
+
+    from intent_router import _extract_simple_reminder_slots
+
+    slots = _extract_simple_reminder_slots(text, today=_date(2026, 12, 13))
+
+    assert slots is not None and slots["date"] == date and slots["time"] == time_
+
+
+def test_part_of_day_never_overrides_a_clock_time_or_a_date_only_default():
+    from datetime import date as _date
+
+    from intent_router import _extract_simple_reminder_slots
+
+    today = _date(2026, 12, 13)
+    assert _extract_simple_reminder_slots("remind me to call mum on Thursday night at 9pm", today=today) is None  # NLU, as before
+    # only "<title> [on] <day> <part of day>" with a title that says nothing else about WHEN is read here; the rest is main's path
+    for said in ("remind me to call mum next Thursday night", "remind me to call mum this Thursday night",
+                 "remind me to call mum every Thursday night", "remind me to call mum the following Thursday night",
+                 "remind me to call mum 21:00 tomorrow night", "remind me to call mum 9 o'clock tomorrow morning",
+                 "remind me to call mum 9 oclock tomorrow morning", "remind me to call mum at nine tomorrow morning",
+                 "remind me to call mum Wednesday or Thursday night", "remind me to call mum in two days tonight",
+                 "remind me to call mum at twenty thirty tomorrow morning", "remind me to call mum at eighteen hundred tomorrow night",
+                 "remind me to call mum at half seven tomorrow morning", "remind me to call mum at quarter to forty tonight"):
+        assert _extract_simple_reminder_slots(said, today=today) is None, said
+    # a clock time ANYWHERE keeps the whole sentence with the NLU filler: the closing part of day is never mapped over it
+    assert _extract_simple_reminder_slots("remind me to call mum at 9pm tomorrow morning", today=today) is None
+    assert _extract_simple_reminder_slots("remind me to call mum at 9 tonight", today=today) is None
+    assert "time" not in _extract_simple_reminder_slots("remind me to call mum on Thursday", today=today)
