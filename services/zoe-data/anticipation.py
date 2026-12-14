@@ -985,6 +985,10 @@ async def set_rule(user_id: str, rule_id: str, enabled: bool, *, now: Optional[d
                 " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
                 " VALUES (?, ?, ?, ?, '-', ?, NULL, ?, '-', '{}', ?, 0, ?, ?)",
                 (str(uuid.uuid4()), uid, SESSION, ACTION, RULE_OFF_KIND, key, _iso(now), MAX_SURFACED, RULE_OFF))
+        if enabled:      # switched back on: the offers withdrawn by the switch-off leave the dedup set, so the rule can offer again
+            for r in await _rows(conn, uid):
+                if r["kind"] == rule_id and r["resolved"] == WITHDRAWN and r["slots"].get("outcome") == "switched_off":
+                    await conn.execute("DELETE FROM pending_suggestions WHERE id = ? AND user_id = ?", (r["id"], uid))
         await conn.commit()
         if not enabled:
             for r in await _rows(conn, uid):

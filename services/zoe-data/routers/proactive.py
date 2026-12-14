@@ -239,9 +239,15 @@ async def anticipation_rules_why(user: dict = Depends(get_current_user), db=Depe
 
 
 @router.post("/anticipation/rules/{rule_id}", dependencies=[Depends(_anticipation_dark)])
-async def anticipation_rule_switch(rule_id: str, body: AnticipationRuleBody, user: dict = Depends(get_current_user),
-                                   db=Depends(get_db)):
-    """Switch one kind of anticipation offer off (or back on) for the caller only."""
+async def anticipation_rule_switch(rule_id: str, request: Request, user: dict = Depends(get_current_user), db=Depends(get_db)):
+    """Switch one kind of anticipation offer off (or back on) for the caller only. The body is read HERE, not declared as a
+    parameter: FastAPI parses a declared body before it runs dependencies, which would read it (and 422 on it) while the flag is off."""
+    from pydantic import ValidationError
+
+    try:
+        body = AnticipationRuleBody.model_validate(await request.json())
+    except (ValueError, ValidationError) as exc:           # malformed JSON, empty body, wrong shape: the 422 a declared model gave
+        raise HTTPException(status_code=422, detail="body must be JSON like {\"enabled\": true}") from exc
     await require_feature_access(db, user, feature="proactive", action="dismiss")
     import anticipation
 

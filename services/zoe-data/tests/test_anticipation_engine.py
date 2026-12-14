@@ -444,6 +444,23 @@ def test_a_member_can_switch_a_rule_off_and_on(dbpath):
     assert on["status"] == "offering" and unknown is None
 
 
+def test_switching_a_rule_back_on_lets_it_offer_again(dbpath):
+    async def go(db):
+        await ant.generate_for_user(AVA, now=NIGHT, db=db)
+        await ant.set_rule(AVA, "chore_night_before", False, now=NIGHT, db=db)
+        gone = "chore_night_before" in await _open_kinds(db)
+        await ant.generate_for_user(AVA, now=NIGHT, db=db)
+        still_gone = "chore_night_before" in await _open_kinds(db)
+        await ant.set_rule(AVA, "chore_night_before", True, now=NIGHT, db=db)
+        await ant.generate_for_user(AVA, now=NIGHT, db=db)
+        return gone, still_gone, "chore_night_before" in await _open_kinds(db)
+
+    async def _open_kinds(db):
+        return [r["kind"] for r in await ant._rows(db, AVA) if r["resolved"] == ant.OPEN]
+
+    assert run(_with(dbpath, go)) == (False, False, True)
+
+
 def test_the_controls_do_no_io_when_off(monkeypatch):
     monkeypatch.setenv("ZOE_ANTICIPATION", "off")
 

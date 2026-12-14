@@ -44,24 +44,66 @@ def client(monkeypatch):
     return TestClient(app), calls
 
 
-def _send(c, method, path, headers, body):
-    return c.request(method, path, headers=headers, json=body) if body is not None else c.request(method, path, headers=headers)
+JSON = {"content-type": "application/json"}
+BODIES = {                       # (raw bytes, headers) - the five a dark route must not even look at
+    "malformed json": (b'{"x":', JSON),
+    "non-json content type": (b"enabled=true", {"content-type": "text/plain"}),
+    "empty body": (b"", JSON),
+    "well-formed but invalid": (b'{"enabled": "nope", "x": [1]}', JSON),
+    "valid": (b'{"enabled": true}', JSON),
+}
 
 
 @pytest.mark.parametrize("method,path", ROUTES)
 @pytest.mark.parametrize("who", sorted(CALLERS))
-@pytest.mark.parametrize("body", [None, {"enabled": True}, {"enabled": "not-a-bool-or-anything", "x": [1]}, "garbage"])
+@pytest.mark.parametrize("body", sorted(BODIES))
 def test_flag_off_is_the_unknown_path_404_and_reaches_nothing(client, monkeypatch, method, path, who, body):
+    from fastapi import Request
+
     monkeypatch.setenv("ZOE_ANTICIPATION", "off")
+    touched = []
+
+    async def no_json(self):
+        touched.append("json")
+        raise AssertionError("the body was read while dark")
+
+    monkeypatch.setattr(Request, "json", no_json)
+    monkeypatch.setattr(routes.AnticipationRuleBody, "model_validate", classmethod(lambda cls, *a, **k: touched.append("validate")))
     c, calls = client
-    unknown = c.request(method, "/api/proactive/anticipation-nope/x", headers=CALLERS[who])
-    got = _send(c, method, path, CALLERS[who], body)
+    raw, hdrs = BODIES[body]
+    unknown = c.request(method, "/api/proactive/anticipation-nope/x", headers={**CALLERS[who], **hdrs}, content=raw)
+    got = c.request(method, path, headers={**CALLERS[who], **hdrs}, content=raw)
     assert (got.status_code, got.json()) == (unknown.status_code, unknown.json()) == (404, {"detail": "Not Found"})
-    assert calls == []
+    assert calls == [] and touched == []
 
 
-def test_flag_on_the_routes_behave_as_before(client, monkeypatch):
+@pytest.mark.parametrize("body,status", [("malformed json", 422), ("non-json content type", 422), ("empty body", 422),
+                                         ("well-formed but invalid", 422), ("valid", 200)])
+def test_flag_on_the_switch_route_answers_each_body_as_before(client, monkeypatch, body, status):
     monkeypatch.setenv("ZOE_ANTICIPATION", "on")
     c, calls = client
-    assert c.get(ROUTES[0][1]).status_code == 401 and calls == ["auth"]                 # auth is reached again
-    assert c.post(ROUTES[1][1], json={"enabled": "nope", "x": 1}).status_code in (401, 422)
+    app = c.app
+
+    async def member():
+        return {"user_id": "ava"}
+
+    async def allowed(*a, **k):
+        return None
+
+    async def set_rule(uid, rule_id, enabled, db=None):
+        return {"rule": rule_id, "enabled": enabled}
+
+    app.dependency_overrides[routes.get_current_user] = member
+    monkeypatch.setattr(routes, "require_feature_access", allowed)
+    monkeypatch.setattr(ant, "set_rule", set_rule)
+    raw, hdrs = BODIES[body]
+    got = c.post(ROUTES[1][1], content=raw, headers=hdrs)
+    assert got.status_code == status
+    if status == 200:
+        assert got.json() == {"rule": "leave", "enabled": True}
+
+
+def test_flag_on_the_routes_reach_auth_again(client, monkeypatch):
+    monkeypatch.setenv("ZOE_ANTICIPATION", "on")
+    c, calls = client
+    assert c.get(ROUTES[0][1]).status_code == 401 and calls == ["auth"]
