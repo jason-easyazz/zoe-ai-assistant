@@ -637,6 +637,46 @@ async def test_changed_cookie_failing_validation_is_not_saved_and_stays_up(monke
     await ys.cancel_session(res["session_id"])
 
 
+async def test_a_login_youtube_rejects_at_first_is_asked_about_again_and_saved(monkeypatch):
+    # Live 2026-12-14: the login cookie shows up part-way through Google's
+    # sign-in, YouTube said "not signed in" once, and the SAME cookie was never
+    # asked about again - a good sign-in sat unsaved until the session timed out.
+    ctx, procs = _stub_rig(monkeypatch, [], then=FRESH_COOKIES)
+    monkeypatch.setattr(ys, "SESSION_TIMEOUT_S", 30)
+    monkeypatch.setattr(ys, "_REJECTED_RETRY_S", 0.03)
+    seen = _validator(monkeypatch, False, False, True)
+    saves = _no_save(monkeypatch)
+    monkeypatch.setattr(ys, "_store_username", lambda u: None)
+
+    async def _no_instance(prov):
+        return None
+    monkeypatch.setattr(music_service, "provider_instance_id", _no_instance)
+
+    res = await ys.start_session()
+    await ys._SESSION["watcher"]
+
+    assert ys.session_status(res["session_id"])["state"] == "connected"
+    assert seen == ["fresh-new-value"] * 3
+    assert len(saves) == 1 and "__Secure-3PAPISID=fresh-new-value" in saves[0]["cookie"]
+    assert ctx.closed is True and all(p.terminated for p in procs)
+
+
+async def test_a_cookie_youtube_keeps_rejecting_is_never_saved(monkeypatch):
+    ctx, procs = _stub_rig(monkeypatch, [], then=FRESH_COOKIES)
+    monkeypatch.setattr(ys, "SESSION_TIMEOUT_S", 30)
+    monkeypatch.setattr(ys, "_REJECTED_RETRY_S", 0.03)
+    seen = _validator(monkeypatch, default=False)
+    saves = _no_save(monkeypatch)
+
+    res = await ys.start_session()
+    await _let_watcher_poll(20)
+
+    assert len(seen) >= 2 and set(seen) == {"fresh-new-value"}  # asked again, each time "no"
+    assert saves == [] and ys.session_status(res["session_id"])["state"] == "awaiting_login"
+    assert ctx.closed is False
+    await ys.cancel_session(res["session_id"])
+
+
 async def test_no_cookie_at_start_then_cookie_appears_is_harvested(monkeypatch):
     ctx, _procs = _stub_rig(monkeypatch, [], then=FRESH_COOKIES, after=2)
     seen = _validator(monkeypatch, True)
