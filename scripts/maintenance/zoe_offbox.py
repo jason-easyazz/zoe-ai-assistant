@@ -577,12 +577,12 @@ class LocalDirTarget(TargetAdapter):
             raise TargetMissing(f"backup target directory {d} is not there (disk not mounted?) - nothing was written")
         if not os.access(d, os.W_OK | os.X_OK):
             raise TargetMissing(f"backup target directory {d} is not writable by this account")
-        if os.environ.get("ZOE_OFFBOX_ALLOW_SAME_DEVICE"):
+        if self.vals.get("ZOE_OFFBOX_ALLOW_SAME_DEVICE"):     # a key in offbox.env (lab only), never the environment
             return
         dev = d.stat().st_dev
         if dev == self.p.home.stat().st_dev:
             raise Refused(f"backup target {d} is on the same device as {self.p.home}: that is not off-box "
-                          "(mount an external disk; ZOE_OFFBOX_ALLOW_SAME_DEVICE=1 is for the lab only)")
+                          "(mount an external disk; ZOE_OFFBOX_ALLOW_SAME_DEVICE=1 in offbox.env is for the lab only)")
         if dev == self._root_dev():
             # home on its own filesystem: an UNMOUNTED disk's empty mountpoint sits on the root filesystem and would
             # pass the check above, so the backup would land on the box's own root disk. That is a missing target.
@@ -624,18 +624,18 @@ def _private(path: Path) -> bool:
 def load_config(p: Paths) -> Config:
     env_file = p.config_dir / "offbox.env"
     if not env_file.is_file():
-        raise NotConfigured(f"{env_file} missing - off-box backup is not configured (runbook: offbox-backup.md)")
+        raise NotConfigured("offbox.env missing - off-box backup is not configured (runbook: offbox-backup.md)")
     # The age IDENTITY must never be on this box (vault O5). Refuse loudly if any file in the config dir holds one.
     for f in p.config_dir.rglob("*"):
         if f.is_file():
             try:
                 if AGE_IDENTITY_MARKER in f.read_bytes():
-                    raise Refused(f"{f} holds an age IDENTITY (private key). It must live off the box; remove it")
+                    raise Refused(f"{f.name} in the backup config dir holds an age IDENTITY (private key). It must live off the box; remove it")
             except OSError:
                 pass
     for f in [env_file] + [x for x in p.config_dir.iterdir() if x.is_file()]:
         if not _private(f):
-            raise Refused(f"{f} is readable by group/other; chmod 600 it")
+            raise Refused(f"{f.name} in the backup config dir is readable by group/other; chmod 600 it")
     vals = _read_env_file(env_file)
     kind = (vals.get("ZOE_BACKUP_TARGET") or "rest").strip().lower()
     if kind not in TARGETS:
@@ -643,7 +643,7 @@ def load_config(p: Paths) -> Config:
     target = TARGETS[kind](vals, p)
     missing = [k for k in COMMON_KEYS + target.required if not vals.get(k)]
     if missing:
-        raise NotConfigured(f"{env_file} lacks {', '.join(missing)}")
+        raise NotConfigured(f"offbox.env lacks {', '.join(missing)}")
     target_env = target.env()
     pw = Path(os.path.expanduser(vals["RESTIC_PASSWORD_FILE"]))
     rec = Path(os.path.expanduser(vals["ZOE_BACKUP_AGE_RECIPIENTS_FILE"]))
@@ -892,7 +892,7 @@ def cmd_drill_key(p: Paths, age_keygen: Optional[str] = None) -> int:
     """OWNER: make the box's drill key (age-keygen). It can decrypt the canary only; refuses to overwrite one."""
     ident, recip = drill_key_paths(p)
     if ident.exists():
-        print(f"a drill key already exists at {ident}; delete it first to make a new one")
+        print("a drill key already exists in the backup config dir; delete it first to make a new one")
         return 2
     keygen = age_keygen or shutil.which("age-keygen") or str(p.home / ".local" / "bin" / "age-keygen")
     p.state_dir.mkdir(parents=True, exist_ok=True)
@@ -906,7 +906,9 @@ def cmd_drill_key(p: Paths, age_keygen: Optional[str] = None) -> int:
         print("age-keygen wrote no public key line", file=sys.stderr)
         return 1
     _atomic_write(recip, pub + "\n")
-    print(f"drill key written ({ident}, 0600); it decrypts the drill canary only")
+    print("drill key written (0600, in the backup config dir); it decrypts the drill canary only.\n"
+          "The canary is written by the NEXT backup: a drill run before then restores an older snapshot that has "
+          "none and reports that as a finding. Run a backup first.")
     return 0
 
 
@@ -968,6 +970,26 @@ def cmd_backup(p: Paths, cfg: Config, now: datetime) -> int:
     encb = _enc_bytes(cfg)
     problems: list[str] = []
     result: dict = {"time": now.isoformat(timespec="seconds"), "snapshots": {}}
+    try:
+        _ship_tiers(p, cfg, now, salt, enc, encb, problems, result)
+    finally:
+        # Retention is its OWN step: it runs whether or not every tier shipped. A run that keeps aborting (encrypt,
+        # restic or manifest failure) must not leave household snapshots past the 35-day bound.
+        if cfg.target is not None and cfg.target.prunes_on_box:
+            try:
+                problems += apply_retention(cfg)
+            except Exception as exc:  # noqa: BLE001 - never mask the tier failure that is already propagating
+                problems.append(f"retention prune failed ({type(exc).__name__})")
+                print(f"retention prune failed: {type(exc).__name__}", file=sys.stderr)
+    result["problems"] = problems
+    _atomic_write(p.state_dir / "last_backup.json", json.dumps(result, indent=1))
+    if problems:
+        alert("off-box backup landed with problems: " + "; ".join(problems))
+        return 1
+    return 0
+
+
+def _ship_tiers(p: Paths, cfg: Config, now: datetime, salt, enc, encb, problems: list[str], result: dict) -> None:
     with tempfile.TemporaryDirectory(prefix="zoe-offbox-") as td:
         os.chmod(td, 0o700)
         hh = household_sources(p)
@@ -1016,14 +1038,6 @@ def cmd_backup(p: Paths, cfg: Config, now: datetime) -> int:
         result["snapshots"]["artefacts"] = {"id": sid, "files": len(man)}
         print(f"artefacts: snapshot {sid[:8]} - {len(man)} files")
     _prune_local_manifests(p, keep=200)
-    if cfg.target is not None and cfg.target.prunes_on_box:
-        problems += apply_retention(cfg)
-    result["problems"] = problems
-    _atomic_write(p.state_dir / "last_backup.json", json.dumps(result, indent=1))
-    if problems:
-        alert("off-box backup landed with problems: " + "; ".join(problems))
-        return 1
-    return 0
 
 
 def _prune_local_manifests(p: Paths, keep: int) -> None:
@@ -1173,7 +1187,7 @@ def cmd_restore(p: Paths, cfg: Config, identity: Path, tier: str, target: Path, 
                           "pass --allow-on-box and delete the identity afterwards", alert=False)
         try:
             identity.resolve().relative_to(p.config_dir.resolve())
-            raise Refused(f"{identity} is inside the backup config dir; the identity never lives there", alert=False)
+            raise Refused("the identity file given is inside the backup config dir; the identity never lives there", alert=False)
         except ValueError:
             pass
     target.mkdir(parents=True, exist_ok=True)

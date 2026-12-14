@@ -66,12 +66,17 @@ def box(tmp_path, monkeypatch):
     (cfgd / "age-recipients.txt").write_text(OWNER_RECIPIENT + "\n")
     (cfgd / "offbox.env").write_text(
         f"ZOE_BACKUP_TARGET=local\nZOE_BACKUP_TARGET_DIR={target}\nRESTIC_PASSWORD_FILE={cfgd / 'restic.pass'}\n"
-        f"ZOE_BACKUP_AGE_RECIPIENTS_FILE={cfgd / 'age-recipients.txt'}\nRESTIC_BIN={binp / 'restic'}\nAGE_BIN={binp / 'age'}\n")
+        f"ZOE_BACKUP_AGE_RECIPIENTS_FILE={cfgd / 'age-recipients.txt'}\nRESTIC_BIN={binp / 'restic'}\nAGE_BIN={binp / 'age'}\n"
+        "ZOE_OFFBOX_ALLOW_SAME_DEVICE=1\n")      # tmp is on the home device here; the guard has its own tests
     for f in cfgd.iterdir():
         f.chmod(0o600)
-    monkeypatch.setenv("ZOE_OFFBOX_ALLOW_SAME_DEVICE", "1")      # tmp is on the home device here; the guard has its own test
     p = ob.Paths(home=home, checkout=tmp_path / "co", config_dir=cfgd, state_dir=tmp_path / "state", stage_dir=tmp_path / "stage")
     return p, target, binp
+
+
+def _no_lab_override(p):
+    env = p.config_dir / "offbox.env"
+    env.write_text(env.read_text().replace("ZOE_OFFBOX_ALLOW_SAME_DEVICE=1\n", ""))
 
 
 def _main_env(monkeypatch, p, sent):
@@ -112,7 +117,7 @@ def test_an_unknown_target_kind_is_not_configured(box):
 
 def test_a_target_on_the_same_device_as_the_live_data_is_refused(box, monkeypatch):
     p, _, _ = box
-    monkeypatch.delenv("ZOE_OFFBOX_ALLOW_SAME_DEVICE")
+    _no_lab_override(p)
     with pytest.raises(ob.Refused, match="not off-box"):
         ob.load_config(p)
 
@@ -121,7 +126,7 @@ def test_an_unmounted_disk_whose_mountpoint_is_on_the_root_disk_is_a_missing_tar
     """Home on its own filesystem: the empty mountpoint of an unmounted disk is not on home's device, so the
     same-device check passes it. It is on the root filesystem, which is the box itself: a missing target, alerted."""
     p, target, _ = box
-    monkeypatch.delenv("ZOE_OFFBOX_ALLOW_SAME_DEVICE")
+    _no_lab_override(p)
     real = target.stat().st_dev
     monkeypatch.setattr(ob.LocalDirTarget, "_root_dev", staticmethod(lambda: real))
     orig = type(p.home).stat
@@ -137,6 +142,41 @@ def test_an_unmounted_disk_whose_mountpoint_is_on_the_root_disk_is_a_missing_tar
     # control: a target on neither home's device nor the root's is accepted
     monkeypatch.setattr(ob.LocalDirTarget, "_root_dev", staticmethod(lambda: real + 2))
     assert ob.load_config(p).target.kind == "local"
+
+
+def test_retention_still_runs_when_a_tier_fails(box, monkeypatch):
+    """A run that aborts while shipping (encrypt, restic, manifest) must still prune: otherwise repeated failures
+    leave household snapshots past the 35-day bound. Control: a target the box does not prune is left alone."""
+    p, _, _ = box
+    cfg = ob.load_config(p)
+    pruned = []
+    monkeypatch.setattr(ob, "apply_retention", lambda c: pruned.append(1) or [])
+
+    def boom(*a, **k):
+        raise RuntimeError("shipping failed")
+    monkeypatch.setattr(ob, "_ship_tiers", boom)
+    with pytest.raises(RuntimeError, match="shipping failed"):
+        ob.cmd_backup(p, cfg, datetime.now(timezone.utc))
+    assert pruned == [1]
+    monkeypatch.setattr(type(cfg.target), "prunes_on_box", False)
+    with pytest.raises(RuntimeError):
+        ob.cmd_backup(p, cfg, datetime.now(timezone.utc))
+    assert pruned == [1]
+
+
+def test_a_failing_prune_never_hides_the_tier_failure(box, monkeypatch):
+    p, _, _ = box
+    cfg = ob.load_config(p)
+
+    def bad_prune(c):
+        raise OSError("prune broke")
+    monkeypatch.setattr(ob, "apply_retention", bad_prune)
+
+    def boom(*a, **k):
+        raise RuntimeError("shipping failed")
+    monkeypatch.setattr(ob, "_ship_tiers", boom)
+    with pytest.raises(RuntimeError, match="shipping failed"):
+        ob.cmd_backup(p, cfg, datetime.now(timezone.utc))
 
 
 # ── loud failure ────────────────────────────────────────────────────────────────────────────────────────────────

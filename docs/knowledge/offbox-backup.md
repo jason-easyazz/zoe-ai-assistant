@@ -122,7 +122,7 @@ Nothing here is installed live; these make the script ready for whichever target
 - **Target adapters.** `ZOE_BACKUP_TARGET` in `offbox.env` picks one `TargetAdapter`: `rest` (the default, the411's append-only
   rest-server above, unchanged) or `local` (`ZOE_BACKUP_TARGET_DIR`: a restic repository on an external disk or a NAS mount). No
   adapter carries a cloud SDK or opens a connection itself; restic does the I/O. `local` refuses a directory on the SAME device as
-  the live data (a copy on the same NVMe is not off-box; `ZOE_OFFBOX_ALLOW_SAME_DEVICE=1` is for the lab only) and, because no
+  the live data (a copy on the same NVMe is not off-box; `ZOE_OFFBOX_ALLOW_SAME_DEVICE=1` in `offbox.env` is for the lab only) and, because no
   other host prunes it, the box applies `RETENTION` itself after each backup (`restic forget --prune`, the same flags as
   the411's `prune.sh`, so the 35-day household bound holds). A failed prune is a reported problem (alerted).
 - **Loud failure.** On a configured box (an `offbox.env` exists) a missing target directory (`TargetMissing`) or a missing key file

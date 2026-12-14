@@ -640,7 +640,7 @@ _ENTRIES = (
     _f('ZOE_NOTIFICATIONS', 'str', 'on', allowed=('off', 'on'), doc='docs/knowledge/notifications.md'),
     _f('ZOE_NOTIFICATIONS_PANEL_TOUCH', 'str', 'on', allowed=('off', 'on'), doc='docs/knowledge/notifications.md'),
     _f('ZOE_NVM_NODE_BIN', 'str', ''),
-    _f('ZOE_OFFBOX_ALLOW_SAME_DEVICE', 'str', '', doc='docs/knowledge/offbox-backup.md'),
+    _f('ZOE_OFFBOX_ALLOW_SAME_DEVICE', 'str', '', doc='docs/knowledge/offbox-backup.md', note='a key in offbox.env (lab only), not the service environment'),
     _f('ZOE_OFFBOX_CHECKOUT', 'str', ''),
     _f('ZOE_OFFBOX_CONFIG_DIR', 'str', ''),
     _f('ZOE_OFFBOX_CRONTAB_FILE', 'str', ''),
