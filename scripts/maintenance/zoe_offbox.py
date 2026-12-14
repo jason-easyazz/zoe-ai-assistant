@@ -577,9 +577,21 @@ class LocalDirTarget(TargetAdapter):
             raise TargetMissing(f"backup target directory {d} is not there (disk not mounted?) - nothing was written")
         if not os.access(d, os.W_OK | os.X_OK):
             raise TargetMissing(f"backup target directory {d} is not writable by this account")
-        if not os.environ.get("ZOE_OFFBOX_ALLOW_SAME_DEVICE") and d.stat().st_dev == self.p.home.stat().st_dev:
+        if os.environ.get("ZOE_OFFBOX_ALLOW_SAME_DEVICE"):
+            return
+        dev = d.stat().st_dev
+        if dev == self.p.home.stat().st_dev:
             raise Refused(f"backup target {d} is on the same device as {self.p.home}: that is not off-box "
                           "(mount an external disk; ZOE_OFFBOX_ALLOW_SAME_DEVICE=1 is for the lab only)")
+        if dev == self._root_dev():
+            # home on its own filesystem: an UNMOUNTED disk's empty mountpoint sits on the root filesystem and would
+            # pass the check above, so the backup would land on the box's own root disk. That is a missing target.
+            raise TargetMissing(f"backup target directory {d} is on the box's root filesystem, not a mounted disk "
+                                "(disk not mounted?) - nothing was written")
+
+    @staticmethod
+    def _root_dev() -> int:
+        return os.stat("/").st_dev
 
 
 TARGETS: dict[str, type[TargetAdapter]] = {a.kind: a for a in (RestServerTarget, LocalDirTarget)}
@@ -870,6 +882,9 @@ def verify_canary(cfg: Config, p: Paths, root: Path, want_sha: Optional[str]) ->
         return ["household: the restored drill canary does not decrypt - the encrypted archive cannot be read back"], []
     if not r.stdout.startswith(CANARY_PREFIX) or (want_sha and hashlib.sha256(r.stdout).hexdigest() != want_sha):
         return ["household: the restored drill canary decrypts to the wrong plaintext"], []
+    if not want_sha:     # nothing recorded to compare with: say so, never "verified"
+        return [], ["household: drill canary restored and decrypted; no recorded checksum for this snapshot, "
+                    "so its content was not compared"]
     return [], ["household: drill canary restored, decrypted and verified"]
 
 
@@ -1235,13 +1250,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     now = datetime.now().astimezone()
     if ns.cmd == "plan":
         pl_ = plan(p)
-        print(json.dumps(pl_, indent=1) if ns.json else render_plan(pl_))
         try:
             cfg = load_config(p)
-            print(f"target: {cfg.target.kind if cfg.target else '?'} - ready; drill key: "
-                  f"{'yes' if drill_key_paths(p)[0].is_file() else 'no (owner step: drill-key)'}")
+            ready = (f"target: {cfg.target.kind if cfg.target else '?'} - ready; drill key: "
+                     f"{'yes' if drill_key_paths(p)[0].is_file() else 'no (owner step: drill-key)'}")
         except (NotConfigured, Refused) as exc:
-            print(f"target: NOT READY - {exc}")
+            ready = f"target: NOT READY - {exc}"
+        if ns.json:      # one JSON document and nothing else, so a caller can parse stdout
+            print(json.dumps({**pl_, "target_status": ready}, indent=1))
+        else:
+            print(render_plan(pl_))
+            print(ready)
         return 0
     if ns.cmd == "drill-key":
         return cmd_drill_key(p)

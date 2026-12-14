@@ -117,6 +117,28 @@ def test_a_target_on_the_same_device_as_the_live_data_is_refused(box, monkeypatc
         ob.load_config(p)
 
 
+def test_an_unmounted_disk_whose_mountpoint_is_on_the_root_disk_is_a_missing_target(box, monkeypatch):
+    """Home on its own filesystem: the empty mountpoint of an unmounted disk is not on home's device, so the
+    same-device check passes it. It is on the root filesystem, which is the box itself: a missing target, alerted."""
+    p, target, _ = box
+    monkeypatch.delenv("ZOE_OFFBOX_ALLOW_SAME_DEVICE")
+    real = target.stat().st_dev
+    monkeypatch.setattr(ob.LocalDirTarget, "_root_dev", staticmethod(lambda: real))
+    orig = type(p.home).stat
+
+    def fake_stat(self, *a, **k):
+        st = orig(self, *a, **k)
+        if self == p.home:
+            return os.stat_result((st.st_mode, st.st_ino, real + 1) + tuple(st)[3:])
+        return st
+    monkeypatch.setattr(type(p.home), "stat", fake_stat)
+    with pytest.raises(ob.TargetMissing, match="root filesystem"):
+        ob.load_config(p)
+    # control: a target on neither home's device nor the root's is accepted
+    monkeypatch.setattr(ob.LocalDirTarget, "_root_dev", staticmethod(lambda: real + 2))
+    assert ob.load_config(p).target.kind == "local"
+
+
 # ── loud failure ────────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_a_missing_target_disk_is_an_alerted_failure(box, monkeypatch):
