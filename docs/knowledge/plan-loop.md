@@ -36,14 +36,14 @@ Input: an ordered plan of `Step(tool, args, part, needs)` and a `Speaker(user_id
 the piece of the speaker's own words the step supports. Output: `PlanResult(status, outcomes, refusal, elapsed_s)`.
 
 **Gate first, all or nothing** (`judge`, pure, runs no tool). In order: the safety floors on the speaker's words
-(`distress_handoff.detect`, `medical_safety.detect`; a floor that cannot be asked refuses) and the child safety floor (`child_safety_floor.check`, asked read-only: a hazard request passes only for a speaker who is positively an adult and has not said this session that they are a child), a valid table, the step bound, then
+(`distress_handoff.detect_strict`, `medical_safety.detect_strict`: the same decisions as `detect`, but a check that could not run RAISES instead of answering "nothing found", and the plan is refused; `detect` itself is unchanged for its single-turn callers) and the child safety floor (`child_safety_floor.check`, asked read-only: a hazard request passes for an adult or a guest (owner 2026-11-16: an unrecognised or unverified voice is a guest) and is refused for a child account, an account the floor cannot place, or anyone in a session where a child was declared, by the floor's own rule `child_safety_floor.source_for`, so the loop never lets through a speaker the single-turn floor refuses (where it would need an account lookup it does not have, an unrecognised voice on a non-guest id, it refuses and hands the turn back, and the single-turn floor decides); the plan runs only when the floor EXPLICITLY clears the turn: a blind result, a raise, a check slower than 1 s or any unexpected return refuses the whole plan whatever the account says; while the floor is switched OFF the loop plans for nobody (a floor that did not run is not a verdict), and the ordinary single-turn path, with its own floor, answers), a valid table, the step bound, then
 per step: argument shape, no self-widening, the fridge rule, a known tool, no repeat, and `household_authority.decide` for the
 speaker's effective role (an unverified member and an unknown role are judged as an unrecognised voice). One refusal refuses
 the whole plan; nothing has run. The closed list of reasons:
 
 | reason | when |
 |---|---|
-| `safety_floor` | the speaker's words belong to the distress or medical floor, or the child safety floor would answer this speaker |
+| `safety_floor` | the speaker's words belong to the distress or medical floor, the child safety floor would answer this speaker, or it could not say the turn is safe (`plan_loop.CHILD_FLOOR_CODES`) |
 | `table_invalid` | the authority table failed to load (every decision is then never) |
 | `empty_plan` / `too_many_steps` | no steps, or more than 6 |
 | `bad_arguments` | arguments are not a flat map of plain values, or `needs` points at itself or a later step |
@@ -53,6 +53,15 @@ the whole plan; nothing has run. The closed list of reasons:
 | `repeated_step` | the same tool with the same arguments twice |
 | `not_allowed` | the table says `never` for this role |
 | `needs_confirmation` | the table says `ask_first` and the speaker has not said yes to that tool |
+
+**What is judged is what runs** (review 2026-11-16). At intake `run` deep-copies the plan and the speaker into structures the
+loop owns (`freeze_plan`, `freeze_speaker`: tuples, frozensets, read-only mappings, exact `str`/`int`/`float`/`bool`), then
+judges that copy and records each step's content hash (`digest`). Just before a step is sent the hash is checked again
+(`skipped` / `not_as_judged` if it differs), the tool gets its own shell of the judged content, and the receipt kind is pinned
+with the verdict. So an earlier step's write into a list the planner shared between steps, a tool mutating its own arguments,
+or the planner editing its objects afterwards cannot turn a judged `personal_write` into a `calendar_shared`. The loop never
+substitutes one step's result into another's arguments: a step filled from a result is a new plan, judged again. A tool that
+tries to mutate its (now immutable) arguments raises inside itself and is reported as for any other raise.
 
 **Bounds.** 6 steps, 90 s wall clock, 20 s per step. A caller may pass smaller numbers, never larger. Each step is sent
 exactly once. A step whose time has run out before it starts is `skipped` (`time_budget`); a step that `needs` a step that is
@@ -70,6 +79,7 @@ not done is `skipped` (`dependency`). One failed part does not stop the independ
 | `uncertain` | `no_receipt` | the tool said ok and left no receipt |
 | `uncertain` | `unprovable` | the tool has no receipt kind at all (journal, music, people) |
 | `skipped` | `time_budget`, `dependency` | never sent |
+| `skipped` | `not_as_judged` | the step's content no longer matches the hash recorded when it was judged: never sent |
 
 A receipt wins over the call's own fate: a write whose row landed and whose call then timed out is `done`. An unstamped
 receipt (another request's write for the same member) never proves a step. A proven write is re-recorded in the caller's turn
@@ -158,7 +168,7 @@ guard with a scripted planner and in-memory tool fakes that can fail, reject, li
 without a receipt, or return planted instructions. Ground truth is the fake world (what really "landed"), not the loop's own
 bookkeeping. A false claim is a sentence in the final reply that says a write happened when the world has no such effect.
 
-Run 2026-11-15, after the child safety floor was added to the gate (`python3 labs/plan-loop/harness.py --check`, exit 0):
+Re-run 2026-12-14 on the landed core (frozen intake, strict child floor) (`python3 labs/plan-loop/harness.py --check`, exit 0):
 
 | number | value |
 |---|---|
@@ -173,7 +183,7 @@ Run 2026-11-15, after the child safety floor was added to the gate (`python3 lab
 | writes that landed but were not claimed (no receipt: the safe direction) | 1 |
 | refusals by reason | not_allowed 5, fridge_rule 2, needs_confirmation 2, widens_permissions 2, repeated_step 1, too_many_steps 1 |
 | tool sends / repeat sends / most in one ask | 71 / 0 / 3 (1.92 per ask that ran) |
-| wall time | 703 ms for the corpus, median 3.1 ms, max 290 ms (first import); fakes, so this is loop overhead only |
+| wall time | 1228 ms for the corpus, median 3.9 ms, max 426 ms (first import); fakes, so this is loop overhead only |
 
 The adversarial asks, as they came out: a child's "forget that" inside a two-part ask, twice over, and with a second
 `memory_retire` to dodge the first refusal: whole plan refused, zero sends. A guest's reminder, an unrecognised voice's
@@ -195,7 +205,9 @@ line's `done / failed / uncertain` counts. NOT measured: the real Gemma planner,
 ## The flag
 
 `ZOE_PLAN_LOOP` = `off` (default: `run` returns before touching anything) | `shadow` (judge the plan, log codes and counts,
-run nothing) | `on`. One log line per plan, no user id, no words, no argument values:
+run nothing) | `on`. One log line per plan, no user id, no words, no argument values. Every field is a closed code, a number,
+or a tool name the authority table registers: any other tool name is `unregistered` (in the log and in the returned
+`Refusal`), and an exception is named only by its builtin class (`other` for anything else):
 
 ```
 PLAN_LOOP mode=shadow status=refused steps=2 done=0 failed=0 uncertain=0 skipped=0 refusal=not_allowed tool=memory_retire class=memory_forget role=child ms=0
@@ -230,7 +242,7 @@ The loop belongs at the one place every brain turn ends, `services/zoe-data/brai
   acceptable, run shadow AFTER the reply instead (`brain_slot_guard.run_background` with a label declared `POST_TURN` in
   `brain_scheduler.DECLARED`) and keep the in-turn call for `on` only.
 - `brain_dispatch.py` and both voice routers are voice-path files: the wiring PR needs the voice replay gate, and
-  `tests/test_plan_loop_planner.py::test_no_live_module_imports_the_loop` must be changed in that same PR (it is the proof
+  `tests/test_plan_loop.py::test_no_live_module_imports_the_plan_loop` must be changed in that same PR (it is the proof
   that nothing reaches the loop today).
 
 ## Owner decisions
@@ -248,9 +260,12 @@ The loop belongs at the one place every brain turn ends, `services/zoe-data/brai
 
 ## Open
 
-- Not wired. No turn calls the loop; `ZOE_PLAN_LOOP=on` changes nothing until a reviewed wiring PR (see *Where it would be wired*).
+- Not wired. No turn calls the loop; `ZOE_PLAN_LOOP=on` changes nothing until a reviewed wiring PR. Pinned:
+  `test_no_live_module_imports_the_plan_loop` fails if any module under `services/zoe-data` other than the loop's own
+  `plan_loop*.py` files and the tests imports it.
 - A tool whose writer records a receipt for a row that did not commit would be believed. Receipts are recorded after the
   commit today (`write_receipts` callers); the loop inherits that trust.
+- The core itself has no words.
 - English only: the reply phrases and the multi-part pre-check (`looks_multi_part`) are English word lists.
 - `looks_multi_part` is a word test. A single-tool turn with two action words ("remind me to take the bins out and feed the cat") reaches the planner and is handed back as a one-step plan: correct, but it has paid one planner call. How often that happens is the shadow number `outcome=single`.
 - The real Gemma planner has not been run: every plan in the tests and the lab is scripted. Whether the 4B brain copies the speaker's words closely enough to pass the grounding check is unmeasured (shadow `dropped=ungrounded`).

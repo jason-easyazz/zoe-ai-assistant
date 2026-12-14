@@ -85,7 +85,7 @@ def test_a_model_guess_never_retypes_a_stored_subject(candidate, stored):
     svc = _Svc(stored)
     assert run(mq.reconcile_for_ingest(svc, candidate, UID)) == ("refuse", "r0")
     assert run(ed._ingest_or_supersede(svc, candidate, user_id=UID, source="idle_consolidation", session_id="s", user_turn_id="t",
-                                       memory_type="fact", confidence=0.8, tags=[])) == "dropped"      # honest: NOT stored
+                                       memory_type="fact", confidence=0.8, tags=[], acting=__import__("memory_actor").AUTOMATIC)) == "dropped"      # honest: NOT stored
     assert svc.ingested == [] and svc.archived == []          # no new row of another kind, the stored row stands
 
 
@@ -560,7 +560,9 @@ TWO_SONS = "my sons eli and max are here and eli fell and cant get up"
 def test_a_turn_naming_two_people_converts_nothing(fact, said, mem):
     assert medical_safety.emergency_event(fact, said) is None
     run(mem.ingest(fact, user_id=UID, source="turn_digest", source_excerpt=said, anchor_text=said))
-    assert [r.text for r in _rows(mem)] == [fact]                               # stored exactly as mined
+    # QA round 10a: as mined it reads as a standing condition, so an automatic writer files nothing (medical_safety.unfiled_emergency;
+    # tests/test_qa10_emergency_recall.py); before, it was stored exactly as mined
+    assert [r.text for r in _rows(mem)] == []
 
 
 @pytest.mark.parametrize("flag", ["off", "shadow", "enforce"])
@@ -876,7 +878,7 @@ def test_a_pet_in_the_people_table_is_not_a_person(make_pet, refused, monkeypatc
         await db.execute("INSERT INTO people (id, user_id, name, relationship) VALUES (?, ?, ?, ?)", ("p1", UID, "Brindle", "friend"))
         await db.commit()
         if make_pet:
-            assert await ca._make_pet(db, UID, "p1", "friend", "dog") >= 1
+            assert await ca._make_pet(db, UID, "p1", "friend", "dog", stamps_at=None) >= 1
         async def ensure(_db):
             return db, False
 
@@ -939,7 +941,7 @@ def test_the_other_refusal_paths_log_no_fact(mem, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     svc = _Svc(f"User's son is named {SECRET_NAME}", hits=set())
     assert run(ed._ingest_or_supersede(svc, SECRET_FACT, user_id=UID, source="idle_consolidation", session_id="s",
-                                       user_turn_id="t", memory_type="fact", confidence=0.8, tags=[])) == "dropped"
+                                       user_turn_id="t", memory_type="fact", confidence=0.8, tags=[], acting=__import__("memory_actor").AUTOMATIC)) == "dropped"
     _people(monkeypatch, SECRET_NAME)
     assert run(mq.reconcile_for_ingest(_Svc(hits=set()), SECRET_FACT, UID))[0] == "refuse"
     son = run(mem.ingest(f"User's son is named {SECRET_NAME}", user_id=UID, source="turn_digest"))
@@ -999,7 +1001,9 @@ def test_another_person_in_the_turn_never_makes_the_member_an_emergency(fact, sa
     assert medical_safety.emergency_event(fact, said) is None
     run(mem.ingest(fact, user_id=UID, source="turn_digest", source_excerpt=said, anchor_text=said))
     rows = _rows(mem)
-    assert [r.text for r in rows] == [fact] and all(r.metadata.get("memory_type") != "event" for r in rows)
+    # QA round 10a: a present emergency the converter declines is not filed by an automatic writer at all (before: stored as
+    # mined, which read as the member's standing condition); either way it is never the member's emergency event
+    assert rows == []
 
 
 def test_the_single_person_fall_still_converts():
