@@ -329,14 +329,22 @@ async def test_w2_a_turn_saved_after_the_forgets_scan_is_redacted_at_once(ledger
 
 
 @pytest.mark.asyncio
-async def test_w2_the_check_reads_the_ledger_uncached(ledger_env, chat_db, saver):
-    """Review of #2937: another process's forget is not in THIS process's 30 s cache; the check reads the ledger itself."""
-    await mf.add(USER, NAME, actor=USER)
-    mf._overlay.clear()
-    mf._cache[USER] = (float("inf"), frozenset())                 # a stale empty cache, as another process's forget leaves it
-    assert await mf.spans(USER, "Marisol") == []                  # (the cached reader would miss it)
+async def test_w2_nothing_forgotten_costs_no_extra_database_round_trip(ledger_env, chat_db, saver, monkeypatch):
+    """Review of #2937: typed chat awaits this save, so an owner with nothing forgotten pays one cached set lookup and NO second
+    connection or query; the check also runs with the insert's connection already given back."""
+    import db_pool
+    real, opened = db_pool.get_db_ctx, []
+
+    def counting():
+        opened.append(1)
+        return real()
+    monkeypatch.setattr(db_pool, "get_db_ctx", counting)
     assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
-    assert (await _chat(chat_db))["m8"][3] == "[forgotten] rang"
+    assert opened == [1]                                          # the insert's own, and nothing else
+    await mf.add(USER, NAME, actor=USER)
+    opened.clear()
+    assert await saver("s1", "user", "Marisol again", user_id=USER, message_id="m9")
+    assert opened == [1, 1] and (await _chat(chat_db))["m9"][3] == "[forgotten] again"     # the insert's, then the check's (sequential)
 
 
 @pytest.mark.asyncio
@@ -357,6 +365,28 @@ async def test_w2_a_concurrent_forgets_redaction_is_never_written_back(ledger_en
 
 
 @pytest.mark.asyncio
+async def test_w2_the_forgets_own_scan_never_writes_stale_text_over_a_saves_redaction(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (the reverse interleaving): a forget's scan reads a row naming two people, a save's after-commit check then
+    redacts the one forgotten earlier, and the scan writes back what it read with only the second redacted. The scan's write is a
+    compare-and-set too: it re-reads, and both stay redacted."""
+    await mf.add(USER, NAME, actor=USER)                                     # forgotten earlier
+    await chat_db.execute("INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at) VALUES "
+                          "('m8', 's1', 'user', 'okay so Marisol and Dmitri rang', '{\"user_id\": \"demo_bar_00000001\"}', datetime('now'))")
+    await chat_db.commit()
+    await mf.add(USER, "Dmitri", actor=USER)                                 # the second forget ...
+    real, hit = chat_db.execute, []
+
+    async def racing(sql, *a, **k):
+        if sql.startswith("UPDATE chat_messages SET content = ?, metadata = ? WHERE id = ?") and not hit:
+            hit.append(1)                                                    # ... and the save's check lands between its read and write
+            await real("UPDATE chat_messages SET content = 'okay so [forgotten] and Dmitri rang' WHERE id = 'm8'")
+        return await real(sql, *a, **k)
+    monkeypatch.setattr(chat_db, "execute", racing)
+    await forget_redact.redact_transcripts(USER, "Dmitri", db=chat_db)
+    assert hit and (await _chat(chat_db))["m8"][3] == "okay so [forgotten] and [forgotten] rang"
+
+
+@pytest.mark.asyncio
 async def test_w2_an_id_that_holds_another_row_is_never_rewritten(ledger_env, chat_db, saver):
     """Review of #2937: ``ON CONFLICT DO NOTHING`` kept the existing row; it is not this save's owner's row, so it is untouched."""
     await mf.add(USER, NAME, actor=USER)
@@ -371,6 +401,7 @@ async def test_w2_the_session_title_the_save_set_is_redacted_too(ledger_env, cha
     """Review of #2937: the save can make the session's title from these words; the nightly sweep never revisits titles."""
     await mf.add(USER, NAME, actor=USER)
     assert await saver("s1", "user", "lunch with Marisol tomorrow", user_id=USER, message_id="m8")
+    assert await saver("s2", "user", "lunch with Marisol tomorrow", user_id=USER, message_id="m9")   # another member's session, same title
     titles = {r[0]: r[1] for r in await (await chat_db.execute("SELECT id, title FROM chat_sessions")).fetchall()}
     assert titles == {"s1": "Lunch with [forgotten]", "s2": "Lunch with Marisol"}          # the owner's session; not another member's
 
@@ -383,7 +414,7 @@ async def test_w2_the_after_save_check_never_loses_the_turn_and_is_a_no_op_with_
 
     async def boom(*_a, **_k):
         raise ValueError("ledger down")
-    monkeypatch.setattr(mf, "active_hashes_on", boom)
+    monkeypatch.setattr(mf, "active_hashes", boom)
     assert await saver("s1", "user", "Marisol again", user_id=USER, message_id="m9")      # saved; tonight's sweep covers it
     assert (await _chat(chat_db))["m9"][3] == "Marisol again"
 

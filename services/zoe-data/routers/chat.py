@@ -1420,7 +1420,7 @@ async def _save_chat_message(
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
-            await _redact_if_forgotten(db, row_id, meta.get("user_id"), session_id, clean_content)
+        await _redact_if_forgotten(row_id, meta.get("user_id"), session_id)   # AFTER the commit, with the connection given back
         return True
     except Exception as _sme:
         # Warning, not debug: a dropped save means the reply the user saw is
@@ -1432,18 +1432,19 @@ async def _save_chat_message(
         return False
 
 
-async def _redact_if_forgotten(db, row_id: str, owner: str | None, session_id: str, said: str) -> None:
+async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) -> None:
     """A row committed WHILE a forget ran can miss that forget's transcript redaction (``forget_redact.on_forget`` scans the rows
     committed by then; a voice turn's user row is written in the background, so "forget about Sam" can land between the turn's
-    arrival and its insert). Checked AFTER the commit, against the ledger the forget writes BEFORE it scans - read UNCACHED on this
-    save's own connection (no second borrow from the pool; a forget made by another process is seen at once): either the scan saw
-    this row, or this check sees the ledger entry. Exact words only (``near=False``), as the nightly ``sweep_transcripts``: that
-    sweep for one row (and the session title the save may have just set from it), run now instead of tonight.
+    arrival and its insert). Checked AFTER the commit against the ledger, which the forget writes BEFORE it scans: either the scan
+    saw this row, or this check sees the entry. Exact words only (``near=False``), as the nightly ``sweep_transcripts``: that sweep
+    for one row (and the owner's session title the save may have just set from it), run now instead of tonight.
 
-    Each write is a compare-and-set on the text it read (a concurrent forget's redaction is never written back over), re-read and
-    retried a few times. Only the OWNER's own row is touched (its per-turn ``user_id``): an id that already held another member's
-    row (``ON CONFLICT DO NOTHING`` kept theirs) is never rewritten by this owner's ledger. A failure is logged by class and never
-    un-saves the row (tonight's sweep still covers it)."""
+    The ledger read is the cached one (``memory_forgotten.active_hashes``): its ONE writer is ``memory_forget_entity`` in this same
+    process (zoe-data runs one uvicorn process), which invalidates the cache and shields through the in-process overlay at once. It
+    runs with no connection held; an owner with nothing forgotten costs one set lookup and no database round trip. Each write is a
+    compare-and-set on the text read (so is the forget's own, ``forget_redact.redact_transcripts``): neither ever writes stale text
+    back over the other's redaction. Only the OWNER's own row (its per-turn ``user_id``) and the owner's own session title are
+    touched. A failure is logged by class and never un-saves the row (tonight's sweep still covers it)."""
     if not owner:
         return
     try:
@@ -1453,44 +1454,42 @@ async def _redact_if_forgotten(db, row_id: str, owner: str | None, session_id: s
 
         if not (_fr.enabled() and _mf.configured()):
             return
-        wanted = await _mf.active_hashes_on(db, owner)
+        wanted = await _mf.active_hashes(owner)
         if not wanted:
             return
-        spans = 0
-        for _ in range(3):
-            rows = await db.execute_fetchall("SELECT content, metadata FROM chat_messages WHERE id = ? AND session_id = ?", (row_id, session_id))
-            if not rows:
-                break
-            content, meta = rows[0][0], rows[0][1]
-            try:
-                row_owner = (json.loads(meta) or {}).get("user_id") if meta else None
-            except (TypeError, ValueError):
-                row_owner = None
-            if row_owner != owner:
-                return
-            found, _near = _mf.spans_in(owner, str(content or ""), wanted, near=False)
-            if not found:
-                break
-            new, n = _fm.redact(str(content), found)
-            await db.execute("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?", (new, row_id, content))
-            await db.commit()
-            spans = spans or n
-        title_spans = 0
-        for _ in range(3):
-            rows = await db.execute_fetchall("SELECT title, user_id FROM chat_sessions WHERE id = ?", (session_id,))
-            if not rows:
-                break
-            title, sess_owner = str(rows[0][0] or ""), rows[0][1]
-            # the owner's own session, or a title this save made from these words (a guest-owned kiosk session's weak title)
-            if sess_owner != owner and title != derive_session_title(said):
-                break
-            found, _near = _mf.spans_in(owner, title, wanted, near=False)
-            if not found:
-                break
-            new, n = _fm.redact(title, found)
-            await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (new, session_id, title))
-            await db.commit()
-            title_spans = title_spans or n
+        from db_pool import get_db_ctx
+        spans = title_spans = 0
+        async with get_db_ctx() as db:
+            for _ in range(3):
+                rows = await db.execute_fetchall("SELECT content, metadata FROM chat_messages WHERE id = ? AND session_id = ?", (row_id, session_id))
+                if not rows:
+                    break
+                content, meta = rows[0][0], rows[0][1]
+                try:
+                    row_owner = (json.loads(meta) or {}).get("user_id") if meta else None
+                except (TypeError, ValueError):
+                    row_owner = None
+                if row_owner != owner:
+                    break
+                found, _near = _mf.spans_in(owner, str(content or ""), wanted, near=False)
+                if not found:
+                    break
+                new, n = _fm.redact(str(content), found)
+                await db.execute("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?", (new, row_id, content))
+                await db.commit()
+                spans = spans or n
+            for _ in range(3):
+                rows = await db.execute_fetchall("SELECT title FROM chat_sessions WHERE id = ? AND user_id = ?", (session_id, owner))
+                if not rows:
+                    break
+                title = str(rows[0][0] or "")
+                found, _near = _mf.spans_in(owner, title, wanted, near=False)
+                if not found:
+                    break
+                new, n = _fm.redact(title, found)
+                await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (new, session_id, title))
+                await db.commit()
+                title_spans = title_spans or n
         if spans or title_spans:
             logger.info("FORGET_REDACT user=%s rows=%d spans=%d (saved after a forget)", owner, int(bool(spans)) + int(bool(title_spans)),
                         spans + title_spans)

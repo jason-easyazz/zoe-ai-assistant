@@ -97,19 +97,30 @@ async def redact_transcripts(user_id: str, name: str, *, db=None) -> "tuple[int,
     while True:
         page = await _candidates(db, user_id, needle, after)
         for rid, content, meta in page:
-            c2, n1 = rx.subn(MARKER, str(content or ""))
-            m2, n2 = rx.subn(MARKER, str(meta)) if meta else (meta, 0)
-            if n1 or n2:
-                await db.execute("UPDATE chat_messages SET content = ?, metadata = ? WHERE id = ?", (c2, m2, rid))
+            changed = 0
+            for _try in range(3):
+                c2, n1 = rx.subn(MARKER, str(content or ""))
+                m2, n2 = rx.subn(MARKER, str(meta)) if meta else (meta, 0)
+                if not (n1 or n2):
+                    break
+                # compare-and-set on the text read: a save's own after-commit redaction (routers.chat._redact_if_forgotten) may have
+                # rewritten the row since this page was read, and writing the stale text back would un-redact what it took out
+                await db.execute("UPDATE chat_messages SET content = ?, metadata = ? WHERE id = ? AND content = ?", (c2, m2, rid, content))
+                changed = changed or (n1 + n2)
+                now = [tuple(r) for r in await (await db.execute("SELECT content, metadata FROM chat_messages WHERE id = ?", (rid,))).fetchall()]
+                if not now:
+                    break
+                content, meta = now[0]
+            if changed:
                 rows += 1
-                spans += n1 + n2
+                spans += changed
         if len(page) < _PAGE:
             break
         after = str(page[-1][0])
     for sid, title in await _titles(db, user_id, needle):
         t2, n = rx.subn(MARKER, str(title or ""))
         if n:
-            await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ?", (t2, sid))
+            await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (t2, sid, title))   # compare-and-set, as above
             rows += 1
             spans += n
     commit = getattr(db, "commit", None)
