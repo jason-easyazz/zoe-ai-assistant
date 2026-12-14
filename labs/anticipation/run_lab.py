@@ -142,9 +142,10 @@ def main() -> int:
     report = {"all": score(D.DAYS), "dev": score(D.DEV), "held_out": score(D.HELD), "after_budget": score(D.DAYS, budget=BUDGET),
               "learning": [learned(n) for n in (30, 90, 180)],
               "learning_household_that_never_wants_leave_by": [learned(n, PICKY) for n in (0, 30, 90, 180)]}
+    leaks = sum(report[n]["privacy_violations"] for n in ("all", "dev", "held_out", "after_budget"))
     if "--json" in sys.argv:
         print(json.dumps(report, indent=2))
-        return 0
+        return 0 if leaks == 0 else 1                  # the same verdict as the text mode: a privacy violation is a failure
     for name in ("all", "dev", "held_out", "after_budget"):
         r = report[name]
         print(f"{name:13s} days={r['days']:2d} offers={r['offers']:2d} labels={r['labels']:2d} precision={r['precision']} recall={r['recall']} "
@@ -161,7 +162,7 @@ def main() -> int:
     for r in report["learning_household_that_never_wants_leave_by"]:
         print(f"  after {r['simulated_days']:3d} days ({r['answers']} answers, {r['yes']} yes): precision={r['precision']} recall={r['recall']} "
               f"offers={r['offers']} quiet={r['quiet_rules']}")
-    return 0 if base["privacy_violations"] == 0 else 1
+    return 0 if leaks == 0 else 1
 
 
 if __name__ == "__main__":

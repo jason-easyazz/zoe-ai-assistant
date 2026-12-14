@@ -22,15 +22,42 @@ AVA, BEN = "ava", "ben"
 SECRET = ("Zebracorn", "Quillfen", "Mulberry")
 
 
+class _Cur:
+    """The cursor ``execute`` returns, awaitable and an async context manager like aiosqlite's, noting what ``fetchall`` hands back."""
+
+    def __init__(self, inner, entry):
+        self.inner, self.entry, self.cur = inner, entry, None
+
+    def __await__(self):
+        async def go():
+            self.cur = await self.inner
+            return self
+        return go().__await__()
+
+    async def __aenter__(self):
+        self.cur = await self.inner.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc):
+        return await self.inner.__aexit__(*exc)
+
+    async def fetchall(self):
+        rows = await self.cur.fetchall()
+        self.entry["rows"] = [dict(r) if hasattr(r, "keys") else r for r in rows]
+        return rows
+
+
 class Recording:
-    """Wraps an aiosqlite connection; ``execute`` logs ``(sql, params)`` and passes through."""
+    """Wraps an aiosqlite connection; ``execute`` logs ``(sql, params)`` (and, once fetched, the rows returned) and passes through."""
 
     def __init__(self, db):
-        self.db, self.log = db, []
+        self.db, self.log, self.queries = db, [], []
 
     def execute(self, sql, params=()):
-        self.log.append((" ".join(str(sql).split()), tuple(params)))
-        return self.db.execute(sql, params)
+        entry = {"sql": " ".join(str(sql).split()), "params": tuple(params), "rows": []}
+        self.queries.append(entry)
+        self.log.append((entry["sql"], entry["params"]))
+        return _Cur(self.db.execute(sql, params), entry)
 
     async def commit(self):
         await self.db.commit()
@@ -60,8 +87,7 @@ async def _seed(db):
     await db.commit()
 
 
-@pytest.fixture
-def loaded(tmp_path, monkeypatch):
+def _load(tmp_path, monkeypatch):
     monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
     monkeypatch.setattr(ant, "is_member", lambda uid: True)
 
@@ -75,32 +101,74 @@ def loaded(tmp_path, monkeypatch):
             db.row_factory = aiosqlite.Row
             await _seed(db)
             rec = Recording(db)
-            return await facts.load(rec, AVA, NOW), rec.log
+            return await facts.load(rec, AVA, NOW), rec
 
     return asyncio.run(go())
 
 
+@pytest.fixture
+def loaded(tmp_path, monkeypatch):
+    return _load(tmp_path, monkeypatch)
+
+
+SENSITIVE = ("title", "location", "description", "category")
+
+
+def _selected(sql: str) -> str:
+    return sql.split(" FROM ")[0].lower()
+
+
+def _assert_other_members_events_come_timing_only(rec) -> None:
+    """The real property. Every events query is recorded with the rows it returned. Any query that handed Python another member's
+    NON-family event (their busy block / personal event) must select no title, location, description or category and no ``*``;
+    and the requester's own events must still have come from a query that reads them whole."""
+    events = [q for q in rec.queries if "FROM events" in q["sql"]]
+    assert events, "no events query was recorded"
+    for q in events:
+        cols = _selected(q["sql"])
+        others = [r for r in q["rows"] if r.get("user_id") != AVA and r.get("visibility") != "family"]
+        if others:                                       # another member's private-ish rows reached Python through this query
+            assert "*" not in cols and not any(w in cols for w in SENSITIVE), f"another member's event read whole: {cols}"
+            assert not any(k in SENSITIVE for r in others for k in r)
+    own_whole = [q for q in events if any(r.get("user_id") == AVA and r.get("title") == "Dentist" for r in q["rows"])]
+    assert own_whole, "the requester's own events must keep the full read"
+
+
 def test_another_members_contacts_are_filtered_in_the_sql_and_never_read(loaded):
-    f, log = loaded
+    f, rec = loaded
+    log = rec.log
     sqls = [(s, p) for s, p in log if "FROM people" in s or "person_important_dates" in s]
     assert len(sqls) == 2 and all("user_id = ?" in s and AVA in p and BEN not in p for s, p in sqls)
     assert [b.name for b in f.birthdays] == ["Noa Example"]
     assert not any(w in json.dumps([b.__dict__ for b in f.birthdays]) for w in SECRET)
 
 
-def test_another_members_busy_block_is_read_by_a_timing_only_query(loaded):
-    f, log = loaded
-    busy = [(s, p) for s, p in log if "FROM events" in s and "visibility = 'busy'" in s]
-    assert len(busy) == 1 and AVA in busy[0][1]
-    cols = busy[0][0].split(" FROM ")[0].lower()
-    assert not any(w in cols for w in ("title", "location", "description", "category", "*"))
-    # and no other events statement can return another member's whole row
-    others = [s for s, _ in log if "FROM events" in s and "visibility = 'busy'" not in s]
-    assert others and all("'busy'" not in s for s in others)
+def test_another_members_events_are_read_timing_only(loaded):
+    f, rec = loaded
+    _assert_other_members_events_come_timing_only(rec)
+    busy = [q for q in rec.queries if "FROM events" in q["sql"] and "visibility = 'busy'" in q["sql"]]
+    assert len(busy) == 1 and AVA in busy[0]["params"] and [r["user_id"] for r in busy[0]["rows"]] == [BEN]   # it did read his block
     theirs = [e for e in f.events if e.owner == BEN]
     assert [(e.start, e.end) for e in theirs] == [("14:00", "15:00")]
     assert all(e.title == "" and e.place == "" for e in theirs)
     assert not any(w in repr(f) for w in SECRET)
+
+
+def test_control_the_full_row_reader_for_another_member_fails_the_property(tmp_path, monkeypatch):
+    """The old way (include_busy, one ``SELECT *``) read his whole busy event; the property above must catch it."""
+    import calendar_read
+
+    real = calendar_read.events_in_window
+
+    async def old_way(db, user_id, start, end, **kw):
+        if kw.pop("busy_only", False):
+            return []
+        return await real(db, user_id, start, end, include_busy=True, **kw)
+
+    monkeypatch.setattr(calendar_read, "events_in_window", old_way)
+    _, rec = _load(tmp_path, monkeypatch)
+    with pytest.raises(AssertionError):
+        _assert_other_members_events_come_timing_only(rec)
 
 
 def test_the_requesters_own_events_keep_the_full_read(loaded):
