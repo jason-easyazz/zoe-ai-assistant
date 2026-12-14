@@ -64,9 +64,36 @@ def _lines(caplog, prefix):
 
 
 def test_sidecar_session_hash_matches_the_sidecar_constant():
+    zoe_flue_client._ADDRESSED_SID_HASH.clear()
+    assert zoe_flue_client.sidecar_session_hash("voice-panel-demo-1") == "-"  # never addressed: nothing to join on
+    for sid in ("voice-panel-demo-1", "sess-1", ""):
+        zoe_flue_client._endpoint(sid)
     assert zoe_flue_client.sidecar_session_hash("voice-panel-demo-1") == "d4236932f5"
     assert zoe_flue_client.sidecar_session_hash("sess-1") == "abe633f3a4"
-    assert zoe_flue_client.sidecar_session_hash("") == zoe_flue_client.sidecar_session_hash("default")
+    assert zoe_flue_client.sidecar_session_hash("") == zoe_flue_client.sidecar_session_hash("default") != "-"
+
+
+def test_the_log_hash_is_the_session_that_was_addressed_and_reads_nothing(monkeypatch):
+    """The hash is noted when the request is built. Reading it later never looks the session up again (that lookup
+    reads the forget epoch from disk, on the voice loop), and a forget that rotates the session after the request was
+    built does not change which session the line names."""
+    zoe_flue_client._ADDRESSED_SID_HASH.clear()
+    monkeypatch.setattr(zoe_flue_client, "_sidecar_sid", lambda s: "addressed-one")
+    zoe_flue_client._endpoint("sess-9")
+    addressed = zoe_flue_client._short_hash("addressed-one")
+
+    def _must_not_run(s):
+        raise AssertionError("sidecar_session_hash looked the session up again")
+    monkeypatch.setattr(zoe_flue_client, "_sidecar_sid", _must_not_run)
+    assert zoe_flue_client.sidecar_session_hash("sess-9") == addressed
+
+
+def test_the_addressed_hash_table_is_bounded():
+    zoe_flue_client._ADDRESSED_SID_HASH.clear()
+    for i in range(zoe_flue_client._ADDRESSED_SID_MAX + 40):
+        zoe_flue_client._note_addressed(f"s{i}", f"s{i}")
+    assert len(zoe_flue_client._ADDRESSED_SID_HASH) == zoe_flue_client._ADDRESSED_SID_MAX
+    assert zoe_flue_client.sidecar_session_hash("s0") == "-"
 
 
 # ── the slot snapshot ───────────────────────────────────────────────────────────────────────────────────

@@ -318,17 +318,38 @@ def _sidecar_sid(session_id: str) -> str:
     return sid
 
 
+# The hash of the id each session's sidecar was LAST ADDRESSED with, noted by ``_endpoint`` (in memory, newest 256).
+_ADDRESSED_SID_HASH: dict[str, str] = {}
+_ADDRESSED_SID_MAX = 256
+
+
+def _note_addressed(session_id: str, sid: str) -> None:
+    key = (session_id or "default").strip() or "default"
+    _ADDRESSED_SID_HASH.pop(key, None)
+    _ADDRESSED_SID_HASH[key] = _short_hash(sid)
+    while len(_ADDRESSED_SID_HASH) > _ADDRESSED_SID_MAX:
+        _ADDRESSED_SID_HASH.pop(next(iter(_ADDRESSED_SID_HASH)))
+
+
 def sidecar_session_hash(session_id: str) -> str:
-    """10-hex sha256 of the id the sidecar sees: the ``sid=`` that joins ``VOICE TIMING`` to the sidecar's
-    ``FLUE_EARLY_TEXT`` line (which hashes its own instance id the same way). Never the raw id. Never raises."""
+    """10-hex sha256 of the id the sidecar was addressed with THIS turn: the ``sid=`` that joins ``VOICE TIMING`` to the
+    sidecar's ``FLUE_EARLY_TEXT`` line (which hashes its own instance id the same way). Never the raw id. Never raises.
+
+    Read from what ``_endpoint`` noted when it built the request, never recomputed here: recomputing reads the forget
+    epoch from disk on the voice loop at the end of the turn, and after a forget rotated the session mid-turn it would
+    name a session the turn never spoke to. ``-`` when the sidecar was not addressed for this session."""
     try:
-        return _short_hash(_sidecar_sid(session_id))
+        return _ADDRESSED_SID_HASH.get((session_id or "default").strip() or "default", "-")
     except Exception:  # noqa: BLE001 - instrumentation must never fail a turn
         return "-"
 
 
 def _endpoint(session_id: str, *, stream: bool = False) -> str:
     sid = _sidecar_sid(session_id)
+    try:
+        _note_addressed(session_id, sid)
+    except Exception:  # noqa: BLE001 - instrumentation must never fail a turn
+        pass
     # URL-encode the sid as a single path segment: a raw session id containing
     # '/', '?', '#', or '..' would otherwise change the route (path traversal /
     # query injection) instead of addressing that literal Flue session.
