@@ -3186,6 +3186,12 @@ class MemoryService:
                     value_correction.log_held_after_forget("member", user_id)
                 except Exception:  # noqa: BLE001
                     pass
+                # The presence-fusion store (presence_fusion.py: which signals saw the member, when and in which room). In memory, no words.
+                try:
+                    import presence_fusion
+                    presence_fusion.forget_user(user_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("memory_service: presence observations not erased for a deleted user (%s)", type(exc).__name__)
                 needles: list[str] = []
                 try:
                     ids = await self._run_sync(self._list_ids_for_user, user_id)
