@@ -186,7 +186,14 @@ def test_hundred_reproducible_and_resume(setup):
     (output / 'fake-tally.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
 
 
-def test_replay_never_starts():
+def test_replay_never_starts(monkeypatch):
+    """The loop's own constructor cannot reach the real adapter without guard objects: the adapter is patched to
+    raise, so reaching it at all fails the test (the two refusals alone would not show that)."""
+    import replay
+
+    def reached(*a, **kw):
+        raise AssertionError('the real adapter was constructed')
+    monkeypatch.setattr(replay, 'ReplayBackend', reached)
     with pytest.raises(PermissionError):
         sl.ReplayBackend()
     with pytest.raises(PermissionError):

@@ -252,7 +252,7 @@ async def _run(args):
     print('PLANTED_SYNTHETIC_PRIVATE_TEXT')
     return 0
 ''')
-    backend = rp.ReplayBackend(QuietGuards(), service_dir=service, lock=tmp_path/'lock')
+    backend = rp.ReplayBackend(QuietGuards(), service_dir=service, fake=False, lock=tmp_path/'lock')  # a stub service dir
     with backend.experiment(5) as deadline:
         row = backend.measure({}, 0, Path('synthetic.wav'), deadline)
     output = tmp_path/'results.json'
@@ -267,3 +267,53 @@ def test_ledger_rejects_free_text(tmp_path):
     path.write_text(json.dumps(dict(key='a'*64, knob='PLANTED_SYNTHETIC_PRIVATE_TEXT')))
     with pytest.raises(ValueError):
         rp.read_ledger(path, 'a'*64, sl.load_surface())
+
+
+class _Launched(Exception):
+    pass
+
+
+def _record_launches(monkeypatch):
+    seen = []
+
+    def popen(cmd, *a, **kw):
+        seen.append(Path(cmd[1]).name)
+        raise _Launched
+    monkeypatch.setattr(rp.subprocess, 'Popen', popen)
+    return seen
+
+
+def test_the_default_backend_only_ever_launches_the_fake_instrument(tmp_path, monkeypatch):
+    """Fake is the default: nothing reaches the real instrument (the live brain) unless a caller opts in."""
+    seen = _record_launches(monkeypatch)
+    backend = rp.ReplayBackend(QuietGuards(), lock=tmp_path / 'lock')
+    with backend.experiment(5) as deadline, pytest.raises(_Launched):
+        backend.measure({}, 0, Path('synthetic.wav'), deadline)
+    assert seen == ['fake_instrument.py']
+    # control: the explicit opt-in is what selects the real instrument
+    real = rp.ReplayBackend(QuietGuards(), fake=False, lock=tmp_path / 'lock2')
+    with real.experiment(5) as deadline, pytest.raises(_Launched):
+        real.measure({}, 0, Path('synthetic.wav'), deadline)
+    assert seen == ['fake_instrument.py', 'instrument.py']
+
+
+def test_a_real_measurement_outside_the_lock_is_refused_before_anything_starts(tmp_path, monkeypatch):
+    seen = _record_launches(monkeypatch)
+    real = rp.ReplayBackend(QuietGuards(), fake=False, lock=tmp_path / 'lock')
+    with pytest.raises(PermissionError):
+        real.measure({}, 0, Path('synthetic.wav'), time.monotonic() + 5)
+    assert seen == []
+
+
+def test_the_command_line_is_fake_unless_real_is_asked_for(monkeypatch, tmp_path):
+    built = []
+
+    class Spy:
+        def __init__(self, guards, **kw):
+            built.append(kw.get('fake'))
+            raise PermissionError('stop here')
+    monkeypatch.setattr(rp, 'ReplayBackend', Spy)
+    for argv in (['replay.py'], ['replay.py', '--real']):
+        monkeypatch.setattr(sys, 'argv', argv + ['--output', str(tmp_path / 'o'), '--activity-log', str(tmp_path / 'log')])
+        assert rp.main() == 2
+    assert built == [True, False]

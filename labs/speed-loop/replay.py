@@ -128,7 +128,10 @@ class Guards:
 
 class ReplayBackend:
     def __init__(self, guards, *, python=sys.executable, service_dir=None, env_source=None,
-                 fake=False, lock=Path('/tmp/zoe-voice-harness.lock')):
+                 fake=True, lock=Path('/tmp/zoe-voice-harness.lock')):
+        # FAKE BY DEFAULT. A real run sends clips through the canonical replay with brain calls on, so it is an
+        # explicit opt-in (fake=False; `--real` on the command line) and it only ever measures while holding the
+        # voice-harness lock (experiment) with every guard passing, the night gate included (measure -> require).
         self.guards, self.python = guards, python
         self.service_dir = Path(service_dir or ROOT / 'services/zoe-data')
         self.env_source, self.fake, self.lock = env_source, fake, Path(lock)
@@ -145,8 +148,10 @@ class ReplayBackend:
                 raise PermissionError('lock_busy') from None
             try:
                 self.guards.require()
+                self._lock_held = True
                 yield deadline
             finally:
+                self._lock_held = False
                 fcntl.flock(stream, fcntl.LOCK_UN)
 
     def measure(self, config, turn, clip, deadline):
@@ -161,6 +166,8 @@ class ReplayBackend:
         env.update({k: str(int(v)) if type(v) is bool else str(v)
                     for k, v in dict(DEFAULTS, **config).items() if k in AUTO})
         env['PYTHONDONTWRITEBYTECODE'] = '1'
+        if not self.fake and not getattr(self, '_lock_held', False):
+            raise PermissionError('real_run_without_lock')
         cmd = [self.python, str(HERE / ('fake_instrument.py' if self.fake else 'instrument.py'))]
         payload = dict(turn=turn, clip=str(clip), service_dir=str(self.service_dir), env_source=self.env_source)
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -356,7 +363,8 @@ def session(args):
     surface = sl.load_surface()
     windows = sl.Windows()
     guards = Guards(windows, args.activity_log, min_mem=args.min_mem, idle_minutes=args.idle_minutes)
-    backend = ReplayBackend(guards, python=args.python, service_dir=args.service_dir, env_source=args.env_source)
+    backend = ReplayBackend(guards, python=args.python, service_dir=args.service_dir, env_source=args.env_source,
+                            fake=not getattr(args, 'real', False))
     if args.dry_run:
         checks = guards.inspect()  # Walk every guard, even if an earlier one fails.
         try:
@@ -454,6 +462,9 @@ def summary(output, rows, surface):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--real', action='store_true',
+                   help='OWNER ONLY: measure against the live brain. Without it every run uses the fake instrument. '
+                        'A real run still needs the voice-harness lock and every guard, the night gate included.')
     p.add_argument('--calibrate', action='store_true')
     p.add_argument('--python', default=str(Path.home() / '.zoe/venvs/zoe-data-py312/bin/python'))
     p.add_argument('--service-dir', type=Path, default=ROOT / 'services/zoe-data')

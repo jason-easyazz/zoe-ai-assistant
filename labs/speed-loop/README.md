@@ -75,6 +75,10 @@ numeric fields and hashes outcome fields; unknown child keys are discarded.
 
 ## One real experiment
 
+**Fake unless asked.** Every run uses the fake instrument unless the owner passes `--real`; only then are clips sent
+through the canonical replay with brain calls on. A real measurement is refused unless the voice-harness lock is held
+and every guard below passes at that moment.
+
 1. Check every guard: current windows.json span, `night_busy.sh voice` exit **1**,
    >=1500 MiB MemAvailable, and >=10 min since a conversation logger timestamp.
    Unknown activity, unreadable logs or a guard error refuses. The actual tracked
@@ -155,7 +159,7 @@ without importing service code, loading a model or sending a request.
 
 ```sh
 labs/speed-loop/run_window.sh --dry-run
-labs/speed-loop/run_window.sh --calibrate --turns 64 --cap 3600 \
+labs/speed-loop/run_window.sh --real --calibrate --turns 64 --cap 3600 \
   --env-source /home/zoe/assistant/services/zoe-data/.env \
   --output labs/speed-loop/runs/first-window
 labs/speed-loop/run_window.sh --turns 64 --cap 3600 --max-experiments 1 \
