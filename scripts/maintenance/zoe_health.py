@@ -390,7 +390,7 @@ def _down_line(c: Check, w: dict, since: float, now: float) -> str:
 
 
 def _flap_line(c: Check, w: dict, incidents: list, now: float) -> str:
-    done = [e - b for b, e in incidents if e]
+    done = [i[1] - i[0] for i in incidents if i[1]]
     each = f", for about {say_duration(sum(done) / len(done))} each time" if done else ""
     over = f" {_overrun_said(c, w, now)} {TODO_OVERRUN}" if c.overrun else ""
     return (f"{_cap(w['noun'])} keeps dropping out: {len(incidents)} times in the last "
@@ -482,6 +482,18 @@ def transitions(checks: list[Check], state: dict, now: Optional[float] = None) -
     return [i["text"] for i in items], new
 
 
+def _incident_told(i: list) -> bool:
+    """An incident is [begin, end, told]. ``told`` = the owner heard of it (its outage or dropping-out message was
+    delivered, or it was a drop suppressed BY DESIGN while already dropping out). Older two-field records count as told."""
+    return len(i) < 3 or bool(i[2])
+
+
+def _mark_told(incidents: list, since: Optional[float], told: bool = True) -> None:
+    for i in incidents:
+        if i[0] == since:
+            i[2:] = [told]
+
+
 def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple[list[dict], dict]:
     """New state + this run's message ITEMS (see ``_compose``). A check alerts on its
     FAILS_TO_ALERT-th consecutive failure and once on recovery after having alerted (never a recovery for something
@@ -510,38 +522,47 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
         elif c.ok:
             for i in incidents:
                 i[1] = now if i[1] is None else i[1]
-            if s["alerted"]:
-                ups.append((words(c), s.get("since"), c.name))
-            if s.get("flap") and all(e is not None and now - e >= FLAP_WINDOW_S for _b, e in incidents):   # steady = 6 h since the last recovery
+            if s["alerted"] or s.get("owed"):     # owed: an outage whose alert never got through is still reported, once
+                since = s.get("since")
+                if since is not None and s.get("back_at"):   # said late: the length runs to when it came BACK, not to now
+                    since += now - s["back_at"]
+                ups.append((words(c), since, c.name))
+            if s.get("flap") and all(i[1] is not None and now - i[1] >= FLAP_WINDOW_S for i in incidents):   # steady = 6 h since the last recovery
                 w = words(c)
                 others.append((f"{_cap(w['noun'])} has stayed steady for {say_duration(FLAP_WINDOW_S)} now, so I "
                                f"think the dropouts are over. It dropped out {s.get('flap_n', 0)} times in all.",
                                "steady", c.name, w["noun"]))
                 s.update(flap=False, flap_n=0)
                 incidents = []
-            s.update(fails=0, alerted=False, since=None)
+            s.update(fails=0, alerted=False, since=None, owed=False)
+            s.pop("back_at", None)
         else:
+            s.pop("back_at", None)                 # out again before its recovery was told: one longer outage
             if not s["fails"] or s.get("since") is None:
                 s["since"] = now
             s["fails"] += 1
             if s["fails"] >= FAILS_TO_ALERT:
-                if not any(b == s["since"] for b, _e in incidents):
-                    incidents.append([s["since"], None])
+                if not any(i[0] == s["since"] for i in incidents):
+                    incidents.append([s["since"], None, bool(s.get("flap"))])   # told only once its alert is delivered
                     if s.get("flap"):
                         s["flap_n"] = s.get("flap_n", 0) + 1
                 if s.get("flap"):
                     if not s["alerted"] and now - s["since"] >= FLAP_LONG_S:
                         w = words(c)
                         others.append((_long_line(c, w, s["since"], now), "long", c.name, w["noun"]))
-                        s["alerted"] = True
+                        s.update(alerted=True, owed=False)
                 elif not s["alerted"]:
-                    recent = [i for i in incidents if now - i[0] <= FLAP_WINDOW_S]   # drops BEGUN in the window
+                    # drops BEGUN in the window that the owner actually HEARD about, plus this one: suppression never
+                    # starts on drops whose alerts failed or were lost
+                    recent = [i for i in incidents if now - i[0] <= FLAP_WINDOW_S
+                              and (_incident_told(i) or i[0] == s["since"])]
                     if len(recent) >= FLAP_COUNT:
                         others.append((_flap_line(c, words(c), recent, now), "flap", c.name, words(c)["noun"]))
-                        s.update(flap=True, flap_n=len(recent))
+                        s.update(flap=True, flap_n=len(recent), owed=False)
                     else:
                         downs.append((c, words(c), s["since"]))
-                        s["alerted"] = True
+                        s.update(alerted=True, owed=False)
+                    _mark_told(incidents, s["since"])
         s["incidents"] = incidents
         new[c.name] = s
     return _compose(downs, ups, others, now), new
@@ -638,13 +659,16 @@ def pack(items: list[dict], limit: int = MSG_LIMIT, cap: int = MAX_MESSAGES) -> 
     return out, overflow
 
 
-def _revert(before: dict, after: dict, it: dict) -> dict:
-    """``after`` with the checks of an item that did NOT reach the owner put back so the next run says it again."""
+def _revert(before: dict, after: dict, it: dict, now: Optional[float] = None) -> dict:
+    """``after`` with the checks of an item that did NOT reach the owner put back so the next run says it again. An
+    untold recovery keeps WHEN it came back (``back_at``), so the line said later gives the real length of the outage."""
     out = dict(after)
     for name in it["names"]:
         if it["kind"] in ("up", "steady"):
             if name in before:
                 out[name] = before[name]       # still recovered next run, so the recovery / steady line comes again
+                if it["kind"] == "up" and now is not None:
+                    out[name] = {**out[name], "back_at": out[name].get("back_at") or now}
         else:                                  # down, flap, long: the pending flags (the count and start time stay)
             out[name] = undelivered({name: before.get(name, {})}, {name: after[name]})[name]
     return out
@@ -674,13 +698,32 @@ def _still_held(status: Optional[dict]) -> bool:
     return status is None or ALERT_CODE in (status.get("pending_codes") or [])
 
 
+def _apply_told(s: dict, told: dict, parked_ts: float) -> dict:
+    """What a confirmed-delivered parked item tells, applied to the check's CURRENT state (counting went on while the
+    message was held, so the state is never overwritten with the park-time snapshot)."""
+    s = {**s, "incidents": [list(i) for i in s.get("incidents", [])]}
+    kind = told.get("kind")
+    if kind in ("down", "long"):
+        s.update(alerted=True, owed=False)
+    elif kind == "flap":
+        s.update(flap=True, flap_n=told.get("flap_n") or 0, owed=False)
+    elif kind == "up":
+        s.update(alerted=False, owed=False)
+    elif kind == "steady":
+        s.update(flap=False, flap_n=0)
+        s["incidents"] = [i for i in s["incidents"] if i[0] > parked_ts]
+    if kind in ("down", "flap"):
+        _mark_told(s["incidents"], told.get("since"))
+    return s
+
+
 def resolve_queued(state: dict, outbox: Optional[Callable[[], Optional[dict]]] = None) -> tuple[dict, bool]:
-    """(state, held). While a message from an earlier run is still in the outbox, the run is HELD: nothing new is
-    composed or sent (a later deliver() would REPLACE that entry's text, since the outbox keeps one entry per code) and
-    the state stays frozen. Once the entry has left the outbox, its checks are marked told ONLY if the outbox recorded
+    """(state, held). While a message from an earlier run is still in the outbox, the run is HELD: it sends nothing (a
+    later deliver() would REPLACE that entry's text, since the outbox keeps one entry per code) but still counts every
+    check (``run_cycle``). Once the entry has left the outbox, what it told is applied ONLY if the outbox recorded
     that exact text as delivered after it was parked (``delivered[health]`` digest and time). An entry that left any
-    other way (given up after 7 days, pushed out of a full outbox, a corrupt outbox) proves nothing: the parked state
-    is dropped, the checks are still pending (``send_run`` left them so), and the next plan says them again."""
+    other way (given up after 7 days, pushed out of a full outbox, a corrupt outbox) proves nothing: the park is
+    dropped, the checks are still pending (``send_run`` left them so), and the next plan says them again."""
     q = state.get(QUEUED_KEY)
     if not q:
         return state, False
@@ -690,7 +733,8 @@ def resolve_queued(state: dict, outbox: Optional[Callable[[], Optional[dict]]] =
     out = {k: v for k, v in state.items() if k != QUEUED_KEY}
     got = ((status or {}).get("delivered") or {}).get(ALERT_CODE) or {}
     if q.get("digest") and got.get("digest") == q["digest"] and float(got.get("ts") or 0) >= float(q.get("ts") or 0):
-        out.update(q.get("after") or {})
+        for name, told in (q.get("after") or {}).items():
+            out[name] = _apply_told(out.get(name, {}), told, float(q.get("ts") or 0))
     return out, False
 
 
@@ -727,11 +771,12 @@ def send_run(items: list[dict], before: dict, after: dict, deliver: Optional[Cal
     # a check whose news ALSO has a part that was never sent (a later message, or the overflow) is not completed by the
     # held message landing: it is not parked, so it stays pending and is said again in full
     unfinished = {n for it in unsent + left if not any(it is h for h in held_its) for n in it["names"]}
-    parked = {n: after[n] for it in held_its for n in it["names"] if n in after and n not in unfinished}
+    parked = {n: {"kind": it["kind"], "since": after[n].get("since"), "flap_n": after[n].get("flap_n")}
+              for it in held_its for n in it["names"] if n in after and n not in unfinished}
     left += unsent
     state = after
     for it in left:
-        state = _revert(before, state, it)
+        state = _revert(before, state, it, now)
     if held_its:      # even with nothing to park, the run after this one must wait: the outbox still holds this text
         state = {**state, QUEUED_KEY: {"after": parked, "digest": digest, "ts": time.time() if now is None else now}}
     return state, sent, not left
@@ -741,9 +786,11 @@ def run_cycle(checks: list[Check], state: dict, now: float, deliver: Optional[Ca
               outbox: Optional[Callable[[], Optional[dict]]] = None) -> tuple[dict, list[str], bool, bool]:
     """One alerting pass: (state to persist, texts delivered, all delivered, held)."""
     state, held = resolve_queued(state, outbox)
-    if held:
-        return state, [], False, True
     items, new = plan(checks, state, now)
+    if held:          # hold SENDS only: every transition is still counted, and stays pending until sending resumes
+        for it in items:
+            new = _revert(state, new, it, now)
+        return new, [], not items, True
     new, sent, ok = send_run(items, state, new, deliver, now, outbox)
     return new, sent, ok, False
 
@@ -754,11 +801,20 @@ def undelivered(state_before: dict, state_after: dict) -> dict:
     holds for a "keeps dropping out" summary (flap): undelivered, it is said again next run."""
     out = dict(state_after)
     for name, s in state_after.items():
+        if not isinstance(s, dict) or name == QUEUED_KEY:
+            continue
         before = state_before.get(name, {})
+        reverted = False
         if s.get("alerted") and not before.get("alerted"):
             out[name] = {**out[name], "alerted": False}
+            reverted = True
         if s.get("flap") and not before.get("flap"):
             out[name] = {**out[name], "flap": False}
+            reverted = True
+        if reverted:      # not heard: it does not count toward dropping out, and its recovery is still owed
+            incidents = [list(i) for i in out[name].get("incidents", [])]
+            _mark_told(incidents, out[name].get("since"), False)
+            out[name] = {**out[name], "owed": True, "incidents": incidents}
     return out
 
 

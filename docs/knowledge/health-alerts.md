@@ -24,13 +24,16 @@ more human, not like reading a log".
 - **The invariant:** no check is marked told unless every piece of text carrying its news was handed over whole (a
   message of at most 1000 characters that `deliver()` reported delivered/uncertain, or that the outbox later recorded as
   delivered). A message the outbox QUEUES (or a failed send it still holds) is not delivered: sending stops, and while
-  the outbox holds it later runs send nothing new (one entry per code, so a new message would replace it). Once it
+  the outbox holds it later runs SEND nothing new (one entry per code, so a new message would replace it) but still
+  count every check, so an outage that starts, or even ends, meanwhile is reported once sending resumes (an outage
+  whose alert never got through is `owed` and still gets its recovery line, timed to when it really came back). Once it
   leaves the outbox its checks count as told ONLY if the outbox's `delivered[health]` digest matches that exact text;
   an entry that gave up or was pushed out proves nothing and its checks are said again. A check with another part
   still unsent is never completed by a queued part landing. Enforced by
   `test_no_check_is_marked_told_unless_its_whole_text_was_delivered`. ONE recovery, only for something alerted,
   saying how long it lasted. Two consecutive failures still needed before any alert.
-- Dropping out: the 3rd alerted drop of a check within 6 h is said once as a summary; then only a drop longer than an
+- Dropping out: the 3rd drop of a check within 6 h is said once as a summary, counting only drops whose alert was
+  DELIVERED (incident `told`); a drop whose alert failed or was lost never starts the suppression; then only a drop longer than an
   hour is told, plus one closing line after 6 h with no new drop (state: `incidents`, `flap`, `flap_n`).
   A planned window that overran keeps its guidance here too: the summary and the long-drop line name the window and
   say someone technical may need to start it again (never "it normally restarts by itself").

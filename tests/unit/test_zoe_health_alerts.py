@@ -507,6 +507,7 @@ class FakeOutbox:
         self.entry = None              # the undelivered text the outbox holds
         self.delivered: dict = {}
         self.received: list[str] = []  # everything the owner actually got, in order
+        self.received_at: list = []    # (text, when it was composed, when it arrived) for each of those
         self.overwrites = 0
 
     def status(self):
@@ -518,13 +519,15 @@ class FakeOutbox:
         if outcome in ("delivered", "uncertain"):
             self.entry = None
             self.received.append(text)
+            self.received_at.append((text, self.now, self.now))
             self.delivered = {"health": {"digest": clw.text_digest(text[:clw.MAX_TEXT]), "ts": self.now}}
         elif outcome == "queued" or (outcome == "failed" and stored):
-            self.entry = text
+            self.entry, self.entry_at = text, self.now
         return outcome
 
     def retry_delivers(self, now):
         self.received.append(self.entry)
+        self.received_at.append((self.entry, self.entry_at, now))
         self.delivered = {"health": {"digest": clw.text_digest(self.entry), "ts": now}}
         self.entry = None
 
@@ -557,7 +560,9 @@ def test_a_queued_batch_is_never_marked_told_nor_overwritten_and_lands_exactly_o
     # run 3: new failure appears while the batch is still queued; nothing may be sent over the queued entry
     extra = C("extra-check", False, "x", code="failing")
     st3, sent, tried, held = _cycle(checks + [extra], st, NOW + 600, [], box)
-    assert held and tried == [] and sent == [] and st3 == st, "held: no new message, state untouched"
+    assert held and tried == [] and sent == [], "held: no new message"
+    assert st3["extra-check"]["fails"] == 1, "but every check is still counted"
+    assert all(not st3[n]["alerted"] for n in q) and st3[health.QUEUED_KEY] == st[health.QUEUED_KEY]
     # the outbox's own retries deliver the queued message; the next run releases it and sends only what is left
     box.retry_delivers(NOW + 700)
     st4, sent, tried, held = _cycle(checks + [extra], st3, NOW + 900, ["delivered"] * 4, box)
@@ -567,7 +572,7 @@ def test_a_queued_batch_is_never_marked_told_nor_overwritten_and_lands_exactly_o
     for c in checks:
         assert sum(health.words(c)["headline"] in m for m in box.received) == 1, c.name
     assert box.overwrites == 0
-    assert st4["extra-check"]["fails"] == 1 and not st4["extra-check"]["alerted"]       # first sight: not an outage yet
+    assert st4["extra-check"]["fails"] == 2 and st4["extra-check"]["alerted"]   # counted while held, told on resuming
     assert all(len(m) <= health.MSG_LIMIT for m in box.received)
 
 
@@ -718,7 +723,63 @@ def test_an_already_dropping_out_service_still_gets_the_planned_window_guidance(
     assert health.TODO_OVERRUN in lines[0] and "window overran" in lines[0]
 
 
+def test_while_a_message_is_held_every_check_is_still_counted_and_told_when_sending_resumes():
+    """Round-3 blocker 1: a held run used to freeze ALL state, so a database outage that began and ended while an
+    unrelated message sat in the outbox was never recorded nor reported. Now only sends are held."""
+    k = "kokoro-tts :10201"
+    voice_down = C(k, False, "x", code="no-answer")
+    db = {False: C("postgres", False, "x", code="not-ready"), True: C("postgres", True, "x")}
+    for db_back in (True, False):
+        box = FakeOutbox()
+        _, st = health.plan([voice_down], {}, now=NOW)
+        st, _s, _t, _h = _cycle([voice_down], st, NOW + 300, ["queued"], box)          # the voice alert is held
+        for i, ok in enumerate((False, False, db_back)):                               # three held runs
+            st, sent, tried, held = _cycle([voice_down, db[ok]], st, NOW + 600 + 300 * i, [], box)
+            assert held and tried == []
+        box.retry_delivers(NOW + 1400)
+        st, sent, _t, held = _cycle([voice_down, db[db_back]], st, NOW + 1500, ["delivered"] * 4, box)
+        assert not held and box.overwrites == 0
+        said = "\n".join(box.received)
+        assert "I've lost my voice." in said
+        if db_back:   # began and ended while held: its recovery is still reported, with how long it lasted
+            assert "I can reach my memory again. It was out for 10 minutes." in said
+            assert st["postgres"]["fails"] == 0 and not st["postgres"].get("owed")
+        else:         # still out when sending resumes: told then, counted from its real start
+            assert "I can't reach my memory." in said and "It stopped about 15 minutes ago" in said
+            assert st["postgres"]["alerted"]
+
+
+def test_outages_the_owner_never_heard_about_do_not_start_dropping_out():
+    """Round-3 blocker 2: an incident was recorded before its alert was delivered and kept when the alert failed, so two
+    lost alerts plus a third outage went straight to "keeps dropping out" suppression. Now an incident counts toward
+    the threshold only once its alert was delivered."""
+    k = "kokoro-tts :10201"
+    box = FakeOutbox()
+    st: dict = {}
+    for b in (0, H):                                                    # two outages whose alerts never got through
+        for tt, ok in ((0, False), (300, False), (600, True), (900, True)):
+            st, *_ = _cycle([C(k, ok, "x", code="ok" if ok else "no-answer")], st, NOW + b + tt, ["failed"] * 4, box,
+                            stored=False)
+    assert box.received == []
+    for tt in (0, 300):                                                 # the third outage, now delivered
+        st, *_ = _cycle([C(k, False, "x", code="no-answer")], st, NOW + 2 * H + tt, ["delivered"] * 4, box)
+    assert len(box.received) == 1 and box.received[0].startswith("I've lost my voice."), box.received
+    assert not st[k].get("flap"), "never heard about the earlier two: no suppression"
+    # positive control: when the earlier two WERE delivered, the third is the dropping-out summary
+    box, st = FakeOutbox(), {}
+    for b in (0, H):
+        for tt, ok in ((0, False), (300, False), (600, True)):
+            st, *_ = _cycle([C(k, ok, "x", code="ok" if ok else "no-answer")], st, NOW + b + tt, ["delivered"] * 4, box)
+    for tt in (0, 300):
+        st, *_ = _cycle([C(k, False, "x", code="no-answer")], st, NOW + 2 * H + tt, ["delivered"] * 4, box)
+    assert "keeps dropping out" in box.received[-1] and st[k]["flap"]
+
+
 # ── THE INVARIANT: no check is marked told unless every piece of text carrying its news reached the owner whole ──────
+
+def _cap(t: str) -> str:
+    return t[:1].upper() + t[1:]
+
 
 def _told(s: dict) -> bool:
     return bool(s.get("alerted") or s.get("flap"))
@@ -734,7 +795,10 @@ def test_no_check_is_marked_told_unless_its_whole_text_was_delivered(seed):
     delivered / uncertain / queued / failed (stored or not) / gave up; between runs the outbox delivers or gives up what
     it holds. After every run: anything newly told (an outage or a dropping-out summary) and every recovery that was
     cleared has its WHOLE item text among what the owner received, no received message is over the limit, and no
-    undelivered message was ever overwritten."""
+    undelivered message was ever overwritten. Against the ground truth of the outages themselves: (a) no outage is
+    lost - once sending is healthy again, every outage that began outside dropping-out mode was heard about (its alert,
+    its recovery, or the dropping-out summary), held runs included; (b) a "keeps dropping out" summary is only ever
+    received after the owner heard about at least FLAP_COUNT - 1 earlier outages in the window."""
     import random
     rnd = random.Random(seed)
     checks = [("kokoro-tts :10201", "no-answer"), ("postgres", "not-ready"), ("memory", "300 MB free"),
@@ -743,24 +807,37 @@ def test_no_check_is_marked_told_unless_its_whole_text_was_delivered(seed):
     box = FakeOutbox()
     st: dict = {}
     parked_texts: dict = {}
-    for step in range(400):
+    outages: dict = {n: [] for n in down}       # ground truth: [start, end, dropping-out mode at its start]
+    cur: dict = {n: None for n in down}
+    for step in range(430):
         now = NOW + 300 * step
         box.now = now
-        if box.entry is not None:
+        quiet = step >= 400                      # the tail: everything healthy and every send delivered
+        if box.entry is not None and quiet:
+            box.retry_delivers(now - 1)
+        elif box.entry is not None:
             r = rnd.random()
             if r < 0.4:
                 box.retry_delivers(now - 1)
             elif r < 0.55:
                 box.gives_up()
         for n in down:
-            if rnd.random() < 0.25:
+            if quiet:
+                down[n] = False
+            elif rnd.random() < 0.25:
                 down[n] = not down[n]
+            if down[n]:
+                cur[n] = [cur[n][0], now, cur[n][2]] if cur[n] else [now, now, bool(st.get(n, {}).get("flap"))]
+            elif cur[n]:
+                if cur[n][1] > cur[n][0]:        # two failing runs or more: an outage
+                    outages[n].append(cur[n])
+                cur[n] = None
         cs = [C(n, not down[n], "x", code=code if down[n] else "ok") for n, code in checks]
         before = st
         resolved, held = health.resolve_queued(before, box.status)
         items = [] if held else health.plan(cs, resolved, now)[0]
-        outcomes = iter(rnd.choice(["delivered", "uncertain", "queued", "failed", "gave_up", "delivered"])
-                        for _ in range(10))
+        outcomes = iter("delivered" if quiet else rnd.choice(["delivered", "uncertain", "queued", "failed", "gave_up",
+                                                              "delivered"]) for _ in range(10))
         stored = rnd.random() < 0.5
         st, _s, _ok, _h = health.run_cycle(cs, before, now, outbox=box.status,
                                            deliver=lambda t: box.raise_(t, next(outcomes), stored))
@@ -777,6 +854,41 @@ def test_no_check_is_marked_told_unless_its_whole_text_was_delivered(seed):
             parked_texts = {n: [i["text"] for i in items if n in i["names"]] for n in st[health.QUEUED_KEY]["after"]}
         assert all(len(m) <= health.MSG_LIMIT for m in box.received)
         assert box.overwrites == 0, (seed, step)
+    assert box.entry is None
+    for n, code in checks:
+        w = health.words(C(n, False, "x", code=code))
+        flap_said = f"{_cap(w['noun'])} keeps dropping out"
+
+        def heard(o, until, about=(w["headline"],)):
+            return any(o[0] <= ct <= until and any(a in t for a in about) for t, ct, _rt in box.received_at)
+
+        def believes_down(at):     # the owner's view: the last thing they heard about this check said it was out
+            # (a "keeps dropping out" summary is not "out": it says drops will only be told past an hour)
+            said = [w["headline"] in t and w["back"][:-1] not in t for t, _ct, rt in box.received_at if rt <= at
+                    and any(a in t for a in (w["headline"], w["back"][:-1], flap_said))]
+            return bool(said) and said[-1]
+        # (b) suppression begins only after the owner heard about the earlier outages
+        for t, ct, _rt in box.received_at:
+            if flap_said in t:
+                earlier = [o for o in outages[n] if ct - health.FLAP_WINDOW_S <= o[0] < ct and o[1] < ct]
+                assert sum(heard(o, o[1]) for o in earlier) >= health.FLAP_COUNT - 1, (seed, n, ct)
+        # (a) nothing lost: every outage outside dropping-out mode was heard about (by the end of the next one, when the
+        # two merged into one longer outage) or the owner already believed it was out; and at the end, all healthy and
+        # delivered, the owner believes every check is back
+        # Outages with no recovery line RECEIVED between them are one episode (back before its recovery was told, then
+        # out again = one longer outage); each episode must be heard of before the next one begins.
+        episodes: list = []
+        for o in (o for o in outages[n] if not o[2]):
+            back_between = episodes and any(w["back"][:-1] in t and episodes[-1][1] < rt <= o[0]
+                                            for t, _ct, rt in box.received_at)
+            if episodes and not back_between:
+                episodes[-1][1] = o[1]
+            else:
+                episodes.append([o[0], o[1]])
+        for k, e in enumerate(episodes):
+            until = episodes[k + 1][0] if k + 1 < len(episodes) else float("inf")
+            assert heard(e, until, (w["headline"], w["back"][:-1], flap_said)) or believes_down(e[0]), (seed, n, e)
+        assert not believes_down(float("inf")), (seed, n)
 
 
 def test_past_the_message_cap_the_overflow_is_named_and_stays_pending(monkeypatch):
