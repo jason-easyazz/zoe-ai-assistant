@@ -886,6 +886,7 @@
     "\\bI(?:'ll|\u2019ll| will|'m going to|\u2019m going to| am going to)\\s+(?:also |just |definitely |gladly )?(?:check\\s+(?:back|in|on\\s+you|with\\s+you)|follow\\s+up|circle\\s+back|touch\\s+base|come\\s+back\\s+to\\s+(?:you|this|that|it)|ask\\s+(?:you\\s+)?(?:again|how))\\b"
    ]
   },
+  "condition_guards": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
   "guards": [
    "\\bif\\s+(?:you|i)\\b", "\\bwhen\\s+you\\b", "\\bonce\\s+you\\b", "\\bunless\\b", "\\blet\\s+me\\s+know\\b", "\\btell\\s+me\\b",
    "\\bwant\\s+me\\s+to\\b", "\\bwould\\s+you\\s+(?:like|want)\\b", "\\bshall\\s+I\\b", "\\bshould\\s+I\\b", "\\bI\\s+(?:can|could|might|may)\\b",
@@ -1398,6 +1399,38 @@
    "play it",
    "turn it off",
    "what is it you do"
+  ]
+ },
+ "calendar_reask": {
+  "_note": "conversation_cues.calendar_reask_day: a short re-ask or correction that names ONE other day right after a calendar answer ('No, Friday.', 'what about Friday?', 'I meant tomorrow'). The WHOLE utterance (after 'lead_ins' and 'fillers' are taken off both ends) must fullmatch one of 'patterns', whose named group 'day' is the day. The caller supplies the freshness window and runs the same member-scoped READ for that day; it is never a write. A language with no section contributes nothing.",
+  "reviewed": true,
+  "lead_ins": [
+   "and what about", "what about", "how about", "and on", "no no", "not that", "i meant", "i mean", "i said",
+   "no", "nope", "sorry", "actually", "and", "oh", "wait", "um", "uh", "okay", "ok", "hey", "zoe", "well"
+  ],
+  "fillers": ["please", "then", "instead", "zoe", "sorry", "i mean", "i meant"],
+  "patterns": [
+   "(?:on |for )?(?P<day>monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tonight|tomorrow)"
+  ],
+  "examples": [
+   "No, Friday.",
+   "No friday",
+   "what about Friday?",
+   "Friday then",
+   "I meant Friday",
+   "sorry, on Friday",
+   "and tomorrow?",
+   "no, I said Tuesday"
+  ],
+  "not_reasks": [
+   "no",
+   "Friday is my favourite day",
+   "I work on Friday",
+   "add Friday to my calendar",
+   "remind me on Friday",
+   "no thanks",
+   "what's on at the cinema on Friday night",
+   "no, Friday and Saturday"
   ]
  },
  "smart_home_followup": {

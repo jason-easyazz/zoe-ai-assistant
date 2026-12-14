@@ -4,7 +4,7 @@
 # platform-specific; before installing, set:
 #   - the llama-server binary path (built for your platform / GPU)
 #   - the --model + --model-draft paths to your downloaded GGUFs
-# See HARDWARE_COMPATIBILITY.md and scripts/setup/download_gguf_models.sh.
+# See docs/guides/HARDWARE_COMPATIBILITY.md and scripts/setup/download_gguf_models.sh.
 #
 # BUILD + FLAGS (B0.4, 2026-09-27 on llama.cpp b11194; build moved to b11982, commit 8a199ad31, 2026-10-30, then to b13004,
 #   commit a105b19, 2026-12-05; flags unchanged both times - A/B in docs/knowledge/llama-cpp-bump-b13004-ab.md; b11982 kept on

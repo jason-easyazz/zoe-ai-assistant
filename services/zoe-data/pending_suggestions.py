@@ -934,6 +934,10 @@ def _read_hint(title: str, hint: str) -> tuple[str | None, str | None]:
 
     parsed = _extract_simple_reminder_slots(f"remind me to {title} {hint}") or {}
     left = _HINT_JOINERS.sub("", str(parsed.get("title") or "")).strip().lower()
+    if parsed and left == title.strip().lower() and parsed.get("date_unclear"):
+        # A day this year that has only just gone ("on the 3rd of December", said on the 7th): NOT understood. Never fall through
+        # to the other reading, which would roll it to next year and save that without asking.
+        return None, None
     if parsed and left == title.strip().lower():
         return parsed.get("date") or None, parsed.get("time") or None      # the grammar consumed the whole hint
     # the grammar read none of it, or only a part (its date would then be a default, not what was said): the other reading
@@ -1062,7 +1066,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
 
     if action == "calendar_create":
         eid = str(uuid.uuid4())
-        title = slots.get("title") or slots.get("description", "Event")
+        title = slots.get("title") or slots.get("description") or ""      # no default name: an empty one is refused (calendar_service.BareTitle)
         start_date = slots.get("start_date") or date.today().isoformat()
         from calendar_service import suggested_create_event_record
 
@@ -1260,5 +1264,9 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
+        from calendar_service import BareTitle
+
+        if isinstance(exc, BareTitle):      # a calendar title that is empty or only a day: "What should I call it?" (every other refusal answers as before)
+            return {"ok": False, "error": exc.line()}
         logger.warning("pending_suggestions.execute failed: %s", exc)
         return {"ok": False, "error": str(exc)}

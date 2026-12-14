@@ -289,7 +289,7 @@ async def test_the_snooze_tool_no_longer_crashes_and_writes_the_screens_row(worl
     assert out["id"] == RID and out["status"] == "snoozed" and set(out) == {"id", "snoozed_until", "status"}
     snoozed = datetime.fromisoformat(out["snoozed_until"].replace("Z", "+00:00"))
     assert timedelta(minutes=29, seconds=50) <= snoozed - before <= timedelta(minutes=30, seconds=10)       # a UTC instant, no offset
-    (update,) = [s for s in world.sql if s.startswith("UPDATE reminders")]
+    (update,) = [s for s in world.sql if s.startswith("UPDATE reminders") and "schedule_pending" not in s]   # not the schedule obligation's own flag
     assert update == ("UPDATE reminders SET snoozed_until = ?, updated_at = NOW(), "
                       "schedule_generation = COALESCE(schedule_generation, 0) + 1 WHERE id = ?")    # the screen's statement: no due date / time
     (job,) = _new_jobs(world)
