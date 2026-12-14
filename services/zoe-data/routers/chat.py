@@ -1502,6 +1502,8 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) 
                 new, pending = _fm.redact(str(content), found)
                 await db.execute("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?", (new, row_id, content))
                 await db.commit()
+            else:
+                logger.warning("chat save: forgotten-name check lost every race for a row (tonight's sweep retries it)")
             pending = 0
             for _ in range(4):
                 rows = await db.execute_fetchall("SELECT title FROM chat_sessions WHERE id = ? AND user_id = ?", (session_id, owner))
@@ -1515,6 +1517,8 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) 
                 new, pending = _fm.redact(title, found)
                 await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (new, session_id, title))
                 await db.commit()
+            else:
+                logger.warning("chat save: forgotten-name check lost every race for a session title")
         if spans or title_spans:
             logger.info("FORGET_REDACT user=%s rows=%d spans=%d (saved after a forget)", owner, int(bool(spans)) + int(bool(title_spans)),
                         spans + title_spans)

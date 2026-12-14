@@ -516,6 +516,25 @@ async def test_w2_the_nightly_sweep_never_writes_a_stale_copy_over_a_newer_redac
 
 
 @pytest.mark.asyncio
+async def test_w2_a_nightly_sweep_that_loses_every_race_fails_closed(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (round 7): the sweep never counts a row as redacted while it still names a forgotten entity; it raises."""
+    await mf.add(USER, NAME, actor=USER)
+    await chat_db.execute("INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES "
+                          "('m8', 's1', 'user', 'Marisol rang', datetime('now'))")
+    await chat_db.commit()
+    real, n = chat_db.execute, [0]
+
+    async def churn(sql, *a, **k):
+        if sql.startswith("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?"):
+            n[0] += 1
+            await real(f"UPDATE chat_messages SET content = 'Marisol rang {n[0]}' WHERE id = 'm8'")
+        return await real(sql, *a, **k)
+    monkeypatch.setattr(chat_db, "execute", churn)
+    with pytest.raises(RuntimeError, match="lost every race"):
+        await forget_redact.sweep_transcripts(USER, hours=24 * 365 * 10, db=chat_db)
+
+
+@pytest.mark.asyncio
 async def test_w2_the_after_save_check_never_loses_the_turn_and_is_a_no_op_with_nothing_forgotten(ledger_env, chat_db, saver, monkeypatch):
     assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
     assert (await _chat(chat_db))["m8"][3] == "Marisol rang"                             # nothing forgotten: untouched

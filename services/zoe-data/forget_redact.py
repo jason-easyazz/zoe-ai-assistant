@@ -182,6 +182,11 @@ async def sweep_transcripts(user_id: str, *, hours: int = 72, db=None, apply: bo
                     if not found:
                         break
                     new, n = fm.redact(str(content), found)
+                else:
+                    if found and now and now[0][0] != new:
+                        # every write lost a race and the row still names a forgotten entity: fail closed, as redact_transcripts
+                        # does - the digest's hook then does not read the day (it would mine the name back)
+                        raise RuntimeError("nightly transcript redaction lost every race")
             rows += 1
             spans += n
         if len(page) < _PAGE * 5:
