@@ -38,6 +38,22 @@ OPEN_WAIT_S = 10.0  # a concurrent chunk for an id whose stream is still being c
 STALL_LOCK_WAIT_S = 5.0  # batch STT's wait behind a stalled stream's worker before giving up
 
 
+def _force_update_flag() -> int:
+    """``MOONSHINE_FLAG_FORCE_UPDATE`` from the pinned moonshine_voice (0.1.3: ``1 << 0``, core/moonshine-c-api.h)."""
+    try:
+        from moonshine_voice.transcriber import MOONSHINE_FLAG_FORCE_UPDATE
+
+        return int(MOONSHINE_FLAG_FORCE_UPDATE)
+    except Exception:  # noqa: BLE001 - the package is absent only in slim test venvs
+        return 1
+
+
+def any_open() -> bool:
+    """True while any under-speech stream exists or is being created (its worker has not exited)."""
+    with _registry_lock:
+        return bool(_live or _sessions or _pending)
+
+
 def stream_under_speech_enabled() -> bool:
     """Per-call env read (like the other voice flags) so a flip needs no restart."""
     return env_bool("ZOE_STT_STREAM_UNDER_SPEECH", default=False)
@@ -66,6 +82,18 @@ class SttStreamSession:
         self._done = threading.Event()
         self._lines: Optional[list[str]] = None
         self._closed = False
+        # Pass accounting for the STT_STREAM line (fields only, never text). ``passes`` / ``max_pass_ms`` are the
+        # PERIODIC passes Moonshine made inside add_audio; ``leftover_ms`` is the audio fed after the last of them,
+        # read when the turn finishes (the tail that stop() alone never transcribes); ``force`` is what happened to the
+        # final forced pass (see _final_pass).
+        self.passes = 0
+        self.max_pass_ms = 0
+        self.leftover_ms = 0
+        self.force = "-"
+        self.force_ms = 0
+        self._samples_consumed = 0
+        self._samples_at_last_pass = 0
+        self._deadline: Optional[float] = None
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"stt-stream-{stream_id[:8]}")
         self._thread.start()
 
@@ -84,7 +112,9 @@ class SttStreamSession:
                     _deregister(self)
                     return
                 if item is None:  # finish
+                    self.leftover_ms = (self._samples_consumed - self._samples_at_last_pass) * 1000 // SAMPLE_RATE
                     with self._lock:
+                        self._final_pass()
                         res = self._stream.stop()
                     self._lines = [getattr(ln, "text", "") or "" for ln in getattr(res, "lines", [])] if res else []
                     return
@@ -92,7 +122,20 @@ class SttStreamSession:
                     return
                 audio = (np.frombuffer(item, dtype="<i2").astype(np.float32) / 32768.0).tolist()
                 with self._lock:
+                    before = getattr(self._stream, "_last_update_time", None)
+                    t0 = time.monotonic()
                     self._stream.add_audio(audio, SAMPLE_RATE)
+                    took = time.monotonic() - t0
+                    self._samples_consumed += len(audio)
+                    # moonshine_voice 0.1.3 Stream.add_audio runs a pass itself when enough audio has built up and then
+                    # moves ``_last_update_time``; ``_last_pass`` is that pass's engine wall time. Fakes without them
+                    # simply count no passes.
+                    if before is not None and getattr(self._stream, "_last_update_time", None) != before:
+                        self.passes += 1
+                        pass_s = getattr(self._stream, "_last_pass", None)
+                        pass_s = took if not isinstance(pass_s, (int, float)) else pass_s
+                        self.max_pass_ms = max(self.max_pass_ms, int(pass_s * 1000))
+                        self._samples_at_last_pass = self._samples_consumed
         except Exception as exc:  # engine failure: the turn falls back to batch STT
             self.broken = f"engine:{exc.__class__.__name__}"
             logger.warning("STT_STREAM worker failed (%s) - turn will use batch STT", exc)
@@ -102,6 +145,50 @@ class SttStreamSession:
             with _registry_lock:
                 _live.discard(self)  # only now does the session stop counting against MAX_SESSIONS
             self._done.set()
+
+    def _final_pass(self) -> None:
+        """One FORCED transcription pass over the audio fed since the last periodic pass, BEFORE stop() (caller holds
+        the infer lock).
+
+        Why: moonshine_voice 0.1.3 ``Stream.stop()`` stops the stream's voice detector FIRST and only then runs an
+        unforced update, and a stopped detector ignores new audio (core/voice-activity-detector.cpp ``process_audio``
+        returns while inactive) - so the audio after the last periodic pass was never transcribed. When passes are slow
+        Moonshine spaces them out (each must cover its own cost), and that untranscribed tail grows.
+        ``update_transcription(MOONSHINE_FLAG_FORCE_UPDATE)`` makes the engine take that audio now, while the detector
+        is still running (core/transcriber.cpp ``transcribe_stream``: force skips the "enough new audio" check).
+
+        Budget: a pass cannot be cut short once started, so it runs only if the time left before ``finish()`` gives
+        up is at least 1.5x the longest periodic pass so far (plus 0.2 s). Otherwise it is skipped (``force=skipped``,
+        logged): the turn ends exactly as before this change, and the finish timeout still sends it to batch STT."""
+        if self.leftover_ms <= 0:
+            self.force = "none"  # the last chunk itself triggered a pass: nothing is left over
+            return
+        update = getattr(self._stream, "update_transcription", None)
+        if update is None:
+            self.force = "unsupported"
+            return
+        left_s = (self._deadline - time.monotonic()) if self._deadline is not None else None
+        need_s = 1.5 * self.max_pass_ms / 1000.0 + 0.2
+        if left_s is not None and left_s < need_s:
+            self.force = "skipped"
+            logger.warning("STT_STREAM force=skipped budget_ms=%d need_ms=%d leftover_ms=%d - tail left to stop() as before",
+                           int(left_s * 1000), int(need_s * 1000), self.leftover_ms)
+            return
+        flags = getattr(self._stream, "transcribe_flags", 0)
+        flags = (flags if isinstance(flags, int) else 0) | _force_update_flag()
+        t0 = time.monotonic()
+        try:
+            update(flags)
+            self.force = "done"
+        except Exception as exc:  # the forced pass failing must not cost the turn: stop() runs as before
+            self.force = "failed"
+            logger.warning("STT_STREAM forced final pass failed (%s) - stop() as before", exc.__class__.__name__)
+        self.force_ms = int((time.monotonic() - t0) * 1000)
+
+    def log_fields(self) -> str:
+        """``passes= max_pass_ms= leftover_ms= force= force_ms=`` for the STT_STREAM line (numbers only)."""
+        return (f"passes={self.passes} max_pass_ms={self.max_pass_ms} leftover_ms={self.leftover_ms} "
+                f"force={self.force} force_ms={self.force_ms}")
 
     def _close_stream(self) -> None:
         if self._closed:
@@ -137,6 +224,7 @@ class SttStreamSession:
         if expected_samples != self.samples_fed:
             self.abort()
             return None, "sample_mismatch"
+        self._deadline = time.monotonic() + timeout_s  # the forced final pass must fit inside this (see _final_pass)
         self._q.put(None)
         if not self._done.wait(timeout_s):
             self.broken = "timeout"

@@ -81,7 +81,7 @@
 - [ ] Single source of truth (no duplicates)
 - [ ] Use intelligent systems (don't replace them)
 - [ ] No hardcoding (use LLM + Agents)
-- [ ] Check: `PROJECT_STRUCTURE_RULES.md`
+- [ ] Check: `docs/governance/project-structure-rules.md`
 
 ### Security Rules
 - [ ] No hardcoded API keys/secrets
@@ -122,12 +122,7 @@
 
 ### Root .md Files (MAX 10):
 1. README.md
-2. CHANGELOG.md
-3. QUICK-START.md
-4. PROJECT_STATUS.md
-5. PROJECT_STRUCTURE_RULES.md
-6. DATABASE_PROTECTION_RULES.md
-7-10. (Available slots)
+2. (see `approved_root_files` in `.zoe/manifest.json`)
 
 ### Documentation Locations:
 - Architecture: `docs/architecture/`
@@ -168,7 +163,7 @@ ls -1 *.md | wc -l
 ## 📖 REFERENCE DOCS
 
 - `.cursorrules` - Main rules file
-- `PROJECT_STRUCTURE_RULES.md` - Structure rules
+- `docs/governance/project-structure-rules.md` - Structure rules
 - `docs/governance/CLEANUP_SAFETY.md` - Cleanup safety
 - `docs/governance/CRITICAL_FILES.md` - Critical files list
 - `docs/governance/MANIFEST_SYSTEM.md` - Manifest system

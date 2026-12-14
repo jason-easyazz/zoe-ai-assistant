@@ -429,6 +429,7 @@
     "\\bte\\s+escribir[e\u00e9]\\s+(?:m[a\u00e1]s\\s+tarde|ma[n\u00f1]ana)\\b"
    ]
   },
+  "condition_guards": [0, 1, 2],
   "guards": ["\\bsi\\s+(?:quieres|me|t[u\u00fa])\\b", "\\bav[i\u00ed]same\\b", "\\bdime\\b", "\\bpuedo\\b", "\\bpuedes\\b", "\\bquieres\\s+que\\b", "\\bcuando\\s+(?:me|t[u\u00fa])\\b"],
   "negators": ["\\bno\\b", "\\bnunca\\b", "\\bjam[a\u00e1]s\\b"],
   "time": {

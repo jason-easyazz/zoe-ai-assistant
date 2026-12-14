@@ -117,6 +117,8 @@ def _make_endpointer(vad_enabled, vad_probs=None, spoke=False, tail_ms=0):
         "ZOE_VAD_HESITATION_TAIL_MS": 0,
         "_CLEAN_TAIL_FLOOR_MS": 500,
         "_HESITATION_TAIL_CAP_MS": 1500,
+        # Patient-tail A/B (VAD_TAIL_AB): off = "" = the configured tails, exactly as before.
+        "_tail_ab_arm": lambda *a, **k: "",
     }
     exec(compile(m.group(0), _DAEMON, "exec"), g)
     return g["_Endpointer"](spoke=spoke)
@@ -177,6 +179,7 @@ def test_vad_mode_falls_back_to_amplitude_without_silero():
         "ZOE_VAD_CLEAN_TAIL_MS": 0,
         "ZOE_VAD_CLEAN_MIN_SPEECH_MS": 480,
         "ZOE_VAD_HESITATION_TAIL_MS": 0,
+        "_tail_ab_arm": lambda *a, **k: "",    # VAD_TAIL_AB off
     }
     exec(compile(m.group(0), _DAEMON, "exec"), g)
     assert g["_Endpointer"]().mode == "amplitude"
@@ -214,6 +217,8 @@ def _barge_globals(active_playback):
         "_tts_process": None, "_tts_started_at": None, "_tts_process_lock": threading.Lock(),
         "_get_silero_vad": lambda: (object(), None),
         "_new_vad_stream": lambda: types.SimpleNamespace(reset=lambda: None),
+        # Flag-dark pack (hand-off ring, hard-stop seed): off, so the monitor runs as it did before it.
+        "FOLLOW_UP_HANDOFF": False, "BARGE_SEED_HARD_STOP": False,
         # The scripted probability rides in the chunk's first sample.
         "_vad_prob": lambda model, arr: arr[0] / 10000.0,
     }

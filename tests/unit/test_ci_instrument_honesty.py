@@ -328,6 +328,8 @@ def validate_violations(spec: dict) -> list[str]:
         if jname in OWN_RUNTIME_JOBS:
             out.extend(zoe_auth_violations(spec))
             continue
+        if jname == "changes":   # the docs-only classifier: stdlib python + gh, installs nothing (tests/unit/test_ci_docs_only_fast_path.py)
+            continue
         deps = [s for s in job.get("steps") or [] if s.get("uses") == "./.github/actions/ci-deps"]
         if not deps or str(deps[0]["with"]["python-version"]) != "3.10":
             out.append(f"{jname}: the required gate no longer installs via ./.github/actions/ci-deps on python 3.10")
