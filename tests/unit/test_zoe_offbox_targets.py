@@ -135,11 +135,14 @@ def test_a_missing_key_on_a_configured_box_is_an_alerted_failure(box, monkeypatc
     """Negative control: before this change a missing key file was NotConfigured -> exit 2 with NO alert."""
     p, _, _ = box
     (p.config_dir / key).unlink()
-    with pytest.raises(ob.KeyMissing, match="missing"):
+    with pytest.raises(ob.KeyMissing, match="missing") as err:
         ob.load_config(p)
+    # the message is printed and alerted: it names the setting, never the path the setting holds
+    assert str(p.config_dir) not in str(err.value) and key not in str(err.value)
     sent: list[str] = []
     _main_env(monkeypatch, p, sent)
     assert ob.main(["drill", "--force", "--ignore-window"]) == 3
+    assert sent and str(p.config_dir) not in sent[0] and key not in sent[0]
     assert sent and "missing" in sent[0]
 
 

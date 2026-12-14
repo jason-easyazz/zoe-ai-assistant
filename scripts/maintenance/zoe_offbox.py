@@ -635,15 +635,18 @@ def load_config(p: Paths) -> Config:
     target_env = target.env()
     pw = Path(os.path.expanduser(vals["RESTIC_PASSWORD_FILE"]))
     rec = Path(os.path.expanduser(vals["ZOE_BACKUP_AGE_RECIPIENTS_FILE"]))
-    for f, what in ((pw, "the box's restic repository key"), (rec, "the owner's age recipients (the encryption key)")):
+    for f, key, what in ((pw, "RESTIC_PASSWORD_FILE", "the box's restic repository key"),
+                         (rec, "ZOE_BACKUP_AGE_RECIPIENTS_FILE", "the owner's age recipients (the encryption key)")):
         if not f.is_file():
-            # configured, but the key is gone: LOUD (alerted), unlike a box that was never configured
-            raise KeyMissing(f"{f} ({what}) is missing: no backup can be written; restore it (runbook offbox-backup.md)")
+            # configured, but the key is gone: LOUD (alerted), unlike a box that was never configured. The message
+            # names the setting, never the path it holds: it is printed, and sent in the alert.
+            raise KeyMissing(f"the file {key} points to ({what}) is missing: no backup can be written; "
+                             "restore it (runbook offbox-backup.md)")
     if not _private(pw):
-        raise Refused(f"{pw} is readable by group/other; chmod 600 it")
+        raise Refused("the file RESTIC_PASSWORD_FILE points to is readable by group/other; chmod 600 it")
     recips = [ln.strip() for ln in rec.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
     if not recips or not all(r.startswith("age1") for r in recips):
-        raise Refused(f"{rec} must hold only age PUBLIC recipients (age1...)")
+        raise Refused("the file ZOE_BACKUP_AGE_RECIPIENTS_FILE points to must hold only age PUBLIC recipients (age1...)")
     restic = vals.get("RESTIC_BIN") or shutil.which("restic") or str(p.home / ".local" / "bin" / "restic")
     age = vals.get("AGE_BIN") or shutil.which("age") or str(p.home / ".local" / "bin" / "age")
     for b in (restic, age):
