@@ -13,6 +13,7 @@ Scheduled by routers/system.py at 3am daily.
 Manual trigger: POST /api/memories/digest?user_id=jason
 """
 import memory_actor
+import night_dry_run
 import asyncio
 import functools
 import json
@@ -202,12 +203,12 @@ async def _under_owner_lock(svc: Any, user_id: str, fn: Callable[[], Any]) -> An
     loop = asyncio.get_running_loop()
     locks = getattr(svc, "_user_locks", None)
     for attempt in range(_WRITE_TRIES):
-        await loop.run_in_executor(None, _wait_for_maintenance_gate)
+        await loop.run_in_executor(None, night_dry_run.carry(_wait_for_maintenance_gate))   # run_in_executor copies no context
         try:
             if locks is None:
-                return await loop.run_in_executor(None, _bounded)
+                return await loop.run_in_executor(None, night_dry_run.carry(_bounded))
             async with locks.setdefault(user_id, asyncio.Lock()):
-                return await loop.run_in_executor(None, _bounded)
+                return await loop.run_in_executor(None, night_dry_run.carry(_bounded))
         except MemoryServiceError:
             if attempt == _WRITE_TRIES - 1:
                 raise
@@ -1452,16 +1453,21 @@ async def run_turn_digest(
 
 @erase_gate.scheduled_at_call("user_id")      # an on-demand run is scheduled when called; the nightly pass's earlier snapshot wins
 @_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
-async def run_memory_digest(user_id: str, db=None) -> dict:
+async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> dict:
     """Extract facts from today's chat history and write to MemPalace + memory_items.
 
     Args:
         user_id: The user to run the digest for.
         db:      asyncpg database connection (optional — opens its own if None).
+        dry_run: a PRACTICE run (``night_dry_run``): no write, the same model calls, reads approximate; each write it would have
+                 made is counted by kind (``night_dry_run.summary()``). Default False = unchanged.
 
     Returns:
         dict with keys: user_id, extracted, new, skipped_duplicates, error (if any).
     """
+    if dry_run:                                         # an overlapping practice call holds the mode too
+        async with night_dry_run.async_scope():        # waits for every task it started: nothing writes after the practice run returns
+            return await run_memory_digest(user_id, db)
     result: dict = {
         "user_id": user_id,
         "extracted": 0,
@@ -1475,7 +1481,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
         # hook indexes each turn as it is said, this closes any gap it left). Bounded, never raises.
         try:
             import exact_words
-            await exact_words.backfill_recent(user_id)
+            if not night_dry_run.skip("digest.exact_words_backfill"):
+                await exact_words.backfill_recent(user_id)
         except Exception:  # noqa: BLE001
             pass
         chat_text = await _load_todays_messages(user_id, db)
@@ -1564,7 +1571,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         if "attributed" in verdict.reasons:
                             _count_drop("digest", "observation_attributed_to_user")
                         result["observations_held"] = result.get("observations_held", 0) + 1
-                        if _passes_quality_gate(verdict.text):
+                        if _passes_quality_gate(verdict.text) and not night_dry_run.skip("digest.held_observation"):
                             try:
                                 # stored PENDING (never served) - or, when it disputes something the owner said, as the
                                 # disputed candidate the authority wall always made of it (the owner is asked)
@@ -1608,6 +1615,9 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
 
                 if drops_value(existing_fact, fact):
                     continue        # never replace a row with one that holds less (QA round 10): both stay
+                if night_dry_run.skip("digest.supersede"):
+                    superseded_any = True       # the real supersede ends this fact's handling: so does the practice one
+                    break
                 try:
                     new_ref = await svc.review(
                         candidate.id,
@@ -1663,6 +1673,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                 _count_drop("digest", "dedup_reconcile", gate=False)
                 logger.info("memory_digest: dedup-skip kept=%s cand=%s", target_id, _log_redaction.utterance_tag(fact))
                 continue
+            if op == "update" and target_id and night_dry_run.skip("digest.reconcile_supersede"):
+                continue
             if op == "update" and target_id:
                 try:
                     new_ref = await svc.review(
@@ -1683,6 +1695,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         continue
                 except Exception as exc:
                     logger.warning("memory_digest: supersede failed (%s) — plain ingest", _log_redaction.exc_tag(exc))
+            if night_dry_run.skip("digest.ingest"):
+                continue
             try:
                 ref = await svc.ingest(
                     fact,
@@ -1842,6 +1856,8 @@ async def _emotional_memory_pass(user_id: str, chat_text: str, svc) -> int:
                 continue
         except Exception:
             pass
+        if night_dry_run.skip("digest.emotional_ingest"):
+            continue
         try:
             ref = await svc.ingest(
                 moment,
@@ -2060,6 +2076,8 @@ async def _redact_forgotten_transcript(user_id: str, db=None) -> None:
     The same healthy pass finishes any forget cascade that could not reach a derived store when the member asked (portrait, card,
     loops, contacts ...): ``memory_forget_cascade.retry_pending`` re-runs just those steps from the ledger hashes, so no name is
     needed and the member never has to say the forget again."""
+    if night_dry_run.skip("digest.forget_redact_sweep"):
+        return                  # a practice run changes no transcript; the transcript filter (_skip_forgotten_turns) still holds
     try:
         import forget_redact
         await forget_redact.sweep_transcripts(user_id, db=db)
@@ -3237,6 +3255,7 @@ async def _synthesis_pass(user_id: str) -> dict:
                     created_ids=created_ids,
                     acting=memory_actor.AUTOMATIC,
                 )
+                night_dry_run.note_sources(user_id, source_ids)      # a practice run's in-memory insight is served only while these live
                 if ref:
                     # The SOURCE post-check, beside ingest's own member-mark post-check (erase_watermark.guarded_write): ingest
                     # released the owner lock before writing, so a forget/reject of a source can land in the gap. Same rule:
@@ -3636,7 +3655,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
 
 
 @_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
-async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True) -> dict:
+async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True, *, dry_run: bool = False) -> dict:
     """Run the full dreaming cycle for a user.
 
     Called by nightly-training-cycle.sh after run_memory_digest.
@@ -3647,7 +3666,13 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 3 (Synthesis)   — runs weekly (Sunday): long-term synthesis
     Phase 4 (Portrait)    — runs weekly (Sunday): synthesizes user portrait in SQLite
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
+
+    ``dry_run``: a practice run (``night_dry_run``): no write, the same model calls, reads approximate (each night write's
+    ``erase_watermark.guarded_write`` and the storage doors refuse and count it). Default False = unchanged.
     """
+    if dry_run:      # inside this call's own night cycle (the inner call keeps the outer, earlier start); an overlapping call holds the mode too
+        async with night_dry_run.async_scope():
+            return await run_dreaming_cycle(user_id, db, run_agent_sync_phase)
     import datetime
     from time_utils import today_for_zoe_tz
 

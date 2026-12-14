@@ -119,6 +119,7 @@ _AUDIT_NULL_EMBEDDING: tuple[float, ...] = (1.0,) + (0.0,) * 383
 # ONE chromadb.PersistentClient per resolved palace dir, shared by the drawers and the
 # audit collections (the name predates the drawers moving onto it). Two clients on
 # different spellings of one path would be two systems writing one SQLite.
+import night_dry_run as _night_dry_run  # noqa: E402 - the practice mode (stdlib only, no zoe-data imports)
 _AUDIT_CLIENTS: dict[str, Any] = {}
 _AUDIT_CLIENTS_LOCK = threading.Lock()
 
@@ -5063,6 +5064,8 @@ class MemoryService:
         return md
 
     def _note_recent_auto(self, user_id: str, mem_id: str, text: str) -> None:
+        if _night_dry_run.active():                  # a practice ingest stores nothing: no process-wide trace of it either
+            return
         now = time.monotonic()
         rows = [r for r in self._recent_auto.get(user_id, ()) if now - r[0] <= _RECENT_AUTO_TTL_S]
         rows.append((now, mem_id, text))
@@ -5094,7 +5097,8 @@ class MemoryService:
     def _remember_seen_key(self, user_id: str, idem_key: str) -> None:
         """Add an idempotency key to the fast-path cache, tracked by user_id
         so delete_user() can purge it (see _seen_keys_by_user)."""
-        self._seen_keys.add(idem_key, user_id)
+        if not _night_dry_run.active():
+            self._seen_keys.add(idem_key, user_id)
         self._seen_keys_by_user.setdefault(user_id, set()).add(idem_key)
 
     def _on_seen_key_evicted(self, idem_key: str, user_id: Any) -> None:
@@ -5114,7 +5118,7 @@ class MemoryService:
                                  "identity_drop", "emergency_unfiled"})
 
     def _bump(self, status: str, source: str) -> None:
-        if _METRICS_OK:
+        if _METRICS_OK and not _night_dry_run.active():
             memory_write_count.labels(source=source, status=status).inc()
         if status in self._REFUSED_STATUSES:
             try:
