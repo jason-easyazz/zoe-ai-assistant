@@ -245,7 +245,7 @@ def test_a_card_without_a_voice_session_closes_after_its_window_and_a_revision_r
     rid = _row(world, "Zorbleton night")["id"]
     core.shown(out.card_id)
     card = core.get(out.card_id)
-    assert card.deadline is not None and card.deadline - card.last_at == core.WINDOW_S
+    assert card.deadline is not None and card.deadline - card.last_at == pytest.approx(core.WINDOW_S)
     card.deadline -= 3.0
     before = card.deadline
     assert asyncio.run(core.revise(out.card_id, world.ANN, {"time": "18:00"})).status == "ok"

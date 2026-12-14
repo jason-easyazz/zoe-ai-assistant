@@ -158,7 +158,7 @@ def test_a_typed_add_gets_the_few_seconds_window(card_world, monkeypatch):
     monkeypatch.setenv(pec.ENV, "1")
     asyncio.run(_turn(f"{TRIGGER} please", spoken=False))
     card = core.get(card_world.sent[0]["payload"]["card_id"])
-    assert not card.listening and card.deadline is not None and card.deadline - card.last_at == core.WINDOW_S
+    assert not card.listening and card.deadline is not None and card.deadline - card.last_at == pytest.approx(core.WINDOW_S)
 
 
 def test_a_follow_up_edit_revises_the_saved_item_and_the_push_names_only_the_row(card_world, monkeypatch):
