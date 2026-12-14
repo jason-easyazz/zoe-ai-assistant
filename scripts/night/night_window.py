@@ -2861,13 +2861,15 @@ class NightWindow(bk.Window):
             res = self.host.run_watched(job.argv, timeout, self.job_env(port, model_name, scale), tick, log_path, self.cfg.metrics_poll_s, **extra)
         except Aborted as exc:
             rec.update(status="killed", notes=[str(exc)], wall_s=round(self.host.mono() - t0, 1), mem_low_mib=round(low[0], 0))
-            try:                          # the calls it made before the kill still count (the report's thinking line reads them); best effort: a dead model leaves them None
-                m1 = self.metrics(port)
-                if m0 and m1:
-                    rec["tokens_prompt"] = int(m1.get("prompt_tokens_total", 0) - m0.get("prompt_tokens_total", 0))
-                    rec["tokens_predicted"] = int(m1.get("tokens_predicted_total", 0) - m0.get("tokens_predicted_total", 0))
-            except Exception:             # noqa: BLE001 - never mask the abort
-                pass
+            if "profile" in self.rec:     # only a non-default profile's report reads them (its thinking line): a 12b night's abort is unchanged, no extra request
+                try:                      # the calls it made before the kill still count; best effort: a dead model leaves them None
+                    m1 = self.metrics(port)
+                    if "prompt_tokens_total" in m0 and "prompt_tokens_total" in m1:
+                        rec["tokens_prompt"] = int(m1["prompt_tokens_total"] - m0["prompt_tokens_total"])
+                    if "tokens_predicted_total" in m0 and "tokens_predicted_total" in m1:
+                        rec["tokens_predicted"] = int(m1["tokens_predicted_total"] - m0["tokens_predicted_total"])
+                except Exception:         # noqa: BLE001 - never mask the abort
+                    pass
             raise
         rec["wall_s"], rec["rc"], rec["mem_low_mib"] = round(self.host.mono() - t0, 1), res.rc, round(min(low[0], self.mem()), 0)
         m1 = self.metrics(port)

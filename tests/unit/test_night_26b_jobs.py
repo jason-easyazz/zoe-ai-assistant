@@ -386,3 +386,30 @@ def test_an_exception_after_a_job_set_its_status_is_still_reported(tmp_path):
     got = {j["job"]: j["status"] for j in w.rec["profile"]["jobs"]}
     assert got["night_mind"] == "ok, then raised OSError", got
     assert got["digest"] == "ok"
+
+
+def test_a_default_12b_nights_abort_makes_no_extra_metrics_request(tmp_path):
+    """Review of #2935: the kill's metrics snapshot is for the profile report only; a 12b night's abort is main's, with no extra (up to 5 s) request."""
+    w, host, cfg = P.night(tmp_path, "12b", cfg_kw=dict(P.ALL_JOBS), job_s=60.0)
+    _kill_after_calls(host, "zoe-self-review.py")
+    assert w.run() == nw.EXIT_ABORTED, w.outcome
+    at = max(i for i, (a, _m) in enumerate(host.cmds) if any("zoe-self-review.py" in x for x in a))
+    night = f":{cfg.port}/metrics"                                           # the night model's; the 4B's own (:11434) after the restore is main's
+    assert not [a for a, _m in host.cmds[at + 1:] if a[:1] == ["curl"] and a[-1].endswith(night)]
+
+
+def test_a_partial_metrics_answer_is_not_read_as_no_model_calls(tmp_path):
+    """Review of #2935: a /metrics answer without the prompt counter leaves the count unknown, never zero."""
+    w, host, cfg = P.full_night(tmp_path)
+    _model_dies_after(host, ["zoe-night-mind.py"])
+    _kill_after_calls(host, "zoe-self-review.py")
+    run = host.run
+
+    def partial(av, *x, **y):
+        if av[:1] == ["curl"] and av[-1].endswith("/metrics"):
+            return P.T.bk.Result(0, f"llamacpp:tokens_predicted_total {host.tokens}\n")
+        return run(av, *x, **y)
+    host.run = partial
+    w.run()
+    got = {j["job"]: (j["model"], j["status"], j["thinking"]) for j in w.rec["profile"]["jobs"]}
+    assert got["self_review"] == ("12b", "killed", "unknown (no model metrics)")
