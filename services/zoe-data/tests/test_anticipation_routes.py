@@ -85,7 +85,7 @@ def test_flag_on_the_switch_route_answers_each_body_as_before(client, monkeypatc
     app = c.app
 
     async def member():
-        return {"user_id": "ava"}
+        return {"user_id": "ava", "role": "member"}
 
     async def allowed(*a, **k):
         return None

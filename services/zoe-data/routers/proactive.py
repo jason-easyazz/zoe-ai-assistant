@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from auth import admin_role_or, get_current_user, resolve_acting_user
 from database import get_db
 from guest_policy import is_guest_user, require_feature_access
+from panel_principal import require_member
 from proactive.session_utils import claim_pending
 from proactive.triggers.reminders import schedule_reminder, cancel_reminder
 
@@ -239,7 +240,7 @@ async def anticipation_rules_why(user: dict = Depends(get_current_user), db=Depe
 
 
 @router.post("/anticipation/rules/{rule_id}", dependencies=[Depends(_anticipation_dark)])
-async def anticipation_rule_switch(rule_id: str, request: Request, user: dict = Depends(get_current_user), db=Depends(get_db)):
+async def anticipation_rule_switch(rule_id: str, request: Request, user: dict = Depends(require_member), db=Depends(get_db)):
     """Switch one kind of anticipation offer off (or back on) for the caller only. The body is read HERE, not declared as a
     parameter: FastAPI parses a declared body before it runs dependencies, which would read it (and 422 on it) while the flag is off."""
     from pydantic import ValidationError

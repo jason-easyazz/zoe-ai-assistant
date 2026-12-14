@@ -761,58 +761,14 @@ async def _own_row(conn: Any, uid: str, row_id: str) -> Optional[dict]:
     return None
 
 
-async def _remind(conn: Any, uid: str, title: str, due_date: str, due_time: str, now: datetime, stamps_at: Optional[dict] = None) -> dict:
-    from models import ReminderCreate
-    from reminder_service import create_reminder_record
-
-    rows = await _all(conn, "SELECT id, role, name FROM users WHERE id = ?", (uid,))
-    if not rows:
-        raise LookupError("no user row")
-    user = {"user_id": str(rows[0][0]), "role": str(rows[0][1] or "user"), "username": str(rows[0][2] or "")}
-    return await create_reminder_record(ReminderCreate(title=title, due_date=due_date, due_time=due_time, visibility="personal"),
-                                        user=user, db=conn, now_utc=now, stamps_at=stamps_at)
-
-
-async def _private_list(conn: Any, uid: str, name: str, items: Any, stamps_at: Optional[dict] = None) -> dict:
-    import list_service
-    import write_receipts
-
-    lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal",
-                                                stamps_at=stamps_at)
-    for text in items:
-        await list_service.create_item_record(conn, list_id=lst["id"], text=str(text), user_id=uid)
-    await conn.commit()
-    write_receipts.record(uid, "list", lst["id"], "anticipation")
-    return lst
-
-
-async def _do_engine(conn: Any, uid: str, s: dict, now: datetime, actor: Any, stamps_at: dict) -> tuple[Optional[str], dict]:
-    """An engine offer's one action, with the exact arguments the rule stored (``anticipation_rules.TOOLS``)."""
-    tool, a = str(s.get("tool") or ""), dict(s.get("args") or {})
-    today = now.astimezone(_tz()).date()
-    when = _day(_date(a.get("due_date") or a.get("once_date") or s.get("day")) or today, today)
-    if tool == "alarm.create":
-        import alarms
-
-        if not alarms.enabled():
-            return None, {}
-        alarm = await alarms.create_alarm(conn, uid, actor=actor, time_hhmm=a["time_hhmm"], repeat="once", once_date=a["once_date"],
-                                          label=a.get("label") or "", now=now.timestamp())
-        return (f"Done - a one-off alarm for {_clock(a['time_hhmm'])} {when}. Your usual alarm stays as it is.", {"alarm_id": alarm.get("id")})
-    if tool == "reminder.create":
-        rem = await _remind(conn, uid, str(a["title"]), str(a["due_date"]), str(a["due_time"]), now, stamps_at)
-        return f"Done - I'll remind you at {_clock(a['due_time'])} {when}.", {"reminder_id": rem.get("id")}
-    if tool == "list.create":
-        lst = await _private_list(conn, uid, str(a["name"]), a.get("items") or (), stamps_at)
-        return "Done - I've started a private packing list with a few basics. Only you can see it.", {"list_id": lst["id"]}
-    raise ValueError(f"unknown offer tool {tool!r}")
-
-
 async def _do(conn: Any, uid: str, r: dict, ev: Optional[Event], now: datetime, asked_as: Any = None, *,
               stamps_at: Optional[dict] = None) -> tuple[Optional[str], dict]:
     """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``). ``asked_as``: the alarms actor
     ``answer`` made BEFORE it read the offer (its erase stamps are from then); a direct call makes one here. ``stamps_at``: the
-    snapshot ``answer`` took for the reminders / lists doors at the same moment; a direct call takes one here."""
+    snapshot ``answer`` took for the reminders / lists doors at the same moment; a direct call takes one here.
+
+    Every offer, phase 1's or the rule pack's (``anticipation_rules.TOOLS``, with the exact arguments the rule stored), is first
+    turned into one action (``op``) and its words; the three writes below are then each made in ONE place, as they always were."""
     import alarms as _alarms_door
     import kernel_door
     import list_service
@@ -821,27 +777,63 @@ async def _do(conn: Any, uid: str, r: dict, ev: Optional[Event], now: datetime, 
         stamps_at = kernel_door.stamps_now("reminders", "lists")      # one snapshot for the two doors a "yes" can reach below
     actor = _alarms_door.Viewer(user_id=uid)      # who a Zoe OS alarms ask is from: made first, it carries the erase stamps of NOW
     s, kind = r["slots"], r["kind"]
-    if s.get("engine"):
-        return await _do_engine(conn, uid, s, now, asked_as or actor, stamps_at)
     today = now.astimezone(_tz()).date()
-    when = _day(_date(s.get("start_date")) or today, today)
-    if kind == "wake":
+    if s.get("engine"):
+        tool, a = str(s.get("tool") or ""), dict(s.get("args") or {})
+        when = _day(_date(a.get("due_date") or a.get("once_date") or s.get("day")) or today, today)
+        if tool == "alarm.create":
+            op, hhmm, on, label = "alarm", a["time_hhmm"], a["once_date"], a.get("label") or ""
+            say = f"Done - a one-off alarm for {_clock(hhmm)} {when}. Your usual alarm stays as it is."
+        elif tool == "reminder.create":
+            op, title, on, hhmm = "reminder", str(a["title"]), str(a["due_date"]), str(a["due_time"])
+            say = f"Done - I'll remind you at {_clock(hhmm)} {when}."
+        elif tool == "list.create":
+            op, name, items = "list", str(a["name"]), tuple(a.get("items") or ())
+            say = "Done - I've started a private packing list with a few basics. Only you can see it."
+        else:
+            raise ValueError(f"unknown offer tool {tool!r}")
+    else:
+        when = _day(_date(s.get("start_date")) or today, today)
+        if kind == "wake":
+            op, hhmm, on, label = "alarm", s["wake_time"], s["start_date"], f"{str(s.get('label') or 'Early').capitalize()} day"
+            say = f"Done - a one-off alarm for {_clock(hhmm)} {when}. Your usual alarm stays as it is."
+        elif kind == "leave":
+            op, title, on, hhmm = "reminder", f"Leave for your {s.get('label') or 'event'}", s["start_date"], s["leave_time"]
+            say = f"Done - I'll remind you to leave by {_clock(hhmm)} {when}."
+        elif kind == "packing":
+            op, name = "list", f"Packing: {((ev.title if ev else '') or 'trip').strip()[:60]}"
+            items = (PACKING_TRAVEL_DOCS if s.get("event_kind") in ("flight", "train") else ()) + PACKING_BASICS
+            say = "Done - I've started a private packing list with a few basics. Only you can see it."
+        else:
+            raise ValueError(f"unknown offer kind {kind!r}")
+    if op == "alarm":
         import alarms
 
         if not alarms.enabled():
             return None, {}
-        alarm = await alarms.create_alarm(conn, uid, actor=asked_as or actor, time_hhmm=s["wake_time"], repeat="once", once_date=s["start_date"],
-                                          label=f"{str(s.get('label') or 'Early').capitalize()} day", now=now.timestamp())
-        return (f"Done - a one-off alarm for {_clock(s['wake_time'])} {when}. Your usual alarm stays as it is.",
-                {"alarm_id": alarm.get("id")})
-    if kind == "leave":
-        rem = await _remind(conn, uid, f"Leave for your {s.get('label') or 'event'}", s["start_date"], s["leave_time"], now, stamps_at)
-        return (f"Done - I'll remind you to leave by {_clock(s['leave_time'])} {when}.", {"reminder_id": rem.get("id")})
-    if kind == "packing":
-        items = (PACKING_TRAVEL_DOCS if s.get("event_kind") in ("flight", "train") else ()) + PACKING_BASICS
-        lst = await _private_list(conn, uid, f"Packing: {((ev.title if ev else '') or 'trip').strip()[:60]}", items, stamps_at)
-        return ("Done - I've started a private packing list with a few basics. Only you can see it.", {"list_id": lst["id"]})
-    raise ValueError(f"unknown offer kind {kind!r}")
+        alarm = await alarms.create_alarm(conn, uid, actor=asked_as or actor, time_hhmm=hhmm, repeat="once", once_date=on,
+                                          label=label, now=now.timestamp())
+        return say, {"alarm_id": alarm.get("id")}
+    if op == "reminder":
+        from models import ReminderCreate
+        from reminder_service import create_reminder_record
+
+        rows = await _all(conn, "SELECT id, role, name FROM users WHERE id = ?", (uid,))
+        if not rows:
+            raise LookupError("no user row")
+        user = {"user_id": str(rows[0][0]), "role": str(rows[0][1] or "user"), "username": str(rows[0][2] or "")}
+        payload = ReminderCreate(title=title, due_date=on, due_time=hhmm, visibility="personal")
+        rem = await create_reminder_record(payload, user=user, db=conn, now_utc=now, stamps_at=stamps_at)
+        return say, {"reminder_id": rem.get("id")}
+    import write_receipts
+
+    lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal",
+                                                stamps_at=stamps_at)
+    for text in items:
+        await list_service.create_item_record(conn, list_id=lst["id"], text=str(text), user_id=uid)
+    await conn.commit()
+    write_receipts.record(uid, "list", lst["id"], "anticipation")
+    return say, {"list_id": lst["id"]}
 
 
 def _alarm_reports_held():
