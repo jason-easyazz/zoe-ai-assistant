@@ -297,44 +297,94 @@ async def test_w2_the_nightly_sweep_redacts_by_the_ledger_alone(ledger_env, chat
     assert (await _chat(chat_db))["m7"][3] == "and again [forgotten]"
 
 
-async def _no_touch(*_a, **_k):        # the session-recency touch is Postgres SQL (NOW()::text); not what these tests are about
+async def _no_touch(*_a, **_k):        # the session-recency touch is Postgres SQL (NOW()::text); the title case sets its title itself
     return None
 
 
+@pytest.fixture
+def saver(monkeypatch):
+    import routers.chat as rc
+    monkeypatch.setattr(rc, "_touch_chat_session", _no_touch)
+    return rc._save_chat_message
+
+
 @pytest.mark.asyncio
-async def test_w2_a_turn_saved_after_the_forgets_scan_is_redacted_at_once(ledger_env, chat_db, caplog, monkeypatch):
+async def test_w2_a_turn_saved_after_the_forgets_scan_is_redacted_at_once(ledger_env, chat_db, caplog, saver):
     """The mid-turn race (live gap 2026-12-13): a voice turn's user row is inserted in the background, so a forget can write its
     ledger entry and scan the transcript BEFORE the row commits. The save checks the ledger after its commit and redacts the row
     then, not at tonight's sweep. Break: drop the ``_redact_if_forgotten`` call in ``_save_chat_message`` -> the row keeps the name."""
-    import routers.chat as rc
-    from routers.chat import _save_chat_message
-    monkeypatch.setattr(rc, "_touch_chat_session", _no_touch)
     caplog.set_level(logging.INFO)
     await mf.add(USER, NAME, actor=USER)                          # the forget's ledger entry ...
     await forget_redact.on_forget(USER, NAME)                     # ... and its scan, which ran before the turn's insert
-    assert await _save_chat_message("s1", "user", "okay so Marisol rang again", user_id=USER, message_id="m8")
-    assert await _save_chat_message("s1", "assistant", "Marisal sent them", user_id=USER, message_id="m9")
-    assert await _save_chat_message("s2", "user", "my own friend Marisol called", user_id=OTHER, message_id="m10")
+    caplog.clear()
+    assert await saver("s1", "user", "okay so Marisol rang again", user_id=USER, message_id="m8")
+    assert await saver("s1", "assistant", "Marisal sent them", user_id=USER, message_id="m9")
+    assert await saver("s2", "user", "my own friend Marisol called", user_id=OTHER, message_id="m10")
     got = await _chat(chat_db)
     assert got["m8"][3] == "okay so [forgotten] rang again"                              # the span, never the message
     assert got["m9"][3] == "Marisal sent them"                                           # a near spelling is the owner's call, as the sweep
     assert got["m10"][3] == "my own friend Marisol called"                               # another member's own Marisol
-    assert "FORGET_REDACT user=demo_bar_00000001 rows=1 spans=1 (saved after a forget)" in [r.getMessage() for r in caplog.records]
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("FORGET_REDACT")] == [
+        "FORGET_REDACT user=demo_bar_00000001 rows=1 spans=1 (saved after a forget)"]
 
 
 @pytest.mark.asyncio
-async def test_w2_the_after_save_check_never_loses_the_turn_and_is_a_no_op_with_nothing_forgotten(ledger_env, chat_db, monkeypatch):
-    import routers.chat as rc
-    from routers.chat import _save_chat_message
-    monkeypatch.setattr(rc, "_touch_chat_session", _no_touch)
-    assert await _save_chat_message("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
+async def test_w2_the_check_reads_the_ledger_uncached(ledger_env, chat_db, saver):
+    """Review of #2937: another process's forget is not in THIS process's 30 s cache; the check reads the ledger itself."""
+    await mf.add(USER, NAME, actor=USER)
+    mf._overlay.clear()
+    mf._cache[USER] = (float("inf"), frozenset())                 # a stale empty cache, as another process's forget leaves it
+    assert await mf.spans(USER, "Marisol") == []                  # (the cached reader would miss it)
+    assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
+    assert (await _chat(chat_db))["m8"][3] == "[forgotten] rang"
+
+
+@pytest.mark.asyncio
+async def test_w2_a_concurrent_forgets_redaction_is_never_written_back(ledger_env, chat_db, saver, monkeypatch):
+    """Review of #2937: a second forget redacts another name in the row between this check's read and its write; the write is a
+    compare-and-set on what it read, so it re-reads and the second redaction stands."""
+    await mf.add(USER, NAME, actor=USER)
+    real, hit = chat_db.execute, []
+
+    async def racing(sql, *a, **k):
+        if sql.startswith("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?") and not hit:
+            hit.append(1)                                                   # the other forget lands between this check's read and write
+            await real("UPDATE chat_messages SET content = 'okay so Marisol and [forgotten] rang' WHERE id = 'm8'")
+        return await real(sql, *a, **k)
+    monkeypatch.setattr(chat_db, "execute", racing)
+    assert await saver("s1", "user", "okay so Marisol and Dmitri rang", user_id=USER, message_id="m8")
+    assert hit and (await _chat(chat_db))["m8"][3] == "okay so [forgotten] and [forgotten] rang"
+
+
+@pytest.mark.asyncio
+async def test_w2_an_id_that_holds_another_row_is_never_rewritten(ledger_env, chat_db, saver):
+    """Review of #2937: ``ON CONFLICT DO NOTHING`` kept the existing row; it is not this save's owner's row, so it is untouched."""
+    await mf.add(USER, NAME, actor=USER)
+    before = await _chat(chat_db)
+    assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m1")       # m1 has no per-turn owner
+    assert await saver("s2", "user", "Marisol rang", user_id=USER, message_id="m5")       # m5 is another member's
+    assert await _chat(chat_db) == before
+
+
+@pytest.mark.asyncio
+async def test_w2_the_session_title_the_save_set_is_redacted_too(ledger_env, chat_db, saver):
+    """Review of #2937: the save can make the session's title from these words; the nightly sweep never revisits titles."""
+    await mf.add(USER, NAME, actor=USER)
+    assert await saver("s1", "user", "lunch with Marisol tomorrow", user_id=USER, message_id="m8")
+    titles = {r[0]: r[1] for r in await (await chat_db.execute("SELECT id, title FROM chat_sessions")).fetchall()}
+    assert titles == {"s1": "Lunch with [forgotten]", "s2": "Lunch with Marisol"}          # the owner's session; not another member's
+
+
+@pytest.mark.asyncio
+async def test_w2_the_after_save_check_never_loses_the_turn_and_is_a_no_op_with_nothing_forgotten(ledger_env, chat_db, saver, monkeypatch):
+    assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
     assert (await _chat(chat_db))["m8"][3] == "Marisol rang"                             # nothing forgotten: untouched
     await mf.add(USER, NAME, actor=USER)
 
     async def boom(*_a, **_k):
         raise ValueError("ledger down")
-    monkeypatch.setattr(mf, "spans", boom)
-    assert await _save_chat_message("s1", "user", "Marisol again", user_id=USER, message_id="m9")      # saved; tonight's sweep covers it
+    monkeypatch.setattr(mf, "active_hashes_on", boom)
+    assert await saver("s1", "user", "Marisol again", user_id=USER, message_id="m9")      # saved; tonight's sweep covers it
     assert (await _chat(chat_db))["m9"][3] == "Marisol again"
 
 

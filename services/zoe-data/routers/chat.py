@@ -1420,7 +1420,7 @@ async def _save_chat_message(
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
-            await _redact_if_forgotten(db, row_id, meta.get("user_id"), clean_content)
+            await _redact_if_forgotten(db, row_id, meta.get("user_id"), session_id, clean_content)
         return True
     except Exception as _sme:
         # Warning, not debug: a dropped save means the reply the user saw is
@@ -1432,13 +1432,18 @@ async def _save_chat_message(
         return False
 
 
-async def _redact_if_forgotten(db, row_id: str, owner: str | None, content: str) -> None:
+async def _redact_if_forgotten(db, row_id: str, owner: str | None, session_id: str, said: str) -> None:
     """A row committed WHILE a forget ran can miss that forget's transcript redaction (``forget_redact.on_forget`` scans the rows
     committed by then; a voice turn's user row is written in the background, so "forget about Sam" can land between the turn's
-    arrival and its insert). Checked AFTER the commit, against the ledger the forget writes BEFORE it scans: either the scan saw
-    this row, or this check sees the ledger entry. Exact words only (``near=False``), as the nightly ``sweep_transcripts`` does:
-    this is that sweep for one row, run now instead of tonight. A no-op (one cached set lookup) for an owner with nothing
-    forgotten; a failure here is logged by class and never un-saves the row (the nightly sweep still redacts it)."""
+    arrival and its insert). Checked AFTER the commit, against the ledger the forget writes BEFORE it scans - read UNCACHED on this
+    save's own connection (no second borrow from the pool; a forget made by another process is seen at once): either the scan saw
+    this row, or this check sees the ledger entry. Exact words only (``near=False``), as the nightly ``sweep_transcripts``: that
+    sweep for one row (and the session title the save may have just set from it), run now instead of tonight.
+
+    Each write is a compare-and-set on the text it read (a concurrent forget's redaction is never written back over), re-read and
+    retried a few times. Only the OWNER's own row is touched (its per-turn ``user_id``): an id that already held another member's
+    row (``ON CONFLICT DO NOTHING`` kept theirs) is never rewritten by this owner's ledger. A failure is logged by class and never
+    un-saves the row (tonight's sweep still covers it)."""
     if not owner:
         return
     try:
@@ -1446,15 +1451,49 @@ async def _redact_if_forgotten(db, row_id: str, owner: str | None, content: str)
         import forget_redact as _fr
         import memory_forgotten as _mf
 
-        if not _fr.enabled():
+        if not (_fr.enabled() and _mf.configured()):
             return
-        found = await _mf.spans(owner, content, near=False)
-        if not found:
+        wanted = await _mf.active_hashes_on(db, owner)
+        if not wanted:
             return
-        new, n = _fm.redact(content, found)
-        await db.execute("UPDATE chat_messages SET content = ? WHERE id = ?", (new, row_id))
-        await db.commit()
-        logger.info("FORGET_REDACT user=%s rows=1 spans=%d (saved after a forget)", owner, n)
+        spans = 0
+        for _ in range(3):
+            rows = await db.execute_fetchall("SELECT content, metadata FROM chat_messages WHERE id = ? AND session_id = ?", (row_id, session_id))
+            if not rows:
+                break
+            content, meta = rows[0][0], rows[0][1]
+            try:
+                row_owner = (json.loads(meta) or {}).get("user_id") if meta else None
+            except (TypeError, ValueError):
+                row_owner = None
+            if row_owner != owner:
+                return
+            found, _near = _mf.spans_in(owner, str(content or ""), wanted, near=False)
+            if not found:
+                break
+            new, n = _fm.redact(str(content), found)
+            await db.execute("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?", (new, row_id, content))
+            await db.commit()
+            spans = spans or n
+        title_spans = 0
+        for _ in range(3):
+            rows = await db.execute_fetchall("SELECT title, user_id FROM chat_sessions WHERE id = ?", (session_id,))
+            if not rows:
+                break
+            title, sess_owner = str(rows[0][0] or ""), rows[0][1]
+            # the owner's own session, or a title this save made from these words (a guest-owned kiosk session's weak title)
+            if sess_owner != owner and title != derive_session_title(said):
+                break
+            found, _near = _mf.spans_in(owner, title, wanted, near=False)
+            if not found:
+                break
+            new, n = _fm.redact(title, found)
+            await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (new, session_id, title))
+            await db.commit()
+            title_spans = title_spans or n
+        if spans or title_spans:
+            logger.info("FORGET_REDACT user=%s rows=%d spans=%d (saved after a forget)", owner, int(bool(spans)) + int(bool(title_spans)),
+                        spans + title_spans)
     except Exception as exc:  # noqa: BLE001 - never lose the saved turn; tonight's sweep_transcripts covers a miss
         logger.warning("chat save: forgotten-name check after the insert failed (%s)", type(exc).__name__)
 
