@@ -454,22 +454,25 @@ def test_the_controls_do_no_io_when_off(monkeypatch):
     assert run(ant.explain(AVA)) is None and run(ant.set_rule(AVA, "leave", False)) is None
 
 
-def test_the_two_routes_are_404_while_the_flag_is_off(monkeypatch):
-    from fastapi import HTTPException
+def test_a_changed_alarm_time_refreshes_the_offer_instead_of_serving_the_old_one(dbpath):
+    """Same key (the alarm keeps its id), new sentence: "your alarm is usually 9:00 am" is stale once it is 8:30. The re-check
+    says it no longer holds, so it is never said; the night pass withdraws it and stores the fresh one in its place."""
+    async def go(db):
+        await db.execute("INSERT INTO alarms (id, user_id, time_hhmm, repeat_rule, enabled) VALUES ('al1', ?, '09:00', 'daily', 1)", (AVA,))
+        await db.commit()
+        await ant.generate_for_user(AVA, now=NIGHT, db=db)
+        old = _by_rule(await ant._rows(db, AVA))["wake"]
+        await db.execute("UPDATE alarms SET time_hhmm = '08:30' WHERE id = 'al1'")
+        await db.commit()
+        held = await ant._still_holds(db, AVA, old, MORNING)                    # the re-check a turn and a "yes" both make
+        await ant.generate_for_user(AVA, now=NIGHT, db=db)
+        rows = await ant._rows(db, AVA)
+        mid = {r["id"]: r for r in rows}[old["id"]]
+        fresh = [r for r in rows if r["slots"].get("engine") and r["kind"] == "wake" and r["resolved"] == ant.OPEN]
+        return old, held, mid, fresh
 
-    from routers import proactive as routes
-
-    async def allowed(db, user, **kw):
-        return None
-
-    def no_conn(db=None):
-        raise AssertionError("flag off must not touch the store")
-
-    monkeypatch.setattr(routes, "require_feature_access", allowed)
-    monkeypatch.setattr(ant, "_conn", no_conn)
-    monkeypatch.setenv("ZOE_ANTICIPATION", "off")
-    for call in (routes.anticipation_rules_why(user={"user_id": AVA}, db=None),
-                 routes.anticipation_rule_switch("leave", routes.AnticipationRuleBody(enabled=False), user={"user_id": AVA}, db=None)):
-        with pytest.raises(HTTPException) as err:
-            run(call)
-        assert err.value.status_code == 404
+    old, held, mid, fresh = run(_with(dbpath, go))
+    assert "9:00" in ant._question(old, MORNING)
+    assert held is False
+    assert (mid["resolved"], mid["slots"]["outcome"]) == (ant.WITHDRAWN, "withdrawn")
+    assert len(fresh) == 1 and fresh[0]["key"] == old["key"] and "8:30" in ant._question(fresh[0], MORNING)

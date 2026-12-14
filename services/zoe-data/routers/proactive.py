@@ -212,11 +212,20 @@ async def dismiss_pending_suggestion(
     return {"ok": ok}
 
 
+async def _anticipation_dark() -> None:
+    """Flag-dark (same shape as ``memories_curation._dark_gate``): ``ZOE_ANTICIPATION`` off = the plain 404 an unknown path gets, for
+    EVERY caller. Declared in the route's ``dependencies`` so it runs before auth, the body and ``require_feature_access``."""
+    import anticipation
+
+    if anticipation.mode() == "off":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
 class AnticipationRuleBody(BaseModel):
     enabled: bool
 
 
-@router.get("/anticipation/rules")
+@router.get("/anticipation/rules", dependencies=[Depends(_anticipation_dark)])
 async def anticipation_rules_why(user: dict = Depends(get_current_user), db=Depends(get_db)):
     """"Why did you offer this?" / "why did you stop offering that?": the caller's own state for every anticipation rule, from
     the stored counts (``anticipation.explain``). 404 while ``ZOE_ANTICIPATION`` is off."""
@@ -229,7 +238,7 @@ async def anticipation_rules_why(user: dict = Depends(get_current_user), db=Depe
     return {"rules": rules}
 
 
-@router.post("/anticipation/rules/{rule_id}")
+@router.post("/anticipation/rules/{rule_id}", dependencies=[Depends(_anticipation_dark)])
 async def anticipation_rule_switch(rule_id: str, body: AnticipationRuleBody, user: dict = Depends(get_current_user),
                                    db=Depends(get_db)):
     """Switch one kind of anticipation offer off (or back on) for the caller only."""

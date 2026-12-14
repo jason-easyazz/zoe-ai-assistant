@@ -2,8 +2,8 @@
 
 Everything the situation model reasons over comes through here, read-only:
   * events: ``calendar_read.events_in_window`` (the shared reader: repeats expanded, cancelled dropped, zoned events on their
-    household day) with ``include_busy``, i.e. the member's own events, the household's ``family`` ones and other members'
-    ``busy`` blocks. Another member's ``personal`` event is never read at all; ``anticipation_situations.view`` clamps again.
+    household day) with the member's own events and the household's ``family`` ones whole, plus other members' ``busy`` blocks from a
+    busy-only query (timing columns, no title or place). Another member's ``personal`` event is never read at all; ``anticipation_situations.view`` clamps again.
     One ``Ev`` per OCCURRENCE, its id the reader's ``instance_key`` (so a daily event's two days are two facts);
   * alarms (the member's enabled ones), reminders (theirs: live, un-acknowledged), their contacts' birthdays
     (``proactive.triggers.people_birthday.birthdays``), their usual number of timed events a day (the last 28 days);
@@ -58,7 +58,11 @@ async def load(db: Any, user_id: str, now: datetime) -> S.Facts:
             members.append(S.Member(uid, adult=False, guest=True, name=str(r[1] or "")))
         elif _p1.is_member(uid):
             members.append(S.Member(uid, adult=await _p1._is_adult(uid, db=db), name=str(r[1] or "")))
-    events = [_ev(o) for o in await events_in_window(db, user_id, today, today + timedelta(days=WINDOW_DAYS), include_busy=True)]
+    last = today + timedelta(days=WINDOW_DAYS)
+    # the member's own + the household's ``family`` events whole; other members' ``busy`` blocks from a busy-only query (timing
+    # columns alone: a title or place of theirs never leaves the database). Their ``personal`` events are not read at all.
+    events = [_ev(o) for o in await events_in_window(db, user_id, today, last)]
+    events += [_ev(o) for o in await events_in_window(db, user_id, today, last, busy_only=True)]
     past = await events_in_window(db, user_id, today - timedelta(days=TYPICAL_DAYS), today - timedelta(days=1), own_only=True)
     typical = sum(1 for o in past if not o.get("all_day") and o.get("start_time")) / TYPICAL_DAYS
     alarm_rows = await _rows(db, "SELECT id, time_hhmm, repeat_rule, once_date FROM alarms WHERE user_id = ? AND enabled = 1", (user_id,))
@@ -70,7 +74,7 @@ async def load(db: Any, user_id: str, now: datetime) -> S.Facts:
     try:
         from proactive.triggers.people_birthday import birthdays as _birthdays
 
-        born = [b for b in await _birthdays(db) if str(b.get("user_id")) == user_id]
+        born = [b for b in await _birthdays(db, user_id) if str(b.get("user_id")) == user_id]
     except Exception:  # noqa: BLE001 - no people tables = no birthday situations
         born = []
     birthdays = tuple(S.Birthday(str(b["person_id"]), user_id, str(b.get("name") or ""), int(b["month"]), int(b["day"])) for b in born)

@@ -530,6 +530,14 @@ def _source_event(sources: Any) -> str:
     return first.partition(":")[2].partition("@")[0] if first.startswith("event:") else ""
 
 
+def _same_payload(o: Any, s: dict) -> bool:
+    """The stored offer still says and does what the pack makes now (a changed alarm time keeps the key, not the sentence or args)."""
+    def norm(x: Any) -> str:
+        return json.dumps(x, sort_keys=True, default=str)
+    return (norm(o.args) == norm(s.get("args") or {}) and o.tool == s.get("tool") and o.template == s.get("template")
+            and o.day == s.get("day"))
+
+
 async def _engine_night(conn: Any, uid: str, now: datetime, m: str, phase1: list, counts: dict, rules: dict) -> None:
     """The rule pack's half of the night pass, after phase 1 has committed: count per rule (``shadow``: that is all); ``on`` =
     store what is new and withdraw the open engine offers the pack no longer makes. Its failure never undoes phase 1."""
@@ -542,12 +550,16 @@ async def _engine_night(conn: Any, uid: str, now: datetime, m: str, phase1: list
         if m != "on":
             return
         existing = await _rows(conn, uid)
-        live = {o.key for o in made}
+        live = {o.key: o for o in made}
+        stale = set()
         for r in existing:
-            if r["resolved"] == OPEN and r["slots"].get("engine") and (r["key"] not in live or (r["expires"] and r["expires"] <= now)):
+            if r["resolved"] == OPEN and r["slots"].get("engine") and (
+                    r["key"] not in live or (r["expires"] and r["expires"] <= now) or not _same_payload(live[r["key"]], r["slots"])):
                 await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**r["slots"], "outcome": "withdrawn"}, only_from=OPEN)
                 counts["withdrawn"] += 1
-        keys = {r["key"] for r in existing}
+                if r["key"] in live:
+                    stale.add(r["key"])           # same key, changed payload: the fresh offer replaces it
+        keys = {r["key"] for r in existing} - stale
         own_titles = {str(r[0]): str(r[1] or "") for r in await _all(conn, "SELECT id, title FROM events WHERE user_id = ?", (uid,))}
         async def write() -> list:
             ids = []
@@ -588,13 +600,14 @@ async def _still_holds(conn: Any, uid: str, r: dict, now: datetime, cache: Optio
     if not s.get("engine"):
         return await _offered(conn, uid, s) is not None
     cache = cache if cache is not None else {}
-    if "keys" not in cache:
+    if "offers" not in cache:
         try:
-            cache["keys"] = {o.key for o in await _engine_offers(conn, uid, now)}
+            cache["offers"] = {o.key: o for o in await _engine_offers(conn, uid, now)}
         except Exception as exc:  # noqa: BLE001 - cannot re-check = do not say it
             logger.warning("ANTICIPATION_ENGINE recheck user=%s failed: %s", uid, type(exc).__name__)
-            cache["keys"] = set()
-    return r["key"] in cache["keys"]
+            cache["offers"] = {}
+    now_offer = cache["offers"].get(r["key"])
+    return now_offer is not None and _same_payload(now_offer, s)
 
 
 def _priority(r: dict, tune: Any = None) -> int:
