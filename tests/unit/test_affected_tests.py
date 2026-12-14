@@ -505,6 +505,8 @@ def test_lanes_mirror_validate_workflow():
     assert not any(ln.python_from for ln in at.LANES if ln.name != "zoe-auth")
     for f in lanes["ha-bridge"].only_files + lanes["people-mempalace"].only_files + lanes["people-graph-pg"].only_files:
         assert f in job
+    # the device settings' one-statement saves run on CI's real PostgreSQL (#2789 review, 1 December), not only on sqlite
+    assert "services/zoe-data/tests/test_home_devices_postgres.py" in lanes["people-graph-pg"].only_files
     for k, v in at.LANE_ENV.items():
         assert f'{k}: "{v}"' in job
     assert not any(ln.name for ln in at.LANES if "-n" in ln.extra_args)

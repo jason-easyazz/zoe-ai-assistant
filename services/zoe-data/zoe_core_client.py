@@ -38,6 +38,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
 
+import brain_gate
 import brief_first_turn
 from pi_intent_classifier import (
     _assistant_text_from_rpc_event,
@@ -1262,10 +1263,13 @@ async def run_zoe_core_streaming(
 
     async def _produce() -> None:
         try:
-            async with _brain_sem():
-                worker = await _worker_for(user_id, session_id, voice_mode=voice_mode)
-                async for delta in worker.stream(_compose, timeout_s=_TIMEOUT_S):
-                    await queue.put(delta)
+            # ZOE_BRAIN_GATE: a person's turn on this lane counts as foreground from the moment it queues for the semaphore
+            # until generation ends, so no background brain call starts under it. Off -> a no-op.
+            with brain_gate.foreground("zoe_core_turn"):
+                async with _brain_sem():
+                    worker = await _worker_for(user_id, session_id, voice_mode=voice_mode)
+                    async for delta in worker.stream(_compose, timeout_s=_TIMEOUT_S):
+                        await queue.put(delta)
         except BaseException as exc:  # noqa: BLE001 - re-raised to the consumer below
             errors.append(exc)
         finally:
@@ -1340,7 +1344,16 @@ async def run_zoe_core(
     try a second time, so a momentarily-overloaded brain doesn't surface a blank
     answer. A genuinely-empty answer on both attempts returns ""; a failure on both
     attempts re-raises so the caller's fallback applies.
+
+    NEVER after a write: when the first attempt already dispatched a tool call that
+    changes something (turn_writes, marked at /api/system/intent-dispatch), it is
+    not retried - an empty reply after a successful tool call is normal, and a
+    second attempt could run "add milk" twice. What happened is returned instead
+    (its text, "", or its exception re-raised).
     """
+    import turn_writes
+
+    writes_before = turn_writes.snapshot(user_id)
     last_exc: "Exception | None" = None
     for attempt in (1, 2):
         chunks: list[str] = []
@@ -1365,8 +1378,13 @@ async def run_zoe_core(
         result = "".join(chunks).strip()
         if result:
             return result
-        # Empty or failed turn. On the first attempt, reset the worker and retry.
+        # Empty or failed turn. On the first attempt, reset the worker and retry -
+        # unless the attempt already dispatched a write: then the turn ends here.
         if attempt == 1:
+            if turn_writes.written_since(user_id, writes_before):
+                logger.info("zoe-core turn not retried: attempt 1 dispatched a write (%s)",
+                            "failed" if last_exc is not None else "empty reply")
+                break
             await _reset_worker_for(user_id, session_id, voice_mode=voice_mode)
     if last_exc is not None:
         raise last_exc

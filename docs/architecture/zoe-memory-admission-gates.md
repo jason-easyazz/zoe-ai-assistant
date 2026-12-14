@@ -1,5 +1,7 @@
 # Zoe Memory Admission Gates
 
+> **Historical (checked against the code 2026-12-08):** `services/zoe-data/zoe_memory_admission.py` still exists, but the Hindsight retain files and the evolution-outcome admission modules named below are no longer in `services/zoe-data/` (Hindsight was removed). Read the Hindsight parts as history.
+
 Zoe memory admission is the contract between pending retain candidates and
 trusted durable memory. Reflection, extraction, and sidecar recall may propose
 memory, but they cannot silently promote it into truth.

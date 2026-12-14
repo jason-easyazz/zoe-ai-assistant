@@ -23,7 +23,7 @@ services:
 
   # ── UI ─────────────────────────────────────────────────────────────────────
   zoe-ui:
-    image: nginx@sha256:1ef7ca94d7879df82421428ce13bd1eaa412404953859cf7a5b6512c25e67a60  # nginx:1.31.8-alpine as of 2026-10-28 (14 Oct CVE fixes); same digest in deploy.yml + validate.yml (pinned by test_nginx_delivery_layer.py)
+    image: nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae  # nginx:1.31.10-alpine as of 2026-11-30 (November CVE fixes incl. HTTP/2; index digest, arm64 verified); same digest in deploy.yml + validate.yml (pinned by test_nginx_delivery_layer.py)
     container_name: zoe-ui
     ports:
     - 80:80
@@ -54,7 +54,14 @@ services:
   # ── Database ───────────────────────────────────────────────────────────────
   # PostgreSQL is required by zoe-auth and host-native zoe-data.
   #
-  # IMAGE: pinned by DIGEST to pgvector/pgvector:0.8.6-pg17 (built 2026-08-13 =
+  # IMAGE: pinned by DIGEST to pgvector/pgvector:0.8.7-pg17 (built 2026-11-12 =
+  # PostgreSQL 17.12 + pgvector 0.8.7; bumped 2026-11-30 from 0.8.6-pg17 = 17.11, the
+  # 2026-11-12 security minor). 17.11 → 17.12 is the same kind of step as the one described
+  # below: recreate the container on the existing volume, then `ALTER EXTENSION vector UPDATE;`
+  # in `multica` (the 0.8.6→0.8.7 update script only adds comments). Checked before the bump:
+  # both databases dumped and restored into a throwaway container of this image, every table's
+  # row count equal to live. History of the pin:
+  # 0.8.6-pg17 (built 2026-08-13 =
   # PostgreSQL 17.11 + pgvector 0.8.6). Was the floating `pg17` tag, which on the box
   # was a 2026-05-15 image carrying PostgreSQL 17.10 — 17.11 (2026-08-13) closes ~25
   # CVEs, several CVSS 8.8 code-execution bugs that need only a login (e.g.
@@ -70,7 +77,7 @@ services:
   # `docker image inspect --format '{{index .RepoDigests 0}}'`, update the line below.
   # Stay on pg17 — a major version needs dump/restore or pg_upgrade.
   zoe-database:
-    image: pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+    image: pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
     container_name: zoe-database
     environment:
     - POSTGRES_DB=zoe
@@ -138,21 +145,32 @@ services:
 
   # ── Home Assistant ─────────────────────────────────────────────────────────
   homeassistant:
-    image: ghcr.io/home-assistant/home-assistant:2026.10.4@sha256:23f4dfbb69ce76315dbc4de7915504f1c2dcecd7ca2648113a493a385972e133  # 2026.10.4 (released 2026-10-24; multi-arch index digest, arm64 included, verified 2026-10-28). A REAL pin, not :stable. Bump deliberately per docs/knowledge/ha-2026-9-upgrade-runbook.md; hold 2026.11.x (Marketplace replaces HACS, MFA opt-in touches auth_oidc).
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d  # 2026.12.2 (multi-arch index digest, arm64 included, verified 2026-12-14). A REAL pin, not :stable. Bump deliberately per docs/knowledge/ha-2026-9-upgrade-runbook.md.
     container_name: homeassistant
     restart: unless-stopped
     logging: *default-logging
     # Memory: a leak backstop, not a working limit (peak 453 MB; an HA upgrade's first start spikes; sizing in docs/knowledge/docker-log-and-memory-limits.md)
     mem_limit: 1536m
     memswap_limit: 2304m
-    ports:
-    - 8123:8123
+    # HOST NETWORK (trialled live from 2026-11-30, made the tracked default 2026-12-14).
+    # Home Assistant finds most devices by listening on the home network (mDNS, SSDP),
+    # and many devices call it back; on a Docker bridge it sees none of that and each
+    # callback needs its own published port (Sonos dropped off when a restart lost this).
+    # It is also the only networking the vendor supports for the container install.
+    # :8123 is reachable from the home network exactly as the old `8123:8123` publish was.
+    # Consequences, all handled here: no `networks:`/`ports:` (invalid with host mode);
+    # Docker's DNS no longer answers inside HA, so the two names HA's own config uses are
+    # mapped to loopback below; and the bridge reaches HA by the `homeassistant` name via
+    # host-gateway (its extra_hosts). nginx already uses host.docker.internal:8123.
+    # Runbook: docs/knowledge/ha-2026-9-upgrade-runbook.md ("Host network").
+    network_mode: host
+    extra_hosts:
+    - "homeassistant-mcp-bridge:127.0.0.1"   # the bridge publishes 127.0.0.1:8007
+    - "zoe.local:127.0.0.1"                  # single sign-on calls Zoe by this name
     volumes:
     - ./homeassistant:/config
     environment:
     - TZ=Australia/Perth
-    networks:
-    - zoe-network
 
   homeassistant-mcp-bridge:
     build: ./services/homeassistant-mcp-bridge
@@ -164,10 +182,11 @@ services:
     memswap_limit: 384m
     # LOOPBACK ONLY. The bridge has NO inbound auth — on 0.0.0.0 any LAN host could drive
     # Home Assistant through it. Every consumer is host-local or on zoe-network:
-    # zoe-data uses ZOE_HA_BRIDGE_URL=http://127.0.0.1:8007; Home Assistant calls
-    # http://homeassistant-mcp-bridge:8007 over zoe-network (configuration.yaml,
-    # custom_components/zoe_conversation), which never touches the published port; the
-    # healthcheck runs inside the container. Pinned by
+    # zoe-data uses ZOE_HA_BRIDGE_URL=http://127.0.0.1:8007; Home Assistant (on the host
+    # network) calls http://homeassistant-mcp-bridge:8007, a name its extra_hosts maps to
+    # 127.0.0.1, so it arrives on this loopback publish (configuration.yaml,
+    # custom_components/zoe_conversation); the healthcheck runs inside the container.
+    # Pinned by
     # tests/unit/test_compose_loopback_binds.py.
     ports:
     - "127.0.0.1:8007:8007"
@@ -183,6 +202,7 @@ services:
     - zoe-network
     extra_hosts:
     - "host.docker.internal:host-gateway"
+    - "homeassistant:host-gateway"   # Home Assistant is on the host network; HA_BASE_URL's default name must still resolve
     healthcheck:
       test:
       - CMD
@@ -309,7 +329,7 @@ services:
 
   # ── Cloudflare Tunnel ─────────────────────────────────────────────────────
   cloudflared:
-    image: cloudflare/cloudflared@sha256:9b49eed8f62806d5d45ddf59ecefb5710429598ea6d3fcccd2af938f621b2b07  # cloudflared 2026.10.0 (released 2026-10-05; registry index digest verified 2026-10-28). Bump deliberately, never :latest.
+    image: cloudflare/cloudflared@sha256:0e56c13c7058fcef9c4f0e7d83372f82330548dbf8f8b366f3d8b506526d93b2  # cloudflared 2026.10.2 (released 2026-10-20; registry index digest verified 2026-11-30). Bump deliberately, never :latest.
     container_name: zoe-cloudflared
     command: --config /etc/cloudflared/config.yml --no-autoupdate tunnel run
     restart: unless-stopped

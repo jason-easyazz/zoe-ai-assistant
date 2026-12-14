@@ -2,7 +2,7 @@
 type: reference
 status: draft-findings
 audience: operator
-scope: Feasibility of adding the touch panel (zoe-touch / 192.168.1.61) as a
+scope: Feasibility of adding the touch panel (zoe-touch / <panel-address>) as a
   selectable Music Assistant player. READ-ONLY investigation, no changes made.
 date: 2026-07-23
 ---
@@ -24,7 +24,7 @@ an operator-authorized change.
 
 ## 1. Ground truth (all verified read-only)
 
-### The Pi's audio hardware (`zoe-touch`, 192.168.1.61)
+### The Pi's audio hardware (`zoe-touch`, <panel-address>)
 - `aplay -l` / `/proc/asound/cards`:
   - card 0/1: `vc4-hdmi-0/1` (the two HDMI outputs)
   - **card 2: `J750` — Jabra Speak 750** USB speakerphone (mic + speaker)

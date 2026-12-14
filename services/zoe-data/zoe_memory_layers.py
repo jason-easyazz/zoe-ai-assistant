@@ -2,7 +2,7 @@
 
 This module names the memory layers so routes, docs, and future evals keep the
 same boring mental model: Postgres is truth, MemoryService gates writes,
-MemPalace recalls episodes, Hindsight reflects asynchronously, the Postgres
+MemPalace recalls episodes, the night mind reflects asynchronously, the Postgres
 property graph (people + person_relationships; Graphiti was never adopted, see
 docs/adr/ADR-relationship-memory.md) models changing relationships, and
 Multica/review governs risky changes. ``MemoryBackend.GRAPHITI`` in
@@ -67,7 +67,7 @@ LAYER_POLICIES: tuple[MemoryLayerPolicy, ...] = (
     ),
     MemoryLayerPolicy(
         MemoryLayer.REFLECTIVE_MEMORY,
-        owner="Hindsight sidecar",
+        owner="Night mind",
         hot_path=False,
         write_policy="pending/candidate lessons, recurring patterns, failures, fixes, experience summaries",
         failure_policy="skip async enrichment; never block chat or voice",
