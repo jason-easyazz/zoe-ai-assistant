@@ -73,8 +73,9 @@ test('a 404 verdict (capability switched off) is passed through too', async () =
   });
 });
 
-test('negative controls: 400 / 403 / 500 keep the generic line, their detail is plumbing', async () => {
-  for (const status of [400, 403, 500]) {
+test('negative controls: 400 / 403 keep the generic line, their detail is plumbing', async () => {
+  // (500 on a WRITE is "outcome unknown" since the request was sent and may have landed: dispatch_outcome_unknown.test.ts)
+  for (const status of [400, 403]) {
     await withFetch(status, { detail: 'intent not dispatchable: reminder_create' }, async () => {
       const out = (await addReminder.run({ data: REMINDER })) as string;
       assert.match(out, new RegExp(`couldn't reach the reminder service right now \\(it returned ${status}\\)`));
