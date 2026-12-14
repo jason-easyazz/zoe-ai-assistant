@@ -1,3 +1,9 @@
+---
+type: architecture
+title: First boot - from a blank unit to a working household
+date: 2026-11-14
+status: design plus unwired prototype
+---
 # First boot: from a blank unit to a working household
 
 Status: **design + prototype, unwired.** The state machine (`services/zoe-data/first_boot.py`), the probe that reads it from
@@ -109,7 +115,7 @@ Ranked by how badly each blocks a buyer.
 
 ## Wiring notes (not built here)
 
-- Flag `ZOE_FIRST_BOOT` = `off` (default) | `shadow` (compute and log the summary, say nothing) | `on`. Register it when wired.
+- No flag exists yet. When this is wired it gets one off-by-default switch with three states: off, shadow (compute and log the summary, say nothing) and on; it is named and registered in the flag registry then.
 - `GET /api/setup/status`: `first_boot.summary(await first_boot_probe.gather(panel_id=...))`, counts and item ids only, for an
   admin session or the panel's own device token. `POST /api/setup/defer` -> `first_boot_probe.defer`.
 - Voice: a deterministic tier for "what's left to set up?" (`nudge(facts, "asked")`) beside `session_status.py` in the
