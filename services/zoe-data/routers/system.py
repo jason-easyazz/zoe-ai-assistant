@@ -27,7 +27,7 @@ from auth import (
 from database import get_db
 from research_evidence import (
     WEB_LOOKUP_ERROR,
-    WEB_LOOKUP_NO_RESULTS,
+    WEB_LOOKUP_WITHHELD,
     WEB_SEARCH_TOOL_DEADLINE_S,
     WEB_SEARCH_TOOL_MAX_RESULTS,
     WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S,
@@ -2550,13 +2550,19 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     # PRIVACY (docs/knowledge/web-lookup.md): what leaves the house is the SCRUBBED
     # query, never `query`. Names unreadable -> refuse (when in doubt, do not send).
     terms = await household_private_terms()
-    scrub = scrub_query(query, terms) if terms is not None else ScrubResult(False, "", "private_names_unreadable")
     if (body.user_id or "").strip():
         # The Zoe OS lookups door: this search leaves the box for the turn's member (as intent-dispatch notes them). Noted
         # BEFORE the thread hop: ``to_thread`` copies the context, so the door on that thread knows who is asking.
         import panel_principal as _pp
 
         _pp._note_actor({"user_id": body.user_id.strip()})
+    # Off the event loop: a cold scrub opens and decompresses the allow-list and reads the lexicon. ``to_thread`` copies the
+    # context, so the door-relevant actor noted above is visible inside it (as it is in the lookup's own thread).
+    scrub = (
+        await asyncio.to_thread(scrub_query, query, terms)
+        if terms is not None
+        else ScrubResult(False, "", "private_names_unreadable")
+    )
     # Blocking urllib/httpx under the hood — keep it off the event loop.
     # ONE end-to-end budget (Greptile + Codex #1702): the per-provider timeout
     # only bounds each socket wait, so the lookup also shares a monotonic
@@ -2582,10 +2588,10 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
         outcome = refused_outcome(exc)      # status of its own payload (not a 403 it would read as "search is down")
     # Page content is DATA: a row that reads as an instruction to the assistant is
     # withheld here, before the brain sees it. Rows stay rows (the sidecar fences them).
-    kept, withheld = screen_rows(outcome.results)
+    kept, withheld = await asyncio.to_thread(screen_rows, outcome.results)   # first call loads the lexicon file
     if withheld:
         note = f"{withheld} result(s) withheld: instruction-shaped page text"
-        outcome = WebFallbackOutcome(outcome.status if kept else WEB_LOOKUP_NO_RESULTS, outcome.provider, kept, note)
+        outcome = WebFallbackOutcome(outcome.status if kept else WEB_LOOKUP_WITHHELD, outcome.provider, kept, note)
     return web_search_tool_payload(outcome)
 
 

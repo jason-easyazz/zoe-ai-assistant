@@ -172,3 +172,13 @@ def test_the_module_is_pure():
     src = open(wa.__file__, encoding="utf-8").read()
     for banned in ("import logging", "import os", "socket", "httpx", "urlopen", "print("):
         assert banned not in src
+
+
+def test_withheld_has_one_name_everywhere_and_says_results_were_held_back_not_nothing_found():
+    import research_evidence as re_mod
+    from web_lookup_answer import STATUS_WITHHELD
+
+    assert STATUS_WITHHELD == re_mod.WEB_LOOKUP_WITHHELD == "withheld"
+    say = build_answer("withheld").text
+    assert "looked that up" in say and "nothing" not in say
+    assert "nothing" not in re_mod.WEB_LOOKUP_MESSAGES[STATUS_WITHHELD]

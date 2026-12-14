@@ -33,6 +33,7 @@ from research_evidence import (
     WEB_LOOKUP_NO_RESULTS,
     WEB_LOOKUP_OFF,
     WEB_LOOKUP_REFUSED,
+    WEB_LOOKUP_WITHHELD,
     WEB_LOOKUP_RESULTS,
     WebFallbackOutcome,
     web_lookup_status,
@@ -304,7 +305,10 @@ async def test_instruction_shaped_rows_are_withheld_before_the_brain_sees_them(m
     assert out["detail"] == "1 result(s) withheld: instruction-shaped page text"
     _fake_lookup(monkeypatch, WebFallbackOutcome(WEB_LOOKUP_RESULTS, "tavily", [bad]))
     out = await system.web_search(_body(), None)
-    assert out["status"] == WEB_LOOKUP_NO_RESULTS and out["results"] == [] and "PINEAPPLE" not in str(out)
+    assert out["status"] == WEB_LOOKUP_WITHHELD and out["results"] == [] and "PINEAPPLE" not in str(out)
+    # honest wording: results existed and were held back, NOT "found nothing"
+    assert out["message"] == re_mod.WEB_LOOKUP_MESSAGES[WEB_LOOKUP_WITHHELD] and "nothing" not in out["message"]
+    assert "held them back" in out["message"]
 
 
 @pytest.mark.asyncio
@@ -614,3 +618,48 @@ def test_brain_tool_deadline_outlasts_the_backend_worst_case():
     assert m and int(m.group(1)) >= (re_mod.WEB_SEARCH_TOOL_DEADLINE_S + 1.5) * 1000
     assert re_mod.WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S <= re_mod.WEB_SEARCH_TOOL_DEADLINE_S
     assert "fetchSignal(signal, Math.max(httpTimeoutMs(), WEB_SEARCH_TIMEOUT_FLOOR_MS))" in ts
+
+
+@pytest.mark.asyncio
+async def test_scrub_and_row_screen_run_off_the_event_loop_with_the_askers_context(monkeypatch, _no_network):
+    """A cold scrub opens the allow-list and reads the lexicon, and the first row screen loads the lexicon file: neither may
+    block the loop. Both run in ``to_thread`` (context copied), so the member noted for the door is visible inside them."""
+    import threading
+
+    import kernel_door
+
+    monkeypatch.setenv(FLAG, "1")
+    loop_thread = threading.get_ident()
+    seen: dict[str, tuple] = {}
+    real_scrub, real_screen = system.scrub_query, system.screen_rows
+
+    def _scrub(q, terms):
+        seen["scrub"] = (threading.get_ident(), (kernel_door.acting() or (None,))[0])
+        return real_scrub(q, terms)
+
+    def _screen(rows):
+        seen["screen"] = (threading.get_ident(), (kernel_door.acting() or (None,))[0])
+        return real_screen(rows)
+
+    monkeypatch.setattr(system, "scrub_query", _scrub)
+    monkeypatch.setattr(system, "screen_rows", _screen)
+    _fake_lookup(monkeypatch, WebFallbackOutcome(WEB_LOOKUP_RESULTS, "tavily", _rows(1)))
+    kernel_door._ACTOR.set(None)
+    await system.web_search(system._WebSearchBody(query=QUERY, max_results=5, user_id="member-ann"), None)
+    kernel_door._ACTOR.set(None)
+    assert set(seen) == {"scrub", "screen"}
+    for name, (tid, who) in seen.items():
+        assert tid != loop_thread, f"{name} ran on the event loop"
+        assert who == "member-ann", f"{name} cannot see who is asking"
+
+
+@pytest.mark.asyncio
+async def test_flag_off_answers_404_before_the_scrub_or_the_screen(monkeypatch):
+    monkeypatch.delenv(FLAG, raising=False)
+    def _boom(*a, **k):
+        raise AssertionError("ran with the flag off")
+    monkeypatch.setattr(system, "scrub_query", _boom)
+    monkeypatch.setattr(system, "screen_rows", _boom)
+    with pytest.raises(HTTPException) as exc:
+        await system.web_search(_body(), None)
+    assert exc.value.status_code == 404

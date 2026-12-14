@@ -40,6 +40,7 @@ WEB_LOOKUP_NO_RESULTS = "no_results"
 WEB_LOOKUP_BLOCKED = "blocked"
 WEB_LOOKUP_ERROR = "error"
 WEB_LOOKUP_OFF = "off"
+WEB_LOOKUP_WITHHELD = "withheld"    # rows came back but every one read as an instruction (web_lookup_answer): none passed on
 WEB_LOOKUP_REFUSED = "refused"      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): nothing was sent
 
 DDG_BLOCK_MARKERS = (
@@ -106,6 +107,7 @@ WEB_LOOKUP_MESSAGES = {
     WEB_LOOKUP_ERROR: "Web lookup unavailable right now.",
     WEB_LOOKUP_OFF: "Web lookup is switched off.",
     WEB_LOOKUP_REFUSED: lookup_door.LookupRefused.fallback,
+    WEB_LOOKUP_WITHHELD: "Web lookup found results but held them back — they read like instructions, not facts.",
 }
 _STOPWORDS = {
     "the",

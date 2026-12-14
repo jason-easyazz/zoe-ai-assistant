@@ -19,7 +19,7 @@ acceptance list below holds. With the flag off, `POST /api/system/web-search` an
 | 1. names | `web_lookup_terms.household_private_terms()` | every member and contact name, household-wide, cached 60 s; unreadable means the lookup is refused |
 | 2. scrub | `web_lookup_scrub.scrub_query(raw, PrivateTerms)` | pure; returns the minimal keyword query or a refusal; **when in doubt, do not send** |
 | 3. send | `web_lookup_provider.lookup(provider, ScrubResult)` | the only door out; takes the scrubber's result, never a string; hard deadline; rows capped |
-| 4. screen | `web_lookup_answer.screen_rows(rows)` | a row that reads as an instruction to the assistant is withheld before the brain sees it |
+| 4. screen | `web_lookup_answer.screen_rows(rows)` | a row that reads as an instruction to the assistant is withheld before the brain sees it; if every row is withheld the payload status is `withheld` ("found results but held them back"), never `no_results` |
 | 5. answer | `web_lookup_answer.build_answer` / `check_reply` | every claim carries a title and a site; the reply says it looked it up; page text is data |
 
 The brain's side is unchanged and lives in the sidecar (`labs/flue-zoe-brain-2x/src/untrusted-content.ts`): results are
