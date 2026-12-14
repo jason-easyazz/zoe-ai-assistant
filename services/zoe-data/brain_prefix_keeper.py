@@ -278,7 +278,8 @@ SPILL_TIMEOUT_S = 5.0
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False}
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False,
+            "pass_done": set()}
 
 
 _roster: dict = _roster_fresh()
@@ -333,18 +334,6 @@ async def roster_members() -> "list[str]":
     except Exception as exc:  # noqa: BLE001
         logger.warning("PREFIX_KEEPER roster lookup failed (non-fatal): %s", type(exc).__name__)
         return []
-
-
-def tombs_relevant() -> bool:
-    """True when tombstones can exist: the roster flag is on, the warmed-marker exists, or a tombstone file exists. With none of these a
-    forget never made one and ``warm_kv_prefix`` behaves exactly as on main (no load, no skip)."""
-    if has_prefix_state():
-        return True
-    try:
-        p = _tomb_path()
-        return p is not None and p.exists()
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def tombs_ready() -> bool:
@@ -480,8 +469,9 @@ _tomb_io = threading.Lock()
 def _tomb_path() -> "Optional[Path]":
     override = env_str("ZOE_PREFIX_TOMBSTONE_STATE")
     if os.environ.get("PYTEST_CURRENT_TEST"):
-        live = (Path.home() / ".zoe").resolve()
-        if not override or Path(override).resolve() == live or live in Path(override).resolve().parents:
+        live = Path(os.path.abspath(Path.home() / ".zoe"))   # lexical (no filesystem call): this runs on the warm's event-loop path
+        o = Path(os.path.abspath(override)) if override else None
+        if o is None or o == live or live in o.parents:
             return None
     return Path(override) if override else Path.home() / ".zoe" / "prefix-tombstones.json"
 
@@ -668,6 +658,7 @@ async def _roster_due(slot: dict, zoe_flue_client) -> "tuple[str, list[str]]":
     tid = slot.get("id_task")
     if tid is None or (r["id_task"] is not None and tid < r["id_task"]):
         r["due_all"] = r["due_all"] or "brain_restart"
+        r["pass_done"].clear()   # a restart emptied the host cache: members warmed earlier in an interrupted pass are owed again
     r["id_task"] = tid
     # 2. an idle brain job (the 21:00 composer, a night pass) reached the slot
     runs = _idle_runs()
@@ -679,8 +670,8 @@ async def _roster_due(slot: dict, zoe_flue_client) -> "tuple[str, list[str]]":
             and (r["job_pass_at"] is None or now - r["job_pass_at"] >= ROSTER_JOB_GAP_S)):
         r["due_all"] = r["due_all"] or "after_job"
         r["idle_changed_at"] = None
-    if r["due_all"]:
-        return r["due_all"], members
+    if r["due_all"]:   # an interrupted pass resumes with the members it has not warmed yet (the final occupant still follows)
+        return r["due_all"], [m for m in members if m not in r["pass_done"]]
     # 3. a member's own conversation took their entry into the slot (their last real turn's session moved on)
     for m in members:
         sess = (zoe_flue_client._LAST_TURN.get(m) or {}).get("session", "")
@@ -760,6 +751,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             r["warmed_at"][m] = _clock()
             r["sessions"][m] = (zoe_flue_client._LAST_TURN.get(m) or {}).get("session", "")   # their entry is in the host cache as of now
             r["due"].discard(m)
+            if r["due_all"]:
+                r["pass_done"].add(m)
             warmed += 1
     complete = len(outcomes) == len(todo) and all(o == "warmed" for o in outcomes)
     if complete and not _person_waiting():
@@ -778,6 +771,7 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             if r["due_all"] == "after_job":
                 r["job_pass_at"] = _clock()
             r["due_all"] = ""
+            r["pass_done"].clear()
         elif not final.startswith("skipped:"):
             r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
     logger.info("PREFIX_KEEPER roster reason=%s members=%d warmed=%d complete=%d outcomes=%s",

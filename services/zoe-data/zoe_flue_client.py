@@ -2809,7 +2809,7 @@ def _note_turn_envelope(uid: str, session_id: str, outbound_message: str, start_
         if memo_gen is None:   # the member's erase generation when THIS turn began (the caller captured it at the turn's start)
             try:
                 import warm_memo
-                memo_gen = warm_memo.generation(u)
+                memo_gen = warm_memo.generation(u) if warm_memo.enabled() else None   # flag off: no lock, no lookup (note() is a no-op)
             except Exception:  # noqa: BLE001
                 memo_gen = None
         _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id, "memo_gen": memo_gen,
@@ -2971,7 +2971,9 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         return "skipped:off"
     try:   # the ONE choke point every warm goes through (wake, keeper, roster, final occupant): a forgotten member's card is never rendered
         import brain_prefix_keeper
-        if member and brain_prefix_keeper.tombs_relevant():   # flag off and no state: exactly as main
+        # Flag off: nothing here (no file check, no load, no skip): exactly as main. Flag on: no filesystem work on the loop either;
+        # the tombstone file is read only by ``_ensure_tombs`` on a worker thread (below, and at startup).
+        if member and brain_prefix_keeper.roster_enabled():
             if not brain_prefix_keeper.tombs_ready():   # the saved tombstones are not read yet: fail closed, load them now, the next wake warms
                 asyncio.ensure_future(asyncio.to_thread(brain_prefix_keeper._ensure_tombs))
                 return "skipped:tombstones_loading"
@@ -3353,7 +3355,7 @@ async def _run_flue_brain_streaming_turn(
     try:
         import warm_memo as _wm
 
-        _turn_memo_gen = _wm.generation((user_id or "").strip()) if (user_id or "").strip() else None
+        _turn_memo_gen = _wm.generation((user_id or "").strip()) if _wm.enabled() and (user_id or "").strip() else None
     except Exception:  # noqa: BLE001
         _turn_memo_gen = None
     # Forward the caller's identity when known so the sidecar isn't pinned to one

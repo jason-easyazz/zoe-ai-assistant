@@ -873,16 +873,119 @@ def test_a_slow_likely_speaker_clear_does_not_block_the_loop(env, monkeypatch):
 
 # -- round 9 on #2812 (review 248b8539) ------------------------------------------------------------------------------------------
 
-def test_flag_off_with_no_state_a_fresh_boot_warms_on_the_first_wake(env, monkeypatch, tmp_path):
+def test_flag_off_a_fresh_boot_warms_on_the_first_wake_whatever_files_exist(env, monkeypatch, tmp_path):
+    """Flag off is main: no tombstone load gates the wake warm, even when a tombstone file or warmed-marker was left by an earlier run."""
     monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
     monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
     monkeypatch.delenv(k.ROSTER_ENV)
     k.reset()                                                   # a normal restart: nothing loaded
-    assert k.tombs_relevant() is False
     assert asyncio.run(_REAL_WARM("adult_a")) not in ("skipped:tombstones_loading", "skipped:forgotten")
-    (tmp_path / "tomb.json").write_text("{}")                   # a tombstone file exists: now the load is required first
-    assert k.tombs_relevant() is True
-    assert asyncio.run(_REAL_WARM("adult_a")) == "skipped:tombstones_loading"
+    (tmp_path / "tomb.json").write_text('{"adult_a": null}')    # files left behind by a run with the flag on
+    (tmp_path / "prefix-roster-warmed").touch()
+    assert asyncio.run(_REAL_WARM("adult_a")) not in ("skipped:tombstones_loading", "skipped:forgotten")
+
+
+_FS_PATCHED = ("exists", "stat", "read_text", "open")
+
+
+def _record_fs(monkeypatch, *, fail: bool):
+    """Patch the filesystem entry points the tombstone / marker / memo code uses; record the thread each call ran on.
+    ``fail``: raise while ``seen.armed`` is set (the test disarms it before pytest's own reporting touches files)."""
+    import builtins
+    import os
+    import pathlib
+    import threading
+
+    class _Seen(list):
+        armed = fail
+
+    seen = _Seen()
+
+    def _wrap(name, real):
+        def f(*a, **kw):
+            seen.append((name, threading.get_ident(), str(a[0]) if a else ""))
+            if seen.armed:
+                raise AssertionError("filesystem touched: " + name)
+            return real(*a, **kw)
+        return f
+
+    for name in _FS_PATCHED:
+        monkeypatch.setattr(pathlib.Path, name, _wrap("Path." + name, getattr(pathlib.Path, name)))
+    monkeypatch.setattr(os, "stat", _wrap("os.stat", os.stat))
+    monkeypatch.setattr(builtins, "open", _wrap("open", builtins.open))
+    return seen
+
+
+def test_flag_off_the_member_wake_warm_touches_no_file(env, monkeypatch, tmp_path):
+    """Review of e8cd02f97: with the roster flag off, every member wake warm stat'ed the warmed-marker and the tombstone file on the
+    event loop. Flag off must be main exactly: no filesystem call at all before the warm's own (main) work."""
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    (tmp_path / "tomb.json").write_text("{}")
+    (tmp_path / "prefix-roster-warmed").touch()
+    monkeypatch.delenv(k.ROSTER_ENV)
+    k.reset()
+    monkeypatch.setattr(g, "is_hot", lambda *a, **kw: True)    # main's next guard: stop before any network
+    seen = _record_fs(monkeypatch, fail=True)
+    try:
+        out = asyncio.run(_REAL_WARM("adult_a"))
+    finally:
+        seen.armed = False
+    assert seen == []
+    assert out == "skipped:hot"
+
+
+def test_flag_on_the_tombstone_file_is_read_off_the_event_loop(env, monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    (tmp_path / "tomb.json").write_text("{}")
+    k.reset()                                                   # fresh boot, flag on: the tombstones are not read yet
+
+    async def go():
+        loop_thread = __import__("threading").get_ident()
+        out = await _REAL_WARM("adult_a")
+        for _ in range(200):
+            if k.tombs_ready():
+                break
+            await asyncio.sleep(0.01)
+        return loop_thread, out
+
+    seen = _record_fs(monkeypatch, fail=False)
+    loop_thread, out = asyncio.run(go())
+    assert out == "skipped:tombstones_loading" and k.tombs_ready()
+    reads = [s for s in seen if "tomb.json" in s[2]]
+    assert reads, "the tombstone file was read"
+    assert all(t != loop_thread for _n, t, _p in seen), seen
+
+
+def test_an_interrupted_full_pass_resumes_with_only_the_members_not_yet_warmed(env, monkeypatch):
+    st, clk = env
+    _tick()                                                     # first pass: both members warmed, keys known
+    st["calls"].clear()
+    busy = {"on": False}
+    real_waiting = k._person_waiting
+    monkeypatch.setattr(k, "_person_waiting", lambda: busy["on"] or real_waiting())
+
+    async def _spill():
+        st["calls"].append(("spill",))
+        busy["on"] = True                                       # a person arrives right after adult_a's entry is saved
+        return True
+
+    monkeypatch.setattr(k, "_spill", _spill)
+    st["slot"] = {"tokens": 0, "processing": False, "id_task": 3}   # llama-server restarted: a full pass is owed
+    clk.t += 30
+    assert _tick() == "roster:brain_restart"
+    assert _warms(st) == ["adult_a"]                           # interrupted after the first member
+    busy["on"] = False
+    monkeypatch.setattr(k, "_spill", lambda: asyncio.sleep(0, result=True))
+    st["calls"].clear()
+    clk.t += 30
+    assert _tick() == "roster:brain_restart"
+    assert _warms(st) == ["adult_b", ""]                       # resumes with adult_b only, then the final occupant
+    st["calls"].clear()
+    clk.t += 30
+    _tick()
+    assert _warms(st) == []                                    # the pass is complete
 
 
 def test_a_pre_forget_turns_late_envelope_does_not_lift_the_tombstone(env):
