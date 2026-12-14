@@ -119,6 +119,7 @@ _AUDIT_NULL_EMBEDDING: tuple[float, ...] = (1.0,) + (0.0,) * 383
 # ONE chromadb.PersistentClient per resolved palace dir, shared by the drawers and the
 # audit collections (the name predates the drawers moving onto it). Two clients on
 # different spellings of one path would be two systems writing one SQLite.
+import night_dry_run as _night_dry_run  # noqa: E402 - the practice mode (stdlib only, no zoe-data imports)
 _AUDIT_CLIENTS: dict[str, Any] = {}
 _AUDIT_CLIENTS_LOCK = threading.Lock()
 
@@ -143,11 +144,25 @@ def _palace_client(data_dir: str) -> Any:
                     # keep hnswlib's index-file writes free of the remains of freed text. See memory_residue.
                     import memory_residue
                     memory_residue.enable_heap_scrub()
+                import night_dry_run
+                practice = night_dry_run.active()
+                if practice and not os.path.isfile(os.path.join(key, "chroma.sqlite3")):
+                    return night_dry_run.empty_client()   # a practice run on a store that does not exist yet: empty, nothing created
                 import chromadb
                 _check_palace_format(key, getattr(chromadb, "__version__", "0"))
-                client = chromadb.PersistentClient(path=key)
+                if practice:
+                    # chromadb 1.5.9 opens with migrations "apply" (rust/sqlite/src/config.rs): an out-of-date store would be migrated,
+                    # a write. "validate" opens an up-to-date store without changing it and refuses one that needs a migration.
+                    try:
+                        client = chromadb.PersistentClient(path=key, settings=chromadb.Settings(migrations="validate"))
+                    except Exception as exc:  # noqa: BLE001 - the type only
+                        raise night_dry_run.StoreNeedsMigration(f"cannot practise on a store that needs migration ({type(exc).__name__})") from None
+                else:
+                    client = chromadb.PersistentClient(path=key)
                 _AUDIT_CLIENTS[key] = client
-    return client
+    import night_dry_run
+    # a night job's practice run: every collection this client hands out refuses writes (counted), whoever asks for it
+    return night_dry_run.read_only_client(client) if night_dry_run.active() else client
 
 
 def _check_palace_format(palace_dir: str, chromadb_version: str) -> None:
@@ -2135,7 +2150,7 @@ def scrub_pii_matchable(text: str) -> tuple[str, Optional[str]]:
 #: Cap for the verbatim evidence stored beside a fact (metadata
 #: ``source_excerpt``). The write boundary owns BOTH the scrub and the cut, so
 #: producers pass the whole utterance. Sized above the 220-char utterance cut
-#: hindsight_retain_candidates uses so its appended "\nEvidence: <refs>" survives.
+#: producers use so an appended "\nEvidence: <refs>" survives.
 _SOURCE_EXCERPT_MAX_CHARS = 400
 
 
@@ -2987,8 +3002,9 @@ class MemoryService:
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "delete_user")
         # The durable erase WATERMARK before anything is erased (erase_watermark: memory_forgotten, no text): every transcript miner,
         # in this process or another, skips the member's turns at or before it. Fail closed: no mark, nothing erased (caller retries).
+        track_state = _erase_watermark.commitments_on()     # the ONE flag read of this delete (no import): off = the marks exactly as before
         try:
-            await _erase_watermark.record(user_id, actor=actor)
+            await _erase_watermark.record(user_id, actor=actor, **({"state": _erase_watermark.IN_PROGRESS} if track_state else {}))     # START mark (off: main's call)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: erase watermark not recorded ({type(exc).__name__})") from exc
         # The Zoe OS list shadow's kernel record (os_shadow.py): every list item proposed to it, in its events, receipts and driver. Fail
@@ -3227,7 +3243,7 @@ class MemoryService:
         if pendant_failure is not None:   # the pendant erase fails CLOSED (reached only when nothing in the lock raised)
             raise MemoryServiceError(f"delete_user failed: pendant erasure failed ({type(pendant_failure).__name__})") from pendant_failure
         try:   # ... and the watermark moved to the END of the erase: a turn said while it ran is not mined either. Fail closed: a
-            await _erase_watermark.record(user_id, actor=actor)     # failure is not "forgotten" (the start mark still holds; retry)
+            await _erase_watermark.record(user_id, actor=actor, **({"state": _erase_watermark.DONE} if track_state else {}))     # failure is not "forgotten" (the start mark still holds; retry)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: final erase watermark not recorded ({type(exc).__name__})") from exc
         # LAST, once every eraser above has confirmed: what an earlier forget of theirs left parked for erase (the Zoe OS shadow's
@@ -5048,6 +5064,8 @@ class MemoryService:
         return md
 
     def _note_recent_auto(self, user_id: str, mem_id: str, text: str) -> None:
+        if _night_dry_run.active():                  # a practice ingest stores nothing: no process-wide trace of it either
+            return
         now = time.monotonic()
         rows = [r for r in self._recent_auto.get(user_id, ()) if now - r[0] <= _RECENT_AUTO_TTL_S]
         rows.append((now, mem_id, text))
@@ -5079,7 +5097,8 @@ class MemoryService:
     def _remember_seen_key(self, user_id: str, idem_key: str) -> None:
         """Add an idempotency key to the fast-path cache, tracked by user_id
         so delete_user() can purge it (see _seen_keys_by_user)."""
-        self._seen_keys.add(idem_key, user_id)
+        if not _night_dry_run.active():
+            self._seen_keys.add(idem_key, user_id)
         self._seen_keys_by_user.setdefault(user_id, set()).add(idem_key)
 
     def _on_seen_key_evicted(self, idem_key: str, user_id: Any) -> None:
@@ -5099,7 +5118,7 @@ class MemoryService:
                                  "identity_drop", "emergency_unfiled"})
 
     def _bump(self, status: str, source: str) -> None:
-        if _METRICS_OK:
+        if _METRICS_OK and not _night_dry_run.active():
             memory_write_count.labels(source=source, status=status).inc()
         if status in self._REFUSED_STATUSES:
             try:
@@ -5172,7 +5191,8 @@ class MemoryService:
         # Every executor call holds a collection lease for its whole duration, so the
         # index compaction can drain in-flight work before it swaps the collection.
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _leased_call, fn, *args)
+        import night_dry_run    # run_in_executor does not copy the context: a practice run's mode goes with the call (carry)
+        return await loop.run_in_executor(None, night_dry_run.carry(_leased_call), fn, *args)
 
     def _track_background_task(self, coro, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)
@@ -5656,6 +5676,9 @@ class MemoryService:
         vs 44-58 ms without, against the fallback's 0.40 s budget. Coalescing keeps a burst of packets (the harness, a busy
         household) to one write per user instead of two per packet. Same final metadata: ``access_count`` +1 per read that
         returned the row, the same distinct-query bookkeeping; only ``last_accessed`` is the flush time."""
+        import night_dry_run
+        if night_dry_run.skip("memory.tick_access"):     # a night job's practice run: the tick is a write, suppressed at its source
+            return
         delay = _tick_defer_s()
         if delay <= 0.0:
             coro = self._tick_access(user_id, ids) if query is None else self.tick_access(user_id, ids, query=query)
@@ -6065,7 +6088,9 @@ def get_memory_service() -> MemoryService:
     global _service_singleton
     if _service_singleton is None:
         _service_singleton = MemoryService()
-    return _service_singleton
+    import night_dry_run
+    # a night job's practice run: reads are the real ones, every write method is counted and refused
+    return night_dry_run.read_only_memory(_service_singleton) if night_dry_run.active() else _service_singleton
 
 
 __all__ = ["MemoryService", "MemoryRef", "MemoryServiceError", "get_memory_service", "scrub_pii"]

@@ -49,6 +49,8 @@ ALLOWED = {
         "a MATCHER for the sidecar's recall_memory error result, never spoken from here",
     ("routers/chat.py", "I had trouble fetching panel status. Check `/api/panels` for details."):
         "operator panel-status answer naming the endpoint, not a conversational seam",
+    ("routers/chat.py", "Say it again with that included."):
+        "write outcome: the tail of the typed-create reply that says nothing is saved yet and names what is missing (_form_reply)",
 }
 
 
