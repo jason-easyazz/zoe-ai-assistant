@@ -2,7 +2,7 @@
 type: research
 title: Zoe abilities and connected accounts - how others link agents to email, Telegram, WhatsApp, phone and calendars (2026-10-14)
 date: 2026-10-14
-status: research-only; no code, flag, unit or live service touched. The design that follows from it is docs/architecture/zoe-abilities.md.
+status: research-only when written (2026-10-14); since then code exists - services/zoe-data/connected_accounts.py and account_secrets.py, with ZOE_CALENDAR_FEED (code default off), see docs/knowledge/connected-accounts.md. The design that follows from it is docs/architecture/zoe-abilities.md.
 description: Research record for the owner's ask to let household members connect their own services (email, Telegram, WhatsApp, phone/SMS, calendars, Signal, Discord) so Zoe can keep an eye on them, and later act with approval. Part 1 is the field - Flue 2.1.1's own guidance on tools, MCP, skills and channel blueprints (read from the pinned source), the MCP authorization spec and registries, the MCP servers that exist per service with licence and maturity, MCP security incidents, connector platforms (Composio, Nango, Pipedream Connect, Arcade, Merge, Paragon, Klavis, Activepieces) judged against local-first, Home Assistant's integrations and OAuth redirect pattern, automation hubs and notify layers, and how ChatGPT, Claude, Gemini, Copilot, Lindy and OpenClaw handle connect, consent and approval. Per service it covers push versus poll, auth on a home box (the OAuth device flow and which providers allow it), AU availability and cost, privacy and terms, and RAM. Part 2 is what Zoe already has, with file:line. It builds on the action-agent record (PR #2011) and does not repeat its errand, approval and T0-T5 design.
 ---
 

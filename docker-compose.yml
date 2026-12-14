@@ -145,21 +145,32 @@ services:
 
   # ── Home Assistant ─────────────────────────────────────────────────────────
   homeassistant:
-    image: ghcr.io/home-assistant/home-assistant:2026.10.4@sha256:23f4dfbb69ce76315dbc4de7915504f1c2dcecd7ca2648113a493a385972e133  # 2026.10.4 (released 2026-10-24; multi-arch index digest, arm64 included, verified 2026-10-28). A REAL pin, not :stable. Bump deliberately per docs/knowledge/ha-2026-9-upgrade-runbook.md; hold 2026.11.x (Marketplace replaces HACS, MFA opt-in touches auth_oidc).
+    image: ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d  # 2026.12.2 (multi-arch index digest, arm64 included, verified 2026-12-14). A REAL pin, not :stable. Bump deliberately per docs/knowledge/ha-2026-9-upgrade-runbook.md.
     container_name: homeassistant
     restart: unless-stopped
     logging: *default-logging
     # Memory: a leak backstop, not a working limit (peak 453 MB; an HA upgrade's first start spikes; sizing in docs/knowledge/docker-log-and-memory-limits.md)
     mem_limit: 1536m
     memswap_limit: 2304m
-    ports:
-    - 8123:8123
+    # HOST NETWORK (trialled live from 2026-11-30, made the tracked default 2026-12-14).
+    # Home Assistant finds most devices by listening on the home network (mDNS, SSDP),
+    # and many devices call it back; on a Docker bridge it sees none of that and each
+    # callback needs its own published port (Sonos dropped off when a restart lost this).
+    # It is also the only networking the vendor supports for the container install.
+    # :8123 is reachable from the home network exactly as the old `8123:8123` publish was.
+    # Consequences, all handled here: no `networks:`/`ports:` (invalid with host mode);
+    # Docker's DNS no longer answers inside HA, so the two names HA's own config uses are
+    # mapped to loopback below; and the bridge reaches HA by the `homeassistant` name via
+    # host-gateway (its extra_hosts). nginx already uses host.docker.internal:8123.
+    # Runbook: docs/knowledge/ha-2026-9-upgrade-runbook.md ("Host network").
+    network_mode: host
+    extra_hosts:
+    - "homeassistant-mcp-bridge:127.0.0.1"   # the bridge publishes 127.0.0.1:8007
+    - "zoe.local:127.0.0.1"                  # single sign-on calls Zoe by this name
     volumes:
     - ./homeassistant:/config
     environment:
     - TZ=Australia/Perth
-    networks:
-    - zoe-network
 
   homeassistant-mcp-bridge:
     build: ./services/homeassistant-mcp-bridge
@@ -171,10 +182,11 @@ services:
     memswap_limit: 384m
     # LOOPBACK ONLY. The bridge has NO inbound auth — on 0.0.0.0 any LAN host could drive
     # Home Assistant through it. Every consumer is host-local or on zoe-network:
-    # zoe-data uses ZOE_HA_BRIDGE_URL=http://127.0.0.1:8007; Home Assistant calls
-    # http://homeassistant-mcp-bridge:8007 over zoe-network (configuration.yaml,
-    # custom_components/zoe_conversation), which never touches the published port; the
-    # healthcheck runs inside the container. Pinned by
+    # zoe-data uses ZOE_HA_BRIDGE_URL=http://127.0.0.1:8007; Home Assistant (on the host
+    # network) calls http://homeassistant-mcp-bridge:8007, a name its extra_hosts maps to
+    # 127.0.0.1, so it arrives on this loopback publish (configuration.yaml,
+    # custom_components/zoe_conversation); the healthcheck runs inside the container.
+    # Pinned by
     # tests/unit/test_compose_loopback_binds.py.
     ports:
     - "127.0.0.1:8007:8007"
@@ -190,6 +202,7 @@ services:
     - zoe-network
     extra_hosts:
     - "host.docker.internal:host-gateway"
+    - "homeassistant:host-gateway"   # Home Assistant is on the host network; HA_BASE_URL's default name must still resolve
     healthcheck:
       test:
       - CMD

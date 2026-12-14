@@ -17,7 +17,7 @@ a record in `docs/` and, where it can be, by a benchmark in `scripts/perf/`.
 > demo.** Zoe is developed and run on an **NVIDIA Jetson Orin** (aarch64 + CUDA)
 > with a locally-built `llama.cpp`. It will run on other Linux hosts, but the
 > LLM and voice steps assume Jetson/CUDA and will need adjustment elsewhere
-> (see [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md)). Read the whole
+> (see [HARDWARE_COMPATIBILITY.md](docs/guides/HARDWARE_COMPATIBILITY.md)). Read the whole
 > Install section before starting.
 
 ## Screenshots
@@ -312,7 +312,7 @@ enables the opt-in units (`flue-zoe-brain-2x`, `flue-executor`).
 > skips enabling that unit; build llama.cpp for your platform, point
 > `~/.config/systemd/user/llama-server.service` at your binary + GGUFs, then
 > `systemctl --user enable --now llama-server`. See
-> [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md).
+> [HARDWARE_COMPATIBILITY.md](docs/guides/HARDWARE_COMPATIBILITY.md).
 
 ### Choosing the agent brain
 
@@ -395,9 +395,12 @@ docker compose ps
 systemctl --user restart zoe-data
 # Restart UI after nginx/HTML changes
 docker compose restart zoe-ui
+# Stop Zoe
+systemctl --user stop zoe-data
+docker compose stop zoe-ui zoe-auth homeassistant homeassistant-mcp-bridge zoe-database
 ```
 
-`./RESTART_SERVICES.sh` restarts the common set. The full "restart after X"
+`./scripts/maintenance/RESTART_SERVICES.sh` restarts the common set. The full "restart after X"
 matrix is in the [OPERATOR_RUNBOOK.md](docs/guides/OPERATOR_RUNBOOK.md). Merging
 to `main` does not by itself change a running box; see
 [docs/knowledge/merge-and-deploy.md](docs/knowledge/merge-and-deploy.md).
@@ -428,7 +431,6 @@ The underlying pieces live in `scripts/setup/touchscreen/` and
 |-----|----------------|
 | [docs/VISION.md](docs/VISION.md) | The north star and the principles |
 | [docs/CANONICAL.md](docs/CANONICAL.md) | What is locked and live (the models, the brain lanes) |
-| [QUICK-START.md](QUICK-START.md) | Start/stop cheat sheet |
 | [docs/guides/OPERATOR_RUNBOOK.md](docs/guides/OPERATOR_RUNBOOK.md) | Boot order, env vars, troubleshooting |
 | [docs/guides/REPO_LAYOUT.md](docs/guides/REPO_LAYOUT.md) | Where things live |
 | [docs/knowledge/runtime-topology.md](docs/knowledge/runtime-topology.md) | Live services, ports, logs |
@@ -437,9 +439,8 @@ The underlying pieces live in `scripts/setup/touchscreen/` and
 | [docs/architecture/](docs/architecture/) | Plans and blueprints, e.g. the [Samantha brain blueprint](docs/architecture/samantha-brain-blueprint-2026-10-09.md) |
 | [docs/research/](docs/research/README.md) | Decision records and field research, including the memory bake-off |
 | [docs/knowledge/open-problems.md](docs/knowledge/open-problems.md) | The ledger of known, unfixed problems |
-| [HARDWARE_COMPATIBILITY.md](HARDWARE_COMPATIBILITY.md) | Platform notes (Jetson/Pi/x86) |
+| [HARDWARE_COMPATIBILITY.md](docs/guides/HARDWARE_COMPATIBILITY.md) | Platform notes (Jetson/Pi/x86) |
 | [CAPABILITIES.md](CAPABILITIES.md) | Static MCP tool inventory reference (its agent-tier table is legacy); the live snapshot is written to `~/.zoe/CAPABILITIES.md`, never into the checkout |
-| [CHANGELOG.md](CHANGELOG.md) | Release history |
 | [AGENTS.md](AGENTS.md) | Conventions for AI coding agents in this repo |
 
 ## License

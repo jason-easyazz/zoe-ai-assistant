@@ -490,6 +490,12 @@ async def _forget_locked(db, curator: Account, member_id: str, row_id: str, *, s
         erased = await svc.erase_rows(pol.member.user_id, [old.id, *chain], actor=curator.user_id,
                              reason="curated note removed by a curator", acting=acting)
         plan.note_erase(result=erased)
+        phys = erased.get("physical") if isinstance(erased, dict) else None
+        if isinstance(phys, dict) and phys.get("ok") is False:
+            # the rows are gone but the physical scrub did not confirm: the words may still be on disk, so this is NOT "removed" (the
+            # rule memory_space.forget_row keeps). The plan stays parked, so the shadow's replay finishes the scrub without a retry.
+            await _finished(db, curator.user_id, pol.member.user_id, "forget", False, cat, old.id)
+            raise CurationRefused(503, "I've hidden that one but couldn't finish erasing it just now. I'll finish it shortly.")
     if ok:
         await plan.ok()
     await _finished(db, curator.user_id, pol.member.user_id, "forget", ok, cat, old.id)
