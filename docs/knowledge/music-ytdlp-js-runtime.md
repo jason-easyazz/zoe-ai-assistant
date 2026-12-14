@@ -1,7 +1,7 @@
 ---
 type: Runbook
 title: Music path yt-dlp JavaScript runtime
-description: (Live on MA 2.10.16 since 2026-12-14.) How the live Music Assistant container solves YouTube's nsig/sig JS challenge (MA bakes deno; we only pin the image), the sh -lc PATH artifact that produced a false "no JS runtime" diagnosis, the read-only probe (JS solve + PO-token plugin/server major match), the 2026-09-25 bgutil mismatch outage and the recreate rule, the MA 2.10 setup-flow API break and zoe-data's version switch, the canonical B0.12 recipe (interim step 0, then 2.10.3 adoption), and the apply/rollback procedure with the YouTube Music re-auth risk.
+description: (Live on MA 2.10.16 since 2026-12-14.) How the live Music Assistant container solves YouTube's nsig/sig JS challenge (MA bakes deno; we only pin the image), the sh -lc PATH artifact that produced a false "no JS runtime" diagnosis, the read-only probe (JS solve + PO-token plugin/server major match), the 2026-09-25 bgutil mismatch outage and the recreate rule, the MA 2.10 setup-flow API break and zoe-data's version switch, the canonical B0.12 recipe (interim step 0, then 2.10.16 adoption), and the apply/rollback procedure with the YouTube Music re-auth risk.
 tags: [music, music-assistant, yt-dlp, youtube, deno, bgutil, po-token, docker, operations]
 timestamp: 2026-09-28T00:00:00Z
 ---
@@ -268,7 +268,7 @@ On first start 2.10 **migrates `settings.json` one way**
 **rolling back to 2.8.7 needs the store restored from a backup**, not just the old
 digest.
 
-## B0.12 recipe — getting YouTube Music back, then onto 2.10.3
+## B0.12 recipe — getting YouTube Music back, then onto 2.10.x (run for 2.10.16 on 2026-12-14)
 
 **Step 0 — today, on 2.8.7 (no image change).** Fixes the plugin mismatch and the
 stale yt-dlp; keeps the pre-2.10 reconnect path the live zoe-data already speaks.
@@ -283,7 +283,7 @@ scripts/maintenance/music_jsruntime_probe.sh       # HEALTHY, incl. "PO-token pl
 Then re-auth on the panel (the cookies have rotated): **Music → Browse → Sources →**
 amber **Reconnect** on YouTube Music → scan the QR → sign in to Google on the phone.
 
-**Steps 1–6 — the 2.10.3 adoption** (a planned window; YouTube Music re-auth is
+**Steps 1–6 — the 2.10.16 adoption** (a planned window; YouTube Music re-auth is
 needed again at the end):
 
 1. **Deploy zoe-data carrying the version switch** (#1723): sync the live checkout
@@ -292,7 +292,7 @@ needed again at the end):
 2. **Stopped store backup** — consistent SQLite, and root-only files readable:
    ```bash
    docker stop zoe-music-assistant
-   docker run --rm -v /home/zoe/.zoe:/z --entrypoint sh ghcr.io/music-assistant/server:2.10.3 \
+   docker run --rm -v /home/zoe/.zoe:/z --entrypoint sh ghcr.io/music-assistant/server:2.10.16 \
      -c 'tar -C /z -czf /z/music-assistant.backup-$(date +%Y%m%d-%H%M).tgz music-assistant'
    ```
 3. **Re-create on the pinned digest**, replacing (not duplicating) the container in
@@ -312,7 +312,7 @@ needed again at the end):
    reconfigure flow: it must end **Connected**, and a search must return results.
    An amber row that stays amber after a "success" means zoe-data was not
    restarted (step 1).
-6. **Players** — Sendspin moves aiosendspin 4.4.0 → 9.1.1 (PIN pairing changed at
+6. **Players** — Sendspin moves aiosendspin 4.4.0 → 11.0.0 (PIN pairing changed at
    9.0.0): re-pair each Sendspin player that shows as needing setup. The AirPlay
    provider has a new backend with explicit streaming modes (`auto` / `ap2_ptp` /
    `ap2_ntp` / `ap2_compat` / `raop`): play to **"Zoe Panel"** (shairport-sync 5.1,
