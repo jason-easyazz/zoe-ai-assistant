@@ -1127,3 +1127,59 @@ def test_start_up_checks_the_marker_and_loads_tombstones_off_the_loop(env, monke
     loop_thread = asyncio.run(go())
     assert calls() and all(t != loop_thread for _n, t in calls()), calls()
     assert k.tombs_ready() and "adult_a" in k._roster["tomb"]
+
+
+# -- round 3 review of df7019934: flag off, the keeper's likely-speaker decisions are main's, tombstones or not --------------------------
+
+def _keeper_scenario(env, monkeypatch, tmp_path, *, roster: bool, tomb: bool):
+    """A small scripted keeper run: displaced slot -> settle -> warm, then resident, no speaker, processing."""
+    st, clk = env
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    if not roster:
+        monkeypatch.delenv(k.ROSTER_ENV, raising=False)
+    k.reset()
+    if tomb:   # left by a run with the flag on: adult_a was forgotten; the roster had warmed slot 0
+        (tmp_path / "tomb.json").write_text('{"adult_a": null}')
+        (tmp_path / "prefix-roster-warmed").touch()
+        k.load_tombs_if_state()                                 # what start-up runs (on a worker thread)
+        assert "adult_a" in k._roster["tomb"]
+    st["members"] = []
+    st["speaker"] = "adult_a"
+    st["slot"] = {"tokens": 387, "processing": False, "id_task": 900}
+    labels = [_tick()]
+    clk.t += k.SETTLE_S + 1
+    labels.append(_tick())
+    warms = _warms(st)
+    st["slot"] = {"tokens": 3300, "processing": False, "id_task": 901}
+    labels.append(_tick())
+    st["speaker"] = ""
+    labels.append(_tick())
+    st["speaker"] = "adult_a"
+    st["slot"] = {"tokens": 387, "processing": True, "id_task": 902}
+    labels.append(_tick())
+    return labels, warms
+
+
+# main's keeper on the same inputs (checked against origin/main's brain_prefix_keeper.py when this test was written)
+_MAIN_LABELS = ["settling", "warm:warmed", "resident", "no_speaker", "processing"]
+
+
+def test_flag_off_a_tombstoned_likely_speaker_is_warmed_exactly_as_on_main(env, monkeypatch, tmp_path):
+    labels, warms = _keeper_scenario(env, monkeypatch, tmp_path, roster=False, tomb=True)
+    assert labels == _MAIN_LABELS and warms == ["adult_a"]
+
+
+def test_flag_off_the_keeper_decisions_match_main_with_or_without_leftover_files(env, monkeypatch, tmp_path):
+    plain = _keeper_scenario(env, monkeypatch, tmp_path / "a", roster=False, tomb=False)
+    k.reset()
+    env[1].t = 5000.0
+    env[0]["calls"].clear()
+    left = _keeper_scenario(env, monkeypatch, tmp_path / "b", roster=False, tomb=True)
+    assert plain == left == (_MAIN_LABELS, ["adult_a"])
+
+
+def test_control_flag_on_a_tombstoned_likely_speaker_is_not_warmed(env, monkeypatch, tmp_path):
+    st, _clk = env
+    _labels, _w = _keeper_scenario(env, monkeypatch, tmp_path, roster=True, tomb=True)
+    assert "adult_a" not in _warms(st)

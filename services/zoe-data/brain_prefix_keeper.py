@@ -161,7 +161,9 @@ async def tick() -> str:
         import warm_speaker
 
         member = await asyncio.to_thread(warm_speaker.latest)
-        if member and _tombstoned(member):   # forgotten and not active since: the guest is warmed, never their card
+        # Flag on only: a forgotten member (not active since) is never warmed; the guest is. Flag off is main: tombstones left by a
+        # rollback are ignored here (the warm renders current, already-forgotten memory, and the forget's slot-0 erase still ran).
+        if member and roster_enabled() and _tombstoned(member):
             member = ""
         if not member and not roster_enabled():
             _reset_debounce()
