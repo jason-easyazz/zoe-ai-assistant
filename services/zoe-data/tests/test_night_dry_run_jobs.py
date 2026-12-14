@@ -203,6 +203,12 @@ def pin_day(monkeypatch, sunday: bool) -> None:
 def dreaming(world, monkeypatch, request):
     pin_day(monkeypatch, request.param)
     world.day = "sunday" if request.param else "weekday"
+    # the shared world stamps its two new rows with the REAL date, taken before the clock is pinned: on any day but 2026-12-13 they
+    # were "not tonight's" and the Sunday run skipped its concept-tag call (the test passed only on that date). Stamp them on the
+    # pinned Sunday: tonight's rows on Sunday, three days old on the pinned Wednesday (which therefore still calls no model).
+    for key in [k for k in world.col.rows if k.startswith("today-")]:
+        text, meta = world.col.rows[key]
+        world.col.rows[key] = (text, {**meta, "added_at": "2026-12-13T01:00:00"})
     for i in range(5):                                 # one concept cluster: the weekly synthesis makes its model call and ingests
         world.col.rows[f"garden-{i}"] = (f"User planted row {i} of beans.", {"user_id": UID, "status": "approved", "concept_tags": "garden"})
     _portrait_world(world, monkeypatch)
