@@ -312,7 +312,7 @@ async def test_instruction_shaped_rows_are_withheld_before_the_brain_sees_them(m
 
 
 @pytest.mark.asyncio
-async def test_household_names_are_read_household_wide_cached_and_fail_closed(monkeypatch):
+async def test_household_names_are_read_household_wide_uncached_and_fail_closed(monkeypatch):
     import contextlib
 
     import db_pool
@@ -329,16 +329,15 @@ async def test_household_names_are_read_household_wide_cached_and_fail_closed(mo
     async def _ctx():
         yield _Db()
 
-    monkeypatch.setattr(wt, "_CACHE", {"at": -1e9, "terms": None})
     monkeypatch.setattr(db_pool, "get_db_ctx", _ctx)
     terms = await wt.household_private_terms()
     assert terms.names == {"Mirabel Quillfeather", "Tobiah"} and len(reads) == 2
-    assert await wt.household_private_terms() is terms and len(reads) == 2  # cached
+    again = await wt.household_private_terms()
+    assert again is not terms and again.names == terms.names and len(reads) == 4  # read fresh every time, never cached
 
     def _down():
         raise RuntimeError("pool down")
 
-    monkeypatch.setattr(wt, "_CACHE", {"at": -1e9, "terms": None})
     monkeypatch.setattr(db_pool, "get_db_ctx", _down)
     assert await wt.household_private_terms() is None  # the endpoint then refuses
 
@@ -663,3 +662,32 @@ async def test_flag_off_answers_404_before_the_scrub_or_the_screen(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         await system.web_search(_body(), None)
     assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_name_added_a_moment_ago_does_not_survive_the_scrub(monkeypatch):
+    """A new contact whose name is an ordinary word ("Willow") is private the instant it exists: no cache window."""
+    import contextlib
+
+    import db_pool
+    import web_lookup_terms as wt
+    from web_lookup_scrub import scrub_query
+
+    people = [{"name": "Tobiah"}]
+
+    class _Db:
+        async def fetch(self, sql):
+            return [] if "FROM users" in sql else list(people)
+
+    @contextlib.asynccontextmanager
+    async def _ctx():
+        yield _Db()
+
+    monkeypatch.setattr(db_pool, "get_db_ctx", _ctx)
+    q = "willow tree pruning in winter"
+    before = scrub_query(q, await wt.household_private_terms())
+    assert before.send and "willow" in before.query          # not private yet: it is just a tree
+    people.append({"name": "Willow"})                         # the contact is created ...
+    after = scrub_query(q, await wt.household_private_terms())   # ... and the very next lookup already knows it
+    assert not after.send or "willow" not in after.query
+    assert after.send, "the control above is only meaningful if the rest of the query still goes out"

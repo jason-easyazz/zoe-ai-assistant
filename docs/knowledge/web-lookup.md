@@ -16,7 +16,7 @@ acceptance list below holds. With the flag off, `POST /api/system/web-search` an
 
 | Step | Code (`services/zoe-data/`) | Rule |
 |---|---|---|
-| 1. names | `web_lookup_terms.household_private_terms()` | every member and contact name, household-wide, cached 60 s; unreadable means the lookup is refused |
+| 1. names | `web_lookup_terms.household_private_terms()` | every member and contact name, household-wide, read fresh on every call (never cached); unreadable means the lookup is refused |
 | 2. scrub | `web_lookup_scrub.scrub_query(raw, PrivateTerms)` | pure; returns the minimal keyword query or a refusal; **when in doubt, do not send** |
 | 3. send | `web_lookup_provider.lookup(provider, ScrubResult)` | the only door out; takes the scrubber's result, never a string; hard deadline; rows capped |
 | 4. screen | `web_lookup_answer.screen_rows(rows)` | a row that reads as an instruction to the assistant is withheld before the brain sees it; if every row is withheld the payload status is `withheld` ("found results but held them back"), never `no_results` |
