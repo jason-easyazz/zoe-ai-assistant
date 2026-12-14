@@ -1420,7 +1420,12 @@ async def _save_chat_message(
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
-        await _redact_if_forgotten(row_id, meta.get("user_id"), session_id, clean_content)   # AFTER the commit, with the connection given back
+        if meta.get("user_id"):
+            # AFTER the commit, with the connection given back, and in the BACKGROUND: the caller (typed chat awaits this save) never
+            # waits on the ledger; a strong reference is kept until it finishes
+            task = asyncio.create_task(_redact_if_forgotten(row_id, meta["user_id"], session_id))
+            _AFTER_SAVE_CHECKS.add(task)
+            task.add_done_callback(_AFTER_SAVE_CHECKS.discard)
         return True
     except Exception as _sme:
         # Warning, not debug: a dropped save means the reply the user saw is
@@ -1432,7 +1437,16 @@ async def _save_chat_message(
         return False
 
 
-async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str, said: str = "") -> None:
+_AFTER_SAVE_CHECKS: "set[asyncio.Task]" = set()
+
+
+async def settle_after_save_checks() -> None:
+    """Wait for the background forgotten-name checks started by saves so far (tests; a clean shutdown)."""
+    while _AFTER_SAVE_CHECKS:
+        await asyncio.gather(*list(_AFTER_SAVE_CHECKS), return_exceptions=True)
+
+
+async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str) -> None:
     """A row committed WHILE a forget ran can miss that forget's transcript redaction (``forget_redact.on_forget`` scans the rows
     committed by then; a voice turn's user row is written in the background, so "forget about Sam" can land between the turn's
     arrival and its insert). Checked AFTER the commit against the ledger, which the forget writes BEFORE it scans: either the scan
@@ -1441,7 +1455,8 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str, 
 
     The ledger read is the cached one (``memory_forgotten.active_hashes``): its ONE writer is ``memory_forget_entity`` in this same
     process (zoe-data runs one uvicorn process), which invalidates the cache and shields through the in-process overlay at once. It
-    runs with no connection held; an owner with nothing forgotten costs one set lookup and no database round trip. Each write is a
+    runs as a background task started after the commit (``_AFTER_SAVE_CHECKS``), so no caller waits on it, and with no connection
+    held; a cold cache reads the ledger there, never on the caller's path. Each write is a
     compare-and-set on the text read (so is the forget's own, ``forget_redact.redact_transcripts``): neither ever writes stale text
     back over the other's redaction. Only the OWNER's own row (its per-turn ``user_id``) and the owner's own session title are
     touched. A failure is logged by class and never un-saves the row (tonight's sweep still covers it)."""
@@ -1458,10 +1473,9 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str, 
         if not wanted:
             return
         from db_pool import get_db_ctx
-        from user_filters import is_unidentified as _unidentified_owner
-        spans = title_spans = 0
+        spans = title_spans = pending = 0
         async with get_db_ctx() as db:
-            for _ in range(3):
+            for _ in range(4):
                 rows = await db.execute_fetchall("SELECT content, metadata FROM chat_messages WHERE id = ? AND session_id = ?", (row_id, session_id))
                 if not rows:
                     break
@@ -1474,28 +1488,24 @@ async def _redact_if_forgotten(row_id: str, owner: str | None, session_id: str, 
                     break
                 found, _near = _mf.spans_in(owner, str(content or ""), wanted, near=False)
                 if not found:
+                    spans = pending          # the read-back is clean: the last write landed (counted only then)
                     break
-                new, n = _fm.redact(str(content), found)
+                new, pending = _fm.redact(str(content), found)
                 await db.execute("UPDATE chat_messages SET content = ? WHERE id = ? AND content = ?", (new, row_id, content))
                 await db.commit()
-                spans = spans or n
-            for _ in range(3):
-                rows = await db.execute_fetchall("SELECT title, user_id FROM chat_sessions WHERE id = ?", (session_id,))
+            pending = 0
+            for _ in range(4):
+                rows = await db.execute_fetchall("SELECT title FROM chat_sessions WHERE id = ? AND user_id = ?", (session_id, owner))
                 if not rows:
-                    break
-                title, sess_owner = str(rows[0][0] or ""), rows[0][1]
-                # the owner's own session; or a guest-owned (kiosk) session whose title was made from these very words - the
-                # forget's scan only reaches titles by session owner, so nothing else would ever redact that one. Never another
-                # MEMBER's session, whatever its title says.
-                if sess_owner != owner and not (_unidentified_owner(sess_owner) and title == derive_session_title(said)):
-                    break
+                    break                 # only the owner's own session: a guest-owned title cannot be traced to whose words made it
+                title = str(rows[0][0] or "")
                 found, _near = _mf.spans_in(owner, title, wanted, near=False)
                 if not found:
+                    title_spans = pending
                     break
-                new, n = _fm.redact(title, found)
+                new, pending = _fm.redact(title, found)
                 await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND title = ?", (new, session_id, title))
                 await db.commit()
-                title_spans = title_spans or n
         if spans or title_spans:
             logger.info("FORGET_REDACT user=%s rows=%d spans=%d (saved after a forget)", owner, int(bool(spans)) + int(bool(title_spans)),
                         spans + title_spans)

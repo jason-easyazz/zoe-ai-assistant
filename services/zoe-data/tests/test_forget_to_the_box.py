@@ -303,9 +303,15 @@ async def _no_touch(*_a, **_k):        # the session-recency touch is Postgres S
 
 @pytest.fixture
 def saver(monkeypatch):
+    """``_save_chat_message`` then its background forgotten-name check, settled (the caller itself never waits for it)."""
     import routers.chat as rc
     monkeypatch.setattr(rc, "_touch_chat_session", _no_touch)
-    return rc._save_chat_message
+
+    async def save(*a, **k):
+        ok = await rc._save_chat_message(*a, **k)
+        await rc.settle_after_save_checks()
+        return ok
+    return save
 
 
 @pytest.mark.asyncio
@@ -326,25 +332,6 @@ async def test_w2_a_turn_saved_after_the_forgets_scan_is_redacted_at_once(ledger
     assert got["m10"][3] == "my own friend Marisol called"                               # another member's own Marisol
     assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("FORGET_REDACT")] == [
         "FORGET_REDACT user=demo_bar_00000001 rows=1 spans=1 (saved after a forget)"]
-
-
-@pytest.mark.asyncio
-async def test_w2_nothing_forgotten_costs_no_extra_database_round_trip(ledger_env, chat_db, saver, monkeypatch):
-    """Review of #2937: typed chat awaits this save, so an owner with nothing forgotten pays one cached set lookup and NO second
-    connection or query; the check also runs with the insert's connection already given back."""
-    import db_pool
-    real, opened = db_pool.get_db_ctx, []
-
-    def counting():
-        opened.append(1)
-        return real()
-    monkeypatch.setattr(db_pool, "get_db_ctx", counting)
-    assert await saver("s1", "user", "Marisol rang", user_id=USER, message_id="m8")
-    assert opened == [1]                                          # the insert's own, and nothing else
-    await mf.add(USER, NAME, actor=USER)
-    opened.clear()
-    assert await saver("s1", "user", "Marisol again", user_id=USER, message_id="m9")
-    assert opened == [1, 1] and (await _chat(chat_db))["m9"][3] == "[forgotten] again"     # the insert's, then the check's (sequential)
 
 
 @pytest.mark.asyncio
@@ -407,21 +394,52 @@ async def test_w2_the_session_title_the_save_set_is_redacted_too(ledger_env, cha
 
 
 @pytest.mark.asyncio
-async def test_w2_a_guest_sessions_title_made_from_these_words_is_redacted_but_no_other(ledger_env, chat_db, saver):
-    """Review of #2937 (round 4): a member's turn in a guest-owned kiosk session can title that session from its words; the forget's
-    scan reaches titles by session owner only, so the save's check redacts it - only when the title is the one made from these
-    words."""
-    from chat_session_title import derive_session_title
+async def test_w2_a_guest_sessions_title_is_never_touched_by_a_members_save(ledger_env, chat_db, saver):
+    """Review of #2937 (round 5): a guest-owned (kiosk) title cannot be traced to whose words made it, so a member's save never
+    redacts it by their ledger (main never redacts guest titles either: not a regression)."""
     await mf.add(USER, NAME, actor=USER)
-    said = "lunch with Marisol tomorrow"
-    await chat_db.execute("INSERT INTO chat_sessions (id, user_id, title) VALUES ('k1', 'guest', ?), ('k2', 'guest', 'Marisol visit')",
-                          (derive_session_title(said),))
+    await chat_db.execute("INSERT INTO chat_sessions (id, user_id, title) VALUES ('k1', 'guest', 'Lunch with Marisol tomorrow')")
     await chat_db.commit()
-    assert await saver("k1", "user", said, user_id=USER, message_id="m8")
-    assert await saver("k2", "user", said, user_id=USER, message_id="m9")
+    assert await saver("k1", "user", "lunch with Marisol tomorrow", user_id=USER, message_id="m8")
     titles = {r[0]: r[1] for r in await (await chat_db.execute("SELECT id, title FROM chat_sessions")).fetchall()}
-    assert "Marisol" not in titles["k1"] and "[forgotten]" in titles["k1"]
-    assert titles["k2"] == "Marisol visit"                                # not made from these words: left to its owner's forget
+    assert titles["k1"] == "Lunch with Marisol tomorrow" and (await _chat(chat_db))["m8"][3] == "lunch with [forgotten] tomorrow"
+
+
+@pytest.mark.asyncio
+async def test_w2_a_scan_that_loses_every_race_is_not_a_confirmed_forget(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (round 5): if every compare-and-set loses (the row keeps changing under it), the name is still there, so the
+    scan RAISES and the forget is not reported done (``memory_forget_entity`` says it couldn't finish)."""
+    real = chat_db.execute
+    n = [0]
+
+    async def churn(sql, *a, **k):
+        if sql.startswith("UPDATE chat_messages SET content = ?, metadata = ?"):
+            n[0] += 1                                               # someone else rewrites the row before every write
+            await real(f"UPDATE chat_messages SET content = 'okay so Marisol rang {n[0]}' WHERE id = 'm1'")
+        return await real(sql, *a, **k)
+    monkeypatch.setattr(chat_db, "execute", churn)
+    with pytest.raises(RuntimeError, match="lost every race"):
+        await forget_redact.redact_transcripts(USER, NAME, db=chat_db)
+
+
+@pytest.mark.asyncio
+async def test_w2_the_check_runs_after_the_save_returns(ledger_env, chat_db, monkeypatch):
+    """Review of #2937 (round 5): typed chat awaits the save; the forgotten-name check is a background task, never on its path."""
+    import routers.chat as rc
+    monkeypatch.setattr(rc, "_touch_chat_session", _no_touch)
+    await mf.add(USER, NAME, actor=USER)
+    gate = asyncio.Event()
+    real = mf.active_hashes
+
+    async def slow(*a, **k):
+        await gate.wait()                                          # a cold cache: the ledger read takes a while
+        return await real(*a, **k)
+    monkeypatch.setattr(mf, "active_hashes", slow)
+    assert await asyncio.wait_for(rc._save_chat_message("s1", "user", "Marisol rang", user_id=USER, message_id="m8"), 2)
+    assert (await _chat(chat_db))["m8"][3] == "Marisol rang"        # saved and returned; the check is still waiting
+    gate.set()
+    await rc.settle_after_save_checks()
+    assert (await _chat(chat_db))["m8"][3] == "[forgotten] rang"
 
 
 @pytest.mark.asyncio

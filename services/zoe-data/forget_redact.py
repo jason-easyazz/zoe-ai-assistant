@@ -97,8 +97,8 @@ async def redact_transcripts(user_id: str, name: str, *, db=None) -> "tuple[int,
     while True:
         page = await _candidates(db, user_id, needle, after)
         for rid, content, meta in page:
-            changed = 0
-            for _try in range(3):
+            applied = 0
+            for _try in range(4):
                 c2, n1 = rx.subn(MARKER, str(content or ""))
                 m2, n2 = rx.subn(MARKER, str(meta)) if meta else (meta, 0)
                 if not (n1 or n2):
@@ -107,32 +107,41 @@ async def redact_transcripts(user_id: str, name: str, *, db=None) -> "tuple[int,
                 # rewritten the row since this page was read, and writing the stale text back would un-redact what it took out
                 await db.execute("UPDATE chat_messages SET content = ?, metadata = ? WHERE id = ? AND COALESCE(content, '') = ? "
                                  "AND COALESCE(metadata, '') = ?", (c2, m2, rid, str(content or ""), str(meta or "")))
-                changed = changed or (n1 + n2)
                 now = [tuple(r) for r in await (await db.execute("SELECT content, metadata FROM chat_messages WHERE id = ?", (rid,))).fetchall()]
                 if not now:
+                    content = meta = None
                     break
                 content, meta = now[0]
-            if changed:
+                if (str(content or ""), str(meta or "")) == (c2, str(m2 or "")):
+                    applied += n1 + n2                     # counted only once the read-back shows this write landed
+            if rx.search(str(content or "")) or (meta and rx.search(str(meta))):
+                # every write lost a race: the name is still there, so this forget is NOT confirmed (the caller says so)
+                raise RuntimeError("transcript redaction lost every race")
+            if applied:
                 rows += 1
-                spans += changed
+                spans += applied
         if len(page) < _PAGE:
             break
         after = str(page[-1][0])
     for sid, title in await _titles(db, user_id, needle):
-        changed = 0
-        for _try in range(3):
+        applied = 0
+        for _try in range(4):
             t2, n = rx.subn(MARKER, str(title or ""))
             if not n:
                 break
             await db.execute("UPDATE chat_sessions SET title = ? WHERE id = ? AND COALESCE(title, '') = ?", (t2, sid, str(title or "")))   # compare-and-set, as above
-            changed = changed or n
             now = [tuple(r) for r in await (await db.execute("SELECT title FROM chat_sessions WHERE id = ?", (sid,))).fetchall()]
             if not now:
+                title = None
                 break
             title = now[0][0]
-        if changed:
+            if str(title or "") == t2:
+                applied += n
+        if rx.search(str(title or "")):
+            raise RuntimeError("title redaction lost every race")
+        if applied:
             rows += 1
-            spans += changed
+            spans += applied
     commit = getattr(db, "commit", None)
     if callable(commit):
         await commit()
