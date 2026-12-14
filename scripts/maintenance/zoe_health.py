@@ -40,7 +40,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -344,8 +343,23 @@ def words(c: Check) -> dict:
         w = dict(CHECK_WORDS.get(c.name, _FALLBACK))
         if c.name == "failed units" and "backup" in c.code:
             w.update(BACKUP_WORDS)
-    w["code"] = f"{w['tech']}: {c.code or 'failing'}"
+    code = _short_list(c.code) if c.name in LIST_CHECKS else c.code
+    w["code"] = f"{w['tech']}: {code or 'failing'}"
     return w
+
+
+# The checks whose code is a list of names (", "-joined). A long list is shortened to the first LIST_NAMES_SHOWN names and
+# a count, so one alert always fits in ONE message (8 names of up to ~45 characters is ~400 characters, under half of
+# MSG_LIMIT beside the sentences). A list that never fits would otherwise be re-sent, piece by piece, every run.
+LIST_CHECKS = ("containers", "failed units")
+LIST_NAMES_SHOWN = 8
+
+
+def _short_list(code: str) -> str:
+    names = [n for n in (code or "").split(", ") if n]
+    if len(names) <= LIST_NAMES_SHOWN:
+        return code
+    return f"{', '.join(names[:LIST_NAMES_SHOWN])} and {len(names) - LIST_NAMES_SHOWN} more ({len(names)} in all)"
 
 
 def say_duration(seconds: float) -> str:
@@ -418,8 +432,18 @@ MSG_LIMIT = 1000        # the delivery helper truncates anything longer (zoe_cra
 MAX_MESSAGES = 4        # per run; anything past this is summarised in the last one and stays NOT alerted until the next run
 
 
+SHORTENED = " (shortened)"
+
+
+def _fit(text: str) -> str:
+    """The last guard: an item always fits ONE message, so it can always be delivered whole and told (never left pending
+    forever, never cut by the delivery helper). Long lists are already shortened (``_short_list``); anything still too
+    long is cut here, visibly."""
+    return text if len(text) <= MSG_LIMIT else text[:MSG_LIMIT - len(SHORTENED)].rstrip() + SHORTENED
+
+
 def _item(text: str, kind: str, names: list, nouns: list) -> dict:
-    return {"text": text, "kind": kind, "names": list(names), "nouns": list(nouns)}
+    return {"text": _fit(text), "kind": kind, "names": list(names), "nouns": list(nouns)}
 
 
 def _chunks(entries: list, render: Callable[[list], str], limit: int) -> list[list]:
@@ -607,37 +631,12 @@ def send(lines: list[str]) -> bool:
     return _deliver_one("\n\n".join(lines)) in ("delivered", "uncertain")
 
 
-def split_text(text: str, limit: int = MSG_LIMIT) -> list[str]:
-    """``text`` as consecutive pieces of at most ``limit`` characters, cut at a line end, else after a sentence, else
-    (a single unbroken run longer than the limit) hard. Nothing but the whitespace at a cut is dropped."""
-    if len(text) <= limit:
-        return [text]
-    tokens = [t for t in re.split(r"(?<=\n)|(?<=\. )", text) if t]
-    parts: list[str] = []
-    cur = ""
-    for tok in tokens:
-        while len(tok) > limit:                       # never cut silently: a too-long run becomes its own hard-cut pieces
-            if cur:
-                parts.append(cur)
-                cur = ""
-            parts.append(tok[:limit])
-            tok = tok[limit:]
-        if len((cur + tok).strip()) > limit:
-            parts.append(cur)
-            cur = ""
-        cur += tok
-    parts.append(cur)
-    return [p.strip() for p in parts if p.strip()]
-
-
 def pack(items: list[dict], limit: int = MSG_LIMIT, cap: int = MAX_MESSAGES) -> tuple[list[tuple[str, list]], list]:
-    """(messages, overflow). Messages are paragraph-joined items each within ``limit``; at most ``cap`` of them. An item
-    longer than ``limit`` is first split (``split_text``) into PART items that all carry its checks, so the delivery
-    helper never truncates it and its checks are told only if every part was delivered (an undelivered part puts them
-    back). Items past the cap are the overflow: the last message ends with one line naming them in plain words."""
-    parts = [{**it, "text": t} for it in items for t in split_text(it["text"], limit)]
+    """(messages, overflow). Messages are paragraph-joined items each within ``limit`` (every item fits one message:
+    ``_fit``); at most ``cap`` of them. Items past the cap are the overflow: the last message ends with one line naming
+    them in plain words, and they go first next run (what was delivered is told and not planned again)."""
     msgs: list[list] = []
-    for it in parts:
+    for it in items:
         if msgs and len("\n\n".join(i["text"] for i in msgs[-1] + [it])) <= limit:
             msgs[-1].append(it)
         else:

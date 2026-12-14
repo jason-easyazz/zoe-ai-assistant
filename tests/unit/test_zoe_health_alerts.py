@@ -653,29 +653,41 @@ def test_the_digest_matches_the_outbox_and_the_real_outbox_proves_delivery(tmp_p
         assert not held and all(bool(st2[n]["alerted"]) is told for n in q["after"]), ending
 
 
-def test_a_message_longer_than_the_limit_is_split_never_truncated_and_told_only_whole():
-    """Review PRRT_kwDOPZpkks632bnf: deliver() cuts any text at MAX_TEXT, so one over-long message used to arrive cut
-    short while its checks were marked told."""
-    many = C("containers", False, "x", code=", ".join(f"helper-{i}" for i in range(150)))
-    _, st = health.plan([many], {}, now=NOW)
-    items, new = health.plan([many], st, now=NOW + 300)
-    assert len(items) == 1 and len(items[0]["text"]) > health.MSG_LIMIT
-    sent: list[str] = []
-    state, got, ok = health.send_run(items, st, new, deliver=lambda t: sent.append(t) or "delivered")
-    assert ok and len(sent) >= 2 and all(len(m) <= health.MSG_LIMIT for m in sent)
-    assert re.sub(r"\s", "", "".join(sent)) == re.sub(r"\s", "", items[0]["text"]), "every word arrives"
-    assert state["containers"]["alerted"]
-    # the first part delivered, the second not: the check is NOT told, and the next run says all of it again
-    outcomes = iter(["delivered", "failed"])
-    state, got, ok = health.send_run(items, st, new, deliver=lambda t: next(outcomes),
-                                     outbox=lambda: {"pending_codes": [], "delivered": {}})
-    assert not ok and not state["containers"]["alerted"]
-    nxt, _ = health.plan([many], state, now=NOW + 600)
-    assert [n for it in nxt for n in it["names"]] == ["containers"]
-    # split_text keeps every character but the whitespace at a cut, and an unbroken run is hard-cut, not dropped
-    for text in ("word " * 700, "a" * 2500, "One. " * 300 + "\n" + "b" * 1200):
-        parts = health.split_text(text, 1000)
-        assert all(len(p) <= 1000 for p in parts) and re.sub(r"\s", "", "".join(parts)) == re.sub(r"\s", "", text)
+def _long_list_check(name, n):
+    unit = "zoe-job-{}.service" if name == "failed units" else "zoe-helper-{}"
+    return C(name, False, "x", code=", ".join(unit.format(i) for i in range(n)))
+
+
+@pytest.mark.parametrize("name", ["containers", "failed units"])
+def test_a_list_too_long_for_four_messages_is_shortened_told_once_and_never_resent(name):
+    """Round-4 blocker (and review PRRT_kwDOPZpkks632bnf): an item bigger than the four-message cap could never finish -
+    every run re-sent its first pieces and the check stayed pending forever. A long list now shows the first
+    LIST_NAMES_SHOWN names and a count, so the alert is ONE message, delivered whole and told."""
+    check = _long_list_check(name, 400)
+    assert len(check.code) > health.MSG_LIMIT * health.MAX_MESSAGES
+    box = FakeOutbox()
+    st, *_ = _cycle([check], {}, NOW, [], box)
+    st, sent, tried, _h = _cycle([check], st, NOW + 300, ["delivered"] * 8, box)
+    shown = health.LIST_NAMES_SHOWN
+    assert len(sent) == 1 and len(sent[0]) <= health.MSG_LIMIT, [len(m) for m in sent]
+    assert f"and {400 - shown} more (400 in all)" in sent[0] and health.SHORTENED not in sent[0]
+    assert st[name]["alerted"]
+    st, sent, tried, _h = _cycle([check], st, NOW + 600, ["delivered"] * 8, box)
+    assert tried == [], "a second run sends nothing"
+
+
+def test_an_item_still_too_long_after_shortening_is_cut_visibly_and_told(monkeypatch):
+    """The guard: if an item somehow still exceeds one message, it is cut to fit with a plain "(shortened)" marker and
+    told - never left pending forever."""
+    monkeypatch.setattr(health, "LIST_NAMES_SHOWN", 10 ** 6, raising=False)    # shortening does not help here
+    check = _long_list_check("containers", 400)
+    box = FakeOutbox()
+    st, *_ = _cycle([check], {}, NOW, [], box)
+    st, sent, _t, _h = _cycle([check], st, NOW + 300, ["delivered"] * 8, box)
+    assert len(sent) == 1 and len(sent[0]) == health.MSG_LIMIT and sent[0].endswith("(shortened)")
+    assert sent[0].startswith("One of my background helpers is unwell.") and st["containers"]["alerted"]
+    _st, sent, tried, _h = _cycle([check], st, NOW + 600, ["delivered"] * 8, box)
+    assert tried == []
 
 
 def test_several_dropping_out_summaries_at_once_fit_the_limit():
@@ -802,7 +814,8 @@ def test_no_check_is_marked_told_unless_its_whole_text_was_delivered(seed):
     import random
     rnd = random.Random(seed)
     checks = [("kokoro-tts :10201", "no-answer"), ("postgres", "not-ready"), ("memory", "300 MB free"),
-              ("containers", ", ".join(f"helper-{i}" for i in range(140)))]
+              ("containers", ", ".join(f"helper-{i}" for i in range(140))),
+              ("failed units", ", ".join(f"zoe-job-{i}.service" for i in range(400)))]   # far past 4 messages
     down = {n: False for n, _c in checks}
     box = FakeOutbox()
     st: dict = {}
@@ -855,6 +868,10 @@ def test_no_check_is_marked_told_unless_its_whole_text_was_delivered(seed):
         assert all(len(m) <= health.MSG_LIMIT for m in box.received)
         assert box.overwrites == 0, (seed, step)
     assert box.entry is None
+    # nothing repeats forever: long before the end of the healthy tail every piece of news has gone out once (a "stayed
+    # steady" line may still come, 6 h after a last recovery)
+    late = [t for t, _ct, rt in box.received_at if rt >= NOW + 300 * 415 and "stayed steady" not in t]
+    assert late == [], (seed, late)
     for n, code in checks:
         w = health.words(C(n, False, "x", code=code))
         flap_said = f"{_cap(w['noun'])} keeps dropping out"

@@ -19,8 +19,10 @@ more human, not like reading a log".
   never a port, an exception class, `DOWN:` or a path under home.
 - Usually ONE message per run (several new problems become one list); if a run's news would not fit the delivery
   limit (1000 characters) it is split into complete messages, at most 4, and past that the last one ends "And N more to
-  tell you next time: <plain names>" and those stay pending. One item longer than the limit is split at line or
-  sentence ends (`split_text`), never truncated by the delivery helper.
+  tell you next time: <plain names>" and those stay pending. Every item fits ONE message, so it is always delivered
+  whole and told: a long list (`containers`, `failed units`) shows the first 8 names and a count ("... and 392 more
+  (400 in all)"), and anything still too long is cut visibly with "(shortened)" (`_fit`). An item that never fit
+  used to be re-sent piece by piece every run.
 - **The invariant:** no check is marked told unless every piece of text carrying its news was handed over whole (a
   message of at most 1000 characters that `deliver()` reported delivered/uncertain, or that the outbox later recorded as
   delivered). A message the outbox QUEUES (or a failed send it still holds) is not delivered: sending stops, and while
