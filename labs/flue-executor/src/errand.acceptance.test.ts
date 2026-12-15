@@ -88,6 +88,7 @@ async function runOnExecutor(
   const lane = createErrandLane({
     worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, now: FIXED_NOW,
     observe: (_id, event) => seen.push(event),
+    liveTicket: (id) => (id === ticket.id ? ticket : undefined),
   });
   lane.register();
   const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
@@ -890,4 +891,37 @@ test('a no after a yes withdraws it: the hash is cleared and a row that still ca
   // Control: yes -> start runs.
   const ran = await runOnExecutor(ticketFor().ticket, new ScriptedWorker(researcher()), new FakeWeb());
   assert.equal(ran.pool.row(ran.taskId).status, 'completed');
+});
+
+test('a no said AFTER the errand is queued and BEFORE its worker starts means it never begins; once started it cannot be cancelled', async () => {
+  // Controls run (each in a temp copy, see ERRANDS.md): (a) the lane reading the row's snapshot instead of the live ticket
+  // -> the withdrawn run started and the first block failed; (b) decide() refusing a no on a queued errand -> the first
+  // assertion failed; (c) the workerStarted flag never set -> the last block failed.
+  const made = ticketFor();
+  assert.equal(made.ticket.state, 'awaiting_approval');
+  const worker = new ScriptedWorker(researcher());
+  const web = new FakeWeb();
+  let verdict: ReturnType<typeof decide> | undefined;
+  const ran = await runOnExecutor(made.ticket, worker, web, () => {
+    assert.equal(made.ticket.state, 'running', 'queued: the caller\'s ticket reads running, the worker has not begun');
+    verdict = decide(made.ticket, HOUSEHOLD, made.requester, 'no', made.hash);
+  });
+  assert.deepEqual(verdict, { ok: true, state: 'cancelled' });
+  assert.equal(made.ticket.state, 'cancelled');
+  assert.equal(ran.pool.row(ran.taskId).status, 'failed');
+  assert.match(ran.pool.row(ran.taskId).failure_reason ?? '', /"cancelled", not waiting on an adult's yes/);
+  assert.equal(worker.runs, 0, 'the worker never began');
+  assert.deepEqual(web.seen, [], 'nothing reached the web');
+  assert.equal(ran.card, null, 'and no card was written');
+
+  // Control: no "no" -> it runs; and a "no" after it began is refused.
+  const ok = ticketFor();
+  const okWorker = new ScriptedWorker(researcher());
+  const okRan = await runOnExecutor(ok.ticket, okWorker, new FakeWeb());
+  assert.equal(okRan.pool.row(okRan.taskId).status, 'completed');
+  assert.equal(okWorker.runs, 1);
+  assert.equal(ok.ticket.workerStarted, true);
+  const late = decide(ok.ticket, HOUSEHOLD, ok.requester, 'no', ok.hash);
+  assert.equal(late.ok, false);
+  assert.equal(ok.ticket.state, 'running');
 });

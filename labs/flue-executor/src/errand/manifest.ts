@@ -216,8 +216,12 @@ export function decide(
   answer: 'yes' | 'no' | 'change',
   shownHash: string,
 ): Decision {
-  if (ticket.state !== 'awaiting_approval') {
-    return { ok: false, reason: 'This errand is not waiting for an answer.' };
+  // A "no" also works on an approved errand that is queued but whose worker has not begun; nothing else does.
+  const queuedNotStarted = ticket.state === 'running' && !ticket.workerStarted;
+  if (ticket.state !== 'awaiting_approval' && !(answer === 'no' && queuedNotStarted)) {
+    return { ok: false, reason: ticket.state === 'running' && answer === 'no'
+      ? 'This errand has already started, so it can no longer be cancelled here.'
+      : 'This errand is not waiting for an answer.' };
   }
   if (!isResolvedRequester(by) || !ERRAND_PERMISSIONS[by.role].approve_disclosure) {
     return { ok: false, reason: 'Only an adult of the house can approve what leaves the box.' };

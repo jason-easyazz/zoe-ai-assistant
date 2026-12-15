@@ -163,6 +163,8 @@ export interface ErrandTicket {
    * is not landed, and is a prerequisite for anything beyond read-only. */
   approvals: readonly string[];
   attempt: number;
+  /** True once the lane has begun this errand's worker. Until then a queued errand can still be cancelled. */
+  workerStarted: boolean;
 }
 
 export function transition(ticket: ErrandTicket, to: ErrandState, reason: string): void {
@@ -229,6 +231,7 @@ export function createErrand(
       resultPointer: null,
       approvals: [],
       attempt: 0,
+      workerStarted: false,
     },
   };
 }

@@ -127,6 +127,9 @@ export interface ErrandLaneDeps {
   household: Household;
   scratchRoot?: string;
   now?: () => Date;
+  /** The live ticket for an errand id, as the ticket's owner holds it right now. The row carries only a snapshot taken at
+   * enqueue, so a "no" said after that is seen here, not there. */
+  liveTicket?: (errandId: string) => ErrandTicket | undefined;
   /** Tests only: sees each outbound event's full text as it happens. The journal on disk never holds the text. */
   observe?: (taskId: string, event: OutboundEvent) => void;
 }
@@ -172,11 +175,16 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
           'nothing was sent and a new yes is needed');
         return;
       }
-      if (ticket.state !== 'awaiting_approval' && ticket.state !== 'running') {
-        // An approval hash alone is not a go: a yes that was later withdrawn must not start.
-        await refuse(`the errand is "${ticket.state}", not waiting on an adult's yes; nothing was sent`);
-        return;
+      // An approval hash alone is not a go: a yes that was later withdrawn must not start. The LIVE ticket decides, not
+      // the snapshot on the row; the snapshot is checked too, for a row that was forced onto the queue.
+      const live = deps.liveTicket?.(ticket.id) ?? ticket;
+      for (const seen of [ticket, live]) {
+        if (seen.state !== 'awaiting_approval' && seen.state !== 'running') {
+          await refuse(`the errand is "${seen.state}", not waiting on an adult's yes; nothing was sent`);
+          return;
+        }
       }
+      live.workerStarted = true;   // no await since the check above: after this a "no" can no longer cancel it
       const scratch = mkdtempSync(join(deps.scratchRoot ?? tmpdir(), 'zoe-errand-'));
       if (insideCheckout(scratch)) {
         await refuse(`scratch directory ${scratch} sits inside a git checkout; an errand worker never sees the repo`);
