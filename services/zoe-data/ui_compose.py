@@ -161,10 +161,11 @@ async def compose_card(user_message: str, answer_text: str, *, user_id: str = ""
         tree = validate_component_tree(parsed)
     except (httpx.HTTPError, KeyError, IndexError, ValueError, CardContractError) as exc:
         # ValueError covers json.JSONDecodeError; composition is best-effort by design.
-        logger.info("compose_card skipped (non-fatal): %s: %s", type(exc).__name__, str(exc)[:160])
+        # Class only: a validator or JSON error can quote the model's output, which carries the household's words.
+        logger.info("compose_card skipped (non-fatal): %s", type(exc).__name__)
         return None
     except Exception as exc:  # noqa: BLE001 — absolutely never break the turn
-        logger.warning("compose_card unexpected failure (non-fatal): %s", exc)
+        logger.warning("compose_card unexpected failure (non-fatal): %s", type(exc).__name__)
         return None
     if layout_family:  # only set when user_id present and layout memory enabled
         try:

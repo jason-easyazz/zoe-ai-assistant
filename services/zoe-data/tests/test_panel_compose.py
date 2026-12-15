@@ -390,6 +390,22 @@ _STEP_SENTENCES = ["Sure.", "First, crease the sheet in half.", "Then fold both 
 _MAIN_FRAMES = ["voice:transcript", "voice:thinking", "voice:responding", "voice:responding", "voice:responding", "voice:responding",
                 "voice:responding", "ui_action", "voice:done"]
 
+_CH = "panel_panel-stream"
+# The same turn's full frames (channel, event, payload; the payloads carry no timestamps), as the flag-off code sends them.
+_MAIN_FULL_FRAMES = [
+    (_CH, "voice:transcript", {"panel_id": "panel-stream", "text": "how do i fold a paper womble"}),
+    (_CH, "voice:thinking", {"panel_id": "panel-stream"}),
+    (_CH, "voice:responding", {"panel_id": "panel-stream", "text": "Let me check.", "processing_ack": True}),
+    (_CH, "voice:responding", {"panel_id": "panel-stream", "text": "Sure."}),
+    (_CH, "voice:responding", {"panel_id": "panel-stream", "text": "First, crease the sheet in half."}),
+    (_CH, "voice:responding", {"panel_id": "panel-stream", "text": "Then fold both corners to the middle."}),
+    (_CH, "voice:responding", {"panel_id": "panel-stream", "text": "Finally, tuck the tail under."}),
+    (_CH, "ui_action", {"action": {"id": "voice_card_panel-stream", "action_type": "show_card", "payload": {
+        "type": "answer", "data": {"text": "Sure. First, crease the sheet in half. Then fold both corners to the middle. "
+                                           "Finally, tuck the tail under."}, "panel_id": "panel-stream"}}}),
+    (_CH, "voice:done", {"panel_id": "panel-stream"}),
+]
+
 
 async def _streamed_turn(monkeypatch):
     async def agent(*_a, **_k):
@@ -414,6 +430,7 @@ async def test_flag_off_sends_exactly_todays_frames(monkeypatch):
     monkeypatch.setattr(pc, "_compose", boom)
     bc, sent, done = await _streamed_turn(monkeypatch)
     assert bc.names() == _MAIN_FRAMES
+    assert bc.events == _MAIN_FULL_FRAMES, "channel, event AND payload of every frame, not just the event names"
     assert not sent.frames and not pc._latest and not pc._tasks and not pc.STATS
     assert done["reply"] == " ".join(_STEP_SENTENCES)
 
@@ -423,6 +440,7 @@ async def test_flag_on_adds_one_late_card_and_changes_nothing_else(monkeypatch):
     monkeypatch.setenv(pc.ENV, "local")
     bc, sent, done = await _streamed_turn(monkeypatch)
     assert bc.names() == _MAIN_FRAMES, "the turn's own frames are untouched; the card is a separate, later frame"
+    assert bc.events == _MAIN_FULL_FRAMES, "and so are their channels and payloads, byte for byte"
     assert done["reply"] == " ".join(_STEP_SENTENCES), "what is spoken does not change"
     (panel, event, data), = sent.frames
     assert (panel, event, data["engine"]) == (PANEL, "panel_card", "local")
@@ -494,3 +512,38 @@ async def test_the_decline_root_is_opt_in(monkeypatch):
         assert _Client.urls[-1] == COMPOSER + "/v1/chat/completions"
     await ui_compose.compose_card("q", "a")
     assert _Client.urls[-1] == ui_compose._GEMMA_URL + "/chat/completions"
+
+
+# ── every spelling of "this machine" on the brain's port is the brain ────────
+
+def test_any_local_spelling_of_the_brain_is_refused(monkeypatch):
+    """The exclusion compares what an address IS, not how it is written: loopback names, shorthand and mapped forms,
+    this machine's hostname and an address the machine owns all fold to the brain's host. Nothing is resolved.
+
+    Negative control run: ``_server_key`` folding only the old loopback names -> the owned-address, hostname, shorthand
+    and mapped rows go red.
+    """
+    own = "192.0.2.7"   # documentation range, stands in for the machine's LAN address
+    monkeypatch.setattr(pc, "_owns_address", lambda ip: str(ip) == own)
+    monkeypatch.setattr(pc.socket, "gethostname", lambda: "womble-box")
+    monkeypatch.setattr(pc.socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no lookups")))
+    monkeypatch.delenv("GEMMA_SERVER_URL", raising=False)
+    for url in ("http://localhost:11434", "http://127.0.0.1:11434", "http://[::1]:11434", "http://127.1:11434",
+                "http://[::ffff:127.0.0.1]:11434", "http://localhost.:11434", "http://%s:11434/v1" % own,
+                "http://womble-box:11434", "http://womble-box.lan:11434", "http://anything.localhost:11436"):
+        _model(monkeypatch, url)
+        assert pc.endpoint() == ("", "voice_brain"), url
+    # a name we cannot classify without a lookup is refused on the brain's port, never allowed
+    _model(monkeypatch, "http://alias.example.test:11434")
+    assert pc.endpoint() == ("", "voice_brain")
+    # the brain configured by an owned LAN address is the same server as loopback
+    monkeypatch.setenv("GEMMA_SERVER_URL", "http://%s:8088" % own)
+    for url in ("http://127.0.0.1:8088", "http://womble-box:8088"):
+        _model(monkeypatch, url)
+        assert pc.endpoint() == ("", "voice_brain"), url
+    monkeypatch.delenv("GEMMA_SERVER_URL")
+    # controls: a different port, or a genuinely different host, is allowed
+    for url in (COMPOSER, "http://%s:18934" % own, "http://192.0.2.9:11434", "http://192.0.2.9:18934",
+                "http://alias.example.test:18934", "http://womble-box:18934"):
+        _model(monkeypatch, url)
+        assert pc.endpoint() == (url, ""), url

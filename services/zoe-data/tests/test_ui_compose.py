@@ -152,3 +152,43 @@ async def test_maybe_compose_event_respects_stream_budget(monkeypatch):
     t0 = time.monotonic()
     ev = await chat_mod.maybe_compose_event("q", "a", user_id="u", emitted_domains=set())
     assert ev is None and (time.monotonic() - t0) < 0.6  # bounded, not 1.0s
+
+
+@pytest.mark.asyncio
+async def test_a_validation_error_never_puts_the_models_words_in_the_log(monkeypatch, caplog):
+    """The validator quotes what it rejected, and that is the household's words coming back from the model: the log
+    gets the error class only. Negative control run: logging ``str(exc)`` again -> the marker assertion goes red."""
+    import logging
+
+    marker = "ZZ_WOMBLE_SECRET_WORDS"
+    content = json.dumps({"component": marker, "children": []})
+    with pytest.raises(Exception) as raised:
+        ui_compose.validate_component_tree(json.loads(content))
+    assert marker in str(raised.value), "precondition: the validator's own message does carry the words"
+
+    class _R:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": content}}]}
+
+    class _C:
+        def __init__(self, *_a, **_k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def post(self, *_a, **_k):
+            return _R()
+
+    monkeypatch.setattr(ui_compose.httpx, "AsyncClient", _C)
+    with caplog.at_level(logging.DEBUG, logger=ui_compose.logger.name):
+        assert await compose_card("q", "a") is None
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert marker not in text
+    assert type(raised.value).__name__ in text, "control: the class name is what is logged"

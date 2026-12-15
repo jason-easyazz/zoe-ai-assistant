@@ -35,7 +35,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import ipaddress
 import re
+import socket
 from typing import Any, Optional
 
 from card_contract import CardContractError
@@ -88,8 +90,46 @@ _VOICE_SERVER_DEFAULTS = ("http://127.0.0.1:11434", "http://127.0.0.1:11436")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "ip6-localhost", "ip6-loopback"})
 
 
+def _owns_address(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    """True when ``ip`` is one of this machine's own addresses. A datagram bind only succeeds for a local address and
+    sends nothing, so this is a syscall, not a lookup: it never blocks on the network."""
+    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+
+
+def _literal_ip(host: str) -> "ipaddress.IPv4Address | ipaddress.IPv6Address | None":
+    """The address a host string spells (including ``127.1``, ``0x7f.1``, a decimal form and ``::ffff:a.b.c.d``), or
+    ``None`` when it is a name. Purely syntactic: nothing is resolved."""
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        try:
+            ip = ipaddress.IPv4Address(socket.inet_ntoa(socket.inet_aton(host)))
+        except (OSError, ValueError):
+            return None
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_local_host(host: str) -> bool:
+    """Loopback names and addresses, this machine's hostname, or an address it owns."""
+    if host in _LOOPBACK or host.endswith(".localhost"):
+        return True
+    own = socket.gethostname().lower()
+    if own and (host == own or host.startswith(own + ".")):
+        return True
+    ip = _literal_ip(host)
+    return ip is not None and (ip.is_loopback or ip.is_unspecified or _owns_address(ip))
+
+
 def _server_key(url: str) -> Optional[tuple[str, int]]:
-    """``(host, port)`` of a server URL, loopback names folded together; ``None`` when it cannot be read."""
+    """``(host, port)`` of a server URL, every local address folded into ``"loopback"``; ``None`` when unreadable."""
     from urllib.parse import urlsplit
 
     raw = (url or "").strip()
@@ -97,13 +137,13 @@ def _server_key(url: str) -> Optional[tuple[str, int]]:
         return None
     try:
         parts = urlsplit(raw if "://" in raw else "http://" + raw)
-        host = (parts.hostname or "").lower()
+        host = (parts.hostname or "").lower().rstrip(".")
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError:
         return None
     if not host:
         return None
-    if host in _LOOPBACK or host.startswith("127."):
+    if _is_local_host(host):
         host = "loopback"
     return host, port
 
@@ -126,6 +166,11 @@ def endpoint() -> tuple[str, str]:
         return "", "no_endpoint"
     key = _server_key(url)
     if key is None or key in voice_servers():
+        return "", "voice_brain"
+    host, port = key
+    if _literal_ip(host) is None and host != "loopback" and port in {p for _h, p in voice_servers()}:
+        # A name is not resolved here (a lookup would block the loop), so it cannot be told apart from the brain's
+        # own host: on the brain's port it is refused rather than allowed.
         return "", "voice_brain"
     return url, ""
 
