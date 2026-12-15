@@ -522,7 +522,7 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
     """New state + this run's message ITEMS (see ``_compose``). A check alerts on its
     FAILS_TO_ALERT-th consecutive failure and once on recovery after having alerted (never a recovery for something
     not alerted). Checks absent this run (night window) keep their state; ``unknown`` ones are not looked at; ``skipped``
-    ones (a planned window) keep an alerted state, and a drop not yet told starts afresh (count and start time cleared)."""
+    ones (a planned window) keep an alerted or owed state, and a drop not yet told starts afresh (count and start time cleared)."""
     now = time.time() if now is None else now
     new = dict(state)
     downs: list = []
@@ -536,7 +536,9 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
         s.setdefault("alerted", False)
         incidents = [list(i) for i in s.get("incidents", []) if i[1] is None or now - i[1] <= FLAP_WINDOW_S]   # kept until 6 h after the RECOVERY
         if c.skipped:
-            if not s["alerted"]:           # planned downtime is not an outage: a drop never told starts afresh after the window
+            # planned downtime is not an outage: a drop never told starts afresh after the window. NOT an owed one: a real
+            # outage whose alert failed to send keeps its start and incident, so its recovery still says how long it was out
+            if not s["alerted"] and not s.get("owed"):
                 if s.get("since") is not None:
                     gone = [i for i in incidents if i[0] == s["since"] and i[1] is None]
                     incidents = [i for i in incidents if i not in gone]

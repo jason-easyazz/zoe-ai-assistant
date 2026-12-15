@@ -761,6 +761,25 @@ def test_while_a_message_is_held_every_check_is_still_counted_and_told_when_send
             assert st["postgres"]["alerted"]
 
 
+def test_a_planned_window_does_not_wipe_an_outage_whose_alert_never_got_through():
+    """A real outage whose alert failed to send is OWED. A planned window opening after it used to clear its start and
+    incident, so afterwards only a bare "back" went out. Now the owed outage survives the window and its recovery says
+    how long it was out. CONTROL: a drop that was never owed still starts afresh in the window (no message at all)."""
+    k = "kokoro-tts :10201"
+    skipped = C(k, True, "skipped: planned test window", skipped=True)
+    owed = {k: {"fails": 2, "alerted": False, "owed": True, "since": NOW - 600, "incidents": [[NOW - 600, None, False]]}}
+    items, st = health.plan([skipped], owed, now=NOW)
+    assert items == [] and st[k]["owed"] and st[k]["since"] == NOW - 600 and st[k]["incidents"]
+    items, st = health.plan([C(k, True, "ok")], st, now=NOW + 600)
+    said = "\n".join(i["text"] for i in items)
+    assert "It was out for 20 minutes" in said, said
+    plain = {k: {"fails": 1, "alerted": False, "since": NOW - 300, "incidents": [[NOW - 300, None, False]]}}
+    items, st = health.plan([skipped], plain, now=NOW)
+    assert items == [] and st[k]["since"] is None and st[k]["fails"] == 0
+    items, st = health.plan([C(k, True, "ok")], st, now=NOW + 600)
+    assert items == []
+
+
 def test_outages_the_owner_never_heard_about_do_not_start_dropping_out():
     """Round-3 blocker 2: an incident was recorded before its alert was delivered and kept when the alert failed, so two
     lost alerts plus a third outage went straight to "keeps dropping out" suppression. Now an incident counts toward
