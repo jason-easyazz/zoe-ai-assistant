@@ -275,11 +275,18 @@ def test_autoland_does_not_queue_a_voice_pr_with_open_review_threads(rig):
     assert not pending.exists() or pending.read_text() == "", "open threads: not queued"
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))     # a second pass on the same head: no second line
     log = (rig.home / "logs" / "land_queue.log").read_text()
-    assert log.count("#7 voice-path has an unresolved review thread") == 1, log
+    assert log.count("#7 voice-path has 1 unresolved review thread") == 1, log
     st["threads"]["7"] = {"total": 2, "unresolved": []}
     rig.set_state(st)
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
     assert pending.read_text().startswith("7 "), "control: once answered it is queued"
+    pending.write_text("")                                                    # the lander took it; a new thread opens on the SAME head
+    st["threads"]["7"] = {"total": 3, "unresolved": [2]}
+    rig.set_state(st)
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    log = (rig.home / "logs" / "land_queue.log").read_text()
+    assert log.count("#7 voice-path has 1 unresolved review thread") == 2, "a later waiting episode on the same head logs again"
+    assert pending.read_text() == ""
 
 
 # ---- second review round (2026-10-29) ----------------------------------------------------------------------------
