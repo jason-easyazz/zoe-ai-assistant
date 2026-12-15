@@ -3976,7 +3976,8 @@ class _SpeakerJob:
             claim = None
         with self._lock:
             self.claim = claim
-            self.done_at = time.monotonic()   # when the claim was ready (read by the reflex shadow only)
+            if REFLEX_MODE != "off":   # reflex-only: with REFLEX_MODE off the scorer is main's (no clock read under the lock)
+                self.done_at = time.monotonic()   # when the claim was ready (read by the reflex shadow only)
             self._done.set()
             utt = self.deferred_utt
         if utt:

@@ -389,3 +389,14 @@ def test_the_speaker_job_records_when_its_claim_was_ready(daemon, monkeypatch):
     job = daemon._SpeakerJob(b"RIFFwav")
     job.wait(5.0)
     assert isinstance(job.done_at, float) and job.claim[0] == "member_a"
+
+
+@pytest.mark.parametrize("mode, stamped", [("off", False), ("shadow", True), ("on", True)])
+def test_the_speaker_job_takes_no_ready_stamp_when_the_reflex_is_off(daemon, monkeypatch, mode, stamped):
+    """REFLEX_MODE off: the async scorer is main's - no clock read under its lock (control: shadow / on stamp it)."""
+    monkeypatch.setattr(daemon, "REFLEX_MODE", mode)
+    monkeypatch.setattr(daemon, "_speaker_claim_to_attach", lambda _w: _claim(daemon, 0.40))
+    job = daemon._SpeakerJob(b"RIFFwav")
+    job.wait(5.0)
+    assert job.claim[0] == "member_a"
+    assert (job.done_at is not None) is stamped
