@@ -52,33 +52,44 @@ verified_download "$MODELS_DIR" "$BRAIN_FILE" "${BASE_URL}/${BRAIN_FILE}" "$LOCK
 verified_download "$MODELS_DIR" "$MTP_FILE" "${BASE_URL}/${MTP_FILE}" "$LOCK" || exit 1
 
 # router_file_ok <file>: 0 = non-empty and (only if models.lock happens to pin it) matching its sha256 + size.
-# A lock entry that exists but is incomplete (sha256 UNSET or no size) is refused (return 2, ROUTER_WHY=incomplete), never
-# treated as unpinned and never filled in from the file. Sets ROUTER_WHY (empty|mismatch|incomplete) on failure and ROUTER_PINNED=1 when the lock verified it. Prints nothing.
+# Only a MISSING lock entry means "unpinned". An entry that exists but is incomplete (sha256 UNSET or no size) or damaged
+# (bad sha or size) is refused (return 2, ROUTER_WHY=incomplete|damaged), never treated as unpinned and never filled in from
+# the file. Sets ROUTER_WHY (empty|mismatch|incomplete|damaged) on failure and ROUTER_PINNED=1 when the lock verified it.
 ROUTER_WHY=""; ROUTER_PINNED=0
 router_file_ok() {
-  local f="$1" pin want
+  local f="$1" pin want prc=0
+  ROUTER_PINNED=0
   [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }
-  # The router is normally unpinned (replaced by design); verify only when the lock has an entry for this file.
-  if pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)"; then
-    want="${pin##* }"
-    if [[ "${pin%% *}" == "UNSET" || "$want" == "-" ]]; then ROUTER_WHY=incomplete; return 2; fi
-    if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want" ]]; then ROUTER_WHY=mismatch; return 1; fi
-    ROUTER_PINNED=1
-  fi
+  pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)" || prc=$?
+  case "$prc" in
+    3) return 0 ;;   # no entry: the router is normally unpinned (replaced by design)
+    0) ;;
+    *) ROUTER_WHY=damaged; return 2 ;;   # 2 = lock unreadable, 4 = damaged entry
+  esac
+  want="${pin##* }"
+  if [[ "${pin%% *}" == "UNSET" || "$want" == "-" ]]; then ROUTER_WHY=incomplete; return 2; fi
+  if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want" ]]; then ROUTER_WHY=mismatch; return 1; fi
+  ROUTER_PINNED=1
 }
 # router_prune: judge each .gguf on its own. Remove only a file that is itself empty or fails its lock check; never touch a
-# good one. Returns 0 if at least one good file remains, 1 (ROUTER_WHY=none|empty|mismatch) if none does.
+# good one. A file whose lock entry is incomplete or damaged is not the file's fault: it is kept on disk but NEVER accepted
+# (no .ready marker, not counted as good), and the others are still judged. Returns 0 if at least one good file remains
+# (ROUTER_BLOCKED names an unaccepted one, if any), 1 otherwise (ROUTER_WHY=none|empty|mismatch|incomplete|damaged).
+ROUTER_BLOCKED=""
 router_prune() {
-  local f good=0 rc
-  ROUTER_WHY=none
+  local f good=0 rc goodpinned=0 why=""
+  ROUTER_WHY=none; ROUTER_BLOCKED=""
   compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || return 1
   for f in "$ROUTER_DIR"/*.gguf; do
     router_file_ok "$f" && rc=0 || rc=$?
-    # An incomplete lock entry is not the file's fault: keep the file and stop; the caller refuses with a plain sentence.
-    if (( rc == 2 )); then return 1; fi
-    if (( rc == 0 )); then good=1; else rm -f "$f" 2>/dev/null; fi
+    if (( rc == 0 )); then good=1; goodpinned=$ROUTER_PINNED
+    elif (( rc == 2 )); then ROUTER_BLOCKED="$f"; why="$ROUTER_WHY"
+    else rm -f "$f" 2>/dev/null; fi
   done
-  (( good ))
+  ROUTER_PINNED=$goodpinned
+  if (( good )); then return 0; fi
+  [[ -z "$why" ]] || ROUTER_WHY="$why"
+  return 1
 }
 
 # router_discard_unproven: after a failed fetch keep only a file whose checksum matches its models.lock pin; remove the rest.
@@ -97,8 +108,12 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
   if router_prune; then
     if (( ROUTER_PINNED )); then ok "router model already present — skipping"
     else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
+    [[ -z "$ROUTER_BLOCKED" ]] || warn "I left $(basename "$ROUTER_BLOCKED") in the router folder alone and did not accept it, because its model checksum list entry is incomplete or damaged."
   else
-    [[ "$ROUTER_WHY" != "incomplete" ]] || die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file."
+    case "$ROUTER_WHY" in
+      incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file." ;;
+      damaged) die "The model checksum list has a damaged entry for a router file, so I will not accept it without proof it is the right file." ;;
+    esac
     # No good router file is left here (bad ones were removed above), so a failed fetch below can only delete what it made.
     # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
     if ! have_cmd hf && ! have_cmd huggingface-cli; then

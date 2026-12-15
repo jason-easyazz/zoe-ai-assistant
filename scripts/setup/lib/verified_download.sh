@@ -58,7 +58,8 @@ verified_download() {
     local missing="checksum"; [[ "$sha" != "UNSET" ]] && missing="size"
     [[ "$sha" == "UNSET" && "$bytes" == "-" ]] && missing="checksum and size"
     if [[ -s "$final" ]]; then
-      warn "$name has no pinned $missing yet, so I kept the file already in place untouched and downloaded nothing."
+      # stdout, not stderr: stderr carries only the one failure sentence, so this note cannot double up with a later refusal.
+      log "$name has no pinned $missing yet, so I kept the file already in place untouched and downloaded nothing."
       return 0
     fi
     err "$name has no pinned $missing in the model checksum list, so I will not install it without proof it is the right file."

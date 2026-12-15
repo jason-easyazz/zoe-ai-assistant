@@ -209,7 +209,8 @@ def test_missing_pin_keeps_existing_file_untouched(env, edit):
     assert (env.models / BRAIN).read_bytes() == b"old-good-file"
     assert not any(BRAIN in c for c in fetches(env))
     assert not (env.models / f"{BRAIN}.ready").exists()
-    assert "kept the file already in place untouched" in r.stderr
+    assert "kept the file already in place untouched" in r.stdout
+    assert r.stderr == ""                                           # the note is not a second stderr sentence
 
 
 NOISE = '#!/usr/bin/env bash\necho "noisy tool error one" >&2\necho "noisy tool error two" >&2\nexit 1\n'
@@ -692,3 +693,49 @@ def test_models_dir_without_a_value_is_a_plain_failure(env):
     assert "unbound" not in r.stderr
     assert "needs a folder" in r.stderr
     _one_sentence(r)
+
+
+def test_existing_brain_with_missing_pin_plus_failing_drafter_is_one_stderr_sentence(env):
+    """Brain file in place with no pinned checksum (kept, noted on stdout) and a drafter that cannot be installed: stderr
+    is exactly the drafter's one sentence. Control: with the note on stderr (warn) there were two sentences."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"old-good-file")
+    _edit_lock(env, lambda d: (d["models"][0].update(sha256="UNSET"), d["models"][1].update(sha256="UNSET")))
+    r = env.run()
+    assert r.returncode != 0
+    assert "kept the file already in place untouched" in r.stdout
+    assert f"{MTP} has no pinned checksum" in _one_sentence(r)
+    assert (env.models / BRAIN).read_bytes() == b"old-good-file"
+
+
+def test_router_damaged_lock_entry_is_refused_not_treated_as_unpinned(env, tmp_path):
+    """A router file whose lock entry exists but has a bad sha is refused with one sentence; the file is kept, never
+    accepted, no marker, no download. Control: the old `if pin=$(lock_pin ...)` treated every failure as unpinned (exit 0)."""
+    rd = _router_env(env, tmp_path, "mismatch")
+    _edit_lock(env, lambda d: d["models"].append(dict(_router_entry("sha"), sha256="nothex")))
+    (rd / "pinned.gguf").write_bytes(b"right")
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert "damaged entry for a router file" in _one_sentence(r)
+    assert (rd / "pinned.gguf").read_bytes() == b"right"
+    assert not list(rd.glob("*.ready"))
+    assert not any(c.startswith("hf download") for c in calls(env))
+
+
+@pytest.mark.parametrize("missing", ["sha", "size"])
+def test_router_good_file_is_accepted_beside_an_incomplete_one(env, tmp_path, missing):
+    """Each router file is judged on its own: the good unpinned file is accepted even though another file's lock entry is
+    incomplete. The incomplete one is left alone, never accepted (no .ready marker) and the run says so in one sentence.
+    Control: the old scan stopped at the first incomplete file, so (alphabetical order: a-pinned before good) the good file
+    was never considered and the run refused."""
+    rd = _router_env(env, tmp_path, "mismatch")
+    _edit_lock(env, lambda d: d["models"].append(dict(_router_entry(missing), path="models/functiongemma-270m/a-pinned.gguf")))
+    (rd / "a-pinned.gguf").write_bytes(b"right")
+    (rd / "good.gguf").write_bytes(b"working-router")
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    assert "did not accept it" in _one_sentence(r)
+    assert (rd / "good.gguf").read_bytes() == b"working-router"
+    assert (rd / "a-pinned.gguf").read_bytes() == b"right"
+    assert not list(rd.glob("*.ready"))
+    assert not any(c.startswith("hf download") for c in calls(env))
