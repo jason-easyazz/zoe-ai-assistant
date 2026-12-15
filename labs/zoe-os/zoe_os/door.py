@@ -149,7 +149,7 @@ def settle(db, intent: int, state: str, clock) -> None:
     db.execute("UPDATE confirmations SET state = ? WHERE intent = ? AND state = 'executing'", (state, intent))
     if state == "uncertain":
         for (target,) in db.execute("SELECT fence FROM confirmations WHERE intent = ? AND fence IS NOT NULL", (intent,)).fetchall():
-            db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (target, clock()))
+            db.execute("INSERT INTO uncertain_targets (target, ts) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET ts = excluded.ts", (target, clock()))
 
 
 class Door:
@@ -322,7 +322,7 @@ class Door:
                 if record:
                     settle(db, ask, told if told in ("done", "did_not_run") else "uncertain", self.spine._clock)
                 if fence:
-                    db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (fence, self.spine._clock()))
+                    db.execute("INSERT INTO uncertain_targets (target, ts) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET ts = excluded.ts", (fence, self.spine._clock()))
 
             ev = self.spine._kernel_append(self._event(person if person in self.enforcer.store.people else None, payload, causes), close)
             return {"seq": ev.seq, "outcome": told}

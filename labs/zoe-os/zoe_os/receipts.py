@@ -362,7 +362,7 @@ class Dispatcher:
             if state is not None:
                 settle(self.spine._db, intent, state, self.spine._clock)
             if fence is not None:
-                self.spine._db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (fence, self.spine._clock()))
+                self.spine._db.execute("INSERT INTO uncertain_targets (target, ts) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET ts = excluded.ts", (fence, self.spine._clock()))
         return self.spine._kernel_append(receipt, close)
 
     def _accept_used(self, seq: int) -> bool:

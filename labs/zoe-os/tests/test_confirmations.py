@@ -78,8 +78,8 @@ class Box:
 
     def goes(self, row) -> int:
         """How many times the kernel gave the go-ahead for this row: the receipts that cite it."""
-        return self.db.execute("SELECT COUNT(*) FROM events WHERE kind = 'action_receipt' AND json_extract(payload, '$.outcome') ="
-                               " 'allowed' AND json_extract(payload, '$.confirmation') = ?", (row,)).fetchone()[0]
+        return sum(1 for (p,) in self.db.execute("SELECT payload FROM events WHERE kind = 'action_receipt'")
+                   if (d := json.loads(p or "{}")).get("outcome") == "allowed" and d.get("confirmation") == row)
 
     def close(self):
         for k in (*self.dead, self.k):
@@ -181,7 +181,7 @@ def test_a_row_holds_ids_codes_and_a_hash_and_nothing_else(box):
     """Every column, so a new one cannot arrive unseen. Control run: with ``target if spec.fenced else None`` replaced by
     ``None`` in ``Confirmations.ask`` the ``fence`` column differs."""
     row = box.ask(owner=None, visibility="household", ttl_s=45)
-    cols = [c[1] for c in box.db.execute("PRAGMA table_info(confirmations)")]
+    cols = [c[0] for c in box.db.execute("SELECT * FROM confirmations WHERE 1 = 0").description]
     got = dict(zip(cols, box.db.execute("SELECT * FROM confirmations WHERE id = ?", (row,)).fetchone()))
     assert got == {"id": row, "ts": 1000.0, "expires": 1045.0, "state": "asked", "skill": "door", "person": OWNER, "via": None,
                    "surface": HALL, "area": "home", "verb": OPEN, "target": LOCK, "parts": "[]", "owner": None,

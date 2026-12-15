@@ -137,8 +137,9 @@ class Confirmations:
                     self._refuse(skill, done, WRONG_QUESTION)
                 return self._answered(done["id"], answer)
             if confirmation is None:        # a bare yes: only the newest unanswered question they saw, with nothing said since
-                found = self.db.execute(_SELECT + "WHERE skill = ? AND surface = ? AND person = ? AND via IS ? AND state = 'asked'"
-                                        " AND expires > ? ORDER BY id DESC LIMIT 1", (skill, surface, who, via, self.spine._clock())).fetchone()
+                found = self.db.execute(_SELECT + "WHERE skill = ? AND surface = ? AND person = ? AND (via = ? OR (via IS NULL AND ? IS NULL))"
+                                        " AND state = 'asked' AND expires > ? ORDER BY id DESC LIMIT 1",
+                                        (skill, surface, who, via, via, self.spine._clock())).fetchone()
                 if found is None:
                     self._refuse(skill, None, NOTHING_ASKED)
                 row = dict(zip(_COLS, found))
