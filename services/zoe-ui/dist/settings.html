@@ -1787,22 +1787,30 @@ async function deleteUser(id) {
   if (!meId) { toast('Not deleted: could not tell who is signed in', 'error'); return; }
   if (String(meId) === String(id)) { toast('You cannot delete your own account here', 'error'); return; }
   if (!confirm(`Permanently delete user "${name}" and everything Zoe keeps about them?`)) return;
-  // The full erase FIRST (what Zoe keeps about the member), the sign-in only after it succeeded, and "deleted" only after both.
-  // The erase is idempotent: if it fails, nothing is removed and Delete can simply be tried again.
+  // Order: (1) switch the sign-in off and end their sessions, so a failed erase never leaves the member signed in;
+  // (2) the full erase of what Zoe keeps about them; (3) only after the erase succeeded, remove the sign-in for good.
+  // "Deleted" is said only after all three. Every step can be repeated: Delete can simply be tried again.
+  const signIn = `/api/admin/users/${encodeURIComponent(id)}`;
   try {
-    await apiCall('POST', `/api/memories/users/${encodeURIComponent(id)}/forget`);
+    await apiCall('DELETE', signIn);
   } catch (e) {
     toast(`Not deleted: ${e.message}`, 'error');
     return;
   }
   try {
-    // permanent=true: without it the sign-in service only deactivates the account, and this page would say "deleted" too early.
-    await apiCall('DELETE', `/api/admin/users/${encodeURIComponent(id)}?permanent=true`);
-    toast('User deleted', 'success');
-    loadUsers();
+    await apiCall('POST', `/api/memories/users/${encodeURIComponent(id)}/forget`);
   } catch (e) {
-    toast(`Their data was erased but the sign-in is still there: ${e.message}`, 'error');
+    toast(`Their sign-in is switched off, but their data was NOT erased: ${e.message}. Press Delete again to finish.`, 'error');
+    loadUsers();
+    return;
   }
+  try {
+    await apiCall('DELETE', `${signIn}?permanent=true`);
+    toast('User deleted', 'success');
+  } catch (e) {
+    toast(`Their data was erased and the sign-in is switched off, but it could not be removed: ${e.message}`, 'error');
+  }
+  loadUsers();
 }
 
 /* ── Admin: System info ───────────────────────────────────── */

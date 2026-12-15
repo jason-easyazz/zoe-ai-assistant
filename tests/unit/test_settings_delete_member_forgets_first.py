@@ -17,23 +17,27 @@ def _delete_user_body() -> str:
     return m.group(1)
 
 
-def test_the_erase_is_called_before_the_sign_in_delete():
-    body = _delete_user_body()
-    forget = body.index("/api/memories/users/${encodeURIComponent(id)}/forget")
-    signin = body.index("/api/admin/users/${encodeURIComponent(id)}")
-    assert forget < signin
+_FORGET = "/api/memories/users/${encodeURIComponent(id)}/forget"
+_PERMANENT = "${signIn}?permanent=true"
 
 
-def test_a_failed_erase_stops_before_the_sign_in_delete_and_deleted_is_said_only_at_the_end():
+def test_order_is_switch_off_then_erase_then_remove_for_good():
     body = _delete_user_body()
-    # Anchored on the erase call itself: the catch that follows IT must return before the sign-in delete.
-    forget = body.index("/api/memories/users/${encodeURIComponent(id)}/forget")
+    switch_off = body.index("await apiCall('DELETE', signIn);")
+    assert switch_off < body.index(_FORGET) < body.index(_PERMANENT)
+    assert body.count("apiCall('DELETE'") == 2
+
+
+def test_a_failed_erase_stops_before_the_permanent_delete_and_deleted_is_said_only_at_the_end():
+    body = _delete_user_body()
+    # Anchored on the erase call itself: the catch that follows IT must return before the permanent delete.
+    forget = body.index(_FORGET)
     erase_catch = body.index("} catch (e) {", forget)
-    signin = body.index("/api/admin/users/")
-    assert forget < erase_catch < signin
-    assert "return;" in body[erase_catch:signin], "a failed erase must return before the sign-in delete"
+    permanent = body.index(_PERMANENT)
+    assert forget < erase_catch < permanent
+    assert "return;" in body[erase_catch:permanent], "a failed erase must return before the permanent delete"
     assert body.count("toast('User deleted'") == 1
-    assert body.index("toast('User deleted'") > body.index("/api/admin/users/")
+    assert body.index("toast('User deleted'") > permanent
 
 
 # ── Behavioural: run the real deleteUser under node with a stubbed apiCall ──
@@ -44,7 +48,7 @@ import subprocess
 _NODE = shutil.which("node")
 
 
-def _run(*, me="u-admin", target="u-kid", forget="ok", whoami_fails=False, current_known=True):
+def _run(*, me="u-admin", target="u-kid", forget="ok", whoami_fails=False, current_known=True, switch_off="ok"):
     """Extract deleteUser from the page and run it; returns {calls, toasts}."""
     m = re.search(r"(async function deleteUser\(id\) \{.*?\n\}\n)", _HTML, re.S)
     assert m, "deleteUser not found"
@@ -61,6 +65,7 @@ async function apiCall(method, url) {{
     if ({json.dumps(whoami_fails)}) throw new Error('no session');
     return {{ user_id: {json.dumps(me)} }};
   }}
+  if (method === 'DELETE' && !url.includes('permanent') && {json.dumps(switch_off)} !== 'ok') throw new Error('HTTP 500');
   if (url.endsWith('/forget')) {{
     if ({json.dumps(forget)} === 'http500') throw new Error('HTTP 500');
     if ({json.dumps(forget)} === 'network') throw new TypeError('Failed to fetch');
@@ -86,29 +91,32 @@ def _said_deleted(r):
 needs_node = pytest.mark.skipif(_NODE is None, reason="node not installed")
 
 
+_OFF, _GONE = "DELETE /api/admin/users/u-kid", "DELETE /api/admin/users/u-kid?permanent=true"
+_ERASE = "POST /api/memories/users/u-kid/forget"
+
+
 @needs_node
 @pytest.mark.parametrize("mode", ["http500", "network"])
-def test_failed_erase_never_reaches_the_sign_in_delete(mode):
+def test_failed_erase_leaves_the_sign_in_switched_off_and_never_removes_it(mode):
+    """Main always switched the sign-in off on Delete; a failed erase must not leave the member signed in."""
     r = _run(forget=mode)
-    assert any(c.startswith("POST ") and c.endswith("/forget") for c in r["calls"])
-    assert _deletes(r) == []
+    assert [c for c in r["calls"] if c != "loadUsers"] == [_OFF, _ERASE]
     assert not _said_deleted(r)
+    assert any("switched off" in t[0] and "NOT erased" in t[0] for t in r["toasts"])
 
 
 @needs_node
-def test_successful_erase_then_exactly_one_sign_in_delete_after_it():
+def test_a_failed_switch_off_stops_everything():
+    r = _run(switch_off="fail")
+    assert r["calls"] == [_OFF]
+    assert not _said_deleted(r) and any(t[0].startswith("Not deleted") for t in r["toasts"])
+
+
+@needs_node
+def test_success_is_switch_off_then_erase_then_remove_for_good():
     r = _run()
-    calls = r["calls"]
-    assert len(_deletes(r)) == 1
-    assert calls.index("POST /api/memories/users/u-kid/forget") < calls.index("DELETE /api/admin/users/u-kid?permanent=true")
+    assert [c for c in r["calls"] if c != "loadUsers"] == [_OFF, _ERASE, _GONE]
     assert _said_deleted(r)
-
-
-def test_the_sign_in_delete_is_permanent_not_a_deactivate():
-    """The sign-in service only deactivates without permanent=true; the page must not say "deleted" for that."""
-    body = _delete_user_body()
-    assert "/api/admin/users/${encodeURIComponent(id)}?permanent=true" in body
-    assert body.count("apiCall('DELETE'") == 1
 
 
 @needs_node
