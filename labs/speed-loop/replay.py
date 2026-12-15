@@ -126,12 +126,16 @@ class Guards:
             raise PermissionError('guard_refused')
 
 
+REAL_REFUSAL = 'Real measurement is not part of this lab yet, so nothing was measured and the live brain was not used.'
+
+
 class ReplayBackend:
     def __init__(self, guards, *, python=sys.executable, service_dir=None, env_source=None,
                  fake=True, lock=Path('/tmp/zoe-voice-harness.lock')):
-        # FAKE BY DEFAULT. A real run sends clips through the canonical replay with brain calls on, so it is an
-        # explicit opt-in (fake=False; `--real` on the command line) and it only ever measures while holding the
-        # voice-harness lock (experiment) with every guard passing, the night gate included (measure -> require).
+        # FAKE ONLY. A real run would use the household's single live brain slot, which is outside this lab's scope, so
+        # fake=False is refused here and no code path launches anything but the fake instrument.
+        if not fake:
+            raise PermissionError('real_measurement_not_supported')
         self.guards, self.python = guards, python
         self.service_dir = Path(service_dir or ROOT / 'services/zoe-data')
         self.env_source, self.fake, self.lock = env_source, fake, Path(lock)
@@ -166,9 +170,7 @@ class ReplayBackend:
         env.update({k: str(int(v)) if type(v) is bool else str(v)
                     for k, v in dict(DEFAULTS, **config).items() if k in AUTO})
         env['PYTHONDONTWRITEBYTECODE'] = '1'
-        if not self.fake and not getattr(self, '_lock_held', False):
-            raise PermissionError('real_run_without_lock')
-        cmd = [self.python, str(HERE / ('fake_instrument.py' if self.fake else 'instrument.py'))]
+        cmd = [self.python, str(HERE / 'fake_instrument.py')]
         payload = dict(turn=turn, clip=str(clip), service_dir=str(self.service_dir), env_source=self.env_source)
         child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
@@ -360,11 +362,13 @@ def proposal(output, name, value, surface, row):
 
 
 def session(args):
+    if getattr(args, 'real', False):
+        raise PermissionError('real_measurement_not_supported')
     surface = sl.load_surface()
     windows = sl.Windows()
     guards = Guards(windows, args.activity_log, min_mem=args.min_mem, idle_minutes=args.idle_minutes)
     backend = ReplayBackend(guards, python=args.python, service_dir=args.service_dir, env_source=args.env_source,
-                            fake=not getattr(args, 'real', False))
+                            fake=True)
     if args.dry_run:
         checks = guards.inspect()  # Walk every guard, even if an earlier one fails.
         try:
@@ -463,8 +467,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--dry-run', action='store_true')
     p.add_argument('--real', action='store_true',
-                   help='OWNER ONLY: measure against the live brain. Without it every run uses the fake instrument. '
-                        'A real run still needs the voice-harness lock and every guard, the night gate included.')
+                   help='Not available: real measurement is not part of this lab yet, so this only prints why and exits non-zero.')
     p.add_argument('--calibrate', action='store_true')
     p.add_argument('--python', default=str(Path.home() / '.zoe/venvs/zoe-data-py312/bin/python'))
     p.add_argument('--service-dir', type=Path, default=ROOT / 'services/zoe-data')
@@ -479,6 +482,9 @@ def main():
     p.add_argument('--min-mem', type=int, default=1500)
     p.add_argument('--idle-minutes', type=int, default=10)
     args = p.parse_args()
+    if args.real:
+        print(REAL_REFUSAL, file=sys.stderr)
+        return 2
     if min(args.turns, args.cap, args.max_experiments, args.refresh_every) <= 0 or args.min_mem < 1500 or args.idle_minutes < 10:
         p.error('invalid budget or weakened guard')
     try:

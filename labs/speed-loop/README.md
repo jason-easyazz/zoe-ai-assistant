@@ -1,16 +1,15 @@
-# [code] Speed loop: guarded real replay adapter
+# [code] Speed loop: guarded replay adapter (fake backend only)
 
 The metric is paired **warm pre-TTS milliseconds** (STT + resolve + brain), not
-speech-end-to-first-sound. The real backend is implemented; **no real run has
-been performed in this task**. Nothing imports this lab in production. Nothing
+speech-end-to-first-sound. This lab is fake-backend only: **real measurement is
+not part of this lab yet**, and `--real` refuses with one sentence. Nothing imports this lab in production. Nothing
 here changes config, commits, pushes, starts a model, or installs a unit.
 
 [code] `run_window.sh` checks guards, calibrates if missing, runs bounded child
-experiments, and writes `runs/window/morning.md`. Each child imports the canonical
-replay harness, using child-local STT with an untimed warm-up. Brain calls
-are dry (`replay_isolation=True`), fast-tier writes are disabled, and the user is
-synthetic. It still consumes the household's ONE brain slot: an owner-granted
-quiet window is required. This is not deployment or voice-gate evidence.
+experiments, and writes `runs/window/morning.md`. Each child is the fake instrument,
+which emits synthetic numerical stage totals plus outcome fields. The real instrument
+(canonical replay, which would consume the household's ONE brain slot) was removed and
+is not part of this lab yet; a quiet window is required for any future real one. This is not deployment or voice-gate evidence.
 
 ## Source evidence and the three classes
 
@@ -73,11 +72,12 @@ wrapper emits the same numerical stage totals plus outcome fields. Replay prints
 stderr and raw text JSON never reach files. Driver parsing positively selects
 numeric fields and hashes outcome fields; unknown child keys are discarded.
 
-## One real experiment
+## One experiment (fake backend)
 
-**Fake unless asked.** Every run uses the fake instrument unless the owner passes `--real`; only then are clips sent
-through the canonical replay with brain calls on. A real measurement is refused unless the voice-harness lock is held
-and every guard below passes at that moment.
+**Fake only.** Every run uses the fake instrument. Real measurement would use the household's single live brain
+slot, which is outside this lab, so it is not part of the lab yet: `--real` is kept as a flag name only so a caller gets
+the explanation, then exits non-zero having run nothing (no process, no network call). `instrument.py` is a refusing stub.
+The steps below describe the guarded structure the fake runs use, and what any future real instrument must also respect.
 
 1. Check every guard: current windows.json span, `night_busy.sh voice` exit **1**,
    >=1500 MiB MemAvailable, and >=10 min since a conversation logger timestamp.
@@ -159,11 +159,9 @@ without importing service code, loading a model or sending a request.
 
 ```sh
 labs/speed-loop/run_window.sh --dry-run
-labs/speed-loop/run_window.sh --real --calibrate --turns 64 --cap 3600 \
-  --env-source /home/zoe/assistant/services/zoe-data/.env \
+labs/speed-loop/run_window.sh --calibrate --turns 64 --cap 3600 \
   --output labs/speed-loop/runs/first-window
 labs/speed-loop/run_window.sh --turns 64 --cap 3600 --max-experiments 1 \
-  --env-source /home/zoe/assistant/services/zoe-data/.env \
   --output labs/speed-loop/runs/first-window
 ```
 
@@ -199,6 +197,8 @@ false keeps, latency, outcome stability, activity-log parser compatibility,
 private env/import integration, wrapper write-refusal compatibility, and the
 synthetic-user corpus coverage are unproven. TTS, actual first audio, panel VAD,
 combined retained changes and real multi-turn caching remain outside this adapter.
+
+[lab] The next paragraph records design notes for the removed real instrument; none of it runs today.
 
 [code] Activity parsing follows `logging_setup.py:69-70` (ISO timestamp including
 numeric offset, level, logger). Child-local STT is deliberately used: remote STT

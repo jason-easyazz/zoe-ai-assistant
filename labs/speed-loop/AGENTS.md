@@ -1,17 +1,17 @@
 # speed-loop
 
 ## Purpose
-[code] Unwired response-speed research loop, fake by default; owner-started guarded
-real pre-TTS replay via run_window.sh. No measured production improvement yet.
+[code] Unwired response-speed research loop, fake-backend only. Real measurement (the live
+brain's single slot) is not part of this lab yet: `--real` refuses and runs nothing. No measured production improvement.
 
 ## Ownership
-The builder owns lab artifacts. Owner/coordinator grants windows, runs real replay,
+The builder owns lab artifacts. Owner/coordinator grants windows,
 reviews proposals, and owns any separate product PR or deployment.
 
 ## Forbidden
 - No production/config edits, service control, commit, push, deploy or automatic apply.
 - No safety-floor, forget/erase, auth, policy or model-selection targets.
-- No real replay without all guards and exclusive harness lock.
+- No real replay and no live-brain, network or model call; `--real` stays a refusing flag.
 - No household text in artifacts, raw instrument output files, or env-value printing.
 - No lab environment names starting with ZOE_; registered product flags are data.
 
@@ -27,7 +27,7 @@ rules. Neither is ci_safe or wired into CI. Report unrun tests explicitly.
 ## Child DOX Index
 - loop.py: original offline loop and AST-verified surface.
 - replay.py: guards, child isolation, interleaving, calibration, scheduler and artifacts.
-- instrument.py: memory-only canonical replay projection; coordinator window only.
+- instrument.py: refusing stub (the real instrument was removed; real measurement is not part of this lab).
 - fake_instrument.py: synthetic child for offline adapter tests.
 - run_window.sh: single owner entry; service/timer files are uninstalled templates.
 - README.md: classification/evidence, statistics, commands and unproven claims.

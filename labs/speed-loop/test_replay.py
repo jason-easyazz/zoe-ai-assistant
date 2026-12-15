@@ -233,35 +233,6 @@ def test_interleaving_is_abab(adapter, monkeypatch):
 
 
 
-def test_memory_wrapper_with_synthetic_pipeline(tmp_path):
-    service = tmp_path / 'service'
-    (service/'routers').mkdir(parents=True)
-    (service/'tests').mkdir()
-    (service/'routers/__init__.py').write_text('')
-    (service/'routers/voice_tts.py').write_text(
-        'async def _transcribe_audio_impl(path):\n    return "synthetic"\n')
-    (service/'tests/replay_samples.py').write_text('''
-import json
-async def _run(args):
-    with open(args.files_from) as stream:
-        assert stream.read().strip() == 'synthetic.wav'
-    row = dict(stt_ms=100, resolve_ms=20, brain_ms=500, verdict='OK',
-               route={'lane':'brain'}, transcript='PLANTED_SYNTHETIC_PRIVATE_TEXT')
-    with open(args.json, 'w') as stream:
-        json.dump(dict(rows=[row], memory_recall='ok'), stream)
-    print('PLANTED_SYNTHETIC_PRIVATE_TEXT')
-    return 0
-''')
-    backend = rp.ReplayBackend(QuietGuards(), service_dir=service, fake=False, lock=tmp_path/'lock')  # a stub service dir
-    with backend.experiment(5) as deadline:
-        row = backend.measure({}, 0, Path('synthetic.wav'), deadline)
-    output = tmp_path/'results.json'
-    output.write_text(json.dumps(row))
-    assert row['e2e_ms'] == 620
-    assert 'PLANTED_SYNTHETIC_PRIVATE_TEXT' not in output.read_text()
-    assert not list(service.rglob('__speed_loop*'))
-
-
 def test_ledger_rejects_free_text(tmp_path):
     path = tmp_path/'ledger.jsonl'
     path.write_text(json.dumps(dict(key='a'*64, knob='PLANTED_SYNTHETIC_PRIVATE_TEXT')))
@@ -283,37 +254,43 @@ def _record_launches(monkeypatch):
     return seen
 
 
-def test_the_default_backend_only_ever_launches_the_fake_instrument(tmp_path, monkeypatch):
-    """Fake is the default: nothing reaches the real instrument (the live brain) unless a caller opts in."""
+def test_the_backend_only_ever_launches_the_fake_instrument(tmp_path, monkeypatch):
     seen = _record_launches(monkeypatch)
     backend = rp.ReplayBackend(QuietGuards(), lock=tmp_path / 'lock')
     with backend.experiment(5) as deadline, pytest.raises(_Launched):
         backend.measure({}, 0, Path('synthetic.wav'), deadline)
     assert seen == ['fake_instrument.py']
-    # control: the explicit opt-in is what selects the real instrument
-    real = rp.ReplayBackend(QuietGuards(), fake=False, lock=tmp_path / 'lock2')
-    with real.experiment(5) as deadline, pytest.raises(_Launched):
-        real.measure({}, 0, Path('synthetic.wav'), deadline)
-    assert seen == ['fake_instrument.py', 'instrument.py']
 
 
-def test_a_real_measurement_outside_the_lock_is_refused_before_anything_starts(tmp_path, monkeypatch):
+def test_a_real_backend_cannot_be_built(tmp_path, monkeypatch):
     seen = _record_launches(monkeypatch)
-    real = rp.ReplayBackend(QuietGuards(), fake=False, lock=tmp_path / 'lock')
     with pytest.raises(PermissionError):
-        real.measure({}, 0, Path('synthetic.wav'), time.monotonic() + 5)
+        rp.ReplayBackend(QuietGuards(), fake=False, lock=tmp_path / 'lock')
     assert seen == []
 
 
-def test_the_command_line_is_fake_unless_real_is_asked_for(monkeypatch, tmp_path):
-    built = []
+def test_real_flag_refuses_with_one_sentence_and_makes_no_network_call(monkeypatch, tmp_path, capsys):
+    """--real keeps its name so a caller gets the explanation, but nothing runs: no backend, no process, no socket."""
+    import socket
+    touched = []
 
-    class Spy:
-        def __init__(self, guards, **kw):
-            built.append(kw.get('fake'))
-            raise PermissionError('stop here')
-    monkeypatch.setattr(rp, 'ReplayBackend', Spy)
-    for argv in (['replay.py'], ['replay.py', '--real']):
-        monkeypatch.setattr(sys, 'argv', argv + ['--output', str(tmp_path / 'o'), '--activity-log', str(tmp_path / 'log')])
-        assert rp.main() == 2
-    assert built == [True, False]
+    def trip(*a, **kw):
+        touched.append(a)
+        raise AssertionError('network or process use')
+    monkeypatch.setattr(socket.socket, 'connect', trip)
+    monkeypatch.setattr(socket, 'create_connection', trip)
+    monkeypatch.setattr(rp.subprocess, 'Popen', trip)
+    monkeypatch.setattr(rp, 'ReplayBackend', trip)
+    monkeypatch.setattr(sys, 'argv', ['replay.py', '--real', '--output', str(tmp_path / 'o'),
+                                      '--activity-log', str(tmp_path / 'log')])
+    assert rp.main() == 2
+    err = capsys.readouterr().err
+    assert err.strip() == rp.REAL_REFUSAL and err.count('\n') == 1
+    assert touched == [] and not (tmp_path / 'o').exists()
+
+
+def test_the_retired_real_instrument_only_refuses(tmp_path):
+    import subprocess
+    r = subprocess.run([sys.executable, str(Path(rp.HERE) / 'instrument.py')], input='{}', capture_output=True, text=True, timeout=30)
+    assert r.returncode != 0 and r.stdout == ''
+    assert r.stderr.strip() == rp.REAL_REFUSAL
