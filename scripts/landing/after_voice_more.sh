@@ -5,13 +5,15 @@
 #   - probe NOT PASS (rc 4): a speed-only fail is re-queued ONCE per (pr, head); anything else -> probe-failed.txt (parked)
 #   - probe PASSED but not merged (rc 12: went BEHIND/DIRTY, or the CI wait ended) -> back at the FRONT of voice-pending.txt
 #   - on a hold list (rc 10) -> dropped with one log line (autoland re-queues it once released)
-#   - draft or unresolved/unreadable review threads (rc 6) -> dropped with one log line (re-queued once the threads are answered)
+#   - draft or unresolved/unreadable review threads (rc 6) -> moved to voice-waiting.txt with one log line; each cycle re-checks
+#     the waiting PRs and puts one back in the queue once it is out of draft with zero unresolved threads (no other step needed)
 # ZOE_LANDING_ONCE=1 runs a single cycle (tests / dry runs).
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
 cd "$LANDING_REPO" || exit 1
 P=$LANDING_HOME; mkdir -p "$P/logs"
 while true; do
   sleep "${ZOE_LANDING_LOOP_SLEEP:-90}"; while landing_others_busy || grep -qE '^[0-9]+$' "$P/chain-pending.txt" 2>/dev/null; do sleep 60; done
+  landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-pending.txt"
   grep -E '^[0-9]+ ' "$P/voice-pending.txt" | awk '!seen[$1]++' > "$P/queue-voice-batch.txt" 2>/dev/null; [ -s "$P/queue-voice-batch.txt" ] || { [ -n "${ZOE_LANDING_ONCE:-}" ] && exit 0; sleep 300; continue; }
   : > "$P/voice-pending.txt"; : > "$P/queue-voice-front.txt"; bash "$LANDING_DIR/land_queue.sh" "$P/queue-voice-batch.txt"
   while read -r pr rest; do [ -z "$pr" ] && continue; case "$(gh pr view "$pr" --json state --jq .state 2>/dev/null)" in MERGED|CLOSED) continue;; esac
@@ -22,7 +24,8 @@ while true; do
       retry-once) echo "[$(date '+%F %T')] voice-loop #$pr speed-only probe fail - ONE automatic re-queue" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/voice-pending.txt";;
       requeue-front) echo "[$(date '+%F %T')] voice-loop #$pr probe passed but not merged - re-queued at the FRONT" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/queue-voice-front.txt";;
       drop) :;;
-      drop-waiting) echo "[$(date '+%F %T')] voice-loop #$pr draft or unresolved review thread(s) - dropped from the voice queue (re-queue once answered)" >> "$LANDING_LOG";;
+      drop-waiting) grep -qE "^$pr " "$P/voice-waiting.txt" 2>/dev/null || echo "$pr $rest" >> "$P/voice-waiting.txt"
+        echo "[$(date '+%F %T')] voice-loop #$pr draft or unresolved review thread(s) - dropped from the voice queue to voice-waiting.txt (re-queued once answered)" >> "$LANDING_LOG";;
       drop-held) echo "[$(date '+%F %T')] voice-loop #$pr on a hold list - dropped from the voice queue (autoland re-queues it once released)" >> "$LANDING_LOG";;
       *) echo "$pr $rest" >> "$P/voice-pending.txt";;
     esac

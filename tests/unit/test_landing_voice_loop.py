@@ -85,7 +85,7 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     heads = {"7": "7" * 40, "8": "8" * 40, "9": "9" * 40, "10": "a" * 40}
     rig.set_state({"prs": {"7": {"headRefOid": heads["7"]}, "8": {"headRefOid": heads["8"]},
                            "9": {"headRefOid": heads["9"], "mergeable": "CONFLICTING"},
-                           "10": {"headRefOid": heads["10"]}}, "threads": {}})
+                           "10": {"headRefOid": heads["10"]}}, "threads": {"8": {"total": 1, "unresolved": [0]}}})
     (rig.home / "voice-pending.txt").write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n9 /w/9 b9 pr9\n10 /w/10 b10 pr10\n")
     snapshot(rig, "7", head=heads["7"], **SPEED_ONLY)                                              # speed-only
     snapshot(rig, "10", head=heads["10"], **dict(SPEED_ONLY, said_vs_did_regressions=["x"]))      # real regression
@@ -104,6 +104,13 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     log = (rig.home / "logs" / "land_queue.log").read_text()
     assert log.count("voice-loop #8 draft or unresolved review thread(s) - dropped") == 1
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10", "7"]
+    assert (rig.home / "voice-waiting.txt").read_text().split()[0] == "8", "8 waits (threads still open), not lost"
+    st = json.loads(rig.state_file.read_text()); st["threads"]["8"] = {"total": 1, "unresolved": []}; rig.set_state(st)
+    r = cycle()                                       # third cycle: 8's threads answered -> back in the queue with no other step
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = (rig.home / "logs" / "land_queue.log").read_text()
+    assert log.count("voice-loop #8 review threads answered - re-queued") == 1, log
+    assert (rig.home / "queue-voice-batch.txt").read_text().split()[0] == "8", "answered: 8 was in this cycle's batch"
 
 
 def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):

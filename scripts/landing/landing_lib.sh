@@ -68,7 +68,7 @@ PY
 # Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop | drop-held | drop-waiting.
 #   rc 6 (draft, unresolved or unreadable review threads): DROPPED with one log line - re-queueing it re-ran the lander every
 #   few seconds on the same thread (2026-12-15: 03:23-07:45, ~1300 runs) and kept voice-pending.txt non-empty, which stalls the
-#   docs chains and the test lane; the release step (relpr) or autoland re-queues it once the threads are answered.
+#   docs chains and the test lane; it waits in voice-waiting.txt and landing_promote_waiting re-queues it once answered.
 #   rc 10 (on a hold list): DROPPED from the queue - re-queueing it looped forever (held every cycle) and kept voice-pending.txt
 #   non-empty, which shuts the test lane; autoland re-queues it once it is off the hold list.
 #   rc 4 (probe NOT PASS): a SPEED-only fail is re-queued ONCE per (pr, head) - load spikes fail the speed bar without any
@@ -76,6 +76,28 @@ PY
 #   rc 12 (probe PASSED, then BEHIND/DIRTY or the CI wait ended unmerged): FRONT of the queue - it was ready and lost its turn to
 #   something else, so it must not wait behind every newer PR (it is still re-probed: the evidence binds to the exact head/tree).
 #   Every other rc keeps today's behaviour: back in the queue.
+# landing_promote_waiting <waiting-file> <pending-file>: every line of the waiting file whose PR is out of draft with ZERO unresolved
+# threads goes back to the pending file (one log line); merged/closed PRs are dropped; anything else (draft, open or unreadable
+# threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it runs) to refill a PR dropped on rc 6.
+landing_promote_waiting(){
+  local wf=$1 pf=$2 pr rest st n keep
+  [ -s "$wf" ] || return 0
+  keep=$(mktemp)
+  while read -r pr rest; do
+    [ -z "$pr" ] && continue
+    st=$(gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$keep"; continue; }
+    case "$st" in MERGED*|CLOSED*) continue;; "OPEN false") ;; *) echo "$pr $rest" >> "$keep"; continue;; esac
+    n=$(landing_unresolved_count "$pr") || n=unreadable
+    if [ "$n" = 0 ]; then
+      grep -qE "^$pr " "$pf" 2>/dev/null || echo "$pr $rest" >> "$pf"
+      echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"
+    else
+      echo "$pr $rest" >> "$keep"
+    fi
+  done < "$wf"
+  mv -f "$keep" "$wf"
+}
+
 landing_requeue_decision(){
   local pr=$1 rc=${2:-} head key marks="$LANDING_HOME/voice-probe-retried.txt"
   if [ "$rc" = 11 ]; then echo drop; return; fi   # parked head already: do not run it again
