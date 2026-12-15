@@ -498,6 +498,35 @@ async def test_flag_off_is_main(lane, db, monkeypatch):
     await gen.aclose()
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_flag_off_brain_turns_never_import_the_module(lane, db, monkeypatch, flag_on):
+    """Flag OFF: neither the streaming nor the one-shot brain path imports ``honest_fallback`` (no synchronous module load on
+    the event loop) - the flag is read first. CONTROL (flag on): both paths import it.
+    Control Cimport (the import above the flag read in ``_honest_guarded`` / ``_honest_text``): flag off fails."""
+    import builtins
+
+    real_import = builtins.__import__
+    seen = []
+
+    def spy(name, *a, **k):
+        if name == "honest_fallback":
+            seen.append(name)
+        return real_import(name, *a, **k)
+
+    if flag_on:
+        monkeypatch.setenv("ZOE_TURN_HONEST_FALLBACK", "1")
+    else:
+        monkeypatch.delenv("ZOE_TURN_HONEST_FALLBACK", raising=False)
+    monkeypatch.setattr(builtins, "__import__", spy)
+    lane["deltas"] = ["invented reply"]
+    assert _text(await _collect(bd.brain_streaming("hello", "sess-s", UID))) == "invented reply"
+    streamed = len(seen)
+    assert await bd.brain_oneshot("hello", "sess-o", UID) == "invented reply"
+    oneshot = len(seen) - streamed
+    assert (streamed > 0, oneshot > 0) == (flag_on, flag_on), (streamed, oneshot)
+
 def test_replay_isolation_is_never_wrapped():
     """The replay harness is never touched: its stream object comes back as is (the claim guard's exemption, kept)."""
     async def inner():
