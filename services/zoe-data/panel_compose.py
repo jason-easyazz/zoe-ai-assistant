@@ -143,7 +143,7 @@ def _count(outcome: str) -> None:
     STATS[outcome] = STATS.get(outcome, 0) + 1
 
 
-def _tag(text: str) -> str:
+def _utt_tag(text: str) -> str:
     """A digest for the log: what the household said is never written to the service log."""
     return hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:10]
 
@@ -512,7 +512,7 @@ def offer(*, panel_id: str, turn_key: str, heard: str, reply: str, routed: Any, 
             return None
         ok, why = decide(heard=heard, reply=reply, routed=routed, viewer_verified=viewer_verified, degraded=degraded,
                          tools=tools)
-        logger.info("PANEL_COMPOSE turn=%s heard=%s decision=%s engine=%s", turn_key, _tag(heard), why, how)
+        logger.info("PANEL_COMPOSE turn=%s heard=%s decision=%s engine=%s", turn_key, _utt_tag(heard), why, how)
         if not ok:
             _count(why)
             return None
