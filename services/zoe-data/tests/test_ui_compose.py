@@ -161,10 +161,13 @@ async def test_a_validation_error_never_puts_the_models_words_in_the_log(monkeyp
     import logging
 
     marker = "ZZ_WOMBLE_SECRET_WORDS"
-    content = json.dumps({"component": marker, "children": []})
-    with pytest.raises(Exception) as raised:
-        ui_compose.validate_component_tree(json.loads(content))
-    assert marker in str(raised.value), "precondition: the validator's own message does carry the words"
+    content = json.dumps({"component": "Stack", "children": []})
+
+    def _quoting_validator(_tree):
+        # Stands in for any validator message that quotes what it rejected (the messages vary by rule).
+        raise ui_compose.CardContractError(f"unknown component {marker!r}")
+
+    monkeypatch.setattr(ui_compose, "validate_component_tree", _quoting_validator)
 
     class _R:
         def raise_for_status(self):
@@ -191,4 +194,4 @@ async def test_a_validation_error_never_puts_the_models_words_in_the_log(monkeyp
         assert await compose_card("q", "a") is None
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert marker not in text
-    assert type(raised.value).__name__ in text, "control: the class name is what is logged"
+    assert "CardContractError" in text, "control: the class name is what is logged"
