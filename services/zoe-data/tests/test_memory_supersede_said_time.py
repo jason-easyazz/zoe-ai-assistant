@@ -25,8 +25,8 @@ Negative controls run (break the code, see the named test fail, restore):
   row retires the stated one); that control is also run inline in the test.
 * the ``said_at`` pop removed from ``_build_metadata`` -> ``test_build_metadata_stamps_said_at_and_valid_from`` fails
   (the key lands as ``candidate_said_at`` and ``valid_from`` is the arrival).
-* ``said_after_turn`` ignoring ``ARRIVAL_LAG_S`` -> ``test_nightly_digest_said_after_turn`` fails (a row the turn digest
-  wrote seconds after the same turn reads as "said later").
+* ``said_after_turn`` inventing an arrival lag -> ``test_nightly_digest_said_after_turn`` fails (a correction 2 minutes after the turn
+  reads as not later).
 """
 from __future__ import annotations
 
@@ -215,9 +215,9 @@ def test_pendant_candidate_said_at():
 
 
 def test_nightly_digest_said_after_turn():
-    """The nightly digest's re-read of a morning turn: a row the member said in the afternoon is "said after"; the row the
-    turn digest wrote seconds after the SAME turn is not (arrival trails speech by up to ``ARRIVAL_LAG_S``); unknown
-    times change nothing."""
+    """The nightly digest's re-read of a morning turn: a row the member said in the afternoon is "said after"; a row with no
+    ``said_at`` is dated by its arrival as is, so a correction made 2 minutes after the turn counts as later (no invented
+    lag); a stamped earlier ``said_at`` does not; unknown times change nothing."""
     turn = BASE.timestamp()
     tx = memory_digest.Transcript("I live in Dunedin", turns=(("m-1", "I live in Dunedin"),),
                                   times=(BASE.isoformat(),))
@@ -227,7 +227,11 @@ def test_nightly_digest_said_after_turn():
     same_turn = {"added_ts": turn + 40}
     stamped_earlier = {"added_ts": turn + 5 * 3600, "said_at": turn - 3600}
     assert memory_digest.said_after_turn(afternoon, turn) is True
-    assert memory_digest.said_after_turn(same_turn, turn) is False
+    assert memory_digest.said_after_turn(same_turn, turn) is True
+    correction = {"added_ts": turn + 120}                 # made 2 minutes later, no said_at: later, not "same turn"
+    assert memory_digest.said_after_turn(correction, turn) is True
+    assert memory_digest.said_after_turn({"added_ts": turn - 60}, turn) is False                       # control: arrived before
+    assert memory_digest.said_after_turn({"added_ts": turn + 120, "said_at": turn - 5}, turn) is False  # control: stamped earlier
     assert memory_digest.said_after_turn(stamped_earlier, turn) is False
     assert memory_digest.said_after_turn(afternoon, None) is False and memory_digest.said_after_turn({}, turn) is False
 

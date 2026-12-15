@@ -2228,10 +2228,6 @@ def locate_turn(item: dict, fact: str, user_text: str) -> tuple[str | None, str 
     return span, None
 
 
-#: a row learned live (no ``said_at``) arrives up to this long after its turn was said (the turn digest runs after the reply)
-ARRIVAL_LAG_S = 300.0
-
-
 def turn_said_at(chat_text: str, turn_id: str | None) -> float | None:
     """When the day's turn ``turn_id`` was said (epoch seconds), from the loader's ``Transcript.times``; None when the
     loader kept no times or the turn is not one of the day's (a bare ``str`` transcript, a content-addressed id)."""
@@ -2251,14 +2247,15 @@ def turn_said_at(chat_text: str, turn_id: str | None) -> float | None:
 
 def said_after_turn(meta: dict, turn_said: float | None) -> bool:
     """Was the stored row SAID after the turn the nightly digest is reading (``memory_temporal.said_time``)? A row with no
-    ``said_at`` is dated by its arrival, which trails its turn by up to ``ARRIVAL_LAG_S``. False when either time is unknown:
+    ``said_at`` is dated by its arrival, taken as is (no invented lag: a correction made minutes after the turn must count as
+    later). False when either time is unknown:
     the digest then behaves as it always has."""
     from memory_temporal import said_time
 
     ts, exact = said_time(meta or {})
     if ts is None or turn_said is None:
         return False
-    return ts - (0.0 if exact else ARRIVAL_LAG_S) > turn_said
+    return ts > turn_said
 
 
 class ExtractorError(RuntimeError):
