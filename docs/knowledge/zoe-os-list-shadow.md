@@ -1,130 +1,112 @@
 ---
 type: Reference
-title: Zoe OS list-add shadow - every real list add is also proposed to a kernel, off the turn
-description: Flag-dark ZOE_OS_LIST_SHADOW=off|shadow. The live list add stays the only writer; a Zoe OS kernel records the event and a receipt in its own store and the two outcomes are compared as codes in one log line per add. Where list add happens, the socket boundary, the unit, forget reach, what "the same" means, and the owner's turn-on and rollback steps.
-tags: [zoe-os, shadow, lists, kernel, forget, privacy, flag-dark]
-timestamp: 2026-11-15T00:00:00Z
+title: Zoe OS lists door - the kernel decides list changes; the erase order and the roster that make it safe
+description: ZOE_OS_LISTS=kernel (live since 2026-11-19). Where a list change happens, the socket boundary, the kernel state folder, how a forget is ordered against asks, and how the roster follows the accounts. The earlier watch-only shadow ended with the flag.
+tags: [zoe-os, lists, kernel, forget, privacy, roster]
+timestamp: 2026-11-30T00:00:00Z
 ---
 
-# Zoe OS list-add shadow
+# Zoe OS lists door
 
-**Status 2026-11-15: built, flag-dark (`ZOE_OS_LIST_SHADOW` unset = `off`). Nothing in this page is live.** The owner asked for "list add
-running through the kernel in shadow"; the brain-bridge lab record (`docs/architecture/zoe-os-brain-bridge.md` on the lab stack, PR #2609)
-named lists as the first live candidate: "run it flag-dark in shadow mode first, with the old tool still authoritative and receipts compared
-for a week". This is that, and no more: there is no `on`, the kernel never changes the household's list.
+**The watch-only stage ended on 2026-11-19, when lists moved behind `ZOE_OS_LISTS=kernel` (live since).** The kernel now decides
+list changes and records who and which turn; `list_service` still changes the data. The old side-by-side comparison
+(`ZOE_OS_LIST_SHADOW`, `ZOE_OS_SHADOW_VERBS`, the `OS_SHADOW_ACT` lines and `scripts/maintenance/os_shadow_report.py`) is not
+how any area is switched on. Switch-on, check and roll-back steps for every area are in
+[the cutover plan](../architecture/zoe-os-cutover-plan.md); the shared mechanism (door, flag, log line) is in
+[zoe-os-integration.md](zoe-os-integration.md). Labels: **[code]** read in the source, **[lab]** run against the lab kernel.
 
-Labels: **[code]** read in the source, **[lab]** run against a fake or the lab kernel, **[inferred]** reasoned, **[not run]**.
+## 1. Where a list change happens [code]
 
-## 1. Where a list add happens today (every path) [code]
+Every path ends in `list_service` (the add functions and the REST create-item route), which is where the door asks:
 
-One live write core is two functions and a REST route. Every path below ends in one of them; the shadow hook sits AFTER each commit.
-**The hook call sites and their writer-coverage test arrive later in the stack (#2623-#2631)**; this PR is the client alone.
+- voice or chat fast tier, the brain's tool (`/api/system/intent-dispatch`), the guest-at-the-panel household add;
+- the MCP tool `list_add_item`;
+- the pendant day review applying an approved item;
+- the Skybridge voice resolver (its own insert in `_add_spoken_items`);
+- the UI / REST add-item route;
+- an accepted suggestion (after its transaction) and the trip packing list Zoe makes itself.
 
-| Path | Entry | Reaches the write through | Hook |
-|---|---|---|---|
-| Voice / chat fast tier, brain tool (`/api/system/intent-dispatch`), guest-at-the-panel household add | `intent_router.py:5244` `_execute_list_add_direct` (`:3047`; guest table `:4198`); intent-dispatch is `routers/system.py:2342` | `list_service.add_items_to_list` (`list_service.py:669`) | `list_service.py:689`, `source=spoken` |
-| MCP tool `list_add_item` (the brain's tool lane) | `mcp_server.py:1506` | `list_service.add_items_to_list` | same (`source=spoken`) |
-| Pendant day review applying an approved list item | `omi_review_apply.py:148` | `list_service.add_item_to_list` (`list_service.py:534`), no receipts list | `list_service.py:609` / `:655`, `source=single` |
-| Skybridge voice resolver ("add X to the shopping list" at the panel) | `routers/voice_tts.py:4623` `resolve_skybridge_request` -> `skybridge_service.py:3569` -> `_resolve_list_add_item` (`:4882`) and the "this list" path `:4626` | its own inline INSERT in `_add_spoken_items` (`skybridge_service.py:4786`) | `skybridge_service.py:4871`, `source=skybridge` |
-| UI / REST "add an item" | `routers/lists.py` `POST /{list_type}/{list_id}/items` | `create_item_record` directly | `routers/lists.py:389`, `source=rest` |
-| Zoe's own accepted offer (`pending_suggestions.py:887`), the trip packing list (`anticipation.py:620`) | an offer the member accepted | inline INSERT / `create_item_record` | **not shadowed**, with a reason each in `tests/test_os_shadow.py` `NOT_SHADOWED` |
-
-**The seam.** There is no single function all four share: `write_receipts.record(user, "list", row_id, why)` is called by all of them but
-carries no item, no list and no outcome. So the hook is four one-line calls, and a static test
-(`test_every_list_item_writer_is_shadowed_or_named_with_a_reason`) scans every non-test module for `INSERT INTO list_items` /
-`create_item_record(`: a NEW writer must call `os_shadow.note_add` or be added to `NOT_SHADOWED` with a reason, so a path cannot silently
-escape the shadow. The hook is given `(member, source, list type, list name, normalised item, landed)`; `landed` is False for an item that
-was already open or a replayed duplicate (counted as `live_noop`, never proposed: the kernel would otherwise record an add that never
-happened). The fast tier, the brain tool and MCP all arrive as `source=spoken`; the shadow cannot tell them apart [code].
+A spoken "remove X from the list" deletes the item. A static test scans every module that inserts a list item, so a new writer
+must call the door or be named with a reason.
 
 ## 2. The boundary [code]
 
-`labs/AGENTS.md` forbids wiring lab code into `zoe-data`. So `services/zoe-data/os_shadow.py` imports nothing from `labs/` and does not
-add it to `sys.path` (pinned: `test_zoe_data_never_imports_the_lab_kernel`). It speaks the kernel's **socket protocol v1**:
+`labs/AGENTS.md` forbids wiring lab code into zoe-data, so `services/zoe-data/os_shadow.py` imports nothing from `labs/`. It
+speaks the kernel's socket protocol v1: a 4-byte big-endian length plus a UTF-8 JSON object; on connect the kernel sends a
+nonce and the client answers with an HMAC-SHA256 proof of its credential. `tests/test_os_shadow_contract.py` runs the client
+against the real kernel process and asserts the wire version and the ops match; it is skipped with a named reason when
+`labs/zoe-os` is absent.
 
-* frame = 4-byte big-endian length + UTF-8 JSON object (`labs/zoe-os/zoe_os/wire.py`);
-* on connect the kernel sends `{"v":1,"nonce":hex}`; the client answers `{"v":1,"skill":name,"proof":HMAC-SHA256(credential, nonce)}`;
-* requests `{"v":1,"id":n,"op":op,"args":{...}}`, replies `{"ok":true,"result":...}` or `{"ok":false,"error":{"code","reason"}}`;
-* the client uses three identities and four ops: `voice` (publish an `utterance` for the member: the cause), `brain` (`act` `list.add`
-  citing that event), `panel` (a trusted surface: `forget`). `describe` is not needed: the action name and arguments are fixed here.
+## 3. The kernel and its state [code]
 
-**How the two cannot drift silently.** `tests/test_os_shadow.py` runs the client against an in-process FAKE kernel written from the spec.
-`tests/test_os_shadow_contract.py` (later in the stack, with the kernel verbs: #2623-#2631 and the kernel branch) runs it against the REAL lab kernel (`labs/zoe-os/shadow_daemon.py` in a subprocess) and asserts
-`WIRE_VERSION == wire.VERSION` and that every op and argument the client sends is in `wire.OPS`. It is **skipped with a named reason**
-("the lab Zoe OS kernel is not in this tree: contract unproven") when `labs/zoe-os` is absent, so the zoe-data side can land on `main`
-without the lab stack and the contract test starts running the day both are present. Until then the wire is pinned by the fake only [inferred].
+- Unit `zoe-os-shadow-kernel.service` (user unit, same OS user as zoe-data; a separate process and credential boundary, not a
+  separate OS user). State is `~/.zoe/os-shadow/` (mode 0700, outside the checkout): `k.sock`, `creds.json` (0600, re-issued at
+  every start), `people.json` (the roster), `kernel/zoe-os.db`, `pending-forgets.json`.
+- When the kernel is down, a change proceeds and logs `not_checked`; a 5 s circuit stops zoe-data reconnecting per change. The circuit opens only when the kernel is not there (the connect or handshake fails, credentials unreadable, a connection made for the call dies mid-request): a reply that misses its budget fails that one call and drops its connection, and a connection the kernel closed while idle is reopened once inside the same budget.
+- Always create the state folder with `os_shadow.py --init` and restore it with `os_shadow.py --restore <backup copy>`, never by
+  hand: the folder carries a settle marker, and a hand copy makes the kernel refuse to start and zoe-data treat the data as
+  present (every forget then fails closed until the folder is removed or restored through the tool). `--restore` brings back only
+  parked forgets and, if none exists, the roster, never the kernel's record. The off-box backup leaves `~/.zoe/os-shadow` out.
 
-## 3. The kernel in production [code, owner steps in section 7]
+## 4. Privacy and forget [code; lab for the kernel's own forget]
 
-| Question | Answer |
-|---|---|
-| who starts it | the owner, once: `scripts/setup/systemd/zoe-os-shadow-kernel.service` (a user-unit TEMPLATE, **not installed by any PR, never auto-enabled**) |
-| as which user | the same user as zoe-data (`zoe`); the kernel is a separate PROCESS and credential boundary, not a separate OS user. The brain-bridge record's own caveat applies: a process under the same OS user can read the kernel's files; the socket is not the whole boundary [lab record] |
-| where | `~/.zoe/os-shadow/` (`ZOE_OS_SHADOW_DIR`), mode 0700, **not inside the checkout**: `k.sock`, `creds.json` (0600, re-issued at every start), `people.json` (the roster), `kernel/zoe-os.db` (the spine), `pending-forgets.json` |
-| what runs | `labs/zoe-os/shadow_daemon.py`: the lab kernel + the lab `Lists` driver + the `Keeper` that erases the driver's rows when the kernel forgets. The driver's rows are **in memory**; the durable record is the spine (events + receipts) |
-| when it is down | the shadow logs ONE line per add with `result=kernel_unavailable` and carries on; a 5 s circuit stops it reconnecting per add; the live add is untouched. `Restart=on-failure` brings it back; the client re-reads `creds.json` on every reconnect, so a re-issued credential needs no zoe-data restart |
-| supervision | systemd only. There is no watchdog: a dead shadow is visible in the report (`kernel_unavailable` count), by design not an alarm |
-| roster | the kernel is built with a fixed list of members (`people.json`, read at start). A member not in it is **never proposed** (`member_not_in_roster`), because the kernel could not forget what it recorded about a person it does not know. Add a member = regenerate `people.json` and restart the unit |
+The kernel record holds household words (list items, reminder notes) in its events and receipts, so it is reached by every
+eraser: `MemoryService.delete_user` calls `os_shadow.forget_user` fail-closed; entity forget (`memory_forget_cascade`, step
+`os_shadow`) and topic forget (`forget_topic`) call the kernel's scoped forget, and a scope the kernel cannot match falls back to
+a whole-member forget. A forget the kernel cannot confirm is parked (`pending-forgets.json`, replayed before the next job, with
+the flag on or off), the caller is told it failed, and that member's later changes are dropped from the kernel record until it
+is confirmed. Only the kernel's documented reply (`{"count": int, "upto": int}`) counts as forgotten. `forget_reach.py` lists
+the store.
 
-## 4. Privacy and forget
+## 5. A forget is ordered against asks by the kernel [code; lab]
 
-(Lands with the forget-reach PR of this stack: `delete_user`, the entity cascade and the topic forget send the kernel a forget, fail-closed while shadow is on. Until then the flag must not be turned on.)
+A door has its own thread and connection, so an ask, or the report of an allowed ask, can reach the kernel after a later forget
+of a member it names. A check in zoe-data cannot close that, so the order is the kernel's:
 
-## 5. What "the same" means [code]
-
-The comparison is made for each list add that really landed (`os_shadow.compare`):
-
-| field | live | kernel |
+| on the wire | carries | read by |
 |---|---|---|
-| member | the acting member id | the receipt's `on_behalf_of` (the act is for that member or refused) |
-| list | the list NAME the writer resolved, sent as `list` | echoed only if the kernel's driver reports it |
-| item | the stored, normalised text (`normalize_item_text`) | `proof.item` of the read-back |
-| outcome class | `added` | `verified` / `unverified` / `uncertain` / `refused` |
+| ask `stamps` | `{member id: [boot, count]}` for the acting member and the owner, read when the ask is made | the area's door in the kernel |
+| report `stamps` | the same stamps the ask carried | the same door |
+| `forget` `stamp` | `[boot, count]` for the subject, whole-member and area forgets only | `spine.forget`, kept as the member's erase mark (an area forget: their mark for that area) |
+| `forget` `area` | `memory`: a row or turn forget (`os_shadow.forget_for_erase`) while a door is on and the shadow is off | `spine.forget`, `Door.records`: only that area's records of the member; a member the kernel holds anything of beyond door records (the shadow's, from any time) is forgotten WHOLE instead, and the reply adds `scope` (`area` / `person`); a reply to an area forget WITHOUT `scope` (a kernel that took `area` but did not check) is followed by the whole member, stamped |
 
-Result codes (the closed set; one per add): `match`, `kernel_refused_live_did` (with `reason=` `no_grant|manifest|params|cause|forgotten|other`),
-`kernel_unverified_live_did`, `item_differs`, `list_differs`, `member_differs` (a verified receipt for ANOTHER member) and `member_unproven` (a receipt
-that names no member), `kernel_malformed` (`reason=crossed` when the reply's `v` / `id` is not this request's: a stale or crossed reply is never the answer),
-`kernel_unavailable`, `timeout`,
-and not-compared codes `member_not_in_roster`, `dropped_erased`, `queue_full`, `live_noop` (`live=noop`), `worker_down`, `no_input` (no member
-or no item) and `shadow_error` (the shadow's OWN failure: `reason=hook` at the door, `worker` in the worker, `code` for a code outside the set).
-With the flag on, EVERY `note_add` call writes exactly one line, with the same eight fields, through the one emitter `_finish`; `RESULTS` in
-`os_shadow.py` is exactly the set that can be written (both pinned in `tests/test_os_shadow.py`). `kernel_did_live_refused` exists in the comparator
-and is tested, but **no call site feeds a live refusal yet** [code]: only landed adds are proposed, so the "kernel did it, live refused" row of
-the week's table will read zero by construction, not by evidence. `list_differs` is likewise **not measurable with the lab driver**: it is told
-the list, it does not resolve one, and its read-back is `{"item"}` only. Both become meaningful when a kernel driver owns list resolution.
+- `boot` is when this zoe-data process started; `count` is the number of whole-member forgets of that member the kernel has
+  confirmed to this process (`os_shadow.erase_stamp`). Compared as a pair, so a later process is always newer.
+- The mark (`erase_stamps` in the kernel database) is one row per forgotten member, under the keyed hash the forget ledger uses.
+  It names nobody and survives a kernel restart.
+- An ask whose stamp for the actor or the owner is not strictly newer than that member's mark records nothing that names anyone.
+  If the kernel would have allowed it the answer is `erased`, which zoe-data logs as `not_checked reason=erased` and lets the
+  change proceed; a refusal by the permission table stands.
+- A whole-member forget carries its stamp while any door is on, not only the lists door. Entity and topic forgets carry none.
+  A row or turn forget is an AREA forget of `memory`, stamped; an older kernel answers it `bad_request` and is sent the whole
+  member, stamped, instead (the safe side).
+- An older kernel answers `bad_request` to a stamped forget; the client re-sends it without a stamp, and stamped asks then end
+  `not_checked reason=protocol`.
+- Limit: if the wall clock was ahead when an earlier zoe-data process started, a member forgotten by that process reads as
+  `erased` until the clock passes that start.
+- Every caller that creates something for an owner takes `stamps_now()` as its first statement and passes it as `stamps_at`; a
+  scan test pins it.
 
-The log line (INFO, logger `os_shadow`, in `~/.zoe-logs/zoe-data.*`) carries **no item, no list name, no person**:
+Tests: `labs/zoe-os/tests/test_lists_erase_order.py`, `services/zoe-data/tests/test_lists_kernel_door.py`,
+`tests/test_os_shadow_contract.py`.
 
-    OS_SHADOW_LIST_ADD src=spoken cls=shopping live=added kernel=verified result=match reason=- hop_ms=0.9 q_ms=0.1
+## 6. The roster follows the accounts, with no restart [code; lab]
 
-Every field is from a closed set (`os_shadow.SOURCES`, `CLASSES`, `LIVE`, `KERNEL_STATES`, `REASONS`, `RESULTS`) or a number; `_finish`
-maps anything else to `other` / `none`, so no caller argument can put text in the line or a counter key. `src` is one of
-`spoken|single|skybridge|rest|suggestion|service|other`; `cls` is `shopping|todo|personal|other`. `hop_ms` is the kernel round trip (publish + act);
-`q_ms` the wait in the queue. `scripts/maintenance/os_shadow_report.py` turns a week of these lines into the table.
+The kernel refuses (`unknown_person`) a change by, or on something owned by, anyone its roster does not name.
 
-## 6. Speed and safety of the hook [lab]
+- **zoe-data rewrites it.** When a door is about to ask for an actor or owner the roster this process last read or wrote does not
+  name, `people.json` is rewritten from the accounts in a task of its own (any door, as the reminders door record states). The
+  triggering ask waits at most 60% of its own budget for it. A member the roster does not name triggers a rewrite for every
+  door.
+- **Rate limits.** One rewrite at a time, never sooner than 10 s after the last began; one id asks for a rewrite at most every
+  10 minutes; while changes are being made the roster is also refreshed every 15 minutes. An unchanged roster is not rewritten,
+  an empty one is never written, and the service never creates the state folder or the first roster.
+- **Demo roles survive.** Roles stated by hand for synthetic ids (`--write-roster-from-accounts DEMO_ID=ROLE ...`) are kept in
+  `demo-roles.json` beside the roster and read by every rewrite.
+- **The kernel re-reads the file when it changes** (one `stat` before each ask and report; opened only when it moved). A new
+  member gets the role stated; an entry that does not say otherwise is least access; a member taken off the file loses their
+  grant but stays a known, forgettable person while the kernel holds a record for them.
+- One log line per rewrite, codes only: `ZOE_OS_ROSTER result=written|same|no_roster|empty|failed`.
+- Limits: a role change reaches the kernel within 15 minutes of activity, not at once; no guardian links are written yet.
 
-The hook is a flag read and, with the flag on, one bounded `queue.put_nowait`. The socket work is on one daemon thread. Measured in
-`tests/test_os_shadow.py::test_the_hook_costs_almost_nothing` (2000 adds, system python 3.10, box under test-lane load): **flag off p95
-0.005 ms; flag on p95 0.011 ms** per add, against a target of under 5 ms. This is the time added on the caller; it does not include the
-worker thread's GIL share while it talks to the socket [not measured] and was not measured under a real turn [not run].
-
-Any unavailability (a failed connect, unreadable or missing credentials, a connection the kernel accepted then closed or timed out
-mid-request) opens the 5 s circuit, so a broken kernel costs one attempt, not one per add. A slow kernel is cut off by ONE budget per add (1.5 s from when the worker takes it): every connect, handshake, publish, act and read draws
-on what is left, each also capped at 0.5 s, so a stall at any stage ends the add as `timeout` within the budget
-(`test_one_deadline_per_add_covers_every_socket_stage`); a full queue (64) drops and counts; nothing the worker does can raise
-into a turn (`test_the_live_add_is_identical_with_the_shadow_off_dead_or_on`: the rows the live path writes and the outcome it returns are identical
-with the flag off, with the kernel dead, refusing, closing the connection mid-call, or answering garbage).
-
-## 7. Owner steps
-
-(Lands with the last PRs of this stack. Nothing is turned on by any PR.)
-
-## 8. Not done, not proven
-
-* Not run against a real turn on the live box; not measured under real load. The kernel hop number the brain-bridge record gives (about 0.75 ms
-  p50 in the lab) is the lab's, not this client's [inferred].
-* The kernel driver's list is in memory, has no dedupe and no list resolution: a week of shadow proves the record, receipts, availability,
-  latency and forget reach, not that the kernel could replace the live list logic (dedupe, household/personal visibility, list resolution).
-* Children are treated as adults in the shadow roster (no guardian model in `users`); not a consent model for anything authoritative.
-* `reminders` and `alarms` are not shadowed.
+Tests: `labs/zoe-os/tests/test_roster_sync.py`, `services/zoe-data/tests/test_os_roster_sync.py`.

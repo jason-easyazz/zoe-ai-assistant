@@ -621,6 +621,9 @@ async def cluster_is_me(db, user_id: str, cluster_id: str) -> int:
 
 async def _resolve_person(db, user_id: str, person_id: Optional[str], name: Optional[str], ref: str) -> dict:
     import contacts_store as cs
+    import people_service
+
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door (a member's tag can make a contact): before anything is awaited
     if person_id:
         p = await cs.own_person(db, user_id, person_id)
         if not p:
@@ -637,7 +640,8 @@ async def _resolve_person(db, user_id: str, person_id: Optional[str], name: Opti
     if same:
         raise VoiceError("more than one of your people has that name - pick one", 409)
     now = cs.now_iso()
-    pid = await cs._create_person(db, user_id, clean, now=now)      # visibility 'personal': layer 2, never the household's
+    # visibility 'personal': layer 2, never the household's. A member's tag (or their guided enrolment of a guest) drives this.
+    pid = await cs._create_person(db, user_id, clean, now=now, actor=user_id, stamps_at=stamps_at)
     await cs.add_field(db, user_id, pid, kind="name", value=clean, provenance="entered_by_member", provenance_ref=ref)
     return {"id": pid, "name": clean, "birthday": None, "relationship": None, "created": True}
 
@@ -929,6 +933,9 @@ async def purge_people(db, user_id: str, person_ids: Iterable[str]) -> int:
         return 0
     ph = _qs(len(ids))
     n = 0
+    import named_guest_memory      # a named guest's remembered panel conversations go with their voice (the same person, this layer)
+
+    on_panels = await named_guest_memory.panel_guest_ids(db, user_id, ids)       # read before the erase: the panels are told after it
     for (vp,) in await _all(db, f"SELECT id FROM learned_voiceprints WHERE owner_user_id = ? AND people_id IN ({ph})", (user_id, *ids)):
         n += await _run(db, "DELETE FROM learned_voiceprint_segments WHERE voiceprint_id = ?", (vp,))
     n += await _run(db, f"DELETE FROM learned_voiceprints WHERE owner_user_id = ? AND people_id IN ({ph})", (user_id, *ids))
@@ -936,10 +943,9 @@ async def purge_people(db, user_id: str, person_ids: Iterable[str]) -> int:
                         f"WHERE user_id = ? AND tagged_person_id IN ({ph})", (user_id, *ids))
     n += await _run(db, f"UPDATE omi_segments SET suggested_person_id = NULL, suggested_score = NULL "
                         f"WHERE user_id = ? AND suggested_person_id IN ({ph})", (user_id, *ids))
-    import named_guest_memory      # a named guest's remembered panel conversations go with their voice (the same person, this layer)
-
     n += await named_guest_memory.erase_people(db, user_id, ids)
     await db.commit()
+    await named_guest_memory.drop_from_panels(on_panels)
     return n
 
 

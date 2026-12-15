@@ -118,11 +118,14 @@ class FakeDb:
                 }
             )
             return "INSERT 0 1"
-        if "UPDATE events SET start_time" in sql:
+        if sql.startswith("UPDATE events SET") and "start_time" in sql:
+            import re as _re
+            cols = {name: args[int(n)] for name, n in _re.findall(r"(\w+) = \$(\d+)", sql)}      # SET columns, then the WHERE id / user_id
+            who = {"id": cols.pop("id"), "user_id": cols.pop("user_id")}
             updated = 0
             for event in self.events:
-                if event.get("id") == args[2] and event.get("user_id") == args[3]:
-                    event["start_time"] = args[1]
+                if all(event.get(k) == v for k, v in who.items()):
+                    event.update(cols)
                     updated += 1
             return f"UPDATE {updated}"
         if "INSERT INTO lists" in sql:
