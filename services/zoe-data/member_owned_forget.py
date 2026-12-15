@@ -138,8 +138,7 @@ async def _people(r: _Run, uid: str) -> None:
             await r.run(f"UPDATE {t} SET person_id = NULL WHERE person_id IN ({', '.join('?' * len(part))})", tuple(part))
     for t in ("people_field_values", "person_activities", "person_bucket_list", "person_gift_ideas", "person_important_dates"):
         await r.by_ids(f"DELETE FROM {t} WHERE person_id", mine)
-    await r.by_ids("DELETE FROM person_relationships WHERE person_a_id", mine)
-    await r.by_ids("DELETE FROM person_relationships WHERE person_b_id", mine)
+    # the edges of these contacts go with them: person_relationships.person_a_id / person_b_id are ON DELETE CASCADE (alembic 0007)
     await r.by_ids("DELETE FROM people WHERE id", mine)
 
 

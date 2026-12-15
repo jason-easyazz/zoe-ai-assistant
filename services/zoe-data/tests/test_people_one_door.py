@@ -38,6 +38,7 @@ PEOPLE_NAMED = {
     "named_relations.py": "automatic: an extractor mints the people a member's relations name; nobody is acting",
     "person_health.py": "automatic: a score",
     "memory_forget_cascade.py": "the eraser, and its undo",
+    "member_owned_forget.py": "the eraser of a deleted member's own private contacts (edges go with them by ON DELETE CASCADE)",
 }
 EDGE_NAMED = {"person_merge.py": "shared mechanics: a merge re-points edges", "memory_forget_cascade.py": "the eraser, and its undo"}
 #: ... and WHERE in each named module, by function, with the exact number of write statements (as the memory rows' scan
@@ -51,6 +52,7 @@ PEOPLE_WRITERS = {
     ("named_relations.py", "_mint_owned_people"): 3, ("named_relations.py", "_set_role_if_blank"): 3,
     ("person_health.py", "recalc_and_save"): 2,
     ("memory_forget_cascade.py", "_run"): 1, ("memory_forget_cascade.py", "restore_contacts"): 1,
+    ("member_owned_forget.py", "_people"): 1,
     ("routers/people.py", "mark_person_read"): 1, ("routers/people.py", "add_activity"): 1,       # the two counters (NOT_YET)
 }
 EDGE_WRITERS = {

@@ -11,8 +11,8 @@ import sql_scan
 
 pytestmark = pytest.mark.ci_safe
 ROOT = Path(__file__).resolve().parents[1]
-# Erasure uses dynamically named tables, so has no literal SQL exemption.
-ERASERS = {}
+# Named eraser: the module is listed with its reason; any other module with a literal list write is an offender.
+ERASERS = {"member_owned_forget.py": "a member delete erasing that member's own private lists and their items (owner decision 2026-11-15)"}
 WRITE = sql_scan.write_pattern("lists", "list_items")
 
 

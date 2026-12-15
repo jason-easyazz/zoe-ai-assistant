@@ -296,7 +296,9 @@ WRITERS = {
                     {"list_service.py::rename_item_on_list": "OUT OF SCOPE: the merge retires a duplicate row; a correction, not a remove",
                      "list_service.py::remove_item_record": "The shared row writer; callers retain commit ownership",
                      "skybridge_service.py::_resolve_list_remove_item": "Calls the service hook after commit",
-                     "routers/lists.py::delete_item": "Calls the service hook after commit"}),
+                     "routers/lists.py::delete_item": "Calls the service hook after commit",
+                     "member_owned_forget.py::_lists": "A member delete erasing that member's own private lists; the member is gone, "
+                                                       "there is no remove for the kernel to shadow"}),
 }
 
 
