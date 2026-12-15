@@ -79,15 +79,19 @@ def _fakes(monkeypatch, action, match_id, *, pii_reject=False):
     ma.is_candidate = lambda ref: False
     ms = types.ModuleType("memory_service")
     ms.scrub_pii = lambda text: (text, pii_reject)
+
+    async def _scrub_async(text, **_k):                                 # the async form expert_dispatch awaits
+        return text, pii_reject
+    ms.scrub_pii_async = _scrub_async
     for mod in (mq, mm, ma, ms):
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
 
-def _ingest(svc):
+def _ingest(svc, **_kw):
     import expert_dispatch
     return asyncio.run(expert_dispatch._ingest_or_supersede(
         svc, FACT, user_id="user-test-1", source="test", session_id="sess-1", user_turn_id=None,
-        memory_type="fact", confidence=0.9, tags=[]))
+        memory_type="fact", confidence=0.9, tags=[], acting=__import__("memory_actor").AUTOMATIC))
 
 
 @pytest.mark.parametrize("action,match_id,ref,pii,marker,outcome", [
@@ -431,7 +435,9 @@ def test_kind_refusal_tag_is_a_safe_reducer():
 
 #: os_shadow.py: an ALLOWLIST, not a denylist. Every argument of every logger call there is one of these names, each mapped onto a
 #: closed set (or a number) by ``os_shadow._finish`` before the line is written, or ``type(exc).__name__`` (a program identifier).
-OS_SHADOW_LOG_FIELDS = {"source", "cls", "live", "kernel_state", "result", "reason", "hop_ms", "q_ms"}
+OS_SHADOW_LOG_FIELDS = {"verb", "source", "cls", "live", "kernel_state", "result", "reason", "hop_ms", "q_ms",
+                        "decision", "ask_ms", "area",   # the door (``_door_log`` clamps each to its closed set first)
+                        "code"}     # the forget path: ``type(exc).__name__`` or ``"queue_full"`` (pinned below)
 
 
 def _os_shadow_log_args(src: str) -> list:
@@ -461,7 +467,17 @@ def test_os_shadow_maps_every_logged_field_onto_its_closed_set():
     import os_shadow
 
     src = (ROOT / "os_shadow.py").read_text("utf-8")
-    for name, closed in (("source", "SOURCES"), ("cls", "CLASSES"), ("live", "LIVE"), ("kernel_state", "KERNEL_STATES"),
+    for name, closed in (("verb", "VERBS"), ("source", "SOURCES"), ("cls", "CLASSES"), ("live", "LIVE"), ("kernel_state", "KERNEL_STATES"),
                          ("reason", "REASONS")):
         assert f"{name} if {name} in {closed}" in src or f"in {closed} else" in src, name
-        assert isinstance(getattr(os_shadow, closed), tuple)
+        assert isinstance(getattr(os_shadow, closed), (tuple, dict))
+
+
+def test_os_shadow_forget_code_is_a_class_name_or_queue_full():
+    tree = ast.parse((ROOT / "os_shadow.py").read_text("utf-8"))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "code" for t in n.targets):
+            v = n.value
+            ok = (_closed(v) or (isinstance(v, ast.Constant) and v.value in ("", "queue_full"))
+                  or (isinstance(v, ast.IfExp) and isinstance(v.body, ast.Constant) and _closed(v.orelse)))
+            assert ok, n.lineno

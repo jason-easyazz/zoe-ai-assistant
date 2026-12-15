@@ -119,7 +119,7 @@ change → no replay gate).
 instant Zoe hears "my brother Daniel" — is inherently a **voice-path change** (replay-gated), because
 `/ws/voice/` is a per-session request/response loop that only paints cards *during* a turn (it does
 not subscribe to the `push.py` broadcaster, and skybridge has no ledger-poll render loop). On voice,
-P1 already makes the brain *speak* the offer. Live-kiosk render verification (@192.168.1.61) is the
+P1 already makes the brain *speak* the offer. Live-kiosk render verification (@<panel-address>) is the
 operator step.
 
 ### Mechanism reference (why chat.html was the wrong file)

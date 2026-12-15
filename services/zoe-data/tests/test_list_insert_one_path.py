@@ -25,6 +25,7 @@ def _function(path, name, **namespace):
     tree = ast.parse((ROOT / path).read_text())
     node = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == name)
     namespace.update(uuid=uuid, Any=object)
+    namespace.setdefault("os_shadow", __import__("os_shadow"))  # the shadow hook is a flag-dark no-op here
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(ROOT / path), "exec"), namespace)
     return namespace[name]
 
@@ -190,3 +191,53 @@ def test_only_one_item_insert_function():
 def test_scan_negative_control(tmp_path, sql, method):
     (tmp_path / "planted.py").write_text(f"async def rogue(db):\n    await db.{method}({sql}, [])\n")
     assert _insert_sites(tmp_path) == {("planted.py", "rogue")}
+
+
+@pytest.mark.asyncio
+async def test_the_spoken_skybridge_add_shadows_the_list_it_landed_on(monkeypatch):
+    """The panel's "add X to the shopping list" can land on a household list called something else ("Groceries"): the Zoe OS shadow
+    is told THAT list (``landed_name``), while the split rule keeps the spoken name exactly as before."""
+    import os_shadow
+
+    seen = []
+    monkeypatch.setattr(os_shadow, "note_add", lambda *a, **k: seen.append(k["list_name"]))
+    db = NativeDB(recent=None, opened=[])
+    call = _function("skybridge_service.py", "_add_spoken_items",
+                     _maybe_commit=AsyncMock(), _audit_list_item=lambda *a: None,
+                     write_receipts=SimpleNamespace(record=lambda *a: None),
+                     panel_principal=SimpleNamespace(HOUSEHOLD_VIEWER="__household__"),
+                     logger=logging.getLogger("wp20"))
+    await call(db, "u1", "L1", "shopping", "Shopping", "milk", landed_name="Groceries")
+    await call(db, "u1", "L1", "shopping", "Shopping", "bread")                     # no resolved name given: the spoken one
+    assert seen == ["Groceries", "Shopping"]
+
+
+@pytest.mark.asyncio
+async def test_the_ordinary_spoken_skybridge_add_hands_on_the_resolved_lists_name(monkeypatch):
+    """The panel resolver ("add milk to the shopping list"): the household shopping list is called "Groceries"; the add is handed
+    to _add_spoken_items with landed_name "Groceries", so the shadow is told that list."""
+    import skybridge_service as sky
+
+    seen = {}
+
+    async def nothing(*a, **k):
+        return {}
+
+    async def find(intent, user_id, db, context, **_snapshot):
+        return "L1", "shopping"
+
+    async def name_of(db, list_id):
+        return "Groceries"
+
+    async def add(db, user_id, list_id, list_type, list_name, item_text, landed_name=""):
+        seen.update(list_name=list_name, landed_name=landed_name)
+        return ["milk"], [], ["I1"], "I1"
+
+    monkeypatch.setattr(sky, "_ensure_default_lists", nothing)
+    monkeypatch.setattr(sky, "_find_or_create_list", find)
+    monkeypatch.setattr(sky, "_list_name_of", name_of)
+    monkeypatch.setattr(sky, "_add_spoken_items", add)
+    monkeypatch.setattr(sky, "_resolve_lists", nothing)
+    intent = sky.SkybridgeIntent(domain="lists", action="add_item", list_type="shopping", item_text="milk")
+    await sky._resolve_list_add_item(intent, "u1", object(), None)
+    assert seen == {"list_name": "Groceries", "landed_name": "Groceries"}

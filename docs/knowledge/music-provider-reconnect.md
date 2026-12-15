@@ -55,4 +55,8 @@ says "I couldn't find <query> to play." (MA up, nothing found) or "Music isn't a
   and only for the catalogue types that were requested (a radio-only search is not degraded).
 - No account identifier is ever logged: `ytmusic_signin` logs that a sign-in or refresh happened and its outcome (and a
   redacted cookie length), never the username, the provider instance id or a cookie value. Pinned by `tests/test_ytmusic_signin.py`.
+- A new sign-in YouTube rejects is asked about AGAIN every `_REJECTED_RETRY_S` (6 s) until the session ends, never once: the
+  login cookie appears part-way through Google's sign-in, before YouTube accepts it. Seen 2026-12-14: one early "not signed
+  in" was remembered for the whole session, so a good sign-in was never saved and the phone page just sat there. If that
+  symptom returns, a second Reconnect + scan saves the sign-in the profile already holds (no second Google login).
 - The backend needs a zoe-data restart for the health flag and the in-place save to take effect.

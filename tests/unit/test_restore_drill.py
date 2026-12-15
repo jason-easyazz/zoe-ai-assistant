@@ -220,19 +220,28 @@ def _ha_tree(tmp_path: Path) -> Path:
     return ha
 
 
+@pytest.fixture
+def not_root():
+    """The export helper honours ``ZOE_HA_CONFIG_DIR`` only when it is NOT root (sudo strips the environment; a root caller
+    always reads the real HA config dir), so the two tests that export a temporary tree cannot pass as root.
+    Skips WITH the reason when run as root outside CI; under ``CI`` it runs (and would fail loudly) - a runner is never root."""
+    if os.geteuid() == 0 and not os.environ.get("CI"):
+        pytest.skip("zoe-ha-config-export ignores ZOE_HA_CONFIG_DIR when run as root: this test needs a non-root user")
+
+
 def _export(ha: Path) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, "-I", str(LIBEXEC / "zoe-ha-config-export"), "storage"],
                           capture_output=True, env={**os.environ, "ZOE_HA_CONFIG_DIR": str(ha)})
 
 
-def test_ha_helper_exports_storage_and_cloud(tmp_path):
+def test_ha_helper_exports_storage_and_cloud(tmp_path, not_root):
     r = _export(_ha_tree(tmp_path))
     assert r.returncode == 0
     with tarfile.open(fileobj=io.BytesIO(r.stdout), mode="r:gz") as t:
         assert sorted(t.getnames()) == [".cloud/c.json", ".storage/core.config_entries"]
 
 
-def test_ha_helper_never_follows_a_planted_symlink(tmp_path):
+def test_ha_helper_never_follows_a_planted_symlink(tmp_path, not_root):
     ha = _ha_tree(tmp_path)
     os.symlink(tmp_path / "outside" / "s.txt", ha / ".storage" / "planted")
     os.link(ha / ".storage" / "core.config_entries", ha / ".storage" / "hardlinked")
@@ -430,13 +439,29 @@ def test_preflight_night_window_quiet_busy_backup_alerts_low_memory_alerts(monke
     drill.preflight(day, 2000, active=lambda u: False)           # control: a clear Sunday morning runs
 
 
-def test_verify_timer_is_daily_morning_outside_the_night_window():
-    """Daily since 2026-11-14 (the drill self-gates to ~weekly): a refused Sunday used to wait a whole week."""
-    t = (SYSTEMD / "zoe-backup-verify.timer").read_text()
-    m = re.search(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):00$", t, re.M)
-    assert m and (int(m.group(1)), int(m.group(2))) == (5, 30)
-    delay = int(re.search(r"RandomizedDelaySec=(\d+)", t).group(1))
-    assert delay <= 600 and not ob.in_quiet_hours(datetime(2026, 10, 18, 5, 30))
+def test_verify_runs_nightly_as_the_last_stage_of_the_night_flow_not_on_its_own_timer():
+    """Daily (the drill self-gates to ~weekly: a refused night retries the next night). Since 2026-12-01 the night flow starts it, after the off-box backup it waits for."""
+    assert not (SYSTEMD / "zoe-backup-verify.timer").exists()
+    import sys as _sys
+    _sys.path.insert(0, str(REPO / "scripts" / "night"))
+    _sys.path.insert(0, str(REPO / "scripts" / "perf"))
+    import night_window as nw
+    order = {s.name: s.order for s in nw.FLOW_STAGES}
+    assert order["backup_verify"] == max(order.values()) and order["offbox_backup"] < order["backup_verify"]
+
+
+def test_the_drill_refuses_inside_the_night_window_but_not_in_the_flows_post_restore_stage(monkeypatch, tmp_path):
+    now = datetime(2026, 10, 18, 4, 30)
+    monkeypatch.setenv("NIGHT_DIR", str(tmp_path))
+    monkeypatch.delenv("NIGHT_FLOW_STAGE", raising=False)
+    with pytest.raises(ob.Refused):
+        drill.preflight(now, 2000, wait_s=0, active=lambda u: u == drill.NIGHT_UNIT, sleep=lambda s: None, mem_wait_s=0)
+    monkeypatch.setenv("NIGHT_FLOW_STAGE", "1")                         # the flow runs it INSIDE the night unit, after the sleep
+    monkeypatch.setattr(ob, "mem_available_mb", lambda: 4000)
+    drill.preflight(now, 2000, wait_s=0, active=lambda u: u == drill.NIGHT_UNIT, sleep=lambda s: None, mem_wait_s=0)
+    (tmp_path / "WINDOW_OPEN").write_text("{}")                         # ... but never while the sleep is open
+    with pytest.raises(ob.Refused):
+        drill.preflight(now, 2000, wait_s=0, active=lambda u: u == drill.NIGHT_UNIT, sleep=lambda s: None, mem_wait_s=0)
 
 
 def test_units_run_the_tracked_drill_and_host_backup():
