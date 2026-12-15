@@ -184,7 +184,7 @@ function bootEstate(html, modSrc) {
     onAsk: () => els.full.innerHTML.indexOf('talkBtn') >= 0,
     out: () => els.askOut,
     card: () => (els.askOut ? els.askOut.querySelector('[data-panel-card]') : null),
-    turn(heard, reply) { V.transcript(heard); V.thinking(); V.responding(reply); V.done(null); clock.advance(1300); },
+    turn(heard, reply, key) { V.transcript(heard); V.thinking(); V.responding(reply, key ? { turn: key } : undefined); V.done(null); clock.advance(1300); },
   };
 }
 
@@ -261,7 +261,7 @@ function runSuite(modSrc, html, execSrc) {
   const HEARD = 'how do i fold a paper womble', REPLY = 'First, crease the sheet in half. Then tuck the tail under.';
   check('B1 a card replaces the text of the same turn', () => {
     const e = bootEstate(html, modSrc);
-    e.turn(HEARD, REPLY);
+    e.turn(HEARD, REPLY, 't1');
     if (!e.onAsk() || e.out().textContent !== REPLY) return false;
     const ok = e.V.card({ panel_id: 'demo-panel-0001', turn: 't1', tree: STEPS_TREE });
     return ok === true && !!e.card() && e.out().textContent === '' && texts(e.card()).indexOf('Tuck the tail under') >= 0 && e.out().classList.contains('card');
@@ -273,6 +273,15 @@ function runSuite(modSrc, html, execSrc) {
     const ok = e.V.card({ tree: STEPS_TREE });
     e.V.thinking(); e.V.responding('A snark is harder.'); e.V.done(null); e.clock.advance(1300);
     return ok === false && !e.card() && e.out().textContent === 'A snark is harder.';
+  });
+  check('B2b a delayed card from an older turn never replaces a newer answer (same turn control: it shows)', () => {
+    const e = bootEstate(html, modSrc);
+    e.turn(HEARD, REPLY, 't1');
+    e.turn('and what about a snark', 'A snark is harder.', 't2');   // the newer answer is on screen
+    const old = e.V.card({ panel_id: 'demo-panel-0001', turn: 't1', tree: STEPS_TREE });
+    if (old !== false || e.card() || e.out().textContent !== 'A snark is harder.') return false;
+    const same = e.V.card({ panel_id: 'demo-panel-0001', turn: 't2', tree: STEPS_TREE });   // control
+    return same === true && !!e.card();
   });
   check('B3 a card never wakes or navigates the panel', () => {
     const e = bootEstate(html, modSrc);
@@ -380,6 +389,7 @@ const CONTROLS = [
   ['NC9 buttons shrink below a finger', () => [swap(MOD_SRC, '.pcd-action{min-height:56px', '.pcd-action{min-height:32px'), HOME, EXEC]],
   ['NC10 a tap does more than say its phrase', () => [swap(MOD_SRC, "if (o && typeof o.say === 'function') o.say(q);", "if (o && typeof o.say === 'function') { o.say(q); o.say(q); }"), HOME, EXEC]],
   ['NC11 the page shows a card for an old turn', () => [MOD_SRC, swap(HOME, "if(_cur!=='ask'||_ansTurn!==_turnSeq||_userTookOver)return false;", "if(_cur!=='ask'||_userTookOver)return false;"), EXEC]],
+  ['NC22 the page ignores the card\'s turn', () => [MOD_SRC, swap(HOME, "if(d.turn!==undefined&&d.turn!==null&&String(d.turn)!==_ansKey)return false;", ''), EXEC]],
   ['NC12 the page navigates to show a card', () => [MOD_SRC, swap(HOME, "if(_cur!=='ask'||_ansTurn!==_turnSeq||_userTookOver)return false;", "if(_cur!=='ask')show('ask');"), EXEC]],
   ['NC13 a new utterance keeps the waiting card', () => [MOD_SRC, swap(HOME, '_turnSeq++;_pendCard=null;', '_turnSeq++;'), EXEC]],
   ['NC14 an early card is dropped instead of waiting', () => [MOD_SRC, swap(HOME, 'if(_askFallT){_pendCard=d;return true;}', 'if(_askFallT){return false;}'), EXEC]],

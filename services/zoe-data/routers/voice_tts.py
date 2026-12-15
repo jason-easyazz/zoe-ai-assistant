@@ -5922,6 +5922,7 @@ async def voice_command(
                 token_buf = ""
                 full_reply_parts: list[str] = []
                 _pc_tools: list[str] = []  # tools the brain started this turn (panel_compose: a state-changing tool turn gets no composed card)
+                _pc_on = _panel_compose.enabled()  # the one flag read: with it off the sentinel parse below never runs
                 _t_first_audio: Optional[float] = None
                 # Set once the brain kwargs were prepared (the packet itself
                 # may be lazy — see _voice_brain_kwargs): the VOICE TIMING line
@@ -5971,6 +5972,8 @@ async def voice_command(
 
                 def _send_responding(payload: dict):
                     """voice:responding: awaited inline (default), or queued in order behind the previous send."""
+                    if _pc_on:   # names the turn the answer belongs to, so the page can drop a late card from an older one
+                        payload = {**payload, "turn": _turn_key}
                     if not _responding_nowait():
                         return _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload)
                     prev = _responding_tail[0]
@@ -6197,9 +6200,10 @@ async def voice_command(
                         # boundary (token_buf), or the cached processing-ack already
                         # played audio — any of those would make it a double lead-in.
                         if delta.startswith(_VOICE_TOOL_SENTINEL_PREFIXES):
-                            _pc_tool = _voice_tool_name_from_sentinel(delta)
-                            if _pc_tool:
-                                _pc_tools.append(_pc_tool)
+                            if _pc_on:
+                                _pc_tool = _voice_tool_name_from_sentinel(delta)
+                                if _pc_tool:
+                                    _pc_tools.append(_pc_tool)
                             if (
                                 not _filler_emitted
                                 and _t_first_audio is None

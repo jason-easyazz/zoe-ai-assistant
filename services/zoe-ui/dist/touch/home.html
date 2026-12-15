@@ -5709,7 +5709,7 @@
   // A composed card (server flag ZOE_PANEL_COMPOSE, js/touch-composed-card.js) may only REPLACE the text of the answer
   // that is already on the Ask surface for the SAME turn. _turnSeq moves on every new utterance; _ansTurn is the turn
   // whose answer is showing; a card that arrives in the 1.2 s before the answer lands waits in _pendCard.
-  var _turnSeq=0,_ansTurn=-1,_pendCard=null;
+  var _turnSeq=0,_ansTurn=-1,_pendCard=null,_ansKey='';   // _ansKey: the server's name for the turn of the answer on screen (voice:responding.turn)
   // Live voice state → estate surfaces. touch-ui-executor.js checks for this
   // object and routes its voice events here INSTEAD of building the legacy
   // skybridge overlay box (which never auto-dismissed on the estate).
@@ -5737,7 +5737,7 @@
     transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;if(window.__zoeItemCard)window.__zoeItemCard.voice('transcript');orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
       window.__voiceArrivedAt=0;   // new turn — see listening()
       if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // the last turn's card does not sit over this turn
-      _turnSeq++;_pendCard=null;   // a new utterance: a card still on its way for the previous turn is not for this one
+      _turnSeq++;_pendCard=null;_ansKey='';   // a new utterance: a card still on its way for the previous turn is not for this one
       _userTookOver=false;
       voiceConvTouch();
       cancelAutoHome();
@@ -5746,6 +5746,7 @@
       var o=document.getElementById('askOut');if(o&&_cur==='ask'){o.textContent='…';o.classList.remove('card');}},
     responding:function(t,d){orb.classList.remove('listening');orb.classList.add('busy');
       voiceConvTouch();
+      if(d&&d.turn)_ansKey=String(d.turn);
       if(!t)return;
       // The server emits one voice:responding per SENTENCE (so TTS can start
       // on the first) plus a spoken filler flagged processing_ack. What is on
@@ -5770,6 +5771,7 @@
     card:function(d){
       try{
         if(!d||!d.tree||!window.ZoePanelCard||_convLive)return false;
+        if(d.turn!==undefined&&d.turn!==null&&String(d.turn)!==_ansKey)return false;   // a delayed card from an OLDER turn never replaces a newer answer
         if(_askFallT){_pendCard=d;return true;}                 // the answer is about to land: wait for it
         if(_cur!=='ask'||_ansTurn!==_turnSeq||_userTookOver)return false;
         var o=document.getElementById('askOut');if(!o||!o.textContent||o.querySelector('[data-panel-card]'))return false;

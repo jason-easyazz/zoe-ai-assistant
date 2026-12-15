@@ -440,7 +440,13 @@ async def test_flag_on_adds_one_late_card_and_changes_nothing_else(monkeypatch):
     monkeypatch.setenv(pc.ENV, "local")
     bc, sent, done = await _streamed_turn(monkeypatch)
     assert bc.names() == _MAIN_FRAMES, "the turn's own frames are untouched; the card is a separate, later frame"
-    assert bc.events == _MAIN_FULL_FRAMES, "and so are their channels and payloads, byte for byte"
+    # their channels and payloads are untouched too, except that each voice:responding now NAMES its turn (so the page can drop
+    # a late card from an older one); that one added key is checked and removed, and everything else is byte for byte.
+    (_panel, _event, _data), = sent.frames
+    turned = [(c, e, p) for c, e, p in bc.events if e == "voice:responding" and "turn" in p]
+    assert len(turned) == 5 and {p["turn"] for _c, _e, p in turned} == {_data["turn"]}, "every answer sentence names the card's turn"
+    stripped = [(c, e, {k: v for k, v in p.items() if k != "turn"}) for c, e, p in bc.events]
+    assert stripped == _MAIN_FULL_FRAMES
     assert done["reply"] == " ".join(_STEP_SENTENCES), "what is spoken does not change"
     (panel, event, data), = sent.frames
     assert (panel, event, data["engine"]) == (PANEL, "panel_card", "local")
@@ -547,3 +553,51 @@ def test_any_local_spelling_of_the_brain_is_refused(monkeypatch):
                 "http://alias.example.test:18934", "http://womble-box:18934"):
         _model(monkeypatch, url)
         assert pc.endpoint() == (url, ""), url
+
+
+# ── the tool-start parse belongs to the flag ─────────────────────────────────
+
+async def _tool_turn(monkeypatch):
+    import routers.voice_tts as vt
+
+    calls: list[str] = []
+    real = vt._voice_tool_name_from_sentinel
+
+    def counting(delta):
+        calls.append(delta)
+        return real(delta)
+
+    monkeypatch.setattr(vt, "_voice_tool_name_from_sentinel", counting)
+    monkeypatch.setenv("ZOE_VOICE_TOOL_FILLER", "false")   # the spacer parses the sentinel too: only the compose parse is left
+
+    async def agent(*_a, **_k):
+        yield '__TOOL__:{"phase": "start", "name": "list_add"}'
+        for s in _STEP_SENTENCES:
+            yield s + " "
+
+    _wire(monkeypatch, agent)
+    sent = _Sent(monkeypatch)
+    resp = await _turn(text="how do i fold a paper womble")
+    [c async for c in resp.body_iterator]
+    for _ in range(5):
+        await _settle()
+    return calls, sent
+
+
+@pytest.mark.asyncio
+async def test_flag_off_never_parses_tool_sentinels_for_compose(monkeypatch):
+    """With ZOE_PANEL_COMPOSE off the turn does not parse tool-start sentinels at all (main's path).
+
+    Negative control run: ``_pc_on`` forced True -> the first assertion goes red (the parse ran).
+    """
+    calls, sent = await _tool_turn(monkeypatch)
+    assert calls == [] and not sent.frames and not pc.STATS
+
+
+@pytest.mark.asyncio
+async def test_flag_on_parses_tool_sentinels_for_compose(monkeypatch):
+    """Control: with the flag on the parse runs and a state-changing tool turn gets no card."""
+    monkeypatch.setenv(pc.ENV, "local")
+    calls, sent = await _tool_turn(monkeypatch)
+    assert len(calls) == 1 and "list_add" in calls[0]
+    assert not sent.frames and pc.STATS.get("built") == 1
