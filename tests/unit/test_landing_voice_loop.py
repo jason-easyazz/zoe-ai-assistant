@@ -264,6 +264,21 @@ def test_autoland_queues_a_voice_pr_but_not_a_head_the_loop_parked(rig):
     assert pending.read_text() == "", "a parked head must not be refilled"
 
 
+def test_autoland_does_not_queue_a_voice_pr_with_open_review_threads(rig):
+    """rc 6 drops the PR from the voice queue; autoland must not put it straight back while its threads are open."""
+    prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
+    st = json.loads(rig.state_file.read_text())
+    st["threads"]["7"] = {"total": 2, "unresolved": [1]}
+    rig.set_state(st)
+    pending = rig.home / "voice-pending.txt"
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert not pending.exists() or pending.read_text() == "", "open threads: not queued"
+    st["threads"]["7"] = {"total": 2, "unresolved": []}
+    rig.set_state(st)
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert pending.read_text().startswith("7 "), "control: once answered it is queued"
+
+
 # ---- second review round (2026-10-29) ----------------------------------------------------------------------------
 
 def test_a_push_after_the_failed_probe_requeues_the_new_head_and_does_not_park_it(rig):
