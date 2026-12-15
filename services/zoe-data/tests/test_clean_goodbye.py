@@ -288,3 +288,19 @@ def test_the_flag_reader_goes_through_typed_env(monkeypatch):
     assert "os.environ" not in inspect.getsource(cg)
     monkeypatch.setenv(cg.ENV, " ENFORCE ")
     assert cg.mode() == "enforce"
+
+
+def test_a_held_goodbye_logs_how_long_it_waited_numbers_only(monkeypatch, caplog):
+    """Deep dive 2026-12-05 cause 5: the whole-reply hold on these turns was invisible in the logs. A goodbye is judged whole (its
+    sentence count, a hook anywhere, the farewell word), so it stays end-only, and the hold is now logged: kind, counts, ms."""
+    import logging
+
+    caplog.set_level(logging.INFO, logger=cg.__name__)
+    monkeypatch.setenv(cg.ENV, "enforce")
+    _collect(cg.filter_stream(_stream("Good night. ", "Sleep well."), "night Zoe"))
+    hold = [r.message for r in caplog.records if r.message.startswith("CLEAN_GOODBYE_HOLD")]
+    assert len(hold) == 1 and "kind=farewell" in hold[0] and "chars=23" in hold[0] and "held_ms=" in hold[0]
+    assert "night" not in hold[0].lower().replace("kind=farewell", "")
+    caplog.clear()
+    _collect(cg.filter_stream(_stream("It is sunny."), "what's the weather"))
+    assert not [r for r in caplog.records if r.message.startswith("CLEAN_GOODBYE_HOLD")]

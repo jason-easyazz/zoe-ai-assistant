@@ -98,6 +98,9 @@ elif argv[:2] == ["pr", "merge"] and "--auto" in argv and pr_of(argv[2]).get("me
     json.dump(state, open(os.environ["FAKE_GH_STATE"], "w"))
 elif argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and str(argv[2]) in state.get("disarm_fails", []):
     sys.exit(1)
+elif argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and str(argv[2]) in state.get("prs", {}):
+    state["prs"][str(argv[2])]["armed"] = False      # a disarmed PR is no longer listed as armed (so a later sweep does not record it again)
+    json.dump(state, open(os.environ["FAKE_GH_STATE"], "w"))
 # pr merge / ready / update-branch, run ..., anything else: logged, succeed silently
 '''
 
@@ -106,7 +109,8 @@ FAKE_SYSTEMCTL = r'''#!/bin/bash
 shift   # --user
 [ -n "$FAKE_SYSTEMCTL_LOG" ] && case "$1" in stop|start) echo "$1 $2 lane_held=$(flock -n "$ZOE_TEST_LANE_LOCK" true && echo no || echo yes)" >> "$FAKE_SYSTEMCTL_LOG";; esac
 case "$1" in
-  is-active) for u in $FAKE_ACTIVE; do [ "$u" = "$2" ] && { echo active; exit 0; }; done; echo inactive; exit 3;;
+  is-active) if [ "$2" = "$FAKE_STATE_UNIT" ]; then printf '%s' "$FAKE_STATE_TEXT"; exit 1; fi   # an UNREADABLE / odd state for one unit: empty text = no answer
+             for u in $FAKE_ACTIVE; do [ "$u" = "$2" ] && { echo active; exit 0; }; done; echo inactive; exit 3;;
   show) case "$*" in
           *ExecMainExitTimestamp*) echo "${FAKE_NW_EXIT_TS:-}";;
           *ExecMainStatus*) echo "${FAKE_NW_STATUS:-}";;
@@ -166,6 +170,9 @@ class Rig:
             # the probe-vs-chat locks (landing_quiet_chat_take / quiet_for_probe.py): never the box's real /tmp ones
             "ZOE_PROBE_GATE_LOCK": str(self.tmp / "probe-gate.lock"),
             "ZOE_CHAT_TURN_LOCK": str(self.tmp / "chat-turn.lock"),
+            # the batched voice check (landing_batch.sh) is default-on in production; these suites pin the SOLO path, so it is off unless a test asks
+            # (tests/unit/test_landing_batch_probe.py turns it on)
+            "ZOE_LANDING_BATCH_PROBE": "0",
         }
         env.update(extra)
         return env

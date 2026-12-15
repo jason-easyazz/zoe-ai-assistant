@@ -159,3 +159,18 @@ async def test_the_readiness_probe_runs_even_when_the_warm_up_fails(monkeypatch)
     t0 = time.monotonic()
     await asyncio.wait_for(main._wait_for_brain_startup(), 5)              # a hung warm-up costs at most its bound
     assert calls == [2.0, 2.0] and time.monotonic() - t0 < 1.5
+
+
+def test_safety_patterns_are_built_by_the_start_up_warm_not_the_first_turn():
+    """First sound, 2026-12-05: medical_safety's lazy regexes cost 450-763 ms of event-loop block on the first voice turn after
+    every restart (13 of 72 turns). The start-up warm builds them in a thread; startup wires it off the loop."""
+    import inspect
+    import main
+    import medical_safety
+
+    medical_safety._sa_present_re.cache_clear()
+    assert medical_safety._sa_present_re.cache_info().currsize == 0
+    assert startup_warmups.warm_safety_patterns() is True
+    assert medical_safety._sa_present_re.cache_info().currsize == 1, "the self-assessment pattern was not built by the warm"
+    src = inspect.getsource(main)
+    assert "asyncio.to_thread(startup_warmups.warm_safety_patterns)" in src

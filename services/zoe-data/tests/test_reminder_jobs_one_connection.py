@@ -238,12 +238,15 @@ async def test_a_late_promise_reminder_schedules_its_own_job_on_the_callers_conn
 
 CHANGES = {
     # name -> (the call, whether the old job is cancelled, how many new jobs)
+    # A snooze does not cancel up front any more: the OLD row and job are replaced inside the locked schedule (rows deleted in its
+    # transaction, jobs cancelled after it commits). This harness's handle has no ``transaction`` (the unlocked test shim), so the
+    # replacement is not exercised here: ``test_reminder_one_job_per_reminder.py`` proves it, with ``borrowed_in_txn == 0``.
     "rest_edit_moves_the_time": (lambda db: _rest().update_reminder(RID, ReminderUpdate(due_time="16:00"), user=_user(), db=db), True, 1),
     "rest_delete": (lambda db: _rest().delete_reminder(RID, user=_user(), db=db), True, 0),
-    "rest_snooze": (lambda db: _rest().snooze_reminder(RID, SnoozeBody(snooze_minutes=10), user=_user(), db=db), True, 1),
+    "rest_snooze": (lambda db: _rest().snooze_reminder(RID, SnoozeBody(snooze_minutes=10), user=_user(), db=db), False, 1),
     "rest_done": (lambda db: _rest().acknowledge_reminder(RID, user=_user(), db=db), True, 0),
     "tool_delete": (_tool("reminder_delete", reminder_id=RID), True, 0),
-    "tool_snooze": (_tool("reminder_snooze", reminder_id=RID, minutes=10), True, 1),
+    "tool_snooze": (_tool("reminder_snooze", reminder_id=RID, minutes=10), False, 1),
 }
 
 
@@ -286,7 +289,7 @@ async def test_the_snooze_tool_no_longer_crashes_and_writes_the_screens_row(worl
     assert out["id"] == RID and out["status"] == "snoozed" and set(out) == {"id", "snoozed_until", "status"}
     snoozed = datetime.fromisoformat(out["snoozed_until"].replace("Z", "+00:00"))
     assert timedelta(minutes=29, seconds=50) <= snoozed - before <= timedelta(minutes=30, seconds=10)       # a UTC instant, no offset
-    (update,) = [s for s in world.sql if s.startswith("UPDATE reminders")]
+    (update,) = [s for s in world.sql if s.startswith("UPDATE reminders") and "schedule_pending" not in s]   # not the schedule obligation's own flag
     assert update == ("UPDATE reminders SET snoozed_until = ?, updated_at = NOW(), "
                       "schedule_generation = COALESCE(schedule_generation, 0) + 1 WHERE id = ?")    # the screen's statement: no due date / time
     (job,) = _new_jobs(world)
