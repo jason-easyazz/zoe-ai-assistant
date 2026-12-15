@@ -248,8 +248,10 @@ def test_same_turn_row_does_not_win_but_a_later_correction_does():
 
 
 def test_chat_marks_the_turn_time_only_with_the_flag_on(monkeypatch):
-    """routers/chat.py marks the saved-message time (inherited by the post-turn tasks) only with the flag on; off, nothing is set."""
+    """routers/chat.py marks the saved-message time (inherited by the post-turn tasks) only with the flag on. Off: one flag read -
+    ``memory_supersede`` is not imported by the call and the var stays unset. Control: on -> set."""
     import contextvars
+    import sys
     from routers import chat
 
     def run(env):
@@ -262,7 +264,9 @@ def test_chat_marks_the_turn_time_only_with_the_flag_on(monkeypatch):
             return chat._TURN_AT.get()
         return contextvars.copy_context().run(go)
 
-    assert isinstance(run(True), float) and run(False) is None
+    monkeypatch.delitem(sys.modules, "memory_supersede", raising=False)
+    assert run(False) is None and "memory_supersede" not in sys.modules      # off: no import, nothing set
+    assert isinstance(run(True), float)                                       # control: on -> set
 
 
 def test_two_undated_facts_are_still_resolved():

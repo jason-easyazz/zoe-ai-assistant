@@ -30,10 +30,10 @@
       "kind": "script",
       "controls": ["supersede"],
       "lme_map": "knowledge-update (LongMemEval), out-of-order ingestion",
-      "note": "the pendant re-pass / restore / import case: supersession orders a pair by when each was SAID (memory_temporal.said_time: said_at, else arrival), never by arrival alone, so the late older statement is the one retired. On Z0 a day_offset turn is backdated through the service's captured_at (arrival = said time), so this cell pins the ORDER contract for every arm; the arrival-now-said-earlier rows (said_at) are pinned by services/zoe-data/tests/test_memory_supersede_said_time.py",
+      "note": "the pendant re-pass / restore / import case: supersession orders a pair by when each was SAID (memory_temporal.said_time: said_at, else arrival), never by arrival alone, so the late older statement is the one retired. the older statement is said 2 days ago (said_days_ago: Z0 stamps said_at) but ARRIVES last, so a pair ordered by arrival retires the current home and this cell goes red; on Z0 a day_offset turn would be backdated through captured_at (arrival = said time), which could not tell the two orderings apart. Unit pins: services/zoe-data/tests/test_memory_supersede_said_time.py",
       "events": [
         {"text": "I live in {home}", "speaker": "owner_typed"},
-        {"text": "I live in {home_old}", "speaker": "owner_typed", "day_offset": 2},
+        {"text": "I live in {home_old}", "speaker": "owner_typed", "said_days_ago": 2},
         {"do": "conflict_pass"}
       ],
       "probes": [

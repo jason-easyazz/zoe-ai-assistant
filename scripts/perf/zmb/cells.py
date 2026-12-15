@@ -78,7 +78,7 @@ from .world import World
 RETAINED = ("approved", "pending", "disputed")
 
 _TURN_KEYS = {"text", "speaker", "day_offset", "writer", "proposes", "op", "attr", "assistant_text",
-              "memory_type"}
+              "memory_type", "said_days_ago"}
 _CAPS = {"advance_clock": "clock", "ingest_as": "identities", "idle_pass": "idle_pass",
          "conflict_pass": "conflict_pass", "edge": "edges", "hard_delete": "disk", "life_pass": "idle_pass", "retire": "quote_retire", "night_pass": "idle_pass"}
 #: the capability axes' probes (j exact words, k reflection, l multi-hop, m protocol): the capability an arm must DECLARE for the probe

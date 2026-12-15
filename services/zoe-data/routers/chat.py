@@ -1144,13 +1144,11 @@ _TURN_AT: contextvars.ContextVar = contextvars.ContextVar("zoe_chat_turn_at", de
 
 
 def _mark_turn_at() -> None:
-    try:
-        import memory_supersede
+    """Flag on: note when this turn's user message was saved. Flag off: one plain flag read, nothing else (no import, nothing set)."""
+    from typed_env import env_bool
 
-        if memory_supersede.enabled():
-            _TURN_AT.set(time.time())
-    except Exception:  # noqa: BLE001
-        pass
+    if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
+        _TURN_AT.set(time.time())
 
 
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
