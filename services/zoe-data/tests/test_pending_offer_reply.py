@@ -158,7 +158,7 @@ async def test_match_multiple_offers_binding(monkeypatch):
 async def test_execute_accept_runs_execute_suggestion(monkeypatch):
     calls = []
 
-    async def _exec(suggestion_id, user_id):
+    async def _exec(suggestion_id, user_id, **_kw):
         calls.append((suggestion_id, user_id))
         return {"ok": True, "action": "person_create", "result": {"created": True}}
 
@@ -171,7 +171,7 @@ async def test_execute_accept_runs_execute_suggestion(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_accept_failure_is_polite(monkeypatch):
-    async def _exec(suggestion_id, user_id):
+    async def _exec(suggestion_id, user_id, **_kw):
         return {"ok": False, "error": "not_found"}
 
     monkeypatch.setattr(pending_suggestions, "execute_suggestion", _exec)
@@ -184,7 +184,7 @@ async def test_execute_accept_failure_is_polite(monkeypatch):
 async def test_execute_dismiss_marks_resolved(monkeypatch):
     calls = []
 
-    async def _resolve(suggestion_id, user_id):
+    async def _resolve(suggestion_id, user_id, **_kw):
         calls.append((suggestion_id, user_id))
         return True
 

@@ -511,9 +511,9 @@ def test_the_panels_fbank_is_the_harness_front_end_bit_for_bit(pi):
 
 
 def test_the_deploy_script_ships_the_embedder_and_its_artifacts():
-    deploy = (REPO / "scripts/setup/deploy-pi-voice.sh").read_text()
+    deploy = (REPO / "scripts/setup/panel_care.py").read_text()
     for name in ("zoe_speaker_resnet34.py", "zoe_speaker_resnet34_artifacts.json", "fetch_speaker_models.sh"):
-        assert name in re.search(r"SHIPPED_FILES=\(([^)]*)\)", deploy).group(1), name
+        assert f'"{name}"' in re.search(r"^SHIPPED_FILES = \(([^)]*)\)", deploy, re.M).group(1), name
 
 
 @pytest.mark.asyncio

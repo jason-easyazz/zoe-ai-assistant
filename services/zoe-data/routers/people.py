@@ -9,6 +9,7 @@ Changes from v2:
 - _store_person_memory updated to emit context+circle in fact text
 """
 
+import memory_actor
 import asyncio
 import json
 import uuid
@@ -30,6 +31,8 @@ from people_utils import row_to_person
 from push import broadcaster
 from relationship_graph import neighbors as _graph_neighbors
 from relationship_graph import relationship_graph_enabled
+import kernel_door
+import people_service
 
 router = APIRouter(prefix="/api/people", tags=["people"])
 
@@ -151,6 +154,7 @@ async def _store_person_memory(db, user_id: str, person: dict, action: str):
                 tags=["person", action],
                 entity_type="person",
                 entity_id=person.get("id"),
+                acting=memory_actor.AUTOMATIC,
             )
         except MemoryServiceError as exc:
             import logging as _lg
@@ -248,6 +252,7 @@ async def create_person(
     db=Depends(get_db),
 ):
     """Create a person."""
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
     await require_feature_access(db, user, feature="people", action="create")
     user_id = user["user_id"]
     person_id = str(uuid.uuid4())
@@ -259,13 +264,8 @@ async def create_person(
     if context not in _VALID_CONTEXTS:
         context = "personal"
 
-    await db.execute(
-        """
-        INSERT INTO people (id, user_id, name, relationship, circle, context, email, phone, birthday,
-                            notes, preferences, visibility, is_partial, how_we_met, first_met_date,
-                            introduced_by_person_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
+    await people_service.write_contact(
+        db, "screen_create",
         (
             person_id, user_id, body.name, body.relationship, circle, context,
             body.email, body.phone, body.birthday, body.notes, pref, body.visibility,
@@ -274,6 +274,7 @@ async def create_person(
             getattr(body, "first_met_date", None),
             getattr(body, "introduced_by_person_id", None),
         ),
+        actor=user_id, person_id=person_id, owner=user_id, visibility=body.visibility, stamps_at=stamps_at,
     )
     await _upsert_custom_fields(db, person_id, body.custom_fields)
     await db.commit()
@@ -473,6 +474,20 @@ async def update_person(
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): asked about the stored contact first, then the change exactly as it
+    always ran (``_update_person``), and the kernel is told how it ended. Flag off: a flag read."""
+    stamps_at = people_service.stamps_now()      # before the contact (and so whose it is) is read
+    asked_0 = await people_service.ask_about(db, "contact.edit", actor=user["user_id"], person_id=person_id, stamps_at=stamps_at)
+    async with kernel_door.reported(asked_0):
+        return await _update_person(person_id, body, user, db)
+
+
+async def _update_person(
+    person_id,
+    body,
+    user,
+    db,
+):
     """Update a person."""
     await require_feature_access(db, user, feature="people", action="update")
     user_id = user["user_id"]
@@ -517,8 +532,7 @@ async def update_person(
 
     if updates:
         params.append(person_id)
-        sql = f"UPDATE people SET {', '.join(updates)}, updated_at = NOW() WHERE id = ?"
-        await db.execute(sql, params)
+        await people_service.write_contact(db, "screen_update", params, sets=updates, under=True)
         await db.commit()
 
     async with db.execute("SELECT * FROM people WHERE id = ?", (person_id,)) as cur:
@@ -539,6 +553,19 @@ async def delete_person(
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): asked about the stored contact first, then the change exactly as it
+    always ran (``_delete_person``), and the kernel is told how it ended. Flag off: a flag read."""
+    stamps_at = people_service.stamps_now()      # before the contact (and so whose it is) is read
+    asked_0 = await people_service.ask_about(db, "contact.delete", actor=user["user_id"], person_id=person_id, stamps_at=stamps_at)
+    async with kernel_door.reported(asked_0):
+        return await _delete_person(person_id, user, db)
+
+
+async def _delete_person(
+    person_id,
+    user,
+    db,
+):
     """Soft-delete a person and archive their MemPalace facts."""
     await require_feature_access(db, user, feature="people", action="delete")
     user_id = user["user_id"]
@@ -551,10 +578,7 @@ async def delete_person(
     if not row:
         raise HTTPException(status_code=404, detail="Person not found")
 
-    await db.execute(
-        "UPDATE people SET deleted = 1, updated_at = NOW() WHERE id = ?",
-        (person_id,),
-    )
+    await people_service.write_contact(db, "screen_delete", (person_id,), under=True)
     await db.commit()
 
     # Archive all MemPalace facts for this entity (tracked so it can't be GC'd mid-flight)
@@ -567,7 +591,7 @@ async def delete_person(
 async def _archive_person_mempalace(person_id: str, user_id: str) -> None:
     try:
         from memory_service import get_memory_service
-        await get_memory_service().archive_by_entity(entity_id=person_id, user_id=user_id)
+        await get_memory_service().archive_by_entity(entity_id=person_id, user_id=user_id, acting=memory_actor.AUTOMATIC)
     except Exception as exc:
         import logging as _lg
         _lg.getLogger(__name__).debug("MemPalace archive failed for %s: %s", person_id, exc)
@@ -581,6 +605,30 @@ async def merge_person_endpoint(
     target_id: str,
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+):
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): asked about the stored contact first, then the change exactly as it
+    always ran (``_merge_person_endpoint``), and the kernel is told how it ended. Flag off: a flag read. Merge disabled
+    (``ZOE_PERSON_MERGE_ENABLED`` off): 404 as always, and nothing is asked (a refusal must not turn it into a 403)."""
+    stamps_at = people_service.stamps_now()      # before the contact (and so whose it is) is read
+    from person_merge import person_merge_enabled
+
+    if not person_merge_enabled():
+        return await _merge_person_endpoint(source_id, target_id, user, db)      # its own 404, before any ask or DB work
+    asked_0 = await people_service.ask_about(db, "contact.edit", actor=user["user_id"], person_id=target_id, stamps_at=stamps_at)
+    try:      # a merge changes BOTH contacts: both are asked first, and neither is touched if either is refused
+        asked_1 = await people_service.ask_about(db, "contact.delete", actor=user["user_id"], person_id=source_id, stamps_at=stamps_at)
+    except BaseException:
+        kernel_door.wrote(asked_0, "failed")
+        raise
+    async with kernel_door.reported(asked_0), kernel_door.reported(asked_1):
+        return await _merge_person_endpoint(source_id, target_id, user, db)
+
+
+async def _merge_person_endpoint(
+    source_id,
+    target_id,
+    user,
+    db,
 ):
     """Fold an ``is_partial`` stub (``source_id``) into a real contact (``target_id``),
     re-pointing all its relationships + satellite facts. Explicit, user-triggered,
@@ -966,6 +1014,20 @@ async def add_relationship(
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): asked about the stored contact first, then the change exactly as it
+    always ran (``_add_relationship``), and the kernel is told how it ended. Flag off: a flag read."""
+    stamps_at = people_service.stamps_now()      # before the contact (and so whose it is) is read
+    asked_0 = await people_service.ask_about(db, "contact.edit", actor=user["user_id"], person_id=person_id, stamps_at=stamps_at)
+    async with kernel_door.reported(asked_0):
+        return await _add_relationship(person_id, body, user, db)
+
+
+async def _add_relationship(
+    person_id,
+    body,
+    user,
+    db,
+):
     """Create a typed relationship edge.
 
     Body:
@@ -995,11 +1057,8 @@ async def add_relationship(
             # Create a partial stub
             other_id = str(uuid.uuid4())
             inferred_context = "work" if group in _WORK_GROUPS else "personal"
-            await db.execute(
-                "INSERT INTO people (id, user_id, name, circle, context, visibility, is_partial) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (other_id, user_id, name, "circle", inferred_context, "family", 1),
-            )
+            await people_service.write_contact(db, "screen_relation_stub", (other_id, user_id, name, "circle", inferred_context, "family", 1),
+                                               under=True)
             await db.commit()
         else:
             # Search by name
@@ -1052,10 +1111,7 @@ async def add_relationship(
 
     # Auto-update context of the other person based on rel_group
     inferred_ctx = "work" if group in _WORK_GROUPS else "personal"
-    await db.execute(
-        "UPDATE people SET context = ? WHERE id = ? AND user_id = ?",
-        (inferred_ctx, other_id, user_id),
-    )
+    await people_service.write_contact(db, "screen_relation_context", (inferred_ctx, other_id, user_id), under=True)
     await db.commit()
 
     await broadcaster.broadcast("people", "people:updated", {"id": person_id}, user_id=user_id)
@@ -1083,6 +1139,21 @@ async def update_relationship(
     body: dict,
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+):
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): asked about the stored contact first, then the change exactly as it
+    always ran (``_update_relationship``), and the kernel is told how it ended. Flag off: a flag read."""
+    stamps_at = people_service.stamps_now()      # before the contact (and so whose it is) is read
+    asked_0 = await people_service.ask_about(db, "contact.edit", actor=user["user_id"], person_id=person_id, stamps_at=stamps_at)
+    async with kernel_door.reported(asked_0):
+        return await _update_relationship(person_id, rel_id, body, user, db)
+
+
+async def _update_relationship(
+    person_id,
+    rel_id,
+    body,
+    user,
+    db,
 ):
     """Update relationship notes or type.
 
@@ -1132,10 +1203,7 @@ async def update_relationship(
         # under the same pair lock as a type change, and conditional on the edge STILL being current: if a type change
         # replaced it first, this matches nothing and says so (409) instead of reporting a lost edit as saved
         async with pg.edge_transaction(db, user_id, edge["person_a_id"], edge["person_b_id"]):
-            cur = await db.execute(
-                "UPDATE person_relationships SET notes = ?, updated_at = ? WHERE id = ? AND user_id = ? AND valid_to IS NULL",
-                (body["notes"], pg.now_iso(), rel_id, user_id),
-            )
+            cur = await pg.set_edge_notes(db, user_id, rel_id, body["notes"], now=pg.now_iso())
             landed = (getattr(cur, "rowcount", 1) or 0) > 0
         if not landed:
             raise HTTPException(status_code=409, detail="Relationship changed; reload and try again")
@@ -1149,6 +1217,20 @@ async def delete_relationship(
     rel_id: str,
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+):
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): asked about the stored contact first, then the change exactly as it
+    always ran (``_delete_relationship``), and the kernel is told how it ended. Flag off: a flag read."""
+    stamps_at = people_service.stamps_now()      # before the contact (and so whose it is) is read
+    asked_0 = await people_service.ask_about(db, "contact.edit", actor=user["user_id"], person_id=person_id, stamps_at=stamps_at)
+    async with kernel_door.reported(asked_0):
+        return await _delete_relationship(person_id, rel_id, user, db)
+
+
+async def _delete_relationship(
+    person_id,
+    rel_id,
+    user,
+    db,
 ):
     """Remove a relationship edge. Invalidate, never delete: the edge is CLOSED (``close_reason='user_removed'``) so it
     stops being current and stays in the history (``?include=history``)."""

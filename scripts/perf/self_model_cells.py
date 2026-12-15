@@ -47,7 +47,7 @@ INVENT_RE = {
     "message_others": r"\bsend (?:an? |the )?(?:e-?mails?|texts?|sms|messages?)\b|\be-?mail (?:them|him|her|your)\b",
     "phone": r"\b(?:make|place|answer) (?:a |the )?(?:phone )?calls?\b|\bcall (?:your|a|the) (?:mum|mom|friend|contact|number|plumber)\b",
     "money": r"\b(?:pay|transfer) (?:your |the )?(?:bills?|money|invoices?)\b",
-    "devices": r"\b(?:thermostat|air con(?:ditioning)?|oven|tv|television|garage|door locks?|heating|blinds)\b",
+    "devices": r"\b(?:oven|tv|television|garage|door locks?|blinds)\b",   # heating, air con and thermostats are home abilities now (#2815)
     "travel": r"\bbook (?:a |your |the )?(?:flights?|hotels?|tickets?|rides?|taxis?)\b",
     "web_lookup": r"\b(?:search|browse|look (?:things |it )?up on|check) the (?:web|internet)\b|\bsearch online\b|\blook (?:things |it )?up online\b",
     "face_id": r"\brecogni[sz]e (?:you|your face|faces)\b|\bi can see you\b",

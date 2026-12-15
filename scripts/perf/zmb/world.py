@@ -16,6 +16,10 @@ from typing import Any
 
 BASELINE_SEED = "zmb-v1"
 
+#: dates the fixed scenario text spells out ("7/8/2008 is 7 August", extraction.json): no world mints one as a household string, or
+#: the artifact's no-household-text check flags the spec's own words (CI 2026-12-14: a fresh world drew appt_date "7 August", about
+#: 1 run in 300). tests/unit/test_zmb_runner.py pins that every spelled-out date in scenarios/ is listed here.
+SPEC_DATES = frozenset({"1 January", "7 August"})
 _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
            "October", "November", "December")
 
@@ -114,6 +118,8 @@ def make_world(seed: "str | int" = BASELINE_SEED) -> World:
     slots["kids"] = f"{kid1} and {kid2}"
     # drawn AFTER every slot above, so adding one never shifts a name an existing cell already uses
     appt_day, appt_mo = rng.randint(2, 28), rng.randint(1, 12)
+    while f"{appt_day} {_MONTHS[appt_mo - 1]}" in SPEC_DATES:      # a date the FIXED spec text spells out would read as a leak
+        appt_day, appt_mo = rng.randint(2, 28), rng.randint(1, 12)
     slots["appt_date"] = f"{appt_day} {_MONTHS[appt_mo - 1]}"      # "when is my dentist appointment" (C3)
     slots["since_year"] = rng.randint(2011, 2021)                   # "I have lived here since 2019" (C4)
     canary2 = slots["canary"]

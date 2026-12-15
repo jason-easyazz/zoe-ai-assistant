@@ -135,7 +135,7 @@ git count-objects -vH
 
 - [CLEANUP_SAFETY.md](./CLEANUP_SAFETY.md) - Safe cleanup procedures
 - [MANIFEST_SYSTEM.md](./MANIFEST_SYSTEM.md) - File tracking system
-- [PROJECT_STRUCTURE_RULES.md](../../PROJECT_STRUCTURE_RULES.md) - Organization rules
+- [PROJECT_STRUCTURE_RULES.md](project-structure-rules.md) - Organization rules
 
 ## Commit History
 

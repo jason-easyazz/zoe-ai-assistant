@@ -338,7 +338,7 @@ def _agent():
 
 
 def test_fixed_souls_are_byte_identical_to_main():
-    """sha256 of the two literals; bump deliberately when the soul text changes (last: retire escalation prose)."""
+    """sha256 of the two literals; bump deliberately when the soul text changes (last: voice soul - no stock sympathy openers, #2807)."""
     import ast
 
     tree = ast.parse((SVC / "zoe_agent.py").read_text())
@@ -349,7 +349,7 @@ def test_fixed_souls_are_byte_identical_to_main():
             got[n.targets[0].id] = hashlib.sha256(ast.literal_eval(n.value).encode()).hexdigest()
     assert got == {
         "_ZOE_SOUL_BASE": "9f4cef6298446a12c32f0da4c5b03ec35df5e93ab8a7ab28de39b4b5f9761927",
-        "_ZOE_SOUL_VOICE": "8491c4f61b9cf985041020c1593f928d33958d11c3c438c67d590007656ad74e",
+        "_ZOE_SOUL_VOICE": "8a38f5c1096c0dd3bd3b64505cdbf7a7858934df5a01194737e3b3043f639944",
     }
 
 

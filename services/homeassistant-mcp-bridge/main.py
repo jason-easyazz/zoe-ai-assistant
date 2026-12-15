@@ -4,10 +4,11 @@ Zoe Home Assistant MCP Bridge Service
 Provides MCP tools for controlling Home Assistant devices and automations
 """
 
-from fastapi import FastAPI, HTTPException, Query, Depends
+from fastapi import FastAPI, HTTPException, Query, Depends, Request
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
+import asyncio
 import httpx
 import re
 from urllib.parse import quote
@@ -205,10 +206,55 @@ ha_bridge = HomeAssistantBridge(HA_BASE_URL, HA_ACCESS_TOKEN)
 tool_name_scheme = HaToolNameSchemeDetector(ha_bridge.get_config)
 
 # Pydantic models
+# Climate settings /devices/control accepts, each with the one field it must carry. Which VALUES a unit takes (its modes,
+# its fan speeds) is the unit's own list in its state attributes: this bridge never keeps a copy.
+_CLIMATE_SETTING_FIELD = {
+    "set_hvac_mode": "hvac_mode",
+    "set_fan_mode": "fan_mode",
+    "set_swing_mode": "swing_mode",
+    "set_preset_mode": "preset_mode",
+}
+_CLIMATE_ONLY_ACTIONS = frozenset({"set_temperature", *_CLIMATE_SETTING_FIELD})
+
+
+_CLIMATE_LISTS = {"hvac_mode": "hvac_modes", "fan_mode": "fan_modes", "swing_mode": "swing_modes", "preset_mode": "preset_modes"}
+_CLIMATE_TEMPERATURES = ("temperature", "target_temp_high", "target_temp_low")
+
+
+#: how long the pre-send read of the unit's state may take before the setting is sent unchecked, as it always was
+CLIMATE_STATE_READ_S = 1.5
+
+
+def _climate_refusal(action: str, data: Dict[str, Any], attrs: Dict[str, Any]) -> str:
+    """Why this climate setting must not be sent to this unit, or "". Judged ONLY against what the unit itself reports, and
+    only where it reports something: a value outside its reported min / max, or a mode / fan / preset / swing not in its own
+    list. Anything the unit does not report (no limits, no list, a value that is not a number) is not judged here: the
+    command goes as it always did and Home Assistant decides."""
+    if action == "set_temperature":
+        low, high = attrs.get("min_temp"), attrs.get("max_temp")      # only NUMBERS are limits: a string is no limit
+        for key in (k for k in _CLIMATE_TEMPERATURES if k in data):
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if isinstance(low, (int, float)) and value < low or isinstance(high, (int, float)) and value > high:
+                return f"{key} {value:g} is outside this unit's range ({low} to {high})"
+        return ""
+    field = _CLIMATE_SETTING_FIELD[action]
+    offered = attrs.get(_CLIMATE_LISTS[field])
+    if not isinstance(offered, list) or not offered:
+        return ""
+    if data[field] not in offered:
+        return f"{field} '{data[field]}' is not one of this unit's: {', '.join(str(m) for m in offered)}"
+    return ""
+
+
 class DeviceControlRequest(BaseModel):
     entity_id: str
     action: str  # 'turn_on', 'turn_off', 'toggle', 'set_brightness', 'set_color', etc.
     data: Optional[Dict[str, Any]] = None
+    # asked by Zoe ONLY while her home door is on: check the value against the unit's own state first (fail-open). Absent =
+    # main's behaviour exactly: the command is sent with no extra read.
+    check_limits: bool = False
 
 class AutomationTriggerRequest(BaseModel):
     automation_id: str
@@ -329,7 +375,7 @@ async def get_entity(entity_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/devices/control")
-async def control_device(request: DeviceControlRequest):
+async def control_device(request: DeviceControlRequest, http_request: Request = None):
     """Control a device (light, switch, etc.) in Home Assistant"""
     try:
         entity_id = request.entity_id
@@ -344,11 +390,37 @@ async def control_device(request: DeviceControlRequest):
             result = await ha_bridge.call_service("input_number", "set_value", entity_id, service_data)
             return {"message": f"Set {entity_id} to {data.get('value')}", "result": result}
 
-        if action == "set_temperature" and domain != "climate":
+        # a fan's preset is Home Assistant's own fan.set_preset_mode (sent through, as on main): only climate settings are guarded
+        if action in _CLIMATE_ONLY_ACTIONS and domain != "climate" and not (action == "set_preset_mode" and domain == "fan"):
             raise HTTPException(
                 status_code=400,
-                detail="set_temperature is only supported for climate entities",
+                detail=f"{action} is only supported for climate entities",
             )
+        # A climate setting names its ONE field (hvac_mode / fan_mode / swing_mode / preset_mode). Refuse a call without
+        # it here: Home Assistant would answer 400 with a schema dump, and a caller that sent the wrong key would see
+        # that as "the air conditioner is broken".
+        needed = _CLIMATE_SETTING_FIELD.get(action)
+        if needed and not isinstance(data.get(needed), str):
+            raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
+        if action in _CLIMATE_ONLY_ACTIONS and domain == "climate" and (request.check_limits or (http_request is not None and http_request.headers.get("x-zoe-check-limits") == "1")):
+            # Only when the caller asks (Zoe, with her home door on): with it off every climate call is main's, no extra read.
+            # Checked against the unit's own state BEFORE the call, FAIL-OPEN: a temperature outside its reported range or a
+            # mode / fan / preset / swing not in its own list is refused with the reason; a state read that fails, is slower
+            # than CLIMATE_STATE_READ_S or reports nothing to judge by sends the command exactly as before (Home Assistant
+            # decides). A slow or failing read never blocks a control that used to work.
+            try:
+                unit = await asyncio.wait_for(ha_bridge._make_request("GET", f"states/{entity_id}"), CLIMATE_STATE_READ_S)
+            except Exception:  # noqa: BLE001 - not knowing the unit's limits is not a reason to refuse
+                log.info("climate pre-check skipped for %s: state not read", action)
+                unit = None
+            try:
+                attrs = unit.get("attributes") if isinstance(unit, dict) else None
+                why_not = _climate_refusal(action, data, attrs) if isinstance(attrs, dict) else ""
+            except Exception:  # noqa: BLE001 - a state of any unusable shape is a state not read: the command goes as before
+                log.info("climate pre-check skipped for %s: state not usable", action)
+                why_not = ""
+            if why_not:
+                raise HTTPException(status_code=400, detail=why_not)
 
         # Map common actions to Home Assistant services
         service_mapping = {
@@ -358,6 +430,11 @@ async def control_device(request: DeviceControlRequest):
             "set_brightness": "turn_on",
             "set_color": "turn_on",
             "set_temperature": "set_temperature",
+            # climate settings (same name as the Home Assistant service)
+            "set_hvac_mode": "set_hvac_mode",
+            "set_fan_mode": "set_fan_mode",
+            "set_swing_mode": "set_swing_mode",
+            "set_preset_mode": "set_preset_mode",
             # media_player
             "media_play": "media_play",
             "media_pause": "media_pause",
