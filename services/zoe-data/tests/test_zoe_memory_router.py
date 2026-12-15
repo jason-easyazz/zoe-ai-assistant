@@ -11,10 +11,10 @@ def test_default_chat_uses_mempalace_fast_path():
     assert route.latency_budget_ms == 300
 
 
-def test_experience_queries_route_to_hindsight():
+def test_experience_queries_route_to_mempalace():
     route = route_memory_query("What did Zoe learn from the last outcome?")
 
-    assert route.primary == MemoryBackend.HINDSIGHT
+    assert route.primary == MemoryBackend.MEMPALACE
     assert route.write_policy == "retain candidates only; auto-retain disabled by default"
 
 
@@ -22,14 +22,13 @@ def test_relational_queries_route_to_graphiti():
     route = route_memory_query("Which fix superseded the old voice failure?")
 
     assert route.primary == MemoryBackend.GRAPHITI
-    assert MemoryBackend.HINDSIGHT in route.secondary
     assert "evidence" in route.write_policy
 
 
-def test_mixed_code_noun_failure_queries_route_to_hindsight():
+def test_mixed_code_noun_failure_queries_route_to_mempalace():
     route = route_memory_query("What fix worked for the recurring service failure?")
 
-    assert route.primary == MemoryBackend.HINDSIGHT
+    assert route.primary == MemoryBackend.MEMPALACE
     assert route.latency_budget_ms == 600
 
 
@@ -45,7 +44,6 @@ def test_self_evolution_routes_through_multica():
 
     assert route.primary == MemoryBackend.MULTICA
     assert route.secondary == (
-        MemoryBackend.HINDSIGHT,
         MemoryBackend.GRAPHITI,
         MemoryBackend.GRAPHIFY,
     )

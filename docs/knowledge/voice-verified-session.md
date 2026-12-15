@@ -105,7 +105,11 @@ PIN heard only "You have 1 event today."): the read-back and the card follow the
 fresh PIN sign-in or a named speaker - and a turn with none hears only "That's private. Unlock with your PIN and I'll read it
 out." (no title, no count). A short follow-up within `ZOE_CALENDAR_FOLLOWUP_TTL_S` (90 s) of such an answer ("what is it",
 "what are they", "which one", "what's the one event") re-runs the same member-scoped read (`conversation_cues.calendar_followup`,
-lexicon `calendar_followup`; a guest's follow-up is the PIN challenge). **Crowded room:** the identity-engine rule (nothing
+lexicon `calendar_followup`; a guest's follow-up is the PIN challenge). `ZOE_CALENDAR_REASK_CARRY` (default off; lab):
+a turn the Skybridge does not claim normally wipes that memo, so "No." / "mm-hm" / another person's question between the
+answer and "No, Friday" left the correction with no reference; with the flag on the memo survives such a turn, unchanged
+(same 90 s window from the answer), and serves only the day re-ask, never "what is it" (`skybridge_service.unclaimed_turn_context`;
+pinned by `tests/test_no_friday_scene.py`). **Crowded room:** the identity-engine rule (nothing
 private is spoken or shown while a second voice is present) is NOT enforced for these reads - the server has no signal for
 "someone else is in the room" yet (open problem). A delivered card replaces the page-reloading Skybridge navigate (it would wipe
 the card); an undelivered one (no live socket) falls back to today's broadcast. A turn that is NOT authorised gets the
@@ -132,7 +136,7 @@ on open). Never audio, never a score.
 2. Lift the panel's speaker shadow so claims reach the server: `SPEAKER_ID_SHADOW=0` in the Pi's `.env.voice`, restart
    `zoe-voice` (only after the shadow week's false-accept / false-reject numbers are reviewed, per W5).
 3. Set `ZOE_VOICE_SESSION=1` (optionally `ZOE_VOICE_SESSION_TTL_S`) in zoe-data's env and restart zoe-data; deploy the
-   UI (`touch/home.html` loads `js/touch-voice-session.js`; the executor is cache-busted `?v=estate-11-panel-target`).
+   UI (`touch/home.html` loads `js/touch-voice-session.js`; the executor is cache-busted `?v=estate-13-voice-screen`).
 4. Verify: ask "what's on my calendar" by voice - the badge "<name> · voice" appears, the events show and are read out;
    a second voice (or "lock") removes both; "unlock the front door" asks for the PIN; `grep VOICE_SESSION` in
    `~/.zoe-logs/zoe-data.app.log` shows the open / close lines.
@@ -174,6 +178,8 @@ The panel keeps listening for a few seconds after a reply with no wake word (`wi
   by design); the server-side session itself survives.
 - The panel SCREEN's own fetches (tapping the calendar screen) still use the panel's session (guest unless PIN): the
   session delivers private data by voice and through its pushed cards, not by re-authorising the kiosk's HTTP session.
+  Exception, flag-dark (`ZOE_VOICE_SESSION_SCREENS`): an adult member's session grants the tapped screens read-only access to
+  their own rows - [voice-unlocks-screens.md](voice-unlocks-screens.md).
 - The other-member tier knows members by their `users.name` (and first name); a nickname it has never seen is not
   caught. The phrase tiers are English today (a language with no `voice_session` section steps up by intent / Skybridge
   pair only).

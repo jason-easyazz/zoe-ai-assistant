@@ -127,7 +127,7 @@ def test_no_runtime_code_names_the_table():
     """Only the migrations that create and drop it, and the forget/text inventories that ledger it, may name it."""
     allowed = {
         "alembic/versions/0001_initial_schema.py",
-        "alembic/versions/0082_drop_openclaw_run_state.py",
+        "alembic/versions/0088_drop_openclaw_run_state.py",
         "forget_reach.py",
         "household_text.py",
     }
