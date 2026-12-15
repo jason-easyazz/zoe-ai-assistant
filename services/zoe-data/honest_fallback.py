@@ -154,12 +154,13 @@ def _turn_receipts(user_id: Optional[str], started: float) -> list:
 # ── naming the rows (bounded read, failure branch only) ─────────────────────────────────────────────────────────────
 
 # One row by id FOR THAT USER: a list item on the user's own list or a household (``family``) one, the user's own event /
-# reminder / note. Only the title words are read.
+# reminder / note. Only the title words are read. A DELETED row (or an item on a deleted list) is never named: every query
+# filters ``deleted = 0`` (plain SQL, the same on SQLite and Postgres), so it reads as missing and the line is kind-only.
 _NAME_SQL = {
     "list": ("SELECT li.text AS name, l.name AS target FROM list_items li JOIN lists l ON l.id = li.list_id "
-             "WHERE li.id = ? AND li.deleted = 0 AND (l.user_id = ? OR l.visibility = 'family')"),
+             "WHERE li.id = ? AND li.deleted = 0 AND l.deleted = 0 AND (l.user_id = ? OR l.visibility = 'family')"),
     "calendar": "SELECT title AS name FROM events WHERE id = ? AND user_id = ? AND deleted = 0",
-    "reminder": "SELECT title AS name FROM reminders WHERE id = ? AND user_id = ?",
+    "reminder": "SELECT title AS name FROM reminders WHERE id = ? AND user_id = ? AND deleted = 0",
     "note": "SELECT title AS name FROM notes WHERE id = ? AND user_id = ? AND deleted = 0",
 }
 

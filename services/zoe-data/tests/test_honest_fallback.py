@@ -94,6 +94,14 @@ _LIST_TABLES = (
     "assigned_to TEXT, deleted INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)",
 )
 
+# The reminders table with its real columns (alembic 0001_initial_schema; Postgres-only defaults and the FK dropped).
+_REMINDER_TABLE = (
+    "CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT, "
+    "reminder_type TEXT DEFAULT 'one-time', category TEXT DEFAULT 'general', priority TEXT DEFAULT 'normal', due_date TEXT, "
+    "due_time TEXT, recurring_pattern TEXT, is_active INTEGER DEFAULT 1, acknowledged INTEGER DEFAULT 0, snoozed_until TEXT, "
+    "visibility TEXT NOT NULL DEFAULT 'personal', deleted INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)",
+)
+
 
 class _SqliteDB:
     """A real in-memory SQLite handle: the production SQL runs as written, so its WHERE clause is what decides."""
@@ -101,7 +109,7 @@ class _SqliteDB:
     def __init__(self):
         self.conn = sqlite3.connect(":memory:")
         self.conn.row_factory = sqlite3.Row
-        for ddl in _LIST_TABLES:
+        for ddl in _LIST_TABLES + _REMINDER_TABLE:
             self.conn.execute(ddl)
 
     async def execute(self, sql, params):
@@ -309,6 +317,102 @@ async def test_a_row_of_another_user_is_never_named(lane, sqldb):
     assert _text(await _collect(bd.brain_streaming("add it", "sess-3", UID))) == \
         f"I added invented flour to your shopping list. {LOST}"
 
+
+
+@pytest.mark.asyncio
+async def test_deleted_content_is_never_spoken(sqldb):
+    """A deleted list item, an item on a deleted list and a deleted reminder read as MISSING: the line is kind-only, as main's
+    fallback never names them ("forgotten means forever"). Each has a live control on the same SQLite DB that IS named, so the
+    read works and only the ``deleted = 0`` filters decide.
+    Control Cdel: ``AND l.deleted = 0`` / the reminder ``AND deleted = 0`` removed -> the deleted rows are named and this fails."""
+    c = sqldb.conn
+    c.execute("INSERT INTO lists (id, user_id, name, visibility) VALUES ('list-live', ?, 'invented live', 'personal')", (UID,))
+    c.execute("INSERT INTO lists (id, user_id, name, visibility, deleted) VALUES ('list-gone', ?, 'invented gone', 'personal', 1)",
+              (UID,))
+    c.execute("INSERT INTO list_items (id, list_id, text) VALUES ('item-live', 'list-live', 'invented crayons')")
+    c.execute("INSERT INTO list_items (id, list_id, text, deleted) VALUES ('item-del', 'list-live', 'invented erased thing', 1)")
+    c.execute("INSERT INTO list_items (id, list_id, text) VALUES ('item-orphan', 'list-gone', 'invented parent gone')")
+    c.execute("INSERT INTO reminders (id, user_id, title) VALUES ('rem-live', ?, 'invented water plants')", (UID,))
+    c.execute("INSERT INTO reminders (id, user_id, title, deleted) VALUES ('rem-del', ?, 'invented erased reminder', 1)", (UID,))
+
+    async def line(kind, row_id):
+        wr.reset()
+        t0 = time.monotonic()
+        wr.record(UID, kind, row_id, "tool")
+        return await hf.honest_reply(UID, t0)
+
+    assert await line("list", "item-del") == f"{vp.say('honest_list')} {LOST}"                 # a deleted item
+    assert await line("list", "item-orphan") == f"{vp.say('honest_list')} {LOST}"              # a live item, deleted list
+    assert await line("list", "item-live") == f"I added invented crayons to your invented live list. {LOST}"   # control
+    assert await line("reminder", "rem-del") == f"{vp.say('honest_reminder')} {LOST}"         # a deleted reminder
+    assert await line("reminder", "rem-live") == \
+        f"{vp.say('honest_reminder_named', items='invented water plants')} {LOST}"                # control
+
+
+def test_every_name_query_filters_deleted_rows():
+    """Every row read in the module skips deleted rows (and the list read, deleted parent lists) - plain SQL, no dialect."""
+    for kind, sql in hf._NAME_SQL.items():
+        assert "deleted = 0" in sql, kind
+    assert "l.deleted = 0" in hf._NAME_SQL["list"] and "li.deleted = 0" in hf._NAME_SQL["list"]
+
+
+def _degraded_block():
+    """The voice route's no-reply branch of ``voice_command``, as written, compiled into a coroutine over stub locals."""
+    import inspect
+    import textwrap
+
+    import routers.voice_tts as v
+
+    src = inspect.getsource(v.voice_command)
+    start = src.index("    if not reply_text:\n        degraded_reason")
+    end = src.index("logger.warning(\"voice/command degraded fallback", start)
+    body = textwrap.indent(textwrap.dedent(src[start:end]), "    ")
+    code = ("async def _block(ns):\n    globals().update(ns)\n    reply_text = ''\n    audio_b64 = content_type = None\n"
+            + body + "    return reply_text, audio_b64\n")
+    g: dict = {}
+    exec(compile(code, "<voice_command degraded branch>", "exec"), g)
+    return g["_block"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_voice_route_flag_off_is_mains_fallback_with_no_import(monkeypatch, flag_on):
+    """Flag OFF: the route's empty-reply branch is main's - ``honest_fallback`` is never imported (a poisoned module entry would
+    raise), no replay check runs, the fallback phrase and its audio stand. CONTROL (flag on): the module is imported and
+    ``voice_line`` is awaited, and its line replaces the phrase. Control Cflag (the import above the flag read): flag off fails."""
+    import sys
+    import types
+
+    calls = {"voice_line": 0, "replay_check": 0, "fallback_audio": 0}
+
+    async def voice_line(*_a, **_k):
+        calls["voice_line"] += 1
+        return "invented honest line"
+
+    async def fallback_audio():
+        calls["fallback_audio"] += 1
+        return "invented-audio", "audio/wav"
+
+    def suppress(_panel):
+        calls["replay_check"] += 1
+        return False
+
+    if flag_on:
+        monkeypatch.setenv("ZOE_TURN_HONEST_FALLBACK", "1")
+        monkeypatch.setitem(sys.modules, "honest_fallback", types.SimpleNamespace(voice_line=voice_line))
+    else:
+        monkeypatch.delenv("ZOE_TURN_HONEST_FALLBACK", raising=False)
+        monkeypatch.setitem(sys.modules, "honest_fallback", None)     # any import of it now raises
+    ns = {"_llm_timed_out": False, "_FALLBACK_PHRASE": "invented fallback phrase", "_make_fallback_audio": fallback_audio,
+          "effective_user": UID, "session_id": "sess-v", "_t_brain_dispatch_nc": 0.0, "_suppress_ui_broadcast": suppress,
+          "_v_brain_kwargs_nc": {}, "panel_id": "panel-test"}
+    reply, audio = await _degraded_block()(ns)
+    if flag_on:
+        assert (reply, audio) == ("invented honest line", None)
+        assert calls == {"voice_line": 1, "replay_check": 1, "fallback_audio": 0}
+    else:
+        assert (reply, audio) == ("invented fallback phrase", "invented-audio")
+        assert calls == {"voice_line": 0, "replay_check": 0, "fallback_audio": 1}
 
 @pytest.mark.asyncio
 async def test_an_unstamped_tool_dispatch_receipt_still_counts(lane, db):
