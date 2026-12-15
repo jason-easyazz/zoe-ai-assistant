@@ -127,8 +127,9 @@ IDENTITIES = frozenset({"kernel", "unverified-peer", "voice", "panel", "brain", 
 
 
 def recorded_people(db: Path, identities=IDENTITIES) -> set:
-    """Every MEMBER id the kernel still holds a live record for: what a whole-person forget seeds from (its ``people`` links, and
-    ``nested_people`` where the kernel has that table: an id named inside another record). Not a FORGET notice (bookkeeping about a
+    """Every MEMBER id the kernel still holds a live record for: what a whole-person forget seeds from (its ``people`` links,
+    ``nested_people`` where the kernel has that table: an id named inside another record, and the asker or owner of a stored
+    confirmation, which the forget erases). Not a FORGET notice (bookkeeping about a
     forget, not a record of the person: a forgotten member must leave), and never an identity (``identities``). Any error but "no
     database / no table yet" RAISES: the daemon refuses to start rather than lose who it can still forget."""
     if not db.exists():
@@ -144,6 +145,9 @@ def recorded_people(db: Path, identities=IDENTITIES) -> set:
                 found |= {r[0] for r in con.execute(
                     f"SELECT DISTINCT p.person FROM {table} p JOIN events e ON e.seq = p.seq"
                     " WHERE e.tombstoned = 0 AND e.kind != 'forget'")}
+        if "confirmations" in tables:    # a question asked (or owned) is a record too: a whole-person forget erases these rows
+            found |= {r[0] for r in con.execute(
+                "SELECT person FROM confirmations UNION SELECT owner FROM confirmations WHERE owner IS NOT NULL")}
         return found - set(identities)
     finally:
         con.close()
@@ -222,6 +226,27 @@ class ShadowServer(KernelServer):
         self.sync_roster()
         return super()._op_door_report(conn, a)
 
+    # the approval-and-outcome record's ops decide or record by person too: the same re-read first
+    def _op_door_ask_by(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_door_ask_by(conn, a)
+
+    def _op_door_outcome(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_door_outcome(conn, a)
+
+    def _op_confirm_ask(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_confirm_ask(conn, a)
+
+    def _op_confirm_answer(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_confirm_answer(conn, a)
+
+    def _op_confirm_run(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_confirm_run(conn, a)
+
     def sync_roster(self) -> str:
         """The roster follows ``people.json`` with no restart. Called under the kernel lock (``KernelServer._answer``) before an
         ask, a publish or an act is decided: one ``stat``; the file is read only when it is a different file than the one last read
@@ -262,6 +287,8 @@ class ShadowServer(KernelServer):
         want = {**{p: Person(p) for p in known if p not in members}, **members}
         added = set(want) - set(people)
         was, was_members = dict(people), k.spine._members
+        # a role that changed, or a member taken off: their open questions and unrun yeses end (``access_changed``)
+        changed = {m for m in was if m not in want or want[m].role != was[m].role} | (self.roster - ids)
         people.clear()
         people.update(want)
         if added:                        # ids a payload can name: the spine indexes the new members' (rows already written too)
@@ -276,6 +303,11 @@ class ShadowServer(KernelServer):
                 k.spine._members = was_members
                 raise
         self.roster = frozenset(ids)
+        for member in sorted(changed):
+            try:
+                k.confirmations.withdraw_pending(member)
+            except ValueError:
+                pass                     # not id-shaped: no row can name it
         # ``forgotten`` is NOT trimmed to the roster: a forgotten member taken off the file and put back must still not be
         # granted (nothing names them until they act again; only ``record_again`` clears the mark)
         for person in sorted(ids - self.forgotten):

@@ -376,6 +376,50 @@ def test_without_a_report_or_the_flag_the_whole_reply_is_saved(monkeypatch):
     assert [x[1] for x in seen if isinstance(x, tuple) and x[0] == "save"] == ["First part. Second part."]
 
 
+# ── flag off = main's turn: this PR's modules are never imported by a turn ──────────────────────────────────────────────────
+_PR_MODULES = ("voice_ack_bank", "voice_turn_mailbox")
+_PR_FLAGS = ("ZOE_ACK_CACHED", "ZOE_ACK_CHAT", "ZOE_SPEAKER_LATE_CLAIM", "ZOE_VOICE_SAVE_HEARD", "ZOE_STT_EMPTY_REPAIR",
+             "ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP")
+
+
+def _turn_and_record_imports(monkeypatch, **extra):
+    """One full turn through /turn_stream with every ``import`` statement recorded (``builtins.__import__`` fires even for a module
+    that is already in ``sys.modules``, so this sees an import the test file's own top-level import would hide)."""
+    import builtins
+
+    real = builtins.__import__
+    hit: set = set()
+
+    def spy(name, globals=None, locals=None, fromlist=(), level=0):
+        for m in _PR_MODULES:
+            if name == m or name.endswith("." + m) or (fromlist and m in fromlist):
+                hit.add(m)
+        return real(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", spy)
+    seen: list = []
+    try:
+        _post(_saving_app(monkeypatch, seen, text="what do you think about tea", brain_lines=("First part.", "Second part.")),
+              utt_id=UTT, speaker_pending=True, empty_repair_ok=True, **extra)
+    finally:
+        monkeypatch.setattr(builtins, "__import__", real)
+    return hit
+
+
+def test_with_every_flag_off_a_turn_imports_none_of_this_prs_modules(monkeypatch):
+    for f in _PR_FLAGS:
+        monkeypatch.delenv(f, raising=False)
+    _bank_hit(monkeypatch)
+    assert _turn_and_record_imports(monkeypatch) == set()
+
+
+def test_control_the_flags_on_do_import_them(monkeypatch):
+    for f in ("ZOE_ACK_CACHED", "ZOE_ACK_CHAT", "ZOE_VOICE_SAVE_HEARD", "ZOE_SPEAKER_LATE_CLAIM"):
+        monkeypatch.setenv(f, "1")
+    _bank_hit(monkeypatch)
+    assert _turn_and_record_imports(monkeypatch) == set(_PR_MODULES)
+
+
 # ── "Sorry?" repair ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_real_speech_with_empty_stt_gets_a_spoken_repair_once(monkeypatch):
