@@ -23,8 +23,8 @@ B = "member-b"
 
 _DDL = """
 CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT);
-CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, content TEXT);
-CREATE TABLE chat_ag_ui_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE);
+CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, content TEXT, metadata TEXT);
+CREATE TABLE chat_ag_ui_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, run_id TEXT);
 CREATE TABLE chat_feedback (id TEXT PRIMARY KEY, user_id TEXT, corrected_response TEXT);
 CREATE TABLE background_tasks (id TEXT PRIMARY KEY, user_id TEXT, task TEXT);
 CREATE TABLE ui_actions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, payload TEXT);
@@ -80,8 +80,8 @@ async def _seed(db):
         await x("INSERT INTO people_field_values VALUES (?, ?)", (f"pfv-{u}", f"pp-{u}"))
         await x("INSERT INTO person_gift_ideas VALUES (?, ?, ?)", (f"gift-priv-{u}", f"pp-{u}", u))
         await x("INSERT INTO chat_sessions VALUES (?, ?, 'a chat')", (f"s-{u}", u))
-        await x("INSERT INTO chat_messages VALUES (?, ?, 'hello')", (f"m-{u}", f"s-{u}"))
-        await x("INSERT INTO chat_ag_ui_runs VALUES (?, ?)", (f"run-{u}", f"s-{u}"))
+        await x("INSERT INTO chat_messages VALUES (?, ?, 'hello', NULL)", (f"m-{u}", f"s-{u}"))
+        await x("INSERT INTO chat_ag_ui_runs VALUES (?, ?, ?)", (f"run-{u}", f"s-{u}", f"openclaw_run_state-{u}"))
     # B's note pointing at A's private contact (a plain REFERENCES, no ON DELETE): B keeps the note, loses the link
     await x("INSERT INTO notes (id, user_id, content, person_id) VALUES ('note-b-on-a', ?, 'B wrote this', ?)", (B, "pp-" + A))
     # household-SHARED objects created by A, with entries from both
@@ -95,7 +95,15 @@ async def _seed(db):
     await x("INSERT INTO person_relationships VALUES ('rel-a', ?, 'pp-family', 'pp-family')", (A,))
     await x("INSERT INTO person_relationships VALUES ('rel-b', ?, 'pp-family', 'pp-family')", (B,))
     # a session B owns that holds one turn of A's: another member's session is untouched
-    await x("INSERT INTO chat_messages VALUES ('m-a-in-b', 's-" + B + "', 'A spoke here')")
+    # another member's session: A's own turn (named in its metadata) goes, B's own turns (named or not) stay
+    await x("INSERT INTO chat_messages VALUES ('m-a-in-b', 's-" + B + "', 'A spoke here', ?)", ('{"user_id": "' + A + '"}',))
+    # a session A owns where B also spoke: A's turns (unnamed = the owner's, or named) go, B's stay with the session and its owner column
+    await x("INSERT INTO chat_sessions VALUES ('s-shared', ?, 'shared chat')", (A,))
+    await x("INSERT INTO chat_messages VALUES ('m-sh-a1', 's-shared', 'A unnamed turn', NULL)")
+    await x("INSERT INTO chat_messages VALUES ('m-sh-a2', 's-shared', 'A named turn', ?)", ('{"user_id": "' + A + '"}',))
+    await x("INSERT INTO chat_messages VALUES ('m-sh-b', 's-shared', 'B turn', ?)", ('{"user_id": "' + B + '"}',))
+    await x("INSERT INTO chat_ag_ui_runs VALUES ('run-sh-a', 's-shared', ?)", ("openclaw_run_state-" + A,))
+    await x("INSERT INTO chat_ag_ui_runs VALUES ('run-sh-b', 's-shared', ?)", ("openclaw_run_state-" + B,))
     await db.commit()
 
 
@@ -148,12 +156,32 @@ def test_every_single_author_row_of_the_member_goes_and_none_of_another(env, sto
         "A's two ambient rows (by user_id, and by A's speaker profile) go; B's stay"
 
 
-def test_the_transcript_of_the_sessions_the_member_owns_goes_with_its_runs_and_another_members_session_stays(env, store):
+def test_a_session_nobody_else_spoke_in_goes_whole_with_its_runs(env, store):
     svc, _col = env
     _delete(svc)
-    assert _ids(store, "chat_sessions") == {"s-" + B}
-    assert _ids(store, "chat_messages") == {"m-" + B, "m-a-in-b"}, "B's session is untouched, A's turn in it included (simple rule)"
-    assert _ids(store, "chat_ag_ui_runs") == {"run-" + B}
+    assert "s-" + A not in _ids(store, "chat_sessions")
+    assert "m-" + A not in _ids(store, "chat_messages")
+    assert "run-" + A not in _ids(store, "chat_ag_ui_runs")
+
+
+def test_a_session_the_member_owns_where_another_member_spoke_keeps_the_session_and_the_others_turns(env, store):
+    svc, _col = env
+    _delete(svc)
+    assert "s-shared" in _ids(store, "chat_sessions")
+    assert _q(store, "SELECT user_id FROM chat_sessions WHERE id = 's-shared'") == [(A,)], "the owner column is left as it is"
+    assert {r[0] for r in _q(store, "SELECT id FROM chat_messages WHERE session_id = 's-shared'")} == {"m-sh-b"}, \
+        "A's unnamed (owner's) and named turns go; B's stays"
+    assert {r[0] for r in _q(store, "SELECT id FROM chat_ag_ui_runs WHERE session_id = 's-shared'")} == {"run-sh-b"}, \
+        "the run A started goes, the run B started stays"
+
+
+def test_the_members_own_turns_in_another_members_session_go_and_the_rest_stays(env, store):
+    svc, _col = env
+    _delete(svc)
+    assert {r[0] for r in _q(store, "SELECT id FROM chat_messages WHERE session_id = ?", ("s-" + B,))} == {"m-" + B}, \
+        "A's named turn in B's session goes; B's own turn stays"
+    assert "s-" + B in _ids(store, "chat_sessions") and "run-" + B in _ids(store, "chat_ag_ui_runs")
+    assert _ids(store, "chat_messages") == {"m-" + B, "m-sh-b"}
 
 
 def test_shared_objects_stay_and_the_members_private_ones_go(env, store):

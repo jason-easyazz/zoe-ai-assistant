@@ -138,8 +138,8 @@ TABLES: tuple[Store, ...] = (
        "The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a "
        "time). It must survive a forget to keep the forget enforced."),
     # --- the verbatim transcript ---
-    _t("chat_sessions", WORDS, REACHED, "delete_user removes the sessions the member owns, with their turns and runs; a session another member owns is untouched.", member=_OWNED_M, entity="forget_redact.on_forget"),
-    _t("chat_messages", WORDS, REACHED, "delete_user removes every turn of the sessions the member owns; another member's turns in a session the member did not own stay. Every background transcript miner also skips the member's turns at or before their erase watermark (erase_watermark.keep_after).", member=_OWNED_M, entity="forget_redact.on_forget"),
+    _t("chat_sessions", WORDS, REACHED, "delete_user removes a session the member owns when nobody else has a turn in it; where another member spoke the session row stays (owner column unchanged) and only the member's own turns go.", member=_OWNED_M, entity="forget_redact.on_forget"),
+    _t("chat_messages", WORDS, REACHED, "delete_user removes every turn that is the member's own (metadata.user_id, else the owner of its session), in their sessions and in other members' sessions; another member's turns stay. Every background transcript miner also skips the member's turns at or before their erase watermark (erase_watermark.keep_after).", member=_OWNED_M, entity="forget_redact.on_forget"),
     _t("chat_feedback", WORDS, REACHED, member=_OWNED_M),
     _t("background_tasks", WORDS, REACHED, member=_OWNED_M),
     _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers

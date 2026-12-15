@@ -11,7 +11,7 @@ list, a family-visible contact) stays: only the member's own entries on it go. W
 (``list_items``, ``people_field_values``) nothing is guessed: it stays, listed as a gap in forget-reach.
 
 Not here, on purpose: events and attendees (``calendar_forget``, owner rule 2026-12-13). Also no (simple rule: no race / retry / shielding machinery): a turn another member wrote in a session the member owned
-goes with that session; another member's turns in a session the member did not own stay; a reminder fire needs no cancel, because the
+stays (only the member's own turns go, see ``_transcript``); a reminder fire needs no cancel, because the
 fire finds its row gone and skips.
 
 Same shape as ``member_derived_forget``: one DELETE per table, children before parents, idempotent (the caller retries the whole
@@ -19,6 +19,7 @@ delete). A table that is not migrated, or a process with no database pool (a lab
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 
@@ -86,12 +87,37 @@ class _Run:
             await self.run(f"{sql_prefix} IN ({', '.join('?' * len(part))})", tuple(part))
 
 
+def _turn_owner(metadata, session_owner) -> str:
+    """Who a turn belongs to: the per-turn ``metadata.user_id`` when it names one (chat.py writes it), else the session owner."""
+    meta = metadata
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta) if meta.strip().startswith("{") else {}
+        except ValueError:
+            meta = {}
+    uid = str(meta.get("user_id") or "").strip() if isinstance(meta, dict) else ""
+    return uid or str(session_owner or "").strip()
+
+
 async def _transcript(r: _Run, uid: str) -> None:
-    """The sessions the member owns, with their turns and AG-UI runs."""
-    sessions = [str(x[0]) for x in await r.rows("SELECT id FROM chat_sessions WHERE user_id = ?", (uid,))]
-    await r.by_ids("DELETE FROM chat_ag_ui_runs WHERE session_id", sessions)
-    await r.by_ids("DELETE FROM chat_messages WHERE session_id", sessions)
-    await r.by_ids("DELETE FROM chat_sessions WHERE id", sessions)
+    """A session the member owns where nobody else has a turn goes whole (turns and runs). In a session where another member has a turn,
+    only the member's OWN turns go (and the runs the member started); the session row and the other member's turns stay, and so does the
+    row's owner column (a hand-over would need attribution rules; the column is NOT NULL and a foreign key, so it is left as it is).
+    In another member's session the member's own turns go too. A turn's member is ``metadata.user_id``, else its session's owner."""
+    rows = await r.rows("SELECT cm.id, cm.session_id, cm.metadata, cs.user_id FROM chat_messages cm "
+                        "JOIN chat_sessions cs ON cs.id = cm.session_id "
+                        "WHERE cs.user_id = ? OR CAST(cm.metadata AS TEXT) LIKE ?", (uid, f"%{uid}%"))
+    owned = [str(x[0]) for x in await r.rows("SELECT id FROM chat_sessions WHERE user_id = ?", (uid,))]
+    others = {str(x[1]) for x in rows if _turn_owner(x[2], x[3]) not in ("", uid)}
+    whole = [sid for sid in owned if sid not in others]
+    mine = [str(x[0]) for x in rows if _turn_owner(x[2], x[3]) == uid and str(x[1]) not in set(whole)]
+    # the runs the member started (openclaw_run_state is the link; it goes later with the OWNED rows), in any session
+    started = sorted({str(x[0]) for x in await r.rows("SELECT id FROM openclaw_run_state WHERE user_id = ?", (uid,)) if x[0]})
+    await r.by_ids("DELETE FROM chat_ag_ui_runs WHERE run_id", started)
+    await r.by_ids("DELETE FROM chat_messages WHERE id", mine)
+    await r.by_ids("DELETE FROM chat_ag_ui_runs WHERE session_id", whole)
+    await r.by_ids("DELETE FROM chat_messages WHERE session_id", whole)
+    await r.by_ids("DELETE FROM chat_sessions WHERE id", whole)
 
 
 async def _lists(r: _Run, uid: str) -> None:
