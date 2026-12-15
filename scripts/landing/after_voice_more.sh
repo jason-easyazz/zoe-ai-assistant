@@ -5,6 +5,7 @@
 #   - probe NOT PASS (rc 4): a speed-only fail is re-queued ONCE per (pr, head); anything else -> probe-failed.txt (parked)
 #   - probe PASSED but not merged (rc 12: went BEHIND/DIRTY, or the CI wait ended) -> back at the FRONT of voice-pending.txt
 #   - on a hold list (rc 10) -> dropped with one log line (autoland re-queues it once released)
+#   - draft or unresolved/unreadable review threads (rc 6) -> dropped with one log line (re-queued once the threads are answered)
 # ZOE_LANDING_ONCE=1 runs a single cycle (tests / dry runs).
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
 cd "$LANDING_REPO" || exit 1
@@ -21,6 +22,7 @@ while true; do
       retry-once) echo "[$(date '+%F %T')] voice-loop #$pr speed-only probe fail - ONE automatic re-queue" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/voice-pending.txt";;
       requeue-front) echo "[$(date '+%F %T')] voice-loop #$pr probe passed but not merged - re-queued at the FRONT" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/queue-voice-front.txt";;
       drop) :;;
+      drop-waiting) echo "[$(date '+%F %T')] voice-loop #$pr draft or unresolved review thread(s) - dropped from the voice queue (re-queue once answered)" >> "$LANDING_LOG";;
       drop-held) echo "[$(date '+%F %T')] voice-loop #$pr on a hold list - dropped from the voice queue (autoland re-queues it once released)" >> "$LANDING_LOG";;
       *) echo "$pr $rest" >> "$P/voice-pending.txt";;
     esac

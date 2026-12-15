@@ -69,8 +69,9 @@ def test_vad_failure_error_or_unproven_speed_is_not_a_speed_only_fail(rig):
 
 def test_other_exit_codes_keep_the_old_requeue_behaviour(rig):
     prs(rig)
-    for rc in ("5", "6", "7", "9", ""):
+    for rc in ("5", "7", "9", ""):
         assert decide(rig, rc=rc) == "requeue"
+    assert decide(rig, rc="6") == "drop-waiting"        # draft / open threads: dropped, re-queued once answered
     assert decide(rig, rc="10") == "drop-held"          # held: dropped, never re-queued (see the cycle test below)
 
 
@@ -94,12 +95,14 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     queued = lambda: [ln.split()[0] for ln in (rig.home / "voice-pending.txt").read_text().splitlines()]
     r = cycle()
     assert r.returncode == 0, r.stdout + r.stderr
-    assert queued() == ["7", "8"], "7 retried once, 8 requeued (rc 6); 9 parked (conflict); 10 parked (said-vs-did)"
+    assert queued() == ["7"], "7 retried once, 8 dropped (rc 6, threads open); 9 parked (conflict); 10 parked (said-vs-did)"
     assert (rig.home / "needs-hand-merge.txt").read_text().split()[0] == "9"
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10"]
     r = cycle()                                       # second cycle: 7's retry is spent -> parked too
     assert r.returncode == 0, r.stdout + r.stderr
-    assert queued() == ["8"]
+    assert queued() == []
+    log = (rig.home / "logs" / "land_queue.log").read_text()
+    assert log.count("voice-loop #8 draft or unresolved review thread(s) - dropped") == 1
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10", "7"]
 
 
@@ -110,7 +113,7 @@ def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     rig = Rig(tmp_path)
     (rig.home / "voice-day-ok").write_text(DAY + "\n")
     shutil.copytree(LANDING, tmp_path / "landing-copy")
-    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text("exit 6\n")       # the un-held PR: plain requeue
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text("exit 5\n")       # the un-held PR: plain requeue
     rig.set_state({"prs": {"7": {"headRefOid": "7" * 40}, "8": {"headRefOid": "8" * 40}}, "threads": {}})
     (rig.home / "coord").mkdir(exist_ok=True)
     (rig.home / "coord" / "hold.txt").write_text("7\n")
@@ -122,7 +125,7 @@ def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     for _ in range(2):                                   # stays dropped on the next cycle too
         r = cycle()
         assert r.returncode == 0, r.stdout + r.stderr
-        assert queued() == ["8"], "7 (held) dropped; 8 (rc 6) requeued"
+        assert queued() == ["8"], "7 (held) dropped; 8 (rc 5) requeued"
     log = (rig.home / "logs" / "land_queue.log").read_text()
     assert log.count("voice-loop #7 on a hold list - dropped") == 1
 

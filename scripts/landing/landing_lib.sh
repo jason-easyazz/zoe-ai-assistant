@@ -65,7 +65,10 @@ PY
 }
 
 # landing_requeue_decision <pr> <rc>: what the voice loop does with a PR whose lander exited <rc> and is still open.
-# Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop | drop-held.
+# Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop | drop-held | drop-waiting.
+#   rc 6 (draft, unresolved or unreadable review threads): DROPPED with one log line - re-queueing it re-ran the lander every
+#   few seconds on the same thread (2026-12-15: 03:23-07:45, ~1300 runs) and kept voice-pending.txt non-empty, which stalls the
+#   docs chains and the test lane; the release step (relpr) or autoland re-queues it once the threads are answered.
 #   rc 10 (on a hold list): DROPPED from the queue - re-queueing it looped forever (held every cycle) and kept voice-pending.txt
 #   non-empty, which shuts the test lane; autoland re-queues it once it is off the hold list.
 #   rc 4 (probe NOT PASS): a SPEED-only fail is re-queued ONCE per (pr, head) - load spikes fail the speed bar without any
@@ -77,6 +80,7 @@ landing_requeue_decision(){
   local pr=$1 rc=${2:-} head key marks="$LANDING_HOME/voice-probe-retried.txt"
   if [ "$rc" = 11 ]; then echo drop; return; fi   # parked head already: do not run it again
   if [ "$rc" = 10 ]; then echo drop-held; return; fi   # held: autoland refills it after release
+  if [ "$rc" = 6 ]; then echo drop-waiting; return; fi   # draft or review threads open: re-queued once they are answered
   if [ "$rc" = 12 ]; then echo requeue-front; return; fi
   if [ "$rc" != 4 ]; then echo requeue; return; fi
   head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null); key="$pr:${head:0:12}"
