@@ -36,6 +36,9 @@ def _by_path(name: str, path: Path):
 FS = _by_path("first_sound_helpers_for_shadow", Path(__file__).with_name("test_voice_daemon_first_sound_log.py"))
 REFLEX = _by_path("zoe_voice_reflex_for_shadow", SETUP / "zoe_voice_reflex.py")
 RN34 = _by_path("zoe_speaker_resnet34_for_shadow", SETUP / "zoe_speaker_resnet34.py")
+# REFLEX_MODE shadow / on: the main line with the shadow skip and the speaker pair appended (off: exactly FS.FIRST_SOUND_RE)
+SHADOW_RE = re.compile(FS.FIRST_SOUND_RE.pattern.replace("skip=-", "skip=[a-z_-]+").rstrip("$")
+                       + r" spk=(-1|0|1) spk_ms=(-?\d+)$")
 
 
 @pytest.fixture(scope="module")
@@ -137,7 +140,7 @@ def _f(line: str, key: str) -> str:
 
 def test_a_member_turn_with_every_guard_clear_would_have_played(daemon, monkeypatch, caplog):
     _, line, _, _ = _turn(daemon, monkeypatch, caplog, claim_fn=lambda: _claim(daemon, 0.40))
-    assert FS.FIRST_SOUND_RE.match(line), line
+    assert SHADOW_RE.match(line), line
     assert (_f(line, "spk"), _f(line, "spk_ms"), _f(line, "media")) == ("1", "190", "0")   # close 99.9, ready 100.09
     assert _f(line, "skip") == "no_bank"            # every guard passed; only the absent bank stops it
     assert _f(line, "reflex") == "none" and _f(line, "reflex_at_ms") == "-1"   # and nothing played
@@ -194,6 +197,10 @@ def test_reflex_mode_off_runs_no_reflex_work_and_logs_a_dash(daemon, monkeypatch
     monkeypatch.setattr(daemon, "_rms_dbfs", lambda *a, **k: calls.append("rms") or pytest.fail("rms ran in off"))
     ok, line, writes, posts = _turn(daemon, monkeypatch, caplog, claim_fn=lambda: _claim(daemon, 0.40))
     assert _f(line, "skip") == "-" and calls == [] and ok is True and len(writes) == 3
+    # flag-off is byte-equal to main's line: no speaker pair, the pre-reflex format exactly
+    assert "spk=" not in line and FS.FIRST_SOUND_RE.match(line), line
+    for k in ("committed", "busy", "speech_ms", "idle_s", "prev_q", "hour"):
+        assert k not in daemon._turn_close, k        # and the close stamped none of the reflex inputs
 
 
 def test_reflex_mode_is_read_once_and_defaults_off():
@@ -295,6 +302,7 @@ def test_the_close_polls_the_player_only_when_the_reflex_is_switched_on(daemon, 
     daemon._stamp_close(None, daemon._Endpointer(), "max_duration", [])
     assert len(calls) == polls
     assert daemon._turn_close.get("busy") is (None if mode == "off" else False)
+    assert ("committed" in daemon._turn_close) is (mode != "off")
 
 
 def test_the_close_reads_no_clock_when_off_and_survives_a_clock_it_cannot_read(daemon, monkeypatch):
@@ -305,3 +313,32 @@ def test_the_close_reads_no_clock_when_off_and_survives_a_clock_it_cannot_read(d
         monkeypatch.setattr(daemon, "REFLEX_MODE", mode)
         daemon._stamp_close(None, daemon._Endpointer(), "max_duration", [])
         assert daemon._turn_close.get("hour") is None
+
+
+def test_an_async_scored_claim_is_read_at_the_turn_end_with_its_ready_time(daemon, monkeypatch, caplog):
+    """SPEAKER_ID_ASYNC: the claim may land after the POST. The shadow reads the job's claim at the turn's end, timed when it
+    was READY (``done_at``); a job not finished by then is an unknown verdict (silence), never accepted."""
+    clock = FS._Clock(100.0)
+    FS._stream_turn_setup(daemon, monkeypatch, clock)
+    _close(daemon)
+    fs = daemon._FirstSound(speculative=False, win="wake")
+    job = types.SimpleNamespace(claim=_claim(daemon, 0.40), done_at=100.05)
+    fs.speaker_job = job
+    fs.shadow_reflex()
+    assert (fs.spk, fs.rel_ms(fs.spk_at), fs.skip) == (True, 150, "no_bank")
+    fs2 = daemon._FirstSound(speculative=False, win="wake")
+    fs2.speaker_job = types.SimpleNamespace(claim=daemon._CLAIM_UNSET, done_at=None)   # still scoring at the turn's end
+    fs2.shadow_reflex()
+    assert fs2.spk is None and fs2.skip not in ("no_bank", "-")
+    monkeypatch.setattr(daemon, "REFLEX_MODE", "off")                               # off: the job is never read
+    fs3 = daemon._FirstSound(speculative=False, win="wake")
+    fs3.speaker_job = types.SimpleNamespace(claim=_claim(daemon, 0.40), done_at=100.05)
+    fs3.shadow_reflex()
+    assert fs3.spk is None and fs3.skip == "-"
+
+
+def test_the_speaker_job_records_when_its_claim_was_ready(daemon, monkeypatch):
+    monkeypatch.setattr(daemon, "_speaker_claim_to_attach", lambda _w: _claim(daemon, 0.40))
+    job = daemon._SpeakerJob(b"RIFFwav")
+    job.wait(5.0)
+    assert isinstance(job.done_at, float) and job.claim[0] == "member_a"

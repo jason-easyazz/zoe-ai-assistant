@@ -58,7 +58,7 @@ def test_an_empty_question_still_gets_a_titled_two_action_card():
 def resolved(monkeypatch):
     calls = []
 
-    async def resolve(user_id, candidate_id, *, accept, svc=None):
+    async def resolve(user_id, candidate_id, *, accept, svc=None, acting=None):
         calls.append((user_id, candidate_id, accept))
         return True
 
