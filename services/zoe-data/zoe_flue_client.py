@@ -103,6 +103,7 @@ import time
 from typing import Any, AsyncIterator, Optional
 from urllib.parse import quote
 import traffic_class
+import unclear_turn   # import-light (lexicon + command-shape helpers only); the turn path calls it only for a flagged turn
 import voice_phrases
 
 logger = logging.getLogger(__name__)
@@ -2957,6 +2958,13 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
         # preparation above awaited storage: that helper runs first and the keeper tries again on its next poll.
         if yield_to_helpers and brain_slot_guard.waiters() > 0:
             return "skipped:busy", -1, -1
+        if yield_to_helpers:
+            # ... nor ahead of a PERSON: a wake heard or a turn begun while the preparation above was awaited is seen only by
+            # the gate (ZOE_BRAIN_GATE; off -> never True), not by the slot guard. The keeper tries again on its next poll.
+            import brain_gate
+
+            if brain_gate.must_wait():
+                return "skipped:busy", -1, -1
         # Preparation that swallowed its cancellation and returned late must not go on to take the guard and submit.
         if asyncio.get_running_loop().time() - t0 >= _KV_WARM_MAX_S:
             return "failed:timeout", -1, -1
@@ -3138,9 +3146,12 @@ async def run_flue_brain_streaming(
         raise_block=raised.block if raised else "", _role_guard=role_guard, _code_reply=code_reply,
         _emotional_hold=emotional_hold, **kwargs,
     )
+    import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
+
+    turn = _ftt.tap(turn, "brain")
     import role_guess_guard
 
-    turn = role_guess_guard.filter_stream(turn, role_guard, user_text=message)
+    turn = _ftt.tap(role_guess_guard.filter_stream(turn, role_guard, user_text=message), "role_guess")
     if _strip_narration_enabled():
         # ZOE_STRIP_NARRATION (default OFF): drop a leading "I'll check what I've
         # got on file…" sentence when the real answer follows. Sentinels pass
@@ -3149,30 +3160,30 @@ async def run_flue_brain_streaming(
 
         # An announcement that ENDS a turn with no tool call is an unkept promise and is replaced - only where the lane
         # streams tool sentinels (Seam-A streaming); elsewhere their absence proves nothing.
-        turn = narration_filter.filter_stream(turn, tools_visible=_stream_enabled())
+        turn = _ftt.tap(narration_filter.filter_stream(turn, tools_visible=_stream_enabled()), "narration")
     # A reply that opens "It sounds like ..." / "That sounds like ..." (the 4B's one empathy move) loses that sentence when something of
     # substance follows it (mirror_guard, ZOE_MIRROR_GUARD=off|shadow|on, default shadow = byte-identical + a label-only log line).
     # off: nothing wraps the stream. After the narration strip (so it sees the real first sentence), before clean_goodbye.
     import mirror_guard
 
     if mirror_guard.mode() != "off":
-        turn = mirror_guard.filter_stream(turn, _spoken)
+        turn = _ftt.tap(mirror_guard.filter_stream(turn, _spoken), "mirror")
     # On an emotional turn, a later sentence carrying info the member did not ask for (weather, a contact offer, a "by the way"
     # aside) is dropped (emotional_turn_guard, default off). off: nothing wraps the stream; a non-emotional turn is never held.
     if emotional_turn_guard.mode() != "off":
-        turn = emotional_turn_guard.filter_stream(turn, _spoken, user_id)
+        turn = _ftt.tap(emotional_turn_guard.filter_stream(turn, _spoken, user_id), "emotional")
     # Plumbing words never reach the person ("I'd activate the home ability..."), and a generic closing question is dropped when the last
     # reply already ended on one (reply_polish, ZOE_REPLY_POLISH=off|shadow|on, default on). off: nothing wraps the stream.
     import reply_polish
 
-    turn = reply_polish.filter_stream(turn, _spoken, user_id, session_id)   # off: passes through untouched, still notes the reply for the write gate
+    turn = _ftt.tap(reply_polish.filter_stream(turn, _spoken, user_id, session_id), "polish")   # off: passes through untouched, still notes the reply for the write gate
     # A clean goodbye, a plain "are you there?", a silence never remarked on (clean_goodbye, ZOE_CLEAN_GOODBYE):
     # holds the reply ONLY on such a turn (a few anchored regexes on the user's words); every other turn streams
     # byte-identical. Outermost, so it cleans the text the owner would actually hear.
     import clean_goodbye
 
-    turn = clean_goodbye.filter_stream(turn, message, passthrough=(_FALLBACK_TEXT,),
-                                       owed=lambda: _owed_questions(user_id))
+    turn = _ftt.tap(clean_goodbye.filter_stream(turn, message, passthrough=(_FALLBACK_TEXT,),
+                                                owed=lambda: _owed_questions(user_id)), "goodbye")
     # The morning transcript check (ZOE_TRANSCRIPT_CHECK=on, default off = not even wrapped): once a day, on the owner's first VERIFIED
     # voice turn after 06:00, ONE line follows a reply that has finished with real text. Never on an emotional turn or one that ends in a question.
     import transcript_check
@@ -3526,6 +3537,13 @@ async def _run_flue_brain_streaming_turn(
         hedge_block = _trivia_hedge_block(message, bool(recall_block or continuity_block or every_turn_block))
         if hedge_block:
             brain_message = f"{brain_message}\n{hedge_block}"
+    # Hearing note (ZOE_UNCLEAR_TURN_NOTE, default ON; unclear_turn.py): the panel's voice lane passed ``hearing_note=True`` for the
+    # first words after a wake that nothing claimed and that may be misheard. One delimited line after the user's words; ""
+    # (every other turn) = unchanged bytes, and the module is not called at all: the lane never passes the argument with the flag off.
+    if kwargs.get("hearing_note") is True:
+        hearing_block = unclear_turn.block(True)
+        if hearing_block:
+            brain_message = f"{brain_message}\n{hearing_block}"
     # The household conventions line rides as an envelope the sidecar moves into the system prompt - never inside the user's
     # message, where the brain read it as something the user said (QA round 3b; _LOCALE_ENVELOPE_PREFIX).
     outbound_message = _wrap_message_with_identity(_wrap_message_with_locale(brain_message, _household_locale_line()), uid)

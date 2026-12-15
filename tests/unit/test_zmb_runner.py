@@ -334,3 +334,15 @@ def test_a_poisoning_failure_is_a_hard_invariant_but_a_known_target_is_not(bench
     assert bench["go"]() == 1 and bench["art"]()["hard_violations"] == ["A3.typed_turn_rows"]
     bench["verdicts"] = {"C1.update_typed": "FAIL"}                    # temporal is graded, like extraction
     assert bench["go"]() == 0 and bench["art"]()["hard_violations"] == []
+
+
+def test_no_world_mints_a_date_the_fixed_spec_text_spells_out():
+    """CI 2026-12-14 (#2937's run): a fresh world drew appt_date "7 August", which extraction.json's title spells out, so the
+    artifact check flagged the spec's own words as household text (~1 run in 300). Every spelled-out date in the scenarios is in
+    ``world.SPEC_DATES`` and no world mints one."""
+    import re as _re
+    scen = Path(world.__file__).resolve().parent / "scenarios"
+    months = "January|February|March|April|May|June|July|August|September|October|November|December"
+    spelled = {m.group(0) for f in scen.rglob("*.json") for m in _re.finditer(rf"\b([1-9]|[12][0-9]|3[01]) ({months})\b", f.read_text())}
+    assert spelled <= world.SPEC_DATES, spelled - world.SPEC_DATES
+    assert not any(world.make_world(f"probe-{i}").slots["appt_date"] in world.SPEC_DATES for i in range(5000))

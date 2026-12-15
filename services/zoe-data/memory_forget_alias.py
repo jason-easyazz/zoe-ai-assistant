@@ -354,8 +354,9 @@ async def queue_spellings(user_id: str, spellings: "Iterable[str]") -> int:
 
 # ── the answer ───────────────────────────────────────────────────────────────
 
-async def forget_confirmed(user_id: str, alias: str) -> bool:
-    """YES: forget ``alias`` through the SAME permanent path as the original forget. True when it landed (the ledger answers for it)."""
+async def forget_confirmed(user_id: str, alias: str, *, acting=None, stamps_at: Optional[dict] = None) -> bool:
+    """YES: forget ``alias`` through the SAME permanent path as the original forget. True when it landed (the ledger answers for it).
+    ``acting`` / ``stamps_at``: the snapshot of the request this yes belongs to, carried to the forget unchanged."""
     alias = (alias or "").strip()
     if not alias:
         return False
@@ -363,7 +364,8 @@ async def forget_confirmed(user_id: str, alias: str) -> bool:
     import memory_forgotten
 
     await intent_router.execute_intent(
-        intent_router.Intent("memory_forget_entity", {"name": alias, "alias_confirmed": True}), user_id)
+        intent_router.Intent("memory_forget_entity", {"name": alias, "alias_confirmed": True}), user_id,
+        acting=acting, stamps_at=stamps_at)
     if memory_forgotten.configured() and not await memory_forgotten.matches(user_id, alias):
         logger.warning("forget_alias: the confirmed alias is not in the ledger for user=%s", user_id)
         return False
@@ -380,20 +382,21 @@ def _permanence_note() -> str:
                 "Please tell whoever looks after me.")
 
 
-async def answer(user_id: str, suggestion_id: str, accept: bool) -> str:
-    """A spoken or typed yes/no through the panel's own path (``execute_suggestion`` / ``mark_resolved``); asks the next question if one waits."""
+async def answer(user_id: str, suggestion_id: str, accept: bool, *, acting=None, stamps_at: Optional[dict] = None) -> str:
+    """A spoken or typed yes/no through the panel's own path (``execute_suggestion`` / ``mark_resolved``); asks the next question if one waits.
+    ``acting`` / ``stamps_at``: the snapshot of the turn this answer belongs to (``execute_intent``'s), carried on unchanged."""
     import pending_suggestions as ps
 
     clear_asked(user_id)
     if accept:
-        res = await ps.execute_suggestion(suggestion_id, user_id)
+        res = await ps.execute_suggestion(suggestion_id, user_id, acting=acting, stamps_at=stamps_at)
         if res.get("ok"):
             head = "Done - I've forgotten that spelling too." + _permanence_note()
         else:
             logger.info("forget_alias: confirm failed user=%s err=%s", user_id, res.get("error"))
             head = "I couldn't forget that just now, so nothing was changed. Ask me again and I'll retry."
     else:
-        head = "Okay, I'll leave it." if await ps.mark_resolved(suggestion_id, user_id) else \
+        head = "Okay, I'll leave it." if await ps.mark_resolved(suggestion_id, user_id, acting=acting) else \
             "I couldn't update that just now, so I may ask again."
     return head + await next_question(user_id)
 

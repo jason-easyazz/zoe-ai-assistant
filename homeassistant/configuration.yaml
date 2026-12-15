@@ -157,3 +157,103 @@ scene:
         state: "off"
       input_boolean.tv:
         state: "on"
+
+# Inverter REST sensors. The address lives in the untracked secrets.yaml under
+# `selectlive_point_url`. This block was lost once because it existed only as a
+# local edit, so it is tracked now. unique_ids match the existing entity
+# registry so history continues; the endpoint already reports W and kWh.
+rest:
+  - resource: !secret selectlive_point_url
+    scan_interval: 30
+    timeout: 10
+    sensor:
+      - name: "Inverter Battery"
+        unique_id: selectlive_battery_soc
+        value_template: "{{ value_json['items']['battery_soc'] }}"
+        unit_of_measurement: "%"
+        device_class: battery
+        state_class: measurement
+      - name: "Inverter Battery Power"
+        unique_id: selectlive_battery_w
+        value_template: "{{ value_json['items']['battery_w'] }}"
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+      - name: "Inverter Solar Power"
+        unique_id: selectlive_solarinverter_w
+        value_template: "{{ value_json['items']['solarinverter_w'] }}"
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+      - name: "Inverter House Load"
+        unique_id: selectlive_load_w
+        value_template: "{{ value_json['items']['load_w'] }}"
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+      - name: "Inverter Grid Power"
+        unique_id: selectlive_grid_w
+        value_template: "{{ value_json['items']['grid_w'] }}"
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+      - name: "Inverter Shunt Power"
+        unique_id: selectlive_shunt_w
+        value_template: "{{ value_json['items']['shunt_w'] }}"
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+      - name: "Inverter Solar Energy Today"
+        unique_id: selectlive_solar_wh_today
+        value_template: "{{ value_json['items']['solar_wh_today'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Solar Energy Total"
+        unique_id: selectlive_solar_wh_total
+        value_template: "{{ value_json['items']['solar_wh_total'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Load Energy Today"
+        unique_id: selectlive_load_wh_today
+        value_template: "{{ value_json['items']['load_wh_today'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Load Energy Total"
+        unique_id: selectlive_load_wh_total
+        value_template: "{{ value_json['items']['load_wh_total'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Grid Import Total"
+        unique_id: selectlive_grid_in_wh_total
+        value_template: "{{ value_json['items']['grid_in_wh_total'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Grid Export Total"
+        unique_id: selectlive_grid_out_wh_total
+        value_template: "{{ value_json['items']['grid_out_wh_total'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Battery Charge Total"
+        unique_id: selectlive_battery_in_wh_total
+        value_template: "{{ value_json['items']['battery_in_wh_total'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Battery Discharge Total"
+        unique_id: selectlive_battery_out_wh_total
+        value_template: "{{ value_json['items']['battery_out_wh_total'] }}"
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+      - name: "Inverter Generator Status"
+        unique_id: selectlive_gen_status
+        value_template: "{{ value_json['items']['gen_status'] }}"
+      - name: "Inverter Fault Code"
+        unique_id: selectlive_fault_code
+        value_template: "{{ value_json['items']['fault_code'] }}"

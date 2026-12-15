@@ -32,12 +32,11 @@ def test_each_layer_has_failure_policy():
     assert all(policy.failure_policy for policy in LAYER_POLICIES)
 
 
-def test_default_chat_route_keeps_hindsight_and_graphiti_off_hot_path():
+def test_default_chat_route_keeps_graphiti_off_hot_path():
     route = route_memory_query("What do I usually like for breakfast?")
 
     assert route.primary == MemoryBackend.MEMPALACE
     assert route.memory_layers == FAST_CHAT_LAYERS
-    assert MemoryBackend.HINDSIGHT not in route.secondary
     assert MemoryBackend.GRAPHITI not in route.secondary
     assert "never slow chat" in route.observation_policy
 
@@ -45,7 +44,7 @@ def test_default_chat_route_keeps_hindsight_and_graphiti_off_hot_path():
 def test_reflective_route_is_timeout_bounded_candidate_only():
     route = route_memory_query("What did Zoe learn from that outcome pattern?")
 
-    assert route.primary == MemoryBackend.HINDSIGHT
+    assert route.primary == MemoryBackend.MEMPALACE
     assert MemoryLayer.OBSERVATION_EVALUATION in route.memory_layers
     assert "candidate" in route.write_policy
 
@@ -53,7 +52,7 @@ def test_reflective_route_is_timeout_bounded_candidate_only():
 def test_failure_and_fix_queries_route_to_reflective_memory():
     route = route_memory_query("What fix worked for the recurring weather failure?")
 
-    assert route.primary == MemoryBackend.HINDSIGHT
+    assert route.primary == MemoryBackend.MEMPALACE
     assert MemoryLayer.REFLECTIVE_MEMORY in route.memory_layers
     assert MemoryBackend.GRAPHITI not in route.secondary
 

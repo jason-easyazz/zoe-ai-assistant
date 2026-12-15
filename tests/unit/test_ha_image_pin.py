@@ -32,8 +32,8 @@ def test_homeassistant_image_is_tag_plus_digest():
     "bad",
     [
         "ghcr.io/home-assistant/home-assistant:stable",
-        "ghcr.io/home-assistant/home-assistant:2026.10.4",
-        "ghcr.io/home-assistant/home-assistant:2026.10.4@sha256:23f4dfbb",
+        "ghcr.io/home-assistant/home-assistant:2026.12.2",
+        "ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f",
         "ghcr.io/home-assistant/home-assistant:stable@sha256:" + "a" * 64,
     ],
 )

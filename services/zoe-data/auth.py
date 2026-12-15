@@ -12,6 +12,7 @@ from fastapi import Request, HTTPException, Depends
 from typing import Any, Optional, Dict, Tuple
 
 import relay_ingress
+import typed_env
 
 logger = logging.getLogger(__name__)
 
@@ -64,134 +65,6 @@ def _cache_get(session_id: str) -> Optional[dict]:
     if entry:
         del _session_cache[session_id]
     return None
-
-
-#: members a removal (Settings > Delete, ``member_removal``) has put behind its barrier IN THIS PROCESS: every request of theirs is
-#: refused at once, cached session or not (``bar_member`` also evicts their cached identities). A process that did not see the
-#: removal (a restart) checks the DURABLE removal row on every cache miss (``_under_removal``), so it never rests on the cache.
-_BARRED: set = set()
-
-
-def bar_member(user_id: str) -> None:
-    """Refuse every request of ``user_id`` from now on and drop their cached sessions (the removal's step 1, before the sign-in goes)."""
-    uid = str(user_id or "")
-    if not uid:
-        return
-    _BARRED.add(uid)
-    for sid in [s for s, (u, _ts) in list(_session_cache.items()) if str((u or {}).get("user_id") or "") == uid]:
-        _session_cache.pop(sid, None)
-
-
-def _store_absent(exc: BaseException) -> bool:
-    """No database to read: a store never migrated (no table), or a process that has NEVER had a pool. A pool that existed and was lost
-    is a FAULT (``db_pool.pool_ever_initialised``), so the caller fails closed - matching the error text alone would read a lost pool
-    as "no member is being removed" and let a member under removal through."""
-    s = str(exc).lower()
-    if "no such table" in s or ("relation" in s and "does not exist" in s):
-        return True
-    try:
-        import db_pool
-
-        return "pool" in s and not db_pool.pool_ever_initialised()
-    except Exception:  # noqa: BLE001 - cannot tell: not absent (the caller fails closed)
-        return False
-
-
-async def _under_removal(user_id: str) -> bool:
-    """True when ``user_id`` is behind a removal's barrier: barred in this process, or a durable removal row exists. RAISES when the row
-    cannot be read (the caller decides: fail closed unless ``ZOE_AUTH_FAIL_CLOSED`` is off)."""
-    uid = str(user_id or "")
-    if not uid:
-        return False
-    if uid in _BARRED:
-        return True
-    try:
-        import member_removal
-
-        state = await member_removal.get_store().get(uid)
-    except Exception as exc:  # noqa: BLE001
-        if _store_absent(exc):
-            return False
-        raise
-    if state is not None:
-        _BARRED.add(uid)
-        return True
-    return False
-
-
-async def _removal_gate(user: Optional[dict], request: Any = None) -> Optional[dict]:
-    """The removal barrier for a resolved identity (session, cache miss, or relay). Returns the identity to use: unchanged when its
-    member is not being removed; RAISES 401 when they are. When the removal row cannot be read it RAISES 503, or - only with
-    ZOE_AUTH_FAIL_CLOSED explicitly off - returns a degraded GUEST, never the member (an outage must not let a member under removal
-    through). Guests and principals with no member id pass unchanged."""
-    uid = str((user or {}).get("user_id") or "")
-    if not uid or uid == GUEST_USER_ID:
-        return user
-    try:
-        under_removal = await _under_removal(uid)
-    except Exception as exc:  # noqa: BLE001 - the removal row cannot be read
-        logger.warning("removal barrier unreadable (%s)", type(exc).__name__)
-        degraded = _degraded_user()
-        if degraded is None:
-            raise HTTPException(status_code=503, detail="Authentication service unavailable")
-        out = {k: v for k, v in degraded.items() if k != _DEGRADED_MARK}
-        out["auth_degraded"] = True
-        return out
-    if under_removal:
-        raise HTTPException(status_code=401, detail="This account is being removed")
-    if request is not None:
-        _bind_request_turn(request, user)     # a member let through is a turn for the rest of the request
-    return user
-
-
-#: the scope key under which a request's member turns are listed; RequestTurnMiddleware creates the list and closes every turn in it
-#: when the response has been sent. No list (a direct call, a test without the middleware): no turn is opened, so none can leak.
-REQUEST_TURNS_KEY = "zoe_request_turns"
-
-
-def _bind_request_turn(request: Any, user: Optional[dict]) -> None:
-    """Make a signed-in MEMBER's request a turn for its duration (``erase_watermark.turn_open`` + ``turn_bind``): every member-owned
-    store write it makes is then judged by ``store_write_guard`` against the request's START, so a request that was already past auth
-    when a removal began cannot write after the erase; and the member delete waits for it like any turn (cancelling it once stale).
-    Guests, degraded identities and principals with no member id open nothing."""
-    uid = str((user or {}).get("user_id") or "")
-    if not uid or uid == GUEST_USER_ID or (user or {}).get("auth_degraded"):
-        return
-    scope = getattr(request, "scope", None)
-    turns = scope.get(REQUEST_TURNS_KEY) if isinstance(scope, dict) else None
-    if not isinstance(turns, list):
-        return
-    try:
-        import erase_watermark
-
-        token = erase_watermark.turn_open(None, uid)
-        turns.append(token)
-        erase_watermark.turn_bind(token)
-    except Exception as exc:  # noqa: BLE001 - never fail a request over its turn record
-        logger.warning("request turn not recorded (%s)", type(exc).__name__)
-
-
-class RequestTurnMiddleware:
-    """Pure ASGI: gives every HTTP request a list for its member turns (``_bind_request_turn``) and closes them all once the response
-    has finished - streamed responses included, since it runs after the app returns."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http":
-            await self.app(scope, receive, send)
-            return
-        scope[REQUEST_TURNS_KEY] = []
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            tokens = scope.pop(REQUEST_TURNS_KEY, None) or []
-            if tokens:
-                import erase_watermark
-
-                for token in tokens:
-                    erase_watermark.turn_close(token)
 
 
 def _cache_set(session_id: str, user: dict):
@@ -309,6 +182,22 @@ async def _validate_with_auth_service(session_id: str) -> Optional[dict]:
 
 
 async def get_current_user(request: Request) -> dict:
+    """Extract and validate user from session header against zoe-auth (``_resolve_current_user``).
+
+    VOICE GRANT (flag-dark, ``ZOE_VOICE_SESSION_SCREENS``; ``voice_grant.py``): a request carrying ``X-Voice-Grant`` is
+    handed to ``voice_grant.upgrade`` with the principal it already resolved to. It becomes the member ONLY for a GET on an
+    allowlisted read route, from the panel the grant was minted for, while that adult member's voice session is open there;
+    anything else (including every error) leaves the principal exactly as resolved. No header, or the flag off = unchanged.
+    """
+    user = await _resolve_current_user(request)
+    if request.headers.get("X-Voice-Grant"):
+        import voice_grant
+
+        user = await voice_grant.upgrade(request, user)
+    return user
+
+
+async def _resolve_current_user(request: Request) -> dict:
     """Extract and validate user from session header against zoe-auth.
 
     Also accepts X-Device-Token for voice/panel daemon requests — resolves to
@@ -321,8 +210,7 @@ async def get_current_user(request: Request) -> dict:
     # anonymous-guest fallback, ZOE_UNAUTHENTICATED_ROLE, a degraded guest - is LAN-only. relay_ingress.is_relay is False
     # whenever the flag is off, so with the flag off this line changes nothing.
     if relay_ingress.is_relay(request):
-        # the relay resolves its own sessions (fresh sign-in at the panel): the removal barrier applies to them all the same
-        return await _removal_gate(await relay_ingress.resolve_user(request), request)
+        return await relay_ingress.resolve_user(request)
 
     session_id = request.headers.get("X-Session-ID", "")
     device_token = request.headers.get("X-Device-Token", "")
@@ -332,16 +220,13 @@ async def get_current_user(request: Request) -> dict:
     # with panel_auth (which imports auth). _resolve_device_token_user owns the
     # rule (the device, not a person; ZOE_DEVICE_TOKEN_BINDS_MEMBER is the rollback).
     if not session_id and device_token:
-        _resolved = None
         try:
             from routers.panel_auth import _resolve_device_token_user
             _resolved = await _resolve_device_token_user(device_token)
+            if _resolved is not None:
+                return _resolved
         except Exception:
             pass
-        if _resolved is not None:
-            # OUTSIDE the try: the removal gate's 401/503 must reach the caller, not be swallowed. A panel principal has no member
-            # id and passes unchanged; with ZOE_DEVICE_TOKEN_BINDS_MEMBER=1 the token resolves to its MEMBER, who is gated here.
-            return await _removal_gate(_resolved, request)
         # Invalid/unknown token → fall through to unauthenticated behaviour
 
     if not session_id:
@@ -353,7 +238,7 @@ async def get_current_user(request: Request) -> dict:
             )
             # Marked so a gate that must not trust a header-less caller (home control,
             # panel_principal.is_member) can tell this promotion from a real sign-in.
-            return await _removal_gate({"user_id": DEFAULT_USER_ID, "role": "admin", "unauthenticated_override": True})
+            return {"user_id": DEFAULT_USER_ID, "role": "admin", "unauthenticated_override": True}
         return {
             "user_id": "guest",
             "role": "guest",
@@ -363,11 +248,7 @@ async def get_current_user(request: Request) -> dict:
 
     cached = _cache_get(session_id)
     if cached:
-        if str(cached.get("user_id") or "") in _BARRED:      # a member under removal: refused, whatever the cache says
-            _session_cache.pop(session_id, None)
-            raise HTTPException(status_code=401, detail="This account is being removed")
         _refine_traffic_class(cached)
-        _bind_request_turn(request, cached)
         return cached
 
     validated = await _validate_with_auth_service(session_id)
@@ -395,14 +276,8 @@ async def get_current_user(request: Request) -> dict:
         degraded["auth_degraded"] = True
         _refine_traffic_class(degraded)
         return degraded
-    # the DURABLE barrier, on every cache miss: a member under removal is refused even by a process that never saw it start
-    gated = await _removal_gate(validated)
-    if gated is not validated:          # an unreadable barrier under fail-open: a degraded guest, never cached
-        _refine_traffic_class(gated)
-        return gated
     _cache_set(session_id, validated)
     _refine_traffic_class(validated)
-    _bind_request_turn(request, validated)
     return validated
 
 
@@ -430,10 +305,32 @@ def is_admin_role(role: object) -> bool:
     admin. Prefer this over an inline `role == "admin"`, which silently misses
     the `family-admin` alias.
     """
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): the one admin set (adds super_admin, owner)
+
+        return permissions_identity.is_admin_account(role)
     return isinstance(role, str) and role in _ADMIN_ROLES
 
 
+def admin_role_or(role: object, legacy: tuple) -> bool:
+    """ONE admin decision for a site that still spells admin its own way (permissions P0, D17).
+
+    ``identity`` in ``ZOE_PERMISSIONS``: the one admin set (``permissions_identity.is_admin_account``). Otherwise exactly the
+    site's old literal: ``role in legacy`` (``("admin",)`` is ``role == "admin"``). One flag read; nothing imported when off."""
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity
+
+        return permissions_identity.is_admin_account(role)
+    return role in legacy
+
+
 async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): the one admin set (adds super_admin, owner)
+
+        if not permissions_identity.is_admin_account(user.get("role")):
+            raise HTTPException(status_code=403, detail="Admin access required")
+        return user
     if user.get("role") not in _ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Admin access required")
     return user
@@ -630,7 +527,7 @@ async def resolve_acting_user(request: Request) -> dict:
     if override:
         if _has_valid_internal_token(request):
             _refine_traffic_class({"user_id": override})
-            return {
+            principal = {
                 "user_id": override,
                 # A forwarded, pre-resolved real user acts as a normal member;
                 # the bridge is not an admin console. Downstream role checks
@@ -639,6 +536,16 @@ async def resolve_acting_user(request: Request) -> dict:
                 "username": override,
                 "permissions": [],
             }
+            if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+                # permissions P0 (D34): the real account's template (a child stays a child), capped below admin.
+                import permissions_identity
+
+                try:
+                    account, minor = await permissions_identity.account_role(override)
+                    principal["role"] = permissions_identity.claimed_role(account, minor=minor)
+                except Exception:  # noqa: BLE001 - a failed lookup keeps today's "user"
+                    logger.warning("PERMISSIONS_IDENTITY claimed_role lookup_failed")
+            return principal
         if _is_internal_request(request):
             logger.warning(
                 "X-Zoe-User-Id override DENIED for internal caller: %s — "
