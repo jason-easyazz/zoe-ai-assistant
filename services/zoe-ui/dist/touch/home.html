@@ -5735,9 +5735,9 @@
       armAutoHome(VOICE_HOLD_MS);
       if(_lisT)clearTimeout(_lisT);_lisT=setTimeout(function(){orb.classList.remove('listening');},20000);},
     transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;if(window.__zoeItemCard)window.__zoeItemCard.voice('transcript');orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
-      _turnSeq++;_pendCard=null;   // a new utterance: a card still on its way for the previous turn is not for this one
       window.__voiceArrivedAt=0;   // new turn — see listening()
       if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // the last turn's card does not sit over this turn
+      _turnSeq++;_pendCard=null;   // a new utterance: a card still on its way for the previous turn is not for this one
       _userTookOver=false;
       voiceConvTouch();
       cancelAutoHome();
