@@ -1198,7 +1198,8 @@ async def _announce_text_for(user_id: str, panel_id, message: str, guest_safe_me
 
     tier = presence.TIER_BOUND_GUEST
     if not is_unidentified(user_id) and str(panel_id or "") not in ("", "all"):
-        seen_tier, seen_panel = await presence.panel_presence_tier(user_id)
+        # the TARGET panel's own session for this member (a fresher session on another panel must not hide it)
+        seen_tier, seen_panel = await presence.panel_presence_tier(user_id, panel_id=str(panel_id))
         if seen_tier == presence.TIER_OWNER and str(seen_panel or "") == str(panel_id):
             tier = presence.TIER_OWNER
     return presence.message_for_tier(tier, message, guest_safe_message or None)

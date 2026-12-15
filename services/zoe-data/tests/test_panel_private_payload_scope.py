@@ -114,7 +114,7 @@ def _announce_rig(monkeypatch, *, tier, at_panel):
     async def actor(_db, _name, args, _ctx):
         return {"user_id": args.pop("_user_id"), "role": "member", "explicit": True, "source": "test"}
 
-    async def tier_of(user_id, within_s=None):
+    async def tier_of(user_id, within_s=None, panel_id=None):
         return tier, at_panel
 
     async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload):
@@ -163,6 +163,50 @@ async def test_an_unidentified_actor_never_gets_the_owner_tier(monkeypatch):
     res = await mcp_server._execute_tool(None, "panel_announce", {"_user_id": "guest", "message": "hello", "panel_id": PANEL_A})
     assert res["ok"] is False and queued == []
 
+
+def _presence_rows(monkeypatch, rows):
+    """The real ``panel_presence_tier`` over fake fresh-session rows (freshest first, as its ORDER BY returns them)."""
+    from contextlib import asynccontextmanager
+
+    class _Cur:
+        async def fetchall(self):
+            return [dict(r) for r in rows]
+
+    class _Db:
+        @asynccontextmanager
+        async def execute(self, *_a, **_k):
+            yield _Cur()
+
+    @asynccontextmanager
+    async def _db():
+        yield _Db()
+
+    monkeypatch.setattr(presence, "_get_compat_db", _db)
+
+
+@pytest.mark.asyncio
+async def test_announce_checks_the_target_panels_own_session(monkeypatch):
+    """The member is fresh on panel A AND fresher on panel B: an announcement to A is theirs (it was refused when only the
+    freshest panel counted). CONTROL: with no fresh session of theirs on A (only B), the full text to A is refused as before.
+    Control Cfresh (``panel_presence_tier(user_id)`` with no panel): the first assertion fails."""
+    queued = []
+
+    async def actor(_db, _name, args, _ctx):
+        return {"user_id": "casey", "role": "member", "explicit": True, "source": "test"}
+
+    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload):
+        queued.append((panel_id, payload["message"]))
+        return {"action_id": "a1"}
+
+    monkeypatch.setattr(mcp_server, "_resolve_mcp_actor", actor)
+    monkeypatch.setattr(mcp_server, "_enqueue_panel_tool", enqueue)
+    _presence_rows(monkeypatch, [{"panel_id": PANEL_B, "user_id": "casey"}, {"panel_id": PANEL_A, "user_id": "casey"}])
+    res = await mcp_server._execute_tool(None, "panel_announce", {"message": "your results are in", "panel_id": PANEL_A})
+    assert res["ok"] is True and queued == [(PANEL_A, "your results are in")]
+    queued.clear()
+    _presence_rows(monkeypatch, [{"panel_id": PANEL_B, "user_id": "casey"}])
+    res = await mcp_server._execute_tool(None, "panel_announce", {"message": "your results are in", "panel_id": PANEL_A})
+    assert res["ok"] is False and res["error"] == "not_announced" and queued == []
 
 def test_the_content_rule_is_the_spoken_briefs():
     assert presence.message_for_tier(presence.TIER_OWNER, "full", "safe") == "full"

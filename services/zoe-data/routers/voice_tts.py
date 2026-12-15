@@ -5103,18 +5103,24 @@ async def voice_command(
             # not delivered (no live socket) = nothing shown for a member's read. A guest has no real user here: no card.
             _vs_card_sent, _vs_scoped_read = 0, False
             if _real_user_or_none(_skybridge_user):
+                # classify FIRST, apart from the card setup: a read that cannot be classified, or whose card cannot be
+                # prepared, fails CLOSED - its card is dropped, never handed to the durable queue below
+                _vs_kind_known = False
                 try:
-                    import voice_cards as _voice_cards
-
                     _sky_rd = _skybridge_result.get("intent") or {}
-                    _sky_kind = _voice_session.private_read_kind(
-                        skybridge=(_sky_rd.get("domain"), _sky_rd.get("action")))
-                    if _sky_kind:
-                        _vs_scoped_read = True
+                    _vs_scoped_read = bool(_voice_session.private_read_kind(
+                        skybridge=(_sky_rd.get("domain"), _sky_rd.get("action"))))
+                    _vs_kind_known = True
+                except Exception:  # noqa: BLE001 - unclassifiable: no card, no queue
+                    _vs_scoped_read = True
+                if _vs_scoped_read and _vs_kind_known:
+                    try:
+                        import voice_cards as _voice_cards
+
                         _vs_card_sent = await _voice_cards.push(
                             _voice_cards.from_skybridge(panel_id, str(_skybridge_user), _skybridge_result))
-                except Exception as _vs_card_exc:
-                    logger.debug("voice/command private card failed (falls back to Skybridge UI): %s", _vs_card_exc)
+                    except Exception as _vs_card_exc:
+                        logger.debug("voice/command private card failed (dropped, not queued): %s", type(_vs_card_exc).__name__)
             # a member's scoped read is shown panel-direct or not at all: its rows never wait in the durable queue
             if not _vs_card_sent and not _vs_scoped_read:
                 await _broadcast_skybridge_ui(

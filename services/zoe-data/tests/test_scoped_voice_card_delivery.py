@@ -47,6 +47,30 @@ async def test_an_undelivered_scoped_read_is_dropped_not_queued(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["card_import", "classify"])
+async def test_a_scoped_read_whose_card_cannot_be_prepared_queues_nothing(monkeypatch, failure):
+    """Fail CLOSED: a member's calendar read whose card setup (the ``voice_cards`` import) or classification raises is dropped -
+    the private summary and result never reach the durable Skybridge queue. CONTROL: the same read on the healthy path is
+    delivered panel-direct as before. Control Cclose (classification inside the card try): ``legacy_ui`` was 1."""
+    import voice_session
+
+    _on(monkeypatch)
+    run, rec = _wire(monkeypatch)
+    await run(_claim())                                                   # control: healthy, delivered
+    assert len(_private_cards(rec)) == 1 and rec["legacy_ui"] == 0
+    rec["frames"].clear()
+    if failure == "card_import":
+        monkeypatch.setitem(sys.modules, "voice_cards", None)              # any import of it now raises
+    else:
+        def boom(**_k):
+            raise RuntimeError("invented")
+
+        monkeypatch.setattr(voice_session, "private_read_kind", boom)
+    resp = await run(_claim())
+    assert resp["reply"].startswith("You have 2 events today")          # still spoken
+    assert _private_cards(rec) == [] and rec["legacy_ui"] == 0
+
+@pytest.mark.asyncio
 async def test_an_undelivered_household_answer_still_uses_the_queue(monkeypatch):
     """The control for the test above: a non-scoped answer on the same offline panel takes the queued path as before."""
     run, rec = _wire(monkeypatch, panel_user="casey")
