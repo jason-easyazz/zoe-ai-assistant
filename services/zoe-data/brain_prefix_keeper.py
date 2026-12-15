@@ -386,14 +386,26 @@ def _marker_path() -> "Optional[Path]":
     return None if p is None else p.with_name("prefix-roster-warmed")
 
 
+# What the last marker stat found (None = not looked yet). Start-up looks once on a worker thread (``load_tombs_if_state``) and only this
+# process writes or removes the marker, so with the flag off an async forget answers from here and makes no extra call (same as main).
+_marker_seen: "Optional[bool]" = None
+
+
+def _set_marker_seen(value: "Optional[bool]") -> None:
+    global _marker_seen
+    _marker_seen = value
+
+
 def has_prefix_state() -> bool:
     """True when a forget has prefix-cache work to do: the roster flag is on, or the roster warmed slot 0 since the last erase (a durable
     marker file, so a rollback that turned the flag off still erases). One stat; with neither, a forget is identical to main."""
+    global _marker_seen
     if roster_enabled():
         return True
     try:
         p = _marker_path()
-        return p is not None and p.exists()
+        _marker_seen = p is not None and p.exists()
+        return _marker_seen
     except Exception:  # noqa: BLE001
         return False
 
@@ -402,6 +414,8 @@ async def has_prefix_state_async() -> bool:
     """``has_prefix_state`` for the event loop: the flag is read in place, the marker stat runs on a worker thread."""
     if roster_enabled():
         return True
+    if _marker_seen is not None:   # known since start-up (or the last write): no thread hop, no stat
+        return _marker_seen
     try:
         return await asyncio.to_thread(has_prefix_state)
     except Exception:  # noqa: BLE001
@@ -423,6 +437,7 @@ def _mark_warmed() -> None:
         if p is not None:
             p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             p.touch(mode=0o600)
+            _set_marker_seen(True)
         r["marked"] = True
     except Exception:  # noqa: BLE001
         logger.warning("PREFIX_KEEPER warmed-marker not written")
@@ -434,6 +449,7 @@ def _clear_marker() -> None:
         p = _marker_path()
         if p is not None:
             p.unlink(missing_ok=True)
+            _set_marker_seen(False)
     except Exception:  # noqa: BLE001
         pass
 

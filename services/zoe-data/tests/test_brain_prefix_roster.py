@@ -35,6 +35,7 @@ def env(monkeypatch, tmp_path):
     clk.t = 5000.0
     monkeypatch.setattr(k, "_clock", clk)
     monkeypatch.setattr(k, "WINDOW_LOCK", str(tmp_path / "no-such.lock"))
+    monkeypatch.setattr(k, "_marker_seen", None)                # what the last marker stat found; a fresh process has not looked
     monkeypatch.setenv("ZOE_BRAIN_BACKEND", "flue")
     monkeypatch.setenv(k.ROSTER_ENV, "1")
     monkeypatch.delenv(k.ENV, raising=False)
@@ -1183,3 +1184,42 @@ def test_control_flag_on_a_tombstoned_likely_speaker_is_not_warmed(env, monkeypa
     st, _clk = env
     _labels, _w = _keeper_scenario(env, monkeypatch, tmp_path, roster=True, tomb=True)
     assert "adult_a" not in _warms(st)
+
+
+
+def test_with_the_flag_off_an_async_forget_makes_no_extra_call_once_start_up_has_looked(env, monkeypatch, tmp_path):
+    """Flag off and no roster state = main: after start-up's one look, a forget neither hops to a worker thread nor stats the marker."""
+    import forget_redact
+
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.setenv(k.ROSTER_ENV, "0")
+    k.load_tombs_if_state()                                     # what start-up runs (on a worker thread): the one look
+    assert k._marker_seen is False
+
+    calls = []
+
+    async def _no_thread(fn, *a, **kw):
+        calls.append(getattr(fn, "__name__", repr(fn)))
+        return fn(*a, **kw)
+
+    monkeypatch.setattr(asyncio, "to_thread", _no_thread)
+    monkeypatch.setattr(k, "has_prefix_state", lambda: calls.append("has_prefix_state") or False)
+    monkeypatch.setattr(k, "_marker_path", lambda: calls.append("_marker_path"))
+    asyncio.run(forget_redact.persist_roster_forget("adult_a"))
+    assert calls == []
+
+
+def test_a_rolled_back_roster_is_still_purged_from_the_remembered_marker(env, monkeypatch, tmp_path):
+    """The marker written while the flag was on is remembered in process, so the flag-off forget still does its work without a stat."""
+    import forget_redact
+
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    k._mark_warmed()                                            # the roster warmed slot 0 while the flag was on
+    assert k._marker_seen is True
+    monkeypatch.setenv(k.ROSTER_ENV, "0")                       # rolled back
+    purged = []
+    monkeypatch.setattr(forget_redact, "_roster_purge_now", purged.append)
+    monkeypatch.setattr(k, "has_prefix_state", lambda: (_ for _ in ()).throw(AssertionError("no stat expected")))
+    asyncio.run(forget_redact.persist_roster_forget("adult_a"))
+    assert purged == ["adult_a"]
+
