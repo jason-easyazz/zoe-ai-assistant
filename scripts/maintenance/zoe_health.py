@@ -737,9 +737,28 @@ def resolve_queued(state: dict, outbox: Optional[Callable[[], Optional[dict]]] =
     return out, False
 
 
+SEND_BUDGET_S = 40.0   # seconds from the start of the run; zoe-health.service is killed at TimeoutStartSec=60
+
+
+def _settle(before: dict, after: dict, left: list, held_its: list, digest: str, now: Optional[float]) -> dict:
+    """The state to keep: every item in ``left`` put back for the next run; a held message parked under QUEUED_KEY."""
+    # a check whose news ALSO has a part that was never sent (a later message, or the overflow) is not completed by the
+    # held message landing: it is not parked, so it stays pending and is said again in full
+    unfinished = {n for it in left if not any(it is h for h in held_its) for n in it["names"]}
+    parked = {n: {"kind": it["kind"], "since": after[n].get("since"), "flap_n": after[n].get("flap_n")}
+              for it in held_its for n in it["names"] if n in after and n not in unfinished}
+    state = after
+    for it in left:
+        state = _revert(before, state, it, now)
+    if held_its:      # even with nothing to park, the run after this one must wait: the outbox still holds this text
+        state = {**state, QUEUED_KEY: {"after": parked, "digest": digest, "ts": time.time() if now is None else now}}
+    return state
+
+
 def send_run(items: list[dict], before: dict, after: dict, deliver: Optional[Callable[[str], str]] = None,
-             now: Optional[float] = None, outbox: Optional[Callable[[], Optional[dict]]] = None
-             ) -> tuple[dict, list[str], bool]:
+             now: Optional[float] = None, outbox: Optional[Callable[[], Optional[dict]]] = None,
+             deadline: Optional[float] = None, clock: Callable[[], float] = time.monotonic,
+             checkpoint: Optional[Callable[[dict], None]] = None) -> tuple[dict, list[str], bool]:
     """Deliver this run's items as one or more messages, in order. Returns (state to keep, texts delivered, all delivered).
 
     THE INVARIANT: no check is marked told unless every piece of text carrying its news was handed to Telegram whole -
@@ -747,42 +766,42 @@ def send_run(items: list[dict], before: dict, after: dict, deliver: Optional[Cal
     recorded as delivered (``resolve_queued``). So: a message the outbox merely queued is NOT delivered - its checks stay
     pending, their would-be state is parked under ``QUEUED_KEY`` with the text's digest, and sending stops (another
     message under the same code would overwrite it). Any other failure stops sending too, and is parked the same way
-    if the outbox still holds the entry. Every item not delivered (or past the per-run cap) is put back for the next run."""
+    if the outbox still holds the entry. Every item not delivered (or past the per-run cap) is put back for the next run.
+
+    THE TIME BUDGET: once ``clock()`` passes ``deadline`` no further message is STARTED (the first always is, so slow
+    probes can never starve alerting); the rest wait for the next run like the overflow. And after every delivered
+    message ``checkpoint`` gets the state as it stands, so a run killed by systemd mid-send never re-sends what went out."""
     deliver = deliver or _deliver_one
-    msgs, left = pack(items)
+    msgs, overflow = pack(items)
     sent: list[str] = []
     held_its: list = []
     unsent: list = []
     digest = ""
     halted = False
-    for text, its in msgs:
-        if halted:
+    for k, (text, its) in enumerate(msgs):
+        if halted or (k and deadline is not None and clock() >= deadline):
+            halted = True
             unsent += its
             continue
         outcome = deliver(text)
         if outcome in ("delivered", "uncertain"):
             sent.append(text)
+            if checkpoint is not None:
+                later = [it for _t, m in msgs[k + 1:] for it in m]
+                checkpoint(_settle(before, after, overflow + later, [], "", now))
             continue
         halted = True
         unsent += its
         if outcome == "queued" or _still_held((outbox or _outbox_status)()):
             held_its, digest = its, text_digest(text)
-    # a check whose news ALSO has a part that was never sent (a later message, or the overflow) is not completed by the
-    # held message landing: it is not parked, so it stays pending and is said again in full
-    unfinished = {n for it in unsent + left if not any(it is h for h in held_its) for n in it["names"]}
-    parked = {n: {"kind": it["kind"], "since": after[n].get("since"), "flap_n": after[n].get("flap_n")}
-              for it in held_its for n in it["names"] if n in after and n not in unfinished}
-    left += unsent
-    state = after
-    for it in left:
-        state = _revert(before, state, it, now)
-    if held_its:      # even with nothing to park, the run after this one must wait: the outbox still holds this text
-        state = {**state, QUEUED_KEY: {"after": parked, "digest": digest, "ts": time.time() if now is None else now}}
-    return state, sent, not left
+    left = overflow + unsent
+    return _settle(before, after, left, held_its, digest, now), sent, not left
 
 
 def run_cycle(checks: list[Check], state: dict, now: float, deliver: Optional[Callable[[str], str]] = None,
-              outbox: Optional[Callable[[], Optional[dict]]] = None) -> tuple[dict, list[str], bool, bool]:
+              outbox: Optional[Callable[[], Optional[dict]]] = None, deadline: Optional[float] = None,
+              clock: Callable[[], float] = time.monotonic,
+              checkpoint: Optional[Callable[[dict], None]] = None) -> tuple[dict, list[str], bool, bool]:
     """One alerting pass: (state to persist, texts delivered, all delivered, held)."""
     state, held = resolve_queued(state, outbox)
     items, new = plan(checks, state, now)
@@ -790,7 +809,7 @@ def run_cycle(checks: list[Check], state: dict, now: float, deliver: Optional[Ca
         for it in items:
             new = _revert(state, new, it, now)
         return new, [], not items, True
-    new, sent, ok = send_run(items, state, new, deliver, now, outbox)
+    new, sent, ok = send_run(items, state, new, deliver, now, outbox, deadline, clock, checkpoint)
     return new, sent, ok, False
 
 
@@ -817,10 +836,18 @@ def undelivered(state_before: dict, state_after: dict) -> dict:
     return out
 
 
+def _save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, STATE)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dry-run", action="store_true")
     ns = ap.parse_args(argv)
+    started = time.monotonic()
     now = time.time()
     planned = read_planned_window(now)
     checks = probe(forget_ledger=fetch_forget_ledger, planned=planned) + [alerting_check()]
@@ -837,17 +864,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         state = json.loads(STATE.read_text())
     except (OSError, ValueError):
         state = {}
-    new, sent, all_sent, held = run_cycle(checks, state, now)   # deliver FIRST; persist "alerted" only for what was delivered
+    # deliver FIRST; persist "alerted" only for what was delivered (saved after each delivered message, and at the end)
+    new, sent, all_sent, held = run_cycle(checks, state, now, deadline=started + SEND_BUDGET_S, checkpoint=_save_state)
     for alert_line in sent:     # ops-only text: fixed words + service / unit names, never household words (outbox contract)
         print(f"[{stamp}] ALERT {alert_line}")
     if held:
         print(f"[{stamp}] an earlier alert is still queued in the outbox: nothing new is sent until it is delivered")
     elif not all_sent:
         print(f"[{stamp}] some alerts NOT delivered - will retry next run", file=sys.stderr)
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(new))
-    os.replace(tmp, STATE)
+    _save_state(new)
     return 0 if all(c.ok for c in checks) else 1
 
 

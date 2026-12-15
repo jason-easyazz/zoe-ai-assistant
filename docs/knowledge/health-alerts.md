@@ -22,7 +22,13 @@ more human, not like reading a log".
   tell you next time: <plain names>" and those stay pending. Every item fits ONE message, so it is always delivered
   whole and told: a long list (`containers`, `failed units`) shows the first 8 names and a count ("... and 392 more
   (400 in all)"), and anything still too long is cut visibly with "(shortened)" (`_fit`). An item that never fit
-  used to be re-sent piece by piece every run.
+  used to be re-sent piece by piece every run. Pending items carry on next run where the last one stopped; what
+  was delivered is told and never planned again, so a backlog always finishes.
+- **Time budget:** `zoe-health.service` is killed at `TimeoutStartSec=60`. No message is STARTED once 40 s
+  (`SEND_BUDGET_S`) have passed since the run began (the first always goes); the rest wait for the next run. The
+  state file is saved after EVERY delivered message, so a kill mid-run never re-sends what already went out. One
+  residue: a message killed mid-send stays in the outbox and may be drained by the crash-loop watch while the next
+  run says the same news again (at most once more).
 - **The invariant:** no check is marked told unless every piece of text carrying its news was handed over whole (a
   message of at most 1000 characters that `deliver()` reported delivered/uncertain, or that the outbox later recorded as
   delivered). A message the outbox QUEUES (or a failed send it still holds) is not delivered: sending stops, and while

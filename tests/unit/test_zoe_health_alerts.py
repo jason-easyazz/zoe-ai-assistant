@@ -928,6 +928,94 @@ def test_past_the_message_cap_the_overflow_is_named_and_stays_pending(monkeypatc
     assert {n for it in nxt for n in it["names"]} == {c.name for c in pending}
 
 
+def test_the_reviewers_120_failed_units_are_told_in_one_message_and_never_resent():
+    """Review PRRT (P1, 120 failed units): an alert bigger than the per-run cap used to re-send its first pieces every run
+    and never finish. It is one message now, told, and the next run sends nothing."""
+    check = _long_list_check("failed units", 120)
+    box = FakeOutbox()
+    st, *_ = _cycle([check], {}, NOW, [], box)
+    st, sent, tried, _h = _cycle([check], st, NOW + 300, ["delivered"] * 8, box)
+    assert len(tried) == 1 and sent == tried and len(sent[0]) <= health.MSG_LIMIT
+    assert "and 112 more (120 in all)" in sent[0] and st["failed units"]["alerted"]
+    st, sent, tried, _h = _cycle([check], st, NOW + 600, ["delivered"] * 8, box)
+    assert tried == []
+
+
+def test_news_past_the_cap_continues_next_run_until_done_and_nothing_is_said_twice(monkeypatch):
+    """The overflow carries on where the last run stopped: every check's alert goes out exactly once, in a bounded
+    number of runs, and a delivered piece is never sent again."""
+    checks = _every_check_failing()
+    orig = health.pack
+    monkeypatch.setattr(health, "pack", lambda it: orig(it, cap=2))
+    box = FakeOutbox()
+    st, *_ = _cycle(checks, {}, NOW, [], box)
+    runs = 0
+    for runs in range(1, len(checks) + 2):
+        st, sent, tried, _h = _cycle(checks, st, NOW + 300 * runs, ["delivered"] * 8, box)
+        if not tried:
+            break
+    else:
+        pytest.fail("the alert never completed")
+    assert runs > 2, "the scenario must need more than one run"
+    assert len(box.received) == len(set(box.received)), "a delivered message was sent again"
+    text = "\n".join(box.received)
+    for c in checks:
+        assert text.count(health.words(c)["headline"]) == 1, c.name
+        assert st[c.name]["alerted"], c.name
+
+
+def test_a_slow_sender_stops_within_the_budget_and_saves_what_went_out(monkeypatch):
+    """Review PRRT (P2): sequential sends could outlast the unit's TimeoutStartSec before the state was saved, so a kill
+    re-sent everything. No message starts after the deadline (the rest wait for the next run), and the state is
+    checkpointed after each delivered message."""
+    checks = _every_check_failing()
+    before, items, new = _two_runs(checks)
+    msgs, _over = health.pack(items)
+    assert len(msgs) >= 3
+    clock = [0.0]
+    sent: list[str] = []
+    saved: list[dict] = []
+
+    def slow(text):                          # each send takes 14 s, as in the review
+        clock[0] += 14.0
+        sent.append(text)
+        return "delivered"
+    state, got, ok = health.send_run(items, before, new, deliver=slow, deadline=20.0, clock=lambda: clock[0],
+                                     checkpoint=saved.append)
+    assert not ok and got == sent == [msgs[0][0], msgs[1][0]], "no message starts once the budget is spent"
+    told = {n for _t, m in msgs[:2] for it in m for n in it["names"]}
+    assert {c.name for c in checks if state[c.name]["alerted"]} == told
+    first = {n for it in msgs[0][1] for n in it["names"]}
+    assert len(saved) == 2 and {c.name for c in checks if saved[0][c.name]["alerted"]} == first, \
+        "killed after the first send, the saved state already has it told"
+    assert {c.name for c in checks if saved[1][c.name]["alerted"]} == told
+    nxt, _ = health.plan(checks, state, now=NOW + 600)
+    assert {n for it in nxt for n in it["names"]} == {c.name for c in checks} - told
+    # the first message always goes, even if the probes alone used up the budget
+    clock[0] = 99.0
+    sent.clear()
+    _s, got, _ok = health.send_run(items, before, new, deliver=slow, deadline=20.0, clock=lambda: clock[0])
+    assert got == [msgs[0][0]]
+
+
+def test_main_saves_the_state_after_each_delivered_message(tmp_path, monkeypatch):
+    """A kill between sends keeps what went out: main() hands run_cycle a deadline and the state writer."""
+    monkeypatch.setattr(health, "STATE", tmp_path / "state.json")
+    got = {}
+
+    def fake_cycle(checks, state, now, **kw):
+        got.update(kw)
+        kw["checkpoint"]({"x": {"alerted": True}})
+        assert json.loads((tmp_path / "state.json").read_text()) == {"x": {"alerted": True}}
+        return {"x": {"alerted": True}}, [], True, False
+    monkeypatch.setattr(health, "run_cycle", fake_cycle)
+    monkeypatch.setattr(health, "probe", lambda **_k: [])
+    monkeypatch.setattr(health, "alerting_check", lambda: C("owner alerts", True, "ok"))
+    monkeypatch.setattr(health, "read_planned_window", lambda now: (None, None, ""))
+    health.main([])
+    assert got["deadline"] <= time.monotonic() + health.SEND_BUDGET_S and got["checkpoint"] is health._save_state
+
+
 def test_a_recovery_that_was_not_delivered_is_said_again():
     k = "kokoro-tts :10201"
     down = C(k, False, "x", code="no-answer")
