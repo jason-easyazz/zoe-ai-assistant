@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from datetime import date
+from datetime import date, datetime, timezone
 
 import pytest
 from fastapi import HTTPException
@@ -113,6 +113,19 @@ class _FakeDb:
 
 @pytest.fixture
 def dispatch_env(monkeypatch):
+    # A fixed household clock: "15th of December, 10am" is in the past on 15 December after 10:00, so a real clock failed
+    # this file once a year (2026-12-15, every validate run after 10:00 AWST). 1 Nov 09:00 AWST keeps the QA date ahead.
+    from proactive.triggers import reminder_scan
+
+    fixed = datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc)
+
+    class _FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed.astimezone(tz) if tz else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(reminder_service, "datetime", _FixedClock)
+    monkeypatch.setattr(reminder_scan, "datetime", _FixedClock)
     db = _FakeDb()
 
     @contextlib.asynccontextmanager
