@@ -35,6 +35,7 @@ must be listed below (one line, title from the file) - `tests/unit/test_doc_inde
 - [Credential vault - the household keeps its website logins in Vaultwarden, and Zoe uses the few she is given through a narrow broker that never shows a secret to the model](credential-vault.md)
 - [Dedup-gate lab verification report (2026-07-03)](dedup-lab-verification-report.md)
 - [Desktop UI Overhaul — audit + executable plan](desktop-ui-overhaul-plan.md)
+- [First boot - from a blank unit to a working household](first-boot.md)
 - [Wiring the relationship graph into recall (the GBrain lesson)](gbrain-memory-graph-recall.md)
 - [The identity and presence engine: a household score card for who is here (design, 2026-10-14)](identity-presence-engine.md)
 - [The Memories space: what Zoe knows about me, caregiver-curated memories, and the Omi day review (design, 2026-10-14)](memories-space.md)
