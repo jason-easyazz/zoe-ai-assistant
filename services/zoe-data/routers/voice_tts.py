@@ -7136,10 +7136,11 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     _late_claim_task = None
     if (payload or {}).get("speaker_pending") and not (payload or {}).get("speculative"):
         try:
-            import voice_turn_mailbox as _mailbox
             from typed_env import flag as _flag_lc
 
             if _flag_lc("ZOE_SPEAKER_LATE_CLAIM"):
+                import voice_turn_mailbox as _mailbox
+
                 _late_claim_task = asyncio.ensure_future(_mailbox.speaker_claims.wait_for(
                     panel_id, str((payload or {}).get("utt_id") or ""), float(_flag_lc("ZOE_SPEAKER_LATE_CLAIM_WAIT_S"))))
         except Exception as _lc_exc:  # noqa: BLE001 - the turn runs as before (no claim) when the wait cannot start
