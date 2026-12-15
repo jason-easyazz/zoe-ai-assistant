@@ -248,3 +248,23 @@ Commercial assistants that watch a mailbox and surface useful things unprompted 
   about 4 GB and the ports Zoe already uses); a separate small box. Start as a silent test: events into Home Assistant, Zoe says nothing.
   Open: it imitates Ubiquiti hardware (a Protect update can break it), it is a week old, and naming faces is a household privacy decision.
   Needs its own host (the Home Assistant add-on route does not apply to every install).
+
+### Small ideas pinned 2026-12-05 — 💡 pinned
+- 💡 **A spoken wake greeting instead of silence** ("Yes?", "Hi!", "Morning!"), only when the person pauses after the wake word, pre-recorded and short. **Waiting on hardware:** the panel's speakerphone mutes its own mic while it plays anything (why the wake chime was removed, [first-turn.md](knowledge/first-turn.md)), so any wake sound can cut the first words. Revisit with a full-duplex speakerphone + software echo cancellation (owner 2026-12-05: pin until the hardware changes).
+- 💡 **"Undo that" for the last home device action** within about a minute: one phrase reverses the last light, switch or climate change. Source: the OS1 60-second undo pattern, from the 2026-12-05 GitHub scan review ([`strategy/zoe-github-awesome-scan-2026-12-05.md`](strategy/zoe-github-awesome-scan-2026-12-05.md)). Owner's call.
+- 💡 **Reward points for children's routine steps**, a parent approves the rewards; pairs with the routines child card. Source: the-burrow, same scan.
+- 💡 **Browser web push for reminders** ("also send to this browser"). Closed PR #2512 holds the code; owner 2026-12-05: not now.
+- 💡 **A lower temperature for tool-choosing rounds than for chat**, as a lab comparison on the router and tool suites against the current 0.7. Source: [`strategy/zoe-replicate-muse-abilities-and-optimisation-2026-12-05.md`](strategy/zoe-replicate-muse-abilities-and-optimisation-2026-12-05.md) item 9.12.
+- 💡 **A test that the file paths named in AGENTS.md files exist** (a ratchet, so the navigation docs cannot rot). Source: the same scan.
+- 💡 **Listen pace**: how long Zoe waits before deciding you have finished speaking, adjustable per person. The closed stack #2599 / #2603 / #2604 holds the code; roadmap Later, "Sound human, step 3" (owner 2026-12-05).
+
+### Set aside in the backlog clear-out (2026-12-14) — 💡 pinned
+Eight pull requests idle since mid-November were closed so the open list is workable (owner, 2026-12-14). Each branch is kept; reopen or rebuild on current main when the idea is next wanted.
+- 💡 **The router learning loop as a lab** (no cloud subscription needed). Closed PR #2475.
+- 💡 **"Too many / too much" of a medicine gets the poisoning floor**, in shadow. Closed PR #2568.
+- 💡 **A typed turn from a signed-in member counts as a confirmed speaker.** Closed PR #2600.
+- 💡 **An adult's fact is not changed by a child's correction.** Closed PR #2601.
+- 💡 **An A/B instrument for the brain's prompt cache.** Closed PR #2605.
+- 💡 **Child safety follow-ups**: a sentence split over two turns, other-language words, misspellings. Closed PR #2615.
+- 💡 **A test that keeps the README, quick-start and installer in step with CANONICAL.** Closed PR #2626.
+- 💡 **Telegram link: durable single use, one holder per account.** Closed PR #2652.
