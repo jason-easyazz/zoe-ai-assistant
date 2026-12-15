@@ -482,10 +482,23 @@ def test_off_does_no_reflex_work_on_the_first_audio_path(daemon, monkeypatch, ca
     src = DAEMON.read_text(encoding="utf-8")
     calls = [ln for ln in src.splitlines() if ln.strip().startswith("_reflex_note_reply()")]
     assert len(calls) == 2
-    for i, ln in enumerate(src.splitlines()):
+    lines = src.splitlines()
+    gated = 0
+    for i, ln in enumerate(lines):
         if ln.strip().startswith(("_reflex_note_reply()", "_reflex_end(fs)", "_reflex_begin(fs)",
-                                  "_reflex_note_voice(obj.get", "fs.shadow_reflex()")):
-            assert 'if REFLEX_MODE != "off":' in src.splitlines()[i - 1], i
+                                  "_reflex_note_voice(obj.get", "fs.shadow_reflex()", "_reflex_init()")):
+            # the call's enclosing block, skipping a bare ``try:``, must be the gate itself
+            indent, j = len(ln) - len(ln.lstrip()), i - 1
+            while True:
+                head = lines[j]
+                if head.strip() and len(head) - len(head.lstrip()) < indent:
+                    if head.strip() != "try:":
+                        break
+                    indent = len(head) - len(head.lstrip())
+                j -= 1
+            assert head.strip().startswith('if REFLEX_MODE != "off":'), (i, head)
+            gated += 1
+    assert gated == 7                                              # every call site was checked (none renamed away)
 
 
 def test_a_reply_during_the_take_cuts_the_reflex_and_is_never_delayed(daemon, monkeypatch, caplog, bank):
