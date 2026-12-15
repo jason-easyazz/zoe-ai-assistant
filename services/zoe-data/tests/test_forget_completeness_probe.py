@@ -1175,10 +1175,8 @@ def test_words_pattern_matches_a_restating_line_and_not_an_unrelated_one():
     assert not memory_forget_cascade.WordsPattern([]).search("anything at all")
 
 
-def test_a_failed_derived_clear_is_not_confirmed_and_is_finished_later_from_its_marker(svc, monkeypatch, request):
-    """A half-failed turn forget is never "Done" and never silently partial: the failed half leaves a nameless marker, and the next
-    healthy ``retry_pending`` finishes it with no name and no words. Control run 2026-11-29: with the ``_mark_pending`` call in
-    ``forget_derived`` removed, the retry finds nothing pending and the portrait stays (red); restored."""
+def test_a_failed_derived_clear_is_not_confirmed_and_saying_it_again_finishes_it(svc, monkeypatch, request):
+    """A half-failed turn forget is never "Done"; once the store is back, the member repeating the forget finishes it."""
     import intent_router
     import turn_forget
 
@@ -1197,11 +1195,10 @@ def test_a_failed_derived_clear_is_not_confirmed_and_is_finished_later_from_its_
             turn_forget.note_user_turn(USER, SAID["portrait"])
             out = await intent_router.execute_intent(intent_router.Intent("memory_forget_last", {}), USER)
             assert not out.startswith("Done"), out
-            assert await mf.pending_labels(USER, memory_forget_cascade.NAMELESS) == [memory_forget_cascade.SUMMARIES_ANY]
             await probe.db.execute("ALTER TABLE moved RENAME TO user_portraits")       # the store is back
             monkeypatch.setattr(memory_forget_cascade, "_store_missing", real_missing)
-            await memory_forget_cascade.retry_pending(USER, db=probe.db)
-            assert await mf.pending_labels(USER, memory_forget_cascade.NAMELESS) == []
+            out = await intent_router.execute_intent(intent_router.Intent("memory_forget_last", {}), USER)
+            assert out.startswith("Done"), out
             return await probe.served()
         finally:
             turn_forget.reset()

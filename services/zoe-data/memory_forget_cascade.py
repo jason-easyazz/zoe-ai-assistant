@@ -37,6 +37,10 @@ stored anywhere new):
                               or whose name / email names the entity, loses the link AND the name and email (the row
                               stays, anonymous, so the event keeps its shape); the desktop calendar's legacy
                               ``events.metadata.attendees`` entries are dropped the same way. Undo does not relink.
+  * ``calendar_events``     - the member's OWN events (``calendar_forget.redact_entity``, soft-deleted and synced copies too): the
+                              name is REDACTED in place from the title, place, description, links and metadata (``[forgotten]``, the
+                              chat-title marker; a title of nothing else becomes "Event"); date, time, owner, visibility, attendees
+                              and alarms stay. A provider re-sync of a changed synced event can bring the provider's own text back.
 
 Every step is independent: a missing table or a DB blip in one never blocks the others. A step that fails is retried
 once, and if it still fails it is RECORDED (``CascadeResult.failed``) and logged at ERROR - never swallowed: the caller
@@ -77,21 +81,15 @@ RETRY_DELAY_S = 0.25   # one retry of a failed step after this pause (a pool bli
 #: The cascade's fixed step labels (what ``CascadeResult.failed`` holds and what a pending marker is keyed by). ``database`` is the
 #: connection itself: when it is pending every DB step is.
 DB_STEPS = frozenset(("portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
-                      "calendar_attendees", "anticipation_offers", "value_registry"))
+                      "calendar_attendees", "calendar_events", "anticipation_offers", "value_registry"))
 DB_LABELS = DB_STEPS.union(("database",))
 ALL_LABELS = ("database", "portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
-              "calendar_attendees", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
+              "calendar_attendees", "calendar_events", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
               "self_review", "night_extract", "conversation_notes", "value_registry", "value_registry_topic", "routines",
-              "os_shadow")
+              "notifications", "os_shadow")
 #: a TOPIC forget whose registry erase failed (``forget_topic``): the retracted turns' ids cannot be stored in the ledger (hashes of
 #: fixed labels only), so the retry over-forgets the member's whole superseded-value registry (a 7-day shadow cache: the safe error)
 VALUE_REGISTRY_TOPIC = "value_registry_topic"
-#: a forget with NO NAME (a turn, a topic, a row: ``forget_derived``) whose derived clear failed. No name and no words are ever
-#: stored, so each retry is one that needs neither: the member's rebuilt summaries are deleted whole (they rebuild from what is
-#: left), and the stores matched by words are over-forgotten for that member (the safe error, like the registry above).
-SUMMARIES_ANY = "summaries_any"
-DERIVED_WORDS = "derived_words"
-NAMELESS = (VALUE_REGISTRY_TOPIC, SUMMARIES_ANY, DERIVED_WORDS)      # the last two are NOT entity-cascade steps: not in ALL_LABELS
 
 # {user_id: (recorded_at_monotonic, [person ids], closed_at_iso)}
 _last_cascade: dict[str, tuple[float, list[str], str]] = {}
@@ -108,6 +106,7 @@ class CascadeResult:
     contacts: int = 0       # contact-model rows removed / tombstoned (0053)
     voiceprints: int = 0    # learned voiceprints erased
     attendees: int = 0
+    events: int = 0         # calendar events whose words were redacted
     offers: int = 0         # anticipation offers deleted
     person_ids: list[str] = field(default_factory=list)
     closed_at: str = ""
@@ -124,7 +123,8 @@ class CascadeResult:
 
     @property
     def touched(self) -> bool:
-        return bool(self.summary_cleared or self.people or self.contacts or self.voiceprints or self.attendees or self.offers)
+        return bool(self.summary_cleared or self.people or self.contacts or self.voiceprints or self.attendees or self.events
+                    or self.offers)
 
 
 def _now_iso() -> str:
@@ -280,6 +280,14 @@ async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: 
         # the member's routines (alembic 0081): a routine named for the entity, or a step / day line naming it, is deleted
         return await routines_store.erase_entity(user_id, rx, strict=True)
 
+    async def notifications_() -> int:
+        import notifications_store
+
+        # the notification centre: a row of the member (any writer, e.g. a missed-reminder notice) whose title or words name the entity
+        return await notifications_store.erase_entity(user_id, rx, strict=True)
+
+    if want("notifications"):
+        await _step("notifications", notifications_, res)
     if want("restraint_mutes"):
         await _step("restraint_mutes", mutes, res)
     if want("commitments"):
@@ -344,8 +352,8 @@ async def _cascade(user_id: str, name: str, rx, res: CascadeResult, db) -> Casca
         logger.error("FORGET_CASCADE_INCOMPLETE user=%s steps=%s - the forget is not confirmed", user_id, ",".join(res.failed))
         await _mark_pending(user_id, res.failed)
     logger.info("memory_forget_cascade: user=%s portrait=%d card=%d loops=%d candidates=%d people=%d edges=%d contacts=%d "
-                "voiceprints=%d attendees=%d", user_id, res.portrait, res.card, res.loops, res.candidates, res.people, res.edges,
-                res.contacts, res.voiceprints, res.attendees)
+                "voiceprints=%d attendees=%d events=%d", user_id, res.portrait, res.card, res.loops, res.candidates, res.people,
+                res.edges, res.contacts, res.voiceprints, res.attendees, res.events)
     if res.complete:
         await retry_pending(user_id, db=db)         # an earlier forget's unfinished steps, now that the database answers
     return res
@@ -386,20 +394,20 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
         pass
     try:
         import memory_forgotten
-        labels = await memory_forgotten.pending_labels(user_id, (*ALL_LABELS, SUMMARIES_ANY, DERIVED_WORDS))
+        labels = await memory_forgotten.pending_labels(user_id, ALL_LABELS)
         if not labels:
             return None
-        nameless = [label for label in labels if label in NAMELESS]
-        for label in nameless:
-            # needs no forgotten name (the ledger pattern may be empty: a turn / topic / row forget writes none): drained on its own
+        if VALUE_REGISTRY_TOPIC in labels:
+            # needs no forgotten name (the ledger pattern may be empty: a topic forget writes no name): drain it on its own
             try:
-                await _drain_nameless(user_id, label, db)
-                await memory_forgotten.clear_pending(user_id, [label])
-                logger.info("FORGET_CASCADE_RETRY user=%s %s=cleared", user_id, label)
+                import memory_value_registry
+
+                await memory_value_registry.forget_user(user_id)
+                await memory_forgotten.clear_pending(user_id, [VALUE_REGISTRY_TOPIC])
+                logger.info("FORGET_CASCADE_RETRY user=%s value_registry_topic=cleared", user_id)
             except Exception as exc:  # noqa: BLE001 - the marker stays for the next healthy pass
-                logger.error("FORGET_CASCADE_RETRY user=%s %s NOT cleared (%s)", user_id, label, type(exc).__name__)
-        if nameless:
-            labels = [label for label in labels if label not in NAMELESS]
+                logger.error("FORGET_CASCADE_RETRY user=%s value_registry_topic NOT cleared (%s)", user_id, type(exc).__name__)
+            labels = [label for label in labels if label != VALUE_REGISTRY_TOPIC]
             if not labels:
                 return CascadeResult()
         rx = await memory_forgotten.ledger_pattern(user_id)
@@ -480,8 +488,25 @@ async def _with_db(db, fn):
         return await fn(conn)
 
 
-async def _derived_steps(user_id: str, rx, res: CascadeResult, db, *, summaries: bool, words: bool) -> None:
-    """The two halves of ``forget_derived`` (and of its retry, where ``rx`` matches every line)."""
+async def forget_derived(user_id: str, texts, *, db=None, night: bool = True, also=None) -> CascadeResult:
+    """A forget with NO NAME ran - a TURN ("forget that"), a TOPIC, or a ROW ("forget it" after an explanation, the Memories
+    page): clear what Zoe DERIVED from the forgotten ``texts`` (the member's words and the rows written from them). Such a forget
+    writes no ledger entry, so no serve-time wall can withhold a derived copy; the copies themselves go:
+
+      * the member's portrait, model card and now card are DELETED whole - they are rebuilt from what remains (absent, never stale);
+      * open loops (resolved), proactive candidates and commitments that restate the words (``WordsPattern``) are removed;
+      * ``night``: the night mind's observations of those words (``night_mind.erase_words``; a caller that erased them itself passes False).
+
+    ``also(text) -> bool`` widens the match (a topic forget: any derived line that holds the whole topic).
+
+    Never raises. A step that could not be cleared is in ``CascadeResult.failed`` and the caller must then NOT say "forgotten"; the
+    member repeats the forget to finish it."""
+    res = CascadeResult()
+    texts = [t for t in dict.fromkeys(str(t or "").strip() for t in texts) if t]
+    if not user_id or not (texts or also):
+        return res
+    rx = WordsPattern(texts, also)
+
     async def portrait(conn) -> int:
         await conn.execute("DELETE FROM user_portraits WHERE user_id = ?", (user_id,))
         await conn.commit()
@@ -502,48 +527,18 @@ async def _derived_steps(user_id: str, rx, res: CascadeResult, db, *, summaries:
 
         return await commitments.erase_entity(user_id, rx, strict=True)
 
-    if summaries:
-        before = len(res.failed)
-        res.portrait = await _step("portrait", lambda: _with_db(db, portrait), res)
-        res.card = await _step("card", lambda: _with_db(db, card), res)
-        await _step("now_card", now_card_, res)
-        if len(res.failed) > before:
-            res.failed[before:] = [SUMMARIES_ANY]
-    if words:
-        before = len(res.failed)
-        await _step("database", lambda: _with_db(db, lambda conn: _run(
-            conn, user_id, rx, res, only=frozenset(("open_loops", "proactive_candidates")))), res)
-        await _step("commitments", commitments_, res)
-        if len(res.failed) > before:
-            res.failed[before:] = [DERIVED_WORDS]
-
-
-async def forget_derived(user_id: str, texts, *, db=None, night: bool = True, also=None) -> CascadeResult:
-    """A forget with NO NAME ran - a TURN ("forget that"), a TOPIC, or a ROW ("forget it" after an explanation, the Memories
-    page): clear what Zoe DERIVED from the forgotten ``texts`` (the member's words and the rows written from them). Such a forget
-    writes no ledger entry, so no serve-time wall can withhold a derived copy; the copies themselves go:
-
-      * the member's portrait, model card and now card are DELETED whole - they are rebuilt from what remains (absent, never stale);
-      * open loops (resolved), proactive candidates and commitments that restate the words (``WordsPattern``) are removed;
-      * ``night``: the night mind's observations of those words (``night_mind.erase_words``; a caller that erased them itself passes False).
-
-    ``also(text) -> bool`` widens the match (a topic forget: any derived line that holds the whole topic).
-
-    Never raises. A half that could not be cleared is in ``CascadeResult.failed`` - the caller must then NOT say "forgotten" - and
-    is left as a durable marker (``SUMMARIES_ANY`` / ``DERIVED_WORDS``: no name, no words) that ``retry_pending`` finishes on the
-    next healthy pass, even if the member never repeats the forget."""
-    res = CascadeResult()
-    texts = [t for t in dict.fromkeys(str(t or "").strip() for t in texts) if t]
-    if not user_id or not (texts or also):
-        return res
-    rx = WordsPattern(texts, also)
-    await _derived_steps(user_id, rx, res, db, summaries=True, words=True)
+    res.portrait = await _step("portrait", lambda: _with_db(db, portrait), res)
+    res.card = await _step("card", lambda: _with_db(db, card), res)
+    await _step("now_card", now_card_, res)
+    await _step("database", lambda: _with_db(db, lambda conn: _run(
+        conn, user_id, rx, res, only=frozenset(("open_loops", "proactive_candidates")))), res)
+    await _step("commitments", commitments_, res)
     if night and texts:
         async def night_() -> int:
             import night_mind
 
             return await night_mind.erase_words(user_id, "", *texts)
-        await _step("night_mind", night_, res)       # no nameless retry: its ids ride the forget's parked plan (words_plan(night=True))
+        await _step("night_mind", night_, res)
     try:    # the in-process correction memory of those words (never raises)
         import value_correction
 
@@ -552,21 +547,7 @@ async def forget_derived(user_id: str, texts, *, db=None, night: bool = True, al
         pass
     if res.failed:
         logger.error("FORGET_DERIVED_INCOMPLETE user=%s steps=%s - the forget is not confirmed", user_id, ",".join(res.failed))
-        await _mark_pending(user_id, [label for label in res.failed if label in NAMELESS])
     return res
-
-
-async def _drain_nameless(user_id: str, label: str, db) -> None:
-    """Finish one nameless marker (``retry_pending``). RAISES when it still cannot: the marker stays."""
-    if label == VALUE_REGISTRY_TOPIC:
-        import memory_value_registry
-
-        await memory_value_registry.forget_user(user_id)
-        return
-    res = CascadeResult()
-    await _derived_steps(user_id, re.compile(""), res, db, summaries=label == SUMMARIES_ANY, words=label == DERIVED_WORDS)
-    if res.failed:
-        raise RuntimeError("derived stores not cleared")
 
 
 async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[frozenset] = None,
@@ -694,6 +675,12 @@ async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[froze
             await db.commit()
         return n
 
+    async def calendar_events() -> int:
+        import calendar_forget
+
+        # the member's own events naming the entity: the words are redacted in place, the appointment stays
+        return await calendar_forget.redact_entity(db, user_id, rx)
+
     async def anticipation_offers() -> int:
         import anticipation
 
@@ -727,6 +714,8 @@ async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[froze
         res.voiceprints = await _step("voiceprints", voiceprints, res)
     if want("calendar_attendees"):
         res.attendees = await _step("calendar_attendees", attendees, res)
+    if want("calendar_events"):
+        res.events = await _step("calendar_events", calendar_events, res)
     if want("anticipation_offers"):
         res.offers = await _step("anticipation_offers", anticipation_offers, res)
     if want("value_registry"):

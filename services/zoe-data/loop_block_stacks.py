@@ -48,7 +48,7 @@ SUMMARY_EVERY_S = 3600.0
 FRAMES_WARN_FPS = 20  # distinct fingerprints whose first FRAMES line is logged at WARNING
 LABEL_MAX = 96        # chars per frame label on the FRAMES line
 # Own frames that only forward the call (file basename, function): never named as ``top``.
-PASSTHROUGH = frozenset({("brain_scheduler.py", "send")})
+PASSTHROUGH = frozenset({("brain_scheduler.py", "send"), ("brain_scheduler.py", "<lambda>"), ("brain_gate.py", "send_through")})
 
 blocks_total = Counter("zoe_event_loop_block_total", "Event-loop block episodes (>= 250 ms) by stack fingerprint.",
                        ("fp", "top", "via"), registry=REGISTRY)

@@ -31,6 +31,7 @@ turn and asks which thing to forget instead of guessing. The durable half (the n
 """
 from __future__ import annotations
 
+import memory_actor
 import contextvars
 import hashlib
 import itertools
@@ -66,7 +67,6 @@ class Turn:
     ts: float
     h: str
     tid: int = 0
-    mid: str = ""        # the turn's saved ``chat_messages`` row id, once that row is committed (``note_saved``); "" = not known saved
 
 
 @dataclass(frozen=True)
@@ -206,21 +206,6 @@ def note_user_turn(user_id: Optional[str], text: str, *, now: Optional[float] = 
         logger.debug("turn_forget.note_user_turn failed", exc_info=True)
 
 
-def note_saved(user_id: Optional[str], text: str, message_id: str) -> None:
-    """The noted turn's transcript row is COMMITTED under ``message_id``: a forget of that turn flags that row by id
-    (``exact_words.forget_transcript``) - not by a search for its words, which can miss - and is not confirmed unless it did.
-    The newest noted turn with those words that has no id yet. Never raises."""
-    try:
-        h = turn_hash((text or "").strip())
-        with _LOCK:
-            for turn in reversed(list(_turns.get(user_id or "") or ())):
-                if turn.h == h and turn.text:
-                    turn.mid = turn.mid or str(message_id or "")
-                    return
-    except Exception:  # noqa: BLE001
-        logger.debug("turn_forget.note_saved failed", exc_info=True)
-
-
 def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Optional[Turn]:
     """The owner's newest saved turn that is not itself a forget command (within ``TURN_TTL_S``), or None. A turn already fully
     forgotten comes back with ``text == ""`` - a second "forget that" must answer "already forgotten", never walk on to the
@@ -233,7 +218,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
             return None
         if turn.text and is_forget_turn(turn.text):
             continue
-        return Turn(turn.text, turn.ts, turn.h, turn.tid, turn.mid)
+        return Turn(turn.text, turn.ts, turn.h, turn.tid)
     return None
 
 
@@ -244,7 +229,7 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
         t = _now(now)
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
-        return [Turn(x.text, x.ts, x.h, x.tid, x.mid) for x in turns
+        return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
                 if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)]
     except Exception:  # noqa: BLE001
         return []
@@ -484,9 +469,10 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
     from memory_service import get_memory_service, physical_erase_enabled
 
     svc = get_memory_service()
+    physical = physical_erase_enabled()
     # ``strict=True``: None is a DEFINITE not-found; a read that failed RAISES (a plain ``get`` answers None for it, and a hiccup
     # would clear the park). Both the look before the erase and the read-back after it.
-    present = []
+    present, refused = [], []
     for rid in row_ids:
         ref = await svc.get(rid, strict=True)
         if ref is None:
@@ -494,12 +480,21 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
         present.append(rid)
         if pa._owns(ref.metadata or {}, user_id):
             await pa._erase_words(user_id, memory_space._explained_for(rid, ref), ref.text or "")
-    if not physical_erase_enabled():
+            # With physical erase OFF the row stays in the store, so a parked twin or version the interrupted forget never reached
+            # is REJECTED here or it stays readable. With it ON the eraser below takes the row out of the store, exactly as before
+            # (no extra write: the record of ``main`` in ``test_memory_same_as_main``). A reject the store refuses is LEFT parked.
+            if not physical and str((ref.metadata or {}).get("status") or "").lower() != "rejected":
+                if await svc.review(rid, decision="reject", actor=user_id, note="forget_replay", acting=memory_actor.AUTOMATIC) is None:
+                    refused.append(rid)
+    if refused:
+        logger.warning("TURN_FORGET user=%s parked rows not rejected=%d (left parked)", user_id, len(refused))
+    if not physical:
         return {"rows": row_ids}
-    result = await svc.erase_rows(user_id, row_ids, actor=user_id, reason="forgotten by request (finished after the shadow confirmed)", finish_missing=True)
+    result = await svc.erase_rows(user_id, row_ids, actor=user_id, reason="forgotten by request (finished after the shadow confirmed)", finish_missing=True, acting=memory_actor.AUTOMATIC)
     if (result.get("physical") or {}).get("ok") is False:
         return {"rows": row_ids}   # rows can be gone while their physical cleanup still needs retrying
     left = [rid for rid in present if await svc.get(rid, strict=True) is not None]      # read back: done only when the row is gone
+    left = list(dict.fromkeys([*left, *refused]))
     if not left:
         with _LOCK:
             _unerased.pop(user_id, None)
@@ -514,6 +509,6 @@ def reset() -> None:  # tests
 
 
 __all__ = [
-    "Turn", "note_user_turn", "note_saved", "previous_turn", "retract", "mark_forgotten", "capture_scope", "blocks_write",
+    "Turn", "note_user_turn", "previous_turn", "retract", "mark_forgotten", "capture_scope", "blocks_write",
     "rows_from_turn", "row_is_from_turn", "is_forget_turn", "unerased", "keep_unerased", "clear_unerased", "finish_parked", "reset",
 ]

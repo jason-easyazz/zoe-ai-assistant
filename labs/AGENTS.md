@@ -120,6 +120,11 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   through the live Kokoro sidecar after deploying an augmented voices bin. Not
   wired anywhere; deployment (augmented voices bin + env flip) is a documented
   operator step gated on the voice replay harness — see its README.
+- `presence/` — the presence-fusion lab: synthetic multi-day household traces with ground truth (`household.py`,
+  placeholder people), a harness that runs `services/zoe-data/presence_fusion.py` over them and prints the numbers per
+  sensor set (`harness.py`; chunk with `--seed N --save f.jsonl`, then `--report f.jsonl`), and its own checks
+  (`test_lab.py`, hand-run). Stdlib only, reads nothing live. Results and the "which sensor buys the most" table:
+  `docs/knowledge/presence-fusion.md`.
 - `flue-harness-spike/` — Flue autonomous-harness substrate spike (scout → implement
   → verify → openPR slice); README + RUNBOOK + FINDINGS are records, not contracts.
 - `flue-executor/` — Phase 1 of the Multica executor migration
@@ -265,7 +270,12 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `web_search` then refuses for that turn. The markers and neutraliser are mirrored in the
   Telegram bot (`src/untrusted.ts`) and zoe-data (`untrusted_content.py`) and pinned equal
   by `tests/unit/test_untrusted_fence_markers.py`: change all three or none
-  (`test/quoted_untrusted.test.ts`).
+  (`test/quoted_untrusted.test.ts`). Every copy normalises FIRST (`foldCompatLookalikes`:
+  a character whose NFKC form is exactly one of the checked ASCII characters is folded to
+  it; everything else stays byte-identical, so other scripts are never rewritten), and all
+  copies are held to one vector file, `test/fixtures/untrusted-fence-vectors.json`
+  (`test/untrusted_fence_vectors.test.ts` in both packages). Look-alikes are derived by
+  class at test time, never listed in the repo.
   Carries the **harness overlay seam** (flag-dark `ZOE_BRAIN_HARNESS_DIR`, self-evolution
   Phase 0 S-M, `src/harness.ts`, README "Harness overlay"): soul, the eight overlay doctrine
   slots (`src/doctrines.ts`), the English manner block, tool DESCRIPTIONS and the recall

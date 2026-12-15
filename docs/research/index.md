@@ -38,6 +38,15 @@ This index gives every record one status.
 | [gap-audit-2026-11-13.md](gap-audit-2026-11-13.md) | 2026-11-13 | open | whole-system gap audit from five read-only lanes (panel UI, desktop UI, feature map, data model, vision vs reality): the fifteen gaps that matter most, what is broken, built but off, built with no screen, missing entirely, and the staged data plan for calendar, contacts and mail feeds; ROADMAP.md owns the order |
 | [nod-deep-dive-2026-11-28.md](nod-deep-dive-2026-11-28.md) | 2026-11-28 | absorbed 2026-11-28 | study of n8n's nod agent (Apache-2.0; copy ideas, no code): one durable approval-and-outcome record in the kernel, scenario harness, tool-result coaching, vault, errands, permissions; its ten-step order is absorbed as the ROADMAP Later block "After the kernel migration (from the nod study, 2026-11-28)" (entered absorbed because the open cap of 25 is full); retire by 2026-12-28 |
 | [similar-projects-2026-11-28.md](similar-projects-2026-11-28.md) | 2026-11-28 | absorbed 2026-11-28 | six-lane survey of comparable projects (local voice assistants, real-time voice frameworks, personal agents, memory systems, generated interfaces and home hubs, browser agents and agent safety); its ranked fifteen are absorbed as the ROADMAP Later block "Also after the kernel migration (from the similar-projects survey, 2026-11-28)"; retire by 2026-12-28 |
+| [deep-reads-2026-11-29.md](deep-reads-2026-11-29.md) | 2026-11-29 | absorbed 2026-11-29 | fifteen read-only deep reads of comparable projects (Hermes, OpenClaw, Leon, the HA and OHF voice stacks, turn-taking frameworks, Graphiti and other memory systems) at the depth of the nod study: mechanisms by theme, faults in Zoe checked against the code, what not to copy, wording and thresholds; absorbed as the ROADMAP Later block "From the deep reads (2026-11-29)" mapped onto the nod item numbers (entered absorbed because the open cap of 25 is full); retire by 2026-12-29 |
+| [generative-interface-review-synthesis-2026-12-01.md](generative-interface-review-synthesis-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | joined conclusion of the four-report generative-interface review (code holds found data, a closed card catalog, seven ordered steps); absorbed as ROADMAP Next 2 to 7 and the lab trials (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [generative-interface-review-1-landscape-2026-12-01.md](generative-interface-review-1-landscape-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | lane 1 of that review: the film's interface per its designers, shipping and open generative-interface systems, lessons for a voice-first wall panel with children (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [generative-interface-review-2-zoe-today-2026-12-01.md](generative-interface-review-2-zoe-today-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | lane 2 of that review: what the panel shows today per kind of answer, the composed-card work, ranked steps, the restaurant and trip worked cases (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [a2ui-deep-dive-2026-12-01.md](a2ui-deep-dive-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | A2UI v1.0 against Zoe's card catalog; the idea taken is a stable card identity with in-place updates (ROADMAP Next 6); one lab trial of a compatible subset; not adopted as a framework (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [mcp-apps-generative-ui-comparison-2026-12-01.md](mcp-apps-generative-ui-comparison-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | MCP Apps, a generative-UI pattern guide and space-agent against Zoe's cards; one lab trial of an MCP Apps host; model-written pages not adopted (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [recipes-deep-dive-2026-12-01.md](recipes-deep-dive-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | recipe cards: a small own table or a hidden maintained manager (Mealie lab check), guided cooking with timers, photo-to-card with a confirm step; ROADMAP Next 5 and 7 and the lab trials (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [kiosk-satellite-deep-dive-2026-12-01.md](kiosk-satellite-deep-dive-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | Kiosk Satellite and neighbours against Zoe's panel: ten gaps, health reporting, a self-reverting update path and panel config as code first (ROADMAP Now 4, Next 9); no code may be copied (licences) (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
+| [oh-my-openagent-notes-2026-12-01.md](oh-my-openagent-notes-2026-12-01.md) | 2026-12-01 | absorbed 2026-12-01 | ideas from a multi-agent coding harness for the agents that build Zoe (ROADMAP Next 1); not adopted as a tool (entered absorbed because the open cap of 25 is full); retire by 2027-01-01 |
 | [recall-gate-shadow-replay-2026-11-05.md](recall-gate-shadow-replay-2026-11-05.md) | 2026-11-05 | open | initiative experiment 1 (lane C E2): the recall gate's live shadow log; precision unscorable from logs, real sample 28 adds; synthetic 0.63 (n=24); verdict do not enforce yet, and the fix; the opt-in private trace |
 | [architecture-deep-dive-2-2026-10-19.md](architecture-deep-dive-2-2026-10-19.md) | 2026-11-02 | absorbed 2026-11-02 | round 2 (security, traffic, panel, data, tests, iPhone app); task list in the ledger and the modernization queue; retire by 2026-12-02 |
 | [stack-currency-and-field-2026-10-27.md](stack-currency-and-field-2026-10-27.md) | 2026-11-02 | absorbed 2026-11-02 | every component vs latest + the four-tier upgrade plan; in the ledger and the queue; retire by 2026-12-02 |
@@ -55,9 +64,9 @@ This index gives every record one status.
 | [best-ideas-register-2026-10-09.md](best-ideas-register-2026-10-09.md) | 2026-10-09 | absorbed 2026-11-03 | borrow list carried into the Samantha Initiative record (frontier report + top ten); retire by 2026-12-03 |
 | [brain-extraction-stack-best-practice-2026-10-05.md](brain-extraction-stack-best-practice-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | findings fixed or in open-problems; retire by 2026-11-17 |
 | [common-questions-ha-intents-2026-10.md](common-questions-ha-intents-2026-10.md) | 2026-10-14 | open | everyday-command follow-ups open |
-| [communication-preferences-2026-10.md](communication-preferences-2026-10.md) | 2026-10-16 | open | design only |
+| [communication-preferences-2026-10.md](communication-preferences-2026-10.md) | 2026-10-16 | open | code exists since (change_notices.py, ZOE_CHANGE_NOTICES default off; docs/knowledge/change-notices.md) |
 | [companion-field-vs-samantha-2026-10-03.md](companion-field-vs-samantha-2026-10-03.md) | 2026-10-03 | absorbed 2026-10-18 | folded into beat-the-bar and ROADMAP; retire by 2026-11-17 |
-| [credential-vault-2026-10.md](credential-vault-2026-10.md) | 2026-10-18 | open | design only; owner decisions pending |
+| [credential-vault-2026-10.md](credential-vault-2026-10.md) | 2026-10-18 | open | lab and broker code exist (labs/credential-vault/, account_secrets.py); owner decisions pending |
 | [failure-fed-proposals-2026-10-04.md](failure-fed-proposals-2026-10-04.md) | 2026-10-04 | absorbed 2026-10-26 | runtime half + router retrain built as the struggle detector phases 1-3 (docs/architecture/struggle-detector.md); the unbuilt ledger, digest, tickets and the four owner decisions carried to knowledge/open-problems.md (2026-10-27); retire by 2026-11-25 |
 | [flue-and-agent-runtimes-2026-10-03.md](flue-and-agent-runtimes-2026-10-03.md) | 2026-10-04 | absorbed 2026-10-18 | Flue 2.x cutover done; retire by 2026-11-17 |
 | [identity-presence-scorecard-2026-10.md](identity-presence-scorecard-2026-10.md) | 2026-10-13 | open | score-card engine not built |
@@ -75,7 +84,7 @@ This index gives every record one status.
 | [night-mind-2026-10-09.md](night-mind-2026-10-09.md) | 2026-10-09 | absorbed 2026-10-18 | knowledge/night-mind.md; retire by 2026-11-17 |
 | [omi-gap-audit-2026-10.md](omi-gap-audit-2026-10.md) | 2026-10-17 | open | findings still being closed (P0/P1 follow-ups) |
 | [omi-press-to-record-firmware-2026-10.md](omi-press-to-record-firmware-2026-10.md) | 2026-10-13 | open | firmware path undecided |
-| [panel-anywhere-2026-10.md](panel-anywhere-2026-10.md) | 2026-10-17 | open | design only; relay lab flag-dark |
+| [panel-anywhere-2026-10.md](panel-anywhere-2026-10.md) | 2026-10-17 | open | code exists since (relay_ingress.py, ZOE_RELAY_* default blank; docs/knowledge/panel-relay-r1-box.md) |
 | [panel-remote-access-2026-10.md](panel-remote-access-2026-10.md) | 2026-10-16 | open | design only; away P1 landed, link home not built |
 | [people-graph-temporal-model-2026-10-05.md](people-graph-temporal-model-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | ADR-relationship-memory; retire by 2026-11-17 |
 | [person-likeness-2026-10-09.md](person-likeness-2026-10-09.md) | 2026-10-09 | absorbed 2026-11-03 | restraint/salience rules carried into the Samantha Initiative record (lane F); retire by 2026-12-03 |
@@ -99,10 +108,21 @@ This index gives every record one status.
 | [telegram-calls-voice-photos-2026-10-04.md](telegram-calls-voice-photos-2026-10-04.md) | 2026-10-04 | open | not built |
 | [tools-best-practice-program-2026-10-05.md](tools-best-practice-program-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | program items landed or in open-problems; retire by 2026-11-17 |
 | [what-gets-us-closer-2026-10-07.md](what-gets-us-closer-2026-10-07.md) | 2026-10-08 | absorbed 2026-10-18 | folded into best-ideas register; retire by 2026-11-17 |
-| [zoe-abilities-connectors-2026-10.md](zoe-abilities-connectors-2026-10.md) | 2026-10-16 | open | research done, nothing built |
+| [zoe-abilities-connectors-2026-10.md](zoe-abilities-connectors-2026-10.md) | 2026-10-16 | open | research done; code exists since (connected_accounts.py, ZOE_CALENDAR_FEED default off; docs/knowledge/connected-accounts.md) |
 | [zoe-action-agent-2026-10.md](zoe-action-agent-2026-10.md) | 2026-10-12 | open | research only; owner answers pending |
 | [zoe-context-audit-2026-09-29.md](zoe-context-audit-2026-09-29.md) | 2026-09-29 | absorbed 2026-10-18 | audit PRs merged; retire by 2026-11-17 |
 | [zoe-memory-bench-design-2026-10-05.md](zoe-memory-bench-design-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | bench built (zmb); retire by 2026-11-17 |
+
+## Lane bundles
+
+Folders of research from one multi-lane round; each has its own `index.md` listing its files.
+
+- [architecture-deep-dive-2-2026-10-19](architecture-deep-dive-2-2026-10-19/index.md)
+- [architecture-deep-dive-2026-10-18](architecture-deep-dive-2026-10-18/index.md)
+- [completeness-and-issues-2026-11-02](completeness-and-issues-2026-11-02/index.md)
+- [samantha-frontier-2026-11-11](samantha-frontier-2026-11-11/index.md)
+- [samantha-initiative-2026-11-03](samantha-initiative-2026-11-03/index.md)
+- [stack-currency-and-field-2026-10-27](stack-currency-and-field-2026-10-27/index.md)
 
 ## Retired
 
