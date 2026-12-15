@@ -13,6 +13,7 @@ import importlib.util
 import logging
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -298,17 +299,46 @@ def test_the_close_polls_the_player_only_when_the_reflex_is_switched_on(daemon, 
     """REFLEX_MODE off keeps the flag-off contract at the close: no lock, no player poll on the recording thread."""
     calls = []
     monkeypatch.setattr(daemon, "REFLEX_MODE", mode)
-    monkeypatch.setattr(daemon, "_active_playback", lambda: calls.append(1))
+    monkeypatch.setattr(daemon, "_playback_busy_nowait", lambda: bool(calls.append(1)))
     daemon._stamp_close(None, daemon._Endpointer(), "max_duration", [])
     assert len(calls) == polls
     assert daemon._turn_close.get("busy") is (None if mode == "off" else False)
     assert ("committed" in daemon._turn_close) is (mode != "off")
 
 
+def test_the_close_never_waits_on_the_speech_lock(daemon, monkeypatch):
+    """The recording thread must not stall behind the speech lock: while another thread holds it the close returns at once
+    with busy unknown (None), which the decision treats as busy (silence). CONTROL: lock free and no player = not busy."""
+    monkeypatch.setattr(daemon, "REFLEX_MODE", "shadow")
+    monkeypatch.setattr(daemon, "_tts_process", None)
+    daemon._stamp_close(None, daemon._Endpointer(), "max_duration", [])
+    assert daemon._turn_close.get("busy") is False
+    held, release = threading.Event(), threading.Event()
+
+    def _hold():
+        with daemon._tts_process_lock:
+            held.set()
+            release.wait(10)
+
+    th = threading.Thread(target=_hold, daemon=True)
+    th.start()
+    assert held.wait(5)
+    try:
+        done = threading.Event()
+        closer = threading.Thread(target=lambda: (daemon._stamp_close(None, daemon._Endpointer(), "max_duration", []),
+                                                  done.set()), daemon=True)
+        closer.start()
+        assert done.wait(2), "the close waited on the speech lock"
+        assert daemon._turn_close.get("busy") is None
+    finally:
+        release.set()
+        th.join(5)
+
+
 def test_the_close_reads_no_clock_when_off_and_survives_a_clock_it_cannot_read(daemon, monkeypatch):
     """Other suites stub the daemon's ``time`` with only what they use: the close must not need ``localtime`` (off), nor fail on it."""
     monkeypatch.setattr(daemon, "time", types.SimpleNamespace(monotonic=lambda: 5.0))
-    monkeypatch.setattr(daemon, "_active_playback", lambda: None)
+    monkeypatch.setattr(daemon, "_playback_busy_nowait", lambda: False)
     for mode in ("off", "shadow"):
         monkeypatch.setattr(daemon, "REFLEX_MODE", mode)
         daemon._stamp_close(None, daemon._Endpointer(), "max_duration", [])
