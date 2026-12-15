@@ -298,6 +298,7 @@ SENDERS = {
     ("os_shadow.py", "_Conn.__init__"): (1, "the Zoe OS kernel's own socket"),
     ("person_extractor_llm.py", "process_text_llm._llm"): (1, _MODEL),
     ("presence/ha_presence.py", "_bridge_fetch"): (1, _HA),
+    ("plan_loop_planner.py", "brain_planner"): (1, _MODEL),      # the plan loop's one planner call (flag-dark, unwired)
     ("proactive/composer.py", "compose_message"): (1, _MODEL),
     ("research_evidence.py", "_fetch_ddg"): (1, "WEB_SEARCH"),
     ("research_evidence.py", "_fetch_page_price"): (1, "WEB_FETCH"),
