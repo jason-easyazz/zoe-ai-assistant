@@ -74,6 +74,17 @@ router_prune() {
   (( good ))
 }
 
+# router_discard_unproven: after a failed fetch keep only a file whose checksum matches its models.lock pin; remove the rest.
+router_discard_unproven() {
+  local f
+  for f in "$ROUTER_DIR"/*.gguf; do
+    [[ -e "$f" ]] || continue
+    ROUTER_PINNED=0
+    if router_file_ok "$f" && (( ROUTER_PINNED )); then continue; fi
+    rm -f "$f" 2>/dev/null
+  done
+}
+
 if [[ "$WITH_ROUTER" == "1" ]]; then
   step "FunctionGemma-270M router decoder → ${ROUTER_DIR}"
   if router_prune; then
@@ -92,7 +103,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
     mkdir -p "$ROUTER_DIR" 2>/dev/null || die "I could not create the folder $ROUTER_DIR, so the router decoder was not downloaded."
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 \
-      || { rm -f "$ROUTER_DIR"/*.gguf 2>/dev/null; die "The router decoder download failed part way, so I removed what it left behind. Run this again, or skip --with-router."; }
+      || { router_discard_unproven; die "The router decoder download failed part way, so I removed any file that was not proven good. Run this again, or skip --with-router."; }
     if ! router_prune; then
       case "$ROUTER_WHY" in
         none) die "The router decoder download produced no model file; it is built on the box, so skip --with-router." ;;

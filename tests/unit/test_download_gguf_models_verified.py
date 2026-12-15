@@ -361,6 +361,7 @@ mkdir -p "$d"
 case "$FAKE_HF_MODE" in
   ok) echo x > "$d/router.gguf" ;;
   partial) echo part > "$d/router.gguf"; exit 1 ;;
+  partial_pinned) echo part > "$d/router.gguf"; printf right > "$d/pinned.gguf"; exit 1 ;;
   empty) : > "$d/router.gguf" ;;
 esac
 """
@@ -524,3 +525,44 @@ def test_router_pinned_mismatch_removed_alone_good_one_kept(env, tmp_path):
     assert r.returncode == 0, r.stderr
     assert (rd / "good.gguf").read_bytes() == b"good" and not (rd / "pinned.gguf").exists()
     assert not any(c.startswith("hf download") for c in calls(env))
+
+
+def test_router_failed_cli_keeps_a_file_that_matches_its_pin(env, tmp_path):
+    """The CLI exits non-zero but left one file matching its models.lock pin and one unproven partial: the pinned
+    file stays, the partial goes, exit is non-zero with one plain sentence. Control: 93e59132c removed every .gguf."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "partial_pinned"
+    _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                   "sha256": _sha(b"right"), "bytes": 5}))
+    r = _run_router(env)
+    rd = tmp_path / "models/functiongemma-270m"
+    assert r.returncode != 0
+    assert "router decoder" in _plain_one_line(r)
+    assert (rd / "pinned.gguf").read_bytes() == b"right"
+    assert not (rd / "router.gguf").exists()
+
+
+def test_curl_failure_on_a_terminal_prints_only_the_sentence(env):
+    """With stderr on a real terminal the old code used --progress-bar, whose output came before the error sentence.
+    The fake curl prints progress whenever it is asked for a progress bar. Control: 93e59132c fails this."""
+    import pty
+    _tool(env, "curl", '#!/usr/bin/env bash\nfor a in "$@"; do [ "$a" = --progress-bar ] && echo "######## 12%" >&2; done\nexit 22\n')
+    master, slave = pty.openpty()
+    p = subprocess.Popen(["bash", str(SCRIPT), "--models-dir", str(env.models)], env=env.env, stdout=subprocess.DEVNULL,
+                         stderr=slave, stdin=subprocess.DEVNULL)
+    os.close(slave)
+    p.wait(timeout=60)
+    out = b""
+    try:
+        while True:
+            chunk = os.read(master, 4096)
+            if not chunk:
+                break
+            out += chunk
+    except OSError:
+        pass
+    os.close(master)
+    lines = [l for l in out.decode().replace("\r", "\n").splitlines() if l.strip()]
+    assert p.returncode != 0
+    assert len(lines) == 1 and "download of" in lines[0] and "######" not in out.decode(), lines

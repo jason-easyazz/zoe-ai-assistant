@@ -90,8 +90,8 @@ verified_download() {
   fi
 
   if [[ -z "$bytes" || ! -f "$part" || "$(_vd_size "$part")" != "$bytes" ]]; then
-    local quiet=(-s); [[ -t 2 ]] && quiet=(--progress-bar)
-    if ! curl -fL "${quiet[@]}" --retry 3 -C - -o "$part" "$url"; then
+    # Silent always: progress output on a terminal would print ahead of the one-sentence failure message.
+    if ! curl -fL -s --retry 3 -C - -o "$part" "$url"; then
       err "The download of $name stopped before it finished (network or server problem). Run this again and it will carry on from where it stopped.$rn"
       return 1
     fi
