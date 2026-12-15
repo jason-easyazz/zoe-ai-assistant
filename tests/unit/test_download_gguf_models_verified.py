@@ -796,3 +796,81 @@ def test_failed_transfer_discards_a_damaged_part_but_keeps_a_resumable_one(env, 
     part = env.models / f"{BRAIN}.part"
     assert part.exists() is kept
     _one_sentence(r)
+
+
+# A checking tool that FAILS (non-zero, or exit 0 with no output) says nothing about the file: it is "unknown", never "different".
+_TOOL_MODES = {
+    "fail": '#!/usr/bin/env bash\ncase "$*" in *{match}*) exit 1;; esac\nexec {real} "$@"\n',
+    "empty": '#!/usr/bin/env bash\ncase "$*" in *{match}*) exit 0;; esac\nexec {real} "$@"\n',
+    "real": '#!/usr/bin/env bash\nexec {real} "$@"\n',
+}
+
+
+def _flaky(env, tool, mode, match):
+    real = {"sha256sum": "/usr/bin/sha256sum", "stat": "/usr/bin/stat"}[tool]
+    _tool(env, tool, _TOOL_MODES[mode].format(match=match, real=real))
+
+
+def _router_with_pinned_file(env, tmp_path, content):
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok"
+    env.models.mkdir(exist_ok=True)
+    (env.models / BRAIN).write_bytes(BRAIN_BYTES); (env.models / MTP).write_bytes(MTP_BYTES)   # verified with the real tools
+    rd = tmp_path / "models/functiongemma-270m"; rd.mkdir(parents=True)
+    _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                   "sha256": _sha(b"right"), "bytes": 5}))
+    (rd / "pinned.gguf").write_bytes(content)
+    return rd
+
+
+@pytest.mark.parametrize("tool", ["sha256sum", "stat"])
+@pytest.mark.parametrize("mode", ["fail", "empty"])
+def test_router_file_is_kept_when_a_checking_tool_fails(env, tmp_path, tool, mode):
+    """A failing or empty sha256sum/stat answer is unknown, not a mismatch: the (good) router file stays, the run exits
+    non-zero with one plain sentence, nothing is fetched and no marker is written. Control: the old code compared the empty
+    answer with the pin, called it a mismatch and deleted the file."""
+    rd = _router_with_pinned_file(env, tmp_path, b"right")
+    _flaky(env, tool, mode, "functiongemma")
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert (rd / "pinned.gguf").read_bytes() == b"right"
+    assert "could not check" in _one_sentence(r)
+    assert not any(c.startswith("hf download") for c in calls(env))
+    assert not list(rd.glob("*.ready"))
+
+
+@pytest.mark.parametrize("tool", ["sha256sum", "stat"])
+def test_router_real_mismatch_still_discards_with_working_tools(env, tmp_path, tool):
+    """Control for the test above: the same tools answering normally, a real mismatch is still discarded (and re-fetched)."""
+    rd = _router_with_pinned_file(env, tmp_path, b"wrong")
+    _flaky(env, tool, "real", "functiongemma")
+    r = _run_router(env)
+    assert not (rd / "pinned.gguf").exists() or (rd / "pinned.gguf").read_bytes() != b"wrong"
+    assert any(c.startswith("hf download") for c in calls(env))
+
+
+@pytest.mark.parametrize("tool", ["sha256sum", "stat"])
+@pytest.mark.parametrize("mode", ["fail", "empty"])
+def test_failed_checking_tool_never_replaces_or_deletes_a_model_file(env, tool, mode):
+    """verified_download: an existing brain file whose hash/size cannot be read is left untouched with one sentence, and
+    nothing is fetched over it; a complete .part whose hash cannot be read is kept, not discarded as damaged."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(BRAIN_BYTES)
+    _flaky(env, tool, mode, BRAIN)
+    r = env.run()
+    assert r.returncode != 0
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert "could not check" in _one_sentence(r)
+    assert fetches(env) == []
+
+
+@pytest.mark.parametrize("tool", ["sha256sum", "stat"])
+def test_part_is_kept_when_its_check_cannot_run(env, tool):
+    env.models.mkdir()
+    (env.models / f"{BRAIN}.part").write_bytes(BRAIN_BYTES)          # complete and good, but the tool cannot say so
+    _flaky(env, tool, "fail", ".part")
+    r = env.run()
+    assert r.returncode != 0
+    assert (env.models / f"{BRAIN}.part").read_bytes() == BRAIN_BYTES
+    assert "could not check" in _one_sentence(r)

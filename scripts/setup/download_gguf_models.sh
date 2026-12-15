@@ -68,7 +68,11 @@ router_file_ok() {
   esac
   want="${pin##* }"
   if [[ "${pin%% *}" == "UNSET" || "$want" == "-" ]]; then ROUTER_WHY=incomplete; return 2; fi
-  if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want" ]]; then ROUTER_WHY=mismatch; return 1; fi
+  local fhs fsz
+  fhs="$(_vd_hash "$f")"; fsz="$(_vd_size "$f")"
+  # A checking tool that failed (empty answer) is UNKNOWN, not a mismatch: 3 = keep the file, never accept it.
+  if [[ -z "$fhs" || -z "$fsz" ]]; then ROUTER_WHY=unknown; return 3; fi
+  if [[ "$fhs" != "${pin%% *}" || "$fsz" != "$want" ]]; then ROUTER_WHY=mismatch; return 1; fi
   ROUTER_PINNED=1
 }
 # router_prune: judge each .gguf on its own. Remove only a file that is itself empty or fails its lock check; never touch a
@@ -83,7 +87,7 @@ router_prune() {
   for f in "$ROUTER_DIR"/*.gguf; do
     router_file_ok "$f" && rc=0 || rc=$?
     if (( rc == 0 )); then good=1; goodpinned=$ROUTER_PINNED
-    elif (( rc == 2 )); then ROUTER_BLOCKED="$f"; why="$ROUTER_WHY"
+    elif (( rc == 2 || rc == 3 )); then ROUTER_BLOCKED="$f"; why="$ROUTER_WHY"
     else rm -f "$f" 2>/dev/null; fi
   done
   ROUTER_PINNED=$goodpinned
@@ -110,8 +114,8 @@ router_discard_unproven() {
     esac
     if [[ "${pin%% *}" == "UNSET" || "${pin##* }" == "-" ]]; then continue; fi   # incomplete entry: leave it alone
     ROUTER_PINNED=0
-    if router_file_ok "$f" && (( ROUTER_PINNED )); then continue; fi
-    rm -f "$f" 2>/dev/null
+    router_file_ok "$f" && prc=0 || prc=$?
+    if (( prc == 1 )); then rm -f "$f" 2>/dev/null; fi   # only a real mismatch (the tools answered and it differs) discards
   done
 }
 
@@ -120,11 +124,12 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
   if router_prune; then
     if (( ROUTER_PINNED )); then ok "router model already present — skipping"
     else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
-    [[ -z "$ROUTER_BLOCKED" ]] || warn "I left $(basename "$ROUTER_BLOCKED") in the router folder alone and did not accept it, because its model checksum list entry is incomplete or damaged."
+    [[ -z "$ROUTER_BLOCKED" ]] || warn "I left $(basename "$ROUTER_BLOCKED") in the router folder alone and did not accept it, because I could not check it or its model checksum list entry is incomplete or damaged."
   else
     case "$ROUTER_WHY" in
       incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file." ;;
       damaged) die "The model checksum list has a damaged entry for a router file, so I will not accept it without proof it is the right file." ;;
+      unknown) die "I could not check a router file because a checking tool failed, so I left it untouched and will not accept it until it is checked." ;;
     esac
     # No good router file is left here (bad ones were removed above), so a failed fetch below can only delete what it made.
     # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
@@ -144,6 +149,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
       case "$ROUTER_WHY" in
         none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
         incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for the router file, so I will not accept it without proof it is the right file." ;;
+        unknown) die "I could not check the router file because a checking tool failed, so I left it untouched and will not accept it until it is checked." ;;
         empty) die "The router decoder download left an empty model file, so I removed it and you can run this again or skip --with-router." ;;
         *) die "The router decoder file does not match its pinned checksum, so I removed it and you can run this again." ;;
       esac

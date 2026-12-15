@@ -29,6 +29,9 @@ PY
 _vd_free_bytes() { df --output=avail -B1 "$1" 2>/dev/null | tail -n 1 | tr -d '[:space:]'; }
 _vd_size() { stat -c %s "$1" 2>/dev/null; }
 _vd_hash() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+# A failed or empty hash/size/free-space result means UNKNOWN, never "different": only a tool that ran and returned a value that
+# differs from the pin is a mismatch. Callers keep the file and stop with this one sentence.
+_vd_unknown() { err "I could not check $1 because a checking tool failed, so I left it untouched and you can run this again once the tools work."; }
 _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
 # _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
@@ -69,7 +72,10 @@ verified_download() {
 
   if [[ -s "$final" ]]; then
     # A .ready marker is only a note of a past check: it does not prove the bytes still match, so always re-hash.
-    if [[ -z "$bytes" || "$(_vd_size "$final")" == "$bytes" ]] && [[ "$(_vd_hash "$final")" == "$sha" ]]; then
+    local fsz fhs
+    fsz="$(_vd_size "$final")"; fhs="$(_vd_hash "$final")"
+    if [[ -z "$fsz" || -z "$fhs" ]]; then _vd_unknown "$name"; return 1; fi
+    if [[ -z "$bytes" || "$fsz" == "$bytes" ]] && [[ "$fhs" == "$sha" ]]; then
       _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1
       ok "$name already verified, skipping"; return 0
     fi
@@ -85,23 +91,35 @@ verified_download() {
     return 1
   fi
   if [[ -n "$bytes" ]]; then
-    got=0; [[ -f "$part" ]] && got="$(_vd_size "$part")"
+    got=0
+    if [[ -f "$part" ]]; then
+      got="$(_vd_size "$part")"
+      [[ -n "$got" ]] || { _vd_unknown "$name.part"; return 1; }
+    fi
     (( got > bytes )) && { rm -f "$part" 2>/dev/null; got=0; }
     need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
+    [[ -n "$have" ]] || { _vd_unknown "the free space in $dir"; return 1; }
     if (( have < need )); then
       err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir, so free up space and run this again$rn."
       return 1
     fi
   fi
 
-  if [[ -z "$bytes" || ! -f "$part" || "$(_vd_size "$part")" != "$bytes" ]]; then
+  local psz=""
+  if [[ -f "$part" ]]; then
+    psz="$(_vd_size "$part")"
+    [[ -n "$psz" ]] || { _vd_unknown "$name.part"; return 1; }
+  fi
+  if [[ -z "$bytes" || ! -f "$part" || "$psz" != "$bytes" ]]; then
     # Silent always: progress output on a terminal would print ahead of the one-sentence failure message.
     if ! curl -fL -s --retry 3 -C - -o "$part" "$url"; then
       # A shorter .part can only be judged once it is whole, so it is kept to resume. One that is already too long, or
       # full length with the wrong checksum, can never become the file: discard it now rather than cost a wasted run.
       if [[ -f "$part" ]]; then
         got="$(_vd_size "$part")"
-        if (( got > bytes )) || { (( got == bytes )) && [[ "$(_vd_hash "$part")" != "$sha" ]]; }; then
+        phs=""; [[ -n "$got" ]] && (( got == bytes )) && phs="$(_vd_hash "$part")"
+        # Discard only on a real answer: a tool that failed (empty size or hash) leaves the file for a later, checkable run.
+        if [[ -n "$got" ]] && { (( got > bytes )) || { (( got == bytes )) && [[ -n "$phs" && "$phs" != "$sha" ]]; }; }; then
           rm -f "$part" 2>/dev/null
           err "The download of $name stopped and left a damaged partial file, so I discarded it and you can run this again$rn."
           return 1
@@ -113,7 +131,10 @@ verified_download() {
   fi
 
   if [[ -n "$sha" ]]; then
-    if [[ -n "$bytes" && "$(_vd_size "$part")" != "$bytes" ]] || [[ "$(_vd_hash "$part")" != "$sha" ]]; then
+    local qsz qhs
+    qsz="$(_vd_size "$part")"; qhs="$(_vd_hash "$part")"
+    if [[ -z "$qsz" || -z "$qhs" ]]; then _vd_unknown "$name.part"; return 1; fi
+    if [[ -n "$bytes" && "$qsz" != "$bytes" ]] || [[ "$qhs" != "$sha" ]]; then
       rm -f "$part" 2>/dev/null
       err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy, so run this again and if it repeats check the network$rn."
       return 1
