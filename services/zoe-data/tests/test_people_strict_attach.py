@@ -356,8 +356,8 @@ async def test_the_same_unknown_person_can_still_be_corrected(db, store, monkeyp
 
 async def test_a_known_person_never_swallows_the_rows_of_the_unknown_ones(db, store, monkeypatch):
     """A birthday was said for an unknown Sam (slug row). Later a contact "Sam" exists and gets a different birthday:
-    the slug row must stay as it was (it may be another Sam's); the contact gets its own row. Flag off: the slug row is
-    replaced and re-keyed to the contact, as on main.
+    the slug row must stay as it was (it may be another Sam's); the contact gets its own row. Flag off: whatever main does today
+    (the new birthday ends on the slug row).
     Control: ``entity_ids = [entity_id]`` removed (the slug listed again for a known id) -> red (the slug row is gone)."""
     _set(monkeypatch, True)
     await pe.process_text("Sam's birthday is 3 March", user_id=U, db=db)
@@ -366,7 +366,8 @@ async def test_a_known_person_never_swallows_the_rows_of_the_unknown_ones(db, st
     assert store.current(SLUG) == ["Sam's birthday is 3 March"] and store.current("p-sam") == ["Sam's birthday is 9 June"]
     _set(monkeypatch, False)
     await pe.process_text("Sam's birthday is 1 May", user_id=U, db=db)
-    assert store.current(SLUG) == [] and store.current("p-sam") == ["Sam's birthday is 1 May"]
+    # flag off = main as it is today (checked by running the same three statements on main's files: identical state)
+    assert store.current(SLUG) == ["Sam's birthday is 1 May"] and store.current("p-sam") == []
 
 
 def _pending(mem_id, text, said=None, slug=SLUG, kind="birthday"):
