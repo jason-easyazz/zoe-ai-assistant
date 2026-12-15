@@ -61,11 +61,25 @@ LAN_LEDGER: dict[tuple[str, str, str], str] = {
         "OIDC issuer at zoe.local:8002 (Omnigent/browser OIDC path) — not reviewed; "
         "nginx also proxies it internally via zoe-auth:8002"
     ),
-    ("docker-compose.yml", "homeassistant", "8123"): "Home Assistant UI + companion apps",
     ("docker-compose.yml", "livekit", "7880"): "LiveKit signalling for LAN browsers",
     ("docker-compose.yml", "livekit", "50000-50200/udp"): "LiveKit WebRTC media (UDP)",
     ("docker-compose.yml", "keeper", "8787"): (
         "keeper calendar sync (opt-in profile) — not reviewed"
+    ),
+}
+
+# (compose file, service) -> why it runs on the HOST's network. A host-network service
+# has no `ports:` list, so the ledger above cannot see it: every port it opens is on the
+# home network unless the program itself binds to loopback. Each one is therefore a
+# deliberate, reviewed exposure recorded here.
+HOST_NETWORK_LEDGER: dict[tuple[str, str], str] = {
+    ("docker-compose.yml", "homeassistant"): (
+        "device discovery (mDNS/SSDP) and device callbacks; :8123 UI + companion apps, "
+        "as the old 8123:8123 publish was"
+    ),
+    ("docker-compose.modules.yml", "music-assistant"): (
+        "player discovery and streaming to AirPlay/Cast/Sonos/DLNA speakers; :8095 is on "
+        "the home network (its own web UI is gated by nginx + ma_ui_gate)"
     ),
 }
 
@@ -284,3 +298,34 @@ def test_multica_dev_code_comes_from_the_environment_never_a_literal():
     env = _load("docker-compose.modules.yml")["services"]["multica-backend"]["environment"]
     assert env.get("MULTICA_DEV_VERIFICATION_CODE") == "${MULTICA_DEV_CODE}"
 
+
+def _host_network_services():
+    for rel in COMPOSE_FILES:
+        for name, svc in (_load(rel).get("services") or {}).items():
+            if str((svc or {}).get("network_mode", "")) == "host":
+                yield rel, name
+
+
+def test_every_host_network_service_is_on_the_host_network_ledger():
+    live = set(_host_network_services())
+    unlisted = sorted(live - set(HOST_NETWORK_LEDGER))
+    assert not unlisted, (
+        f"services on the host network that are not on HOST_NETWORK_LEDGER: {unlisted}. "
+        "Host networking puts every port the service opens on the home network; add the "
+        "service with a concrete reason, or give it a bridge network and loopback ports."
+    )
+    stale = sorted(set(HOST_NETWORK_LEDGER) - live)
+    assert not stale, f"HOST_NETWORK_LEDGER entries that are no longer host-network: {stale}"
+
+
+def test_home_assistant_host_network_keeps_the_names_it_calls():
+    """On the host network Docker's DNS is gone, so the names must be mapped by hand."""
+    services = _load("docker-compose.yml")["services"]
+    ha = services["homeassistant"]
+    assert ha.get("network_mode") == "host"
+    assert "ports" not in ha and "networks" not in ha  # both are invalid with host mode
+    ha_hosts = {str(h).split(":")[0]: str(h).split(":", 1)[1] for h in ha.get("extra_hosts", [])}
+    assert ha_hosts.get("homeassistant-mcp-bridge") == "127.0.0.1"
+    assert ha_hosts.get("zoe.local") == "127.0.0.1"
+    bridge_hosts = [str(h) for h in services["homeassistant-mcp-bridge"].get("extra_hosts", [])]
+    assert "homeassistant:host-gateway" in bridge_hosts

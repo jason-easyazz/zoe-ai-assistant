@@ -29,9 +29,10 @@ pytestmark = pytest.mark.ci_safe
 _ACTOR = {"user_id": "user-a", "role": "admin"}
 
 _SCHEMA = """
+CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, role TEXT);
 CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, description TEXT, reminder_type TEXT,
   category TEXT, priority TEXT, due_date TEXT, due_time TEXT, recurring_pattern TEXT, is_active INT, acknowledged INT,
-  snoozed_until TEXT, visibility TEXT, deleted INT, schedule_generation INT DEFAULT 0, updated_at TEXT);
+  snoozed_until TEXT, visibility TEXT, deleted INT, schedule_generation INT DEFAULT 0, updated_at TEXT, schedule_pending INT NOT NULL DEFAULT 1);
 CREATE TABLE proactive_scheduled (id TEXT PRIMARY KEY, user_id TEXT, message TEXT, trigger_type TEXT, send_at TEXT,
   apscheduler_job_id TEXT, fired INT DEFAULT 0, item_id TEXT DEFAULT '', schedule_generation INT DEFAULT 0,
   claimed_at TEXT, attempts INT DEFAULT 0, last_error TEXT);
@@ -1207,7 +1208,7 @@ async def test_the_recovery_pass_rearms_a_reminders_row_but_never_a_non_reminder
 @pytest.mark.asyncio
 async def test_a_reminders_row_whose_send_at_has_passed_is_armed_once_and_not_again(world):
     _live_bare_reminder(world)
-    _orphan_row(world, "late-1", "rem-bare", _iso(-3))                                    # unfired, no job, send_at already passed
+    _orphan_row(world, "late-1", "rem-bare", _iso(-0.01))                                 # unfired, no job, send_at just passed (36 s: still "on time", so the message is unprefixed)
     await _scan(world)
     assert set(world.jobs) == {"reminder-late-1"}                                         # armed (it fires at once), not skipped
     await world.due()

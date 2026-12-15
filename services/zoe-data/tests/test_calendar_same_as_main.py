@@ -12,6 +12,13 @@ stranger, a fed read-only event, a missing one); the brain's ``calendar_create_e
 ``calendar_delete_event`` tools; the spoken create, move and delete (and their guest, read-only, repeating and not-yours answers);
 the spoken quick-add; an accepted suggestion; the pendant day review's event; an ``.ics`` import.
 
+Eight entries were NOT captured from main, because main has no such entry point: ``item_card_{revise,remove}_by_*`` (the
+just-added item card, ``panel_item_card.revise`` / ``remove``, flag-dark ``ZOE_PANEL_EVENT_CARD``) were recorded on the branch
+that added it (2026-12-11) by the same scenarios (the requester's revise re-recorded 2026-12-13: giving a time also clears ``all_day``). The card writes through the brain's calendar tools, so its statements are
+the recorded ``tool_update_event_record`` / ``tool_delete_event_record`` entry points below; these scenarios pin, from here
+on, that the requester's card reaches exactly those statements and that another member, a guest-shaped id and an
+unidentified caller write nothing (``test_the_item_card_writes_only_for_the_requester``).
+
 Negative controls run (each broke the code, saw the named scenario fail, restored): ``updated_at = NOW()`` dropped from
 ``delete_event_record`` -> ``rest_delete_own``; ``AND user_id=?`` dropped from ``tool_update_event_record`` ->
 ``tool_update``; ``all_day = 0`` dropped from ``spoken_move_event_record`` -> ``spoken_move_own``; ``'family'`` made
@@ -30,6 +37,7 @@ import calendar_scenarios as scenarios
 
 pytestmark = pytest.mark.ci_safe
 ON_MAIN = json.loads((Path(__file__).parent / "fixtures" / "calendar_as_on_main.json").read_text("utf-8"))
+EXPECTED = scenarios.expected_now(ON_MAIN)      # main's record + the one named intended difference (calendar_scenarios.INTENDED_SINCE_MAIN)
 
 
 @pytest.fixture(scope="module")
@@ -46,8 +54,10 @@ RECORDED = {
     (_REST, "update_event", "replace_attendees"): ("rest_edit_guests_only",),
     (_REST, "delete_event", "delete_event_record"): ("rest_delete_own", "rest_delete_household_event_by_another_member"),
     (*_TOOLS, "create_event_record"): ("tool_create", "tool_create_a_health_event"),
-    (*_TOOLS, "tool_update_event_record"): ("tool_update", "tool_update_another_members_household_event"),
-    (*_TOOLS, "tool_delete_event_record"): ("tool_delete", "tool_delete_another_members_household_event"),
+    (*_TOOLS, "tool_update_event_record"): ("tool_update", "tool_update_another_members_household_event",
+                                             "item_card_revise_by_the_requester"),
+    (*_TOOLS, "tool_delete_event_record"): ("tool_delete", "tool_delete_another_members_household_event",
+                                             "item_card_remove_by_the_requester"),
     (_SKY, "_resolve_calendar_create", "spoken_create_event_record"): ("spoken_create", "spoken_create_all_day"),
     (_SKY, "_resolve_calendar_update_time", "spoken_move_event_record"): ("spoken_move_own", "spoken_move_own_from_the_card"),
     (_SKY, "_resolve_calendar_delete_event", "spoken_delete_event_record"): ("spoken_delete_own", "spoken_delete_the_households_event"),
@@ -85,7 +95,7 @@ def test_the_fixture_covers_every_scenario_and_every_entry_point():
 
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_calendar_entry_point_does_exactly_what_main_did(here, name):
-    assert here[name] == ON_MAIN[name]
+    assert here[name] == EXPECTED[name]
 
 
 def test_the_record_shows_writes_hooks_and_the_store_not_only_replies(here):
@@ -96,8 +106,23 @@ def test_the_record_shows_writes_hooks_and_the_store_not_only_replies(here):
     assert len(inserts) == 1 and "womble" in inserts[0][2] and "shed" in inserts[0][2]
     assert any(r["title"] == "womble" for r in here["rest_create"][-1][1]["events"])
     moved = [e for e in here["spoken_move_own"] if e[0] == "pg" and e[1].startswith("UPDATE events")]
-    assert moved and moved[0][2] == ["09:00", "ev-ann-private", "ann-0001"]
+    assert moved and moved[0][2][:9] == ["2099-06-16", "09:00", 0, None, None, None, None, "ev-ann-private", "ann-0001"]
     assert here["ics_import"][-1][1]["event_attendees"] and here["ics_import"][-1][1]["event_alarms"]
     # every kind of ending is in the record: a result, an HTTP refusal with its words, and a spoken "no"
     assert here["rest_edit_private_event_by_another_member"][-2] == ["raised", 404, "Event not found"]
     assert "cannot delete it" in here["spoken_delete_another_members_household_event"][-2][1]["spoken_summary"]
+
+
+def test_the_item_card_writes_only_for_the_requester(here):
+    """The card's revise / remove by the requester reach the tools' own statements (by id, ``AND user_id``); every other
+    caller is refused before any statement runs. Control run: ``panel_item_card.owns`` made to return True -> the
+    ``*_by_another_member`` / ``*_by_a_guest_id`` / ``*_by_an_unidentified_caller`` records gain the UPDATE and fail here."""
+    def writes(name):
+        return [e for e in here[name] if e[0] == "sql" and e[1].split()[0] in ("UPDATE", "INSERT", "DELETE")]
+
+    for op in ("revise", "remove"):
+        own = writes(f"item_card_{op}_by_the_requester")
+        assert len(own) == 1 and own[0][1].startswith("UPDATE events SET") and own[0][2][-2:] == ["ev-ann-private", "ann-0001"]
+        for who in ("another_member", "a_guest_id", "an_unidentified_caller"):
+            name = f"item_card_{op}_by_{who}"
+            assert writes(name) == [] and here[name][-2][1][0] == "not_yours", name

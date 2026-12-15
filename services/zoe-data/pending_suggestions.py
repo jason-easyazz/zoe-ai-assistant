@@ -15,7 +15,7 @@ from typing import Optional
 import memory_actor
 from fastapi import HTTPException
 
-from db_pool import get_db_ctx, get_pool
+from db_pool import bounded_conn, get_db_ctx, get_pool
 import own_name
 from people_utils import name_covered_by_contacts
 
@@ -218,13 +218,14 @@ async def _drop_offer(db, offer_id) -> None:
 async def withdraw_matching(user_id: str, matches, *, plan_only: bool = False) -> int | list[str]:
     """Delete the member's un-resolved offers whose words satisfy ``matches(text) -> bool`` (a TOPIC forget: "forget that I told
     you about my sister" left "add Bea (your sister) as a contact?" pending, QA round 9). The topic is not a name, so the
-    forgotten-entity filter above never saw it. RAISES on a store failure (the forget is then not confirmed)."""
+    forgotten-entity filter above never saw it. An ANTICIPATION offer goes in any state: its answered rows are kept (they are the
+    learning loop's votes) and still hold the event's words. RAISES on a store failure (the forget is then not confirmed)."""
     gone = []
     try:
         async with get_db_ctx() as db:
             rows = await db.fetch(
                 "SELECT id, action_type, description, offer_phrase, pre_filled_slots FROM pending_suggestions "
-                "WHERE user_id = $1 AND resolved = 0", user_id)
+                "WHERE user_id = $1 AND (resolved = 0 OR action_type = 'anticipation')", user_id)
             for r in rows:
                 if str(r["action_type"] or "") in _FORGET_EXEMPT:
                     continue
@@ -891,7 +892,7 @@ class _BriefStatement:
     async def _run(self):
         from db_pool import AsyncpgCompat
 
-        async with get_pool().acquire() as conn:
+        async with bounded_conn(get_pool()) as conn:
             return await AsyncpgCompat(conn).execute(self.sql, self.params)
 
     def __await__(self):
@@ -934,6 +935,10 @@ def _read_hint(title: str, hint: str) -> tuple[str | None, str | None]:
 
     parsed = _extract_simple_reminder_slots(f"remind me to {title} {hint}") or {}
     left = _HINT_JOINERS.sub("", str(parsed.get("title") or "")).strip().lower()
+    if parsed and left == title.strip().lower() and parsed.get("date_unclear"):
+        # A day this year that has only just gone ("on the 3rd of December", said on the 7th): NOT understood. Never fall through
+        # to the other reading, which would roll it to next year and save that without asking.
+        return None, None
     if parsed and left == title.strip().lower():
         return parsed.get("date") or None, parsed.get("time") or None      # the grammar consumed the whole hint
     # the grammar read none of it, or only a part (its date would then be a default, not what was said): the other reading
@@ -1062,7 +1067,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
 
     if action == "calendar_create":
         eid = str(uuid.uuid4())
-        title = slots.get("title") or slots.get("description", "Event")
+        title = slots.get("title") or slots.get("description") or ""      # no default name: an empty one is refused (calendar_service.BareTitle)
         start_date = slots.get("start_date") or date.today().isoformat()
         from calendar_service import suggested_create_event_record
 
@@ -1221,7 +1226,7 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
         # transaction has committed (``done``) or rolled back (``failed``), never while the row could still be undone. With every
         # door off (a flag read per area) nothing of the door is entered.
         reports = kernel_door.reports_after() if os_shadow.doors_on() else contextlib.nullcontext()
-        async with pool.acquire() as conn:
+        async with bounded_conn(pool) as conn:
             async with reports, conn.transaction():
                 row = await conn.fetchrow(
                     """SELECT action_type, pre_filled_slots FROM pending_suggestions
@@ -1260,5 +1265,9 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
+        from calendar_service import BareTitle
+
+        if isinstance(exc, BareTitle):      # a calendar title that is empty or only a day: "What should I call it?" (every other refusal answers as before)
+            return {"ok": False, "error": exc.line()}
         logger.warning("pending_suggestions.execute failed: %s", exc)
         return {"ok": False, "error": str(exc)}

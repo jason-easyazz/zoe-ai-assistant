@@ -20,9 +20,10 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from auth import get_current_user, resolve_acting_user
+from auth import admin_role_or, get_current_user, resolve_acting_user
 from database import get_db
 from guest_policy import is_guest_user, require_feature_access
+from panel_principal import require_member
 from proactive.session_utils import claim_pending
 from proactive.triggers.reminders import schedule_reminder, cancel_reminder
 
@@ -45,7 +46,7 @@ async def create_schedule(
     """Schedule a one-shot proactive nudge."""
     await require_feature_access(db, user, feature="proactive", action="create")
     caller_id = user["user_id"]
-    target_id = body.user_id if body.user_id and user.get("role") == "admin" else caller_id
+    target_id = body.user_id if body.user_id and admin_role_or(user.get("role"), ("admin",)) else caller_id
 
     try:
         send_at = datetime.fromisoformat(body.send_at.replace("Z", "+00:00"))
@@ -94,7 +95,7 @@ async def delete_schedule(
 
     if row is None:
         raise HTTPException(status_code=404, detail="Scheduled nudge not found")
-    if row[0] != user["user_id"] and user.get("role") != "admin":
+    if row[0] != user["user_id"] and not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Not your nudge")
 
     cancelled = await cancel_reminder(scheduled_id)
@@ -212,6 +213,51 @@ async def dismiss_pending_suggestion(
     return {"ok": ok}
 
 
+async def _anticipation_dark() -> None:
+    """Flag-dark (same shape as ``memories_curation._dark_gate``): ``ZOE_ANTICIPATION`` off = the plain 404 an unknown path gets, for
+    EVERY caller. Declared in the route's ``dependencies`` so it runs before auth, the body and ``require_feature_access``."""
+    import anticipation
+
+    if anticipation.mode() == "off":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+class AnticipationRuleBody(BaseModel):
+    enabled: bool
+
+
+@router.get("/anticipation/rules", dependencies=[Depends(_anticipation_dark)])
+async def anticipation_rules_why(user: dict = Depends(get_current_user), db=Depends(get_db)):
+    """"Why did you offer this?" / "why did you stop offering that?": the caller's own state for every anticipation rule, from
+    the stored counts (``anticipation.explain``). 404 while ``ZOE_ANTICIPATION`` is off."""
+    await require_feature_access(db, user, feature="proactive", action="read")
+    import anticipation
+
+    rules = await anticipation.explain(user["user_id"], db=db)
+    if rules is None:
+        raise HTTPException(status_code=404, detail="anticipation is off")
+    return {"rules": rules}
+
+
+@router.post("/anticipation/rules/{rule_id}", dependencies=[Depends(_anticipation_dark)])
+async def anticipation_rule_switch(rule_id: str, request: Request, user: dict = Depends(require_member), db=Depends(get_db)):
+    """Switch one kind of anticipation offer off (or back on) for the caller only. The body is read HERE, not declared as a
+    parameter: FastAPI parses a declared body before it runs dependencies, which would read it (and 422 on it) while the flag is off."""
+    from pydantic import ValidationError
+
+    try:
+        body = AnticipationRuleBody.model_validate(await request.json())
+    except (ValueError, ValidationError) as exc:           # malformed JSON, empty body, wrong shape: the 422 a declared model gave
+        raise HTTPException(status_code=422, detail="body must be JSON like {\"enabled\": true}") from exc
+    await require_feature_access(db, user, feature="proactive", action="dismiss")
+    import anticipation
+
+    state = await anticipation.set_rule(user["user_id"], rule_id, body.enabled, db=db)
+    if state is None:
+        raise HTTPException(status_code=404, detail="no such rule, or anticipation is off")
+    return state
+
+
 @router.post("/selector/run-synthetic/{target_user}")
 async def run_selector_synthetic(target_user: str, request: Request, night_mind: int = 0):
     """Run the nightly selector steps (open-loop extraction, then ranking) NOW for
@@ -294,13 +340,18 @@ async def pending_inbox(user: dict = Depends(resolve_acting_user)):
     # Household notifications (ZOE_NOTIFICATIONS): the caller's OWN unread count for the same dot. Off = the key is absent.
     import notifications_store
 
-    notify = await notifications_store.orb_count(user)
+    # ZOE_NOTIFICATIONS_PANEL_TOUCH, read ONCE for this poll and passed down (the count, the kiosk boolean, ``notify_touch``).
+    touch_on = notifications_store.touch_enabled()
+    notify = await notifications_store.orb_count(user, touch_on=touch_on)
     if notify is not None:
         state = {**state, "notify": int(notify)}
     # ... and for the kiosk (guest) poll, one content-free boolean: someone in the household has something waiting. Never a count or whose.
-    anyone = await notifications_store.orb_any(user)
+    anyone = await notifications_store.orb_any(user, touch_on=touch_on)
     if anyone is not None:
         state = {**state, "notify_any": bool(anyone)}
+    # The press with no voice (ZOE_NOTIFICATIONS_PANEL_TOUCH): the page learns it here, in the poll it already makes. Off = absent.
+    if notifications_store.orb_touch(touch_on):
+        state = {**state, "notify_touch": True}
     return state
 
 

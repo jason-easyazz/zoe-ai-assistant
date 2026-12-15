@@ -402,7 +402,7 @@ async def _ensure_db(db_arg):
     try:
         import db_pool
         pool = db_pool.get_pool()
-        conn = await pool.acquire()
+        conn = await db_pool._acquire(pool)   # bounded: PoolExhaustedError is caught below
         return _owned_db(db_pool, pool, conn), True
     except Exception as exc:
         logger.warning("person_extractor: could not open DB: %s", exc)

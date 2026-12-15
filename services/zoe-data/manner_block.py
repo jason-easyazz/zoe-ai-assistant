@@ -118,6 +118,12 @@ async def _account_is_adult(user_id: str, db=None) -> bool:
         return False
     async with persona_layer._db(db) as conn:
         row = await (await conn.execute("SELECT role FROM auth_users WHERE user_id = ?", (user_id,))).fetchone()
+    from typed_env import flag  # lazy, as ``mode()``: this module stays stdlib-only at import
+
+    if "identity" in flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0: the one vocabulary (super_admin, owner are adults too)
+
+        return bool(row) and permissions_identity.is_grown_up(row[0])
     return bool(row) and str(row[0] or "").strip().lower() in ADULT_ROLES
 
 

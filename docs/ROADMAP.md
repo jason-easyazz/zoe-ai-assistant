@@ -1,7 +1,7 @@
 ---
 type: roadmap
 audience: Jason + every agent
-updated: 2026-12-01
+updated: 2026-12-08
 ---
 # Zoe roadmap
 
@@ -36,10 +36,11 @@ checked on the real box and measured, not when its pull request merges.
    sitting, each rehearsed by day. State: the kernel stack is on `main` (memory #2708, lookups and messages #2710, routines #2713, the
    routines card #2714); lists, notes and journal are live; every other area is built and waiting for its switch-on. Follow-ups first:
    the stricter request-scope guard; the roster refresh gap in the ask path (it touches the three live areas); the stronger screenshot
-   test. Then reminders next and home control last (it also needs the two-level home rule, #2740, brought up to date and landed).
+   test. Home control is switched on (the two-level home rule landed as #2789; #2740 was closed). Then reminders.
    Gate: a live check and a voice replay per area. Records: [Zoe OS](architecture/zoe-os.md), [cutover plan](architecture/zoe-os-cutover-plan.md).
 2. **Router to the bar, safely.** Outcome: the small router beats the measured bar on every tool. State: the bar is measured; the
-   improvement loop runs each night from the best version until it passes (round 1 was training when this was written). By day:
+   current model was promoted from a lab run on 2026-12-05. No nightly loop runs: self-training is off (flag unset) and its last data is
+   from July. By day:
    targeted examples from practice-set misses; label cleaning for the three tools held back too hard; a near-duplicate check between
    training and test data; a check that a win is not driven by one tool. Going live is a separate step: the voice-path change for the five
    new tool numbers, a replay and a review. Gate: voice is down while it trains, so each further night is the owner's call. Records: the
@@ -51,7 +52,7 @@ checked on the real box and measured, not when its pull request merges.
 4. **Look after the panel properly.** Outcome: the panel reports its own health, updates itself with a revert on failure, and its settings
    are code with a backup. State: not built. Today every panel change is deployed by hand with no way to see whether it worked, so this
    comes before any new panel feature. Scope: Kiosk Satellite gaps 1, 2 and 10. Record: [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
-5. **Updates.** Outcome: a clearly better llama.cpp, Node and panel browser, or no change. State: candidate llama.cpp build compared
+5. **Updates.** Outcome: a clearly better llama.cpp, Node and panel browser, or no change. State: the llama.cpp comparison is DONE (b13004 adopted 2026-12-05; the outcome is recorded in [CANONICAL](CANONICAL.md) and [the A/B record](knowledge/llama-cpp-bump-b13004-ab.md)); the Node and panel browser checks are not. The original plan was: candidate llama.cpp build compared
    against the current one with five Gemma checks (the drafter with fast attention on the Orin, draft length 2, 3 and 4, the chat
    template against the July one, the tool-call error rate, the compressed cache kept off). Keep the current version unless the candidate is clearly better. Records:
    the llama.cpp update prep and update sweep of 2026-11-30 (working notes, not in this repository yet).
@@ -84,7 +85,7 @@ checked on the real box and measured, not when its pull request merges.
 
 **Open calls from the 2026-12-01 plan (recommendation first):**
 
-- **The GitHub Actions setting that allows `pull_request_target`:** due before 2 December.
+- **The GitHub Actions setting that allows `pull_request_target`:** OVERDUE (was due 2 December). GitHub's default block took effect, so `voice-gate.yml` and `break-glass.yml` fail at start-up on every run until the owner creates the Actions policy.
 - **Guard rails for the agents (Next 1):** yes or no to changing how every session runs.
 - **Each further night of router training (Now 2):** voice is down from about 23:00 to about 05:30.
 - **The eight early kernel-lab pull requests (#2637, #2638, #2639, #2642, #2646, #2647, #2648, #2650):** recommendation: close them (the design was replaced, the branches stay), knowing it drops that code from the open list.
@@ -95,35 +96,40 @@ checked on the real box and measured, not when its pull request merges.
 
 In order. Each gets one owner yes or a replay before it goes live.
 
-1. **Guard rails for the agents that build Zoe.** Outcome: helper agents cannot quietly do harm or claim "done" without evidence.
+1. **Zoe knows herself and you, on every turn.** Outcome: Zoe's main model gets two fixed blocks every turn: what she can and cannot do
+   (the self-model's existing block, `self_model.build_block`, which nothing sends to the brain today), and a short summary of the person she
+   is talking to, rebuilt nightly: the user-model card and the now card already do most of this and reach the brain behind their flags; open
+   promises are added from `commitments.py`; the emotional thread is an owner decision (the now card leaves affect out on purpose). Both stay byte-identical between turns so
+   the brain's prompt cache is not wasted (measure cache reuse before and after). Number: "what can you do?" / "can you order groceries?"
+   answered from the real tool list with an honest no; no claimed tool she lacks. Owner yes 2026-12-05. Record: the Samantha / Muse work
+   pack (#2793), item 3.
+2. **She learns from "that's wrong".** Outcome: a spoken "that's wrong" records which reply it was about, and a weekly reflection reads the
+   feedback, corrections and misses and proposes changes for the owner to approve (never silent self-editing). State: feedback rows are
+   written today and nothing reads them. Owner yes 2026-12-05. Record: work pack (#2793), item 11.
+3. **The repeat-call breaker, wired in.** Outcome: the same tool call with the same arguments is noted the second time and stopped the third.
+   State: built and tested in `plan_loop.py`, imported by nothing live. Gate: a replay. Owner yes 2026-12-05. Record: work pack (#2793), item 4.
+4. **Guard rails for the agents that build Zoe.** Outcome: helper agents cannot quietly do harm or claim "done" without evidence.
    Built with Claude Code's own features as one project plugin: fixed tool lists per helper role (a documentation helper has no
    shell), a check that sends a helper back when it claims "done" with no command output, a turn cap per role, a block on broad process
    kills and on commands near live settings, and the plan re-read after a context trim. Trial on three helper tasks first. First in
    Next because it lowers the cost and risk of everything after it. Gate: the owner's yes, because it changes how every session runs.
    Record: [oh-my-openagent notes](research/oh-my-openagent-notes-2026-12-01.md) (ideas taken, the tool itself not adopted).
-2. **Answers that stay.** Outcome: "show that again" works, an answer stays until dismissed, and a plain line says what Zoe is doing
+5. **Answers that stay.** Outcome: "show that again" works, an answer stays until dismissed, and a plain line says what Zoe is doing
    while she works. No model work. Records: [synthesis](research/generative-interface-review-synthesis-2026-12-01.md) steps 1 and 7,
    [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
-3. **Composed cards, first step.** Land #2758 (draft) in its current mode after a replay and a look on the real panel. Records:
+6. **Composed cards, first step.** Land #2758 (draft) in its current mode after a replay and a look on the real panel. Records:
    [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md), [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md).
-4. **Found options, shown and chosen.** Outcome: "where could we eat tonight" gives a card of options, and "the second one" or a tap
+7. **Found options, shown and chosen.** Outcome: "where could we eat tonight" gives a card of options, and "the second one" or a tap
    picks one, resolved in code. A short-lived store holds what Zoe found; no model in the layout. Not built. Record:
    [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
-5. **Cook with Zoe.** Outcome: recipe options, then a guided step-by-step flow with timers offered, hands-free. Recipes are read with
+8. **Cook with Zoe.** Outcome: recipe options, then a guided step-by-step flow with timers offered, hands-free. Recipes are read with
    a maintained library, the model only as a fallback. Not built. Gate: decide the store first (the Mealie lab trial below). Record:
    [recipes deep dive](research/recipes-deep-dive-2026-12-01.md); pin in [IDEAS.md](IDEAS.md).
-6. **Cards that change in place, and one look.** Outcome: a card keeps a stable identity and takes small data updates (the idea taken
+9. **Cards that change in place, and one look.** Outcome: a card keeps a stable identity and takes small data updates (the idea taken
    from A2UI), and built, templated and composed cards share one set of colours and motion (the three renderers do not share one yet; that is the goal).
    Records: [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md), [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
-7. **Saved recipes; then Table, Timeline and Total blocks and a trip plan** kept as a typed list on the lists store. Not built.
+10. **Saved recipes; then Table, Timeline and Total blocks and a trip plan** kept as a typed list on the lists store. Not built.
    Records: [recipes deep dive](research/recipes-deep-dive-2026-12-01.md), [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
-8. **The one everyday journey task** (the queued brief), then **memory curation and person cards** (owner decisions of 2026-11-30 are
-   already recorded in [IDEAS.md](IDEAS.md)).
-9. **Panel comforts, in this order:** wake on presence and dim by schedule; lower the music while she listens; a visible microphone and
-   mute state; a cleaning or toddler lock. Gate: Now 4 (the panel can report and update itself) first. Record:
-   [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
-10. **Documentation clean-up,** including the stale and contradictory items the interface review found, and the GitHub description.
-
 ### Lab trials
 
 Small, time-boxed, run when the test lane is free. None changes anything live.
@@ -163,6 +169,16 @@ the long tail; charts and maps the panel can draw without web tiles; a phone han
 official connection; a planner and critic split for the night review only. Review set behind the interface items:
 [synthesis](research/generative-interface-review-synthesis-2026-12-01.md), [landscape](research/generative-interface-review-1-landscape-2026-12-01.md).
 
+**Permissions as settings** (owner approved 2026-12-06: "Go forth and build it"): P0 one vocabulary and the signed-in-child fix, then the
+rules store and decision function, home (the owner's three examples), each area, the settings pages; flag `ZOE_PERMISSIONS` (registered, unset live).
+P0 merged (#2828); P1 onward not built. Record: [permissions-settings](architecture/permissions-settings.md).
+
+**Displaced from Next on 2026-12-05** (three work-pack items took Next 1 to 3). One line each; the full text is in git history before this change.
+
+- **The one everyday journey task** (the queued brief), then **memory curation and person cards** (owner decisions of 2026-11-30 are already recorded in [IDEAS.md](IDEAS.md)).
+- **Panel comforts, in this order:** wake on presence and dim by schedule; lower the music while she listens; a visible microphone and mute state; a cleaning or toddler lock. Gate: Now 4 (the panel can report and update itself) first. Record: [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
+- **Documentation clean-up,** including the stale and contradictory items the interface review found, and the GitHub description.
+
 **Displaced from Next on 2026-12-01.** One line each; the full text is in git history before this change. State is as of 2026-11-29 and has not been re-verified.
 
 - **Sound human, step 2:** the panel's own truthful "I heard you" sound; instrument first, decision logic #2470 (draft, nothing wired); cannot play until the daemon reads media state and a speaker identity exists before the close.
@@ -190,7 +206,7 @@ not 256 tokens) measured on this box, synthetic bench, p50: memory writes 55.6 t
 misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no item below may raise it.
 
 - **Make failure loud** (#2458 open and ready, #2459 draft, #2457 merged, #2462 draft): undeliverable owner alerts kept and retried, restore drill retried daily, an unconfigured forget ledger is a red check.
-- **Sound human, step 1:** first-clause streaming with a pinned voice style; built on a branch, no PR; gate: text-equivalence test, replay flag off and on, an owner listen.
+- **Sound human, step 1:** first-clause streaming with a pinned voice style; merged (#2807), switched on live 2026-12-07; gate was: text-equivalence test, replay flag off and on, an owner listen.
 - **Know you: the structural memory redesign:** the model proposes a structured claim, code validates it; golden set first; hyphenated-name guard #2461 open; gate: the flip bar below, the replay.
 - **Feeds in: an external calendar, read-only,** by QR on the panel; stage 0 #2440 and shared read path #2447 merged, #2463 draft; built but off; waits on de-privileging and the broker.
 - **Evolve herself: self-heal with a supervisor outside the process:** lab only, #2443, #2451 and #2453 merged, supervisor on a branch; no unattended run until it exists.

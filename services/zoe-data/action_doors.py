@@ -17,7 +17,9 @@ will be determined by settings"):
   * FULL        a signed-in adult member, or the panel while an adult's verified voice session is open on it
                 (``home_opening.full_adult``; the kernel is asked as THAT adult): everything.
   * otherwise   a child (level ``household``), or a guest, the bare shared panel, a voice nobody recognised (level ``guest``):
-                ONLY what ``restricted_may`` allows, and only on a device whose setting opens it to them.
+                ONLY what ``restricted_may`` allows, and only on a device whose setting opens it to them. CLOSING a lock or a
+                cover (lock, close, arm, stop: ``home_opening.CLOSING``) is open to them whatever is set, as it is on main
+                with the door off; unlocking, opening and disarming never are.
 
 WHAT A DEVICE IS AND WHO IT IS FOR is the household's to say, per device (``home_devices``; set by an adult on the panel or
 the phone): ``kind`` (light | fan | plug | heating | media | cover | lock | other) and ``who`` (everyone | household | adults;
@@ -26,8 +28,9 @@ each kind has a default). Both cross to the kernel as CLOSED CODES inside the ve
 
 ``RESTRICTED_MAY`` IS THE ONE TABLE of ``<kind>.<act>`` someone who is not a full adult may ever do, and ``restricted_may`` the
 one rule: the verb's ``<kind>.<act>`` is in the table, the target can be that kind, AND the device is open to the actor
-(``open_to``: ``everyone`` opens it to both levels, ``household`` to a child; a speaker's quiet stops, ``QUIET_FREE``, whoever it
-is for). The kernel decides with its own copy (``labs/zoe-os/zoe_os/home_door.py``); the copy here is the same lines
+(``open_to``: ``everyone`` opens it to both levels, ``household`` to a child; a speaker's quiet stops, ``QUIET_FREE``, and
+closing a lock or a cover, ``CLOSE_FREE``, whoever it is for). The kernel decides with its own copy
+(``labs/zoe-os/zoe_os/home_door.py``); the copy here is the same lines
 (``tests/test_os_shadow_contract.py`` fails if they differ, verb by verb) and is used for one thing only: what someone who is
 not a full adult may still do while the kernel cannot be reached, and then at the STRICTEST level (``guest``: only a device
 for ``everyone``), because production does not keep the roster's roles.
@@ -131,14 +134,20 @@ _ACT_OF = {"turn_on": "on", "media_play": "on", "turn_off": "off", "media_pause"
            "close_valve": "close", "alarm_arm_away": "close", "alarm_arm_home": "close", "alarm_arm_night": "close"}
 _MEDIA_OFF = ("media_pause", "media_stop")                 # "off" for a media player only; for any other kind: ``set``
 SECURE_KINDS = ("lock", "cover")
+#: open whoever the device is for: stopping or turning down a speaker (the same line as the kernel's ``QUIET_FREE``)
+QUIET_FREE = frozenset({"media.off", "media.quieter"})
+#: open whoever the device is for: SECURING the house, closing a lock or a cover (a lock or a cover is always ``adults``, so no
+#: setting can open it). A secure command is ``close`` exactly when its service is in ``home_opening.CLOSING`` (lock, close,
+#: arm, stop a cover; ``_home_command``), so the door ON lets the same callers close as main does with it off (``home_opening``:
+#: "Lock, close and arm stay open to everyone who may control the house"). The same line as the kernel's ``CLOSE_FREE``.
+CLOSE_FREE = frozenset({"lock.close", "cover.close"})
 #: THE ONE TABLE: the ``<kind>.<act>`` someone who is not a full adult (a child, a guest, the bare panel, an unrecognised voice)
 #: may EVER do, when the device's setting opens it to them (``open_to``). The same line as ``labs/zoe-os/zoe_os/home_door.py``
 #: ``RESTRICTED_MAY`` (the kernel's, which decides): every everyday act of a kind that cannot open the house (on, off, set: a
-#: light's brightness, the heating's temperature or mode, a speaker's volume), a speaker turned down, a scene PROVED lights only.
+#: light's brightness, the heating's temperature or mode, a speaker's volume), a speaker turned down, a scene PROVED lights only,
+#: and closing a lock or a cover (``CLOSE_FREE``). Never unlocking, opening or disarming.
 RESTRICTED_MAY = frozenset({*(f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other")
-                              for a in ("on", "off", "set")), "media.quieter", "scene.lights"})
-#: open whoever the device is for: stopping or turning down a speaker (the same line as the kernel's ``QUIET_FREE``)
-QUIET_FREE = frozenset({"media.off", "media.quieter"})
+                              for a in ("on", "off", "set")), "media.quieter", "scene.lights", *CLOSE_FREE})
 #: who a device may be for, widest first (``home_devices``), and the two levels of someone who is not a full adult
 WHOS = ("everyone", "household", "adults")
 HOUSEHOLD, GUEST_LEVEL = "household", "guest"
@@ -150,7 +159,7 @@ def open_to(actor: Optional[str], level: str, kind: str, act: str, who: str) -> 
     """Is a device of this ``kind``, which the household says is for ``who``, open for ``act`` to this actor (someone who is
     not a full adult, at ``level``: ``household`` for a child, ``guest`` for a guest or the bare panel)? THE ONE PLACE that
     answers it (the same as the kernel's ``home_door.open_to``). A per-person grant or denial belongs HERE and nowhere else."""
-    if f"{kind}.{act}" in QUIET_FREE or who == "everyone":
+    if f"{kind}.{act}" in QUIET_FREE or f"{kind}.{act}" in CLOSE_FREE or who == "everyone":
         return True
     return who == HOUSEHOLD and level == HOUSEHOLD
 
@@ -244,7 +253,8 @@ async def _home_command(path: str, body: dict, *, full: Any = None) -> tuple[str
     secure = [i for i in ids if i in known and known[i][0] in SECURE_KINDS]
     if secure:
         target = entity if entity.strip().lower() in secure else secure[0]
-        act = _ACT_OF.get(action, "set") if action not in _MEDIA_OFF else "set"
+        # ``close`` is exactly the adults-only check's closing direction (``home_opening.CLOSING``: lock, close, arm, stop)
+        act = "close" if action in home_opening.CLOSING else (_ACT_OF.get(action, "set") if action not in _MEDIA_OFF else "set")
         return f"{known[target.strip().lower()][0]}.{act}.adults", target
     if home_opening.reaches_unnamed(entity, data) or home_opening.unlisted(entity, action, data):
         return UNSEEN, entity

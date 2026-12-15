@@ -131,12 +131,15 @@ TABLES: tuple[Store, ...] = (
        entity="memory_forget_cascade._run"),
     _t("person_relationships", DERIVED, GAP, "Entity forget closes the edges (valid_to); delete_user does not.",
        entity="memory_forget_cascade._run"),
-    _t("event_attendees", WORDS, GAP, "Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and "
-       "in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items).",
+    _t("event_attendees", WORDS, REACHED, "delete_user removes the attendees of each event of the member it deletes (calendar_forget.forget_user; owner "
+       "rule 2026-12-13: an event shared with the household is kept, attendees included); the entity forget anonymises an attendee row naming the entity.",
        member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
-    _t("events", WORDS, GAP, "delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); "
-       "their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. "
-       "The entity forget scrubs only legacy metadata.attendees.", member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
+    _t("events", WORDS, REACHED, "delete_user removes the member's events that are theirs alone, with their attendees and alarms (calendar_forget.forget_user, "
+       "owner rule 2026-12-13: a calendar-less local event shared with the household is kept). The entity forget (cascade step calendar_events) redacts the name "
+       "in place from every text column of the member's own events (title, location, description, url, conference_url, metadata string "
+       "values), soft-deleted and synced copies included; the appointment stays. Not words: provider ids (external_uid / external_id / "
+       "etag) are kept as-is. Known limit: a provider re-sync of a changed synced event can bring the provider's own text back.",
+       member="calendar_forget.forget_user", entity="calendar_forget.redact_entity"),
     _t("memory_forgotten", METADATA, OUT_OF_SCOPE,
        "The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a "
        "time). It must survive a forget to keep the forget enforced."),
@@ -150,7 +153,10 @@ TABLES: tuple[Store, ...] = (
     _t("background_tasks", WORDS, GAP, "Holds the task text and its result; neither path reaches it."),
     _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
     # --- member-owned product data: the member's own lists, notes, calendar, journal, money ---
-    _t("notes", WORDS, GAP, _OWN + " Holds free text."),
+    _t("notes", WORDS, GAP, _OWN + " Holds free text. A topic forget that NAMES a note (\"forget the note about X\") deletes and "
+       "erases (title, body, tags blanked, category reset; only the exact revision matched; its memory mirror forgotten by entity_id) the member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is "
+       "left; both forgets also blank the member's own notes deleted EARLIER (the soft delete kept their words); a general topic forget deletes no live note but says how many still mention it (forget_topic._notes_still_saying). Another "
+       "member's note is never touched.", entity="forget_topic.execute"),
     _t("journal_entries", WORDS, GAP, _OWN + " Holds free text."),
     _t("lists", WORDS, GAP, _OWN + " List items name people and places."),
     _t("list_items", WORDS, GAP, _OWN + " The items themselves; the household shopping list etc."),
@@ -169,7 +175,7 @@ TABLES: tuple[Store, ...] = (
     _t("member_identities", METADATA, REACHED, member="member_identities.forget_user"),     # the member's own emails / phone numbers
     _t("event_alarms", METADATA, OUT_OF_SCOPE, _NOWORDS),
     _t("ambient_memory", WORDS, GAP, "Ambient captured memory text; neither path reaches it."),
-    _t("notifications", WORDS, REACHED, member="notifications_store.forget_user"),   # every row of the member, any writer; no entity eraser
+    _t("notifications", WORDS, REACHED, member="notifications_store.forget_user", entity="notifications_store.erase_entity"),   # every row of the member, any writer; the entity forget drops rows naming the entity
     _t("music_listening_events", METADATA, OUT_OF_SCOPE, "Listening history: titles/artists, no household words; the music journal has its own controls."),
     # --- proactive / voice delivery plumbing ---
     _t("proactive_deliveries", DERIVED, REACHED, member=_DERIVED_M),   # delivery ledger rows keyed by candidate (cue words)
@@ -292,9 +298,19 @@ OTHER: tuple[Store, ...] = (
           "a monotonic time}, NO words (\"cancel that\" reads the title from the row when it cancels). 2 minutes, pruned on every "
           "access, lost on restart; delete_user and the entity forget drop the member's whole map.",
           member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_JUST_SET_REMINDER",)),
+    Store("calendar_read_memo", "memory", METADATA, REACHED, "fast_tiers._CALENDAR_READS: in process only, member id -> {chat session id -> "
+          "the date range and label of the calendar read just answered + the member's erase generation + a monotonic time}, NO words and "
+          "no event titles (typed chat's \"No, Friday\" re-reads the calendar for the day named). 90 seconds, every expired entry swept on "
+          "every write and read, used for one turn, lost on restart; delete_user and the entity forget drop the member's whole map, and an "
+          "erase during an in-flight read stops the memo being installed.",
+          member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_CALENDAR_READS",)),
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
+    Store("presence_fusion_memory", "memory", METADATA, REACHED, "presence_fusion.py's in-process store (ZOE_PRESENCE_FUSION, default off): per member, "
+          "the newest observation of each presence signal (kind, time, room), the room and the decided events (left/arrived/woke/room change). "
+          "No words, no biometrics, nothing on disk; delete_user erases the member, and a member who turns tracking off is erased the same way.",
+          member="presence_fusion.forget_user", markers=("presence_fusion",)),
     Store("account_secrets", "vault", CONFIG, REACHED, "Connected-account credentials (account_secrets.py seam). No backend is configured yet, so "
           "nothing is stored; whatever backend the owner picks erases the member's secrets through connected_accounts.forget_user.",
           member="connected_accounts.forget_user", markers=("account_secrets",)),
