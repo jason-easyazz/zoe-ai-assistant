@@ -549,7 +549,71 @@
     return CLOSE_WORDS.indexOf(s) >= 0;
   }
 
+  // ---- render: the JUST-ADDED EVENT CARD (server flag ZOE_PANEL_EVENT_CARD) ---------------------------------
+  // The event Zoe has just SAVED, as the calendar holds it (fetched by id). f = {title, date, time, duration (minutes),
+  // category, location}; o = {guessed: [field...], editor: null|'when'|'cat', dtHtml, status: 'added'|'removed', line,
+  // flash: [field...], secsLeft, now, locale}. While it is open the requester changes it by voice or here: day/time open the
+  // panel's steppers inline, category and length are chips; title and place are said. A field Zoe guessed says "Check this".
+  var LENGTHS = [30, 60, 90, 120, 180];
+  var ADDED_HINT = 'Say what to change, or “undo”';
+  function draftEvent(d) {
+    d = d || {};
+    return { title: str(d.title), start_date: str(d.date), start_time: str(d.time), duration: Number(d.duration) || 0,
+      category: str(d.category) || 'general', location: str(d.location) };
+  }
+  function crow(key, label, valueHtml, acts, mark, flash) {
+    return '<div class="evrow evcrow' + (flash ? ' chg' : '') + '" data-row="' + key + '"><div class="evl">' + label +
+      (mark ? ' <span class="evbadge warn evchk">Check this</span>' : '') + '</div>' +
+      '<div class="evcline"><div class="evv">' + valueHtml + '</div><div class="evcacts">' + (acts || '') + '</div></div></div>';
+  }
+  function btn(x, label, extra) {
+    return '<button type="button" class="evbtn evsm" data-x="' + x + '"' + (extra || '') + '>' + label + '</button>';
+  }
+  function renderLengthChips(sel) {
+    return '<div class="evlens" role="radiogroup" aria-label="How long">' + LENGTHS.map(function (n) {
+      var on = n === Number(sel);
+      return '<button type="button" class="evlen' + (on ? ' on' : '') + '" role="radio" aria-checked="' + (on ? 'true' : 'false') +
+        '" data-min="' + n + '">' + esc(durText(n)) + '</button>';
+    }).join('') + '</div>';
+  }
+  function renderAddedCard(f, o) {
+    o = o || {};
+    var ev = draftEvent(f), n = normalize(ev, o), g = {}, fl = {};
+    (o.guessed || []).forEach(function (k) { g[k] = 1; });
+    (o.flash || []).forEach(function (k) { fl[k] = 1; });
+    var gone = o.status === 'removed', dis = gone ? ' disabled' : '';
+    var title = str(f && f.title);
+    var head = '<div class="evh"><div class="evbadges"><span class="evcat" style="--cc:' + n.color + '"><i></i>' +
+      esc(titleCase(n.category)) + '</span><span class="evbadge evnew">' + (gone ? 'Removed' : 'Added') + '</span></div>' +
+      '<div class="evtrow' + (fl.title ? ' chg' : '') + '" data-row="title"><h2 class="evt' + (title ? '' : ' none') + '">' +
+      esc(title || 'Untitled') + (g.title ? ' <span class="evbadge warn evchk">Check this</span>' : '') + '</h2></div></div>';
+    var timeVal = n.timeLine ? esc(n.timeLine) + (n.durLine ? '<span class="evdur">' + esc(n.durLine) + '</span>' : '') : '<span class="evnone">No time</span>';
+    var rows = crow('date', 'Day', esc(n.dateLine || 'No day'), btn('when', 'Change', dis), g.date, fl.date) +
+      crow('time', 'Time', timeVal, btn('when', 'Change', dis), g.time, fl.time || fl.duration) +
+      crow('category', 'Category', esc(titleCase(n.category)), btn('cat', 'Change', dis), g.category, fl.category) +
+      crow('location', 'Where', n.location ? esc(n.location) : '<span class="evnone">Not said</span>', '', false, fl.location);
+    var editor = '';
+    if (!gone && o.editor === 'when') {
+      editor = '<div class="evrow wide evced" data-ed="when"><div class="evl">Day and time</div>' + (o.dtHtml || '') +
+        '<div class="evl evl2">How long</div>' + renderLengthChips(ev.duration) +
+        '<div class="evcacts end">' + btn('done', 'Done') + '</div></div>';
+    } else if (!gone && o.editor === 'cat') {
+      editor = '<div class="evrow wide evced" data-ed="cat"><div class="evl">Category</div>' + renderCategoryChips(n.category) +
+        '<div class="evcacts end">' + btn('done', 'Done') + '</div></div>';
+    }
+    var stat = gone ? 'Removed from your calendar' : (o.line || ('Added to your calendar' +
+      (o.secsLeft != null ? ' · ' + Math.max(0, Math.ceil(o.secsLeft)) + ' s' : '')));
+    return '<div class="estmc evd evcard' + (gone ? ' removed' : '') + (o.editor ? ' editing' : '') +
+      '" role="dialog" aria-modal="true" aria-label="Added event: ' + esc(title || 'untitled') + '" style="--c:' + n.color + '">' + head +
+      '<div class="evbody">' + (editor ? editor + rows : rows) + '</div>' +
+      '<div class="evstick"><div class="evfoot"><div class="evcstat st-' + (gone ? 'removed' : 'saved') + '" role="status" aria-live="polite">' +
+      esc(stat) + '</div><div class="evacts"><button type="button" class="evbtn" data-x="remove"' + dis + '>Remove</button>' +
+      '<span class="evsp"></span><button type="button" class="evbtn pri" data-x="close"' + dis + '>Done</button></div></div>' +
+      '<div class="evhint">' + ADDED_HINT + '</div></div></div>';
+  }
+
   return {
+    LENGTHS: LENGTHS, renderAddedCard: renderAddedCard, renderLengthChips: renderLengthChips, draftEvent: draftEvent,
     CATEGORIES: CATEGORIES, CAT_HEX: CAT_HEX, DARK_INK: DARK_INK, LIGHT_INK: LIGHT_INK,
     esc: esc, catColor: catColor, chipColors: chipColors, contrast: contrast, mix: mix,
     normalize: normalize, renderDetail: renderDetail, renderEdit: renderEdit,
