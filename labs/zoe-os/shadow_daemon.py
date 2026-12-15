@@ -127,8 +127,9 @@ IDENTITIES = frozenset({"kernel", "unverified-peer", "voice", "panel", "brain", 
 
 
 def recorded_people(db: Path, identities=IDENTITIES) -> set:
-    """Every MEMBER id the kernel still holds a live record for: what a whole-person forget seeds from (its ``people`` links, and
-    ``nested_people`` where the kernel has that table: an id named inside another record). Not a FORGET notice (bookkeeping about a
+    """Every MEMBER id the kernel still holds a live record for: what a whole-person forget seeds from (its ``people`` links,
+    ``nested_people`` where the kernel has that table: an id named inside another record, and the asker or owner of a stored
+    confirmation, which the forget erases). Not a FORGET notice (bookkeeping about a
     forget, not a record of the person: a forgotten member must leave), and never an identity (``identities``). Any error but "no
     database / no table yet" RAISES: the daemon refuses to start rather than lose who it can still forget."""
     if not db.exists():
@@ -144,6 +145,9 @@ def recorded_people(db: Path, identities=IDENTITIES) -> set:
                 found |= {r[0] for r in con.execute(
                     f"SELECT DISTINCT p.person FROM {table} p JOIN events e ON e.seq = p.seq"
                     " WHERE e.tombstoned = 0 AND e.kind != 'forget'")}
+        if "confirmations" in tables:    # a question asked (or owned) is a record too: a whole-person forget erases these rows
+            found |= {r[0] for r in con.execute(
+                "SELECT person FROM confirmations UNION SELECT owner FROM confirmations WHERE owner IS NOT NULL")}
         return found - set(identities)
     finally:
         con.close()
