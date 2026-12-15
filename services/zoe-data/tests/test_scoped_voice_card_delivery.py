@@ -127,5 +127,46 @@ def test_the_write_call_sites_ask_for_the_queue_and_the_read_outs_do_not():
     src = inspect.getsource(v)
     assert 'summary=reply_text, turn_key=_turn_key, durable=True)' in src                 # quick reminder create / cancel
     assert 'durable=confirmed_intent.name == "calendar_create")' in src                   # confirmed calendar create
-    # every other caller is a read-out (or a mixed lane) and leaves the queue off
+    # the dispatched-tier lane asks for it on a write only (pinned end to end below); every other caller is a read-out
+    assert src.count("durable=_ui_write)") == 2
     assert src.count("durable=True)") + src.count('durable=confirmed_intent.name') == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain,kind,write,read", [
+    ("calendar", "calendar", "calendar_create", "calendar_show"),
+    ("reminders", "reminder", "reminder_create", "reminder_list"),
+    ("reminders", "reminder", "reminder_cancel", "reminder_list"),
+])
+async def test_a_dispatched_write_queues_its_card_and_a_dispatched_read_does_not(monkeypatch, domain, kind, write, read):
+    """The tier lane (``_answer_from_tier``) also WRITES: its confirmation card must wait in the queue for a panel with no push
+    subscriber, like the quick create / cancel sites. CONTROL: the same lane answering a READ of that domain leaves it off."""
+    import expert_dispatch
+    import fast_tiers
+    import notification_tail
+    import transcript_check
+
+    run, _rec = _wire(monkeypatch, panel_user="casey")
+    calls = []
+
+    async def ui(*_a, **kw):
+        calls.append(kw.get("durable", False))
+
+    monkeypatch.setattr(v, "_broadcast_calendar_ui", ui)
+    monkeypatch.setattr(v, "_broadcast_reminder_ui", ui)
+
+    async def same(reply, *_a, **_k):
+        return reply
+
+    monkeypatch.setattr(transcript_check, "append_to_reply", same)
+    monkeypatch.setattr(notification_tail, "append_to_reply", same)
+    for intent, durable in ((write, True), (read, False)):
+        async def resolve(*_a, phase=None, **_k):
+            if phase != "conversation":
+                return None
+            return expert_dispatch.DispatchResult(domain=domain, reply="Done.", intent=intent, ui={"kind": kind}, tier="tier1.5")
+
+        monkeypatch.setattr(fast_tiers, "resolve", resolve)
+        calls.clear()
+        resp = await run({}, text="invented test words")
+        assert resp["reply"] == "Done." and calls == [durable], (intent, calls)

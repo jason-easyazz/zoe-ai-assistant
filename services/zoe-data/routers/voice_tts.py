@@ -4765,13 +4765,16 @@ async def voice_command(
             reply_text = await _notification_tail.append_to_reply(reply_text, text, effective_user, session_id,
                                                                   replay=_suppress_ui_broadcast(panel_id))
         _ui = (_xresult.ui or {}).get("kind")
+        # a WRITE (an event / reminder just made, cancelled or changed) keeps its card in the panel's queue, as the quick
+        # create / cancel sites do; a read-out stays panel-direct only
+        _ui_write = str(getattr(_xresult, "intent", "") or "").rsplit("_", 1)[-1] in ("create", "cancel", "update", "delete")
         try:
             if _ui == "weather":
                 await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key)
             elif _ui == "calendar":
-                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write)
             elif _ui == "reminder":
-                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key)
+                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write)
         except Exception:
             pass
         _xaudio_b64: Optional[str] = None
