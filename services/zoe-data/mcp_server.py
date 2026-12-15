@@ -2459,14 +2459,24 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         cursor = await db.execute("SELECT id FROM reminders WHERE id=? AND user_id=? AND deleted=0", (rid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Reminder {rid} not found"}
-        from reminder_service import tool_update_reminder_record      # the one writer of the reminders table
+        # The ONE edit (the screen's, reminder_service.update_reminder_record): the old job is cancelled, the schedule generation
+        # bumped (an old job already claimed voids itself) and the new time rescheduled. Own rows only, as this tool always was.
+        from fastapi import HTTPException
+        from reminder_service import TOOL_EDIT_FIELDS, update_reminder_record
 
+        fields = {k: args[k] for k in TOOL_EDIT_FIELDS if k in args}
+        if not fields:
+            return {"error": "No fields to update"}
         try:
-            if not await tool_update_reminder_record(db, user_id=user_id, reminder_id=rid, fields=args, stamps_at=stamps_at):
-                return {"error": "No fields to update"}
+            await update_reminder_record(db, actor, rid, fields, own_only=True, stamps_at=stamps_at)
         except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_REMINDERS=kernel): nothing was changed
             return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
-        await _notify_ui("reminders", "reminder_updated", {"id": rid})
+        except HTTPException as exc:            # not found, a past time, an unreadable time, a role without edit: nothing was changed
+            if exc.status_code == 404:
+                return {"error": f"Reminder {rid} not found"}
+            return {"error": str(exc.detail), "status": "failed" if exc.status_code >= 500 else "refused"}
+        if _STDIO_WORKER:      # the store's broadcast reaches panels only in the zoe-data process (as for reminder_snooze)
+            await _notify_ui("reminders", "reminder_updated", {"id": rid})
         return {"id": rid, "status": "updated"}
 
     elif name == "reminder_delete":

@@ -1648,6 +1648,32 @@ async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: st
         await db.commit()
 
 
+# "What did we settle on?" from a signed-in member (ZOE_REMINDER_CORRECTION, reminder_correction.settled_reply): answered from
+# THEIR reminder store, never from a transcript. The shape is matched first, so any other message reads no flag.
+_SETTLED_ON_RE = re.compile(
+    r"^(?:(?:so|ok|okay|hey|zoe|um|and)[\s,]+)*(?:what\s+(?:did|have)\s+we\s+(?:settled?|decided?|agreed?)(?:\s+on)?"
+    r"|what\s+time\s+did\s+we\s+(?:say|settle\s+on|decide(?:\s+on)?|agree(?:\s+on)?))(?:\s+again)?[\s?.!]*$", re.I)
+
+
+async def _settled_on(message: str, user: dict):
+    """The fast-tier result for "what did we settle on?" (an object with ``reply``), or None: any other message, the flag off,
+    a guest or panel account, nothing recent, or the store failing. Never raises."""
+    if not _SETTLED_ON_RE.match(str(message or "").strip()):
+        return None
+    try:
+        from typed_env import flag
+        if not flag("ZOE_REMINDER_CORRECTION"):
+            return None
+        import reminder_correction
+        from types import SimpleNamespace
+
+        reply = await reminder_correction.settled_reply(user)
+        return SimpleNamespace(reply=reply, tier="settled", ui=None) if reply else None
+    except Exception as exc:  # noqa: BLE001 - main's turn instead
+        logger.warning("settled_on failed: %s", type(exc).__name__)
+        return None
+
+
 def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
     """Name this chat turn for a retry-stable reminder request id (reminder_turn_id); no client_msg_id = no id (main's create)."""
     try:
@@ -1837,7 +1863,7 @@ async def chat_stream_generator(
             # only confident matches short-circuit; otherwise None → hybrid unchanged.
             try:
                 import fast_tiers as _fast_path
-                _fp_res = await _fast_path.resolve(
+                _fp_res = await _settled_on(message_for_processing, user) or await _fast_path.resolve(
                     message_for_processing, user_id, session_id,
                     channel=channel,
                 )
@@ -2721,7 +2747,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 _fp_res = None
                 try:
                     import fast_tiers as _fast_path
-                    _fp_res = await _fast_path.resolve(
+                    _fp_res = await _settled_on(message_for_processing, user) or await _fast_path.resolve(
                         message_for_processing, user_id, session_id,
                         channel=req_channel,
                     )

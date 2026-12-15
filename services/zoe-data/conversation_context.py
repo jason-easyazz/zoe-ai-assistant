@@ -111,6 +111,10 @@ class ConversationContext:
             if _SHOW_RE.search(t):
                 return "calendar_list_events", {}
 
+        # "cancel that" after a spoken correction ("No, four"; only ever with ZOE_REMINDER_CORRECTION on): the same reminder
+        if self.last_intent == "reminder_correct" and _CANCEL_THAT_RE.match(t):
+            return "reminder_cancel", {"title": "", "after": "reminder_create"}
+
         # ── Reminder follow-ups ────────────────────────────────────────────────
         # "actually remind me at 9am" / "cancel that reminder" after reminder_create
         if self.last_intent in ("reminder_create", "timer_set"):
