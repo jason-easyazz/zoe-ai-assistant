@@ -5,6 +5,7 @@
 (function () {
     const ACTION_TYPES = new Set([
         'navigate',
+        'panel_item_card',
         'open_panel',
         'focus',
         'fill',
@@ -539,6 +540,9 @@
             const old = state.pushWs;
             state.pushWs = null;
             try { old.onopen = null; old.onmessage = null; old.onclose = null; old.close(); } catch (_) { /* already closed */ }
+            // A replaced socket is a drop for the voice grant (js/touch-voice-grant.js). Its own event: touch-alarms.js keeps
+            // reacting only to a real close, exactly as before.
+            try { window.dispatchEvent(new CustomEvent('zoe:push-dropped')); } catch (_) { /* ignore */ }
         }
         state.pushAttempts = 0;
         connectPushWebSocket();
@@ -653,6 +657,7 @@
         if (state.pushRetry) { clearTimeout(state.pushRetry); state.pushRetry = null; }
         if (state.pushPing) { clearInterval(state.pushPing); state.pushPing = null; }
         if (state.pushWs) { try { state.pushWs.onclose = null; state.pushWs.close(); } catch (_) { /* already closed */ } state.pushWs = null; }
+        try { window.dispatchEvent(new CustomEvent('zoe:push-dropped')); } catch (_) { /* ignore */ }   // stopped = no push: end the voice grant
         try { if (window.zoePushWs && typeof window.zoePushWs.disconnect === 'function') window.zoePushWs.disconnect(); } catch (_) { /* non-fatal */ }
         console.warn(`[executor] panel services stopped: ${reason}`);
     }
@@ -1271,13 +1276,28 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                     // cards. These carry ONE member's data, so unlike voice:* an absent panel_id is NOT "any panel":
                     // the frame must name this panel. Relayed as window events for js/touch-voice-session.js; a page
                     // without that script ignores them, exactly as before (unknown types always fell through).
-                    if (msg.type === 'voice_session' || msg.type === 'voice_card') {
+                    // voice_screen ("show me my contacts", ZOE_VOICE_SESSION_SCREENS) switches THIS page's screen in place; same rule.
+                    if (msg.type === 'voice_session' || msg.type === 'voice_card' || msg.type === 'voice_screen') {
                         const _vsd = msg.data || {};
                         const _vsPanel = String(_vsd.panel_id || '').trim();
-                        if (_vsPanel && panelMatches(_vsPanel)) {
+                        // ZOE_VOICE_SESSION_SCREENS tags each voice_session frame with its session's id (`session`): a `closed` for a
+                        // session this page is not showing (an older one, arriving late) is dropped, so it can never take down the newer
+                        // session. Untagged frames (flag off) pass exactly as before.
+                        let _vsStale = false;
+                        if (msg.type === 'voice_session' && _vsd.session != null && _vsPanel && panelMatches(_vsPanel)) {
+                            const _sess = String(_vsd.session);
+                            if (_vsd.state === 'closed') {
+                                if (state.voiceSessionId != null && state.voiceSessionId !== _sess) _vsStale = true;
+                                else state.voiceSessionId = null;
+                            } else if (_vsd.state === 'open' || _vsd.state === 'renewed') {
+                                state.voiceSessionId = _sess;
+                            }
+                        }
+                        if (!_vsStale && _vsPanel && panelMatches(_vsPanel)) {
                             try {
                                 window.dispatchEvent(new CustomEvent(
-                                    msg.type === 'voice_session' ? 'zoe:voice-session' : 'zoe:voice-card',
+                                    msg.type === 'voice_session' ? 'zoe:voice-session'
+                                        : (msg.type === 'voice_card' ? 'zoe:voice-card' : 'zoe:voice-screen'),
                                     { detail: _vsd }
                                 ));
                             } catch (_vsErr) { /* ignore */ }
@@ -1343,6 +1363,11 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                         if (!(addressedToThisPanel(msg) || panelMatches(_uiActionPanel))) {
                             // Event belongs to a different panel — ignore entirely.
                         } else if (action && action.action_type) {
+                            // A pushed navigate carries the server's row id as `action_id` only. Without this it got a
+                            // local push_ id and was never acked, so the server could not tell a page that ran its voice
+                            // navigates from one that had stopped (2026-11-26). Navigates only: every other pushed
+                            // action keeps its push_ id (a row still queued is run and acked by the poll, as before).
+                            if (!action.id && action.action_id && (action.action_type === 'panel_navigate' || action.action_type === 'panel_navigate_fullscreen')) action.id = String(action.action_id);
                             if (!action.id) action.id = 'push_' + Date.now();
                             executeAction(action).then(r => { if (action.id && !action.id.startsWith('push_')) ackAction(action.id, r); }).catch(() => {});
                         }
@@ -1356,6 +1381,8 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                 state.pushLastRxAt = Date.now();
                 try { ws.send('ping'); } catch (e) { /* ignore */ }
                 startPushPing(ws);
+                // a push may have been missed while the socket was down: a drawn just-added card re-checks itself by id
+                if (window.__zoeItemCard) { try { window.__zoeItemCard.recheck(); } catch (e) { /* ignore */ } }
             };
             ws.onclose = () => {
                 if (state.pushWs !== ws) return;   // a newer socket already replaced this one
@@ -1630,6 +1657,16 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
             if (actionType === 'panel_show_research_report') {
                 showResearchReportOverlay(payload.package || {});
                 return { status: 'success' };
+            }
+
+            // The just-added item card (server flag per item type): content-free open / changed / removed / close for the
+            // estate's card, which fetches the item by id. A host without the card ignores it.
+            if (actionType === 'panel_item_card') {
+                if (!panelMatches(payload.panel_id)) {
+                    return { status: 'skipped', error_code: 'wrong_panel' };
+                }
+                return window.__zoeItemCard && window.__zoeItemCard.push(payload)
+                    ? { status: 'success' } : { status: 'skipped', error_code: 'no_card' };
             }
 
             // ── Full-screen interactive action form ────────────────────────

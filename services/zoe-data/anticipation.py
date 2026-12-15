@@ -20,6 +20,17 @@ STORE. Rows of ``pending_suggestions`` with ``session_id = action_type = 'antici
 readers never select them). ``description`` = the event title (what a forget matches), ``list_type`` = offer kind, ``when_hint`` =
 expiry (UTC ISO), ``amount_hint`` = the dedupe key, ``pre_filled_slots`` = the facts. ``resolved``: see ``OPEN`` .. ``CLAIMED``.
 
+THE ENGINE (docs/knowledge/anticipation.md). The same night pass also runs the rule pack (``anticipation_rules.offers`` over
+``anticipation_facts.load``: the member's next 36 hours) and stores its offers in the SAME rows (``list_type`` = the rule id,
+``pre_filled_slots`` holds ``engine``, the sentence template, the tool and its exact arguments). They surface, are answered, expire
+and are forgotten through the same code below; an engine offer is re-checked by running the pack again (its key must still be
+made). Phase 1's own wake / leave / packing offers win over the pack's for the same event.
+
+LEARNING (``anticipation_learning``). Every answered row keeps its rule, outcome and time, and those rows ARE the learning
+state: per member and per rule they shift the priority, lengthen the lead, or silence a rule after three noes in a row
+(``_tuner``). A member can switch a rule off (``set_rule``: one control row, ``list_type = 'rule_off'``, ``resolved = 7``) and ask
+why (``explain``: the exact counts). A forget that deletes an offer deletes its vote.
+
 PRIVACY. Only the event's owner, only a real member account, only a chat session (voice surfacing is phase 1b). A member who is not
 positively an adult gets no alarm offers. Logs carry counts and kinds only - never a title, a place or a line. ``off`` = every entry
 point returns before any I/O.
@@ -57,7 +68,8 @@ PACKING_BASICS = ("Phone charger", "Toiletries", "Medications", "Clothes")
 PACKING_TRAVEL_DOCS = ("ID or passport",)
 
 # resolved states (pending_suggestions.resolved; every other reader only ever selects resolved = 0)
-OPEN, DONE, DECLINED, IGNORED, WITHDRAWN, UNAVAILABLE, CLAIMED = 0, 1, 2, 3, 4, 5, 6
+OPEN, DONE, DECLINED, IGNORED, WITHDRAWN, UNAVAILABLE, CLAIMED, RULE_OFF = 0, 1, 2, 3, 4, 5, 6, 7
+RULE_OFF_KIND = "rule_off"          # list_type of the control row that switches one rule off for one member (amount_hint = rule_off:<id>)
 
 _TS = "%Y-%m-%dT%H:%M:%SZ"
 _TITLE_MAX = 200
@@ -420,11 +432,15 @@ async def generate_for_user(user_id: str, *, now: Optional[datetime] = None, db:
         return None
     now = now or datetime.now(timezone.utc)
     counts = {"events": 0, "wake": 0, "leave": 0, "packing": 0, "stored": 0, "withdrawn": 0}
+    rules: dict = {}
     try:
         async with _conn(db) as conn:
             events = await _events(conn, uid, now)
             offers = candidates(events, now=now, usual_wake=usual_wake_from(await _usual_alarms(conn, uid)),
                                 adult=await _is_adult(uid, db=conn))
+            learned = await _rows(conn, uid)
+            off, tune = _disabled(learned), _tuner(learned, now)
+            offers = [o for o in offers if o.kind not in off and not tune(o.kind).quiet]
             counts["events"] = len(events)
             for o in offers:
                 counts[o.kind] += 1
@@ -432,7 +448,7 @@ async def generate_for_user(user_id: str, *, now: Optional[datetime] = None, db:
             if m == "on":
                 existing = await _rows(conn, uid)
                 for r in existing:
-                    if r["resolved"] != OPEN:
+                    if r["resolved"] != OPEN or r["slots"].get("engine"):
                         continue
                     if await _offered(conn, uid, r["slots"]) is None or (r["expires"] is not None and r["expires"] <= now):
                         await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**r["slots"], "outcome": "withdrawn"}, only_from=OPEN)
@@ -465,12 +481,168 @@ async def generate_for_user(user_id: str, *, now: Optional[datetime] = None, db:
                 # offers from a calendar read before the member's erase (a night pass): checked right before and right after the inserts
                 if await erase_watermark.guarded_write(uid, "anticipation", write, undo) is None:
                     return {**counts, "status": "erased_since_cycle"}
+            await _engine_night(conn, uid, now, m, offers, counts, rules)
     except Exception as exc:  # noqa: BLE001 - the night pass must never break the digest
         logger.warning("ANTICIPATION mode=%s user=%s failed: %s", m, uid, type(exc).__name__)
         return {"status": "error", "mode": m}
-    logger.info("ANTICIPATION mode=%s user=%s events=%d wake=%d leave=%d packing=%d stored=%d withdrawn=%d", m, uid, counts["events"],
-                counts["wake"], counts["leave"], counts["packing"], counts["stored"], counts["withdrawn"])
-    return {"status": "ok", "mode": m, **counts}
+    logger.info("ANTICIPATION mode=%s user=%s events=%d wake=%d leave=%d packing=%d stored=%d withdrawn=%d rules=%s", m, uid,
+                counts["events"], counts["wake"], counts["leave"], counts["packing"], counts["stored"], counts["withdrawn"],
+                ",".join(f"{k}:{v}" for k, v in sorted(rules.items())) or "-")
+    return {"status": "ok", "mode": m, **counts, "rules": rules}
+
+
+# -- the engine: the rule pack's offers in the same rows -----------------------------------------------------------------------------
+def _history(rows: list) -> list:
+    """The member's answered offers as learning votes (``anticipation_learning.Outcome``). The rows ARE the counts."""
+    import anticipation_learning
+
+    out = []
+    for r in rows:
+        at = _parse_iso(r["slots"].get("answered_at"))
+        if at is not None and r["slots"].get("outcome") in anticipation_learning.OUTCOMES:
+            out.append(anticipation_learning.Outcome(r["kind"], r["slots"]["outcome"], at.astimezone(_tz())))
+    return out
+
+
+def _disabled(rows: list) -> frozenset:
+    return frozenset(r["key"].partition(":")[2] for r in rows if r["kind"] == RULE_OFF_KIND and r["resolved"] == RULE_OFF)
+
+
+def _tuner(rows: list, now: datetime):
+    import anticipation_learning
+
+    return anticipation_learning.tuner(_history(rows), now.astimezone(_tz()))
+
+
+async def _engine_offers(conn: Any, uid: str, now: datetime, rows: Optional[list] = None) -> list:
+    """What the rule pack offers this member now (``anticipation_rules.Offer``, best first), with their switched-off rules left out
+    and their learned tuning applied. Raises on a store error."""
+    import anticipation_facts
+    import anticipation_rules
+
+    rows = rows if rows is not None else await _rows(conn, uid)
+    return anticipation_rules.offers(await anticipation_facts.load(conn, uid, now), uid, disabled=_disabled(rows),
+                                     tune=_tuner(rows, now))
+
+
+def _source_event(sources: Any) -> str:
+    first = str((list(sources or [""]) or [""])[0])
+    return first.partition(":")[2].partition("@")[0] if first.startswith("event:") else ""
+
+
+def _same_payload(o: Any, s: dict) -> bool:
+    """The stored offer still says and does what the pack makes now (a changed alarm time keeps the key, not the sentence or args)."""
+    def norm(x: Any) -> str:
+        return json.dumps(x, sort_keys=True, default=str)
+    return (norm(o.args) == norm(s.get("args") or {}) and o.tool == s.get("tool") and o.template == s.get("template")
+            and o.day == s.get("day"))
+
+
+async def _engine_night(conn: Any, uid: str, now: datetime, m: str, phase1: list, counts: dict, rules: dict) -> None:
+    """The rule pack's half of the night pass, after phase 1 has committed: count per rule (``shadow``: that is all); ``on`` =
+    store what is new and withdraw the open engine offers the pack no longer makes. Its failure never undoes phase 1."""
+    try:
+        made = await _engine_offers(conn, uid, now)
+        taken = {(o.kind, o.event_id) for o in phase1}                # phase 1 already offers this kind for this event
+        fresh = [o for o in made if (o.rule, _source_event(o.sources)) not in taken]
+        for o in fresh:
+            rules[o.rule] = rules.get(o.rule, 0) + 1
+        if m != "on":
+            return
+        existing = await _rows(conn, uid)
+        live = {o.key: o for o in made}
+        stale = set()
+        for r in existing:
+            if r["resolved"] == OPEN and r["slots"].get("engine") and (
+                    r["key"] not in live or (r["expires"] and r["expires"] <= now) or not _same_payload(live[r["key"]], r["slots"])):
+                await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**r["slots"], "outcome": "withdrawn"}, only_from=OPEN)
+                counts["withdrawn"] += 1
+                if r["key"] in live:
+                    stale.add(r["key"])           # same key, changed payload: the fresh offer replaces it
+        keys = {r["key"] for r in existing} - stale
+        own_titles = {str(r[0]): str(r[1] or "") for r in await _all(conn, "SELECT id, title FROM events WHERE user_id = ?", (uid,))}
+        async def write() -> list:
+            ids = []
+            for o in fresh:
+                if o.key in keys:
+                    continue
+                slots = {"engine": 1, "rule": o.rule, "template": o.template, "day": o.day, "start_date": o.day, "tool": o.tool,
+                         "args": o.args, "priority": o.priority, "sources": list(o.sources), "surface_from": _iso(o.surface_from),
+                         "surfaced_n": 0}
+                title = own_titles.get(_source_event(o.sources), "") or o.rule        # what a forget matches (the args are in the slots)
+                ids.append(str(uuid.uuid4()))
+                await conn.execute(
+                    "INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, list_type, when_hint,"
+                    " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
+                    (ids[-1], uid, SESSION, ACTION, title[:_TITLE_MAX], o.rule, _iso(o.expires), o.key, o.text(now.astimezone(_tz())),
+                     json.dumps(slots, sort_keys=True), _iso(now), MAX_SURFACED))
+                keys.add(o.key)
+                counts["stored"] += 1
+            await conn.commit()
+            return ids
+
+        async def undo(ids: list) -> None:
+            for oid in ids:
+                await conn.execute("DELETE FROM pending_suggestions WHERE id = ?", (oid,))
+            await conn.commit()
+            counts["stored"] = 0
+        import erase_watermark
+        await erase_watermark.guarded_write(uid, "anticipation", write, undo)
+    except Exception as exc:  # noqa: BLE001 - the pack is optional; phase 1's offers are already stored
+        rules["error"] = 1
+        logger.warning("ANTICIPATION_ENGINE mode=%s user=%s failed: %s", m, uid, type(exc).__name__)
+
+
+async def _still_holds(conn: Any, uid: str, r: dict, now: datetime, cache: Optional[dict] = None) -> bool:
+    """Is the reason for this offer still true? Phase 1: its occurrence is still as offered (``_offered``). Engine: the pack still makes this key."""
+    s = r["slots"]
+    if not s.get("engine"):
+        return await _offered(conn, uid, s) is not None
+    cache = cache if cache is not None else {}
+    if "offers" not in cache:
+        try:
+            cache["offers"] = {o.key: o for o in await _engine_offers(conn, uid, now)}
+        except Exception as exc:  # noqa: BLE001 - cannot re-check = do not say it
+            logger.warning("ANTICIPATION_ENGINE recheck user=%s failed: %s", uid, type(exc).__name__)
+            cache["offers"] = {}
+    now_offer = cache["offers"].get(r["key"])
+    return now_offer is not None and _same_payload(now_offer, s)
+
+
+def _priority(r: dict, tune: Any = None) -> int:
+    """The rule's base priority plus what this member's answers have taught (never the priority frozen into the row)."""
+    import anticipation_rules
+
+    rule = anticipation_rules.BY_ID.get(r["kind"])
+    return (rule.priority if rule else 0) + (tune(r["kind"]).priority if tune else 0)
+
+
+def _question(r: dict, now: datetime) -> str:
+    s = r["slots"]
+    if s.get("engine"):
+        import anticipation_rules
+
+        return anticipation_rules.render(str(s.get("template") or ""), str(s.get("day") or ""), now.astimezone(_tz()))
+    return phrase(r["kind"], s, now)
+
+
+def _quiet_hours(now: datetime) -> bool:
+    """The household quiet window (``comm_prefs``): no offer is made in it, even on a turn the member starts."""
+    try:
+        import comm_prefs
+
+        local = now.astimezone(_tz())
+        return comm_prefs.in_quiet_hours({}, local.hour * 60 + local.minute)
+    except Exception:  # noqa: BLE001 - not knowing is quiet
+        return True
+
+
+async def _other_offer_open(conn: Any, uid: str, session_id: str) -> bool:
+    """Never stacked: another kind of offer (a save card, a contact offer) is already waiting on this conversation."""
+    rows = await _all(conn, "SELECT COUNT(*) FROM pending_suggestions WHERE user_id = ? AND session_id = ? AND resolved = 0"
+                            " AND action_type <> ?", (uid, str(session_id), ACTION))
+    return bool(rows and int(rows[0][0] or 0))
 
 
 # -- day: surface -----------------------------------------------------------------------------------------------------------------
@@ -498,9 +670,14 @@ async def pick_for_turn(user_id: str, session_id: str, *, now: Optional[datetime
         return None
     now = now or datetime.now(timezone.utc)
     day = _local_day(now)
+    if _quiet_hours(now):
+        return None
     try:
         async with _conn(db) as conn:
+            if await _other_offer_open(conn, uid, session_id):
+                return None
             rows = await _rows(conn, uid)
+            recheck: dict = {}
             for r in rows:
                 answered = _parse_iso(r["slots"].get("answered_at"))
                 if r["resolved"] == DECLINED and answered is not None and now - answered < COOLDOWN:
@@ -508,8 +685,9 @@ async def pick_for_turn(user_id: str, session_id: str, *, now: Optional[datetime
                     return None
             if sum(1 for r in rows if r["slots"].get("last_day") == day) >= PER_DAY:
                 return None
-            open_rows = sorted((r for r in rows if r["resolved"] == OPEN),
-                               key=lambda r: (r["expires"] or now, KINDS.index(r["kind"]) if r["kind"] in KINDS else 9))
+            off, tune = _disabled(rows), _tuner(rows, now)       # a rule switched off or gone quiet since the offer was made
+            open_rows = sorted((r for r in rows if r["resolved"] == OPEN and r["kind"] not in off and not tune(r["kind"]).quiet),
+                               key=lambda r: (-_priority(r, tune), r["expires"] or now, r["key"]))
             for r in open_rows:
                 s = r["slots"]
                 start = _parse_iso(s.get("surface_from"))
@@ -526,10 +704,10 @@ async def pick_for_turn(user_id: str, session_id: str, *, now: Optional[datetime
                     await _edge(conn, uid, r["id"], r["kind"], "ignored", now, day=s.get("last_day"))
                     _log_outcome(uid, r["kind"], "ignored")
                     continue
-                if await _offered(conn, uid, s) is None:
+                if not await _still_holds(conn, uid, r, now, recheck):
                     await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**s, "outcome": "withdrawn"}, only_from=OPEN)
                     continue
-                question = phrase(r["kind"], s, now)
+                question = _question(r, now)
                 s2 = {**s, "surfaced_n": int(s.get("surfaced_n") or 0) + 1, "last_day": day, "last_session": str(session_id),
                       "last_surfaced_at": _iso(now)}
                 if not await _set(conn, r["id"], uid, resolved=OPEN, slots=s2, only_from=OPEN):
@@ -545,7 +723,7 @@ async def pick_for_turn(user_id: str, session_id: str, *, now: Optional[datetime
 
 def card(s: Surfaced) -> dict:
     """The Yes/No card for a surfaced offer, on the existing pending-suggestion accept/dismiss routes."""
-    yes = {"wake": "Set the alarm", "leave": "Remind me", "packing": "Start the list"}.get(s.kind, "Yes")
+    yes = {"wake": "Set the alarm", "leave": "Remind me", "packing": "Start the list", "alarm_for_event": "Set the alarm"}.get(s.kind, "Remind me")
     return {"type": "action_card", "title": s.question,
             "actions": [{"label": yes, "action": "pending_suggestion_accept", "suggestion_id": s.id},
                         {"label": "No thanks", "action": "pending_suggestion_dismiss", "suggestion_id": s.id}]}
@@ -583,21 +761,60 @@ async def _own_row(conn: Any, uid: str, row_id: str) -> Optional[dict]:
     return None
 
 
-async def _do(conn: Any, uid: str, r: dict, ev: Event, now: datetime) -> tuple[Optional[str], dict]:
-    """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``)."""
+async def _do(conn: Any, uid: str, r: dict, ev: Optional[Event], now: datetime, asked_as: Any = None, *,
+              stamps_at: Optional[dict] = None) -> tuple[Optional[str], dict]:
+    """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``). ``asked_as``: the alarms actor
+    ``answer`` made BEFORE it read the offer (its erase stamps are from then); a direct call makes one here. ``stamps_at``: the
+    snapshot ``answer`` took for the reminders / lists doors at the same moment; a direct call takes one here.
+
+    Every offer, phase 1's or the rule pack's (``anticipation_rules.TOOLS``, with the exact arguments the rule stored), is first
+    turned into one action (``op``) and its words; the three writes below are then each made in ONE place, as they always were."""
+    import alarms as _alarms_door
+    import kernel_door
+    import list_service
+
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "lists")      # one snapshot for the two doors a "yes" can reach below
+    actor = _alarms_door.Viewer(user_id=uid)      # who a Zoe OS alarms ask is from: made first, it carries the erase stamps of NOW
     s, kind = r["slots"], r["kind"]
     today = now.astimezone(_tz()).date()
-    when = _day(_date(s.get("start_date")) or today, today)
-    if kind == "wake":
+    if s.get("engine"):
+        tool, a = str(s.get("tool") or ""), dict(s.get("args") or {})
+        when = _day(_date(a.get("due_date") or a.get("once_date") or s.get("day")) or today, today)
+        if tool == "alarm.create":
+            op, hhmm, on, label = "alarm", a["time_hhmm"], a["once_date"], a.get("label") or ""
+            say = f"Done - a one-off alarm for {_clock(hhmm)} {when}. Your usual alarm stays as it is."
+        elif tool == "reminder.create":
+            op, title, on, hhmm = "reminder", str(a["title"]), str(a["due_date"]), str(a["due_time"])
+            say = f"Done - I'll remind you at {_clock(hhmm)} {when}."
+        elif tool == "list.create":
+            op, name, items = "list", str(a["name"]), tuple(a.get("items") or ())
+            say = "Done - I've started a private packing list with a few basics. Only you can see it."
+        else:
+            raise ValueError(f"unknown offer tool {tool!r}")
+    else:
+        when = _day(_date(s.get("start_date")) or today, today)
+        if kind == "wake":
+            op, hhmm, on, label = "alarm", s["wake_time"], s["start_date"], f"{str(s.get('label') or 'Early').capitalize()} day"
+            say = f"Done - a one-off alarm for {_clock(hhmm)} {when}. Your usual alarm stays as it is."
+        elif kind == "leave":
+            op, title, on, hhmm = "reminder", f"Leave for your {s.get('label') or 'event'}", s["start_date"], s["leave_time"]
+            say = f"Done - I'll remind you to leave by {_clock(hhmm)} {when}."
+        elif kind == "packing":
+            op, name = "list", f"Packing: {((ev.title if ev else '') or 'trip').strip()[:60]}"
+            items = (PACKING_TRAVEL_DOCS if s.get("event_kind") in ("flight", "train") else ()) + PACKING_BASICS
+            say = "Done - I've started a private packing list with a few basics. Only you can see it."
+        else:
+            raise ValueError(f"unknown offer kind {kind!r}")
+    if op == "alarm":
         import alarms
 
         if not alarms.enabled():
             return None, {}
-        alarm = await alarms.create_alarm(conn, uid, time_hhmm=s["wake_time"], repeat="once", once_date=s["start_date"],
-                                          label=f"{str(s.get('label') or 'Early').capitalize()} day", now=now.timestamp())
-        return (f"Done - a one-off alarm for {_clock(s['wake_time'])} {when}. Your usual alarm stays as it is.",
-                {"alarm_id": alarm.get("id")})
-    if kind == "leave":
+        alarm = await alarms.create_alarm(conn, uid, actor=asked_as or actor, time_hhmm=hhmm, repeat="once", once_date=on,
+                                          label=label, now=now.timestamp())
+        return say, {"alarm_id": alarm.get("id")}
+    if op == "reminder":
         from models import ReminderCreate
         from reminder_service import create_reminder_record
 
@@ -605,33 +822,51 @@ async def _do(conn: Any, uid: str, r: dict, ev: Event, now: datetime) -> tuple[O
         if not rows:
             raise LookupError("no user row")
         user = {"user_id": str(rows[0][0]), "role": str(rows[0][1] or "user"), "username": str(rows[0][2] or "")}
-        payload = ReminderCreate(title=f"Leave for your {s.get('label') or 'event'}", due_date=s["start_date"],
-                                 due_time=s["leave_time"], visibility="personal")
-        rem = await create_reminder_record(payload, user=user, db=conn, now_utc=now)
-        return (f"Done - I'll remind you to leave by {_clock(s['leave_time'])} {when}.", {"reminder_id": rem.get("id")})
-    if kind == "packing":
-        import list_service
-        import write_receipts
+        payload = ReminderCreate(title=title, due_date=on, due_time=hhmm, visibility="personal")
+        rem = await create_reminder_record(payload, user=user, db=conn, now_utc=now, stamps_at=stamps_at)
+        return say, {"reminder_id": rem.get("id")}
+    import write_receipts
 
-        name = f"Packing: {(ev.title or 'trip').strip()[:60]}"
-        lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal")
-        items = (PACKING_TRAVEL_DOCS if s.get("event_kind") in ("flight", "train") else ()) + PACKING_BASICS
-        for text in items:
-            await list_service.create_item_record(conn, list_id=lst["id"], text=text)
-        await conn.commit()
-        write_receipts.record(uid, "list", lst["id"], "anticipation")
-        return ("Done - I've started a private packing list with a few basics. Only you can see it.", {"list_id": lst["id"]})
-    raise ValueError(f"unknown offer kind {kind!r}")
+    lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal",
+                                                stamps_at=stamps_at)
+    for text in items:
+        await list_service.create_item_record(conn, list_id=lst["id"], text=str(text), user_id=uid)
+    await conn.commit()
+    write_receipts.record(uid, "list", lst["id"], "anticipation")
+    return say, {"list_id": lst["id"]}
 
 
-async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optional[datetime] = None, db: Any = None) -> str:
-    """Act on a yes / record a no. Always returns what to say; never claims a write that did not land."""
+def _alarm_reports_held():
+    """With the ALARMS door on, a Zoe OS door reached from ``answer`` (the alarm, or the reminder, a "yes" makes) reports only once
+    its block has ended. With it off, nothing is held: every other door reports as it did before alarms had a door (a reminder's
+    report goes out as its write returns). One flag read."""
+    import kernel_door
+    import os_shadow
+
+    return kernel_door.reports_after() if os_shadow.area_on("alarms") else contextlib.nullcontext()
+
+
+async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optional[datetime] = None, db: Any = None,
+                 stamps_at: Optional[dict] = None) -> str:
+    """Act on a yes / record a no. Always returns what to say; never claims a write that did not land. ``stamps_at``: the
+    snapshot of the request when its entry point took one (``execute_intent`` / ``execute_suggestion``): the alarms actor and
+    the reminders / lists doors below all carry it. A direct caller gets one taken here, before anything is read."""
+    import kernel_door
+
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "lists", "alarms", "timers")
     uid = (user_id or "").strip()
     now = now or datetime.now(timezone.utc)
     if _ASKED.get(uid, {}).get("id") == suggestion_id:
         _ASKED.pop(uid, None)
+    import alarms as _alarms_door
+
+    # who a Zoe OS alarms ask is from, made BEFORE the offer is read below: its erase stamps must not be newer than those reads
+    asked_as = _alarms_door.Viewer(user_id=uid, stamps_at=stamps_at)
     try:
-        async with _conn(db) as conn:
+        # alarms door on: a Zoe OS door reached from here (the alarm or the reminder a "yes" makes) reports only once this block
+        # has ended, never while the connection, or a transaction a caller holds on it, could still undo the row
+        async with _alarm_reports_held(), _conn(db) as conn:
             r = await _own_row(conn, uid, suggestion_id)
             if r is None or r["resolved"] != OPEN:
                 return STALE
@@ -642,14 +877,15 @@ async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optiona
                 await _edge(conn, uid, r["id"], r["kind"], "dismissed", now, day=s.get("last_day"))
                 _log_outcome(uid, r["kind"], "dismissed")
                 return DECLINED_REPLY
-            ev = await _offered(conn, uid, s)
-            if ev is None or (r["expires"] is not None and r["expires"] <= now):
+            ev = None if s.get("engine") else await _offered(conn, uid, s)
+            gone = not await _still_holds(conn, uid, r, now) if s.get("engine") else ev is None
+            if gone or (r["expires"] is not None and r["expires"] <= now):
                 await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**s, "outcome": "withdrawn"}, only_from=OPEN)
                 return GONE
             if not await _set(conn, r["id"], uid, resolved=CLAIMED, slots=s, only_from=OPEN):
                 return STALE           # a second "yes" (the card and the voice at once): only one runs the tool
             try:
-                reply, receipt = await _do(conn, uid, r, ev, now)  # type: ignore[arg-type]
+                reply, receipt = await _do(conn, uid, r, ev, now, asked_as, stamps_at=stamps_at)  # type: ignore[arg-type]
             except Exception as exc:  # noqa: BLE001 - the write did not land: the offer stays open, the reply says so
                 logger.warning("ANTICIPATION_ACT user=%s kind=%s failed: %s", uid, r["kind"], type(exc).__name__)
                 await _set(conn, r["id"], uid, resolved=OPEN, slots=s, only_from=CLAIMED)
@@ -669,7 +905,7 @@ async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optiona
         return FAILED
 
 
-async def execute_if_ours(suggestion_id: str, user_id: str) -> Optional[dict]:
+async def execute_if_ours(suggestion_id: str, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[dict]:
     """The card's accept route (``pending_suggestions.execute_suggestion``): our row -> the ``execute_suggestion`` result shape;
     any other row -> None (the caller carries on). ``off`` = None with no I/O."""
     if mode() == "off":
@@ -681,7 +917,7 @@ async def execute_if_ours(suggestion_id: str, user_id: str) -> Optional[dict]:
         return None
     if r is None:
         return None
-    reply = await answer(user_id, suggestion_id, True)
+    reply = await answer(user_id, suggestion_id, True, stamps_at=stamps_at)
     ok = reply not in (FAILED, STALE, GONE)
     return {"ok": ok, "action": ACTION, "result": {"reply": reply}} if ok else {"ok": False, "error": reply}
 
@@ -700,6 +936,58 @@ async def on_dismissed(suggestion_id: str, user_id: str) -> None:
         _log_outcome(uid, r["kind"], "dismissed")
     except Exception as exc:  # noqa: BLE001
         logger.warning("ANTICIPATION dismiss not recorded user=%s: %s", uid, type(exc).__name__)
+
+
+# -- the member's own controls: switch a rule off, ask why ------------------------------------------------------------------------
+async def explain(user_id: str, rule_id: Optional[str] = None, *, now: Optional[datetime] = None, db: Any = None) -> Any:
+    """"Why did you offer this?" / "why did you stop offering that?": the member's state for one rule (a dict) or every rule (a
+    list), straight from the stored counts (``anticipation_learning.explain``). None = off, not a member, or no such rule."""
+    uid = (user_id or "").strip()
+    if mode() == "off" or not is_member(uid):
+        return None
+    import anticipation_learning
+    import anticipation_rules
+
+    if rule_id is not None and rule_id not in anticipation_rules.BY_ID:
+        return None
+    local = (now or datetime.now(timezone.utc)).astimezone(_tz())
+    async with _conn(db) as conn:
+        rows = await _rows(conn, uid)
+    hist, off = _history(rows), _disabled(rows)
+    out = [anticipation_learning.explain(hist, r.id, local, disabled=r.id in off) for r in anticipation_rules.RULES
+           if rule_id in (None, r.id)]
+    return out[0] if rule_id is not None else out
+
+
+async def set_rule(user_id: str, rule_id: str, enabled: bool, *, now: Optional[datetime] = None, db: Any = None) -> Optional[dict]:
+    """Switch one rule off (or back on) for this member only. Off also withdraws their open offers of that rule. Returns the
+    rule's ``explain`` state; None = off, not a member, or no such rule."""
+    uid = (user_id or "").strip()
+    import anticipation_rules
+
+    if mode() == "off" or not is_member(uid) or rule_id not in anticipation_rules.BY_ID:
+        return None
+    now = now or datetime.now(timezone.utc)
+    key = f"{RULE_OFF_KIND}:{rule_id}"
+    async with _conn(db) as conn:
+        await conn.execute("DELETE FROM pending_suggestions WHERE user_id = ? AND action_type = ? AND amount_hint = ?", (uid, ACTION, key))
+        if not enabled:                     # the control row holds no words: nothing in it for a forget to match
+            await conn.execute(
+                "INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, list_type, when_hint,"
+                " amount_hint, offer_phrase, pre_filled_slots, created_at, turns_elapsed, expire_after_turns, resolved)"
+                " VALUES (?, ?, ?, ?, '-', ?, NULL, ?, '-', '{}', ?, 0, ?, ?)",
+                (str(uuid.uuid4()), uid, SESSION, ACTION, RULE_OFF_KIND, key, _iso(now), MAX_SURFACED, RULE_OFF))
+        if enabled:      # switched back on: the offers withdrawn by the switch-off leave the dedup set, so the rule can offer again
+            for r in await _rows(conn, uid):
+                if r["kind"] == rule_id and r["resolved"] == WITHDRAWN and r["slots"].get("outcome") == "switched_off":
+                    await conn.execute("DELETE FROM pending_suggestions WHERE id = ? AND user_id = ?", (r["id"], uid))
+        await conn.commit()
+        if not enabled:
+            for r in await _rows(conn, uid):
+                if r["resolved"] == OPEN and r["kind"] == rule_id:
+                    await _set(conn, r["id"], uid, resolved=WITHDRAWN, slots={**r["slots"], "outcome": "switched_off"}, only_from=OPEN)
+        logger.info("ANTICIPATION_RULE user=%s rule=%s enabled=%d", uid, rule_id, int(bool(enabled)))
+        return await explain(uid, rule_id, now=now, db=conn)
 
 
 # -- forget ------------------------------------------------------------------------------------------------------------------------

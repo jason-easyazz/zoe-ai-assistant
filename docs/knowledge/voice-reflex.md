@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: The panel reflex - a soft "Mm." at the committed close, in Zoe's own voice
-description: What the panel's "I heard you" reflex is, which safety rules the code enforces and which it cannot, the single REFLEX_MODE switch (off, shadow, on; default off; on is BLOCKED in code until an at-close crisis/medical/refusal gate exists), the bank and how it is built, the switch-on steps (deploy, shadow week, the numbers it measures, why on is not allowed yet, rollback), and what is not built.
+description: What the panel's "I heard you" reflex is, which safety rules the code enforces and which it cannot, the single REFLEX_MODE switch (off, shadow, on; default off; on is BLOCKED in code until an at-close crisis/medical/refusal gate exists), the bank and how it is built, the switch-on steps (deploy, shadow week, the numbers it measures, why on is not allowed yet, rollback), and what is not built. The server handshake is design only: nothing on the server reads a reflex block.
 tags: [voice-path, panel, first-sound, kokoro, flag-dark]
 timestamp: 2026-11-15T00:00:00+08:00
 ---
@@ -51,7 +51,7 @@ There is no guest switch: a guest or an unknown speaker is always silent (`REFLE
 | Never talk over the person | **enforced, measured by the shadow** [code] | skip `talking`: the post-close mic window (the barge monitor's counters) must have covered 160 ms, be fresh, and hold NO speech chunk; speech, or nobody listening, is silence. Not proof: the monitor opens its mic after the close, so a person who resumes later is not yet visible. The ship bar below measures it (`still_talking` on turns where `reflex=heard`) |
 | Reply never clipped or delayed | **enforced** [code, lab] | no wait, ever. Reply first audio while the reflex plays: the reflex is CUT (terminate; `reflex_cut=1`). Reply first audio before the player starts: skip `reply_first`. The reply's first PCM write is identical with the reflex off, shadow and on (`test_the_replys_first_write_does_not_move`) |
 | Skippable late | **enforced** [code] | a decision slower than `REFLEX_SCORE_DEADLINE_MS` after the close is `late`; the player re-checks for a reply after spawning and kills itself unwritten |
-| Unverified speaker / guest | **enforced** [code] | the speaker model's OWN accept at the stricter FAR 0.1 % bar (0.309 / 0.351), exactly True, for a known model id. Skip `guest`: a scored no-match, a closer named guest, speaker shadow mode or no claim (unknown), always, with no setting that opens it. Skip `low_confidence`: a member's claim scored under the bar (counted as such, not hidden under `guest`) |
+| Unverified speaker / guest | **enforced** [code] | the speaker model's OWN accept at the stricter FAR 0.1 % bar (0.309 / 0.351), exactly True, for a known model id. Skip `guest`: a scored no-match, a closer named guest, speaker shadow mode or no claim (unknown), always, with no setting that opens it. Skip `low_confidence`: a member's claim scored under the bar (counted as such, not hidden under `guest`). A claim carried in from an earlier step was not scored this turn: unknown (`spk=-1`), never accepted. A `SPEAKER_ID_ASYNC` claim counts only once it is ready (by the decision, or by the turn's end for the post-hoc shadow); one still scoring is unknown |
 | A child speaking | **enforced only by an explicit list** [code] | the panel knows no age or role. An unenrolled child is a guest (silent). An ENROLLED child is a member and would be heard UNLESS the owner lists them in `REFLEX_SILENT_MEMBERS` |
 | Music / media playing | **enforced if the watcher runs** [code] | skip `media`: True OR unknown (watcher off, stale, dead) is silence; `busy` for another daemon player |
 | Never on a mute-eaten, capped, wake-only or very short turn | **enforced** [code] | `muted`, `capped`, `short` (under 480 ms of speech) |
@@ -81,13 +81,13 @@ the second turn of a crisis); or a panel-side classifier on the close-time audio
 | Piece | Where | State |
 |---|---|---|
 | Decision logic: gate (one named skip per rule), take rotation, bank loader, handshake block, the daemon's trim rule | `scripts/setup/zoe_voice_reflex.py` (stdlib only) | merged (#2470); model-aware speaker guard and `late` (#2571); `talking` here |
-| Media watch (`MEDIA_WATCH_ENABLED`) | `zoe_voice_daemon.py` `_MediaWatch` | draft #2572, log-only until this wiring reads it |
-| At-close speaker verdict, post-hoc shadow `skip=` | `zoe_voice_daemon.py` `_spk_verdict`, `_shadow_reflex_skip` | draft #2573 |
-| The wiring: `REFLEX_MODE`, `_ReflexTurn` (decide, then maybe play), `_TALK.peek`, the reply hooks, the bank load | `zoe_voice_daemon.py` | this PR |
+| Media watch (`MEDIA_WATCH_ENABLED`) | `zoe_voice_daemon.py` `_MediaWatch` | merged (#2572), log-only until the wiring reads it |
+| At-close speaker verdict, post-hoc shadow `skip=` | `zoe_voice_daemon.py` `_spk_verdict`, `_shadow_reflex_skip` | #2573 |
+| The wiring: `REFLEX_MODE`, `_ReflexTurn` (decide, then maybe play), `_TALK.peek`, the reply hooks, the bank load | `zoe_voice_daemon.py` | #2611 |
 | Bank renderer (owner-run on the Orin) | `scripts/setup/render_reflex_bank.py` | #2610; run against a stub in tests, NOT yet against the live sidecar |
-| Bank deploy | `scripts/setup/deploy-pi-voice.sh` with `REFLEX_BANK_DIR=<root>` | this PR |
+| Bank deploy | `scripts/setup/panel_care.py reflex-bank <root>` | this PR |
 | Projection lab and shadow-week reader | `labs/voice-reflex-sim/` | this PR |
-| Server side of the handshake (the server drops its own filler after a heard reflex) | `services/zoe-data/voice_spacer.py` | NOT merged (the unmerged `reflex-stack4` branch). The panel sends no `reflex` block; an old server is unaffected |
+| Server side of the handshake (the server drops its own filler after a heard reflex) | would live beside `services/zoe-data/voice_spacer.py` | NOT built: `voice_spacer.py` has no reflex code. The panel sends no `reflex` block; an old server is unaffected |
 
 ### Noise input (decided here, pending measurement)
 
@@ -122,7 +122,7 @@ a yes, so it is only an opt-in through `--texts`). No breath: Kokoro cannot rend
 rule. Whether "Mm." phonemises as a hum is UNHEARD: the renderer's `--texts` takes a phoneme-marked form if it does not.
 
 **Not committed.** `.gitignore` excludes `*.wav`, and the files are household-voice output of one box's sidecar build. They are
-built once by the owner on the Orin, listened to, shipped with `REFLEX_BANK_DIR`, and verified on the panel by the loader's
+built once by the owner on the Orin, listened to, shipped with `panel_care.py reflex-bank`, and verified on the panel by the loader's
 sha256 check. The expected `bank` sha8 can be recorded in the landing note.
 
 ## Switch-on steps (landing session and owner): deploy and SHADOW only
@@ -132,7 +132,9 @@ deploy is the owner's step. Daytime only; none of it inside the night window. Th
 one of them: it is blocked in code (above), and setting `REFLEX_MODE=on` only produces a warning and a shadow.
 
 1. **Panel deploy, dry.** From a clean worktree at the merged commit (never the live checkout):
-   `DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh`. Read the plan; it must list `zoe_voice_reflex.py`.
+   `python3 scripts/setup/panel_care.py deploy --dry-run`; then `deploy` (backup set, restart, verify, self-revert on a failed
+   check; runbook [panel-care.md](panel-care.md), order [merge-and-deploy.md](merge-and-deploy.md) "Landing a panel-program
+   PR"). `zoe_voice_reflex.py` is in its `SHIPPED_FILES`.
 2. **Read the panel's current state** (read-only): `ssh zoe-pi "grep -E '^(SPEAKER_ID_SHADOW|ZOE_SPEAKER_MODEL|BARGE_IN_ENABLED|MEDIA_WATCH_ENABLED|REFLEX)' /home/pi/.zoe-voice/.env.voice"`
    (names and values of these switches only). Needed: `SPEAKER_ID_SHADOW=0`, `ZOE_SPEAKER_MODEL=resnet34`, barge-in on.
 3. **Render the bank on the Orin** (the sidecar is shared with the live voice: do it when no one is talking, under
@@ -140,19 +142,22 @@ one of them: it is blocked in code (above), and setting `REFLEX_MODE=on` only pr
    then the same without `--dry-run`, with `--out ~/reflex-candidates`. Listen to all 18. Keep 6 to 8 that sound like a person
    listening and not like a word: re-render only those with `--keep mm_02,mm_05,... --out ~/reflex-bank`. Record the printed
    `bank <sha8>`.
-4. **Panel deploy with the bank:** `REFLEX_BANK_DIR=~/reflex-bank bash scripts/setup/deploy-pi-voice.sh` (rsync `--checksum`,
-   never `--delete`). Before anything ships, the script runs the PANEL'S OWN loader over the tree: every entry must be
-   `<voice>/<sha8>/` with valid names, each manifest must parse and match `manifest_sha8` and its directory name, and every
-   take it lists must be a regular file with the right sha256 and format, and each bank directory's entries (read without following
-   symlinks) must be EXACTLY the manifest plus the takes it lists: an extra file, subdirectory, symlink, hidden or special file, a
-   listed file that is a symlink or not regular, or a missing one exits 5 (message: counts and kind of fault only). The rsync then
-   ships only that verified list (`--files-from`), so nothing outside it is sent. The source must not change between the preflight and the transfer (rsync reopens the files), and the panel's loader verifies every take against the manifest again before it uses a bank, so a file changed in between is refused there; anything else (or no bank) exits 5. Rollback of this step: delete `/home/pi/.zoe-voice/reflex/<voice>/<sha8>`.
+4. **Ship the bank:** `python3 scripts/setup/panel_care.py reflex-bank --dry-run ~/reflex-bank`, then without `--dry-run`.
+   Before anything is sent it runs the PANEL'S OWN loader over the tree: every entry must be `<voice>/<sha8>/` with valid
+   names, each manifest must parse and match `manifest_sha8` and its directory name, every take it lists must be a regular file
+   with the right sha256 and format, and each bank directory's entries (read without following symlinks) must be EXACTLY the
+   manifest plus the takes it lists: an extra file, subdirectory, symlink, hidden or special file, a listed file that is a
+   symlink or not regular, a missing one, or no bank at all is refused, exit 3 (message: counts and kind of fault only). Only
+   that verified list is written, each file sha256-checked on the panel before its rename, the manifest LAST, so a cut transfer
+   leaves a bank the loader never uses (re-run to finish it). A file changed between the check and the transfer is refused;
+   the panel's loader verifies every take against the manifest again before it uses a bank. Nothing on the panel is ever
+   deleted. Rollback of this step: delete `~/.zoe-voice/reflex/<voice>/<sha8>` on the panel.
 5. **Shadow.** In the panel's `.env.voice` set `REFLEX_MODE=shadow`, `REFLEX_VOICE=<voice>`, `MEDIA_WATCH_ENABLED=true`
    (and `REFLEX_SILENT_MEMBERS=` for the children); `systemctl --user restart zoe-voice`. Expect, within a minute,
    `grep REFLEX_BANK` to say `result=ok ... takes=6..8`. Anything else: fix before going on.
 6. **Read the shadow for at least 7 days AND 100 turns** (whichever is longer):
    `ssh zoe-pi "grep -E 'REFLEX_DECISION|REFLEX_SAFETY|FIRST_SOUND' /home/pi/.zoe-voice/voice.log" > decisions.txt`, then
-   `python3 labs/voice-reflex-sim/sim.py --decisions decisions.txt` (the per-rule distribution; the tool arrives with part 4/4 of this stack, #2613) and, with the server's
+   `python3 labs/voice-reflex-sim/sim.py --decisions decisions.txt` (the per-rule distribution) and, with the server's
    allowlisted marker extract, `--markers markers.txt`:
    `grep -E 'DISTRESS_HANDOFF|MEDICAL_SAFETY |CHILD_SAFETY_FLOOR' ~/.zoe-logs/zoe-data.app.log | sed -E 's/^([0-9-]+ [0-9:]+).*(DISTRESS_HANDOFF|MEDICAL_SAFETY|CHILD_SAFETY_FLOOR).*/\1 \2/' > markers.txt`.
 7. **Numbers the shadow week must show** (any miss: stay in shadow, fix, repeat; all of them holding still does NOT unblock `on`):
@@ -174,7 +179,8 @@ one of them: it is blocked in code (above), and setting `REFLEX_MODE=on` only pr
    the `reflex_cut=1` rate, plays on turns that ended in silence, and the owner's blind ear test: at least 60% prefer the reflex
    and zero "talked over me"). Until then `REFLEX_MODE=on` in `.env.voice` changes nothing but a warning.
 9. **Rollback, cheapest first:** `REFLEX_MODE=off` (or delete the line) in `.env.voice` and `systemctl --user restart zoe-voice`;
-   then delete the bank directory; then restore the daemon `.bak-<ts>` the deploy printed. Nothing server-side changed.
+   then delete the bank directory; then restore the previous files from the panel-care backup set ("Roll back by hand" in
+   [panel-care.md](panel-care.md)). Nothing server-side changed.
 
 ## What is not built or not proven
 
@@ -185,8 +191,8 @@ one of them: it is blocked in code (above), and setting `REFLEX_MODE=on` only pr
   first-sound projection moves with them.
 - No done-frame `voice`, so a server-side voice change is not noticed by the panel: re-render the bank and update
   `REFLEX_VOICE` together.
-- The server handshake (dropping a redundant server filler after a heard reflex) is unmerged; stacking "Mm." with a generic
-  server filler is possible until it lands.
+- The server handshake (dropping a redundant server filler after a heard reflex) is not built: design only, `voice_spacer.py`
+  has no reflex code; stacking "Mm." with a generic server filler is possible until it exists.
 - The rule for crisis and medical turns and for commands that will be refused cannot be enforced at the close (above), so
   `on` is blocked in code; the gate that would unblock it is not designed or built.
 - Windows (follow-up / conversation turns) never get a reflex: wake turns only.

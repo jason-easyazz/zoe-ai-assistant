@@ -10,6 +10,7 @@ Pure-logic only (stdlib), so this runs in the fast `ci_safe` lane.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -243,6 +244,15 @@ def _fake_gguf(path: Path, tag: bytes) -> Path:
     return path
 
 
+def _sandbox_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(rs, "SERVED_GGUF", tmp_path / "served.gguf")
+    monkeypatch.setattr(rs, "ARCHIVE_DIR", tmp_path / "archive")
+    monkeypatch.setattr(rs, "DEPLOY_MARKER", tmp_path / "deploy_in_progress.json")
+    monkeypatch.setattr(rs, "PROVENANCE", tmp_path / "provenance.json")
+    monkeypatch.setattr(rs, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(rs, "prune_archive", lambda: None)
+
+
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     """Isolate EVERY live path the deploy/recover code touches.
@@ -262,6 +272,10 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(rs, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(rs, "systemctl", lambda *a, **k: None)
     monkeypatch.setattr(rs, "prune_archive", lambda: None)
+    # deploy()'s swap guard (swap_refusal): zoe-data on the legacy policy, the sidecar serving the r2-lineage file
+    monkeypatch.setattr(rs, "zoe_data_policy", lambda: {"running": "legacy", "unit": "legacy"})
+    monkeypatch.setattr(rs.urllib.request, "urlopen",
+                        lambda url, timeout=None: io.BytesIO(json.dumps({"model_path": str(rs.SERVED_GGUF)}).encode()))
     return tmp_path
 
 
@@ -276,12 +290,16 @@ def test_interrupt_after_model_swap_rolls_back(sandbox, monkeypatch):
     _fake_gguf(rs.SERVED_GGUF, b"INCUMBENT")
     cand = _fake_gguf(sandbox / "cand.gguf", b"CANDIDATE")
 
+    swapped = []
+
     def _boom(*_a, **_k):
+        swapped.append(rs.SERVED_GGUF.read_bytes()[:13])
         raise SystemExit("SIGTERM")           # the interrupt, after the swap
     monkeypatch.setattr(rs, "wait_for", _boom)
 
     with pytest.raises(SystemExit):
         rs.deploy(cand, "teststamp", INCUMBENT, {})
+    assert swapped and swapped[0] == b"GGUF" + b"CANDIDATE", "the interrupt never came after the swap (refused earlier?)"
 
     assert rs.SERVED_GGUF.read_bytes()[:13] == b"GGUF" + b"INCUMBENT", (
         "served model was left as the unverified candidate after an interrupt")
@@ -329,8 +347,27 @@ def test_deploy_refuses_a_junk_candidate(sandbox):
     _fake_gguf(rs.SERVED_GGUF, b"GOOD")
     junk = sandbox / "junk.gguf"
     junk.write_bytes(b"not a model")
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as ei:
         rs.deploy(junk, "s", INCUMBENT, {})
+    why = rs.validate_gguf(junk)[1]
+    assert why and str(ei.value) == f"ABORT: refusing to deploy — {why}"     # the JUNK reason, not the swap guard
+    assert rs.SERVED_GGUF.read_bytes()[:8] == b"GGUFGOOD"
+
+
+@pytest.mark.parametrize("systemctl", [lambda *a, **k: None, lambda *a, **k: (_ for _ in ()).throw(RuntimeError("odd")),
+                                       lambda *a, **k: type("R", (), {"returncode": 0, "stdout": None})()])
+def test_an_unreadable_unit_query_refuses_cleanly_never_crashes(sandbox, monkeypatch, systemctl):
+    """The guard's systemctl reader never raises: None / an unexpected exception / a malformed result is "unreadable",
+    and with /proc unreadable too the guard REFUSES with the deploy message."""
+    monkeypatch.undo()                                         # drop the sandbox's policy stub: the real readers run
+    _sandbox_paths(sandbox, monkeypatch)
+    monkeypatch.setattr(rs, "systemctl", systemctl)
+    _fake_gguf(rs.SERVED_GGUF, b"GOOD")
+    cand = _fake_gguf(sandbox / "cand.gguf", b"CANDIDATE")
+    assert rs._systemctl_show("MainPID") is None
+    with pytest.raises(SystemExit) as ei:
+        rs.deploy(cand, "s", INCUMBENT, {})
+    assert str(ei.value).startswith("ABORT: refusing to deploy — cannot read ZOE_ROUTER_POLICY")
     assert rs.SERVED_GGUF.read_bytes()[:8] == b"GGUFGOOD"
 
 

@@ -115,7 +115,7 @@ ssh zoe-pi 'cp ~/.zoe-panel-agent/zoe-panel-agent.py ~/.zoe-panel-agent/zoe-pane
             systemctl --user restart zoe-panel-agent && sleep 2 && journalctl --user -u zoe-panel-agent -n 5 --no-pager'
 ```
 
-Verify: the log names the Zoe server address under "access:"; from the Jetson `curl -s -X POST http://192.168.1.61:8765/wake`
+Verify: the log names the Zoe server address under "access:"; from the Jetson `curl -s -X POST http://<panel-address>:8765/wake`
 answers `{"ok": true...}`; from any OTHER LAN machine the same call answers 403; display settings still apply within a second.
 Rollback: restore the `.bak` copy and restart, or set `Environment=AGENT_GUARD=off` in the unit.
 
@@ -129,7 +129,7 @@ ssh zoe-pi 'echo "PasswordAuthentication no" | sudo tee /etc/ssh/sshd_config.d/1
             sudo sshd -t && sudo sshd -T | grep -E "^passwordauthentication" && sudo systemctl reload ssh'
 ```
 
-Test from a second terminal: `ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password pi@192.168.1.61` must fail
+Test from a second terminal: `ssh -o PubkeyAuthentication=no -o PreferredAuthentications=password pi@<panel-address>` must fail
 with `Permission denied (publickey)`, and `ssh zoe-pi true` must still work. Rollback: delete the drop-in, reload.
 
 ### 3f. Panel host hygiene (recorded; each is the owner's call)
