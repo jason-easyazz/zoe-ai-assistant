@@ -122,6 +122,9 @@ def _flush_locked(path: str | None, *, force: bool = False) -> None:
     global _last_flush, _persist_failed
     if not path or not _MEM:
         return
+    import night_dry_run
+    if night_dry_run.skip("file.reject_ledger"):      # a night job's practice run: the counts stay in memory, the file is untouched
+        return
     now = time.monotonic()
     if not force and now - _last_flush < _FLUSH_EVERY_S:
         return
@@ -143,6 +146,9 @@ def record_reject(source: str, reason: str, *, gate: bool = True) -> None:
     ``gate`` = it was refused by the write-quality gate (feeds the gate's Prometheus counter; service
     refusals pass False). Never raises."""
     try:
+        import night_dry_run
+        if night_dry_run.skip("file.reject_ledger"):      # a practice run: counted in ITS ledger; never the process buffer nor the metric
+            return
         key = f"{_clean(source)}|{_clean(reason)}"
         with _LOCK:
             bucket = _MEM.setdefault(_hour(_now()), {})

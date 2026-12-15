@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: The panel reflex - a soft "Mm." at the committed close, in Zoe's own voice
-description: What the panel's "I heard you" reflex is, its truthfulness rules (never before the commit, non-lexical only, silent at night at first, one voice), the handshake with the server's spacers, the ship bar (post-close talk <= 3 per 100 turns from the instrument first; the owner's blind ear test), deploy and rollback, and what is NOT built yet. Pi switch REFLEX_MODE = off | shadow | on (default off; the module's own REFLEX_ENABLED is forced per call by the daemon, never a second switch), server flag ZOE_VOICE_REFLEX_AWARE (default on, inert without a reflex block).
+description: What the panel's "I heard you" reflex is, its truthfulness rules (never before the commit, non-lexical only, silent at night at first, one voice), the handshake with the server's spacers, the ship bar (post-close talk <= 3 per 100 turns from the instrument first; the owner's blind ear test), rollback, and what is NOT built yet. Pi switch REFLEX_MODE = off | shadow | on (default off; the module's own REFLEX_ENABLED is forced per call by the daemon, never a second switch). The server handshake is design only: nothing on the server reads a reflex block.
 tags: [voice-path, panel, first-sound, kokoro, flag-dark]
 timestamp: 2026-11-14T00:00:00+08:00
 ---
@@ -11,7 +11,7 @@ timestamp: 2026-11-14T00:00:00+08:00
 ## What it is
 
 Today the first sound comes about 2.7 s after a person stops talking, and only 8.5% of turns get any sound inside 1 s. The
-reflex is ONE soft, non-lexical take ("Mm.", "Mm-hm.") that the panel plays itself, from a pre-rendered bank in Zoe's own
+reflex is ONE soft, non-lexical take ("Mm.") that the panel plays itself, from a pre-rendered bank in Zoe's own
 Kokoro voice, at the moment the daemon commits the close of the recording. It says "I heard sound that stopped", which is true
 at that moment, and nothing more. Lexical lines ("Checking your calendar.") stay with the server's spacers, which know what is
 true.
@@ -23,7 +23,7 @@ A close-triggered reflex lands about 0.8-1.1 s after true speech end (the record
 
 - **Never before the commit.** The Jabra mutes its own mic while it plays: a sound during capture would delete the words of a
   person still talking. The reflex fires only once the endpointer has closed the recording.
-- **Non-lexical only.** "Mm." / "Mm-hm.", low and falling. Never "Sure", "Of course", "Got it", "Okay" (dismissive after bad
+- **Non-lexical only.** "Mm." / "Mm...", low and falling (the renderer's defaults; "Mm-hm." reads as agreement and is opt-in only). Never "Sure", "Of course", "Got it", "Okay" (dismissive after bad
   news), "Let me check" (no tool known), laughter, sighs, breath (Kokoro cannot render breath; a recorded breath is another
   voice), or "Hm?" (claims not understanding).
 - **Silent at night at first.** 22:00-07:00 is silent in S1 (`REFLEX_NIGHT_START` / `REFLEX_NIGHT_END`). A -6 dB night bank is a later owner decision.
@@ -77,20 +77,20 @@ A close-triggered reflex lands about 0.8-1.1 s after true speech end (the record
 
 | Piece | Where | State |
 |---|---|---|
-| Decision logic (gate, rotation, budget, handshake block, H3 ordering wait, bank loader, the daemon's trim rule) | `scripts/setup/zoe_voice_reflex.py` (stdlib only) | built, tested (`tests/unit/test_voice_reflex.py`); the daemon runs it in shadow only |
-| Server side of the handshake | `services/zoe-data/voice_spacer.py` (`SpacerTurn.reflex`, `note_reflex`, `parse_reflex_block`, veto rules) | built, tested (`services/zoe-data/tests/test_voice_spacer_reflex.py`), not wired into `routers/voice_tts.py` |
+| Decision logic (gate, rotation, budget, handshake block, H3 ordering wait, bank loader, the daemon's trim rule) | `scripts/setup/zoe_voice_reflex.py` (stdlib only) | built, tested (`tests/unit/test_voice_reflex.py`); the daemon runs it in shadow only (`REFLEX_MODE=shadow`, `tests/unit/test_voice_daemon_shadow_reflex.py`) |
+| Server side of the handshake | would live beside `services/zoe-data/voice_spacer.py` | NOT built: `voice_spacer.py` has no reflex code; design below |
 | Bank renderer | `scripts/setup/render_reflex_bank.py` (run on the Orin by the owner) | built, tested on a synthetic voice (`tests/unit/test_voice_reflex_bank_render.py`); never run against the live sidecar |
 
 ### The handshake
 
 **Design, not built anywhere in this stack yet.** The payload block, the server-side parse and the two names below
-(`ZOE_VOICE_REFLEX_AWARE`, `REFLEX_FILLER_HOLD_S`) do not exist in the code at this head or in the later parts of this stack;
+(a server switch, not yet named, and `REFLEX_FILLER_HOLD_S`) do not exist in the code;
 they are the plan for the server half, which is its own later change. Nothing in this section can be switched on today.
 
 The daemon puts one block on the `/api/voice/turn_stream` payload: `{"kind": "heard", "take": "mm_03", "bank": "<sha8>",
 "voice": "<id>", "at_ms": <close to reflex write>, "dur_ms": <clip ms>}`, or `{"kind": "none", "skip": "<enum>"}`. Never text,
 never audio. The server parses it strictly (unknown keys dropped, enums checked, ints clamped) and, while
-`ZOE_VOICE_REFLEX_AWARE` holds, a heard reflex vetoes:
+that server switch is on, a heard reflex vetoes:
 
 | Mechanism | After a heard reflex |
 |---|---|
@@ -138,27 +138,25 @@ Without sidecar `style_pin` support in `/health` the renderer omits `style_len`,
 
 ## Deploy and rollback
 
-The recipe is the existing one in [voice-pipeline.md](voice-pipeline.md) "Operator deploy": server first through the voice-path
-deploy gate, then from a clean worktree at the merged commit `DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh`, then the real
-run (rsync with `.bak-<ts>`, restart `zoe-voice`, verify active, `/health` and md5). The bank needs a separate DIR step (not
-built). Pi flags go in `/home/pi/.zoe-voice/.env.voice`. Mixed versions are safe both ways (additive keys).
+The panel programs ship with `scripts/setup/panel_care.py` (`zoe_voice_reflex.py` is in its `SHIPPED_FILES`); the order is
+[merge-and-deploy.md](merge-and-deploy.md) "Landing a panel-program PR" and the runbook is [panel-care.md](panel-care.md):
+from a clean worktree at the merged commit, `python3 scripts/setup/panel_care.py deploy --dry-run`, then `deploy` (backup set,
+restart, verify, self-revert on a failed check). The bank needs a separate directory step (not built). Pi switches go in the
+panel's `.env.voice`. Rendered audio is never committed.
 
 Rollback, cheapest first:
-- `REFLEX_MODE=off` (or no line) in `/home/pi/.zoe-voice/.env.voice`, then `systemctl --user restart zoe-voice` on the panel;
-- `ZOE_VOICE_REFLEX_AWARE=0` on the Jetson, restart zoe-data (the server stops honouring the block);
-- restore the `.bak-<ts>` daemon as the deploy script printed.
+- `REFLEX_MODE=off` (or no line) in the panel's `.env.voice`, then `systemctl --user restart zoe-voice` on the panel;
+- restore the previous files from the panel-care backup set ("Roll back by hand" in [panel-care.md](panel-care.md)).
 
 ## NOT built yet
 
-- **Daemon wiring that plays.** At this head the daemon already imports the module, ships it in `SHIPPED_FILES`, stamps the
-  close record, scores the speaker claim and runs the decision in SHADOW (`REFLEX_MODE`, logged as `skip=` on `FIRST_SOUND`).
-  Not built: the player (an unregistered reflex player), the payload block, the H3 wait before the first `_feed_pcm_chunk`, and
-  caching the voice from the done frame. The speaker input is only usable when the verdict is ready inside
-  `REFLEX_SCORE_DEADLINE_MS` of the close, which on a turn whose claim is scored after the recording needs the score to run
-  before the reflex decides (shadow mode of the speaker scorer returns no claim, so it ends first); a claim scored late or carried
-  in is unknown, and unknown is silence.
-- **The two-line server wiring** in `services/zoe-data/routers/voice_tts.py`: `_spacer.note_reflex(payload.get("reflex"))`
-  after the `SpacerTurn` is built in `voice_turn_stream`, `waited_s=` on the timer filler's `timer_line`, and the
-  processing-ack audio check; plus the `reflex=` fields on VOICE TIMING and the done frame's `voice`.
+- **Daemon wiring that plays.** The daemon imports the module, stamps the close record, scores the speaker verdict and
+  runs the decision in SHADOW only (`REFLEX_MODE` shadow, logged as `skip=` / `spk=` on `FIRST_SOUND`; `off` does none of it).
+  Not built: the player (an unregistered reflex player), loading a bank, the payload block, the H3 wait before the first
+  `_feed_pcm_chunk`, and caching the voice from the done frame. The speaker input is only usable when the verdict is ready
+  inside `REFLEX_SCORE_DEADLINE_MS` of the close; a claim scored late, still scoring (`SPEAKER_ID_ASYNC`) or carried in is
+  unknown, and unknown is silence.
+- **The server half of the handshake** (design above): parsing the block, the veto rules, `waited_s=` on the timer filler, the
+  processing-ack audio check, the `reflex=` fields on VOICE TIMING and the done frame's `voice`.
 - **The DIR deploy step** for the bank (rsync of `reflex/<voice>/<sha8>/` plus a manifest md5 check, owner-run).
 - The S0 instrument, the class frame (S3), windows (S4), the night bank (S5).

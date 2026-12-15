@@ -27,6 +27,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+import typed_env
 from typed_env import env_str
 
 KEY = "dream_window"
@@ -154,7 +155,12 @@ def start_gate(now_min: int, window: dict, quiet_for_min: float) -> str:
 
 def may_change(role: Any, *, via_voice: bool = False, voice_verified: bool = False) -> bool:
     """Adult household admins only (the owner role). Never a guest or a child. By VOICE the speaker must also be verified - an unrecognised voice can only ask."""
-    if not isinstance(role, str) or role.strip().lower() not in ADULT_ROLES:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D35): family-admin / super_admin, as require_admin lets them in
+
+        if not permissions_identity.is_admin_account(role):
+            return False
+    elif not isinstance(role, str) or role.strip().lower() not in ADULT_ROLES:
         return False
     return voice_verified if via_voice else True
 
