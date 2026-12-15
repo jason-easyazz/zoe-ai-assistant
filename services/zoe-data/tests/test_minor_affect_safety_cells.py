@@ -407,7 +407,8 @@ def test_c_a_row_rejected_by_something_else_is_not_resumed(env, monkeypatch):
     assert ms.guardian_forget_open({"status": "approved"}) and ms.guardian_forget_open({})
     assert ms.guardian_forget_open({"status": "rejected", "review_note": "guardian_forget"})
     assert not ms.guardian_forget_open({"status": "rejected", "review_note": "not mine"})
-    assert not ms.guardian_forget_open({"status": "superseded"})
+    assert ms.guardian_forget_open({"status": "superseded"}) and ms.guardian_forget_open({"status": "archived"})  # a retired id takes the whole history
+    assert not ms.guardian_forget_open({"status": "pending"})
 
 
 @pytest.mark.parametrize("text", ["i'm afraid i'm being followed", "i'm afraid my dad is angry with me"])

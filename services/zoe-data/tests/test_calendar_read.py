@@ -160,6 +160,53 @@ async def test_the_api_refuses_a_provider_event_and_still_edits_a_local_one(db):
     assert (await calendar_router.update_event(local, EventUpdate(title="Piano lesson"), user=user, db=db))["title"] == "Piano lesson"
 
 
+async def test_a_tool_correction_that_makes_an_event_a_health_one_makes_it_private(db, monkeypatch):
+    """A household-visible event corrected to a health event (by title or by category) through the brain's update tool gets
+    the privacy a NEW health event gets (``conversational_visibility``). Controls: a non-health correction leaves it
+    household-visible; with ZOE_CALENDAR_HEALTH_PRIVATE=0 nothing changes; a private or busy event is never widened or touched;
+    a change of time alone never looks at it."""
+    async def actor(_db, _name, _args, _ctx):
+        return {"user_id": A, "role": "user"}
+
+    async def quiet(*_a, **_k):
+        return None
+
+    async def vis(eid):
+        cur = await db.execute("SELECT visibility FROM events WHERE id = ?", (eid,))
+        return (await cur.fetchone())[0]
+
+    async def update(eid, **args):
+        return (await mcp_server._execute_tool(db, "calendar_update_event", {"event_id": eid, **args})).get("status")
+
+    monkeypatch.setattr(mcp_server, "_resolve_mcp_actor", actor)
+    monkeypatch.setattr(mcp_server, "_notify_ui", quiet)
+    monkeypatch.delenv("ZOE_CALENDAR_HEALTH_PRIVATE", raising=False)
+    by_title = await _add(db, "Appointment", "2026-12-05", start_time="10:00", visibility="family")
+    by_category = await _add(db, "Zorbleton", "2026-12-05", start_time="11:00", visibility="family")
+    assert await update(by_title, title="Catch-up") == "updated" and await vis(by_title) == "family"
+    legacy = await _add(db, "Dentist", "2026-12-07", start_time="10:00", visibility="family")      # a health event stored family
+    assert await update(legacy, start_time="10:30") == "updated" and await vis(legacy) == "family"  # a time-only change never reclassifies
+    monkeypatch.setenv("ZOE_CALENDAR_HEALTH_PRIVATE", "0")
+    assert await update(by_category, category="health") == "updated" and await vis(by_category) == "family"
+    monkeypatch.delenv("ZOE_CALENDAR_HEALTH_PRIVATE", raising=False)
+    assert await update(by_title, title="Physio") == "updated" and await vis(by_title) == "personal"
+    assert await update(by_category, category="health") == "updated" and await vis(by_category) == "personal"
+    assert await update(by_title, title="Catch-up") == "updated" and await vis(by_title) == "personal"      # never widened
+    busy = await _add(db, "Plover", "2026-12-06", start_time="09:00", visibility="busy")
+    assert await update(busy, category="health") == "updated" and await vis(busy) == "busy"
+    # the row's visibility AT WRITE TIME decides, not the copy the tool read first: it became busy in between -> it stays busy
+    raced = await _add(db, "Snark", "2026-12-06", start_time="12:00", visibility="family")
+    real = mcp_server._calendar_writable_row
+
+    async def stale(db_, eid, uid):
+        row, refused = await real(db_, eid, uid)
+        await db_.execute("UPDATE events SET visibility = 'busy' WHERE id = ?", (eid,))      # another writer, after the read
+        return row, refused
+
+    monkeypatch.setattr(mcp_server, "_calendar_writable_row", stale)
+    assert await update(raced, category="health") == "updated" and await vis(raced) == "busy"
+
+
 async def test_the_mcp_tools_refuse_a_read_only_event_and_still_edit_a_local_one(db, monkeypatch):
     async def actor(_db, _name, _args, _ctx):
         return {"user_id": A, "role": "user"}

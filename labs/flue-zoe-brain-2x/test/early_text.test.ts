@@ -25,7 +25,7 @@ import {
   textDeltaOf,
   type EarlyTextListener,
 } from '../src/early-text.ts';
-import { NDJSON_CONTENT_TYPE, seamAStreamingMiddleware } from '../src/streaming.ts';
+import { ACCEPT_KEY, NDJSON_CONTENT_TYPE, seamAStreamingMiddleware, sessionHash } from '../src/streaming.ts';
 import {
   startBrainHarness,
   userMessageBody,
@@ -101,7 +101,7 @@ test('reconciler: offsets are per model call — rounds never cross-consume', ()
 
 // ─── 2. middleware, fake observe + fake early bus ────────────────────────────
 
-function fakeHarness() {
+function fakeHarness(stamp?: { mono: number; epoch: number }) {
   let subscriber: ((ev: unknown, ctx: { id?: string }) => void) | null = null;
   let earlyListener: EarlyTextListener | null = null;
   let earlySubscribed = false;
@@ -113,6 +113,7 @@ function fakeHarness() {
       url: 'http://sidecar.local/agents/zoe/sess-1',
       header: (name: string) => (name.toLowerCase() === 'accept' ? NDJSON_CONTENT_TYPE : undefined),
     },
+    get: (key: string) => (stamp && key === ACCEPT_KEY ? stamp : undefined),
     get res() {
       return res as Response;
     },
@@ -203,7 +204,7 @@ test('middleware: tapped deltas go out before the flush; the flushed copy is dro
   ]);
   assert.equal(h.earlyReleased, true, 'the early subscription is released at the terminal');
   assert.equal(h.logs.length, 1);
-  assert.match(h.logs[0], /^FLUE_EARLY_TEXT first_delta_ms=\d+ first_sentence_ms=\d+ deltas=3 deduped=3 enabled=1$/);
+  assert.match(h.logs[0], /^FLUE_EARLY_TEXT first_delta_ms=\d+ first_sentence_ms=\d+ deltas=3 deduped=3 enabled=1 sid=[0-9a-f]{10} recv_ms=-?\d+ accept_epoch_ms=-?\d+$/);
 });
 
 test('middleware: a model call without a turn_request stays observe-only (no double send)', async () => {
@@ -228,7 +229,7 @@ test('kill switch ZOE_FLUE_EARLY_TEXT=0: no subscription, flushed deltas pass th
     h.obs({ type: 'text_delta', text: 'sunny.', turnId: 't1' });
     h.obs({ type: 'operation', operationKind: 'prompt', operationId: 'op-1', isError: false });
     assert.deepEqual(await bodyLines(h.ctx.res), ['It is ', 'sunny.', { done: true }]);
-    assert.match(h.logs[0], / deltas=2 deduped=0 enabled=0$/);
+    assert.match(h.logs[0], / deltas=2 deduped=0 enabled=0 sid=[0-9a-f]{10} recv_ms=-?\d+ accept_epoch_ms=-?\d+$/);
   } finally {
     delete process.env.ZOE_FLUE_EARLY_TEXT;
   }
@@ -347,8 +348,17 @@ describe('early text on the real runtime (mock model, real 1 s flush)', () => {
       `first sentence on=${firstSentence(on).toFixed(0)} ms off=${firstSentence(off).toFixed(0)} ms`,
     );
 
-    assert.match(logs[0], /enabled=0$/);
-    assert.match(logs[1], new RegExp(`deltas=${words} deduped=${words} enabled=1$`));
+    assert.match(logs[0], /enabled=0 sid=[0-9a-f]{10} recv_ms=-?\d+ accept_epoch_ms=-?\d+$/);
+    assert.match(logs[1], new RegExp(`deltas=${words} deduped=${words} enabled=1 sid=[0-9a-f]{10} recv_ms=-?\\d+ accept_epoch_ms=-?\\d+$`));
+    // The real app stamps arrival: a real recv_ms, the wall clock of this run, and the hash of THIS session, never its id.
+    const m = logs[1].match(/ sid=([0-9a-f]{10}) recv_ms=(\d+) accept_epoch_ms=(\d+)$/);
+    assert.ok(m, logs[1]);
+    assert.equal(m![1], sessionHash('early-on'));
+    assert.ok(Number(m![2]) < 5_000, `recv_ms ${m![2]}`);
+    assert.ok(Math.abs(Number(m![3]) - Date.now()) < 120_000, `accept_epoch_ms ${m![3]}`);
+    for (const line of logs) {
+      assert.ok(!line.includes('early-on') && !line.includes('something') && !line.includes('nice'), line);
+    }
   });
 
   it('a tool turn streams identical frames with the flag on and off (tool sentinels untouched)', async () => {
@@ -378,4 +388,40 @@ describe('early text on the real runtime (mock model, real 1 s flush)', () => {
     // done terminal (incl. any prompt_cache field) identical in shape
     assert.deepEqual(on[on.length - 1].value, off[off.length - 1].value);
   });
+});
+
+// ─── 4. the join + arrival fields (voice timing instrument gaps, 2026-11-29) ──
+
+/**
+ * The line carries `sid=` (10-hex sha256 of the instance id, the SAME hash zoe-data puts on VOICE TIMING:
+ * services/zoe-data/tests/test_voice_turn_timing.py pins the same constant), `recv_ms` (arrival stamp to this
+ * middleware) and `accept_epoch_ms`; -1 for both when no stamp exists. Never the raw id or any reply text.
+ * Negative control run: `sid=${sid}` replaced by `sid=${instanceId}` -> the hash and no-raw-id asserts fail;
+ * `recv_ms` computed as `startedAt` (dropping the subtraction) -> the bound assert fails; restored, all pass.
+ */
+test('FLUE_EARLY_TEXT: sid hash joins zoe-data; recv_ms / accept_epoch_ms from the arrival stamp, -1 without one', async () => {
+  assert.equal(sessionHash('voice-panel-demo-1'), 'd4236932f5');   // cross-language constant
+  assert.equal(sessionHash('sess-1'), 'abe633f3a4');
+
+  const bare = fakeHarness();
+  await bare.run();
+  bare.obs({ type: 'operation_start', operationKind: 'prompt', operationId: 'op-1' });
+  bare.obs({ type: 'operation', operationKind: 'prompt', operationId: 'op-1', isError: false });
+  await bare.ctx.res.text();
+  assert.match(bare.logs[0], / sid=abe633f3a4 recv_ms=-1 accept_epoch_ms=-1$/);
+  assert.ok(!bare.logs[0].includes('sess-1'), bare.logs[0]);
+
+  const stamp = { mono: performance.now() - 40, epoch: 1_700_000_000_123 };
+  const stamped = fakeHarness(stamp);
+  await stamped.run();
+  stamped.obs({ type: 'operation_start', operationKind: 'prompt', operationId: 'op-1' });
+  stamped.obs({ type: 'turn_request', purpose: 'agent', turnId: 't1', operationId: 'op-1' });
+  stamped.obs({ type: 'text_delta', text: 'Zebrafinch marker.', turnId: 't1', operationId: 'op-1' });
+  stamped.obs({ type: 'operation', operationKind: 'prompt', operationId: 'op-1', isError: false });
+  await stamped.ctx.res.text();
+  const m = stamped.logs[0].match(/ sid=abe633f3a4 recv_ms=(\d+) accept_epoch_ms=1700000000123$/);
+  assert.ok(m, stamped.logs[0]);
+  // at least the stamp's head start, and never more than the time elapsed since the stamp
+  assert.ok(Number(m![1]) >= 40 && Number(m![1]) <= Math.ceil(performance.now() - stamp.mono) + 1, `recv_ms ${m![1]}`);
+  assert.ok(!stamped.logs[0].toLowerCase().includes('zebrafinch'), 'no reply text on the line');
 });

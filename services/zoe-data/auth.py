@@ -12,6 +12,7 @@ from fastapi import Request, HTTPException, Depends
 from typing import Any, Optional, Dict, Tuple
 
 import relay_ingress
+import typed_env
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,22 @@ async def _validate_with_auth_service(session_id: str) -> Optional[dict]:
 
 
 async def get_current_user(request: Request) -> dict:
+    """Extract and validate user from session header against zoe-auth (``_resolve_current_user``).
+
+    VOICE GRANT (flag-dark, ``ZOE_VOICE_SESSION_SCREENS``; ``voice_grant.py``): a request carrying ``X-Voice-Grant`` is
+    handed to ``voice_grant.upgrade`` with the principal it already resolved to. It becomes the member ONLY for a GET on an
+    allowlisted read route, from the panel the grant was minted for, while that adult member's voice session is open there;
+    anything else (including every error) leaves the principal exactly as resolved. No header, or the flag off = unchanged.
+    """
+    user = await _resolve_current_user(request)
+    if request.headers.get("X-Voice-Grant"):
+        import voice_grant
+
+        user = await voice_grant.upgrade(request, user)
+    return user
+
+
+async def _resolve_current_user(request: Request) -> dict:
     """Extract and validate user from session header against zoe-auth.
 
     Also accepts X-Device-Token for voice/panel daemon requests — resolves to
@@ -288,10 +305,32 @@ def is_admin_role(role: object) -> bool:
     admin. Prefer this over an inline `role == "admin"`, which silently misses
     the `family-admin` alias.
     """
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): the one admin set (adds super_admin, owner)
+
+        return permissions_identity.is_admin_account(role)
     return isinstance(role, str) and role in _ADMIN_ROLES
 
 
+def admin_role_or(role: object, legacy: tuple) -> bool:
+    """ONE admin decision for a site that still spells admin its own way (permissions P0, D17).
+
+    ``identity`` in ``ZOE_PERMISSIONS``: the one admin set (``permissions_identity.is_admin_account``). Otherwise exactly the
+    site's old literal: ``role in legacy`` (``("admin",)`` is ``role == "admin"``). One flag read; nothing imported when off."""
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity
+
+        return permissions_identity.is_admin_account(role)
+    return role in legacy
+
+
 async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): the one admin set (adds super_admin, owner)
+
+        if not permissions_identity.is_admin_account(user.get("role")):
+            raise HTTPException(status_code=403, detail="Admin access required")
+        return user
     if user.get("role") not in _ADMIN_ROLES:
         raise HTTPException(status_code=403, detail="Admin access required")
     return user
@@ -488,7 +527,7 @@ async def resolve_acting_user(request: Request) -> dict:
     if override:
         if _has_valid_internal_token(request):
             _refine_traffic_class({"user_id": override})
-            return {
+            principal = {
                 "user_id": override,
                 # A forwarded, pre-resolved real user acts as a normal member;
                 # the bridge is not an admin console. Downstream role checks
@@ -497,6 +536,16 @@ async def resolve_acting_user(request: Request) -> dict:
                 "username": override,
                 "permissions": [],
             }
+            if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+                # permissions P0 (D34): the real account's template (a child stays a child), capped below admin.
+                import permissions_identity
+
+                try:
+                    account, minor = await permissions_identity.account_role(override)
+                    principal["role"] = permissions_identity.claimed_role(account, minor=minor)
+                except Exception:  # noqa: BLE001 - a failed lookup keeps today's "user"
+                    logger.warning("PERMISSIONS_IDENTITY claimed_role lookup_failed")
+            return principal
         if _is_internal_request(request):
             logger.warning(
                 "X-Zoe-User-Id override DENIED for internal caller: %s — "
