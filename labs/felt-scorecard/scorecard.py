@@ -1054,11 +1054,14 @@ PANEL_SED = (
     # The daemon's first-sound instrument (zoe_voice_daemon.py FIRST_SOUND): the WHOLE line shape is pinned, so a line
     # that carries any extra token matches nothing here and falls through to the timestamp-only rule below. Only the
     # nine captures (timestamp + eight integers / one 0-1 flag) leave the device; the enums are matched, never captured.
+    # The optional appended tail (the media watch: media=<1|0|-1> media_age_ms=<n>) is matched whole and never captured,
+    # so a line from an older daemon (no tail) and a newer one give the same F row.
     r"s/^" + _PTS + r".*FIRST_SOUND close=[a-z_]{1,10}=[0-9]{1,5}ms post_ms=-?[0-9]{1,6} reflex=[a-z]{1,5} skip=[a-z_-]{1,24} "
     r"reflex_at_ms=(-?[0-9]{1,6}) reflex_dur_ms=-?[0-9]{1,6} reflex_cut=[01] reflex_wait_ms=[0-9]{1,6} "
     r"server_first_ms=(-?[0-9]{1,6}) server_kind=[a-z_]{1,10} gap_ms=-?[0-9]{1,6} still_talking=([01]) "
     r"talk_chunks=(-?[0-9]{1,6}) chunks=[0-9]{1,6} underrun_max_ms=([0-9]{1,6}) underrun_sum_ms=([0-9]{1,7}) "
-    r"obs_ms=([0-9]{1,6}) win=[a-z]{1,12} quiet_ms=-?[0-9]{1,6} fall=[a-z]{1,12} muted_ms=(-?[0-9]{1,6}) first_end_ms=-?[0-9]{1,6}$/\1 F \2 \3 \4 \5 \6 \7 \8 \9/p",
+    r"obs_ms=([0-9]{1,6}) win=[a-z]{1,12} quiet_ms=-?[0-9]{1,6} fall=[a-z]{1,12} muted_ms=(-?[0-9]{1,6}) first_end_ms=-?[0-9]{1,6}"
+    r"( media=(-1|0|1) media_age_ms=-?[0-9]{1,6})?$/\1 F \2 \3 \4 \5 \6 \7 \8 \9/p",
     "t",
     r"s/^" + _PTS + r".*$/\1 E/p",  # any other timestamped line: its timestamp only, to prove how far the log reaches
 )
@@ -1592,6 +1595,7 @@ def build(args) -> dict:
     else:
         out.append(unmeasured("usage", "Members active / days of use", db_err))
 
+    out.append(m_qa_round(args.qa_results))
     out += alert_section(args, logset, long_since, until)
 
     for m in out:
@@ -1601,6 +1605,33 @@ def build(args) -> dict:
             "window": {"since": since.isoformat(), "until": until.isoformat(), "long_since": long_since.isoformat(),
                        "nights": args.nights},
             "runtime_s": round(time.monotonic() - t_start, 2), "metrics": out}
+
+
+# The QA round line (services/zoe-data/tests/qa_round.py ``scorecard_line``): fixed words, a round id, and per theme
+# ``<theme>=<passed>/<run>`` with an optional ``+<n>nr`` (not run). Nothing else in the result file is ever printed.
+QA_LINE_RE = re.compile(r"QA_ROUND round=[0-9a-z_-]{1,16} mode=(lab|live)( [a-z_]{1,24}=\d+/\d+(\+\d+nr)?)*")
+
+
+def m_qa_round(results_dir: str) -> dict:
+    """The newest ``round-*.json`` in ``results_dir``: its passed/run counts per theme, or unmeasured when there is none."""
+    key, title = "qa_round", "QA round passed/run per theme (latest round result)"
+    try:
+        files = sorted(glob.glob(os.path.join(results_dir, "round-*.json")), key=os.path.getmtime)
+    except OSError as exc:
+        return unmeasured(key, title, f"cannot list the round results ({type(exc).__name__})")
+    if not files:
+        return unmeasured(key, title, "no round result (run services/zoe-data/tests/qa_round.py --lab --out <dir>)")
+    try:
+        with open(files[-1], encoding="utf-8") as fh:
+            line = str(json.load(fh).get("scorecard") or "")
+        stamp = dt.datetime.fromtimestamp(os.path.getmtime(files[-1]), LOCAL_TZ)
+    except (OSError, ValueError, AttributeError) as exc:
+        return unmeasured(key, title, f"unreadable round result ({type(exc).__name__})")
+    if not QA_LINE_RE.fullmatch(line):
+        return unmeasured(key, title, "malformed round result (no valid QA_ROUND line)")
+    run = sum(int(t.split("/")[1].split("+")[0]) for t in line.split(" ")[3:])
+    return metric(key, title, line.removeprefix("QA_ROUND "), n=run, window=f"result written {stamp:%Y-%m-%d %H:%M}",
+                  method="tests/qa_round.py scorecard line of the newest round-*.json; passed/run per theme, +Nnr = not run")
 
 
 def render(report: dict) -> str:
@@ -1641,6 +1672,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backup-log", help="backup verify log (default: <log-dir>/backup-verify.log)")
     ap.add_argument("--backup-state", default=os.path.expanduser("~/.local/state/zoe-offbox/last_restore_drill.json"))
     ap.add_argument("--health-log", help="zoe_health.py log (default: <log-dir>/health.log)")
+    ap.add_argument("--qa-results", default=os.path.expanduser("~/.zoe/qa-rounds"),
+                    help="directory of QA round results (round-*.json written by tests/qa_round.py)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:

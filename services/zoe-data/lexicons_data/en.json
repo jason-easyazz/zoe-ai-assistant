@@ -886,6 +886,7 @@
     "\\bI(?:'ll|\u2019ll| will|'m going to|\u2019m going to| am going to)\\s+(?:also |just |definitely |gladly )?(?:check\\s+(?:back|in|on\\s+you|with\\s+you)|follow\\s+up|circle\\s+back|touch\\s+base|come\\s+back\\s+to\\s+(?:you|this|that|it)|ask\\s+(?:you\\s+)?(?:again|how))\\b"
    ]
   },
+  "condition_guards": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
   "guards": [
    "\\bif\\s+(?:you|i)\\b", "\\bwhen\\s+you\\b", "\\bonce\\s+you\\b", "\\bunless\\b", "\\blet\\s+me\\s+know\\b", "\\btell\\s+me\\b",
    "\\bwant\\s+me\\s+to\\b", "\\bwould\\s+you\\s+(?:like|want)\\b", "\\bshall\\s+I\\b", "\\bshould\\s+I\\b", "\\bI\\s+(?:can|could|might|may)\\b",
@@ -1233,12 +1234,12 @@
   ]
  },
  "device_confirm": {
-  "_note": "device_confirm.py (ZOE_DEVICE_CONFIRM_GUARD): a SHORT transcript nothing claims, whose last content word is a light-like noun after a determiner, with a command-like verb before it and nothing after it but an on/off particle, gets ONE short question; a plain yes runs 'command'. Light-like nouns include the sound-alikes the panel's STT has produced for 'light' ('lot', 'lines', 'one', '1'); verbs include the fused forms of 'turn on' ('shown', 'shone') and the near-misses heard for 'turn' / 'switch' ('sound', 'do', '2'). 'of' is an off particle ('two of the one'). A fused on-verb or no particle at all offers the light ON.",
+  "_note": "device_confirm.py (ZOE_DEVICE_CONFIRM_GUARD): a SHORT transcript nothing claims, whose last content word is a light-like noun after a determiner, with a command-like verb before it and nothing after it but an on/off particle, gets ONE short question; a plain yes runs 'command'. Light-like nouns include the sound-alikes the panel's STT has produced for 'light' ('lot', 'lines', 'one', '1'); verbs include the fused forms of 'turn on' ('shown', 'shone') and the near-misses heard for 'turn' / 'switch' ('sound', 'do', '2'; 2026-11-28, a month of wake turns: 'tune', 'chill', 'chilling', and 'white' for the noun). 'of' is an off particle ('two of the one'). A fused on-verb or no particle at all offers the light ON.",
   "reviewed": true,
   "max_words": 6,
-  "nouns": ["light", "lights", "lamp", "lamps", "lot", "lots", "line", "lines", "one", "1"],
+  "nouns": ["light", "lights", "lamp", "lamps", "lot", "lots", "line", "lines", "one", "1", "white"],
   "determiners": ["the", "a"],
-  "verbs": ["turn", "turned", "turns", "switch", "switched", "flip", "flick", "shown", "shone", "show", "sound", "do", "2", "two"],
+  "verbs": ["turn", "turned", "turns", "switch", "switched", "flip", "flick", "shown", "shone", "show", "sound", "do", "2", "two", "tune", "chill", "chilling"],
   "on_words": ["on"],
   "off_words": ["off", "of"],
   "tail_ok": ["on", "off", "of", "please", "now"],
@@ -1246,6 +1247,14 @@
   "blockers": ["you", "your", "you're", "you've", "me", "us", "this", "that", "these", "those", "my", "every", "each"],
   "question": {"on": "Light on?", "off": "Turn the light off?"},
   "command": {"on": "turn on the light", "off": "turn off the light"}
+ },
+ "unclear_turn": {
+  "_note": "unclear_turn.py (ZOE_UNCLEAR_TURN_NOTE): the first words after a wake that no matcher claimed get a hearing note for the brain when they are SHORT ('max_words' after wake / politeness words are off), are not a question ('question_openers' as the first word, or a question mark), carry none of 'self_words' (a person talking about themselves or to Zoe about herself is making sense: the brain answers as always), are not one of 'plain_lines' (whole short lines that are clear as they stand), and carry no feeling (the distress and affect lexicons decide that, not this list).",
+  "reviewed": true,
+  "max_words": 6,
+  "question_openers": ["what", "what's", "whats", "where", "where's", "when", "who", "who's", "why", "how", "how's", "which", "is", "are", "am", "do", "does", "did", "have", "has", "can", "could", "will", "would"],
+  "self_words": ["i", "i'm", "im", "i've", "ive", "i'll", "i'd", "me", "my", "mine", "myself", "we", "we're", "we've", "we'll", "our", "us", "you", "you're", "youre", "you've", "you'll", "your", "yourself"],
+  "plain_lines": ["yes", "yeah", "yep", "no", "nope", "ok", "okay", "thanks", "thank you", "cheers", "hello", "hi", "hey", "good morning", "good night", "goodnight", "good evening", "good afternoon", "bye", "goodbye", "see you", "never mind", "nevermind", "stop", "cancel", "nothing", "sorry"]
  },
  "spacer": {
   "_note": "voice_spacer.py: the short spoken lines that fill a wait. 'families' are the pools by what the turn is doing (lookup = a read of stored data, recall = remembering, action = doing something, generic = nothing known); 'tool_ack' is the domain-specific pool for the dispatch-time acknowledgement. A line never claims a result. Wide on purpose: the same three lines on every turn read as a tic.",
@@ -1390,6 +1399,38 @@
    "play it",
    "turn it off",
    "what is it you do"
+  ]
+ },
+ "calendar_reask": {
+  "_note": "conversation_cues.calendar_reask_day: a short re-ask or correction that names ONE other day right after a calendar answer ('No, Friday.', 'what about Friday?', 'I meant tomorrow'). The WHOLE utterance (after 'lead_ins' and 'fillers' are taken off both ends) must fullmatch one of 'patterns', whose named group 'day' is the day. The caller supplies the freshness window and runs the same member-scoped READ for that day; it is never a write. A language with no section contributes nothing.",
+  "reviewed": true,
+  "lead_ins": [
+   "and what about", "what about", "how about", "and on", "no no", "not that", "i meant", "i mean", "i said",
+   "no", "nope", "sorry", "actually", "and", "oh", "wait", "um", "uh", "okay", "ok", "hey", "zoe", "well"
+  ],
+  "fillers": ["please", "then", "instead", "zoe", "sorry", "i mean", "i meant"],
+  "patterns": [
+   "(?:on |for )?(?P<day>monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tonight|tomorrow)"
+  ],
+  "examples": [
+   "No, Friday.",
+   "No friday",
+   "what about Friday?",
+   "Friday then",
+   "I meant Friday",
+   "sorry, on Friday",
+   "and tomorrow?",
+   "no, I said Tuesday"
+  ],
+  "not_reasks": [
+   "no",
+   "Friday is my favourite day",
+   "I work on Friday",
+   "add Friday to my calendar",
+   "remind me on Friday",
+   "no thanks",
+   "what's on at the cinema on Friday night",
+   "no, Friday and Saturday"
   ]
  },
  "smart_home_followup": {
@@ -1664,7 +1705,8 @@
    "(?:i am|im|i m)(?: (?:only|just))? {AGE}(?: (?:years?|yrs?) old| yo)?{END}",
    "i (?:just )?turned {AGE}{END}",
    "my age is {AGE}{END}",
-   "(?:said|says|say|told|tells|reckons|reckoned|thinks|thought|goes|went) (?:me )?(?:that )?i was {AGE}{END}"
+   "(?:said|says|say|told|tells|reckons|reckoned|thinks|thought|goes|went) (?:me )?(?:that )?i was {AGE}{END}",
+   "(?:i am|im|i m)(?: (?:only|just))? an? {AGE}[ -]?(?:years?|yrs?)[ -]?old(?: (?:boy|girl|kid|child))?{END}"
   ],
   "school": [
    "(?:i am|im|i m) in (?:year|yr|grade|class) {AGE}(?! of)(?!\\w)",
@@ -1676,6 +1718,7 @@
   "clause_break": "and|so|but|then|also|ok|okay",
   "back_refs": "it its one ones that this them those these",
   "aux_openers": "can could may should would will do does is are am",
+  "aux_subjects": "the a an my your his her our their this that these those it there you we they he she i",
   "ask": "can i|could i|may i|should i|can you|could you|will you|would you|how (?:do|can|to|would|should|much|many)|show me|tell me|teach me|help me|walk me|explain|i (?:want|wanna|need|would like|d like) to|let me|lets|please|is it (?:ok|okay|safe|alright)|am i allowed|instructions|steps|what happens if|what would happen if",
   "factual": "^(?:why|whys) .*|^what (?:is|are|was|were) (?:a |an |the )?.{0,40}(?:made of|made from|called)$",
   "factual_not": "i|me|my|we|us|our|im|ive",

@@ -83,7 +83,7 @@ class SweepHost(FakeHost):
                                             "timings": {"prompt_per_second": 140.0 * gain, "predicted_per_second": decode}}))
         return super().run(argv, timeout, mutating, env)
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] == "curl":
             self.t += self.probe_s
             if self.breach_ngl is not None and self.cur and self.cur["ngl"] == self.breach_ngl:
@@ -237,7 +237,8 @@ def test_a_sweep_stops_the_units_once_runs_one_12b_per_config_and_restores_once_
     assert len(starts) == 7                                                                 # C0 + 1a-1f
     assert [host.joined()[i].split("systemd-run")[0] for i in range(0)] == []              # (the starts are all transient 12B units)
     for u in nw.STOP_ORDER:
-        assert host.count(f"--user stop {u}") == 1 and host.count(f"--user start {u}") == 1       # ONE sleep and ONE wake for the whole sweep, never one per config
+        # ONE sleep and ONE wake for the whole sweep, never one per config; Kokoro gets one extra, EXPLICIT stop in the restore (2026-12-01: speech is stopped before the brain's compaction and start)
+        assert host.count(f"--user stop {u}") == (2 if u == nw.KOKORO else 1) and host.count(f"--user start {u}") == 1
     assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
     assert host.count(f"--user stop {nw.NIGHT_UNITS['llm']}") >= 7                           # the 12B itself is stopped after every config
     last_start = max(i for i, c in enumerate(host.joined()) if "systemd-run" in c and "zoe-night-12b" in c)
