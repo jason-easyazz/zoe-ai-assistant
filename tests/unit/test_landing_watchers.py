@@ -151,6 +151,31 @@ def test_chain_pauses_during_the_measured_deploy_pause(rig):
     assert merges(rig) == [] and "deploy pause" in (rig.home / "logs" / "land_queue.log").read_text()
 
 
+def test_chain_has_no_fixed_clock_pause_it_follows_night_busy(rig):
+    """The old fixed 03:50-04:55 pause is gone: at 04:20 with the night unit idle the chain proceeds; with the unit active it is paused by night_busy."""
+    state(rig, {"21": dict(GREEN, files=["docs/x.md"])}, {"21": {"total": 0, "unresolved": []}})
+    chain_run(rig, ZOE_LANDING_NOW_EPOCH=str(epoch("2026-10-29", "04:20")), ZOE_LANDING_CHAIN_PASSES="3")
+    assert any(c.startswith("pr merge 21 --squash --auto") for c in rig.gh_calls()), "not paused by the clock"
+    assert "nightly voice gate window" not in (rig.home / "logs" / "land_queue.log").read_text()
+    rig.set_state({"prs": {"21": dict(GREEN, files=["docs/x.md"])}, "threads": {"21": {"total": 0, "unresolved": []}}})
+    n = len([c for c in rig.gh_calls() if c.startswith("pr merge")])
+    chain_run(rig, ZOE_LANDING_NOW_EPOCH=str(epoch("2026-10-29", "04:20")), ZOE_LANDING_CHAIN_PASSES="3", FAKE_ACTIVE="zoe-night-window.service")
+    assert len([c for c in rig.gh_calls() if c.startswith("pr merge")]) == n, "the active night unit pauses the chain"
+    assert "deploy pause" in (rig.home / "logs" / "land_queue.log").read_text()
+
+
+@pytest.mark.parametrize("body", ["exit 7", "exit 2"])
+def test_chain_fails_closed_when_the_night_gate_cannot_run(rig, tmp_path, body):
+    import shutil
+    d = tmp_path / "landing_copy"
+    shutil.copytree(REPO / "scripts" / "landing", d)
+    (d / "night_busy.sh").write_text("#!/bin/bash\n" + body + "\n")
+    state(rig, {"21": dict(GREEN, files=["docs/x.md"])}, {"21": {"total": 0, "unresolved": []}})
+    chain_run(rig, LANDING_DIR=str(d), ZOE_LANDING_CHAIN_PASSES="3")
+    assert merges(rig) == [] and not any(c.startswith("pr merge") for c in rig.gh_calls())
+    assert "unusable" in (rig.home / "logs" / "land_queue.log").read_text()
+
+
 def test_chain_skips_the_pass_when_the_changed_file_list_is_unreadable_or_empty(rig):
     # every pass is identical, so a few prove the rule as well as the production 90 (which cost ~13 s here); the log count
     # pins that EACH pass was skipped for the file list, not merely that nothing merged

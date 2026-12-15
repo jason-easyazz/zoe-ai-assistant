@@ -569,7 +569,7 @@ async def test_update_cancels_job_before_mutating_state(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_snooze_cancels_before_mutate_and_reschedules_at_snooze_time(monkeypatch):
+async def test_snooze_does_not_cancel_up_front_and_reschedules_at_snooze_time(monkeypatch):
     import routers.reminders as rr
     from models import SnoozeBody
 
@@ -618,7 +618,10 @@ async def test_snooze_cancels_before_mutate_and_reschedules_at_snooze_time(monke
                                       user={"user_id": "u1"}, db=SnoozeDB())
 
     assert result is not None
-    assert order.index("cancel") < order.index("update"), "cancel old job before mutating snooze state"
+    # Deliberately NOT cancelled up front any more: the old row is deleted in the locked schedule's transaction and its job cancelled
+    # after that commits (``replace_unfired_rows``; proved in ``test_reminder_one_job_per_reminder.py``), so a failed insert keeps the
+    # original job. The generation bump in the UPDATE still voids an already-claimed old job.
+    assert "cancel" not in order and order.index("update") < order.index("schedule")
     assert scheduled and scheduled[0]["item_id"] == "rem1"
     # Re-fires ~15 min out (the snooze), not at the original 09:00.
     assert before + timedelta(minutes=14) <= scheduled[0]["send_at"] <= before + timedelta(minutes=16)

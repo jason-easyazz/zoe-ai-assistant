@@ -112,6 +112,20 @@ def test_the_log_receipts_join_by_session_member_and_words():
     assert turns[0].latency_ms == 1700 and turns[0].path == "stream" and turns[0].claim_blocked
 
 
+def test_voice_timing_old_and_new_line_shapes_parse_alike():
+    """The 2026-11-29 VOICE TIMING tail (traffic_class= sid= first_audio_ms= first_tts_ms= slot= slot_wait_ms=
+    dispatch_epoch_ms=) leaves the parsed latency unchanged, and its own traffic_class= marks a non-household line.
+    Negative control run: _TRAFFIC back to ``\\btraffic=`` -> the traffic_class=probe line is counted (2 rows, not 1)."""
+    ts = time.strftime('%Y-%m-%dT%H:%M:%S+0000', time.gmtime(T0 + 3))
+    base = ("INFO     routers.voice_tts: VOICE TIMING turn=x session=voice-panel-k path=stream pre_brain_ms=500 "
+            "memory_packet_ms=0 (history=0 memory=0 domain=0) brain_ttft_ms=1200 llm_first_token_ms=1300 packet=skipped")
+    tail = (" traffic_class=%s sid=0a1b2c3d4e first_audio_ms=2100 first_tts_ms=180 slot=wake_warm slot_wait_ms=640 "
+            "dispatch_epoch_ms=1764400000123")
+    lines = [f"{ts} {base}", f"{ts} {base}{tail % 'household'}", f"{ts} {base}{tail % 'probe'}"]
+    rows = sr.parse_log(lines, T0 - 10, T0 + 100)["timing"]
+    assert [r[1:] for r in rows] == [("voice-panel-k", "stream", 1700)] * 2
+
+
 def test_a_lost_reply_is_read_back_from_the_flue_store_read_only(tmp_path):
     db = tmp_path / "zoe-brain.db"
     con = sqlite3.connect(db)

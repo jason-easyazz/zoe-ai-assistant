@@ -155,6 +155,12 @@ function boot(opts) {
   // ── A3: forget = confirm, then POST, then the row goes ───────────────────────────────────────────
   {
     const t = boot();
+    // a server that really forgets: after the POST its list no longer has the row (the screen RE-READS, it never guesses)
+    const goneIds = new Set();
+    t.setGet(() => Promise.resolve(viewOf([clone(SISTER), clone(PREFS), clone(DATES)]
+      .map((g) => (g.items ? Object.assign(g, { items: g.items.filter((i) => !goneIds.has(i.id)) }) : g)).filter((g) => !g.items || g.items.length),
+      { private: { health: 2, feelings: 1 } })));
+    t.setPost((m, u) => { goneIds.add(decodeURIComponent(u.split('/')[4])); return Promise.resolve({ forgotten: true }); });
     t.Z.mount(t.host, t.deps);
     await settle();
     byAct(t.host, 'forget')[0].click();
@@ -172,6 +178,7 @@ function boot(opts) {
     ok(!t.host.textContent.includes('dark roast'), 'the forgotten row is gone');
     eq(all(t.host, 'memitem').length, 2);
     ok(t.log.toasts.includes('Forgotten'));
+    eq(t.log.gets.length, 2, 'after a forget the page is re-read, so a version or twin taken too leaves the screen');
     eq(t.log.meta[t.log.meta.length - 1], '3 things');
     eq(all(all(t.host, 'memgrp').find((g) => g.getAttribute('data-group') === 'preferences'), 'memgc')[0].textContent, '1', 'group count follows');
     // forgetting the last row of a group removes the group
@@ -212,7 +219,11 @@ function boot(opts) {
 
   // ── A5: everything forgotten -> the empty state, the private line stays ───────────────────────────────
   {
-    const t = boot({ get: () => Promise.resolve(viewOf([{ key: 'other', label: 'Other', kind: 'items', more: 0, items: [{ id: 'o1', text: 'you keep a bike in the shed', when: '', epoch: 1, source: 'told' }] }], { private: { health: 1 } })) });
+    let bikeGone = false;
+    const t = boot({
+      get: () => Promise.resolve(viewOf(bikeGone ? [] : [{ key: 'other', label: 'Other', kind: 'items', more: 0, items: [{ id: 'o1', text: 'you keep a bike in the shed', when: '', epoch: 1, source: 'told' }] }], { private: { health: 1 } })),
+      post: () => { bikeGone = true; return Promise.resolve({ forgotten: true }); },
+    });
     t.Z.mount(t.host, t.deps); await settle();
     byAct(t.host, 'forget')[0].click(); t.log.confirms[0].yes(); await settle();
     ok(!t.host.textContent.includes('bike'));

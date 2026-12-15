@@ -513,13 +513,15 @@ async def spans(user_id: str, text: str, *, near: bool = True, strict: bool = Fa
     return fm.merge(exact + nr)
 
 
-async def matches(user_id: str, text: str, *, near: bool = False, strict: bool = False) -> bool:
+async def matches(user_id: str, text: str, *, near: bool = False, strict: bool = False, conn: Any = None) -> bool:
     """Does ``text`` mention an entity this user has forgotten (a whole word / phrase, case-blind)? With ``near`` (the write
     guards) a near spelling of one counts too - and the owner is asked about it (``memory_forget_alias``). With ``strict``
-    (serve paths) a ledger outage raises ``LedgerUnavailable`` rather than answering "not forgotten"."""
+    (serve paths) a ledger outage raises ``LedgerUnavailable`` rather than answering "not forgotten". ``conn``: the caller's own
+    connection, inside its transaction: the ledger is read on it (``active_hashes_on``, uncached, raising on a failure), never on a
+    second borrowed one."""
     if not user_id or not text or not configured():
         return False
-    wanted = await active_hashes(user_id, strict=strict)
+    wanted = await active_hashes_on(conn, user_id) if conn is not None else await active_hashes(user_id, strict=strict)
     if not wanted:
         return False
     exact, nr = spans_in(user_id, text, wanted, near=near)
