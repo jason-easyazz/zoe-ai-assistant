@@ -132,13 +132,29 @@ reported, never erased); unlinked idle / digest rows in the same session are rep
 (`MemoryService.review(archive)` then `erase_rows`). Still open: a topic forget reaches less than an entity forget
 ([open-problems.md](open-problems.md)).
 
+## Calendar events (2026-12-13)
+
+- **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and
+  alarms: in their calendars, synced, and calendar-less local ones that are not shared. A calendar-less local event they shared
+  with the household is kept (owner rule 2026-12-13: shared is no longer just theirs). Another member's event in one of their calendars is
+  detached and kept.
+- **Entity forget** ("forget about X", cascade step `calendar_events` -> `calendar_forget.redact_entity`): the name is REDACTED in
+  place, with the cascade's own matcher, from every event of the forgetting member (soft-deleted and synced copies too): title,
+  location, description, url, conference_url and the string values of `metadata`. Each span becomes `[forgotten]` (the chat-title
+  marker); a title with nothing else left becomes "Event". Date, time, owner, visibility, attendees and alarms stay. A failed step is
+  left pending and finished by `retry_pending` from the ledger alone.
+- **Known limits.** Scope is the forgetting member's OWN events, like the attendee step (the forget ledger is per member): another
+  member's event naming X is not redacted by this member's forget. A synced (read-only feed) event is redacted locally only: when the
+  provider's copy CHANGES, the next sync rewrites the row from the provider's text and the name can come back (nothing is written to
+  the provider). Provider ids (`external_uid`, `external_id`, `etag`) are kept as-is.
+
 ## The inventory
 
 Generated from `forget_reach.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: forget_reach.py -->
 
-144 stores: 75 reached, 31 out of scope, 38 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
+145 stores: 78 reached, 31 out of scope, 36 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
@@ -191,8 +207,8 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `proactive_candidates` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
 | `people` | pg_table | words | gap | entity: `memory_forget_cascade._run` | Entity forget soft-deletes the person row (kept with deleted=1); delete_user does not touch people. |
 | `person_relationships` | pg_table | derived | gap | entity: `memory_forget_cascade._run` | Entity forget closes the edges (valid_to); delete_user does not. |
-| `event_attendees` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items). |
-| `events` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. The entity forget scrubs only legacy metadata.attendees. |
+| `event_attendees` | pg_table | words | reached | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the attendees of each event of the member it deletes (calendar_forget.forget_user; owner rule 2026-12-13: an event shared with the household is kept, attendees included); the entity forget anonymises an attendee row naming the entity. |
+| `events` | pg_table | words | reached | member: `calendar_forget.forget_user` / entity: `calendar_forget.redact_entity` | delete_user removes the member's events that are theirs alone, with their attendees and alarms (calendar_forget.forget_user, owner rule 2026-12-13: a calendar-less local event shared with the household is kept). The entity forget (cascade step calendar_events) redacts the name in place from every text column of the member's own events (title, location, description, url, conference_url, metadata string values), soft-deleted and synced copies included; the appointment stays. Not words: provider ids (external_uid / external_id / etag) are kept as-is. Known limit: a provider re-sync of a changed synced event can bring the provider's own text back. |
 | `memory_forgotten` | pg_table | metadata | out_of_scope | - | The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a time). It must survive a forget to keep the forget enforced. |
 | `chat_sessions` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions. |
 | `chat_messages` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts the span in place (forget_redact.on_forget); delete_user does not delete messages (owner decision pending), but every background transcript miner skips the member's turns at or before their erase watermark (erase_watermark.keep_after). |
@@ -272,6 +288,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `reminder_just_set` | memory | metadata | reached | member: `forget_redact.clear_turn_caches` / entity: `forget_redact.clear_turn_caches` | intent_router._JUST_SET_REMINDER: in process only, member id -> {a keyed digest of the conversation a create happened in (its chat session or panel; of the title it was asked with when no conversation is named; HMAC under a random per-process key) -> the id of the reminder it made + a monotonic time}, NO words ("cancel that" reads the title from the row when it cancels). 2 minutes, pruned on every access, lost on restart; delete_user and the entity forget drop the member's whole map. |
 | `calendar_read_memo` | memory | metadata | reached | member: `forget_redact.clear_turn_caches` / entity: `forget_redact.clear_turn_caches` | fast_tiers._CALENDAR_READS: in process only, member id -> {chat session id -> the date range and label of the calendar read just answered + the member's erase generation + a monotonic time}, NO words and no event titles (typed chat's "No, Friday" re-reads the calendar for the day named). 90 seconds, every expired entry swept on every write and read, used for one turn, lost on restart; delete_user and the entity forget drop the member's whole map, and an erase during an in-flight read stops the memo being installed. |
 | `warm_speaker_memo` | file | metadata | reached | member: `warm_speaker.forget_user` | ~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker (a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member. |
+| `presence_fusion_memory` | memory | metadata | reached | member: `presence_fusion.forget_user` | presence_fusion.py's in-process store (ZOE_PRESENCE_FUSION, default off): per member, the newest observation of each presence signal (kind, time, room), the room and the decided events (left/arrived/woke/room change). No words, no biometrics, nothing on disk; delete_user erases the member, and a member who turns tracking off is erased the same way. |
 | `account_secrets` | vault | config | reached | member: `connected_accounts.forget_user` | Connected-account credentials (account_secrets.py seam). No backend is configured yet, so nothing is stored; whatever backend the owner picks erases the member's secrets through connected_accounts.forget_user. |
 | `reminder_phone_ledger` | db | metadata | reached | member: `reminder_delivery.forget_user` | app_settings rows reminder_phone:<member>:<hash>:<channel> = an outcome class: the at-most-once claim of a reminder's phone send (reminder_delivery.py). Ids only, no words; delete_user removes the member's rows. |
 | `home_levels` | file | metadata | reached | member: `home_devices.forget_retired_levels` | home-levels.json beside the roster: the RETIRED per-child home-control levels (member ids and a level name, no words). Nothing reads or writes it since who may use a device became a per-device setting (home_devices); delete_user removes the whole file, and every orphaned temp copy of it (.home-levels-*, the old writer's mkstemp prefix in the same directory), if an older install left them. |

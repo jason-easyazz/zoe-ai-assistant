@@ -177,8 +177,33 @@ ok "EJS solver executed -- ${solver#*] }"
 # check on the ENGINE rather than on YouTube having returned some URL
 # (cross-review, #1635). The solver-ran assertion above and the forced challenged
 # client already made this operationally sound; this makes it say what it means.
-if ! grep -qE '^https://[^ ]*googlevideo\.com/videoplayback[^ ]*[?&]n=' <<<"$out" \
-   || ! grep -qE '^https://[^ ]*googlevideo\.com/videoplayback[^ ]*[?&](sig|signature)=' <<<"$out"; then
+# Two URL shapes carry them. The direct form is `.../videoplayback?...&n=...&sig=...`.
+# Since yt-dlp 2026.12 the '${PROBE_CLIENT}' client can instead return an HLS
+# manifest, `manifest.googlevideo.com/api/manifest/hls_playlist/.../n/<v>/.../sig/<v>/...`,
+# with the same two values as PATH segments (seen 2026-12-14 on MA 2.10.16; the
+# old query-only pattern called that healthy run UNHEALTHY).
+# BOTH values must be on the SAME URL: n on one line and sig on another is not a
+# signed stream. The manifest form is matched on the PATH only (text after `?` is
+# cut off first), so a query string that merely contains `/n/x/` cannot pass.
+has_signed_url() {  # reads the yt-dlp output on stdin; 0 if one URL carries n AND sig
+    local u path
+    while IFS= read -r u; do
+        case "$u" in https://*) ;; *) continue ;; esac
+        if grep -qE '^https://[^/ ]*googlevideo\.com/videoplayback\?' <<<"$u" \
+           && grep -qE '[?&]n=[^&/ ]' <<<"$u" \
+           && grep -qE '[?&](sig|signature)=[^&/ ]' <<<"$u"; then
+            return 0
+        fi
+        path=${u%%\?*}
+        if grep -qE '^https://manifest\.googlevideo\.com/api/manifest/hls_playlist/' <<<"$path" \
+           && grep -qE '/n/[^/ ]+/' <<<"$path" \
+           && grep -qE '/(sig|signature)/[^/ ]+/' <<<"$path"; then
+            return 0
+        fi
+    done
+    return 1
+}
+if ! has_signed_url <<<"$out"; then
     # Distinguish "YouTube changed" from "our engine broke" -- SABR enforcement
     # withholds URLs from a whole client family and is NOT a JS fault.
     if grep -q 'forcing SABR streaming' <<<"$out"; then
