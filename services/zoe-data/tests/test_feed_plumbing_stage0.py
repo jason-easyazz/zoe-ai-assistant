@@ -343,7 +343,8 @@ def test_forget_me_reaches_accounts_secrets_runs_identities_and_calendars(db, mo
     assert ("forget_user", "ann") in spy.calls
     for table in ("connected_accounts", "sync_runs", "member_identities", "calendars", "event_attendees", "event_alarms"):
         assert {r[0] for r in db.rows(f"SELECT user_id FROM {table}")} == {"ben"}, table
-    # the synced event and everything in Ann's calendar are gone; her calendar-less local event stays (ledgered owner decision)
+    # the synced event and everything in Ann's calendar are gone; her calendar-less local event is shared with the household
+    # (the default) and stays (owner rule 2026-12-13: shared is no longer just hers)
     assert {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-local-ann", "ev-sync-ben", "ev-local-ben"}
     assert removed == 4
     # negative control: an unmigrated store is "nothing to erase", not an error
@@ -386,6 +387,54 @@ def test_forget_never_deletes_another_members_event_in_my_calendar(db):
     assert db.rows("SELECT user_id, calendar_id FROM events WHERE id = 'ev-ben-in-ann'") == [("ben", None)]
     assert db.rows("SELECT id FROM event_attendees") == [("att-ben",)] and db.rows("SELECT id FROM event_alarms") == [("al-ben",)]
     assert db.rows("SELECT id FROM calendars") == [] and {r[0] for r in db.rows("SELECT id FROM events")} == {"ev-local-ann", "ev-ben-in-ann"}
+
+
+def test_forget_never_cascades_onto_another_members_occurrence_of_my_series(db):
+    """``events.series_id`` is a self-reference with ON DELETE CASCADE and nothing forces a series' parent and its children to
+    share an owner. Ben's event hangs off a series parent that is Ann's: forgetting Ann removes her parent and leaves Ben's
+    event, cut loose from the series, with its attendee and alarm. Control: without the cut, the delete of Ann's parent
+    cascades and Ben's event is gone (foreign keys are ON here, as they are on Postgres)."""
+    db.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY)")      # an attendee's optional link target
+    db.conn.commit()
+    db.conn.execute("PRAGMA foreign_keys = ON")
+    assert db.rows("PRAGMA foreign_keys") == [(1,)]
+    db.conn.execute("INSERT INTO events (id, user_id, title, source, visibility) VALUES ('ev-series-ann', 'ann', 'Weekly thing', 'local', "
+                    "'personal')")
+    db.conn.execute("INSERT INTO events (id, user_id, title, source, series_id) VALUES ('ev-child-ben', 'ben', 'Weekly thing', 'local', "
+                    "'ev-series-ann')")
+    db.conn.execute("INSERT INTO event_attendees (id, event_id, user_id, display_name, email, created_at, updated_at) "
+                    "VALUES ('att-child', 'ev-child-ben', 'ben', 'Guest Example', 'guest@example.org', 'x', 'x')")
+    db.conn.execute("INSERT INTO event_alarms (id, event_id, user_id, created_at) VALUES ('al-child', 'ev-child-ben', 'ben', 'x')")
+    db.conn.commit()
+    run(calendar_forget.forget_user("ann"))
+    assert db.rows("SELECT id, user_id, series_id FROM events") == [("ev-child-ben", "ben", None)]
+    assert db.rows("SELECT id FROM event_attendees") == [("att-child",)] and db.rows("SELECT id FROM event_alarms") == [("al-child",)]
+
+
+def test_forget_removes_my_own_local_events_and_keeps_the_ones_i_shared_with_the_household(db):
+    """Owner rule 2026-12-13: what a member made goes with them, unless it was shared, when it is no longer just theirs. Ann's
+    personal calendar-less local event goes with its attendee and alarm; the one she shared with the household stays whole, cut
+    loose from her personal series parent; Ben's are untouched. Controls: main's selection (only events in the member's
+    calendars or synced) leaves ev-own-ann; "every event of the member" removes ev-shared-ann."""
+    db.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY)")
+    db.conn.commit()
+    db.conn.execute("PRAGMA foreign_keys = ON")
+    rows = [("ev-own-ann", "ann", "personal", None), ("ev-shared-ann", "ann", "family", "ev-own-ann"),
+            ("ev-own-ben", "ben", "personal", None), ("ev-shared-ben", "ben", "family", None)]
+    for eid, uid, vis, series in rows:
+        db.conn.execute("INSERT INTO events (id, user_id, title, source, visibility, series_id) VALUES (?, ?, 'Spoken event', 'local', ?, ?)",
+                        (eid, uid, vis, series))
+        db.conn.execute("INSERT INTO event_attendees (id, event_id, user_id, display_name, email, created_at, updated_at) "
+                        "VALUES (?, ?, ?, 'Guest Example', 'guest@example.org', 'x', 'x')", (f"att-{eid}", eid, uid))
+        db.conn.execute("INSERT INTO event_alarms (id, event_id, user_id, created_at) VALUES (?, ?, ?, 'x')", (f"al-{eid}", eid, uid))
+    db.conn.commit()
+    removed = run(calendar_forget.forget_user("ann"))
+    kept = {"ev-shared-ann", "ev-own-ben", "ev-shared-ben"}
+    assert {r[0] for r in db.rows("SELECT id FROM events")} == kept
+    assert db.rows("SELECT series_id FROM events WHERE id = 'ev-shared-ann'") == [(None,)]
+    assert {r[0] for r in db.rows("SELECT id FROM event_attendees")} == {f"att-{e}" for e in kept}
+    assert {r[0] for r in db.rows("SELECT id FROM event_alarms")} == {f"al-{e}" for e in kept}
+    assert removed == 3
 
 
 # -- review round 2, item 1: a sync never outlives a disconnect ---------------------------------------------------------------------

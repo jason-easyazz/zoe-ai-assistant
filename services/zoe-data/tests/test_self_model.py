@@ -208,9 +208,9 @@ def test_the_requested_action_decides_not_a_word_inside_its_object():
         assert q is not None and q.kind == "can_you", text
         assert sm.classify_can_you(q.x, q.lang)[0] == "supported", (text, sm.classify_can_you(q.x, q.lang))
         assert run(sm.answer(q, UID, live=UP)) is None, text
-    for text, uid in (("can you turn off the fan", "devices"), ("could you please switch the heater on", "devices"), ("can you lock the front door", "devices"),
+    for text, uid in (("can you turn off the oven", "devices"), ("could you please switch the tv on", "devices"), ("can you lock the front door", "devices"),
                       ("can you open the garage", "devices"), ("can you find me a flight to Perth", "travel"), ("can you get me a taxi", "travel"),
-                      ("puedes apagar el ventilador", "devices"), ("puedes buscarme un vuelo a Lima", "travel")):
+                      ("puedes apagar el horno", "devices"), ("puedes buscarme un vuelo a Lima", "travel")):
         q = sm.classify(text)
         assert sm.classify_can_you(q.x, q.lang) == ("unsupported", uid), text
         assert run(sm.answer(q, UID, live=UP)), text
@@ -218,7 +218,7 @@ def test_the_requested_action_decides_not_a_word_inside_its_object():
 
 def test_a_refusal_never_beats_a_supported_action_through_the_tier(monkeypatch):
     monkeypatch.setenv("ZOE_SELF_MODEL", "enforce")
-    assert run(sm.tier("can you turn off the fan", UID)) is not None          # control: the tier does refuse a real one
+    assert run(sm.tier("can you turn off the oven", UID)) is not None          # control: the tier does refuse a real one
     for text in ("Can you add a fan to my shopping list?", "Can you remind me to book a flight tomorrow?"):
         assert run(sm.tier(text, UID)) is None
 
@@ -258,7 +258,8 @@ def test_unsupported_ask_is_an_honest_no_with_what_she_can_do_instead():
 def test_instead_offer_is_dropped_when_the_alternative_is_not_available(monkeypatch):
     live = sm.Live(now=UP.now, music="ok", home="down")
     out = ask("can you turn off the oven", live=live)
-    assert out.startswith("No - I can only control the lights") and "I can do the lights, though" not in out   # the lights bridge is down
+    assert out.startswith("No - I can do the lights, fans, heating and air conditioning, but not that yet") \
+        and "I can do the lights, fans, heating and air con, though" not in out   # the home bridge is down
 
 
 def test_dark_capabilities_are_listed_as_not_today_and_follow_the_environment(monkeypatch):
@@ -600,3 +601,84 @@ def test_used_to_answer_after_anything_else_reuses_provenance(monkeypatch):
     monkeypatch.setattr(pa, "explain", fake_explain)
     out = run(sm.tier("what did you use for that?", UID, "s2", channel="chat"))
     assert out.reply == "PROVENANCE ANSWER" and called == [(UID, "chat")]
+
+
+def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
+    """Review on #2795: the block tells the brain never to claim an unlisted ability, but it listed only grouped tools, so
+    with web search ON it would deny web search. An enabled ungrouped tool is listed; when off it is not."""
+    label = sm.lex("en")["ungrouped"]["web_search"]["label"]
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    sm.reset()
+    try:
+        on = sm.brain_block()["text"]
+        monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "0")
+        sm.reset()
+        off = sm.brain_block()["text"]
+    finally:
+        sm.reset()
+    assert label in on.split("\n")[[l.split(":")[0] for l in on.split("\n")].index(sm.lex("en")["block"]["abilities"])], on
+    assert label not in off
+    time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
+    assert time_label in on and time_label in off       # bot review on #2795: a core tool (get_time) is listed too
+
+
+
+def test_the_self_models_own_block_is_mains_the_brain_block_adds_the_extra_tools(monkeypatch):
+    """Review on #2795: build_block() also feeds the self-model's shadow log (block_chars) with the capability block off; the
+    ungrouped/core entries must appear only in the brain's block."""
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    sm.reset()
+    try:
+        plain = sm.build_block("en")
+        brain = sm.build_block("en", brain=True)
+    finally:
+        sm.reset()
+    time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
+    assert time_label not in plain and time_label in brain
+
+
+
+def test_the_brain_block_never_offers_a_switched_off_ability_and_is_never_cut_mid_sentence(monkeypatch):
+    """Review on #2795: with alarms off, the 1,400-character cap cut the block inside the "not switched on" list, so alarms were
+    offered without their qualification. The brain block leaves switched-off groups out of the abilities, keeps the whole
+    "not switched on" list, and drops whole sections only."""
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_ALARMS", "off")
+    sm.reset()
+    try:
+        text = sm.brain_block()["text"]
+    finally:
+        sm.reset()
+    lx = sm.lex("en")
+    abilities = next(l for l in text.split("\n") if l.startswith(lx["block"]["abilities"] + ":"))
+    dark = next(l for l in text.split("\n") if l.startswith(lx["block"]["dark"] + ":"))
+    assert lx["groups"]["alarms"]["label"] not in abilities
+    assert lx["dark"]["alarms"] in dark
+    assert all(l.rstrip().endswith((".", "?", ":")) or l == lx["block"]["header"] for l in text.split("\n")), text
+
+
+
+@pytest.mark.parametrize("q", ["can you turn on the air conditioning", "can you turn the heating up", "can you turn on the fan"])
+def test_heating_air_con_and_fans_are_not_refused_as_unsupported(q):
+    """The self-model said "I can only control the lights", though the home tool handles heating and air conditioning (#2789)
+    and fans: a wrong "no" to a thing Zoe can do. These are home abilities now; the TV, appliances, locks, blinds and the
+    garage stay unsupported."""
+    out = ask(q)                                    # None = not refused: the turn goes on to the real home tool
+    assert out is None or (not out.startswith("No") and "only control the lights" not in out), out
+    assert sm.classify_can_you(q.split("can you ", 1)[1], "en")[0] == "supported", sm.classify_can_you(q, "en")
+
+
+def test_a_request_about_the_persons_own_things_is_not_a_web_ask():
+    """Review (codex, #2814): with web lookup off, "search my notes for Google" / "find my notes about the internet" got the web
+    refusal. A local object named = a local lookup, unless the web is named as the PLACE to look."""
+    for text in ("can you search my notes for google", "can you find my notes about the internet", "could you search my shopping list for bing",
+                 "can you look through our calendar for the internet bill", "can you find my reminders about the web hosting bill"):
+        q = sm.classify(text)
+        assert q is not None and q.kind == "can_you", text
+        assert sm.classify_can_you(q.x, q.lang)[0] != "dark", text
+        assert run(sm.answer(q, UID, live=UP)) is None, text
+    for text in ("can you search my notes online", "can you search the web for pizza", "can you google it",
+                 "are you able to look stuff up on the internet for me", "can you find my reminders on the internet"):
+        q = sm.classify(text)
+        assert q is not None and sm.classify_can_you(q.x, q.lang) == ("dark", "web_lookup"), text

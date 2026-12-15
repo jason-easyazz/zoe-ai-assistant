@@ -103,7 +103,7 @@ grammy error path printed the **bot token in the URL into journald ~4,000 times*
 the token via BotFather and `journalctl --vacuum-time=1d`; (b) make the watchdog back off
 instead of restarting every 60 s.
 
-**Touch panel (`zoe-pi`, 192.168.1.61) — [NOT A FAULT: Jason turned the screen off].** At 21:30: no route to host, ARP incomplete on both NICs.
+**Touch panel (`zoe-pi`, <panel-address>) — [NOT A FAULT: Jason turned the screen off].** At 21:30: no route to host, ARP incomplete on both NICs.
 Last server-side panel activity 2026-09-03; the last kiosk request before it went dark was a
 403 on `/api/ui/actions/pending`, which suggests the kiosk-guest session had already expired.
 Physical check needed (power, Wi-Fi). Nothing on the Pi (VAD tail, speaker-ID shadow, kiosk

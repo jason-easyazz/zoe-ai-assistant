@@ -88,7 +88,8 @@ NOT_CLAIMS_EN = [
     "Sure thing. What should I call the meeting?",
     "I've added Marcus to your contacts.",                      # not a kind this guard owns
     # "I've turned the lights on." is a DEVICE claim since 2026-11-07 (it needs a device receipt: test_garbled_light_first_turn.py)
-    "I've set the lights to blue.",
+    # "I've set the lights to blue." is a DEVICE set claim since 2026-12-06 (live: "I'm setting the aircon to 23" with nothing sent;
+    # test_write_claim_kinds.py)
     "Did I add it to your list?",
     # review (#2004, P1) - the same passive, said honestly: a read of what is ALREADY there, or a denial
     "It is scheduled for Friday.",

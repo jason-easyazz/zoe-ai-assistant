@@ -18,6 +18,11 @@ is ``safe`` here because the same caller may send it directly, and nothing unlis
 
 ``opens`` and ``unreadable`` are both ADULT-ONLY. An ``automation.*`` is always ``unreadable``: no reader is built for one.
 
+LIGHTS ONLY (``lights_only``; asked only by the Zoe OS home door, ``ZOE_OS_HOME=kernel``): a ``safe`` one whose every step
+names a LIGHT and nothing else (a scene member that is a light, or ``light.turn_on`` / ``turn_off`` / ``toggle`` on one). It
+is the only kind the household's restricted level (children, guests, the bare panel) may run with the door on. It is worked
+out from the same read as the verdict and kept beside it; ``verdict`` itself answers exactly as it did.
+
 Verdicts are cached per entity id in process memory (an id and a verdict: nothing about a person) for ``TTL_S``; an
 ``unreadable`` one only for ``UNREADABLE_TTL_S`` so a bridge that comes back is noticed quickly. Home Assistant gives Zoe no
 change notice today (a websocket subscription to its reload events is the proper trigger and is not built), so an edited scene
@@ -26,7 +31,7 @@ is re-read at most ``TTL_S`` later.
 from __future__ import annotations
 
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 import httpx
 
@@ -49,7 +54,11 @@ NO_ENTITY_SERVICES: Mapping[str, frozenset] = {
 SCENE_MEMBER_STATES: Mapping[str, frozenset] = {"remote": frozenset({"off"})}
 TTL_S, UNREADABLE_TTL_S, READ_TIMEOUT_S, MAX_ENTRIES = 120.0, 20.0, 3.0, 512
 
+LIGHT_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
+
 _CACHE: dict[str, tuple[str, float]] = {}
+_LIGHTS: dict[str, bool] = {}      # entity id -> lights only; written with, and only good while, that id's ``_CACHE`` entry
+_MEMBERS: dict[str, tuple] = {}    # entity id -> the lights a lights-only one touches; written with that id's ``_CACHE`` entry
 _clock = time.monotonic
 
 
@@ -111,20 +120,60 @@ def classify(body: Any) -> str:
     return verdict
 
 
-async def verdict(entity_id: Any) -> str:
-    """``safe`` / ``opens`` / ``unreadable`` for a scene, a script or an automation entity. Never raises."""
+def names_only_lights(body: Any) -> bool:
+    """Does every step of this body name a light and nothing else? Only ever true of a body ``classify`` calls ``safe``."""
+    if classify(body) != SAFE:
+        return False
+    for a in body["actions"]:
+        entity, service = a["entity_id"].strip().lower(), a["service"].strip().lower()
+        service_domain, _, name = service.rpartition(".")
+        if entity.partition(".")[0] != "light" or (service and (service_domain != "light" or name not in LIGHT_SERVICES)):
+            return False
+    return True
+
+
+async def _judged(entity_id: Any) -> tuple:
+    """``(verdict, lights only)`` for a scene, a script or an automation entity, from one cached read. Never raises."""
     eid = str(entity_id or "").strip().lower()
     if eid.partition(".")[0] not in ("scene", "script"):
-        return UNREADABLE      # an automation run by hand is adult-only always; anything else is not something this reads
+        return UNREADABLE, False      # an automation run by hand is adult-only always; anything else is not something this reads
     now = _clock()
     hit = _CACHE.get(eid)
     if hit and hit[1] > now:
-        return hit[0]
+        return hit[0], hit[0] == SAFE and _LIGHTS.get(eid, False)
+    members: tuple = ()
     try:
-        v = classify(await _read(eid))
+        body = await _read(eid)
+        v = classify(body)
+        lights = v == SAFE and names_only_lights(body)
+        if lights:
+            members = tuple(sorted({a["entity_id"].strip().lower() for a in body["actions"]}))
     except Exception:  # noqa: BLE001 - a timeout, no bridge, a body that is not JSON: Zoe cannot tell
-        v = UNREADABLE
+        v, lights = UNREADABLE, False
     if len(_CACHE) >= MAX_ENTRIES:
         _CACHE.clear()
+        _LIGHTS.clear()
+        _MEMBERS.clear()
     _CACHE[eid] = (v, now + (UNREADABLE_TTL_S if v == UNREADABLE else TTL_S))
-    return v
+    _LIGHTS[eid] = lights
+    _MEMBERS[eid] = members
+    return v, lights
+
+
+async def verdict(entity_id: Any) -> str:
+    """``safe`` / ``opens`` / ``unreadable`` for a scene, a script or an automation entity. Never raises."""
+    return (await _judged(entity_id))[0]
+
+
+async def lights_only(entity_id: Any) -> bool:
+    """Is this scene or script PROVED to touch lights and nothing else? False for anything Zoe cannot read. Never raises."""
+    return (await _judged(entity_id))[1]
+
+
+async def light_members(entity_id: Any) -> Optional[tuple]:
+    """The lights a PROVED lights-only scene or script touches (entity ids), read with the same cached read; None when it is
+    not one (unreadable, or touching anything else). Never raises. The home door checks each member's own setting."""
+    _, lights = await _judged(entity_id)
+    if not lights:
+        return None
+    return _MEMBERS.get(str(entity_id or "").strip().lower()) or None

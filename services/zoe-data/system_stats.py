@@ -135,9 +135,9 @@ async def _database_status() -> str:
     """
 
     async def _query() -> None:
-        from db_pool import get_pool
+        from db_pool import bounded_conn, get_pool
 
-        async with get_pool().acquire() as conn:
+        async with bounded_conn(get_pool()) as conn:
             await conn.fetchval("SELECT 1")
 
     try:
