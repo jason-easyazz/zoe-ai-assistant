@@ -12,7 +12,7 @@
  * LAB ONLY.
  */
 import type { Scrubber } from './manifest.ts';
-import type { OutboundEvent, RunRecord } from './harness.ts';
+import type { JournalEntry, OutboundEvent, RunRecord } from './harness.ts';
 import type { ErrandTicket } from './ticket.ts';
 
 export interface ResultCard {
@@ -146,8 +146,7 @@ export function buildCard(ticket: ErrandTicket, run: RunRecord, scrubber: Scrubb
  * orphaned row, from the journal the dead run left behind. */
 export function buildInterruptedCard(
   ticket: ErrandTicket,
-  journal: readonly OutboundEvent[],
-  scrubber: Scrubber,
+  journal: readonly JournalEntry[],
 ): ResultCard {
   return {
     ...base(ticket),
@@ -160,7 +159,7 @@ export function buildInterruptedCard(
     leftTheBox: {
       approvedLine: ticket.approvedLine ?? '',
       manifestHash: ticket.approvedHash ?? '',
-      held: held(journal, scrubber),
+      held: journal.every((entry) => entry.held),
       sentCount: journal.length,
       blocked: [],
     },

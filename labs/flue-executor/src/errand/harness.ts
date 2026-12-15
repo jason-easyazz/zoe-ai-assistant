@@ -26,6 +26,7 @@
  *
  * LAB ONLY.
  */
+import { createHash } from 'node:crypto';
 import type { KindProfile } from '../profiles.ts';
 import type { Manifest, Scrubber } from './manifest.ts';
 import { MAX_OPTIONS } from './ticket.ts';
@@ -52,6 +53,27 @@ export interface OutboundEvent {
   to: 'worker' | 'sites';
   what: 'brief' | 'reprompt' | 'sub_run' | 'tool_reply' | 'search' | 'fetch';
   text: string;
+}
+
+/** What the lane keeps on disk about one outbound event: its shape and a digest, never its words. The brief and the
+ * searches carry the requester's goal and criteria, and the scratch directory outlives the run. */
+export interface JournalEntry {
+  to: OutboundEvent['to'];
+  what: OutboundEvent['what'];
+  chars: number;
+  sha256: string;
+  /** True when the text carried none of the household's facts (the scrubber's verdict at the moment it was sent). */
+  held: boolean;
+}
+
+export function journalEntry(event: OutboundEvent, held: boolean): JournalEntry {
+  return {
+    to: event.to,
+    what: event.what,
+    chars: event.text.length,
+    sha256: createHash('sha256').update(event.text).digest('hex'),
+    held,
+  };
 }
 
 export interface FetchRecord {

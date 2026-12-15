@@ -29,7 +29,7 @@ import { ERRAND_PROFILE, registerRunner, type KindRunner } from '../profiles.ts'
 import { reportTransition, type TaskRow } from '../queue.ts';
 import { failOrRequeue } from '../spawn.ts';
 import { buildCard, buildInterruptedCard, type ResultCard } from './card.ts';
-import { RunKilled, runErrand, type ErrandWorker, type OutboundEvent } from './harness.ts';
+import { RunKilled, journalEntry, runErrand, type ErrandWorker, type JournalEntry, type OutboundEvent } from './harness.ts';
 import { approvalStillHolds, buildManifest, makeScrubber } from './manifest.ts';
 import { transition, type ErrandTicket, type Household } from './ticket.ts';
 import type { ReadOnlyWeb } from './web.ts';
@@ -100,10 +100,10 @@ export function insideCheckout(dir: string): boolean {
   }
 }
 
-function readJournal(scratch: string): OutboundEvent[] {
+function readJournal(scratch: string): JournalEntry[] {
   try {
     return readFileSync(join(scratch, 'journal.jsonl'), 'utf8')
-      .split('\n').filter(Boolean).map((line) => JSON.parse(line) as OutboundEvent);
+      .split('\n').filter(Boolean).map((line) => JSON.parse(line) as JournalEntry);
   } catch {
     return [];
   }
@@ -127,6 +127,8 @@ export interface ErrandLaneDeps {
   household: Household;
   scratchRoot?: string;
   now?: () => Date;
+  /** Tests only: sees each outbound event's full text as it happens. The journal on disk never holds the text. */
+  observe?: (taskId: string, event: OutboundEvent) => void;
 }
 
 export interface ErrandLane {
@@ -170,6 +172,11 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
           'nothing was sent and a new yes is needed');
         return;
       }
+      if (ticket.state !== 'awaiting_approval' && ticket.state !== 'running') {
+        // An approval hash alone is not a go: a yes that was later withdrawn must not start.
+        await refuse(`the errand is "${ticket.state}", not waiting on an adult's yes; nothing was sent`);
+        return;
+      }
       const scratch = mkdtempSync(join(deps.scratchRoot ?? tmpdir(), 'zoe-errand-'));
       if (insideCheckout(scratch)) {
         await refuse(`scratch directory ${scratch} sits inside a git checkout; an errand worker never sees the repo`);
@@ -201,7 +208,12 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
             budgets,
             signal: killSwitch.signal,
             now: deps.now,
-            journal: (event) => appendFileSync(join(scratch, 'journal.jsonl'), `${JSON.stringify(event)}\n`),
+            // Shape and digest only: an event's text carries the requester's own words and the scratch directory stays.
+            journal: (event) => {
+              deps.observe?.(task.id, event);
+              appendFileSync(join(scratch, 'journal.jsonl'),
+                `${JSON.stringify(journalEntry(event, scrubber.findLeak(event.text) === null))}\n`);
+            },
           });
           const card = buildCard(ticket, run, scrubber);
           writeFileSync(pointer, JSON.stringify(card, null, 2));
@@ -229,8 +241,7 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
       let where = 'no card could be written';
       const pointer = resultPointerOf(row);
       if (ctx.errand && pointer && ctx.scratch_dir && existsSync(ctx.scratch_dir)) {
-        const card = buildInterruptedCard(ctx.errand, readJournal(ctx.scratch_dir),
-          makeScrubber(deps.household, ctx.errand.tickedFactIds));
+        const card = buildInterruptedCard(ctx.errand, readJournal(ctx.scratch_dir));
         writeFileSync(pointer, JSON.stringify(card, null, 2));
         where = `interrupted card at ${pointer}`;
       }

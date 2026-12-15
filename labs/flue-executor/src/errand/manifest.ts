@@ -228,6 +228,8 @@ export function decide(
     return { ok: false, reason: 'Only the person who asked can answer for this errand.' };
   }
   if (answer === 'no') {
+    ticket.approvedHash = null;
+    ticket.approvedLine = null;
     transition(ticket, 'cancelled', 'the adult said no to what would leave the box; nothing was sent');
     return { ok: true, state: 'cancelled' };
   }

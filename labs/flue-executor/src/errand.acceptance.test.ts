@@ -84,7 +84,11 @@ async function runOnExecutor(
 ): Promise<Ran> {
   const pool = new FakePool();
   const cfg = labConfig();
-  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, now: FIXED_NOW });
+  const seen: OutboundEvent[] = [];
+  const lane = createErrandLane({
+    worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, now: FIXED_NOW,
+    observe: (_id, event) => seen.push(event),
+  });
   lane.register();
   const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
   assert.ok(queued.ok, 'the approved errand goes on the queue');
@@ -99,10 +103,7 @@ async function runOnExecutor(
     pool,
     taskId: queued.taskId,
     card: pointer && existsSync(pointer) ? readCard(pointer) : null,
-    outbound: scratch && existsSync(join(scratch, 'journal.jsonl'))
-      ? readFileSync(join(scratch, 'journal.jsonl'), 'utf8').split('\n').filter(Boolean)
-        .map((l) => JSON.parse(l) as OutboundEvent)
-      : [],
+    outbound: seen, // full text, seen in memory: the journal on disk keeps no words
     scratch,
   };
 }
@@ -839,4 +840,54 @@ test('an errand never runs on an engineering lane, and engineering routing and r
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('the journal on disk keeps no words of the request, and an interrupted run still reports from it', async () => {
+  // Control run: the lane journalling `event` itself again -> the first block
+  // below found the goal's words in journal.jsonl and failed.
+  const { ticket } = ticketFor();
+  const ran = await runOnExecutor(ticket, new ScriptedWorker(researcher()), new FakeWeb());
+  const journal = readFileSync(join(ran.scratch!, 'journal.jsonl'), 'utf8');
+  const lines = journal.split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.ok(lines.length > 5 && lines.length === ran.outbound.length, 'one entry per outbound event');
+  const words = ['kettle', ...REQUEST.criteria];
+  for (const word of words) {
+    assert.ok(ran.outbound.some((e) => e.text.toLowerCase().includes(word.toLowerCase())), `precondition: "${word}" went out`);
+  }
+  for (const word of words) {
+    assert.equal(journal.toLowerCase().includes(word.toLowerCase()), false, `"${word}" is not in the journal`);
+  }
+  for (const line of lines) assert.deepEqual(Object.keys(line).sort(), ['chars', 'held', 'sha256', 'to', 'what']);
+});
+
+test('a no after a yes withdraws it: the hash is cleared and a row that still carries it will not start', async () => {
+  // Controls run: (a) decide leaving approvedHash in place -> the first
+  // assertion failed; (b) the lane's ticket-state check removed -> the forced
+  // row below started a worker and this test failed.
+  const worked = ticketFor();
+  assert.ok(worked.ticket.approvedHash, 'the yes recorded its hash');
+  assert.equal(decide(worked.ticket, HOUSEHOLD, worked.requester, 'no', worked.hash).ok, true);
+  assert.equal(worked.ticket.state, 'cancelled');
+  assert.equal(worked.ticket.approvedHash, null);
+  assert.equal(worked.ticket.approvedLine, null);
+
+  // A stale copy of the ticket that kept its hash (a row queued before the no): the hash still holds, the state does not.
+  const stale: ErrandTicket = { ...worked.ticket, approvedHash: worked.hash, approvedLine: worked.line };
+  const pool = new FakePool();
+  const cfg = labConfig();
+  const worker = new ScriptedWorker(researcher());
+  const web = new FakeWeb();
+  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT });
+  lane.register();
+  const forced = pool.seed({ priority: -10, max_attempts: 1, context: { kind: 'errand', lane: 'errand:cloud', max_runtime: '20m', errand: stale } });
+  await tick(pool.pg, cfg, { trackedPids: new Set() });
+  await lane.settled(forced.id);
+  assert.equal(pool.row(forced.id).status, 'failed');
+  assert.match(pool.row(forced.id).failure_reason ?? '', /"cancelled", not waiting on an adult's yes/);
+  assert.equal(worker.runs, 0);
+  assert.deepEqual(web.seen, []);
+
+  // Control: yes -> start runs.
+  const ran = await runOnExecutor(ticketFor().ticket, new ScriptedWorker(researcher()), new FakeWeb());
+  assert.equal(ran.pool.row(ran.taskId).status, 'completed');
 });
