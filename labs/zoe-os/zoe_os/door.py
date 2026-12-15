@@ -161,6 +161,9 @@ class Door:
         #: module global: two kernels in one process must not read each other's). The shadow daemon installs its own
         #: (``build``): it keeps a member taken off people.json in the kernel's people while a record names them.
         self.roster: Callable[[], frozenset] | None = None
+        #: True once this kernel's store holds a confirmation row (``confirmations.Confirmations`` sets it). Until then an older
+        #: caller's ask and report touch neither record table: exactly main's queries.
+        self.records_in_use = False
         self.areas = {area.name: area for area in areas}
         self.verbs = {verb: area for area in areas for verb in area.verbs}
         if len(self.verbs) != sum(len(area.verbs) for area in areas):
@@ -210,7 +213,9 @@ class Door:
                 verdict = Decision(False, UNKNOWN_PERSON)
             if verdict.allowed and started_by in NOBODY and (question or verb in spec.guarded):
                 verdict = Decision(False, NOBODY_ASKED)      # nobody started this: it does not run and nobody is asked
-            if verdict.allowed and spec.fenced and target is not None and verb not in spec.unfenced and self.spine._db.execute(
+            # the fence binds the record's asks only (``started_by``): an older caller's ``door_ask`` runs exactly main's queries
+            if verdict.allowed and started_by is not None and spec.fenced and target is not None and verb not in spec.unfenced \
+                    and self.spine._db.execute(
                     "SELECT 1 FROM uncertain_targets WHERE target = ?", (target,)).fetchone():
                 verdict = Decision(False, UNCERTAIN_TARGET)  # its last write may or may not have landed: read it first
             if not verdict.allowed:
@@ -242,7 +247,7 @@ class Door:
                      json.dumps([seq]), None)).lastrowid)
                 if then is not None:
                     then(opened[0], seq)
-                if verb in spec.forgets and target is not None:  # an ALLOWED told forget of one thing, in its own receipt's
+                if self.records_in_use and verb in spec.forgets and target is not None:  # an ALLOWED told forget of one thing, in its own receipt's
                     self.spine._db.execute(                      # transaction: no question about it outlives it. A refused
                         "DELETE FROM confirmations WHERE area = ? AND target = ?", (spec.name, target))   # one deletes nothing
 
@@ -297,19 +302,25 @@ class Door:
                 (ask, skill)).fetchone()
             if row is None or row[0] not in self.verbs:
                 raise ValueError("no such open ask")
-            verb, person, causes = row[0], row[1], tuple(c for c in json.loads(row[2] or "[]") if self.spine._get(c))
+            got = [(c, self.spine._get(c)) for c in json.loads(row[2] or "[]")]      # one read per cause, as main
+            verb, person, causes = row[0], row[1], tuple(c for c, e in got if e)
+            first = next((e for _, e in got if e), None)
+            # the record's work only for the record's asks (``started_by`` in the receipt) or its report (``sent``): an older
+            # caller's ask reported the older way runs exactly main's queries
+            record = sent is not None or (first is not None and "started_by" in first.payload)
             payload = {"action": verb, "skill": skill, "grant_id": None, "proof": None, "verified": False, "outcome": told,
                        "reversible": False, "told_by": skill}
             if sent is not None:
                 payload["sent"] = sent
-            spec, first = self.verbs[verb], self.spine._get(causes[0]) if causes else None
-            fence = first.payload.get(spec.target) if told == "uncertain" and spec.fenced and first else None
+            spec = self.verbs[verb]
+            fence = first.payload.get(spec.target) if record and told == "uncertain" and spec.fenced and first else None
 
             def close(seq: int) -> None:
                 db = self.spine._db
                 db.execute("UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, ask))
                 # a confirmation's action: its row ends with it; without the sent fact only ``done`` is known to be done
-                settle(db, ask, told if told in ("done", "did_not_run") else "uncertain", self.spine._clock)
+                if record:
+                    settle(db, ask, told if told in ("done", "did_not_run") else "uncertain", self.spine._clock)
                 if fence:
                     db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (fence, self.spine._clock()))
 

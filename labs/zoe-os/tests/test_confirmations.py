@@ -355,7 +355,7 @@ def test_a_kernel_killed_while_a_row_was_executing_starts_up_uncertain_and_never
     assert box.db.execute("SELECT receipt_seq IS NOT NULL FROM intents WHERE id = ?", (go["ask"],)).fetchone() == (1,)
     with pytest.raises(ValueError):
         box.k.door.report("door", go["ask"], "done", sent=1)        # a late "done" cannot rewrite it
-    assert why(box.k.door.ask, "door", "home", CLOSE, OWNER, target=LOCK) == door.UNCERTAIN_TARGET
+    assert why(box.k.door.ask, "door", "home", CLOSE, OWNER, target=LOCK, started_by="member_touch") == door.UNCERTAIN_TARGET
     box.restart()                                                    # a second start changes nothing
     assert box.k.recovered == [] and box.state(row) == "uncertain" and box.goes(row) == 1
 
@@ -484,20 +484,20 @@ def test_a_target_whose_write_may_have_landed_takes_no_write_until_its_state_is_
     """Control run: with the ``uncertain_targets`` check dropped from ``Door.ask`` every ``uncertain_target`` here is "ok".
     (A SET, not an off: a stop always works on a fenced target, ``test_a_stop_always_works_on_a_fenced_target...``.)"""
     k = box.k
-    go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP)
+    go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP, started_by="member_touch")
     assert k.door.report("door", go["ask"], None, sent=1)["outcome"] == "uncertain"       # it left; nothing came back
-    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
+    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP, started_by="member_touch") == door.UNCERTAIN_TARGET
     assert why(k.door.ask, "door", "home", LAMP_ON, KID, target=LAMP, started_by="routine") == door.UNCERTAIN_TARGET
     assert why(box.ask, verb=LAMP_ON, target=LAMP) == door.UNCERTAIN_TARGET            # and no question is asked about it
-    assert why(k.door.ask, "door", "home", LAMP_ON, OWNER, target="light.demo_lamp_0002") == "ok"
-    assert why(k.door.ask, "door", "home", LAMP_ON, "member-zzz", target=LAMP) == door.UNKNOWN_PERSON     # the table's no comes first
+    assert why(k.door.ask, "door", "home", LAMP_ON, OWNER, target="light.demo_lamp_0002", started_by="member_touch") == "ok"
+    assert why(k.door.ask, "door", "home", LAMP_ON, "member-zzz", target=LAMP, started_by="member_touch") == door.UNKNOWN_PERSON     # the table's no comes first
     assert why(box.c.read, "lister", "home", LAMP) == door.NOT_IN_MANIFEST               # a skill with no home verb lifts nothing
-    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
+    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP, started_by="member_touch") == door.UNCERTAIN_TARGET
     for bad in (("lists", LAMP), ("nowhere", LAMP), ("home", "not an id"), ("home", None)):
         with pytest.raises(ValueError):
             box.c.read("door", *bad)
     assert box.c.read("door", "home", LAMP) == {"cleared": 1} and box.c.read("door", "home", LAMP) == {"cleared": 0}
-    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == "ok"
+    assert why(k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP, started_by="member_touch") == "ok"
 
 
 def test_a_stop_always_works_on_a_fenced_target_and_every_other_home_write_waits_for_the_read(box):
@@ -517,11 +517,11 @@ def test_a_stop_always_works_on_a_fenced_target_and_every_other_home_write_waits
     # a NEW stop or pause verb (a cover's own ``stop`` act, say) must be classified here, not fall into the fence unseen
     assert all(v in unfenced for v in home_door.VERBS if "stop" in v or "pause" in v)
     assert {v for v in home_door.VERBS if v.startswith("cover.")} == {f"cover.{a}.adults" for a in ("on", "off", "set", "open", "close")}
-    go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP)
+    go = k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP, started_by="member_touch")
     k.door.report("door", go["ask"], None, sent=1)                   # uncertain: LAMP is fenced
     for verb in home_door.VERBS:
         want = "ok" if verb in home_door.UNFENCED else door.UNCERTAIN_TARGET
-        assert why(k.door.ask, "door", "home", verb, OWNER, target=LAMP) == want, verb
+        assert why(k.door.ask, "door", "home", verb, OWNER, target=LAMP, started_by="member_touch") == want, verb
         if verb.startswith(("lock.", "cover.open")):
             assert want == door.UNCERTAIN_TARGET, verb
     assert box.db.execute("SELECT COUNT(*) FROM uncertain_targets").fetchone()[0] == 1          # a stop does not lift it
@@ -536,9 +536,9 @@ def test_a_record_write_left_open_by_a_dead_kernel_fences_its_target_from_its_ow
     k.door.ask("door", "home", LAMP_ON, OWNER, target="light.demo_lamp_0002")
     box.restart()
     assert [e.payload["outcome"] for e in box.k.recovered] == ["uncertain", "uncertain"]
-    assert why(box.k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP) == door.UNCERTAIN_TARGET
-    assert why(box.k.door.ask, "door", "home", LAMP_SET, OWNER, target="light.demo_lamp_0002") == "ok"
-    assert why(box.k.door.ask, "door", "home", LAMP_OFF, OWNER, target=LAMP) == "ok"             # and a stop still works
+    assert why(box.k.door.ask, "door", "home", LAMP_SET, OWNER, target=LAMP, started_by="member_touch") == door.UNCERTAIN_TARGET
+    assert why(box.k.door.ask, "door", "home", LAMP_SET, OWNER, target="light.demo_lamp_0002", started_by="member_touch") == "ok"
+    assert why(box.k.door.ask, "door", "home", LAMP_OFF, OWNER, target=LAMP, started_by="member_touch") == "ok"             # and a stop still works
 
 
 def test_only_an_uncertain_end_fences_and_only_a_fenced_areas_target(box):
@@ -643,6 +643,45 @@ def test_a_wire_caller_withdraws_pending_rows_only_in_areas_its_manifest_holds(b
     assert box.c.withdraw_pending(KID, "home", skill="door") == {"withdrawn": 1}
 
 
+def statements(box, fn):
+    """Every SQL statement ``fn`` runs on the kernel's store."""
+    seen: list = []
+    box.db.set_trace_callback(seen.append)
+    try:
+        fn()
+    finally:
+        box.db.set_trace_callback(None)
+    return seen
+
+
+def test_an_older_callers_ask_and_report_never_touch_the_records_tables_on_a_store_that_never_used_them(box):
+    """A legacy ``door_ask`` / ``door_report`` (no ``started_by``, no ``sent``) runs exactly main's queries: no statement
+    names ``confirmations`` or ``uncertain_targets``, on a home write, a told memory forget, and a report of either. The
+    positive control: the record's own ask and report do touch them. Control run: on 1af9b34b3 the legacy home ask reads
+    ``uncertain_targets`` and the legacy report updates ``confirmations``."""
+    k = box.k
+    asks = []
+    legacy = statements(box, lambda: (
+        asks.append(k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP)),
+        k.door.report("door", asks[-1]["ask"], "done"),
+        asks.append(k.door.ask("door", "memory", "memory.forget", OWNER, target=ROW, owner=OWNER)),
+        k.door.report("door", asks[-1]["ask"], "done")))
+    assert legacy and not [q for q in legacy if "confirmations" in q or "uncertain_targets" in q]
+    record = statements(box, lambda: k.door.report("door", k.door.ask("door", "home", LAMP_ON, OWNER, target=LAMP,
+                                                                     started_by="member_touch")["ask"], None, sent=1))
+    assert [q for q in record if "uncertain_targets" in q] and [q for q in record if "confirmations" in q]
+
+
+def test_a_replayed_answer_is_checked_for_its_person_surface_and_question_before_it_is_replayed(box):
+    """Control run: on 1af9b34b3 another person's resend of a known answer id is answered as a replay (the row id and yes)."""
+    row = box.ask()
+    box.yes(row)
+    assert why(box.yes, row, person=KID) == C.NOT_YOURS
+    assert why(box.yes, row, surface="panel-den") == C.NOT_YOURS
+    assert why(box.yes, row, n=2) == C.WRONG_QUESTION
+    assert box.yes(row) == {"confirmation": row, "answer": "yes"}     # the same person, surface and question: the replay
+
+
 # ---- 11. the wire ----------------------------------------------------------------------------------------------------------------
 NEW_OPS = ("door_ask_by", "door_outcome", "confirm_ask", "confirm_answer", "confirm_run", "confirm_withdraw", "confirm_withdraw_pending",
            "confirm_state", "target_read")
@@ -661,7 +700,8 @@ def test_the_records_ops_over_the_socket_and_an_older_callers_ask_beside_them(bo
         assert why(c.door_ask_by, "home", OPEN, OWNER, "night_job", target=LOCK) == door.NOBODY_ASKED
         lamp = c.door_ask_by("home", LAMP_ON, OWNER, "member_touch", target=LAMP)
         assert c.door_outcome(lamp["ask"], sent=True)["outcome"] == "uncertain"
-        assert why(c.call, "door_ask", area="home", verb=LAMP_ON, person=OWNER, target=LAMP) == door.UNCERTAIN_TARGET
+        assert why(c.door_ask_by, "home", LAMP_ON, OWNER, "member_touch", target=LAMP) == door.UNCERTAIN_TARGET
+        assert set(c.call("door_ask", area="home", verb=LAMP_ON, person=OWNER, target=LAMP)) == {"ask", "seq"}   # older: as main
         assert c.target_read("home", LAMP) == {"cleared": 1}
         q = c.confirm_ask("home", OPEN, OWNER, target=LOCK, turn="turn-1", started_by="member_spoken", surface=HALL,
                           args_hash=H, utterance="utt-1", question="q-1", ttl_s=60)

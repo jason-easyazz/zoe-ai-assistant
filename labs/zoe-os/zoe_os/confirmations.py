@@ -80,6 +80,7 @@ class Confirmations:
 
     def __init__(self, door: Door) -> None:
         self.door, self.spine, self.db = door, door.spine, door.spine._db
+        door.records_in_use = self.db.execute("SELECT 1 FROM confirmations LIMIT 1").fetchone() is not None
 
     # ---- the question ----------------------------------------------------------------------------------------------
     def ask(self, skill: str, area: str, verb: str, person: str, *, surface: str, args_hash: str, utterance: str, question: str,
@@ -104,6 +105,7 @@ class Confirmations:
                 " visibility, args_hash, turn, utterance, question, started_by, fence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (now, now + ttl_s, ASKED, skill, person if known else PANEL, via, surface, area, verb, target, row["parts"], owner,
                  visibility, args_hash, turn, utterance, question, started_by, target if spec.fenced else None)).lastrowid
+            self.door.records_in_use = True
             return {"confirmation": made, "expires": now + ttl_s, "record": RECORD}
 
     def _decide(self, row: dict, stamps, **how) -> dict:
@@ -124,11 +126,16 @@ class Confirmations:
         answer_id, surface, question = (_door._id(v, optional=False) for v in (answer_id, surface, question))
         newest_utterance, who = _door._id(newest_utterance), PANEL if via == PANEL else person
         with self.spine._lock:
-            prior = self.db.execute("SELECT id, answer FROM confirmations WHERE skill = ? AND answer_id = ?", (skill, answer_id)).fetchone()
+            prior = self.db.execute(_SELECT + "WHERE skill = ? AND answer_id = ?", (skill, answer_id)).fetchone()
             if prior is not None:           # this very answer again: the same result, nothing moves. Reused for another: no.
-                if prior[1] != answer or confirmation not in (None, prior[0]):
+                done = dict(zip(_COLS, prior))
+                if (done["person"], done["via"], done["surface"]) != (who, via, surface):
+                    self._refuse(skill, done, NOT_YOURS)      # checked BEFORE anything is replayed: not their answer to repeat
+                if done["answer"] != answer or confirmation not in (None, done["id"]):
                     self._refuse(skill, None, ALREADY_ANSWERED)
-                return self._answered(prior[0], answer)
+                if done["question"] != question:
+                    self._refuse(skill, done, WRONG_QUESTION)
+                return self._answered(done["id"], answer)
             if confirmation is None:        # a bare yes: only the newest unanswered question they saw, with nothing said since
                 found = self.db.execute(_SELECT + "WHERE skill = ? AND surface = ? AND person = ? AND via IS ? AND state = 'asked'"
                                         " AND expires > ? ORDER BY id DESC LIMIT 1", (skill, surface, who, via, self.spine._clock())).fetchone()

@@ -385,14 +385,17 @@ class Dispatcher:
                 "SELECT id, skill, action, person, grant_id, caused_by, undoes FROM intents"
                 " WHERE receipt_seq IS NULL ORDER BY id").fetchall()
             for intent, skill, action, person, grant_id, caused_by, undoes in rows:
-                causes = tuple(c for c in json.loads(caused_by) if self.spine._get(c))
+                got = [(c, self.spine._get(c)) for c in json.loads(caused_by)]      # one read per cause, as main
+                causes = tuple(c for c, e in got if e)
+                first = next((e for _, e in got if e), None)
+                record = first is not None and "started_by" in first.payload       # a record ask: settle and fence it
                 payload = self._uncertain(action, skill, grant_id) | {"reversible": False}
                 if undoes is not None:          # an undo in flight: just as uncertain, and spent
                     payload["undoes"] = undoes
                 ev = self._close_intent(intent, Event(      # a confirmation left ``executing`` ends ``uncertain`` here too
                     Kind.ACTION_RECEIPT, KERNEL, subject=person, caused_by=causes, payload=payload),
-                    "did_not_run" if action in READ_ONLY else "uncertain",
-                    fence_of(action, self.spine._get(causes[0]).payload) if fence_of and causes and action not in READ_ONLY else None)
+                    ("did_not_run" if action in READ_ONLY else "uncertain") if record else None,
+                    fence_of(action, first.payload) if record and fence_of and action not in READ_ONLY else None)
                 self.spine._kernel_append(Event(
                     Kind.AUDIT_FINDING, KERNEL, subject=person, caused_by=(ev.seq,),
                     visibility=Visibility.KERNEL,
