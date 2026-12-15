@@ -52,9 +52,12 @@ async def _rows(db, sql: str, params: tuple = ()) -> list:
         return [dict(r) for r in await cur.fetchall()]
 
 
-async def birthdays(db) -> list[dict]:
+async def birthdays(db, user_id: str | None = None) -> list[dict]:
     """``{person_id, user_id, name, circle, month, day, lead}`` for every live person with a known birthday: the dates table
-    first, the legacy column only for a person with no birthday row there."""
+    first, the legacy column only for a person with no birthday row there. ``user_id``: only that member's contacts, filtered IN
+    the SQL (both tables), so another member's contacts are never read."""
+    own, own_args = (" AND p.user_id = ?", (user_id,)) if user_id is not None else ("", ())
+    own_legacy, own_legacy_args = (" AND user_id = ?", (user_id,)) if user_id is not None else ("", ())
     from person_profile import parse_birthday
 
     out: dict[tuple, dict] = {}
@@ -62,13 +65,14 @@ async def birthdays(db) -> list[dict]:
         for d in await _rows(db, """SELECT d.person_id, d.month, d.day, d.reminder_days_before, p.name, p.user_id, p.circle
                                     FROM person_important_dates d JOIN people p ON p.id = d.person_id
                                     WHERE d.date_type = 'birthday' AND COALESCE(p.deleted, 0) = 0
-                                      AND d.month IS NOT NULL AND d.day IS NOT NULL"""):
+                                      AND d.month IS NOT NULL AND d.day IS NOT NULL""" + own, own_args):
             out.setdefault((d["user_id"], d["person_id"]), {**d, "lead": lead_days(d.get("circle"), d.get("reminder_days_before"))})
     except Exception as exc:
         log.warning("PeopleBirthdayTrigger: dates read failed: %s", exc)
     try:
         legacy = await _rows(db, """SELECT id AS person_id, name, user_id, circle, birthday FROM people
-                                    WHERE COALESCE(deleted, 0) = 0 AND birthday IS NOT NULL AND birthday <> ''""")
+                                    WHERE COALESCE(deleted, 0) = 0 AND birthday IS NOT NULL AND birthday <> ''""" + own_legacy,
+                            own_legacy_args)
     except Exception as exc:
         log.warning("PeopleBirthdayTrigger: legacy birthday read failed: %s", exc)
         legacy = []

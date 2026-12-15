@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from auth import admin_role_or, get_current_user, resolve_acting_user
 from database import get_db
 from guest_policy import is_guest_user, require_feature_access
+from panel_principal import require_member
 from proactive.session_utils import claim_pending
 from proactive.triggers.reminders import schedule_reminder, cancel_reminder
 
@@ -210,6 +211,51 @@ async def dismiss_pending_suggestion(
 
     ok = await mark_resolved(suggestion_id, user["user_id"])
     return {"ok": ok}
+
+
+async def _anticipation_dark() -> None:
+    """Flag-dark (same shape as ``memories_curation._dark_gate``): ``ZOE_ANTICIPATION`` off = the plain 404 an unknown path gets, for
+    EVERY caller. Declared in the route's ``dependencies`` so it runs before auth, the body and ``require_feature_access``."""
+    import anticipation
+
+    if anticipation.mode() == "off":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+class AnticipationRuleBody(BaseModel):
+    enabled: bool
+
+
+@router.get("/anticipation/rules", dependencies=[Depends(_anticipation_dark)])
+async def anticipation_rules_why(user: dict = Depends(get_current_user), db=Depends(get_db)):
+    """"Why did you offer this?" / "why did you stop offering that?": the caller's own state for every anticipation rule, from
+    the stored counts (``anticipation.explain``). 404 while ``ZOE_ANTICIPATION`` is off."""
+    await require_feature_access(db, user, feature="proactive", action="read")
+    import anticipation
+
+    rules = await anticipation.explain(user["user_id"], db=db)
+    if rules is None:
+        raise HTTPException(status_code=404, detail="anticipation is off")
+    return {"rules": rules}
+
+
+@router.post("/anticipation/rules/{rule_id}", dependencies=[Depends(_anticipation_dark)])
+async def anticipation_rule_switch(rule_id: str, request: Request, user: dict = Depends(require_member), db=Depends(get_db)):
+    """Switch one kind of anticipation offer off (or back on) for the caller only. The body is read HERE, not declared as a
+    parameter: FastAPI parses a declared body before it runs dependencies, which would read it (and 422 on it) while the flag is off."""
+    from pydantic import ValidationError
+
+    try:
+        body = AnticipationRuleBody.model_validate(await request.json())
+    except (ValueError, ValidationError) as exc:           # malformed JSON, empty body, wrong shape: the 422 a declared model gave
+        raise HTTPException(status_code=422, detail="body must be JSON like {\"enabled\": true}") from exc
+    await require_feature_access(db, user, feature="proactive", action="dismiss")
+    import anticipation
+
+    state = await anticipation.set_rule(user["user_id"], rule_id, body.enabled, db=db)
+    if state is None:
+        raise HTTPException(status_code=404, detail="no such rule, or anticipation is off")
+    return state
 
 
 @router.post("/selector/run-synthetic/{target_user}")
