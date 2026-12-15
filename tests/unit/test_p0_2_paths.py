@@ -147,10 +147,35 @@ def test_exec_item_fixed_in_place_and_reverted(tmp_path):
     assert "no apply record" in tool("revert", str(man), *common).stdout
 
 
+def test_a_writable_descriptor_held_across_apply_cannot_change_the_hardened_exec(tmp_path):
+    # Codex P1 on #2628: chown/chmod does not revoke a descriptor the service user opened for writing before apply.
+    # Apply publishes a FRESH inode, so a write through the held descriptor lands on the old, unlinked one.
+    root = tmp_path / "root"
+    f = root / "opt/run.sh"
+    f.parent.mkdir(parents=True)
+    f.write_text("echo good\n")
+    os.chmod(f, 0o777)
+    os.chmod(root, 0o755)
+    man = tmp_path / "e.manifest"
+    man.write_text(f"exec run /opt/run.sh /opt/run.sh {ME} {MYGID} 0755\n")
+    common = ["--root", str(root), "--service-user", "nobody", "--state", str(tmp_path / "s.json")]
+    held = os.open(f, os.O_WRONLY)
+    try:
+        before = os.stat(f).st_ino
+        assert tool("apply", str(man), *common, "--container-stopped").returncode == 0
+        os.write(held, b"echo evil\n")                       # the attacker writes through the old descriptor
+    finally:
+        os.close(held)
+    assert os.stat(f).st_ino != before                         # negative control: the inode really changed
+    assert f.read_text() == "echo good\n" and f.stat().st_mode & 0o777 == 0o755
+    assert not [p for p in f.parent.iterdir() if p.name != "run.sh"]   # no temp file left behind
+    assert tool("verify", str(man), *common).returncode == 0
+
+
 def test_manifest_rejects_a_moving_exec_item(tmp_path):
     man = tmp_path / "bad.manifest"
     man.write_text("exec x /a/b /c/d root root 0755\n")
-    assert tool("verify", str(man)).returncode == 2
+    assert tool("verify", str(man), "--service-user", "nobody").returncode == 2   # no production account needed
 
 
 def _line(name, priv, sources, status="running"):
@@ -216,3 +241,145 @@ def test_ha_export_example_matches_the_installed_helper_line():
     assert len(re.findall(r"^HA_CONFIG = .*", helper, re.M)) == 1  # the sed in the example hits exactly one line
     assert re.search(r'^HA_CONFIG = "/srv/zoe/homeassistant"$', example, re.M)
     assert any(i[1] == "homeassistant" and i[3] == "/srv/zoe/homeassistant" for i in manifest_items())
+
+
+def _raced_tool(tmp_path):
+    """The tool with its up-front path check disabled: the state it sees is the one a service user who swaps a
+    component AFTER that check passed would leave. The pinned copy must still refuse on its own."""
+    text = TOOL.read_text()
+    check = "os.path.realpath(old) != os.path.normpath(old)"
+    assert text.count(check) == 1
+    t = tmp_path / "raced-tool"
+    t.write_text(text.replace(check, "False"))
+    return t
+
+
+def _raced(t, *args):
+    return subprocess.run([sys.executable, "-I", str(t), *args], capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("where", ["item", "ancestor"])
+def test_a_swap_after_the_check_cannot_redirect_the_root_copy(box, tmp_path, where):
+    root, man, common = box
+    secret = tmp_path / "root-only"
+    secret.mkdir()
+    (secret / "token").write_text("not for the service user\n")
+    if where == "item":            # old itself swapped for a link to a root-only directory
+        (root / "home/zoe/app").rename(root / "home/zoe/app.real")
+        (root / "home/zoe/app").symlink_to(secret)
+    else:                          # an ancestor swapped: /home/zoe -> a directory whose app is the root-only one
+        decoy = tmp_path / "decoy"
+        decoy.mkdir()
+        (decoy / "app").symlink_to(secret)
+        (root / "home/zoe").rename(root / "home/zoe.real")
+        (root / "home/zoe").symlink_to(decoy)
+    a = _raced(_raced_tool(tmp_path), "apply", str(man), *common, "--only", "app", "--container-stopped")
+    assert a.returncode != 0, a.stdout
+    assert not (root / "srv/zoe/app/token").exists(), "the root copy followed a swapped-in symlink"
+
+
+def test_a_symlink_inside_the_tree_is_copied_as_a_link(box, tmp_path):
+    root, man, common = box
+    (root / "home/zoe/app/sub/link").symlink_to("/etc/hostname")
+    a = tool("apply", str(man), *common, "--only", "app", "--container-stopped")
+    assert a.returncode == 0, a.stderr
+    copied = root / "srv/zoe/app/sub/link"
+    assert copied.is_symlink() and os.readlink(copied) == "/etc/hostname"
+    assert (root / "srv/zoe/app/sub/x").read_text() == "x\n"
+
+
+
+def test_a_planted_stamp_symlink_is_refused_and_its_target_untouched(box, tmp_path):
+    """The service user owns the old tree: a `.p0-2-moved` there that links to a host file must never be opened
+    (as root it would be truncated)."""
+    root, man, common = box
+    victim = tmp_path / "host-file"
+    victim.write_text("must survive\n")
+    (root / "home/zoe/app/.p0-2-moved").symlink_to(victim)
+    a = tool("apply", str(man), *common, "--only", "app", "--container-stopped")
+    assert a.returncode != 0 and "already contains" in a.stderr, (a.returncode, a.stderr)
+    assert victim.read_text() == "must survive\n"
+
+
+def test_a_source_that_is_not_a_directory_is_refused(box):
+    root, man, common = box
+    import shutil as _sh
+    _sh.rmtree(root / "home/zoe/app")
+    (root / "home/zoe/app").write_text("a file where a directory belongs\n")
+    a = tool("apply", str(man), *common, "--only", "app", "--container-stopped")
+    assert a.returncode != 0 and "not a directory" in a.stderr, a.stderr
+    assert not (root / "srv/zoe/app").exists()
+
+
+def test_copied_files_lose_group_and_world_write(box):
+    root, man, common = box
+    os.chmod(root / "home/zoe/app/conf.yaml", 0o666)
+    a = tool("apply", str(man), *common, "--only", "app", "--container-stopped")
+    assert a.returncode == 0, a.stderr
+    assert (root / "srv/zoe/app/conf.yaml").stat().st_mode & 0o022 == 0
+
+
+def test_an_exec_item_swapped_for_a_symlink_is_refused(tmp_path):
+    root = tmp_path / "root"
+    (root / "opt").mkdir(parents=True)
+    victim = tmp_path / "protected"
+    victim.write_text("protected\n")
+    os.chmod(victim, 0o600)
+    (root / "opt" / "run.sh").symlink_to(victim)
+    man = tmp_path / "e.manifest"
+    man.write_text(f"exec run /opt/run.sh /opt/run.sh {ME} {MYGID} 0755\n")
+    a = tool("apply", str(man), "--root", str(root), "--service-user", "nobody", "--state", str(tmp_path / "s.json"),
+             "--container-stopped")
+    assert a.returncode != 0
+    assert victim.stat().st_mode & 0o777 == 0o600, "apply changed the link target"
+
+
+def test_a_copy_that_fails_midway_is_never_published_and_the_retry_completes(box):
+    """A file-size limit makes the copy fail after its first kilobyte. The destination must not exist afterwards
+    (a direct write would leave a truncated file that the retry then takes as done), and the retry copies it all."""
+    import resource
+    import signal
+    root, man, common = box
+    big = "x" * 8192 + "\n"
+    (root / "home/zoe/app.conf").write_text(big)
+
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+    cut = subprocess.run([sys.executable, "-I", str(TOOL), "apply", str(man), *common, "--only", "conf",
+                          "--container-stopped"], capture_output=True, text=True, preexec_fn=small_files)
+    assert cut.returncode != 0, cut.stdout
+    assert not (root / "srv/zoe/conf/app.conf").exists(), "a half copy was published"
+    again = tool("apply", str(man), *common, "--only", "conf", "--container-stopped")
+    assert again.returncode == 0, again.stderr
+    assert (root / "srv/zoe/conf/app.conf").read_text() == big
+
+
+def test_a_stamp_already_in_the_source_is_refused_every_time_never_taken_as_done(box):
+    root, man, common = box
+    (root / "home/zoe/app/.p0-2-moved").write_text("")
+    for _ in range(2):   # the retry must refuse too, not trust a copied stamp
+        a = tool("apply", str(man), *common, "--only", "app", "--container-stopped")
+        assert a.returncode != 0 and "already contains" in a.stderr, a.stderr
+    assert not (root / "srv/zoe/app").exists()
+
+
+def test_revert_of_an_exec_item_swapped_for_a_symlink_is_refused(tmp_path):
+    root = tmp_path / "root"
+    (root / "opt").mkdir(parents=True)
+    script = root / "opt" / "run.sh"
+    script.write_text("#!/bin/sh\n")
+    os.chmod(script, 0o755)
+    man = tmp_path / "e.manifest"
+    man.write_text(f"exec run /opt/run.sh /opt/run.sh {ME} {MYGID} 0700\n")
+    common = ["--root", str(root), "--service-user", "nobody", "--state", str(tmp_path / "s.json")]
+    assert tool("apply", str(man), *common, "--container-stopped").returncode == 0
+    victim = tmp_path / "protected"
+    victim.write_text("protected\n")
+    os.chmod(victim, 0o600)
+    script.unlink()
+    script.symlink_to(victim)
+    r = tool("revert", str(man), *common)
+    assert r.returncode != 0
+    assert victim.stat().st_mode & 0o777 == 0o600, "revert changed the link target"
