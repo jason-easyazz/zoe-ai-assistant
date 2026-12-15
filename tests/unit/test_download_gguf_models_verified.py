@@ -363,6 +363,7 @@ case "$FAKE_HF_MODE" in
   ok) echo x > "$d/router.gguf" ;;
   partial) echo part > "$d/router.gguf"; exit 1 ;;
   partial_pinned) echo part > "$d/router.gguf"; printf right > "$d/pinned.gguf"; exit 1 ;;
+  partial_wrong_pinned) printf wrong > "$d/pinned.gguf"; exit 1 ;;
   empty) : > "$d/router.gguf" ;;
   none) : ;;
   mismatch) printf wrong > "$d/pinned.gguf" ;;
@@ -739,3 +740,59 @@ def test_router_good_file_is_accepted_beside_an_incomplete_one(env, tmp_path, mi
     assert (rd / "a-pinned.gguf").read_bytes() == b"right"
     assert not list(rd.glob("*.ready"))
     assert not any(c.startswith("hf download") for c in calls(env))
+
+
+@pytest.mark.parametrize("entry", ["incomplete_sha", "incomplete_size", "damaged"])
+def test_router_failed_cli_leaves_a_file_with_an_incomplete_or_damaged_lock_entry_alone(env, tmp_path, entry):
+    """A failed fetch must not delete a file whose models.lock entry is incomplete or damaged (the entry is the problem, not
+    the file): it stays untouched, while an unlisted partial from the same run still goes. Control: restoring the old
+    discard (keep only a verified pin) deletes pinned.gguf and this fails."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "partial_pinned"
+    ent = {"incomplete_sha": _router_entry("sha"), "incomplete_size": _router_entry("size"),
+           "damaged": dict(_router_entry("sha"), sha256="nothex")}[entry]
+    _edit_lock(env, lambda d: d["models"].append(ent))
+    r = _run_router(env)
+    rd = tmp_path / "models/functiongemma-270m"
+    assert r.returncode != 0
+    assert (rd / "pinned.gguf").read_bytes() == b"right"
+    assert not (rd / "router.gguf").exists()
+    assert not list(rd.glob("*.ready"))
+
+
+def test_router_failed_cli_discards_a_file_that_fails_its_complete_lock_entry(env, tmp_path):
+    """Negative control for the test above: with a COMPLETE entry the same failed fetch does discard the bad file."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "partial_wrong_pinned"
+    _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                   "sha256": _sha(b"right"), "bytes": 5}))
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert not (tmp_path / "models/functiongemma-270m/pinned.gguf").exists()
+
+
+def _failing_curl(env, body: bytes):
+    """A curl that leaves `body` in the .part and then fails, like a dropped connection."""
+    blob = env.server.parent / "partial-blob"
+    blob.write_bytes(body)
+    env.env["FAKE_PART_BLOB"] = str(blob)
+    _tool(env, "curl", '#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+                       'cat "$FAKE_PART_BLOB" > "$out"\nexit 18\n')
+
+
+@pytest.mark.parametrize("body,kept", [
+    (BRAIN_BYTES + b"extra", False),              # longer than the pin: can never be the file
+    (b"x" * len(BRAIN_BYTES), False),             # full length, wrong checksum
+    (BRAIN_BYTES[:300], True),                    # shorter and unprovable yet: kept so the next run resumes it
+])
+def test_failed_transfer_discards_a_damaged_part_but_keeps_a_resumable_one(env, body, kept):
+    """After a failed transfer a .part that can no longer become the file is discarded at once (no wasted extra run); a
+    shorter one is kept to resume. Control: keeping every .part (the old behaviour) fails the two discard cases."""
+    _failing_curl(env, body)
+    r = env.run()
+    assert r.returncode != 0
+    part = env.models / f"{BRAIN}.part"
+    assert part.exists() is kept
+    _one_sentence(r)

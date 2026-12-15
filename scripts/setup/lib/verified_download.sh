@@ -97,6 +97,16 @@ verified_download() {
   if [[ -z "$bytes" || ! -f "$part" || "$(_vd_size "$part")" != "$bytes" ]]; then
     # Silent always: progress output on a terminal would print ahead of the one-sentence failure message.
     if ! curl -fL -s --retry 3 -C - -o "$part" "$url"; then
+      # A shorter .part can only be judged once it is whole, so it is kept to resume. One that is already too long, or
+      # full length with the wrong checksum, can never become the file: discard it now rather than cost a wasted run.
+      if [[ -f "$part" ]]; then
+        got="$(_vd_size "$part")"
+        if (( got > bytes )) || { (( got == bytes )) && [[ "$(_vd_hash "$part")" != "$sha" ]]; }; then
+          rm -f "$part" 2>/dev/null
+          err "The download of $name stopped and left a damaged partial file, so I discarded it and you can run this again$rn."
+          return 1
+        fi
+      fi
       err "The download of $name stopped before it finished (network or server problem), so run this again and it will carry on from where it stopped$rn."
       return 1
     fi

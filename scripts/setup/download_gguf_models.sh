@@ -92,11 +92,23 @@ router_prune() {
   return 1
 }
 
-# router_discard_unproven: after a failed fetch keep only a file whose checksum matches its models.lock pin; remove the rest.
+# router_discard_unproven <before-list>: after a failed fetch, clean up only what THIS run's fetch left. <before-list> is the
+# newline-separated .gguf names present before the fetch; those are never touched. Of the rest: a file the lock pins
+# completely stays if it matches and goes if it fails; a file the lock does not list at all goes (an unproven partial);
+# a file whose lock entry is incomplete or damaged stays untouched (the entry is the problem, not the file).
 router_discard_unproven() {
-  local f
+  local before="$1" f name pin prc
   for f in "$ROUTER_DIR"/*.gguf; do
     [[ -e "$f" ]] || continue
+    name="$(basename "$f")"
+    if printf '%s\n' "$before" | grep -qxF -- "$name"; then continue; fi
+    prc=0; pin="$(lock_pin "$LOCK" "$name" 2>/dev/null)" || prc=$?
+    case "$prc" in
+      3) rm -f "$f" 2>/dev/null; continue ;;   # not pinned: nothing proves a failed fetch's file is whole
+      0) ;;
+      *) continue ;;                           # lock unreadable or entry damaged: leave the file alone
+    esac
+    if [[ "${pin%% *}" == "UNSET" || "${pin##* }" == "-" ]]; then continue; fi   # incomplete entry: leave it alone
     ROUTER_PINNED=0
     if router_file_ok "$f" && (( ROUTER_PINNED )); then continue; fi
     rm -f "$f" 2>/dev/null
@@ -125,8 +137,9 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     HF="hf"; have_cmd hf || HF="huggingface-cli"
     have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
     mkdir -p "$ROUTER_DIR" 2>/dev/null || die "I could not create the folder $ROUTER_DIR, so the router decoder was not downloaded."
+    router_before="$(cd "$ROUTER_DIR" 2>/dev/null && compgen -G '*.gguf' || true)"
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 \
-      || { router_discard_unproven; die "The router decoder download failed part way, so I removed any file that was not proven good and you can run this again or skip --with-router."; }
+      || { router_discard_unproven "$router_before"; die "The router decoder download failed part way, so I removed any file it left that was not proven good and you can run this again or skip --with-router."; }
     if ! router_prune; then
       case "$ROUTER_WHY" in
         none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
