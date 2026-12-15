@@ -341,7 +341,7 @@ def flag_all(turns: list[Turn]) -> None:
 _LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4}) +\w+ +(.*)$")
 _TIMING = re.compile(r"VOICE TIMING .*?\bsession=(\S+) path=(\S+)(.*)$")
 _CLAIM = re.compile(r"WRITE_CLAIM_BLOCKED .*?\buser=(\S+)")
-_TRAFFIC = re.compile(r"\btraffic=(\w+)")
+_TRAFFIC = re.compile(r"\btraffic(?:_class)?=(\w+)")   # the formatter suffix, or VOICE TIMING's own traffic_class= field
 
 
 def parse_log(lines: Iterable[str], since: float, until: float) -> dict:
@@ -566,9 +566,11 @@ class Budget:
     prefill_tok_s: float = 180.0
     calls: int = 0
     tokens: int = 0
+    #: a thinking model's room: decoded before the reply, so each call's time estimate carries it (0 = no thinking: unchanged)
+    think_tokens: int = 0
 
     def estimate_s(self, prompt_chars: int, out_tokens: int) -> float:
-        return 5.0 + (prompt_chars / 3.5) / max(10.0, self.prefill_tok_s) + out_tokens / max(0.5, self.decode_tok_s)
+        return 5.0 + (prompt_chars / 3.5) / max(10.0, self.prefill_tok_s) + (out_tokens + max(0, int(self.think_tokens))) / max(0.5, self.decode_tok_s)
 
     def take(self, prompt_chars: int, out_tokens: int, now: Optional[float] = None) -> bool:
         now = time.monotonic() if now is None else now
@@ -1008,7 +1010,11 @@ async def load_chat_rows(since: float, until: float, db=None) -> list[dict]:
 
     async def _q(conn):
         rows = await (await conn.execute(sql, (float(since), float(until)))).fetchall()
-        return [dict(zip(cols, tuple(r))) for r in rows]
+        rows = [dict(zip(cols, tuple(r))) for r in rows]
+        # a member's turns at or before their erase watermark are never reviewed (erase_watermark); unreadable = their rows are dropped
+        import erase_watermark
+        return await erase_watermark.keep_after(rows, owner=lambda r: r["owner"], at=lambda r: r["ts"], reader="self_review",
+                                                strict=False)
 
     if db is not None:
         return await _q(db)

@@ -2,7 +2,7 @@
 type: research
 title: Credential vault - a household password manager Zoe can use for automated sign-in without the model ever seeing a secret (field research, 2026-10-18)
 date: 2026-10-18
-status: research-only; nothing built, nothing installed, nothing changed on any live system. The design is docs/architecture/credential-vault.md.
+status: research-only when written (2026-10-18); since then code exists - labs/credential-vault/ and services/zoe-data/account_secrets.py and browser_broker.py. The design is docs/architecture/credential-vault.md.
 description: Research record behind the credential-vault design. It covers the candidates (Vaultwarden, official Bitwarden standard and Lite, KeePassXC, Infisical, OpenBao) with licence, release cadence, arm64, RAM, backup and admin hardening, and Vaultwarden's audit and advisory history; how a broker reads a Bitwarden-protocol vault (the bw CLI and bw serve, rbw, the Bitwarden SDK licences); Bitwarden's agent projects and 1Password's agentic autofill; origin binding (Bitwarden URI match types, the Public Suffix List, CDP frame origins, the iframe and extension-clickjacking attack history); the 2FA trade-off; and a read-only survey of the live box (systemd, TPM, privileges, disk encryption, RAM).
 builds_on: docs/research/zoe-action-agent-2026-10.md (section 3.3 "logging in without Zoe knowing the password", section 6.0 spine), docs/architecture/zoe-abilities.md section 5 (the proposed account_secrets vault), services/zoe-data/browser_broker.py, services/zoe-data/agent_safety.py
 ---

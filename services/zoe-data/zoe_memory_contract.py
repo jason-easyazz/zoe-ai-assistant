@@ -1,6 +1,6 @@
 """Zoe memory contract for Zoe's governed self-evolution harness.
 
-This module defines the typed event/relationship shape that Hindsight,
+This module defines the typed event/relationship shape that
 Graphiti-style graphs, MemPalace, Graphify, and Multica can share without
 making any one backend the source of truth during the bake-off phase.
 """

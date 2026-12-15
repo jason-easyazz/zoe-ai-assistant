@@ -62,6 +62,36 @@ then the run. `DATA_BASE` is the scratch zoe-data for the whole run; the live cl
 live `POSTGRES_URL` is read in one place only, to refuse a stack that reaches the live server (`assert_not_live`: the live host and
 port - any database on it - or 5432 on this box). Results carry `scratch` (tag, ports, RAM; never the DSN or a token).
 
+## The environment the scratch stack reads (2026-12-06)
+
+`service_env` (the flags the scratch zoe-data copies, and the live DSN it refuses) now reproduces what systemd hands the live
+`zoe-data.service`: `Environment=` first, then every `EnvironmentFile` in the order `systemctl --user show zoe-data.service -p
+EnvironmentFiles` lists them (the `(ignore_errors=...)` suffix is dropped), a later file winning. Today that is the service `.env`,
+the hermes `.env`, then `~/.config/zoe/switch-on.env` (a drop-in, loaded last, so the house's switch-on flags win). systemd's rule is
+that an EnvironmentFile overrides `Environment=`, and the code applies them in that order. Without `systemctl`, or when the unit does
+not load this `service_dir`'s `.env` (a worktree, a test), it falls back to the old read (repo-root `.env`, then the service `.env`);
+either way it logs which source was used, file names only, never a value. `ZOE_HARNESS_UNIT_ENV=0` forces the old read.
+
+**History, stated plainly.** Before this change the read was the repo-root `.env` plus the service `.env` only, so every run of the
+bar, the day-sim and the person bench measured the stack with every switch-on flag OFF (`ZOE_ROUTER_POLICY`, the `ZOE_OS_*=kernel`
+area flags, and the rest of `switch-on.env`), while the house runs them ON. Results before this change are for the flags-off
+configuration. The scratch overrides still win over the unit env (scratch DB, tokens, ports, HOME, every house URL black-holed).
+
+**What the flags-on scratch stack can write.** The stack's HOME is the scratch root, so the Zoe OS state directory (the kernel
+socket's home; `ZOE_OS_SHADOW_DIR` is a location name and is never copied) is a scratch path with no kernel behind it: a door's ask
+is "not checked" and the change proceeds as it did with the door off, so no kernel record reaches the live kernel. Home Assistant,
+Music Assistant and every other house endpoint point at the black hole, and the database is the scratch one. `ZOE_OS_HOME` is not
+copied (its name ends in `_HOME`, which the location filter drops), so the home door stays off in the scratch stack; that is the safe
+side and a known difference from the house.
+
+**Not changed, and still flags-off: the in-process replay.** `services/zoe-data/tests/replay_samples.py` (the voice regression
+probe's replay) has its own `_load_env`, which reads only `services/zoe-data/.env` and so also runs without `switch-on.env`. It was
+left alone on purpose: it runs on the real HOME against the live database, so with the kernel doors on its turns would ask the LIVE
+Zoe OS kernel and leave ask records there, which the probe's cleanup (soft-delete of `events` and `list_items` rows) does not cover,
+and nothing in the door or the home sender refuses a `probe`-class turn (the traffic class labels records; it is not a guard). Its
+writes today are stopped at the seams that exist (`allow_writes=False` in-process, the replay marker at the brain sidecar). Making
+the replay match the house needs a probe-class refusal at the door first; that is open work.
+
 ## Limits, stated plainly
 
 - A code path that hardcodes `http://127.0.0.1:8000` reaches the LIVE service, which trusts loopback callers. The two that did

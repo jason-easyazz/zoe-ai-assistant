@@ -205,6 +205,30 @@ const WRITE_TOOL_CASES: Array<{
     successPattern: /Lights off\./,
   },
   {
+    name: 'home',
+    // A climate setting: temperature (+ room) as smart_home slots; never an entity id, never a light.
+    input: { action: 'set', temperature: 22, room: 'bedroom' },
+    expectedPayload: {
+      user_id: ACTING_USER,
+      intent: 'smart_home',
+      slots: { temperature: 22, room: 'bedroom' },
+    },
+    dryRunPattern: /WRITE DISABLED.*setting the bedroom heating or air conditioner.*NOT/i,
+    successPattern: /Set the bedroom air conditioner to 22 degrees\./,
+  },
+  {
+    name: 'home',
+    // A change and a mode, no room: `change` crosses as `delta`.
+    input: { action: 'set', change: -2, mode: 'cool' },
+    expectedPayload: {
+      user_id: ACTING_USER,
+      intent: 'smart_home',
+      slots: { delta: -2, mode: 'cool' },
+    },
+    dryRunPattern: /WRITE DISABLED.*setting the heating or air conditioner.*NOT/i,
+    successPattern: /Set the air conditioner to cool, 2 degrees cooler\./,
+  },
+  {
     name: 'media',
     input: { action: 'control', command: 'pause' },
     expectedPayload: {
@@ -351,6 +375,11 @@ function dispatchResult(intent: string, slots: Record<string, unknown>): string 
     const dir = String(slots.direction ?? '');
     if (dir === 'set') return `Set my speaking volume to ${slots.level}.`;
     return `Turned my speaking volume ${dir}.`;
+  }
+  if (intent === 'smart_home' && (slots.temperature !== undefined || slots.delta !== undefined || slots.mode !== undefined)) {
+    const where = slots.room ? `the ${String(slots.room).replace(/_/g, ' ')} air conditioner` : 'the air conditioner';
+    if (slots.temperature !== undefined) return `Set ${where} to ${slots.temperature} degrees.`;
+    return `Set ${where} to ${slots.mode}, ${Math.abs(Number(slots.delta))} degrees cooler.`;
   }
   if (intent === 'smart_home') {
     const labels: Record<string, string> = { turn_on: 'on', turn_off: 'off', dim: 'dimmed', brighten: 'brightened' };

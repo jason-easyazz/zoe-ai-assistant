@@ -4,10 +4,11 @@ Readers used to query ``events`` themselves and got it wrong the same ways: matc
 before the window vanished), never expanded a repeat (a weekly event showed on its first date only), read ``cancelled``
 events out as real, and let a voice/tool edit change an event its provider owns. ``events_in_window`` fixes all four for the
 readers that use it: the calendar list and today routes, the MCP ``calendar_list_events`` / ``calendar_today`` tools, the
-``intent_router`` calendar show and daily briefing, and the Skybridge calendar show. NOT yet on it (named follow-up): the
-anticipation loop's own query (it shares only ``repeat_rule``), ``proactive/triggers/morning_checkin``, ``proactive/selector``
-and the pendant day review's duplicate check (``omi_day_review._on_calendar``). ``load_for_write`` + ``is_writable`` /
-``refusal`` are the rule every update and delete path uses.
+``intent_router`` calendar show and daily briefing, the Skybridge calendar show, the anticipation loop (night pass and its
+re-checks, the member's OWN events), ``proactive/triggers/morning_checkin``, ``proactive/selector`` and the pendant day review's
+duplicate check (``omi_day_review._on_calendar``). Still reading ``events`` directly, by design: the write paths (the routers,
+the Skybridge move/delete target lookups, ``calendar_forget``, ``calendar_ical``) and the single-row ``GET /events/{id}``.
+``load_for_write`` + ``is_writable`` / ``refusal`` are the rule every update and delete path uses.
 
 Time (docs/architecture/calendar-data-model.md section 5.1): ``start_date`` / ``start_time`` are the wall clock in the
 event's own ``timezone``; no zone = floating (read as household time); all-day = a date (inclusive ``end_date``). An
@@ -33,9 +34,11 @@ _COUNT_SCAN_DAYS = 3660               # a COUNT rule is counted from its anchor;
 _OVERRIDE_PAD_DAYS = 31               # an override's original date this far before the window may still be inside it (multi-day)
 
 #: Sources whose rows are a provider's copy: Zoe has no write-back, so an edit here would silently fork the event.
-PROVIDER_SOURCES = frozenset(("ha", "caldav", "google", "microsoft"))
+#: ``subscription`` = a read-only subscribed calendar feed (an ICS address); ``ics`` = a file imported once, which stays editable.
+PROVIDER_SOURCES = frozenset(("ha", "caldav", "google", "microsoft", "subscription"))
 SOURCE_LABELS = {"local": "Zoe", "ics": "an imported calendar file", "ha": "Home Assistant",
-                 "caldav": "a CalDAV calendar", "google": "Google Calendar", "microsoft": "Outlook"}
+                 "caldav": "a CalDAV calendar", "google": "Google Calendar", "microsoft": "Outlook",
+                 "subscription": "a subscribed calendar"}
 
 _REPEAT_WORDS = {"daily": ("DAILY", 1), "weekly": ("WEEKLY", 1), "fortnightly": ("WEEKLY", 2), "biweekly": ("WEEKLY", 2),
                  "monthly": ("MONTHLY", 1), "yearly": ("YEARLY", 1), "annually": ("YEARLY", 1), "annual": ("YEARLY", 1)}
@@ -100,6 +103,12 @@ def _date(raw: Any) -> Optional[date]:
 
 def _truthy(value: Any) -> bool:
     return str(value).strip().lower() in ("1", "true", "t", "yes")
+
+
+def repeat_understood(row: dict) -> bool:
+    """False when the row carries a repeat rule this module cannot read (it would show its base date only)."""
+    raw = str(row.get("rrule") or "").strip() or str(row.get("recurring") or "").strip()
+    return not raw or _rule_with_bounds(raw)[0] is not None
 
 
 def is_recurring(row: dict) -> bool:
@@ -244,10 +253,15 @@ def _visibility_sql(user_id: str, own_only: bool, include_busy: bool) -> "tuple[
     return "(visibility = 'family' OR user_id = ?)", [user_id]
 
 
+# What a busy-only read selects: when and for whom, nothing about what (no title / location / description / category).
+_BUSY_COLUMNS = ("id, user_id, visibility, start_date, end_date, start_time, end_time, all_day, recurring, rrule, rdates, exdates,"
+                 " recurrence_id, series_id, status, timezone, end_timezone")
+
+
 async def events_in_window(db, user_id: str, start: Any, end: Any, *, include_cancelled: bool = False,
                            own_only: bool = False, include_busy: bool = False,
                            category: Optional[str] = None, pg_fetch: bool = False,
-                           expand: bool = True) -> "list[dict]":
+                           expand: bool = True, busy_only: bool = False) -> "list[dict]":
     """Occurrences overlapping the household-local dates ``[start, end]`` (inclusive), sorted: per day all-day first,
     then by time. Each is ``{event_id, instance_key, series_start_date, date, start_time, end_date, end_time, title, location, category, all_day,
     is_recurring, read_only, source, source_label, calendar_id, status, event}`` where ``event`` is the full row (its
@@ -260,7 +274,11 @@ async def events_in_window(db, user_id: str, start: Any, end: Any, *, include_ca
     ``expand=False``: the STORED rows instead - each master and override row once, unshifted (``event`` is the row as
     stored, no override suppression), for any caller that exports, syncs, diffs or writes: an expanded occurrence carries
     the master's rrule / exdates under its own date and must never be written back. Same window, visibility and
-    cancelled rules; a repeating master is included when any of its occurrences falls in the window."""
+    cancelled rules; a repeating master is included when any of its occurrences falls in the window.
+
+    ``busy_only``: ONLY other members' ``busy`` events (never the caller's, never a family one), and the query selects the
+    timing columns alone (``_BUSY_COLUMNS``): no title, location, description or category ever leaves the database. Each
+    occurrence carries a None title and location. For a caller that may know WHEN a member is busy and nothing else."""
     w0, w1 = _date(start), _date(end)
     if w0 is None:
         raise ValueError("events_in_window needs a start date")
@@ -268,11 +286,11 @@ async def events_in_window(db, user_id: str, start: Any, end: Any, *, include_ca
     if w1 < w0:
         return []
     w1 = min(w1, w0 + timedelta(days=MAX_WINDOW_DAYS))
-    vis, params = _visibility_sql(user_id, own_only, include_busy)
+    vis, params = ("visibility = 'busy' AND user_id <> ?", [user_id]) if busy_only else _visibility_sql(user_id, own_only, include_busy)
     # a zoned event's own-frame date can sit one day either side of the household date: pad, then filter exactly below
     # An override row is fetched by its ORIGINAL date (recurrence_id) too, so one moved out of the window still suppresses
     # its master's instance there; one whose moved date overlaps the window is fetched like any event.
-    sql = (f"SELECT * FROM events WHERE {vis} AND COALESCE(deleted, 0) = 0 AND ("
+    sql = (f"SELECT {_BUSY_COLUMNS if busy_only else '*'} FROM events WHERE {vis} AND COALESCE(deleted, 0) = 0 AND ("
            "(start_date <= ? AND (COALESCE(NULLIF(end_date, ''), start_date) >= ? OR COALESCE(recurring, '') <> ''"
            " OR COALESCE(rrule, '') <> '' OR COALESCE(rdates, '') NOT IN ('', '[]')))"
            " OR (COALESCE(recurrence_id, '') <> '' AND substr(recurrence_id, 1, 10) BETWEEN ? AND ?))")
