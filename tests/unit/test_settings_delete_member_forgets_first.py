@@ -42,10 +42,14 @@ def test_a_failed_erase_stops_before_the_permanent_delete_and_deleted_is_said_on
 
 # ── Behavioural: run the real deleteUser under node with a stubbed apiCall ──
 import json
+import os
 import shutil
 import subprocess
 
 _NODE = shutil.which("node")
+if _NODE is None and os.environ.get("CI"):
+    # Fail closed under CI: a missing Node must not silently skip every behavioural case (tests/AGENTS.md).
+    raise RuntimeError("node is required in CI for the member-delete behavioural tests")
 
 
 def _run(*, me="u-admin", target="u-kid", forget="ok", whoami_fails=False, current_known=True, switch_off="ok"):
@@ -88,7 +92,7 @@ def _said_deleted(r):
     return any("User deleted" in t[0] for t in r["toasts"])
 
 
-needs_node = pytest.mark.skipif(_NODE is None, reason="node not installed")
+needs_node = pytest.mark.skipif(_NODE is None, reason="node not installed (non-CI)")
 
 
 _OFF, _GONE = "DELETE /api/admin/users/u-kid", "DELETE /api/admin/users/u-kid?permanent=true"
