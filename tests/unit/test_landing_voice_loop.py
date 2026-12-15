@@ -106,6 +106,7 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     assert log.count("voice-loop #8 draft or unresolved review thread(s) - dropped") == 1
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10", "7"]
     assert (rig.home / "voice-waiting.txt").read_text().split()[0] == "8", "8 waits (threads still open), not lost"
+    assert "8" not in queued(), "a waiting PR is not also left in voice-pending.txt"
     st = json.loads(rig.state_file.read_text()); st["threads"]["8"] = {"total": 1, "unresolved": []}; rig.set_state(st)
     r = cycle()                                       # third cycle: 8's threads answered -> back in the queue with no other step
     assert r.returncode == 0, r.stdout + r.stderr
@@ -300,6 +301,11 @@ def test_waiting_checks_are_rate_limited(rig):
     pf.write_text(""); wf.write_text("7 /w/7 b7 pr7\n")
     n = len(rig.gh_calls()); call()
     assert len(rig.gh_calls()) == n and pf.read_text() == "", "second call inside the window makes no GitHub call"
+    over = lambda: subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                                  env=rig.env(ZOE_LANDING_WAITING_EVERY_S="0", ZOE_LANDING_WAITING_BUDGET_S="0"),
+                                  capture_output=True, text=True, timeout=60)
+    n = len(rig.gh_calls()); over()
+    assert len(rig.gh_calls()) == n and wf.read_text().startswith("7 "), "budget spent: the scan stops, entries stay waiting"
 
 
 # ---- second review round (2026-10-29) ----------------------------------------------------------------------------

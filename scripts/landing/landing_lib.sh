@@ -82,12 +82,15 @@ PY
 landing_promote_waiting(){
   local wf=$1 pf=$2 pr rest st n keep stamp="$1.checked" now
   [ -s "$wf" ] || return 0
-  # bounded so it never holds up ready voice PRs: at most once every ZOE_LANDING_WAITING_EVERY_S (300 s), each gh call capped at 15 s
+  # bounded so it never holds up ready voice PRs for long: at most once every ZOE_LANDING_WAITING_EVERY_S (300 s), each gh call capped
+  # at 15 s, and the WHOLE scan capped at ZOE_LANDING_WAITING_BUDGET_S (30 s) - entries not reached stay waiting for the next scan
+  local start budget=${ZOE_LANDING_WAITING_BUDGET_S:-30}
   now=$(date +%s); [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${ZOE_LANDING_WAITING_EVERY_S:-300}" ] || return 0
-  echo "$now" > "$stamp"
+  echo "$now" > "$stamp"; start=$now
   keep=$(mktemp)
   while read -r pr rest; do
     [ -z "$pr" ] && continue
+    if [ $(( $(date +%s) - start )) -ge "$budget" ]; then echo "$pr $rest" >> "$keep"; continue; fi
     st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$keep"; continue; }
     case "$st" in MERGED*|CLOSED*) continue;; "OPEN false") ;; *) echo "$pr $rest" >> "$keep"; continue;; esac
     n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable

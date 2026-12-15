@@ -25,6 +25,7 @@ while true; do
       requeue-front) echo "[$(date '+%F %T')] voice-loop #$pr probe passed but not merged - re-queued at the FRONT" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/queue-voice-front.txt";;
       drop) :;;
       drop-waiting) grep -qE "^$pr " "$P/voice-waiting.txt" 2>/dev/null || echo "$pr $rest" >> "$P/voice-waiting.txt"
+        sed -i "/^$pr /d" "$P/voice-pending.txt" 2>/dev/null || true   # autoland may have re-added it while the batch ran
         echo "[$(date '+%F %T')] voice-loop #$pr draft or unresolved review thread(s) - dropped from the voice queue to voice-waiting.txt (re-queued once answered)" >> "$LANDING_LOG";;
       drop-held) echo "[$(date '+%F %T')] voice-loop #$pr on a hold list - dropped from the voice queue (autoland re-queues it once released)" >> "$LANDING_LOG";;
       *) echo "$pr $rest" >> "$P/voice-pending.txt";;
