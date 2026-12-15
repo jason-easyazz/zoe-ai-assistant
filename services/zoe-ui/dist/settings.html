@@ -1676,8 +1676,10 @@ function confirmRoleChange(name, from, to) {
 async function loadUsers() {
   const tbody = document.getElementById('users-tbody');
   try {
-    const data = await apiCall('GET', '/api/admin/users');
-    const users = data.users || data || [];
+    // Inactive members stay listed: a delete whose erase failed leaves the sign-in switched off, and its row (with Delete) is the
+    // only way to finish. The sign-in service's own built-in account is never a member row.
+    const data = await apiCall('GET', '/api/admin/users?active_only=false');
+    const users = (data.users || data || []).filter(u => u.user_id !== 'system');
     usersById = {};
     for (const u of users) usersById[u.user_id] = u;
     if (!users.length) {

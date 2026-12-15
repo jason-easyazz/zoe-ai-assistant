@@ -137,3 +137,12 @@ def test_unknown_signed_in_user_fails_closed():
     r = _run(current_known=False, whoami_fails=True)
     assert not [c for c in r["calls"] if c.startswith(("POST ", "DELETE "))]
     assert not _said_deleted(r)
+
+
+def test_the_member_list_keeps_switched_off_members_so_delete_can_be_finished():
+    """After a failed erase the sign-in is off; the list must still show that member (the sign-in service hides inactive
+    accounts unless asked), or "Press Delete again" has no row to press. Control: the default request would hide them."""
+    body = _HTML[_HTML.index("async function loadUsers()"):_HTML.index("async function loadSystemInfo")]
+    assert "'/api/admin/users?active_only=false'" in body
+    assert "apiCall('GET', '/api/admin/users')" not in body
+    assert "u.user_id !== 'system'" in body
