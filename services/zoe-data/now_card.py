@@ -11,6 +11,7 @@ SYSTEM prompt after the user-model card. ``shadow`` logs ids and sizes per turn 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime as _dt
 import hashlib
 import json
@@ -276,12 +277,18 @@ async def _facts(uid: str, mutes: list, svc: Any) -> tuple:
     return tuple(out)
 
 
+_CMODE: "contextvars.ContextVar" = contextvars.ContextVar("now_card_commitments_mode", default=None)
+
+
 async def _promises(uid: str, mutes: list) -> tuple:
     """Open promises Zoe made this member (``commitments``): a private or off-the-wall subject (health, money, grief ...), a muted
     one or a forgotten one is left out, as for every other line."""
     import commitments
 
-    rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
+    cmode = _CMODE.get() or commitments.mode()        # the build's one mode read (``rebuild`` sets it); a direct caller reads it itself
+    if cmode == "shadow":      # a promise that cannot fire (shadow arms nothing) must not be listed; off = main (the old read)
+        return ()
+    rows = await commitments.open_promises(uid, PROMISES_MAX * 2, cmode=cmode)
     return tuple((cid, due, about, kind) for cid, kind, due, about in rows
                  if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
 
@@ -368,6 +375,28 @@ def invalidate(uid: Optional[str] = None) -> None:
         _ROWS.pop(uid, None)
 
 
+#: the longest a rebuild waits for the durable erase mark; past it the read fails CLOSED (the card is removed, rebuilt next pass)
+_ERASE_MARK_READ_S = 5.0
+
+
+def mark_dirty(uid: str) -> bool:
+    """The commitments ledger gained a row for ``uid``: drop the cached row and rebuild the card in the background. A no-op (False)
+    while the card is off or the id is ineligible; never raises, never waits."""
+    try:
+        uid = (uid or "").strip()
+        if not uid or mode() == "off" or build_eligible(uid):
+            return False
+        invalidate(uid)
+        import user_erase_gate as erase_gate
+
+        import erase_watermark
+
+        _spawn(rebuild(uid, scheduled_at=erase_gate.generation(uid), scheduled_clock=erase_watermark._now()))       # the generation at SCHEDULING: an erase after it drops the write
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _no_table(exc: BaseException) -> bool:
     """No 0067 table, or a process that NEVER had a database (a lab, a bare test). One that had a pool and lost it is a fault."""
     text = f"{type(exc).__name__} {exc}".lower()
@@ -393,7 +422,8 @@ def build_eligible(uid: str, allow_synthetic: bool = False) -> str:
     return ""
 
 
-async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False) -> dict:
+async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False,
+                  scheduled_at: Optional[int] = None, scheduled_clock: Any = None) -> dict:
     """Build and store one member's card (the night pass); a no-op while off. Never raises."""
     uid = (uid or "").strip()
     if mode() == "off":
@@ -402,9 +432,29 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
     if why:
         return {"status": "skipped", "reason": why}
     try:
+        import commitments
+
+        cmode = commitments.mode()
+        guarded = cmode != "off"        # the ONE flag read of a build (passed down to every reader): off = main (no erase-gate import, no generation read, no extra forgotten read)
+        if guarded and scheduled_at is not None:      # a background rebuild (``mark_dirty``) checks the erase generation it was scheduled at; the
+            import user_erase_gate as erase_gate     # night pass keeps its own ``erase_watermark`` rule alone, as before
+
+            gen = scheduled_at
+        durable = guarded and scheduled_at is not None
+        if durable:
+            import erase_watermark as _ew
+
+            gather_started = _ew._now()
+            # the EARLIEST moment this rebuild could have been triggered: a delete can write its mark before the queued rebuild starts to
+            # gather, and the gather then still reads source data the delete has not removed yet
+            trigger = min(scheduled_clock, gather_started) if scheduled_clock is not None else gather_started
         now = _local_today()
         today = today or now.date()
-        inp, errors = await gather(uid, today, svc)
+        token = _CMODE.set(cmode)
+        try:
+            inp, errors = await gather(uid, today, svc)
+        finally:
+            _CMODE.reset(token)
         lines = compose(inp, today)
         text = render(today.isoformat(), lines)
         card = json.dumps({"built_on": today.isoformat(), "lines": lines}, ensure_ascii=False, sort_keys=True)
@@ -422,7 +472,49 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             await _store.remove(uid)
             invalidate(uid)
         # lines gathered before the member's erase (a night pass): checked right before and right after the write
-        if await erase_watermark.guarded_write(uid, "now_card", write, undo) is None:
+        # A rebuild that started before a member erase / a forget must not write after it (it would bring deleted content back): the write
+        # runs under the member's erase gate (held through the commit), is dropped when the erase generation moved since it was scheduled,
+        # and is dropped when the finished card now names something forgotten (the forget ledger is read at WRITE time, strict).
+        if not guarded:      # ZOE_COMMITMENTS=off is main exactly: today's write
+            written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+        else:
+            # No lock is held here: the member erase takes the erase gate under the memory lock and runs ``forget_user`` (this module) from
+            # inside it, so a rebuild that waited on the gate could deadlock it. The same pre / post check as ``erase_watermark`` instead:
+            # drop the write when an erase moved the generation since scheduling, and undo a card this write CREATED when one lands during it.
+            if scheduled_at is not None and erase_gate.generation(uid) != gen:
+                return {"user_id": uid, "status": "erased_since_scheduled"}
+            if await _forgotten(uid, text):
+                return {"user_id": uid, "status": "forgotten_since_gather"}
+            written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+            if written is not None and scheduled_at is not None and erase_gate.generation(uid) != gen:
+                if written:
+                    await undo(uid)
+                return {"user_id": uid, "status": "erased_since_scheduled"}
+            if written is not None and durable:
+                # The erase generation is process-local, so a member deleted by ANOTHER process (a night job, an admin / CLI path, a second
+                # worker) while this rebuild gathered is invisible to it. ``delete_user`` first writes the DURABLE erase mark
+                # (``erase_watermark``, one row in the forget ledger table): one read after the write; a mark at or after the gather start,
+                # or an unreadable mark (fail closed: the card is derived and rebuilt next pass), removes the card.
+                try:
+                    state = await asyncio.wait_for(_ew.mark_state(uid), _ERASE_MARK_READ_S)      # bounded: a stuck store must not hang the background task
+                    # REAL state, not a clock guess: IN PROGRESS (the delete wrote its START mark and not its END mark) suppresses the card
+                    # whatever the mark's age - a long delete that already removed the card but not every source must not see a new card
+                    # written from a source it has yet to erase; a DONE mark suppresses it only when at or after the earliest trigger. If
+                    # a crashed delete_user leaves IN_PROGRESS, the member's cards stay suppressed until a delete is re-run: fail closed.
+                    erased = state is not None and (state[1] or state[0] >= trigger)
+                except Exception:  # noqa: BLE001
+                    erased = True
+                if erased:
+                    await undo(uid)
+                    return {"user_id": uid, "status": "erased_since_scheduled"}
+            if written is not None and await _forgotten(uid, text):
+                # a forget completed between the pre-check and the write landing (it had already removed the old card, then this write put
+                # earlier-gathered content back): the ledger is read AGAIN after the write, over the whole rendered card (every line, not
+                # only promises), and the card is removed - it is rebuilt without the forgotten thing on the next pass. Main had only the
+                # night pass's erase watermark here and no forget check at all, so this is stronger than main; it takes no lock.
+                await undo(uid)
+                return {"user_id": uid, "status": "forgotten_since_gather"}
+        if written is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
         # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written
         # promises; any no longer open (or an unreadable check) removes the card. A forget after this check is caught by
@@ -432,7 +524,7 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             try:
                 import commitments
 
-                still = await commitments.still_open(uid, pids)
+                still = await commitments.still_open(uid, pids, armed=True, cmode=cmode)
             except Exception:  # noqa: BLE001 - cannot check: fail closed
                 still = {}
             if any(p not in still for p in pids):
@@ -495,7 +587,7 @@ async def _row(uid: str) -> Optional[tuple]:
     return row
 
 
-async def _live(uid: str, lines: list, svc: Any = None) -> list:
+async def _live(uid: str, lines: list, svc: Any = None, cmode: Optional[str] = None) -> list:
     """The stored lines whose sources still stand now; each check fails closed (the line is dropped)."""
     import restraint
 
@@ -538,7 +630,10 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
         try:
             import commitments
 
-            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            cmode = cmode or commitments.mode()
+            if cmode == "shadow":      # a card stored while enforcing: a promise that cannot fire is not served; off = main
+                raise RuntimeError("promises are listed only in enforce")
+            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids, armed=True, cmode=cmode)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
             promised = None
@@ -587,7 +682,9 @@ async def card_for(uid: str, *, now: Optional[_dt.datetime] = None, svc: Any = N
     card_json, _text, _ver, built_on = row
     if not _fresh(built_on, _local_today(now)):
         return "", [], "stale"
-    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc)
+    import commitments
+
+    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc, cmode=commitments.mode())      # the ONE flag read of a serve
     if not lines:
         return "", [], "empty"
     text = render(built_on, lines)
@@ -615,9 +712,26 @@ def _spawn(coro: Any) -> None:
     task.add_done_callback(_PENDING.discard)
 
 
+def _waitable(pending: set) -> list:
+    """The unfinished tasks of ``pending`` this loop can await. A FINISHED task is dropped here, not left to its done-callback (that
+    callback never runs when the task's loop closed first, and ``drain`` then spun forever: the CI hang of 2026-12-09); so is a
+    task whose loop has closed (it can never finish). Another live loop's task is skipped."""
+    loop = asyncio.get_running_loop()
+    mine = []
+    for t in list(pending):
+        if t.done() or (t.get_loop() is not loop and t.get_loop().is_closed()):
+            pending.discard(t)
+        elif t.get_loop() is loop:
+            mine.append(t)
+    return mine
+
+
 async def drain() -> None:
-    while _PENDING:
-        await asyncio.gather(*list(_PENDING), return_exceptions=True)
+    while True:
+        mine = _waitable(_PENDING)
+        if not mine:
+            return
+        await asyncio.gather(*mine, return_exceptions=True)
 
 
 async def _measure(uid: str, m: str, svc: Any = None) -> str:

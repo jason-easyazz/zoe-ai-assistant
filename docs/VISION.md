@@ -19,7 +19,7 @@ Not a chatbot. A presence that grows with you.
 - **The brain is the Flue 2.x sidecar on :3579** (`labs/flue-zoe-brain-2x/`) — the Pi
   agent hosted by Flue, running the Gemma 4 E4B+MTP rock. Everything routes through it;
   the older multi-tool scaffolding gets hidden behind it. `services/zoe-core` is the
-  legacy lane (kept as the in-code default until the brain-lane cleanup, B1, lands).
+  legacy lane (kept for `ZOE_BRAIN_BACKEND=core`; the in-code default is `flue`).
 - **Local-first & private.** Gemma brain + Moonshine STT + Kokoro voice + MemPalace
   memory — all on-device. Nothing leaves the box unless Jason opts in.
 - **Samantha-grade memory** — local, fast, no-nightly, reflective (the "live → idle →

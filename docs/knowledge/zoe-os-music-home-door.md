@@ -209,7 +209,10 @@ full adult's change is sent `not_checked`; anyone else only on a device set `eve
 
 **What the data model knows.** Classes: yes (the entity id's domain). Rooms: the room table (a panel's room, and each device's
 room, set on the panel or the phone) resolves "the light" at that panel and "set the bedroom to 21"; there is no link from a
-member to a room, so "a child's own room" cannot be used and is not part of any setting.
+member to a room, so "a child's own room" cannot be used and is not part of any setting. A TYPED request on a panel carries its
+panel id, so it is always room-scoped. A SPOKEN one is room-scoped only with `ZOE_ROOM_VOICE` on (default off): the voice lane's
+stored context carries no panel id, and with the flag the resolver reads the panel that heard the turn
+(`skybridge_service._room_eids_for_context`); with it off a spoken "turn on the light" has no room and asks, as before.
 
 ## 5. What crosses the socket and reaches the log [code]
 

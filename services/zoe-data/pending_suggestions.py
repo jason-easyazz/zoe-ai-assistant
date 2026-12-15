@@ -218,13 +218,14 @@ async def _drop_offer(db, offer_id) -> None:
 async def withdraw_matching(user_id: str, matches, *, plan_only: bool = False) -> int | list[str]:
     """Delete the member's un-resolved offers whose words satisfy ``matches(text) -> bool`` (a TOPIC forget: "forget that I told
     you about my sister" left "add Bea (your sister) as a contact?" pending, QA round 9). The topic is not a name, so the
-    forgotten-entity filter above never saw it. RAISES on a store failure (the forget is then not confirmed)."""
+    forgotten-entity filter above never saw it. An ANTICIPATION offer goes in any state: its answered rows are kept (they are the
+    learning loop's votes) and still hold the event's words. RAISES on a store failure (the forget is then not confirmed)."""
     gone = []
     try:
         async with get_db_ctx() as db:
             rows = await db.fetch(
                 "SELECT id, action_type, description, offer_phrase, pre_filled_slots FROM pending_suggestions "
-                "WHERE user_id = $1 AND resolved = 0", user_id)
+                "WHERE user_id = $1 AND (resolved = 0 OR action_type = 'anticipation')", user_id)
             for r in rows:
                 if str(r["action_type"] or "") in _FORGET_EXEMPT:
                     continue
@@ -934,6 +935,10 @@ def _read_hint(title: str, hint: str) -> tuple[str | None, str | None]:
 
     parsed = _extract_simple_reminder_slots(f"remind me to {title} {hint}") or {}
     left = _HINT_JOINERS.sub("", str(parsed.get("title") or "")).strip().lower()
+    if parsed and left == title.strip().lower() and parsed.get("date_unclear"):
+        # A day this year that has only just gone ("on the 3rd of December", said on the 7th): NOT understood. Never fall through
+        # to the other reading, which would roll it to next year and save that without asking.
+        return None, None
     if parsed and left == title.strip().lower():
         return parsed.get("date") or None, parsed.get("time") or None      # the grammar consumed the whole hint
     # the grammar read none of it, or only a part (its date would then be a default, not what was said): the other reading
