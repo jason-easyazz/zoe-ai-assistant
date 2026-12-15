@@ -82,3 +82,50 @@ async def test_a_scoped_read_out_is_pushed_to_its_panel_and_never_enqueued(monke
     await getattr(v, helper)("panel-a", "Check-up at 9", turn_key="t1")
     assert sent == [("panel_panel-a", "panel_navigate"), ("panel_panel-a", "show_card")]
     assert queued == []
+
+
+def _count_queue(monkeypatch):
+    queued = []
+
+    class _Cur:
+        async def fetchone(self):
+            return None
+
+    class _Db:
+        async def execute(self, *_a, **_k):
+            return _Cur()
+
+    async def _get_db():
+        yield _Db()
+
+    async def _enqueue(_db, **kw):
+        queued.append((kw["action_type"], kw["idempotency_key"]))
+
+    monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=_get_db))
+    monkeypatch.setattr(ui_orchestrator, "enqueue_ui_action", _enqueue)
+    monkeypatch.setattr(v, "_skybridge_only", lambda: False)
+    return queued
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("helper,prefix", [("_broadcast_reminder_ui", "voice_reminder"), ("_broadcast_calendar_ui", "voice_calendar")])
+async def test_a_scoped_write_with_no_push_subscriber_still_waits_in_the_queue(monkeypatch, helper, prefix):
+    """A reminder or event just MADE keeps main's behaviour: with nobody on the push channel its navigation and confirmation
+    card are queued for the panel's poll. CONTROL: the same helper for a read-out (durable left off) queues nothing."""
+    _panel_offline(monkeypatch)
+    queued = _count_queue(monkeypatch)
+    await getattr(v, helper)("p1", "Done.", turn_key="t1", durable=True)
+    assert queued == [("panel_navigate", f"{prefix}_nav_p1_t1"), ("show_card", f"{prefix}_card_p1_t1")]
+    queued.clear()
+    await getattr(v, helper)("p1", "You have 2 events today.", turn_key="t2")
+    assert queued == []
+
+
+def test_the_write_call_sites_ask_for_the_queue_and_the_read_outs_do_not():
+    import inspect
+
+    src = inspect.getsource(v)
+    assert 'summary=reply_text, turn_key=_turn_key, durable=True)' in src                 # quick reminder create / cancel
+    assert 'durable=confirmed_intent.name == "calendar_create")' in src                   # confirmed calendar create
+    # every other caller is a read-out (or a mixed lane) and leaves the queue off
+    assert src.count("durable=True)") + src.count('durable=confirmed_intent.name') == 2

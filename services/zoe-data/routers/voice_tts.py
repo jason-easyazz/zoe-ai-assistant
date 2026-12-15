@@ -1510,12 +1510,47 @@ async def _broadcast_weather_ui(
         )
 
 
+async def _queue_scoped_write_ui(panel_id: str, prefix: str, delivery_key: str, nav_action: dict, card_action: dict) -> None:
+    """The durable per-panel queue, for a scoped WRITE only (a reminder or event just made): its navigation and confirmation
+    card wait for the panel's next poll when no push subscriber is connected. A read-out never comes here."""
+    try:
+        from database import get_db as _get_db
+        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
+        async for _db in _get_db():
+            _panel_user_id = "family-admin"
+            try:
+                _cur = await _db.execute(
+                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
+                    (panel_id,),
+                )
+                _row = await _cur.fetchone()
+                if _row and _row["user_id"]:
+                    _panel_user_id = str(_row["user_id"])
+            except Exception:
+                pass
+            for _kind, _action in (("nav", nav_action), ("card", card_action)):
+                await _enqueue_ui_action(
+                    _db,
+                    user_id=_panel_user_id,
+                    panel_id=panel_id,
+                    action_type=_action["action_type"],
+                    payload=_action["payload"],
+                    requested_by="voice",
+                    idempotency_key=f"{prefix}_{_kind}_{panel_id}_{delivery_key}",
+                )
+            break
+    except Exception as exc:
+        logger.debug("%s ui enqueue failed (non-fatal): %s", prefix, exc)
+
+
 async def _broadcast_calendar_ui(
     panel_id: str,
     summary: str = "Opening your calendar...",
     turn_key: Optional[str] = None,
+    durable: bool = False,
 ) -> None:
-    """Mirror calendar intents on the voice path. A scoped read-out: this panel's own channel only, never the durable queue."""
+    """Mirror calendar intents on the voice path. A scoped read-out goes to this panel's own channel only, never the durable
+    queue; ``durable=True`` (a WRITE: an event just made) also queues it for the panel's poll, as before."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1550,6 +1585,8 @@ async def _broadcast_calendar_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice calendar ui broadcast failed (non-fatal): %s", exc)
+    if durable:
+        await _queue_scoped_write_ui(panel_id, "voice_calendar", delivery_key, nav_action, card_action)
 
 
 # A pushed voice navigate is written `success` + this note the moment it is BROADCAST (delivery, not execution). The
@@ -1927,8 +1964,10 @@ async def _broadcast_reminder_ui(
     panel_id: str,
     summary: str,
     turn_key: Optional[str] = None,
+    durable: bool = False,
 ) -> None:
-    """A scoped read-out, like the calendar one: this panel's own channel only, never the durable queue."""
+    """Like the calendar one: a scoped read-out goes to this panel's own channel only; ``durable=True`` (a reminder just made
+    or cancelled) also queues it for the panel's poll."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1963,6 +2002,8 @@ async def _broadcast_reminder_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice reminder ui broadcast failed (non-fatal): %s", exc)
+    if durable:
+        await _queue_scoped_write_ui(panel_id, "voice_reminder", delivery_key, nav_action, card_action)
 
 
 def _screens_nav_param(domain: str) -> str:
@@ -4658,7 +4699,9 @@ async def voice_command(
                     result = await execute_intent(confirmed_intent, _uid)
                     reply_text = result or _vp.say("done", _vp_key)
                     if confirmed_intent.name in {"calendar_create", "calendar_show", "daily_briefing"}:
-                        await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                        # a confirmed create is a WRITE: its card also waits in the queue for a panel with no push subscriber
+                        await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key,
+                                                     durable=confirmed_intent.name == "calendar_create")
                 except Exception as exc:
                     logger.error("Confirmed intent execution failed: %s", exc)
                     reply_text = _vp.say("action_failed", _vp_key)
@@ -5483,7 +5526,7 @@ async def voice_command(
                     from intent_router import execute_intent as _exec_rem
                     _rem_reply = await _exec_rem(_quick_intent, effective_user)
                     reply_text = _rem_reply or "I set that reminder."
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key)
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # a WRITE
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
