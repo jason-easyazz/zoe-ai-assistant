@@ -7244,7 +7244,8 @@ def main():
         _MEDIA = _MediaWatch()
         _MEDIA.start()
         log.info("Media watch started (log-only).")
-    _reflex_init()  # REFLEX_MODE shadow / on only: load the sound bank (fail silent)
+    if REFLEX_MODE != "off":  # off: no reflex work at start either
+        _reflex_init()  # load the sound bank (fail silent)
 
     # P-W2.3: server-pushed spoken announcements (morning brief etc.).
     threading.Thread(
