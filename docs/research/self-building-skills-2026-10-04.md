@@ -1010,7 +1010,7 @@ Ours (all paths relative to the repo root; line numbers as of this worktree's `5
 `docs/architecture/skybridge-design-system.md`, `docs/knowledge/omnigent-cross-review.md`,
 `docs/knowledge/omnigent-container-config.md:67-108`, `docs/knowledge/memory-pressure-profile-2026-10-03.md`,
 `docs/knowledge/autopilots/evolution-{nightly-notice,weekly-digest}.md`, `docs/knowledge/router-selftrain-loop.md`,
-`docs/research/pull-not-push-inbox-2026-10-04.md`, `docs/multica-issue-capture-brief.md`,
+`docs/research/pull-not-push-inbox-2026-10-04.md`, `docs/multica-issue-capture-brief.md` (retired 2026-12-14: git history),
 `modules/omnigent/{README.md,docker-compose.module.yml}`, `labs/flue-executor/{README.md,FINDINGS.md,src/live-runner.ts,src/omnigent.ts}`,
 `scripts/maintenance/{cross_review.sh,cross_review_poll.py,voice_gate_check.py,voice_regression_probe.py}`,
 `scripts/setup/systemd/README.md:187-267`, `.github/workflows/{deploy.yml,pr-hygiene.yml,validate.yml,voice-gate.yml,greptile-gate.yml}`,

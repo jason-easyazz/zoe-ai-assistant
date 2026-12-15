@@ -3,7 +3,7 @@
 This module is intentionally inert. It evaluates whether a memory candidate
 has enough scope, evidence, observation traces, and approval context to move
 from "pending candidate" toward durable/trusted memory. It does not write to
-MemoryService, Hindsight, Graphiti, or Multica.
+MemoryService, Graphiti, or Multica.
 """
 
 from __future__ import annotations
@@ -30,7 +30,6 @@ class MemoryAdmissionStatus(str, Enum):
 
 ADMITTED_WRITE_BACKENDS = {
     MemoryBackend.MEMPALACE.value,
-    MemoryBackend.HINDSIGHT.value,
     MemoryBackend.GRAPHITI.value,
 }
 

@@ -161,7 +161,7 @@ elif [ "$_gt_subs" = "0" ]; then
 else ok "${_gt_panel}: ${_gt_subs} push subscriber(s) connected"; fi
 
 # ── Panel voice daemon: WHICH build runs on the panel (deep dive 2 V-3) ──────
-# /health carries the build deploy-pi-voice.sh shipped (BUILD.json), the sha256 of
+# /health carries the build panel_care.py shipped (BUILD.json), the sha256 of
 # the daemon file it loaded, and the wake model's sha256 (models.lock pins it).
 # Compared with this checkout's daemon file: "differs" means the panel runs other
 # code than main - an unshipped merge, or a hand edit on the Pi. Bounded (-m 2),
@@ -213,6 +213,11 @@ if [ -s "$applog" ]; then
   recs=$(tail -500 "$applog" 2>/dev/null | grep -cE ' (INFO|WARNING|ERROR) ')
   tb=$(tail -500 "$applog" 2>/dev/null | grep -cE 'Traceback|CRITICAL')
   ok "app log live ($recs app records in last 500 lines, $tb tracebacks)"
+  # Turn-lane facts written with no source turn (#2574's ZOE_MEMORY_TURN_ID_REQUIRED shadow count). The enforce flip waits
+  # for this to read 0 over a day of real use; counts only, the marker carries no words.
+  unb=$(grep -c 'MEMORY_WRITE_UNBOUND' "$applog" 2>/dev/null)
+  if [ "${unb:-0}" = "0" ]; then dim "unbound memory writes in the current app log: 0"
+  else dim "unbound memory writes in the current app log: $unb (ZOE_MEMORY_TURN_ID_REQUIRED stays shadow until this is 0 for a day)"; fi
 else bad "app log EMPTY/ABSENT — app-level logging may be broken again (pre-#1468 blackout signature)"; fi
 avail=$(free -m 2>/dev/null | awk '/Mem:/{print $7}')
 # The floor is PER-MODE and lives in voice_regression_probe.resolve_min_mem()

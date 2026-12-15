@@ -56,10 +56,13 @@ How a spoken turn flows through Zoe, and how we measure it without regressing. T
 3. **TTS — Kokoro on CUDA** (PyTorch, RTF ~0.08, live-verified `device":"cuda"` on
    `:10201/health`), out-of-process sidecar on `127.0.0.1:10201`. **Kokoro is the ONLY voice**
    (owner decision 2026-10-21; `ZOE_TTS_MODE` default `kokoro`): no fallback voice and **no
-   off-box TTS** — Edge TTS would send reply text to Microsoft. If Kokoro fails, `/synthesize`
+   off-box TTS**: the Microsoft Edge TTS cloud voice was retired 2026-11-16 (owner: "retire
+   it"), and `test_canonical_invariants.py` pins its absence. If Kokoro fails, `/synthesize`
    returns 503 and `/stream` an error line per chunk (the turn is silent, never a different
-   voice). The legacy waterfall (Kokoro → local sidecar → Edge TTS → espeak-ng) still exists
-   only for an explicitly set non-default mode (`hybrid`/`local`/`cloud`/`edge`/`offline`).
+   voice). A LOCAL legacy waterfall (Kokoro → local sidecar → espeak-ng) still exists only for
+   an explicitly set non-default mode (`hybrid`/`local`/`offline`); the retired `cloud`/`edge`
+   values, and any unknown value, read as `kokoro`. The PANEL's own espeak-ng is separate:
+   the Pi daemon speaks a short fixed line with it when zoe-data cannot be reached.
    PyTorch/CUDA is the sidecar's sole backend; it falls back to CPU on its own only if CUDA
    cannot load, reporting `degraded=true` on `/health`. zoe-data holds no in-process TTS model.
    An ONNX Runtime CUDA backend was built and measured NOT a win (2026-09-27; code kept on
@@ -251,7 +254,31 @@ starts, the replay also waits between clips while the panel is in use (`ZOE_HARN
 `ZOE_HARNESS_FORCE=1` is the deliberate override. The replay process tags itself `probe`
 (`ZOE_TRAFFIC_CLASS`, `services/zoe-data/traffic_class.py`), so its log lines and records are not the household's.
 A household panel turn that re-prefills more than 500 prompt tokens logs `PANEL_KV_MISS` (record:
-[panel-kv-residency-2026-10-19.md](panel-kv-residency-2026-10-19.md)).
+[panel-kv-residency-2026-10-19.md](panel-kv-residency-2026-10-19.md)), with `cause=` naming the first prefix section that
+changed since the session's previous turn (`member_switch`, `tool_block_changed`, `elided_block`, ...). Every brain turn
+also logs `FLUE_PREPOST total_ms= ... <block>_ms=`: what the context-block awaits cost before the POST (numbers only).
+
+**Prompt-cache stability flags (flag-dark, 2026-11-14 speed audit B3 / B6; replay-gate before turning on).**
+`ZOE_BRAIN_VOLATILE_AFTER_USER=1`: the user's words lead; right after them the risk-cue and every-turn blocks; then the run
+that rode BEFORE the words, in its own order (identity, bridge, notes, fast-path, the claim-correction line, the recall
+packet whole, offer / list share, hop preamble); then continuity / hop / brief / raise / date / verify as before. The sidecar
+elides every block from older user messages (`ZOE_BRAIN_ELIDE_STALE_BLOCKS`), so with the blocks first the previous turn's
+cached bytes diverge before its words; after the words they stay equal through them (pinned, hash-equal, by
+`services/zoe-data/tests/test_brain_cache_stability.py`; off = byte-identical to a golden corpus). The saving per elided
+turn is the previous turn's words and template tokens only: the previous reply and the new turn still re-prefill.
+`ZOE_CONTINUITY_CEILING_S` (default 3.0, unchanged) is the continuity packet's wait; **0.4 is the candidate** (the household
+fallback's budget): a late packet is simply not carried, so SEAM_CONTINUITY matches may drop on a slow day.
+`ZOE_FLUE_PREPOST_CONCURRENT=1` (default off) starts the blocks every brain turn awaits whatever the precedence chain
+decides - READS only: fast-path, bridge, notes, identity / named guest, now card, manner, persona (the style-request WRITE
+and the register line it feeds stay in sequence where they ran) - as tasks
+right after the verify-on-challenge return, beside the sequential precedence chain (recall > continuity > hop > offer /
+list share > risk > every turn, whose blocks consume state only when they win). Same bytes in the same order (golden
+corpus test); a turn closed before its POST cancels and then awaits what it started, and every prefetch's outcome is
+retrieved. The bridge and the conversation notes change state when built (turn counts; the notes' 6 h cooldown and
+persisted served count): they are prefetched as a pure read (`prepare_block`, a `turn_draft.TurnDraft`) and their state
+change is committed only when the turn reaches the POST, so an aborted turn burns nothing. Synthetic plain turn:
+`FLUE_PREPOST total_ms` 253 -> 117 (`tests/test_flue_prepost_concurrent.py`, measured on the final tree); the live gain
+is what `FLUE_PREPOST` shows before and after.
 
 **The clip set is PINNED (2026-10-13).** The probe used to replay "the newest N clips by mtime", so every
 new recording silently changed the set and the speed bar with it (STT read ~400 ms against a 921 ms
@@ -553,7 +580,7 @@ generalized lesson is a **result artifact + a checker**, mirroring the router se
 
 The replay is warm, so it cannot see a first reply that re-prefills its whole prompt (6 s vs ~1.2 s; shipped three
 times when the wake warm stopped matching the real first turn). After the replay the probe runs
-`scripts/perf/measure_cold_first_turn.py` in the service interpreter: evict the single slot with an unrelated request,
+`scripts/perf/measure_cold_first_turn.py` in the service interpreter: first load, untimed, the modules the turn can reach that the long-running live service provably holds already (`preimport`: reach is read from the turn modules' imports at any depth, held is the top-level import closure of `main`; a module a turn imports for the first time itself is a real first-turn cost and stays inside the timer. Without this the fresh child paid, inside its one timed turn, imports no household turn pays, and a new top-level import of the web framework in such a module moved the cold figure by about 250 ms), then evict the single slot with an unrelated request,
 wait a fixed 47 s (`--cold-wait-s`; deliberately NOT `quiet_s()+2` - the child never takes the guard, so the wait only simulates a conversational pause, and tracking the 180 s quiet window would make every gate run 3 minutes longer), call `zoe_flue_client.warm_kv_prefix(likely)` (the panel's wake
 prewarm; `likely` is read from the persisted speaker memo as a restarted process would - in-process memos emptied, only
 `warm_speaker`'s file left - never passed in from `--user`, so a memo that does not survive a restart errors the stage), then send ONE replay-isolated, `probe`-class first turn. The run **fails** when `cache_n/(cache_n+prompt_n)`
@@ -770,7 +797,7 @@ Two INFO lines in `~/.zoe-logs/zoe-data.app.log` attribute a slow voice first to
 Join them on `session=`:
 
 ```
-VOICE TIMING turn=<ns> session=<sid> path=stream|command pre_brain_ms=… memory_packet_ms=… (history=… memory=… domain=…) brain_ttft_ms=… llm_first_token_ms=… packet=eager|lazy|interrupted|skipped
+VOICE TIMING turn=<ns> session=<sid> path=stream|command pre_brain_ms=… memory_packet_ms=… (history=… memory=… domain=…) brain_ttft_ms=… llm_first_token_ms=… packet=eager|lazy|interrupted|skipped traffic_class=… sid=<10 hex> first_audio_ms=… first_tts_ms=… slot=… slot_wait_ms=… dispatch_epoch_ms=…
 FLUE_PROMPT_CACHE session=<sid> rounds=N first_prompt_n=… first_cache_n=… total_prompt_n=… per_round=p/c,…
 ```
 
@@ -782,6 +809,31 @@ FLUE_PROMPT_CACHE session=<sid> rounds=N first_prompt_n=… first_cache_n=… to
   includes `memory_packet`.
 - **`brain_ttft_ms`**: brain dispatch to the first token. This is the part the prompt cache
   controls.
+- **The tail (2026-11-29, `voice_turn_timing.py`; numbers, fixed class names and a hash only)**. Lines written
+  before it end at `packet=`; parsers read both shapes (`self_review.parse_log`, `labs/felt-scorecard`).
+  - `traffic_class`: the server's class (`traffic_class.current()`), so the line needs no join to the request.
+  - `sid`: 10-hex sha256 of the id the sidecar is addressed with (`zoe_flue_client.sidecar_session_hash`, after
+    any forget remap). The sidecar's `FLUE_EARLY_TEXT` carries the same `sid`, so the two lines join exactly.
+  - `first_audio_ms`: from `voice_command` start (the `pre_brain_ms` origin) to the first synthesised sentence
+    handed to the panel stream. A tool filler or tool ack counts, because the user hears it first. The cached
+    processing ack, the /turn_stream timer filler and the day greeting are emitted elsewhere and are not counted.
+    `first_tts_ms`: that sentence's synthesis call, including a failed sidecar attempt before the fallback. Both
+    are -1 on the non-stream path and when no audio went out.
+  - `slot`: what held the brain's one llama slot at dispatch (a read of `zoe_flue_client.kv_warm_state` and
+    `brain_slot_guard`): `wake_warm` / `keeper_warm` (the KV prefix warm had taken the slot), `warm_prep` (a warm
+    was preparing, not yet in the slot), `bg` (a preemptible background call), `turn` (another brain turn),
+    `idle`, or `late_warm` (idle at dispatch, but a warm took the slot after dispatch and before the first token).
+    `slot_wait_ms`: how long a warm held the slot between dispatch and the first token, an upper bound on the
+    queueing behind it. It is 0 for `idle` and -1 when unknowable (`bg` is preempted at turn start and cancels
+    inside llama-server; `turn`).
+  - `dispatch_epoch_ms`: wall clock at dispatch. Minus the sidecar's `accept_epoch_ms` (same box, same clock),
+    it gives the zoe-data to sidecar leg of `brain_ttft_ms`.
+- **`VOICE_EXIT_TIMING exit=<kind> path=turn_stream traffic_class=… <stage>_ms=… total_ms=…`**: one line for a
+  turn that ends before the brain. Kinds: `empty_transcript`, `speculative_empty`, `speculative_window`,
+  `incomplete`, `not_addressed`, `mishear_clarify`, `conversation_open`, `conversation_end`. Stages:
+  `upload`, `stt`, `gate`, `tts`, whichever ran. The marker differs on purpose, because tooling reads a turn
+  with a `VOICE TIMING` line as a brain turn. Pinned by `services/zoe-data/tests/test_voice_turn_timing.py`,
+  which includes a planted-marker test: no field carries utterance text.
 - **`first_prompt_n`**: tokens llama-server re-prefilled for the turn's first model call. The
   sidecar forwards it as `prompt_cache` on its NDJSON `{"done": true}` terminal. A hit is tens of
   tokens (~200 ms). A miss is hundreds (~1.7 ms/token): the 2026-09-26 replay measured 282–854
@@ -849,8 +901,11 @@ the `{"done": true}` terminal and its `prompt_cache` still come from `observe()`
   observe-only stream. The flag is read per turn.
 - **Per-turn log line** (sidecar journal): `FLUE_EARLY_TEXT first_delta_ms=… first_sentence_ms=…
   deltas=… deduped=… enabled=0|1`, plus `diverged=N` when the two copies ever disagree (they
-  should not). Times are measured from when the request reaches the streaming middleware. With
-  the tap on, `deduped` equals `deltas`.
+  should not), then `sid=<10 hex> recv_ms=… accept_epoch_ms=…` and the harness suffix when set. Times are
+  measured from when the request reaches the streaming middleware. With the tap on, `deduped` equals
+  `deltas`. `sid` joins `VOICE TIMING`. `recv_ms` runs from the arrival stamp (`acceptStampMiddleware`, the
+  first middleware on `/agents/*`) to the streaming middleware. `accept_epoch_ms` is that arrival's wall clock.
+  Both are -1 when no stamp exists.
 - **Measured** (parallel-port smoke, 2026-09-28, same prompts, warm): the largest gap between
   text frames fell from 1069–1085 ms to 85–91 ms. First token → first sentence fell from
   1069–1086 ms to 494–913 ms, which is now just the model's own decode time for the first
@@ -1039,6 +1094,9 @@ produces a "Job failed" that looks like a hard failure while the service is actu
 
 ## Brain build + flags — B0.4: llama.cpp b11194, FlashAttention on, q8_0 K+V (2026-09-27)
 
+> **Build moved 2026-12-05 to b13004** (`~/llama.cpp-b13004/build-jetson`, commit `a105b19`; same flags, same cmake set; first token
+> ~12% sooner, decode ~8% faster, long-input prefill ~29% faster - [A/B](llama-cpp-bump-b13004-ab.md)). b11982 stays on disk for rollback.
+>
 > **Build moved 2026-10-30 to b11982** (`~/llama.cpp-b11982/build-jetson`, commit `8a199ad31`; same flags, same cmake set;
 > +6% prompt processing, otherwise equal - [A/B](llama-cpp-bump-b11982-ab.md), [switch runbook](llama-cpp-b11982-switch-runbook.md)).
 > The recipe below is the b11194 record; for b11982 substitute the tag. b11194 stays on disk for rollback.
@@ -1485,8 +1543,8 @@ succeeds (`healed leaked stream volume`). The honest trade (research §5): a tru
   TTS, so it measures only that the Silero loader and the STT/brain path are unchanged (phase 1
   touches neither). Its PASS is a necessary no-regression check, not evidence the duck works.
 - **Pi lab (operator, panel on; research §6.3).** Deploy the daemon from a worktree
-  (`scripts/setup/deploy-pi-voice.sh` — ships the daemon + `zoe_voice_announce.py`, leaves the unit alone, verifies; or rsync BOTH `scripts/setup/zoe_voice_daemon.py` and `zoe_voice_announce.py` to
-  `zoe-pi:/home/pi/.zoe-voice/`), add `BARGE_DUCK_ENABLED=1` to `/home/pi/.zoe-voice/.env.voice`,
+  (`python3 scripts/setup/panel_care.py deploy` — ships the daemon set, leaves the unit alone, verifies, reverts itself on a failed check;
+  runbook `docs/knowledge/panel-care.md`), add `BARGE_DUCK_ENABLED=1` to `/home/pi/.zoe-voice/.env.voice`,
   `systemctl --user restart zoe-voice`, then: (1) confirm the duck is audible —
   `pactl list sink-inputs` while a reply plays must show the aplay stream and its volume drop
   on a barge, the sink volume unchanged; (2) play one ~20 s reply and inject three sets through the
@@ -1567,7 +1625,7 @@ daemon, so these probes are the evidence; the ear check is part of the owner's p
 **Panel config as code (same change).** `scripts/setup/zoe-voice.env.example` now lists every key
 the panel reads with the live tuned values (it held 14 of the panel's 46 keys; 36 lived only on the
 Pi); `scripts/maintenance/panel_env_drift.py` reports drift (names only, secrets masked at parse).
-`/health` reports `build` (written by `deploy-pi-voice.sh`), `code_sha256` and `wake_model_sha256`;
+`/health` reports `build` (written by `panel_care.py deploy`), `code_sha256` and `wake_model_sha256`;
 `zoe_ground_truth.sh` compares the code sha with the checkout (PANEL VOICE DAEMON). The custom wake
 model is pinned in `models.lock` and backed up to `~/.zoe/backups/panel/` (off-box: artefacts tier).
 
@@ -1624,6 +1682,97 @@ Jetson, not the Pi's torch-hub copy, so read chunk counts as ±1.
   the hesitation check, the speech minimum and the 1.5 s cap. The replay gate cannot see any
   of this, because it starts from saved recordings. `scripts/perf/measure_endpointing.py` is the
   endpointing instrument.
+
+## Panel first-sound instrument — `PCM_WRITE` / `FIRST_SOUND` (S0, log-only, 2026-11-14)
+
+The daemon logs two lines per streamed turn, **both after the stream ends** (`turn_stream TTFA=` first, then
+`PCM_WRITE`, then `FIRST_SOUND`). Nothing is logged inside the playback loop: a slow log handler or a full disk
+must never stall audio. The per-chunk data lives in plain ints on `_FirstSound` (counts, first and last landing,
+longest gap, underrun max and sum), and a test with a 200 ms-per-line handler pins that the chunk writes are not
+delayed. They change nothing the panel does: no flag, no new sound. They carry **counts, ms and fixed enums
+only**: never a transcript, a name or any reply text. All ms are relative to `t_close`. That is the monotonic
+stamp taken where the capture loop ends: the chunk where `_Endpointer.push` returned True, or the cap. The stamp
+is taken in `record_command`, `_follow_up_listen` and the barge seed, and it reaches the next streamed turn
+through `_turn_close` (the same hand-off as `_pending_stt_stream`). `-1` means unknown. One monotonic clock read
+per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks tens of ms long.
+
+- `PCM_WRITE n=<writes> first_ms=<n> last_ms=<n> dur_ms=<total pcm ms after trim> gap_max_ms=<n> starved=<n> underrun_max_ms=<n>
+  underrun_sum_ms=<n> first_end_ms=<n>`. One line per turn; `n=0` and `-1` stamps when nothing was streamed. **Two
+  stamps per write**: `t_start` just before `write()` and `t_end` after `write()` + `flush()` return. A sentence
+  chunk bigger than the pipe buffer (64 KiB is about 1.3 s at 24 kHz mono 16-bit) makes `write()` BLOCK while the
+  player is already playing the start of it, so:
+  - `first_ms` is the `t_start` of the first write: when the first audio bytes were OFFERED to the player (the
+    pipe takes the first bytes at once). It is a **lower bound** on first sound. The first chunk spawns the player
+    just before it, so `first_ms` is after the spawn returned but before the player has opened its device; the
+    player's start-up (about 70-90 ms, not measured on the Pi) is in neither stamp.
+  - `first_end_ms` is the `t_end` of the first write: when the pipe accepted the whole first chunk. For a big
+    chunk, first sound lies at or after `first_ms` and the chunk's start is already playing before `first_end_ms`;
+    for a small chunk the write returns at once and `first_end_ms` is no upper bound. It is there so the gap is
+    visible, not as a second estimate.
+  - `last_ms` and `gap_max_ms` use `t_start` of the last write and the longest gap between consecutive `t_start`s.
+  - Playback is modelled `chunk_start = max(t_start, prev_end)`, `prev_end = chunk_start + dur`. A write is
+    `starved` when its `t_start` is after `prev_end`; `underrun_*` are those gaps (sum and max). Back-to-back chunks
+    that block in `write()` are not starved, and a blocked write is never added on top of audio already playing.
+    The kept 130 ms tail is inside `dur_ms`.
+- `FIRST_SOUND close=<rule>=<ms>ms post_ms=<close->POST> reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1
+  reflex_cut=0 reflex_wait_ms=0 server_first_ms=<n> server_kind=<content|filler|tool_ack|greeting|canned|unknown|none>
+  gap_ms=-1 still_talking=<0|1> talk_chunks=<n> chunks=<n> underrun_max_ms=<n> underrun_sum_ms=<n>
+  obs_ms=<n> win=<wake|followup|conversation|barge> quiet_ms=<n> fall=<clean|hesitating|none> muted_ms=<n> first_end_ms=<n>`.
+  Every `_do_single_turn_stream` call logs exactly one, after
+  `turn_stream TTFA=` and `PCM_WRITE`, also when nothing played (`server_first_ms=-1 server_kind=none`).
+  - `close` is `deep|quiet|clean|hesitation|no_speech` with the rule limit (as on the `Recorded` line), `cap=0ms`,
+    `other=0ms`, or `none=0ms` when no close is known. `post_ms` is negative on a speculative turn, because the POST
+    goes out before the close.
+  - The `reflex*` and `gap_ms` fields are constants until the Pi reflex exists. A parser written now does not
+    change when it ships.
+  - `server_first_ms` is the `t_start` of the first PCM write (offered, a lower bound; see `PCM_WRITE`), and the
+    appended `first_end_ms` is the `t_end` of that write. A whole-blob reply (a
+    `full_audio` frame played by the file player) has no observable first-sample time, so it records `-1`, never
+    the dispatch time; `server_kind` is still read, and `PCM_WRITE n=0` shows nothing was streamed.
+  - `server_kind` is read from the first audio header: chunk -2 / `greeting` gives greeting; chunk -1 / `filler` /
+    `processing_ack` gives filler; provider `kokoro` gives canned (only `_canned_turn_response` sends it); `stitch`
+    gives content. A `kokoro-sidecar` sentence is content OR a tool ack, so it is `unknown` until the server adds a
+    `"kind"` field (enum-checked by the daemon) to the `_emit_sentence` headers.
+  - `talk_chunks` is the barge monitor's speech chunks (prob >= `VAD_ENDPOINT_THRESHOLD`) in its idle branch inside
+    a FIXED window: from the close to 1500 ms after it, or until the first server sound if that is earlier (a reply
+    that finished inside the window must not feed its own echo back in). `still_talking=1` means >= 3 of them.
+    `obs_ms` is the window actually observed, from the monitor's first idle chunk (the mic opens after the close) to
+    the end of its last in-window chunk, so a fast canned reply or a late mic shows as a short `obs_ms` and is never
+    read as "nobody spoke". `talk_chunks=-1 obs_ms=0` when no monitor listened (barge-in off, mic did not open) or no
+    close is known. The monitor's decisions never read any of it.
+  - `win` is the turn kind: `wake`, `followup`, `conversation`, or `barge` (a barge-in seed turn, no window).
+  - `quiet_ms` is the endpointer's own measured quiet run at the commit (its `_quiet` counter, in ms), beside the
+    rule limit in `close=`; `fall` is its own `_hesitating` flag (`clean` / `hesitating`). Both read at the commit,
+    never recomputed; `-1` / `none` when the recording ended on the cap or no close is known.
+  - `muted_ms` is the digital-silence ms of the recording behind the turn (the figure `Recorded command` prints as
+    `muted=`), for every turn kind, so the follow-up path has it without touching its own line. It is summed at the
+    turn's end, off the path to the first sound. `-1` when no recording is known.
+  - `media=<1|0|-1> media_age_ms=<n|-1>` (appended last, 2026-11-14): the media watch's snapshot at the close (see
+    below). `-1 -1` while `MEDIA_WATCH_ENABLED` is off (the default).
+- **Media watch** (`_MediaWatch`, flag `MEDIA_WATCH_ENABLED` in `.env.voice`, default off, LOG-ONLY): is anything that
+  is not the daemon playing into the panel's PulseAudio server (AirPlay, the kiosk browser)? The reflex's `media`
+  input. A `media-watch` thread re-reads `pactl list sink-inputs` (C locale) on a `pactl subscribe` sink-input event
+  (coalesced to one read per 200 ms) and on a 1 s heartbeat; the close only reads the cached snapshot under a lock.
+  Foreign = an uncorked sink-input whose `application.process.id` is neither the daemon nor a direct child (parent
+  pid from `/proc/<pid>/stat`); an unattributable stream is foreign. `media=0` only when the snapshot is under
+  2000 ms old, the thread is alive, the last read succeeded and 1000 ms of clean reads exist; `1` when a foreign
+  stream was seen at the last read or went away under 1000 ms ago; else `-1`. pactl absent or dying: the
+  `media-watch-events` reader respawns `pactl subscribe` with a 1 s -> 60 s backoff while the heartbeat keeps reading.
+  Bounded: two threads, one `pactl subscribe` child, five scalars of state, subscribe lines read 512 bytes and
+  discarded, a listing parsed from at most 256 KB. RSS of the child and the per-read cost on the Pi are UNMEASURED:
+  measure on the panel before flipping it on. Pinned by `tests/unit/test_voice_daemon_media_watch.py` (every unknown
+  is `-1`, attribution, the hold, the threads surviving a dead pactl, the close never running pactl or waiting on
+  a hung read, one source mutation per rule).
+- `_PLAYOUT` (the barge ledger) is untouched. The instrument keeps its own playout model, because noting
+  `_PLAYOUT` with duck off would grow it without a reset.
+- **Deploy (owner-run, Pi step is manual):** after the replay gate and landing, from a clean worktree at the merged commit
+  (never the live checkout) run `python3 scripts/setup/panel_care.py deploy --dry-run`, then
+  `python3 scripts/setup/panel_care.py deploy` (keeps a backup set in `~/.zoe-voice/.panel-care-backups/<ts>/`, restarts `zoe-voice`, verifies, reverts itself on a failed check). No `.env.voice`
+  change: there is no flag. Read the lines with `ssh zoe-pi "grep -E 'PCM_WRITE|FIRST_SOUND' /home/pi/.zoe-voice/voice.log"`.
+  **Rollback:** a failed deploy reverts itself; by hand, follow "Roll back by hand" in `docs/knowledge/panel-care.md` (copy the files from the backup set under `.panel-care-backups/<ts>/`, then `systemctl --user restart zoe-voice`). Nothing server-side changes.
+- Pinned by `tests/unit/test_voice_daemon_first_sound_log.py`. It covers field order, sentinels, underrun
+  arithmetic, close carry on wake and follow-up, talk counting, no text, the two existing lines byte-identical, and
+  identical playback, POSTs and barge decisions with the instrument stubbed out or raising.
 
 ## Long speech is one turn — caps, trailing "and", side speech (2026-10-12)
 
@@ -1734,8 +1883,8 @@ new fields, and an old server ignores them, so the order is only a convenience.
    git -C /home/zoe/assistant fetch origin
    git -C /home/zoe/assistant worktree add ~/.worktrees/voice-capture origin/main
    cd ~/.worktrees/voice-capture
-   DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh     # plan only, touches nothing
-   bash scripts/setup/deploy-pi-voice.sh               # rsync (keeps .bak-<ts>), restart, verify active + /health + md5
+   python3 scripts/setup/panel_care.py deploy --dry-run     # plan only, touches nothing
+   python3 scripts/setup/panel_care.py deploy               # stage, parse-check, back up, swap, restart, verify; reverts on failure
    ```
    No `.env.voice` change is needed (the defaults are the new behaviour; `RECORD_SECONDS_MAX=12`
    is already pinned there).
@@ -1758,9 +1907,9 @@ new fields, and an old server ignores them, so the order is only a convenience.
 - *Long speech, back to the flat 12 s cap with no redeploy:* in `.env.voice` set
   `RECORD_SECONDS_HARD_MAX=12 CONV_RECORD_SECONDS_HARD_MAX=12 RECORD_SNAP_S=0 ZOE_CONTINUE_WINDOW_S=0`,
   then `ssh zoe-pi "systemctl --user restart zoe-voice"`.
-- *Whole daemon:* the deploy script printed the exact commands; they are
-  `cp -p /home/pi/.zoe-voice/zoe_voice_daemon.py.bak-<ts> /home/pi/.zoe-voice/zoe_voice_daemon.py`
-  (same for `zoe_voice_announce.py`) and `systemctl --user restart zoe-voice`. A server rollback needs
+- *Whole daemon:* the deploy prints the backup set it made; restore the files from it as in "Roll back by hand" in
+  `docs/knowledge/panel-care.md` (`cp -p ~/.zoe-voice/.panel-care-backups/<ts>/<file> ~/.zoe-voice/<file>` for each file, including
+  `zoe_voice_announce.py`), then `systemctl --user restart zoe-voice`. A server rollback needs
   nothing on the Pi: an old server ignores the new fields.
 
 ## Panel cut-offs — the pause after the chime, and the continuation (2026-11-06)
@@ -1800,7 +1949,7 @@ for the protocol and the recommended values (speculate at 640 ms, close at ~1.4 
 dated name on its time-of-day part as before. Old `HHMMSS_mmm.wav` names are still read.
 
 **Operator deploy.** Server first (blessed voice-path deploy, poll `/health`), then the Pi daemon from a clean
-worktree at the merged commit with `scripts/setup/deploy-pi-voice.sh` (`DRY_RUN=1` first) — the recipe under
+worktree at the merged commit with `python3 scripts/setup/panel_care.py deploy` (`--dry-run` first) — the recipe under
 *Long speech is one turn → Operator deploy* above. No `.env.voice` change is needed for fix 1. Fix 2 is the owner's
 step after the replay gate + a lab check. Rollback for fix 1: `POST_WAKE_NO_SPEECH_S=0` in `/home/pi/.zoe-voice/.env.voice`, then `systemctl --user restart zoe-voice`.
 Pinned by `tests/unit/test_voice_daemon_panel_cutoffs.py` (negative controls: the old window closes before the
@@ -2043,6 +2192,78 @@ name; the identity doctrine lost its copyable "I'm Zoe." line. (4) Neutral parap
 **Replay gate.** The replay harness mirrors `fast_tiers.resolve`, not `voice_command`, so it cannot see the guard; the lane-parity
 rig test covers it. The spacer, claim-guard and doctrine changes do reach replayed brain turns: the lander runs the voice
 regression probe before deploy.
+
+## Unclear first turn — a hearing note for the brain (`ZOE_UNCLEAR_TURN_NOTE`, default ON, 2026-11-28)
+
+**The failure (reported by the owner, 2026-11-28).** The first thing said to the panel is misheard, and Zoe answers it as if the
+person were in trouble when they only wanted the light. The device confirm guard above catches the garbles its lexicon knows; the rest still reached the brain, which answered a
+few unrelated words as a confidence (a feelings reply, "what's on your mind").
+
+**Measured first** (a month of wake turns at the panel: 101 recordings joined to the Pi's `voice.log`, the service's own Moonshine
+path, under the harness lock; the per-clip results hold household words and stay outside the repo):
+
+| | |
+|---|---|
+| wake turns heard as a recognised command | 28 |
+| NOT recognised, said again within 30 s and then recognised | 21 (about 14 of them the light) |
+| chat / other | 34 |
+| empty | 18 |
+
+- Every wake clip has the same anatomy: the wake phrase at ~0.9-1.5 s (the wake fires at 1.60 s, the end of the 20-chunk pre-roll),
+  a gap of ~0.4-1.5 s, then the command. "A short lead burst, a gap, then speech" is true of 69 of the 101 clips, the correctly
+  heard ones included. It is not a mark of the failing turns.
+- **Cutting the wake phrase out of the audio does not repair the hearing — measured again, three ways.** Cut 0.2 s before the
+  command: 5 commands gained, 4 lost (69 clips). Cut just after the wake burst: 4 gained, 3 lost. Cut at the wake-fire instant
+  (the detector's own end time): 2 gained, 10 lost (101 clips). Of the 21 misheard-then-repeated turns a cut recovers 2, 1 and 1.
+  The garble is in the COMMAND burst and survives every cut as a different garble. This is the same wash the 54-clip measurement
+  under *1b* above recorded, and the rule there stands: **do not trim the pre-roll audio.**
+- Not dropped audio (wall clock vs captured audio over 121 wake recordings: median -0.01 s, max +0.10 s), not level or length
+  (command burst 0.71 s misheard vs 0.77 s recognised; command/wake level ratio 0.74 vs 0.78). Moonshine is simply unstable on a
+  ~0.7 s four-word command: the live STREAM transcript differs from an offline BATCH transcript of the same clip in 21 of 101, and
+  neither path is better.
+- The under-speech stream is fed from the same pre-roll (the daemon's `_PREROLL` ring, uploaded first by `_start_stt_stream`), so
+  it hears exactly the bytes of the WAV. The pre-roll is the daemon's; zoe-data adds none.
+- **Empty captures are false wakes, not late captures.** 11 of the 18 empty wake turns have no energy burst anywhere in the clip
+  (peak 0.003-0.033), the 1.6 s pre-roll included — and the pre-roll is the very audio the detector scored. The clip length
+  (4.64 s = 20 pre-roll chunks + the 3.04 s no-speech close) and the wall clock agree. The wake model fires on near-silent audio;
+  a floor on the pre-roll's energy at wake time would stop them. Not fixed here (different root cause, a daemon change).
+
+**What changed.**
+
+1. **Wake strip** (`stt_wake_strip.py`, text selection, no flag): three more renderings of the wake phrase that survived into 7 of
+   ~83 non-empty wake transcripts: a whole line "A Zoe." ("hey" heard as the article; whole line only), "Howdy, Zoe" (only with a
+   zoe-family name after it), and the fused spellings "Azoy" / "Azai".
+2. **Device confirm guard** lexicon: "tune" / "chill" / "chilling" as fused verbs and "white" as the noun (four of the month's
+   light garbles that the guard did not ask about).
+3. **Hearing note** (`services/zoe-data/unclear_turn.py`). `routers/voice_tts.voice_command` asks `_hearing_note_kwargs` just
+   before the brain is dispatched — after every fast tier, the STT snap and the device confirm guard passed on the words — and
+   passes `hearing_note=True` with that one brain call (an explicit argument; `brain_dispatch` drops it for any other lane) when it is the first after a WAKE (no follow-up / conversation window) at the PANEL and its words have the shape of a possible
+   mishear: at most 6 words, not a question, none of the speaker's own words ("I", "my", "you" ... : a person talking about
+   themselves makes sense), not a plain short line ("thank you", "good morning"), and no feeling in it (the distress lexicon at
+   any tier and the affect lexicon decide; data in `lexicons_data/en.json` "unclear_turn"). The Flue lane (`zoe_flue_client`) then
+   appends ONE delimited line after the user's words: these words may be misheard; if they plainly make sense answer as usual; if
+   not, say you didn't catch that and ask again, or ask whether a household request was meant; do not guess at a feeling, ask
+   what is on their mind, or bring up memory. It rides in the `[MEMORY CONTEXT … [END MEMORY CONTEXT]` pair the sidecar already
+   elides from older messages, so there is no sidecar or daemon change.
+
+**The floors are untouched.** The distress hand-off and the medical floor run in `run_flue_brain_streaming` before the brain turn
+is composed; the note is composed inside that turn, so a hand-off phrase never meets it, and `unclear_turn.shape` refuses every
+hand-off and gentle-tier phrase of `tests/fixtures/distress_labelled.json` (pinned).
+
+**Lab A/B on the live brain** (ten invented phrases, replay-isolated, note off vs on): the six nonsense lines went from a guess, a
+confabulated task or a feelings probe ("What's making you feel that way right now?", "What's on your mind ...?") to "I didn't catch
+that, could you say that again?" (three of them offering a light / timer / music reading); "tell a joke" was byte-identical,
+"sing a song" and a two-word tired line were still answered as what they are. The A/B ran without the member's card (no database
+pool in the lab process), so the live proof with the card present is an owner step after deploy.
+
+**Warm-up.** Lexicons and modules are preloaded at start-up in a thread (`main._schedule_unclear_turn_warm` -> `unclear_turn.warm`). Until `warm()` has finished successfully the check declines every turn (`unclear_turn.ready()`), so a turn that arrives first is simply not noted and nothing loads on the event loop.
+
+**Metric line** `UNCLEAR_TURN noted len=N utt=<hash>` (never the words). Kill switch: `ZOE_UNCLEAR_TURN_NOTE=0` (the wire is then
+byte-identical, pinned). Only the Flue lane reads the argument; a failover hop to another lane answers as before. Pinned by
+`services/zoe-data/tests/test_unclear_turn.py` (`ci_safe`).
+
+**Still open.** `ZOE_STT_SNAP` is `shadow` and `ZOE_MISHEAR_CLARIFY` is off on the box; the snap would have run one of the month's
+21 misheard turns. The hearing itself (Moonshine on a fast, quiet four-word command) is not improved by anything here.
 
 ## Smart Turn v3 end-of-turn scorer (LiveKit lane)
 

@@ -91,9 +91,17 @@ tier time-bounded at 35 days on the411; restore => re-issue the forget") so the 
 
 ### 1.4 The restore drill and alerts
 
-- **Weekly, on the box** (Sunday 05:30): the restore drill of section 7.2 - the on-box dumps restored into a throwaway
-  container, the palace opened and queried, the host archive checked. It runs first in `zoe-backup-verify`.
-- **Monthly** (the weekly `zoe-backup-verify` runs it once per 28 days, Sunday 05:30): for each tier, restore the newest snapshot
+- **Weekly, on the box** (timer daily 05:30, drill only when DUE: no pass for ~6.5 days): the restore drill of section 7.2 -
+  the on-box dumps restored into a throwaway container, the palace opened and queried, the host archive checked. It runs first
+  in `zoe-backup-verify`; a refused or failed drill is retried the next morning.
+- **Drill alerts: one cadence, one voice (2026-11-14).** A failed restore, a loud refusal (low memory, a stuck backup) and
+  a stale drill (no pass in 10 days) are ONE bad spell until a pass. The owner is alerted on the transition into it, then
+  at most once per 7 days (`alert_since` / `alert_at` in `last_restore_drill.json`, read as instants), and gets ONE
+  "passed again" line when a pass ends it. The unit still exits loud every day. Every drill alert goes through
+  `owner_alert` / `owner_cleared` (a static test pins it). "Alerted" (and "cleared") is recorded only after
+  `zoe_offbox.alert` reports the hand-off (`deliver()` returned anything but `failed`); otherwise the next run tries again. `zoe_health.py`'s restore-drill check is report-only while the
+  drill runs (`--check-stale` exit 6) and alerts only when the drill has stopped running for 2+ days (exit 4).
+- **Monthly** (`zoe-backup-verify` runs it once per 28 days, 05:30): for each tier, restore the newest snapshot
   from the411 into a scratch dir (`~/.cache/zoe-offbox/drill-*`, removed after), compare every file's sha256 with the manifest the
   box recorded when it SENT that snapshot, read one twelfth of the repo's data (`restic check --read-data-subset=<month>/12`, the
   whole repo once a year), and check retention: a household snapshot more than 35 days older than the newest (no slack) means the411's prune
@@ -106,6 +114,30 @@ tier time-bounded at 35 days on the411; restore => re-issue the forget") so the 
 - **The owner's decrypt drill** (quarterly, with the identity, NOT on the box): `zoe_offbox.py restore --identity <file>
   --tier household --target <dir>` decrypts every file and checks its plaintext sha256 against the encrypted index; then
   `pg_restore --list` the dump. The box cannot run this one by design: it never holds the identity.
+
+### 1.5 Ready for the owner's choice of target (2026-11-14)
+
+Nothing here is installed live; these make the script ready for whichever target the owner picks.
+
+- **Target adapters.** `ZOE_BACKUP_TARGET` in `offbox.env` picks one `TargetAdapter`: `rest` (the default, the411's append-only
+  rest-server above, unchanged) or `local` (`ZOE_BACKUP_TARGET_DIR`: a restic repository on an external disk or a NAS mount). No
+  adapter carries a cloud SDK or opens a connection itself; restic does the I/O. `local` refuses a directory on the SAME device as
+  the live data (a copy on the same NVMe is not off-box; `ZOE_OFFBOX_ALLOW_SAME_DEVICE=1` in `offbox.env` is for the lab only) and, because no
+  other host prunes it, the box applies `RETENTION` itself after each backup (`restic forget --prune`, the same flags as
+  the411's `prune.sh`, so the 35-day household bound holds). A failed prune is a reported problem (alerted).
+- **Loud failure.** On a configured box (an `offbox.env` exists) a missing target directory (`TargetMissing`) or a missing key file
+  (`restic.pass` or `age-recipients.txt`: `KeyMissing`) refuses the run with exit 3 and a Telegram alert. A box that was never
+  configured stays exit 2, quiet.
+- **Dry run.** `zoe_offbox.py plan [--json]` lists what the next backup WOULD send: per tier and per source group (`pg`, `palace`,
+  `zoe`, `voice-samples`, `ha`, `checkout`, `systemd`, ...) the file count and size, and whether the target and the drill key are
+  ready. Counts and sizes only, never a file name below a source; needs no config, encrypts and writes nothing.
+- **Restore proof of the encrypted archive (the drill canary).** The box cannot decrypt the household tier, so the monthly drill's
+  checksum of restored ciphertext proves restic, not that the age layer reads back. `zoe_offbox.py drill-key` (an OWNER step) makes
+  a SEPARATE drill key in `~/.local/state/zoe-offbox/` (never the config dir, whose identity guard is unchanged); each backup then
+  encrypts a fresh random canary to that key only, into the household stage; the drill restores it, decrypts it and checks its
+  digest against the one recorded when it was sent. The drill key opens the canary and nothing else: household files are
+  encrypted to the owner's recipients only (test-pinned). Without a drill key the drill says it checked ciphertext only.
+- Pinned by `tests/unit/test_zoe_offbox_targets.py` (fake `age` / `age-keygen` stubs, lab keys in tmp, restic never run).
 
 ## 2. Decision: the DNS name and port
 
@@ -153,13 +185,15 @@ All as root over SSH. Placeholders as in `labs/relay/RUNBOOK-R1.md` (this repo i
    `~/.config/zoe-backup/offbox.env` and fill `<hid>` + the rest-server password; put the BOX key in `restic.pass` and the
    recipient in `age-recipients.txt`; `chmod 600 ~/.config/zoe-backup/*`.
 4. `python3 scripts/maintenance/zoe_offbox.py check` (no network) -> sources and tools listed.
+   `python3 scripts/maintenance/zoe_offbox.py configured` now exits 0; before step 3 it exits 6, and the night flow then
+   records its `offbox_backup` stage as skipped ("off-box backup is not configured on this box") without starting the unit.
 5. First run by hand, outside 01:35-04:55: `python3 scripts/maintenance/zoe_offbox.py backup` (the first upload is the
    whole corpus at the 2 MiB/s default cap; later nights send only changes), then `... drill --force`.
-6. Install the units: `cp scripts/setup/systemd/zoe-{backup,backup-verify,offbox-backup}.{service,timer} ~/.config/systemd/user/`,
-   `systemctl --user daemon-reload`, `systemctl --user enable --now zoe-offbox-backup.timer` (the two on-box timers are already
-   enabled; the copies move the MemPalace step and the verify script into the repo, add the host archive step, and turn the
+6. Install the units: `cp scripts/setup/systemd/zoe-{backup,backup-verify,offbox-backup}.service ~/.config/systemd/user/`,
+   `systemctl --user daemon-reload` (`zoe-offbox-backup` has no timer: the night window starts the service; the two on-box units are already
+   installed; the copies move the MemPalace step and the verify script into the repo, add the host archive step, and turn the
    verify into the section 7.2 restore drill at Sunday 05:30).
-7. `systemctl --user list-timers 'zoe-*backup*'`; after the first night, `~/.zoe-logs/offbox-backup.log` ends with three
+7. `systemctl --user list-timers 'zoe-night-window*'` shows the night run; after the first night, `~/.zoe-logs/offbox-backup.log` ends with three
    `snapshot` lines and `~/.local/state/zoe-offbox/last_backup.json` has `"problems": []`.
 
 **Disaster recovery** (new box): install the tools, recreate `offbox.env` + the box key (or `key add` a new one on the411), then on
@@ -280,7 +314,7 @@ Not added (and why): the Flue brain session store (447 MB, append-only, no forge
 path cannot reach; decide with D-1), Docker named volumes other than the database (`multica-uploads`: lab-grade), the ONNX MiniLM
 cache and HF weights (re-downloadable; the lock covers the brain), the Pi itself (the panel's own backup is V-3's).
 
-### 7.2 The weekly restore drill (`zoe_restore_drill.py`, Sunday 05:30)
+### 7.2 The weekly restore drill (`zoe_restore_drill.py`, timer daily 05:30, runs when due)
 
 The old weekly check restored the newest dumps **into the live Postgres instance**, counted two tables, never loaded the palace's
 HNSW index, and ran at 03:30 inside the night window. Now:
@@ -307,9 +341,19 @@ HNSW index, and ran at 03:30 inside the night window. Now:
    **host archive**: every file against its manifest sha256, every source label present, the HA export opens and holds
    `core.config_entries`; freshness (newest dump, tarball and archive under 26 h); the drill image vs the live container's.
 4. **Guards.** Refuses (quietly) inside 01:35-04:55 or while `zoe-night-window` runs; waits up to 45 min for `zoe-backup` /
-   `zoe-offbox-backup`; refuses **loudly (alert + failed unit, exit 4)** below 1100 MB MemAvailable (measured peak ~180 MB, container cap 512 MB) (the voice stack is resident). Findings alert over
-   Telegram through the crash-loop watcher's sender; a drill that has not passed for 15 days says so. State:
-   `~/.local/state/zoe-offbox/last_restore_drill.json`.
+   `zoe-offbox-backup`; samples MemAvailable every minute for up to 30 min and only then refuses **loudly (alert + failed
+   unit, exit 4)** below 1100 MB (measured peak ~180 MB, container cap 512 MB; the voice stack is resident; one low sample at
+   05:31 refused the 2026-11-01 drill for a whole week). Findings alert over Telegram through the crash-loop watcher's sender.
+   State: `~/.local/state/zoe-offbox/last_restore_drill.json`.
+5. **Cadence and staleness.** The timer fires daily; the drill exits 5 (not due, nothing runs) while its last pass is under
+   6.5 days old, so a refusal or a failure is retried each morning until it passes. A drill with no pass for 10 days
+   (`STALE_PASS_DAYS`; counted from the last pass, else from the first attempt that did not pass) turns every refusal loud and
+   adds a finding to every failure. `zoe_restore_drill.py --check-stale` (exit 0 fresh / 4 stale, never alerts) is the
+   independent probe; `zoe_health.py` runs it as its `restore drill` check, so a timer that stopped firing still alarms.
+6. **Log format.** `~/.zoe-logs/backup-verify.log` has no journald timestamps, so `zoe-backup-verify.sh` brackets every run:
+   `zoe-backup-verify: start <ISO-8601>` first, then `zoe-backup-verify: result <ISO-8601> onbox=<pass|failed|refused-quiet|
+   refused-loud|not-due> offbox=<ok|failed|skipped>` just before the unchanged last line (`done` / `N problem(s) detected`).
+   An `ALERT:` line between a start and its result belongs to that run.
 
 Never touched: the live database (the drill only reads its image name), the live palace (`palace_drill_check.py` refuses
 `~/.mempalace`), the live backups (read only).
@@ -371,7 +415,7 @@ verify on 2026-10-25, and it would equally break a real disaster restore. The cl
    `zoe_offbox.py`, `pg_dump_manifest.py` and `pg_restore_plan.py` alongside it - the script finds them next to itself), or point
    `zoe-backup-verify.service` at the repo copy.
 3. **Units**: `cp scripts/setup/systemd/zoe-backup{,-verify}.{service,timer} ~/.config/systemd/user/ && systemctl --user
-   daemon-reload` (both timers are already enabled live; the verify moves from the live 03:30 to Sunday 05:30). The first
+   daemon-reload` (both timers are already enabled live; the verify runs daily at 05:30 and drills when due). The first
    night writes `~/.zoe-backups/host/` and the first dump manifests; run `python3 scripts/maintenance/zoe_restore_drill.py` by
    hand once after that (outside 01:35-04:55, MemAvailable >= 1100 MB) and read its `ok:` lines.
 4. **Optional**: local encryption of the host archive (7.3), after section 4 step 3 exists.

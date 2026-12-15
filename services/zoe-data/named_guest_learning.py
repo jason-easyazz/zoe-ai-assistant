@@ -244,7 +244,9 @@ async def _name_cluster(db, cluster_id: str, name: str, *, owner: Optional[str])
     import named_guest_enrol as nge
     import named_guests as ng
     import omi_voices
+    import people_service
 
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: before anything is awaited
     rows = await _rows(db, "SELECT centroid, model_id, n_turns, user_id FROM panel_voice_clusters WHERE id = ? AND expires_at >= ?",
                        (cluster_id, _iso(_now())))          # an expired voice is gone, never promoted
     if not rows or await nge._is_member_name(db, name):
@@ -261,7 +263,9 @@ async def _name_cluster(db, cluster_id: str, name: str, *, owner: Optional[str])
 
     if await mf.matches(owner, name, strict=True):          # forgotten for good: a returning voice cannot bring the name back
         return None
-    pid = await cs._create_person(db, owner, name, now=cs.now_iso())      # always a NEW person: never linked to an existing one
+    # always a NEW person: never linked to an existing one. A MEMBER naming the voice is that member's action (the Zoe OS
+    # contacts door is asked as them); a voice introducing itself has nobody acting: automatic, not asked.
+    pid = await cs._create_person(db, owner, name, now=cs.now_iso(), actor=owner if by_member else None, stamps_at=stamps_at)
     if by_member:   # a member's naming is their own word; an answered ask is the guest's own introduction (the people row only)
         await cs.add_field(db, owner, pid, kind="name", value=name, provenance="entered_by_member", provenance_ref="named_guest_learned")
     now = cs.now_iso()
@@ -334,6 +338,21 @@ async def erase_unknown(cluster_id: Optional[str] = None) -> int:
         n = int(getattr(cur, "rowcount", 0) or 0)
         await db.commit()
     return n
+
+
+async def forget_user(db, user_id: str) -> int:
+    """The member is erased (``contacts_store.forget_user``): every unknown voice HELD for them goes, samples first. They are held for
+    the household's first admin, who would have owned the guest an answered ask creates; with that member gone nobody holds them.
+    RAISES on a failure, except a missing table (before 0073 there is nothing to erase)."""
+    try:
+        await db.execute("DELETE FROM panel_voice_samples WHERE cluster_id IN (SELECT id FROM panel_voice_clusters WHERE user_id = ?)",
+                         (user_id,))
+        cur = await db.execute("DELETE FROM panel_voice_clusters WHERE user_id = ?", (user_id,))
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "UndefinedTableError" or "no such table" in str(exc).lower():
+            return 0
+        raise
+    return int(getattr(cur, "rowcount", 0) or 0)
 
 
 _ASK: contextvars.ContextVar[bool] = contextvars.ContextVar("named_guest_ask", default=False)
