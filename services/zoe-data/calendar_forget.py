@@ -73,6 +73,34 @@ async def forget_user(user_id: str) -> int:
     return n
 
 
+async def erase_event(user_id: str, event_id: str) -> int:
+    """HARD-delete ONE event of ``user_id`` (its alarms, attendees and the row itself) under the member's erase gate: a panel
+    just-added card's create that lost the race with a member erase (``panel_item_card.add``). Rows removed. Raises on ANY
+    failure, an unreachable store included (the row it is asked to erase was just written, so "nothing stored" is never true
+    here); the caller never reports a failed erase as done."""
+    uid, eid = str(user_id or "").strip(), str(event_id or "").strip()
+    if not uid or not eid:
+        return 0
+    n = 0
+    try:
+        async with erase_gate.erasing(uid, bump=False):
+            from db_compat import get_compat_db
+            async with get_compat_db() as db:
+                async with db.transaction():
+                    for sql in ("DELETE FROM event_alarms WHERE event_id IN (SELECT id FROM events WHERE id = ? AND user_id = ?)",
+                                "DELETE FROM event_attendees WHERE event_id IN (SELECT id FROM events WHERE id = ? AND user_id = ?)",
+                                "DELETE FROM events WHERE id = ? AND user_id = ?"):
+                        cur = await db.execute(sql, (eid, uid))
+                        n += int(getattr(cur, "rowcount", 0) or 0)
+    except Exception as exc:  # noqa: BLE001
+        # NOT ``_no_store``-swallowed (unlike ``forget_user``): the card just WROTE this row, so a store that cannot be reached
+        # now (no pool, a missing table) means the row may still be there, never that it is gone.
+        logger.error("CALENDAR event erase failed (%s): row NOT erased", type(exc).__name__)
+        raise
+    logger.info("CALENDAR event erase rows=%d", n)
+    return n
+
+
 def _sub(rx: Any, text: str, marker: str) -> str:
     """``text`` with every span naming the entity replaced by ``marker``. The marker ALREADY in the text is never searched: a
     name that happens to occur inside the marker's own word (forgetting "forgotten") would otherwise match its own replacement
