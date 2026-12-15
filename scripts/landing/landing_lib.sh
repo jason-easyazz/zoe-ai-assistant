@@ -80,14 +80,18 @@ PY
 # threads goes back to the pending file (one log line); merged/closed PRs are dropped; anything else (draft, open or unreadable
 # threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it runs) to refill a PR dropped on rc 6.
 landing_promote_waiting(){
-  local wf=$1 pf=$2 pr rest st n keep
+  local wf=$1 pf=$2 pr rest st n keep stamp="$1.checked" now
   [ -s "$wf" ] || return 0
+  # bounded so it never holds up ready voice PRs: at most once every ZOE_LANDING_WAITING_EVERY_S (300 s), each gh call capped at 15 s
+  now=$(date +%s); [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${ZOE_LANDING_WAITING_EVERY_S:-300}" ] || return 0
+  echo "$now" > "$stamp"
   keep=$(mktemp)
   while read -r pr rest; do
     [ -z "$pr" ] && continue
-    st=$(gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$keep"; continue; }
+    st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$keep"; continue; }
     case "$st" in MERGED*|CLOSED*) continue;; "OPEN false") ;; *) echo "$pr $rest" >> "$keep"; continue;; esac
-    n=$(landing_unresolved_count "$pr") || n=unreadable
+    n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
+    case "$n" in ''|*[!0-9]*) n=unreadable;; esac
     if [ "$n" = 0 ]; then
       grep -qE "^$pr " "$pf" 2>/dev/null || echo "$pr $rest" >> "$pf"
       echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"

@@ -89,7 +89,8 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     (rig.home / "voice-pending.txt").write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n9 /w/9 b9 pr9\n10 /w/10 b10 pr10\n")
     snapshot(rig, "7", head=heads["7"], **SPEED_ONLY)                                              # speed-only
     snapshot(rig, "10", head=heads["10"], **dict(SPEED_ONLY, said_vs_did_regressions=["x"]))      # real regression
-    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON)
+    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON,
+                  ZOE_LANDING_WAITING_EVERY_S="0")
     cycle = lambda: subprocess.run(["bash", str(tmp_path / "landing-copy" / "after_voice_more.sh")], env=env, cwd=rig.repo,
                                    capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     queued = lambda: [ln.split()[0] for ln in (rig.home / "voice-pending.txt").read_text().splitlines()]
@@ -271,29 +272,34 @@ def test_autoland_queues_a_voice_pr_but_not_a_head_the_loop_parked(rig):
     assert pending.read_text() == "", "a parked head must not be refilled"
 
 
-def test_autoland_does_not_queue_a_voice_pr_with_open_review_threads(rig):
-    """rc 6 drops the PR from the voice queue; autoland must not put it straight back while its threads are open."""
+def test_autoland_leaves_a_waiting_voice_pr_to_the_voice_loop(rig):
+    """rc 6 moves the PR to voice-waiting.txt; autoland must not put it straight back (the 12-15 spin). A voice PR that is not
+    waiting is queued exactly as on main, open threads or not (the lander's own rc 6 then parks it in voice-waiting.txt)."""
     prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
     st = json.loads(rig.state_file.read_text())
     st["threads"]["7"] = {"total": 2, "unresolved": [1]}
     rig.set_state(st)
     pending = rig.home / "voice-pending.txt"
+    (rig.home / "voice-waiting.txt").write_text("7 /w/7 b7 pr7\n")
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
-    assert not pending.exists() or pending.read_text() == "", "open threads: not queued"
-    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))     # a second pass on the same head: no second line
-    log = (rig.home / "logs" / "land_queue.log").read_text()
-    assert log.count("#7 voice-path has 1 unresolved review thread") == 1, log
-    st["threads"]["7"] = {"total": 2, "unresolved": []}
-    rig.set_state(st)
+    assert not pending.exists() or pending.read_text() == "", "waiting: left to the voice loop"
+    (rig.home / "voice-waiting.txt").write_text("")
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
-    assert pending.read_text().startswith("7 "), "control: once answered it is queued"
-    pending.write_text("")                                                    # the lander took it; a new thread opens on the SAME head
-    st["threads"]["7"] = {"total": 3, "unresolved": [2]}
-    rig.set_state(st)
-    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
-    log = (rig.home / "logs" / "land_queue.log").read_text()
-    assert log.count("#7 voice-path has 1 unresolved review thread") == 2, "a later waiting episode on the same head logs again"
-    assert pending.read_text() == ""
+    assert pending.read_text().startswith("7 "), "control: not waiting -> queued as on main"
+
+
+def test_waiting_checks_are_rate_limited(rig):
+    """the per-cycle waiting re-check must not add GitHub calls to every voice batch: once per ZOE_LANDING_WAITING_EVERY_S."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-pending.txt"
+    wf.write_text("7 /w/7 b7 pr7\n")
+    call = lambda: subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                                  env=rig.env(ZOE_LANDING_WAITING_EVERY_S="300"), capture_output=True, text=True, timeout=60)
+    call()
+    assert pf.read_text().startswith("7 "), "first call checks (threads clear) and re-queues"
+    pf.write_text(""); wf.write_text("7 /w/7 b7 pr7\n")
+    n = len(rig.gh_calls()); call()
+    assert len(rig.gh_calls()) == n and pf.read_text() == "", "second call inside the window makes no GitHub call"
 
 
 # ---- second review round (2026-10-29) ----------------------------------------------------------------------------
