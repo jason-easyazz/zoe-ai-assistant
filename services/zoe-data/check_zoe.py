@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import time
@@ -38,7 +39,7 @@ ENV = "ZOE_CHECK_PAGE"
 CHECK_TIMEOUT_S = 2.5
 BACKUP_MAX_AGE_S = 36 * 3600.0          # the backup runs every night; a day and a half without one means a night was missed
 NIGHT_MAX_AGE_S = 48 * 3600.0           # the night window runs every night; two days without a report means it is not running
-NIGHT_REPORTS_READ = 12                 # newest report files opened at most (the folder also holds trial/rehearse runs)
+BACKUP_DATABASES = ("zoe", "multica")   # postgres-nightly-backup.sh's default ZOE_POSTGRES_DATABASES; one dump per database per night
 DISK_MIN_FREE_FRACTION = 0.10
 DISK_MIN_FREE_BYTES = 5 * 1024 ** 3
 
@@ -228,17 +229,25 @@ def backup_dir() -> Path:
 
 
 def _backup_key(now: float) -> str:
-    newest = 0.0
+    # Dumps are per database (<db>-<YYYYMMDD>-<HHMMSS>.dump.gz), so EVERY database needs its own recent dump: a failed later
+    # database must not read "saved" because an earlier one wrote a fresh file.
     d = backup_dir()
-    if d.is_dir():
-        for p in d.glob("*.dump.gz"):
-            try:
-                newest = max(newest, p.stat().st_mtime)
-            except OSError:
-                continue
-    if not newest:
-        return "missing"
-    return "ok" if now - newest <= BACKUP_MAX_AGE_S else "old"
+    worst = "ok"
+    for db in BACKUP_DATABASES:
+        newest = 0.0
+        if d.is_dir():
+            for p in d.glob(f"{db}-*.dump.gz"):
+                if not re.fullmatch(re.escape(db) + r"-\d{8}-\d{6}\.dump\.gz", p.name):
+                    continue                               # another database's dump, or a weekly copy
+                try:
+                    newest = max(newest, p.stat().st_mtime)
+                except OSError:
+                    continue
+        if not newest:
+            return "missing"
+        if now - newest > BACKUP_MAX_AGE_S:
+            worst = "old"
+    return worst
 
 
 async def check_backup(ctx: _Ctx) -> str:
@@ -260,15 +269,18 @@ def _night_key(now: float) -> str:
             except OSError:
                 continue
     files.sort(key=lambda t: t[0], reverse=True)
-    for mtime, p in files[:NIGHT_REPORTS_READ]:
+    # Filter to real nights FIRST, newest first: a trial, rehearsal or sweep run is not "last night", and a pile of newer
+    # non-night reports must not push a real one out of view. Reading stops once a file is past NIGHT_MAX_AGE_S (anything
+    # older cannot be fresh either), which keeps the scan bounded.
+    for mtime, p in files:
+        if now - mtime > NIGHT_MAX_AGE_S:
+            return "missing"
         try:
             rec = json.loads(p.read_text())
         except (OSError, ValueError):
             continue
         if not isinstance(rec, dict) or rec.get("mode") != "night":
-            continue                                       # a trial, rehearsal or sweep run is not "last night"
-        if now - mtime > NIGHT_MAX_AGE_S:
-            return "missing"
+            continue
         return "ok" if rec.get("exit") == 0 else "failed"
     return "missing"
 

@@ -219,8 +219,18 @@ def test_backup_age(monkeypatch, tmp_path):
     f = d / "zoe-20261101-023000.dump.gz"
     f.write_bytes(b"x")
     os.utime(f, (now - 3600, now - 3600))
+    assert cz._backup_key(now) == "missing"          # negative control: one fresh dump alone is not every database
+    g = d / "multica-20261101-023001.dump.gz"
+    g.write_bytes(b"x")
+    os.utime(g, (now - 3600, now - 3600))
     assert cz._backup_key(now) == "ok"
+    os.utime(g, (now - 40 * 3600, now - 40 * 3600))  # the later database failed: stale dump must not read "saved"
+    assert cz._backup_key(now) == "old"
+    os.utime(g, (now - 3600, now - 3600))
     os.utime(f, (now - 40 * 3600, now - 40 * 3600))
+    assert cz._backup_key(now) == "old"
+    w = d / "zoe-weekly-2026-44.dump.gz"             # a weekly copy is not the nightly dump
+    w.write_bytes(b"x")
     assert cz._backup_key(now) == "old"
 
 
@@ -242,6 +252,21 @@ def test_night_jobs_reads_the_newest_real_night(monkeypatch, tmp_path):
     assert cz._night_key(now) == "failed"
     for p in tmp_path.glob("*.json"):
         os.utime(p, (now - 60 * 3600, now - 60 * 3600))
+    assert cz._night_key(now) == "missing"
+
+
+def test_night_jobs_real_night_not_hidden_by_newer_rehearsals(monkeypatch, tmp_path):
+    monkeypatch.setenv("NIGHT_REPORT_DIR", str(tmp_path))
+    now = time.time()
+    p = tmp_path / "real.json"
+    p.write_text(json.dumps({"mode": "night", "exit": 0}))
+    os.utime(p, (now - 20 * 3600, now - 20 * 3600))
+    for i in range(20):                               # far more than the old 12-file window
+        q = tmp_path / f"rehearse-{i}.json"
+        q.write_text(json.dumps({"mode": "rehearse", "exit": 1}))
+        os.utime(q, (now - 3600 - i, now - 3600 - i))
+    assert cz._night_key(now) == "ok"
+    p.unlink()                                        # negative control: no real night at all
     assert cz._night_key(now) == "missing"
 
 
