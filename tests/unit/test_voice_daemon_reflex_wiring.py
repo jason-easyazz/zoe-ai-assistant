@@ -220,6 +220,14 @@ def _turn(daemon, monkeypatch, caplog, *, mode, bank=None, hold=False, talk=True
     return ok, line, writes, players, reply_first_at, registered, dec
 
 
+def _main_shape(line: str) -> str:
+    """Shadow / on: the FIRST_SOUND line is main's line plus exactly the speaker pair at its end (off has no pair, pinned in
+    test_voice_daemon_shadow_reflex.py). Asserts the pair is there and returns the line without it."""
+    m = re.fullmatch(r"(.*) spk=(?:-1|0|1) spk_ms=-?\d+", line)
+    assert m, line
+    return m.group(1)
+
+
 def _f(line: str, key: str) -> str:
     return re.search(rf"\b{key}=(\S+)", line).group(1)
 
@@ -296,7 +304,7 @@ def test_shadow_logs_the_real_decision_and_plays_nothing(daemon, monkeypatch, ca
     assert re.fullmatch(r"REFLEX_DECISION mode=shadow kind=heard skip=- take=mm_0[1-4] decided_ms=190 talk_obs_ms=\d+ "
                         r"noise_db=-?\d+ spk=1 media=0 win=wake bank=[0-9a-f]{8}", d), d
     assert (_f(line, "reflex"), _f(line, "reflex_at_ms")) == ("none", "-1") and _f(line, "skip") == "-"   # "-" = would have played
-    assert FS.FIRST_SOUND_RE.match(line)
+    assert FS.FIRST_SOUND_RE.match(_main_shape(line)), line
 
 
 @pytest.mark.parametrize("kw,skip", [
@@ -345,7 +353,7 @@ def test_on_plays_one_take_in_an_unregistered_player(daemon, monkeypatch, caplog
     assert _f(line, "reflex") == "heard" and int(_f(line, "reflex_at_ms")) == 190
     assert int(_f(line, "reflex_dur_ms")) in {TAKE_MS + i for i in range(1, 5)} and _f(line, "reflex_cut") == "0"
     assert _f(line, "skip") == "-" and re.fullmatch(r"\d+", _f(line, "gap_ms"))
-    assert FS.FIRST_SOUND_RE.match(line.replace("reflex=heard", "reflex=none").replace(
+    assert FS.FIRST_SOUND_RE.match(_main_shape(line).replace("reflex=heard", "reflex=none").replace(
         f"reflex_at_ms={_f(line, 'reflex_at_ms')}", "reflex_at_ms=-1").replace(
         f"reflex_dur_ms={_f(line, 'reflex_dur_ms')}", "reflex_dur_ms=-1").replace(
         f"gap_ms={_f(line, 'gap_ms')}", "gap_ms=-1")), line                              # the shape is unchanged
