@@ -256,16 +256,20 @@ class Config:
     #: per run (llama.cpp takes ``temperature`` and ``seed`` per request) so a verdict can be reproduced and a run-to-run difference is the model's, not luck.
     temperature: float = PRODUCTION_TEMPERATURE
     seed: "Optional[int]" = None
+    #: a thinking model's room in the slot (its reasoning tokens ride in the context beside the reply). 0 = no thinking: the budget is unchanged.
+    think_tokens: int = 0
 
     def timeout_for(self, prompt_tokens: int, max_tokens: int) -> float:
-        """THE per-call HTTP budget for this run: ``timeout_for`` at this config's two rates. Every model call in the layer (the member pass, the bench's cells,
-        the K12 labelling) gets its timeout from here and nowhere else."""
-        return timeout_for(prompt_tokens, max_tokens, self.decode_tok_s, self.prefill_tok_s)
+        """THE per-call HTTP budget for this run: ``timeout_for`` at this config's two rates, times the night window's ONE timeout scale
+        (``digest_pack.llm_timeout_scale``, ``ZOE_DIGEST_LLM_TIMEOUT_SCALE``; 1.0 = unchanged). Every model call in the layer (the member pass,
+        the bench's cells, the K12 labelling) gets its timeout from here and nowhere else."""
+        import digest_pack
+        return digest_pack.scaled_timeout(timeout_for(prompt_tokens, max_tokens, self.decode_tok_s, self.prefill_tok_s), ndigits=1)
 
     @property
     def chunk_budget(self) -> int:
-        """Turn tokens per MOMENTS call, capped so instructions + turns + output + a margin stay inside the slot."""
-        room = self.ctx_tokens - fixed_prompt_tokens() - MOMENT_MAX_TOKENS - 300
+        """Turn tokens per MOMENTS call, capped so instructions + turns + output + a thinking model's room + a margin stay inside the slot."""
+        room = self.ctx_tokens - fixed_prompt_tokens() - MOMENT_MAX_TOKENS - max(0, int(self.think_tokens)) - 300
         return max(120, min(self.chunk_tokens, room))
 
 
@@ -275,7 +279,7 @@ def default_chunk_tokens(ctx_tokens: int) -> int:
 
 def config_from_env(*, url: str = "", model: str = "", ctx_tokens: Optional[int] = None, max_calls: Optional[int] = None,
                     chunk_tokens: Optional[int] = None, decode_tok_s: Optional[float] = None, prefill_tok_s: Optional[float] = None,
-                    temperature: Optional[float] = None, seed: Optional[int] = None) -> Config:
+                    temperature: Optional[float] = None, seed: Optional[int] = None, think_tokens: int = 0) -> Config:
     ctx = int(ctx_tokens or _int_env(CTX_ENV, 0, 0, 262144) or _int_env("ZOE_BRAIN_SLOT_TOKENS", BASE_CTX, 2048, 262144))
     chunk = int(chunk_tokens or _int_env(CHUNK_ENV, 0, 0, 20000) or default_chunk_tokens(ctx))
     return Config(
@@ -286,7 +290,7 @@ def config_from_env(*, url: str = "", model: str = "", ctx_tokens: Optional[int]
         prefill_tok_s=max(5.0, float(prefill_tok_s or _float_env(PREFILL_ENV, PREFILL_TOK_S, 5.0, 20000.0))),
         schema=(os.environ.get(SCHEMA_ENV) or "").strip().lower() in ("1", "true", "yes", "on"),
         temperature=PRODUCTION_TEMPERATURE if temperature is None else max(0.0, min(2.0, float(temperature))),
-        seed=None if seed is None else int(seed))
+        seed=None if seed is None else int(seed), think_tokens=max(0, int(think_tokens or 0)))
 
 
 #: the lab / CLI seam for the run's Config (the digest hook calls ``run_for_user`` with no config; the bench points it at the clone or sets a small chunk budget)
@@ -418,7 +422,8 @@ async def _complete(messages: list, max_tokens: int, cfg: Config, usage: "dict[s
     timeout = cfg.timeout_for(prompt_est, max_tokens)
     t_call = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=8.0)) as client:
+        import digest_pack
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout, connect=8.0)) as client:
             resp = await client.post(f"{cfg.url}/v1/chat/completions", json=payload)
         resp.raise_for_status()
         body = resp.json()
@@ -1979,6 +1984,40 @@ async def erase_entity(user_id: str, name: str) -> int:
 
 def _flat(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+async def words_plan(user_id: str, turn_id: str, *texts: str) -> dict:
+    """The exact ids ``erase_words`` will take, including threads; read before any evidence is removed."""
+    wanted = [t for t in (_flat(x) for x in texts) if len(t.split()) >= 2]
+    tid = str(turn_id or "").strip()
+    if not user_id or (not wanted and not tid):
+        return {}
+    try:
+        backend = night_store.get_backend()
+        obs = await backend.observations(user_id)
+        hit = [o["quote"] for o in obs if (tid and str(o["turn_id"]) == tid)
+               or any(_flat(o["quote"]) in w or w in _flat(o["quote"]) for w in wanted)]
+        hit = [q for q in hit if (q or "").strip()]
+        if not hit:
+            return {}
+        pattern = re.compile("|".join(re.escape(q) for q in sorted(set(hit), key=len, reverse=True)))
+        gone = [o["id"] for o in obs if pattern.search(o["quote"] or "")]
+        alive = {o["thread_id"] for o in obs if o["id"] not in set(gone)}
+        threads = [t["id"] for t in await backend.threads(user_id)
+                   if pattern.search(t["title"] or "") or (t["id"] not in alive and gone)]
+        return {"observations": gone, "threads": threads}
+    except Exception as exc:  # noqa: BLE001
+        if _no_table(exc):
+            return {}
+        raise
+
+
+async def erase_ids(user_id: str, observations=(), threads=()) -> int:
+    """Finish a durable plan without needing the forgotten words. Failures leave its ids parked."""
+    async with _user_lock(user_id):
+        n = await night_store.get_backend().erase_ids(user_id, observations, threads)
+    invalidate(user_id)
+    return n
 
 
 async def erase_words(user_id: str, turn_id: str, *texts: str) -> int:

@@ -434,7 +434,7 @@ def test_yes_to_leave_runs_the_reminder_writer(dbpath, monkeypatch):
 
     calls = []
 
-    async def fake(payload, *, user, db, now_utc=None, schedule=True):
+    async def fake(payload, *, user, db, now_utc=None, schedule=True, stamps_at=None):
         calls.append((payload.title, payload.due_date, payload.due_time, payload.visibility, user["user_id"]))
         return {"id": "rem-1"}
 
@@ -586,7 +586,7 @@ def test_execute_suggestion_does_not_consult_anticipation_when_off(monkeypatch):
     def no_pool():
         raise RuntimeError("no pool")
 
-    monkeypatch.setattr(pending_suggestions, "get_db_ctx", no_pool)   # execute_suggestion takes the pooled (guarded) wrapper
+    monkeypatch.setattr(pending_suggestions, "get_pool", no_pool)
     assert run(pending_suggestions.execute_suggestion("x", ANN)) == {"ok": False, "error": "no pool"}
 
 

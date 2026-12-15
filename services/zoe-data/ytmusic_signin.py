@@ -122,6 +122,10 @@ _POLL_S = float(os.environ.get("ZOE_YTMUSIC_POLL_S", "2.0"))
 # An inconclusive check of the profile's EXISTING cookie is retried this often
 # (a transient outage must not decide the whole session).
 _BASELINE_RETRY_S = 10.0
+# A NEW cookie YouTube says is not signed in is asked about again this often,
+# never just once: the login cookie appears part-way through Google's sign-in,
+# before YouTube accepts it, so one early "no" must not decide the session.
+_REJECTED_RETRY_S = 6.0
 _PROC_KILL_WAIT_S = 3.0
 
 # States the setup page polls on. ``stale_cookie_cleared`` = still waiting for a
@@ -662,17 +666,24 @@ async def _run_watcher(session: dict[str, Any]) -> None:
                             - session.get("baseline_checked_at", 0.0) >= _BASELINE_RETRY_S):
                         if await _judge_baseline(session, header, fingerprint):
                             return
-                elif fingerprint != session.get("rejected_fp"):
+                elif (fingerprint != session.get("rejected_fp") or time.monotonic()
+                        - session.get("rejected_at", 0.0) >= _REJECTED_RETRY_S):
                     verdict = await _validate_cookie(header)
                     if verdict is True:
                         session["state"] = "harvesting"
                         await _finish_connect(session, header)
                         return
                     if verdict is False:
-                        # Not saved, not torn down: keep waiting for a real login.
+                        # Not saved, not torn down: keep waiting, and ask again
+                        # after _REJECTED_RETRY_S (a sign-in still settling).
+                        if fingerprint != session.get("rejected_fp"):
+                            logger.info("ytmusic sign-in: validation failed — new cookie is not "
+                                        "signed in yet; will re-check")
                         session["rejected_fp"] = fingerprint
-                        logger.info("ytmusic sign-in: validation failed — new cookie is not "
-                                    "signed in; still waiting")
+                    if fingerprint == session.get("rejected_fp"):
+                        # Any answer but "signed in" (an unclear one too) restarts
+                        # the wait, so a rejected cookie is never asked every poll.
+                        session["rejected_at"] = time.monotonic()
             await asyncio.sleep(_POLL_S)
         session["state"] = "timeout"
         session["error"] = "Sign-in timed out — head back to your Zoe panel and try again."

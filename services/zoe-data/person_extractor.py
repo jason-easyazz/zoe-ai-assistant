@@ -10,6 +10,7 @@ Entity ID strategy:
 Every write also recalculates health_score and increments notification_count.
 """
 
+import memory_actor
 import logging
 from log_redaction import utterance_tag as _utag  # logs carry a tag, never fact/turn text
 import os
@@ -296,16 +297,6 @@ def _parse_birthday(raw: str) -> tuple[Optional[int], Optional[int], Optional[in
 
 # ── DB UUID resolution ────────────────────────────────────────────────────────
 
-def _erased_since_queued(user_id: str) -> bool:
-    """Member delete: the post-turn pass running this was queued before the member's erase (the erase gate's snapshot, carried by
-    ``routers/chat._persist_memory_candidates`` / ``routers/voice_tts._run_voice_memory_passes``) - its Postgres people / edge / fact
-    writes must not land. The delete also WAITS for those passes (they hold their turn), so a write already past this check lands
-    before the erase and is erased with the rest."""
-    import user_erase_gate
-
-    return user_erase_gate.erased_since_scheduled(user_id)
-
-
 async def _resolve_person(name: str, user_id: str, db):
     """The full ``people_graph.Resolution`` of ``name`` for this user: ``unique`` | ``ambiguous`` (with the candidates, in
     the shape the ask-when-ambiguous tier reads) | ``none``. Exact name first (case / accents folded), then a whole token,
@@ -411,7 +402,7 @@ async def _ensure_db(db_arg):
     try:
         import db_pool
         pool = db_pool.get_pool()
-        conn = await pool.acquire()
+        conn = await db_pool._acquire(pool)   # bounded: PoolExhaustedError is caught below
         return _owned_db(db_pool, pool, conn), True
     except Exception as exc:
         logger.warning("person_extractor: could not open DB: %s", exc)
@@ -698,6 +689,7 @@ async def _reconcile_same_kind_entity_row(
         source_excerpt=source_excerpt,
         session_id=session_id,
         origin=origin,
+        acting=memory_actor.AUTOMATIC,
     )
     if new_ref is None:
         # A REFUSAL by the authority wall (the row is the user's own words and this writer is
@@ -715,7 +707,7 @@ async def _reconcile_same_kind_entity_row(
     )
     try:
         if entity_id and not entity_id.startswith("slug:"):
-            await svc.relink_entity(user_id, new_ref.id, "person", entity_id)
+            await svc.relink_entity(user_id, new_ref.id, "person", entity_id, acting=memory_actor.AUTOMATIC)
     except Exception as exc:
         logger.debug("person_extractor: relink after entity supersede failed: %s", exc)
     for stale in extras:
@@ -723,6 +715,7 @@ async def _reconcile_same_kind_entity_row(
             await svc.review(
                 stale.id, decision="archive", actor=source,
                 note=f"stale duplicate {pattern_type} (entity-keyed supersede)",
+                acting=memory_actor.AUTOMATIC,
             )
         except Exception:
             pass
@@ -746,7 +739,7 @@ async def _ingest_own_fact(text: str, user_id: str, *, source: str, session_id: 
 
         ref = await get_memory_service().ingest(
             text, user_id=user_id, source=source, session_id=session_id, memory_type="fact", status="approved",
-            tags=["auto_extract", "own_fact"], source_excerpt=source_excerpt, origin=origin)
+            tags=["auto_extract", "own_fact"], source_excerpt=source_excerpt, origin=origin, acting=memory_actor.AUTOMATIC)
         if ref is not None and (getattr(ref, "metadata", None) or {}).get("authority_blocked"):
             return AUTHORITY_BLOCKED
         return ref.id if ref else None
@@ -875,6 +868,7 @@ async def _ingest_to_mempalace(
                     source_excerpt=source_excerpt,
                     session_id=session_id,
                     origin=origin,
+                    acting=memory_actor.AUTOMATIC,
                 )
                 if new_ref is not None:
                     logger.info("person_extractor: superseded %s with %s", target_id, _utag(text))
@@ -888,7 +882,7 @@ async def _ingest_to_mempalace(
                     try:
                         if entity_id and not entity_id.startswith("slug:"):
                             await svc.relink_entity(
-                                user_id, new_ref.id, "person", entity_id)
+                                user_id, new_ref.id, "person", entity_id, acting=memory_actor.AUTOMATIC)
                     except Exception as exc:
                         logger.debug("person_extractor: relink after supersede failed: %s", exc)
                     return new_ref.id
@@ -911,6 +905,7 @@ async def _ingest_to_mempalace(
             entity_id=entity_id or f"slug:{person_name.lower().replace(' ', '_')}",
             source_excerpt=source_excerpt,
             origin=origin,
+            acting=memory_actor.AUTOMATIC,
         )
         if ref is not None and (getattr(ref, "metadata", None) or {}).get("authority_blocked"):
             return AUTHORITY_BLOCKED
@@ -1104,6 +1099,7 @@ async def _edge_may_change(db, user_id: str, edge_id: str, authority: str, origi
                 "edge_old_text": (name_a + " is " + name_b + "'s " + old_rel_type.replace("_", " ") + "."
                                   if old_rel_type else ""),
             },
+            acting=memory_actor.AUTOMATIC,
         )
     except Exception as exc:  # noqa: BLE001 - the candidate is a courtesy, the wall is the rule
         logger.debug("person_extractor: edge candidate not stored (%s)", type(exc).__name__)
@@ -1226,6 +1222,7 @@ async def _hold_edge_belief(user_id: str, name_a: str, name_b: str, rel_type: st
             f"{name_a} is {name_b}'s {rel_type.replace('_', ' ')}.", user_id=user_id, writer=origin,
             contradicts=contradicts, kind="relationship", memory_type="person", status="pending", basis=basis,
             cls=_auth.USER_STATED if authority == _auth.USER_STATED else None, extra=extra or {},
+            acting=memory_actor.AUTOMATIC,
         )
     except Exception as exc:  # noqa: BLE001
         logger.debug("person_extractor: held relationship not recorded (%s)", type(exc).__name__)
@@ -1242,6 +1239,7 @@ async def _hold_fact_belief(user_id: str, name: str, fact_text: str, *, origin: 
         await get_memory_service().record_candidate(
             fact_text[:300], user_id=user_id, writer=origin, kind="fact", memory_type="person", status="pending",
             basis=basis, cls=_auth.USER_STATED, extra=extra or {},
+            acting=memory_actor.AUTOMATIC,
         )
     except Exception as exc:  # noqa: BLE001
         logger.debug("person_extractor: held fact not recorded (%s)", type(exc).__name__)
@@ -1272,8 +1270,6 @@ async def _write_relationship(
     transaction under the pair's advisory lock; with the temporal flag OFF a changed relationship is no longer dropped
     silently - it is kept as a pending candidate; ``evidence`` (``people_graph.Evidence``: turn id, quote span, speaker
     rank) is stored on the edge."""
-    if _erased_since_queued(user_id):        # member delete: no edge (or stub person) for a member erased since this was queued
-        return None
     import people_graph as _pg
     from routers.people import _WORK_GROUPS
 
@@ -1460,8 +1456,6 @@ async def apply_person_fact(
     value = (value or "").strip()
     if not name or not value:
         return False
-    if _erased_since_queued(user_id):        # member delete: the post-turn pass that queued this was outrun by the member's erase
-        return False
     # The LLM pass hands over whatever the 4B called a "name": "the meaning" (from a question about the meaning of life) became a
     # household contact that stayed in every recall packet. The regex path has always been gated by ``_looks_like_person_name``;
     # this is the same gate at the one entry the model reaches (QA round 4, open since round 1).
@@ -1618,8 +1612,6 @@ async def process_text(
     Returns count of facts written.
     """
     if not text or not user_id or is_unidentified(user_id):
-        return 0
-    if _erased_since_queued(user_id):        # member delete: never mine a turn of a member erased since it was queued
         return 0
     # BM5: an off-the-record turn is never mined.
     try:

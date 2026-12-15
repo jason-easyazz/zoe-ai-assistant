@@ -15,6 +15,8 @@ import asyncio
 import logging
 import os
 import zoneinfo
+
+import kernel_door
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -52,6 +54,30 @@ _REMINDER_JOB_PREFIX = "reminder-"
 # reminder can't re-fire on every restart forever.
 _MAX_FIRE_ATTEMPTS = int(os.environ.get("ZOE_REMINDER_MAX_ATTEMPTS", "5"))
 
+# Catch-up pacing. After a restart every reminder missed while zoe-data was down is recovered at once (the missed-job
+# listener and start-up reconcile each re-register theirs to fire NOW), so twenty missed reminders used to land in the same
+# second. At most _CATCH_UP_IMMEDIATE fire at once; each later one is _CATCH_UP_SPACING after the one before, in the order
+# they are recovered (due-time order: APScheduler hands over its due jobs sorted by run time, reconcile sorts by send_at).
+# A burst ends once its last slot is more than one spacing in the past. Numbers from OpenClaw's boundedCatchup (5 at once,
+# 5 s apart). A reminder still inside APScheduler's own misfire grace (scheduler.py, 300 s) is run by APScheduler directly
+# and is not paced: only what came due in that 5-minute window can be in that set.
+_CATCH_UP_IMMEDIATE = 5
+_CATCH_UP_SPACING = timedelta(seconds=5)
+_catch_up_burst: dict[str, Any] = {"count": 0, "last": None}
+
+
+def _catch_up_slot(now: datetime) -> datetime:
+    """The run time for the next catch-up fire: ``now`` for the first five of a burst, then one spacing after the last."""
+    last = _catch_up_burst["last"]
+    if last is None or now - last > _CATCH_UP_SPACING:
+        _catch_up_burst["count"], last = 0, None          # idle long enough: a fresh burst
+    n = _catch_up_burst["count"]
+    _catch_up_burst["count"] = n + 1
+    # spaced from the previous slot (never more than one spacing in the past here, so the slot is never before now)
+    slot = now if n < _CATCH_UP_IMMEDIATE else (last or now) + _CATCH_UP_SPACING
+    _catch_up_burst["last"] = max(slot, last or slot)
+    return slot
+
 
 def register_trigger(trigger: ProactiveTrigger) -> None:
     """Register a Tier 2 slow-loop trigger.
@@ -84,18 +110,7 @@ async def fire_notification(
     pending_id: str | None = None,
     context: dict[str, Any] | None = None,
     item_id: str = "",
-    erase_since: datetime | None = None,
 ) -> None:
-    """Dispatch one notification (``_dispatch``) inside ``erase_watermark.delivery``: ``erase_since`` is when the delivery began (the
-    caller's instant, else now); every send step below re-checks the member's erase against it."""
-    import erase_watermark
-
-    with erase_watermark.delivery(erase_since or erase_watermark._now()):
-        await _dispatch(user_id, message, trigger_type, pending_id, context, item_id)
-
-
-async def _dispatch(user_id: str, message: str, trigger_type: str, pending_id: str | None, context: dict[str, Any] | None,
-                    item_id: str) -> None:
     """
     Core notification dispatch:
       1. Check quiet hours (skip if quiet, unless force_send in context).
@@ -103,24 +118,9 @@ async def _dispatch(user_id: str, message: str, trigger_type: str, pending_id: s
       3. Create a proactive_pending row (lazy session, claimed on tap).
       4. Send a push notification with the deep-link URL.
       5. Mark proactive_scheduled as fired (if pending_id given).
-
-    Member delete (the enclosing ``erase_watermark.delivery``: when it began): right before every step that sends or queues something
-    for the member - the quiet-hours follow-up, the pending row, the spoken lanes, the push, the phone lane, the in-app
-    fallback - ``erase_watermark.send_refused`` is asked again, after every await that can stall. A member deleted since then gets
-    NOTHING, and the scheduled row is consumed. An unreadable mark RAISES (``_fire_reminder`` releases the claim and retries).
     """
-    import erase_watermark
-
     ctx = context or {}
     force = ctx.get("force_send", False)
-    async def refused(lane: str) -> bool:
-        if not await erase_watermark.send_refused(user_id, None, lane):
-            return False
-        if pending_id:
-            async with _get_compat_db() as db:
-                await db.execute("UPDATE proactive_scheduled SET fired = 1 WHERE id = ?", (pending_id,))
-                await db.commit()
-        return True
 
     if not force and _is_in_quiet_hours():
         log.info("Quiet hours active — deferring notification for user %s", user_id)
@@ -129,16 +129,28 @@ async def _dispatch(user_id: str, message: str, trigger_type: str, pending_id: s
         next_ok = now_local.replace(hour=_QUIET_END, minute=0, second=0, microsecond=0)
         if next_ok <= now_local:
             next_ok += timedelta(days=1)
-        if await refused("quiet_hours_follow_up"):
-            return
         try:
             from proactive.triggers.reminders import schedule_reminder
-            await schedule_reminder(
-                user_id=user_id,
-                message=message,
-                send_at=next_ok.astimezone(timezone.utc),
-                item_id=item_id,
-            )
+            if trigger_type == "reminder" and item_id:
+                # ONLY the reminder job (``_fire_reminder`` passes ``trigger_type="reminder"`` and the claimed row's ``item_id``, a
+                # row of ``reminders``) takes the locked path: the follow-up is scheduled under the reminder's lock from the row as
+                # it is NOW, so a forgotten or deleted reminder writes nothing and its text does not come back from the claimed
+                # row's copy. ``None`` = not scheduled = the reminder is gone or no longer this member's / live: dropping the
+                # follow-up is right, and the old row is then marked fired below (nothing is left to deliver). No caller of a
+                # reminder notification holds a pooled connection here (the job's claim and supersede checks release theirs), so the
+                # ``db=None`` locked section borrows exactly ONE connection and everything in it runs on that one.
+                from proactive.triggers.reminder_scan import schedule_reminder_at
+                await schedule_reminder_at(None, item_id, user_id, next_ok.astimezone(timezone.utc),
+                                           unlocked_row={"user_id": user_id, "title": message}, message=message)
+            else:
+                # Every other notification (morning / evening / weekly, ``flag_needs_human_review``'s issue id or "board", ...):
+                # exactly main's deferral. Their ``item_id`` is not a reminders row, so no locked path and no reminder lookup.
+                await schedule_reminder(
+                    user_id=user_id,
+                    message=message,
+                    send_at=next_ok.astimezone(timezone.utc),
+                    item_id=item_id,
+                )
             # Only mark the OLD scheduled row fired once the follow-up job is
             # actually registered. If schedule_reminder fails, leave this row
             # unfired (and still claimed) rather than losing the notification:
@@ -171,15 +183,12 @@ async def _dispatch(user_id: str, message: str, trigger_type: str, pending_id: s
     # Always create a proactive_pending row — this is the id used by claim_pending()
     # for tap-to-session.  The pending_id parameter is the proactive_scheduled.id and
     # is only used below to mark that row as fired; it must NOT be used as the URL id.
-    if await refused("pending"):
-        return
     pid = await create_pending(
         user_id=user_id,
         message=message,
         trigger_type=trigger_type,
         item_id=item_id,
         context=ctx,
-        created_at=erase_watermark.delivery_began(),   # when the delivery began: a delete since then refuses the row at its claim
     )
 
     # P-W2.2 spoken delivery — ADDITIVE, never a replacement: the push below is
@@ -189,84 +198,26 @@ async def _dispatch(user_id: str, message: str, trigger_type: str, pending_id: s
         user_id=user_id, message=message, trigger_type=trigger_type,
         guest_safe_message=ctx.get("spoken_guest_safe"), pending_id=pid,
     )
-    # a pending row made just before a member delete removed the member's rows is the delete's; one made after it is withdrawn here
-    async def withdrawn(lane: str) -> bool:
-        try:
-            gone = await refused(lane)
-        except erase_watermark.Unavailable:
-            gone = True      # the mark cannot be read: withdraw the row rather than leave possibly-erased content claimable (fail closed)
-        if not gone:
-            return False
-        async with _get_compat_db() as db:
-            await db.execute("DELETE FROM proactive_pending WHERE id = ?", (pid,))
-            await db.commit()
-        return True
-
-    if await withdrawn("push"):
-        return
 
     deep_link = f"/chat.html?p={pid}"
     # Phone delivery (reminder_delivery.py, ZOE_REMINDER_PHONE_DELIVERY, default off = this branch never runs the seam):
     # "on" moves reminder web push into the seam (owner-only, opt-in, adults, quiet hours, neutral text) and adds Telegram.
     phone = _reminder_phone_mode() if trigger_type == "reminder" else "off"
     if phone == "on":
-        sensitive = await _reminder_sensitive(item_id)
-        # the LAST step before the phone lane: the sensitivity read above can stall (the seam re-checks again right before each send)
-        if await withdrawn("phone"):
-            return
-        subscribers_reached = await _deliver_to_phone(user_id, message, sensitive, pending_id or pid, deep_link, dry=False)
+        subscribers_reached = await _deliver_to_phone(user_id, message, item_id, pending_id or pid, deep_link, dry=False)
     else:
         subscribers_reached = await _send_push(user_id=user_id, message=message, extra={"url": deep_link})
-        if phone == "shadow":     # a dry run sends nothing
-            await _deliver_to_phone(user_id, message, await _reminder_sensitive(item_id), pending_id or pid, deep_link, dry=True)
+        if phone == "shadow":
+            await _deliver_to_phone(user_id, message, item_id, pending_id or pid, deep_link, dry=True)
     in_app_fallback_ok = False
 
     # If no WebSocket subscribers received the push, fall back to an in-app
     # notification so the reminder appears in the notification centre when the
     # user next opens the app.
-    if subscribers_reached == 0 and trigger_type == "reminder" and not await refused("in_app_fallback"):
-        try:
-            import uuid as _uuid
-            import datetime as _dt
-            from push import broadcaster as _broadcaster  # deferred to avoid circular imports
-            # ONE row per scheduled send: a retry of the same row (its claim released after a failure below) re-inserts nothing
-            _new_id = f"reminder-{pending_id}" if pending_id else str(_uuid.uuid4())
-            async with _get_compat_db() as db:
-                await db.execute(
-                    """INSERT INTO notifications
-                       (id, user_id, type, title, message, delivered, created_at)
-                       VALUES (?, ?, 'reminder', ?, ?, 0, ?) ON CONFLICT (id) DO NOTHING""",
-                    (
-                        _new_id,
-                        user_id,
-                        "Reminder",
-                        message,
-                        _dt.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    ),
-                )
-                await db.commit()
-
-            async def _withdraw_in_app() -> None:
-                async with _get_compat_db() as db:
-                    await db.execute("DELETE FROM notifications WHERE id = ?", (_new_id,))
-                    await db.commit()
-            # the insert's connection and commit can stall: a member deleted since then keeps no row and is shown nothing. An
-            # unreadable mark: the row is withdrawn too (nothing shown on a guess), then the error is raised (claim released, retried)
-            try:
-                gone = await refused("in_app_broadcast")
-            except erase_watermark.Unavailable:
-                await _withdraw_in_app()
-                raise
-            if gone:
-                await _withdraw_in_app()
-                return
-            await _broadcaster.broadcast("all", "notification_created", {"id": _new_id, "type": "reminder", "title": "Reminder", "message": message, "delivered": False}, user_id=user_id)
-            in_app_fallback_ok = True
+    if subscribers_reached == 0 and trigger_type == "reminder":
+        in_app_fallback_ok = await insert_in_app_notification(user_id, "Reminder", message)
+        if in_app_fallback_ok:
             log.info("reminder fallback: in-app notification created for user %s (no WS subscribers)", user_id)
-        except erase_watermark.Unavailable:
-            raise                     # an unreadable mark: nothing shown on a guess (the claim is released and retried)
-        except Exception as _fe:
-            log.warning("reminder fallback: in-app insert failed: %s", _fe)
 
     delivered = subscribers_reached > 0 or in_app_fallback_ok
     if pending_id:
@@ -281,6 +232,29 @@ async def _dispatch(user_id: str, message: str, trigger_type: str, pending_id: s
                 pending_id,
                 user_id,
             )
+
+
+async def insert_in_app_notification(user_id: str, title: str, message: str) -> bool:
+    """One row in the notification centre (``notifications``) plus the live ``notification_created`` nudge that makes an open
+    panel reload it. Shown, never spoken and never pushed to a phone. Used by the no-subscriber reminder fallback above and by a
+    stale missed reminder (``triggers/reminders._show_missed``). Returns False (logged) when the insert failed; never raises."""
+    try:
+        import uuid as _uuid
+        from push import broadcaster as _broadcaster  # deferred to avoid circular imports
+        _new_id = str(_uuid.uuid4())
+        async with _get_compat_db() as db:
+            await db.execute(
+                """INSERT INTO notifications
+                   (id, user_id, type, title, message, delivered, created_at)
+                   VALUES (?, ?, 'reminder', ?, ?, 0, ?)""",
+                (_new_id, user_id, title, message, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            )
+            await db.commit()
+        await _broadcaster.broadcast("all", "notification_created", {"id": _new_id, "type": "reminder", "title": title, "message": message, "delivered": False}, user_id=user_id)
+        return True
+    except Exception as _fe:
+        log.warning("reminder fallback: in-app insert failed: %s", _fe)
+        return False
 
 
 def _spoken_enabled() -> bool:
@@ -313,50 +287,25 @@ async def _speak_on_panel(
     transaction, so a queued brief is never left unlinked from its claim.
     """
     ann_id: str | None = None
-    import erase_watermark
-
-    async def refused(lane: str) -> bool:
-        # the last step before a lane sends (the toast: before its queue write AND before its push): a member deleted since the
-        # enclosing delivery began
-        # (erase_watermark.delivery) hears nothing;
-        # an unreadable mark sends nothing on that lane (fail closed). The daemon queue is re-checked when the panel claims the row
-        # (voice_announce.claim_announcements), so a row queued across a delete is never spoken either.
-        try:
-            return await erase_watermark.send_refused(user_id, None, lane)
-        except erase_watermark.Unavailable:
-            return True
-    if await refused("panel_announce"):
-        return "refused:erased", "refused:erased", None
     # Lane 1: kiosk toast (panel_announce). Guarded separately so a
     # failure here never blocks the daemon queue below (or vice versa).
     panel_outcome = "enqueued"
     try:
         import ui_orchestrator as _ui_orchestrator
         async with _get_compat_db() as db:
-            queued_action = await _ui_orchestrator.enqueue_ui_action(
+            await _ui_orchestrator.enqueue_ui_action(
                 db,
                 user_id=user_id,
                 action_type="panel_announce",
                 payload={"message": message},
                 requested_by="proactive",
                 panel_id=panel_id,
-                broadcast=False,
             )
-            # the queue write can stall: re-checked right before the push leaves; a refused toast is withdrawn (the panel's poll of
-            # its queue refuses a row of an erased member too, routers/ui_actions.get_pending_ui_actions)
-            if await refused("panel_announce_push"):
-                await _ui_orchestrator.withdraw_ui_action(db, queued_action["action_id"])
-                panel_outcome = "refused:erased"
-            else:
-                await _ui_orchestrator.broadcast_ui_action(queued_action)
     except Exception as exc:
         panel_outcome = f"error:{exc}"
     # Lane 2: the daemon speaker queue (P-W2.3) — on its own pooled
-    # connection so a failed lane-1 transaction can't poison this insert. The queued row is stamped with when the delivery BEGAN
-    # (voice_announce.enqueue_announcement), so the panel's claim refuses it for a member deleted at any moment after that.
+    # connection so a failed lane-1 transaction can't poison this insert.
     daemon_outcome = "queued"
-    if await refused("daemon_queue"):
-        return panel_outcome, "refused:erased", None
     try:
         import voice_announce as _voice_announce
         async with _get_compat_db() as db:
@@ -475,19 +424,11 @@ def _reminder_phone_mode() -> str:
         return "off"
 
 
-async def _reminder_sensitive(item_id: str) -> bool:
-    """``reminder_delivery.reminder_sensitive`` (fail closed: a failed read is sensitive). Never raises."""
-    try:
-        import reminder_delivery
-        return await reminder_delivery.reminder_sensitive(item_id)
-    except Exception:  # noqa: BLE001
-        return True
-
-
-async def _deliver_to_phone(user_id: str, message: str, sensitive: bool, dedupe_id: str, url: str, *, dry: bool) -> int:
+async def _deliver_to_phone(user_id: str, message: str, item_id: str, dedupe_id: str, url: str, *, dry: bool) -> int:
     """The reminder's phone fan-out; returns the web-push count (the in-app fallback below reads it). Never raises."""
     try:
         import reminder_delivery
+        sensitive = await reminder_delivery.reminder_sensitive(item_id)
         res = await reminder_delivery.deliver(user_id, "reminder", message, "", dedupe_id=dedupe_id, sensitive=sensitive,
                                               url=url, dry_run=dry)
         return res.web_push_sent
@@ -497,19 +438,16 @@ async def _deliver_to_phone(user_id: str, message: str, sensitive: bool, dedupe_
 
 
 async def _send_push(user_id: str, message: str, extra: dict | None = None) -> int:
-    """Internal: import push router and call send_push_to_user. Returns subscriber count reached. An unreadable erase mark RAISES (the
-    push sends nothing on a guess, and the caller does not fall back to another lane)."""
-    import erase_watermark
+    """Internal: import push router and call send_push_to_user. Returns subscriber count reached."""
     try:
         from routers.push import send_push_to_user  # deferred to avoid circular imports
         return await send_push_to_user(user_id=user_id, message=message, extra=extra or {}) or 0
-    except erase_watermark.Unavailable:
-        raise
     except Exception as exc:
         log.error("_send_push failed for user %s: %s", user_id, exc)
         return 0
 
 
+@kernel_door.detached       # a loop for the life of the process: each step that can reach a door opens its own scope
 async def _slow_loop() -> None:
     """Tier 2 loop: poll registered triggers every SLOW_LOOP_INTERVAL seconds.
 
@@ -540,8 +478,6 @@ async def _slow_loop() -> None:
             # Step 1: short-lived conn — run every trigger.check(), then release
             # before any fire_notification() (LLM + push) work happens.
             pending: list[Any] = []
-            import erase_watermark
-            checked_at = erase_watermark._now()     # before the reads: a member deleted after them gets nothing (fire_notification)
             async with _get_compat_db() as db:
                 for trigger in _slow_triggers:
                     try:
@@ -559,7 +495,6 @@ async def _slow_loop() -> None:
                         trigger_type=r.trigger_type,
                         item_id=r.item_id,
                         context=r.context,
-                        erase_since=checked_at,
                     )
                 except Exception as exc:
                     log.error("fire_notification failed for trigger result (user=%s, type=%s): %s",
@@ -602,6 +537,7 @@ async def _slow_loop() -> None:
             await asyncio.sleep(min(SLOW_LOOP_INTERVAL, 30))
 
 
+@kernel_door.fresh          # one sweep = one unit of work, with its own request scope
 async def _commitments_step() -> None:
     """The commitment tracker's due-check (commitments.py). Runs every slow tick, quiet hours included. Never raises."""
     try:
@@ -754,8 +690,11 @@ def _on_job_missed(event) -> None:
     job_id = getattr(event, "job_id", "") or ""
     if not job_id.startswith(_REMINDER_JOB_PREFIX):
         return
-    log.warning("reminder job %s MISSED — scheduling catch-up fire", job_id)
-    _run_on_engine_loop(_recover_missed_reminder(job_id))
+    # The pacing slot is taken HERE, synchronously and in the order APScheduler reports its missed jobs (run-time order),
+    # so the row read the recovery awaits first cannot reorder the burst.
+    run_at = _catch_up_slot(datetime.now(timezone.utc))
+    log.warning("reminder job %s MISSED — scheduling catch-up fire at %s", job_id, run_at.isoformat())
+    _run_on_engine_loop(_recover_missed_reminder(job_id, run_at=run_at))
 
 
 def _on_job_error(event) -> None:
@@ -798,7 +737,8 @@ async def _load_scheduled_row(scheduled_id: str):
             return await cur.fetchone()
 
 
-async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None = None) -> bool:
+async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None = None,
+                               run_at: datetime | None = None) -> bool:
     """(Re)register the APScheduler job for an unfired reminder row.
 
     Idempotent: the job id is deterministic and register_job uses
@@ -807,7 +747,10 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
     more than one job runs. Returns True if a job was (re)registered.
 
     catch_up fires immediately (missed/error recovery); otherwise the row's
-    send_at is honoured. delay adds a backoff (used for error retries).
+    send_at is honoured. delay adds a backoff (used for error retries). Any
+    fire that would be "now" (a catch-up, or a send_at already past) takes a
+    pacing slot (``_catch_up_slot``) unless the caller already holds one
+    (``run_at``); a future send_at and an error backoff are never paced.
     """
     if row is None or row["fired"]:
         return False
@@ -820,17 +763,21 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
     from proactive.triggers.reminders import _fire_reminder
 
     now = datetime.now(timezone.utc)
-    run_at = now
+    future_send_at = None
     if not catch_up:
         try:
             send_at = datetime.fromisoformat(str(row["send_at"]).replace("Z", "+00:00"))
             if send_at.tzinfo is None:
                 send_at = send_at.replace(tzinfo=timezone.utc)
-            run_at = send_at if send_at > now else now
+            future_send_at = send_at if send_at > now else None
         except Exception:
-            run_at = now
+            future_send_at = None
     if delay:
         run_at = now + delay
+    elif future_send_at is not None:
+        run_at = future_send_at
+    elif run_at is None:
+        run_at = _catch_up_slot(now)
 
     job_id = row["apscheduler_job_id"] or f"{_REMINDER_JOB_PREFIX}{row['id']}"
     await run_blocking(
@@ -838,17 +785,17 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
         func=_fire_reminder,
         run_at=run_at,
         job_id=job_id,
-        kwargs={"pending_id": row["id"], "user_id": row["user_id"], "message": row["message"]},
+        kwargs={"pending_id": row["id"]},   # ids only: no reminder text in the job store
     )
     log.info("reminder job %s (re)registered for %s (catch_up=%s)", job_id, run_at.isoformat(), catch_up)
     return True
 
 
-async def _recover_missed_reminder(job_id: str) -> None:
+async def _recover_missed_reminder(job_id: str, *, run_at: datetime | None = None) -> None:
     scheduled_id = job_id[len(_REMINDER_JOB_PREFIX):]
     try:
         row = await _load_scheduled_row(scheduled_id)
-        await _ensure_reminder_job(row, catch_up=True)
+        await _ensure_reminder_job(row, catch_up=True, run_at=run_at)
     except Exception as exc:
         log.warning("failed to recover missed reminder %s: %s", scheduled_id, exc)
 
@@ -888,6 +835,9 @@ async def reconcile_scheduled_jobs() -> int:
         log.warning("reconcile_scheduled_jobs: query failed: %s", exc)
         return 0
 
+    # Oldest due first, so the paced catch-up (``_catch_up_slot``) fires them in due-time order. send_at is stored as
+    # "%Y-%m-%dT%H:%M:%SZ" by every writer, which sorts as text.
+    rows = sorted(rows, key=lambda r: str(r["send_at"] or ""))
     recovered = 0
     for row in rows:
         job_id = row["apscheduler_job_id"] or f"{_REMINDER_JOB_PREFIX}{row['id']}"
@@ -898,6 +848,15 @@ async def reconcile_scheduled_jobs() -> int:
                 recovered += 1
         except Exception as exc:
             log.warning("reconcile: failed to recover %s: %s", row["id"], exc)
+
+    # The other half of the obligation: a reminder that was SAVED but never got a scheduled row (the process died between the two).
+    # The scan finds it (upcoming: scheduled; just past due: fired once, late; long past: marked missed).
+    try:
+        from proactive.triggers.reminder_scan import ReminderScanTrigger
+        async with _get_compat_db() as db:
+            await ReminderScanTrigger().check(db)
+    except Exception as exc:
+        log.warning("reconcile_scheduled_jobs: unscheduled-reminder pass failed: %s", exc)
 
     if recovered:
         log.info("reconcile_scheduled_jobs: recovered %d missed reminder job(s)", recovered)

@@ -583,8 +583,18 @@ async def _own_row(conn: Any, uid: str, row_id: str) -> Optional[dict]:
     return None
 
 
-async def _do(conn: Any, uid: str, r: dict, ev: Event, now: datetime) -> tuple[Optional[str], dict]:
-    """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``)."""
+async def _do(conn: Any, uid: str, r: dict, ev: Event, now: datetime, asked_as: Any = None, *,
+              stamps_at: Optional[dict] = None) -> tuple[Optional[str], dict]:
+    """Run the real tool. ``(reply, receipt)``; reply None = unavailable (``ALARMS_OFF``). ``asked_as``: the alarms actor
+    ``answer`` made BEFORE it read the offer (its erase stamps are from then); a direct call makes one here. ``stamps_at``: the
+    snapshot ``answer`` took for the reminders / lists doors at the same moment; a direct call takes one here."""
+    import alarms as _alarms_door
+    import kernel_door
+    import list_service
+
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "lists")      # one snapshot for the two doors a "yes" can reach below
+    actor = _alarms_door.Viewer(user_id=uid)      # who a Zoe OS alarms ask is from: made first, it carries the erase stamps of NOW
     s, kind = r["slots"], r["kind"]
     today = now.astimezone(_tz()).date()
     when = _day(_date(s.get("start_date")) or today, today)
@@ -593,7 +603,7 @@ async def _do(conn: Any, uid: str, r: dict, ev: Event, now: datetime) -> tuple[O
 
         if not alarms.enabled():
             return None, {}
-        alarm = await alarms.create_alarm(conn, uid, time_hhmm=s["wake_time"], repeat="once", once_date=s["start_date"],
+        alarm = await alarms.create_alarm(conn, uid, actor=asked_as or actor, time_hhmm=s["wake_time"], repeat="once", once_date=s["start_date"],
                                           label=f"{str(s.get('label') or 'Early').capitalize()} day", now=now.timestamp())
         return (f"Done - a one-off alarm for {_clock(s['wake_time'])} {when}. Your usual alarm stays as it is.",
                 {"alarm_id": alarm.get("id")})
@@ -607,31 +617,55 @@ async def _do(conn: Any, uid: str, r: dict, ev: Event, now: datetime) -> tuple[O
         user = {"user_id": str(rows[0][0]), "role": str(rows[0][1] or "user"), "username": str(rows[0][2] or "")}
         payload = ReminderCreate(title=f"Leave for your {s.get('label') or 'event'}", due_date=s["start_date"],
                                  due_time=s["leave_time"], visibility="personal")
-        rem = await create_reminder_record(payload, user=user, db=conn, now_utc=now)
+        rem = await create_reminder_record(payload, user=user, db=conn, now_utc=now, stamps_at=stamps_at)
         return (f"Done - I'll remind you to leave by {_clock(s['leave_time'])} {when}.", {"reminder_id": rem.get("id")})
     if kind == "packing":
         import list_service
         import write_receipts
 
         name = f"Packing: {(ev.title or 'trip').strip()[:60]}"
-        lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal")
+        lst = await list_service.create_list_record(conn, user_id=uid, name=name, list_type="personal", visibility="personal",
+                                                    stamps_at=stamps_at)
         items = (PACKING_TRAVEL_DOCS if s.get("event_kind") in ("flight", "train") else ()) + PACKING_BASICS
         for text in items:
-            await list_service.create_item_record(conn, list_id=lst["id"], text=text)
+            await list_service.create_item_record(conn, list_id=lst["id"], text=text, user_id=uid)
         await conn.commit()
         write_receipts.record(uid, "list", lst["id"], "anticipation")
         return ("Done - I've started a private packing list with a few basics. Only you can see it.", {"list_id": lst["id"]})
     raise ValueError(f"unknown offer kind {kind!r}")
 
 
-async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optional[datetime] = None, db: Any = None) -> str:
-    """Act on a yes / record a no. Always returns what to say; never claims a write that did not land."""
+def _alarm_reports_held():
+    """With the ALARMS door on, a Zoe OS door reached from ``answer`` (the alarm, or the reminder, a "yes" makes) reports only once
+    its block has ended. With it off, nothing is held: every other door reports as it did before alarms had a door (a reminder's
+    report goes out as its write returns). One flag read."""
+    import kernel_door
+    import os_shadow
+
+    return kernel_door.reports_after() if os_shadow.area_on("alarms") else contextlib.nullcontext()
+
+
+async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optional[datetime] = None, db: Any = None,
+                 stamps_at: Optional[dict] = None) -> str:
+    """Act on a yes / record a no. Always returns what to say; never claims a write that did not land. ``stamps_at``: the
+    snapshot of the request when its entry point took one (``execute_intent`` / ``execute_suggestion``): the alarms actor and
+    the reminders / lists doors below all carry it. A direct caller gets one taken here, before anything is read."""
+    import kernel_door
+
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "lists", "alarms", "timers")
     uid = (user_id or "").strip()
     now = now or datetime.now(timezone.utc)
     if _ASKED.get(uid, {}).get("id") == suggestion_id:
         _ASKED.pop(uid, None)
+    import alarms as _alarms_door
+
+    # who a Zoe OS alarms ask is from, made BEFORE the offer is read below: its erase stamps must not be newer than those reads
+    asked_as = _alarms_door.Viewer(user_id=uid, stamps_at=stamps_at)
     try:
-        async with _conn(db) as conn:
+        # alarms door on: a Zoe OS door reached from here (the alarm or the reminder a "yes" makes) reports only once this block
+        # has ended, never while the connection, or a transaction a caller holds on it, could still undo the row
+        async with _alarm_reports_held(), _conn(db) as conn:
             r = await _own_row(conn, uid, suggestion_id)
             if r is None or r["resolved"] != OPEN:
                 return STALE
@@ -649,7 +683,7 @@ async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optiona
             if not await _set(conn, r["id"], uid, resolved=CLAIMED, slots=s, only_from=OPEN):
                 return STALE           # a second "yes" (the card and the voice at once): only one runs the tool
             try:
-                reply, receipt = await _do(conn, uid, r, ev, now)  # type: ignore[arg-type]
+                reply, receipt = await _do(conn, uid, r, ev, now, asked_as, stamps_at=stamps_at)  # type: ignore[arg-type]
             except Exception as exc:  # noqa: BLE001 - the write did not land: the offer stays open, the reply says so
                 logger.warning("ANTICIPATION_ACT user=%s kind=%s failed: %s", uid, r["kind"], type(exc).__name__)
                 await _set(conn, r["id"], uid, resolved=OPEN, slots=s, only_from=CLAIMED)
@@ -669,7 +703,7 @@ async def answer(user_id: str, suggestion_id: str, accept: bool, *, now: Optiona
         return FAILED
 
 
-async def execute_if_ours(suggestion_id: str, user_id: str) -> Optional[dict]:
+async def execute_if_ours(suggestion_id: str, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[dict]:
     """The card's accept route (``pending_suggestions.execute_suggestion``): our row -> the ``execute_suggestion`` result shape;
     any other row -> None (the caller carries on). ``off`` = None with no I/O."""
     if mode() == "off":
@@ -681,7 +715,7 @@ async def execute_if_ours(suggestion_id: str, user_id: str) -> Optional[dict]:
         return None
     if r is None:
         return None
-    reply = await answer(user_id, suggestion_id, True)
+    reply = await answer(user_id, suggestion_id, True, stamps_at=stamps_at)
     ok = reply not in (FAILED, STALE, GONE)
     return {"ok": ok, "action": ACTION, "result": {"reply": reply}} if ok else {"ok": False, "error": reply}
 
