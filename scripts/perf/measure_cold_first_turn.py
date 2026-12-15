@@ -17,8 +17,13 @@ longer matching the real first turn: ~6 s cold vs ~1.2 s warm). This measures th
                 as the same member, replay-isolated (tool writes reported, never committed), traffic class ``probe``
                 (so it never reaches the household alarms or the owner alert).
 
+Before any of that, ``preimport`` loads the third-party packages the turn can reach that the long-running live service provably
+holds already (named by unconditional module-level imports in ``main``'s closure), so the timed turn does not pay for the web
+framework and its like. Every module of the service's own, and every submodule, stays inside the timer.
+
 Prints ONE JSON object on stdout: {status: ok|skip|error, reason, member, warm, memo_restart, wait_s, first_prompt_n, first_cache_n,
-cache_frac, ttft_ms}. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
+cache_frac, ttft_ms, preimported, preimport_skipped}. ``preimport_skipped`` names the packages the preload could not
+import (and ``plan:<error>`` when no plan could be built); the probe measures regardless. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
 cache_n / (cache_n + prompt_n). One extra brain turn plus ~2 tiny requests; run it under the voice harness lock
 (``scripts/maintenance/voice_regression_probe.py`` does). Needs the live service env and the Flue brain.
 """
@@ -66,6 +71,137 @@ def _load_env(service_dir: str) -> None:
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
             os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+
+
+#: the modules the timed turn runs through (what it can reach from here is read from their source, never from a hand list)
+TURN_MODULES = ("zoe_flue_client", "brain_dispatch")
+#: the module the live service starts from: what it imports at the top level, transitively, is loaded before any turn arrives
+SERVICE_ENTRY = "main"
+
+
+def imports_of(source: str) -> "tuple[list[str], list[str]]":
+    """``(top, other)``: absolute module names from the UNCONDITIONAL import statements of the module body (direct children
+    of the module, nothing else), and from every other import in the file (inside a function, a class, an ``if``, a ``try``,
+    a ``with``). Only ``top`` proves a started process holds a module: an ``if TYPE_CHECKING:`` import never runs, a
+    flag-gated one may not, and an optional dependency behind ``try`` may be absent. In doubt it is ``other``, so its cost
+    stays inside the timer. ``from a import b`` names ``a`` and ``a.b`` (``b`` may be a submodule); a name that is no module
+    simply resolves to nothing later."""
+    import ast
+
+    def names(node) -> "list[str]":
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names]
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            return [node.module] + [f"{node.module}.{a.name}" for a in node.names if a.name != "*"]
+        return []
+
+    tree = ast.parse(source)
+    top: "list[str]" = []
+    for node in tree.body:
+        top += [n for n in names(node) if n not in top]
+    direct = {id(node) for node in tree.body}
+    other: "list[str]" = []
+    for node in ast.walk(tree):
+        if id(node) not in direct:
+            other += [n for n in names(node) if n not in other]
+    return top, other
+
+
+def _local_source(service_dir: str, mod: str) -> "str | None":
+    """The source of ``mod`` when it is one of the service's own modules (a file or package under ``service_dir``), else None."""
+    base = os.path.join(service_dir, *mod.split("."))
+    for path in (base + ".py", os.path.join(base, "__init__.py")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            continue
+        except ValueError:          # the file is there but is not UTF-8: the service's own, with nothing readable to follow
+            return ""
+    return None
+
+
+def _closure(service_dir: str, roots, *, lazy_too: bool) -> "tuple[list[str], list[str]]":
+    """``(own, other)`` reached from ``roots`` through imports, in first-reached order: the service's own modules (followed
+    further) and everything else by the name it was imported under (never followed). ``lazy_too`` False follows only the
+    unconditional module-level imports (what a started process provably HOLDS); True follows every import in the file (what
+    a turn can REACH)."""
+    own: "list[str]" = []
+    other: "list[str]" = []
+    queue = list(roots)
+    while queue:
+        mod = queue.pop(0)
+        if mod in own or mod in other:
+            continue
+        source = _local_source(service_dir, mod)
+        if source is None:
+            other.append(mod)
+            continue
+        own.append(mod)
+        try:
+            top, lazy = imports_of(source)
+        except SyntaxError:
+            continue
+        queue += top + (lazy if lazy_too else [])
+    return own, other
+
+
+def preimport_plan(service_dir: str) -> "list[str]":
+    """What to load before the timer: the third-party (and standard library) top-level PACKAGES the turn can reach that the
+    live service provably holds. Never one of the service's own modules, never a submodule.
+
+    HOLDS = the packages named by UNCONDITIONAL module-level imports in the closure of ``SERVICE_ENTRY`` through the
+    service's own modules (what a started zoe-data has certainly loaded before its first request); an import under ``if`` /
+    ``try`` / ``with`` proves nothing. REACH = the packages ``TURN_MODULES`` import anywhere, transitively through the
+    service's own modules. Only the package's top-level name is loaded (``fastapi``, never ``fastapi.responses``: ``from a
+    import b`` does not prove ``a.b`` is a loaded submodule). Every module of the service's own stays inside the timer, held
+    or not, so a first-import cost on Zoe's side can never be hidden; the figure errs high, never low."""
+    held_own, held_other = _closure(service_dir, [SERVICE_ENTRY], lazy_too=False)
+    if not held_own:                      # no service entry here: nothing is provably held, so nothing is loaded
+        return []
+    _reach_own, reach_other = _closure(service_dir, list(TURN_MODULES), lazy_too=True)
+    held = {m.split(".", 1)[0] for m in held_other}
+    plan: "list[str]" = []
+    for mod in reach_other:
+        top = mod.split(".", 1)[0]
+        if top in held and top not in plan and _local_source(service_dir, top) is None:
+            plan.append(top)
+    return plan
+
+
+def preimport_report(service_dir: str) -> "tuple[list[str], list[str]]":
+    """Load, BEFORE anything is timed, what the live service already has loaded when a household turn arrives (the plan above).
+    Returns ``(loaded, skipped)``.
+
+    The live process is long-running; this one is fresh, so without this the one timed turn paid, inside its first-token
+    time, imports the household never pays (on 2026-11-20 one new top-level ``import fastapi`` line in a lazily loaded turn
+    module moved the cold figure by about 250 ms and no household turn got slower). NOTHING here may stop the probe: a plan
+    that cannot be built (``skipped == ["plan:<error type>"]``) loads nothing, and a module that will not import, whatever it
+    raises (``SystemExit`` included), is skipped by name; the turn then meets it as it always did. Only Ctrl-C passes through."""
+    import importlib
+
+    try:
+        plan = preimport_plan(service_dir)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - an unreadable tree: measure without a preload, and say so
+        return [], [f"plan:{type(exc).__name__}"]
+    loaded, skipped = [], []
+    for mod in plan:
+        try:
+            importlib.import_module(mod)
+        except KeyboardInterrupt:
+            raise
+        except BaseException:  # noqa: BLE001 - an optional or host-only module, or one that exits on import
+            skipped.append(mod)
+            continue
+        loaded.append(mod)
+    return loaded, skipped
+
+
+def preimport(service_dir: str) -> "list[str]":
+    """The names ``preimport_report`` loaded."""
+    return preimport_report(service_dir)[0]
 
 
 async def measure(member: str, wait_s: float | None, gap_s: float) -> dict:
@@ -241,10 +377,13 @@ def main() -> int:
     sys.path.insert(0, args.service_dir)
     os.chdir(args.service_dir)
     _load_env(args.service_dir)
+    loaded, skipped = preimport_report(args.service_dir)      # untimed: the timer below covers only work a household turn pays
     try:
         result = asyncio.run(measure(args.user, args.wait_s, args.gap_s))
     except Exception as exc:  # noqa: BLE001
         result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+    result["preimported"] = len(loaded)
+    result["preimport_skipped"] = skipped
     print(json.dumps(result))
     return 0
 

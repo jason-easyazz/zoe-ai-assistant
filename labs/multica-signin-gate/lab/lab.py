@@ -33,7 +33,7 @@ VENV_SITE = Path(os.environ.get("LAB_VENV_SITE", "/home/zoe/.zoe/venvs/zoe-data-
 TAG = f"msg-lab-{secrets.token_hex(3)}"
 NET = TAG
 # Images: the box's own copies, by what compose pins / what runs. Nothing is pulled (the network is internal anyway).
-PG_IMAGE = os.environ.get("LAB_PG_IMAGE", "pgvector/pgvector:0.8.6-pg17")
+PG_IMAGE = os.environ.get("LAB_PG_IMAGE", "pgvector/pgvector:0.8.7-pg17")
 BACKEND_IMAGE = os.environ.get(
     "LAB_BACKEND_IMAGE",
     "ghcr.io/multica-ai/multica-backend@sha256:3eab9527c9d555e8dfcbc0cd4b2557da99b71db9334f089d4cc902b1e9c1dbe1")

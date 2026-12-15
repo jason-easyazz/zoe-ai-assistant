@@ -74,7 +74,7 @@ def test_a_killed_window_during_the_repass_still_restores(tmp_path):
     w, host, _ = make(tmp_path, argv=PRE, cfg_kw=stand_in(tmp_path))
     orig = host.run_watched
 
-    def boom(argv, timeout, env, tick, log_path, interval=5.0):
+    def boom(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "zoe-omi-repass.py" in " ".join(argv):
             raise nw.Aborted("signal 15")
         return orig(argv, timeout, env, tick, log_path, interval)
@@ -172,7 +172,7 @@ def _with_degraded_line(host):
     """The re-pass's own stderr verdict when a voter did not vote (zoe-omi-repass.py main), appended to the job log the double wrote."""
     orig = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = orig(argv, timeout, env, tick, log_path, interval)
         if "zoe-omi-repass.py" in " ".join(argv):
             with open(log_path, "a") as fh:

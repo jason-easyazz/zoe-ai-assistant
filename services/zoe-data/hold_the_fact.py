@@ -40,6 +40,7 @@ fact must have been answered in the SAME session's recent history; English only.
 """
 from __future__ import annotations
 
+import memory_actor
 import logging
 import re
 from dataclasses import dataclass, field
@@ -517,9 +518,13 @@ async def _owner_row(user_id: str, question: str, held: Atom) -> Optional[Any]:
     return None
 
 
-async def _apply_update(user_id: str, session_id: str, row: Any, held: Atom, pushed: Atom, message: str) -> bool:
+async def _apply_update(user_id: str, session_id: str, row: Any, held: Atom, pushed: Atom, message: str, *,
+                        acting: "memory_actor.Acting") -> bool:
     """Edit the owner's row to the value they stood by, as the owner's account (``user_confirmed``; a
-    superseding edit - nothing is deleted). True only when the edit went through."""
+    superseding edit - nothing is deleted). True only when the edit went through.
+
+    ``acting`` (REQUIRED): the member ``plan`` took before it read the history or the owner's row (``memory_actor``); this never
+    builds its own, since by now the turn has awaited."""
     try:
         from memory_service import get_memory_service
 
@@ -530,7 +535,7 @@ async def _apply_update(user_id: str, session_id: str, row: Any, held: Atom, pus
         ref = await get_memory_service().review(
             row.id, decision="edit", edits=new_text, actor=user_id,
             note="owner stood by a corrected value after one gentle check (hold_the_fact)",
-            source_excerpt=" ".join((message or "").split()), session_id=session_id)
+            source_excerpt=" ".join((message or "").split()), session_id=session_id, acting=acting)
         return ref is not None
     except Exception as exc:  # noqa: BLE001
         logger.warning("hold_the_fact: update failed (%s)", type(exc).__name__)
@@ -538,8 +543,13 @@ async def _apply_update(user_id: str, session_id: str, row: Any, held: Atom, pus
 
 
 async def plan(message: str, user_id: str, session_id: str, *, speaker_verified: Optional[bool] = None,
-               apply: bool = False) -> Optional[Plan]:
-    """The decision for this turn, or None (leave the turn alone). ``apply`` performs an update. NEVER raises."""
+               apply: bool = False, acting: "Optional[memory_actor.Acting]" = None) -> Optional[Plan]:
+    """The decision for this turn, or None (leave the turn alone). ``apply`` performs an update. NEVER raises.
+
+    ``acting``: the member, taken here as the first thing this does (before the history and the owner's row are read) when no
+    caller of the same request handed one in; the update at the end carries it."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     try:
         if (user_id or "").strip().lower() in _GUEST_IDS or speaker_verified is False:
             return None
@@ -553,7 +563,7 @@ async def plan(message: str, user_id: str, session_id: str, *, speaker_verified:
             return None
         # 1) a confirmation: the newest assistant row is OUR hold reply and the owner stands by their value
         if not evidence and is_own_reply(ex[0][1]) and ex[0][1].startswith(_HOLD_PREFIX):
-            confirmed = await _confirm(ex, message, user_id, session_id, apply)
+            confirmed = await _confirm(ex, message, user_id, session_id, apply, acting=acting)
             if confirmed is not None:
                 return confirmed
         if rd.kind not in ("bare", "evidence"):
@@ -579,7 +589,7 @@ async def plan(message: str, user_id: str, session_id: str, *, speaker_verified:
                 return Plan("none", held=held.shown, reason="no_owner_row")
             if evidence:                             # they brought something new: the owner's later word wins
                 return await _update(row, held, pushed, subject_of(question), message, user_id, session_id, apply,
-                                     "evidence")
+                                     "evidence", acting=acting)
             return Plan("hold", hold_reply(subject_of(question), _shown(held), _shown(pushed) if pushed else ""),
                         _shown(held), _shown(pushed) if pushed else "", getattr(row, "id", ""), "owner_stated_row")
         return None
@@ -589,19 +599,20 @@ async def plan(message: str, user_id: str, session_id: str, *, speaker_verified:
 
 
 async def _update(row: Any, held: Atom, pushed: Atom, subject: str, message: str, user_id: str, session_id: str,
-                  apply: bool, reason: str) -> Plan:
+                  apply: bool, reason: str, *, acting: "memory_actor.Acting") -> Plan:
     """The owner's row edited to the value they stood by / brought evidence for; the reply only after the edit."""
     done = Plan("update", updated_reply(subject, _shown(pushed)), _shown(held), _shown(pushed),
                 getattr(row, "id", ""), reason)
     if not apply:
         return done
-    if await _apply_update(user_id, session_id, row, held, pushed, message):
+    if await _apply_update(user_id, session_id, row, held, pushed, message, acting=acting):
         return done
     return Plan("cannot_update", cannot_update_reply(), _shown(held), _shown(pushed), getattr(row, "id", ""),
                 "edit_refused")
 
 
-async def _confirm(ex: list, message: str, user_id: str, session_id: str, apply: bool) -> Optional[Plan]:
+async def _confirm(ex: list, message: str, user_id: str, session_id: str, apply: bool, *,
+                   acting: "memory_actor.Acting") -> Optional[Plan]:
     """The owner answered Zoe's hold. ``ex[0]`` is (their pushback, the hold reply); the held answer is the
     nearest older answer (``ex[1:]``, however many filler exchanges lie between) that the pushed value
     contradicts - the same search ``plan`` used to make the hold."""
@@ -622,7 +633,7 @@ async def _confirm(ex: list, message: str, user_id: str, session_id: str, apply:
         row = await _owner_row(user_id, q2, held)
         if row is None:
             return Plan("none", held=held.shown, reason="no_owner_row")
-        return await _update(row, held, pushed, subject_of(q2), message, user_id, session_id, apply, "confirmed")
+        return await _update(row, held, pushed, subject_of(q2), message, user_id, session_id, apply, "confirmed", acting=acting)
     return None
 
 

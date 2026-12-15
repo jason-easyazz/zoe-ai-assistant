@@ -2,7 +2,7 @@
 """The 12B NIGHT WINDOW: Zoe sleeps for about an hour, a bigger model does the night's thinking, everything is put back.
 
     night_window.sh --dry-run     the arithmetic for every lever combination, which fits TODAY, the generated 12B command, the plan. Changes nothing.
-    night_window.sh               the window (timer 02:50, hard cap 65 min, ends before 03:55)
+    night_window.sh               the window (timer 02:00: pre-sleep ~20 min, then Zoe sleeps ~02:20; hard cap 95 min, ends before 03:55)
     night_window.sh --trial       load the 12B only, score the reflection cells (K1-K5) on it and on the 4B at 32k, restore. Manual, about 25 min.
     night_window.sh --cells-only  load the 12B, one speed probe, score the night mind's OWN cells (K1-K12 via zoe-night-mind.py --cells) on it, restore. No ZMA-arm pass, no 4B phase. Manual, about 25 min.
     night_window.sh --restore-only   put everything back (idempotent; reads the marker file the window leaves while it is open)
@@ -49,12 +49,18 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 REPO = Path(__file__).resolve().parents[2]
+#: seconds a killed job gets after SIGKILL (and, by default, after SIGTERM) before the runner stops waiting for it
+KILL_GRACE_S = 15.0
+#: SIGTERM grace for ``router_finish``: its handler turns the signal into a SystemExit that unwinds ``deploy()``'s rollback, which waits up to 120 s for the sidecar to answer (router_selftrain.py
+#: ``deploy``) plus the unit stop/start around it - so 150 s (120 + 30). A job still alive then is SIGKILLed and ``recover_router`` finishes the rollback from the on-disk deploy marker.
+ROUTER_FINISH_GRACE_S = 150.0
 sys.path.insert(0, str(REPO / "scripts" / "perf"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from zmb import bakeoff as bk  # noqa: E402 - the bake-off's Host seam, lock, compaction, buddyinfo, clone generators
 import speed_sweep as ss  # noqa: E402 - the speed sweep's pure pieces (grid, probes, parsers, winner, table)
 from zmb import cells_budget as cb  # noqa: E402 - what the night-mind cells cost at a measured speed, and how many fit in the time left (also the CLI's --cell-budget)
+import night_llm_proxy as nlp  # noqa: E402 - the night LLM proxy (thinking room, content-only replies, one retry): started only by a profile that names one
 
 Refused, Aborted, Result = bk.Refused, bk.Aborted, bk.Result
 EXIT_OK, EXIT_REFUSED, EXIT_ABORTED, EXIT_RESTORE_FAILED = bk.EXIT_OK, bk.EXIT_REFUSED, bk.EXIT_ABORTED, bk.EXIT_RESTORE_FAILED
@@ -97,6 +103,14 @@ def _json(text: str) -> dict:
         return v if isinstance(v, dict) else {}
     except (ValueError, TypeError):
         return {}
+
+
+@dataclasses.dataclass(frozen=True)
+class Res:
+    """The result of ONE external call made through ``NightWindow.attempt``: it never raises, a failure is a value (``ok`` False, ``error`` says what)."""
+    ok: bool
+    value: Any = None
+    error: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -148,8 +162,207 @@ COMPUTE_MIB = 600.0                      # compute buffers (the bake-off's figur
 FREED_FACTOR = 0.8
 #: the llama.cpp build the speed sweep's winner ran on (the live 4B's build; the parked unit points at the older b9733)
 WINNER_BINARY = f"{HOME}/llama.cpp-b11194/build-jetson/bin/llama-server"
+#: the build a non-default profile needs (``--reasoning``, ``--n-cpu-moe``), confirmed from the binary itself before anything stops. ``llama-server --version`` prints
+#: (to stderr, measured on the box's b11194 binary 2026-12-13) ``version: 0.5.0-dev (build 11194, commit <hash>)``; it loads no model.
+REQUIRED_BUILD = 11194
+BUILD_RE = re.compile(r"^version: \S+ \(build (\d+), commit ", re.M)
+BUILD_CHECK_TIMEOUT_S = 5.0
 MODEL_FILES = {"qat": "models/gemma4-12b-qat/gemma-4-12b-it-qat-q4_0.gguf", "q4km": "models/gemma4-12b/gemma-4-12B-it-Q4_K_M.gguf"}
 CTX_OPTIONS = (32768, 16384, 8192)
+
+
+@dataclasses.dataclass(frozen=True)
+class NightProfile:
+    """A NAMED night model (``--night-profile``, from ZOE_NIGHT_MODEL_PROFILE via the unit). ``12b`` is EVERY default (the lever choice over ``MODEL_FILES``, the unit's --ngl,
+    no proxy): its command and job env are byte-identical to the code before profiles existed. Any other profile is a FIXED bundle: model file, GPU layers, context and KV,
+    the MoE expert split, extra server args and the ``night_llm_proxy`` profile (which sets the jobs' timeout scale)."""
+    name: str
+    model_file: str = ""                 # relative to HOME; "" = the 12B's own lever choice
+    ngl: "Optional[int]" = None          # None = NightCfg.ngl (the unit's --ngl)
+    ctx: int = 0
+    kv: str = ""
+    n_cpu_moe: "Optional[int]" = None    # ``--n-cpu-moe N``: the experts of layers < N stay mmap'd on the CPU (mmap load mode, a load-time MemoryHigh ceiling, lifted once healthy)
+    server_args: tuple = ()              # (flag, value) set or replaced LAST on the llama-server command
+    proxy: str = ""                      # a ``night_llm_proxy.PROFILES`` key; "" = no proxy (the jobs talk to the server directly)
+    job_thinking: tuple = ()             # ((job, "on" | "off" | "weekly"), ...) through the proxy; an unlisted job keeps the proxy's default (on). "weekly" = on only on the
+                                         # night dreaming runs its weekly phases (``dreaming_weekly_night``), off otherwise
+    job_order: tuple = ()                # the order the jobs run in (unlisted ones after, in the unit's order); () = the unit's order
+    retry_cpu_moe_step: int = 0          # the LAST load attempt raises --n-cpu-moe by this (more experts on the CPU) instead of dropping GPU layers; 0 = drop GPU layers
+
+    def timeout_scale(self) -> float:
+        """The factor the proxy adds to every job's model-call timeout (1.0 without a proxy)."""
+        return nlp.timeout_scale(nlp.PROFILES[self.proxy]) if self.proxy else 1.0
+
+    def thinks(self, job: str, now: float) -> bool:
+        """Does ``job`` think tonight (``now`` = epoch seconds)? Only meaningful behind a proxy (the 12b's server runs ``--reasoning off``)."""
+        mode = dict(self.job_thinking).get(job, "on")
+        return mode == "on" or (mode == "weekly" and dreaming_weekly_night(now))
+
+    def ordered(self, jobs: "list[Any]") -> "list[Any]":
+        """``jobs`` (each with a ``name``) in this profile's order; the same list, untouched, for a profile with no order of its own (the 12b)."""
+        if not self.job_order:
+            return jobs
+        rank = {n: i for i, n in enumerate(self.job_order)}
+        return sorted(jobs, key=lambda j: rank.get(j.name, len(rank)))
+
+
+#: dreaming's weekly night: the household-local date this many hours back is a Sunday (``memory_digest.run_dreaming_cycle``'s ``is_sunday``; a parity test drives both)
+DREAMING_WEEKLY_BACK_H = 6
+
+
+def dreaming_weekly_night(now: float) -> bool:
+    """Does dreaming run its weekly phases at ``now`` (epoch seconds)? The SAME zone helper dreaming calls (``time_utils.today_for_zoe_tz``: ``ZOE_TIMEZONE``,
+    which the jobs inherit from the window's env, else its default) on the instant ``DREAMING_WEEKLY_BACK_H`` hours back. Only the 26B's thinking choice reads it."""
+    zd = str(REPO / "services" / "zoe-data")
+    sys.path.insert(0, zd)
+    try:
+        from time_utils import today_for_zoe_tz
+    finally:
+        sys.path.remove(zd)
+    return today_for_zoe_tz(dt.datetime.fromtimestamp(now, dt.timezone.utc) - dt.timedelta(hours=DREAMING_WEEKLY_BACK_H)).weekday() == 6
+
+
+def job_thinking(rec: "dict[str, Any]", before: "Optional[dict]", after: "Optional[dict]") -> str:
+    """Did a started job's model calls think: ``on``, ``off`` or ``no model calls``. Behind the proxy, from its counts over the job (a request's own thinking-off
+    shows as off); without one (the 12b, which serves ``--reasoning off``), from the model's own prompt-token count over the job."""
+    if before is None or after is None:
+        tp = rec.get("tokens_prompt")
+        if tp is None:                    # no metrics over the job (killed before a snapshot, or the model's /metrics did not answer): not evidence of no calls
+            return "unknown (no model metrics)"
+        return "off" if tp > 0 else "no model calls"
+    d = {k: int(after.get(k) or 0) - int(before.get(k) or 0) for k in ("think_added", "think_job_off", "think_kept_off")}
+    return "on" if d["think_added"] else "off" if d["think_job_off"] or d["think_kept_off"] else "no model calls"
+
+
+DEFAULT_NIGHT_PROFILE = "12b"
+NIGHT_PROFILES = {
+    "12b": NightProfile("12b"),
+    # The lab-measured tuned 26B (2026-12): Gemma 4 26B-A4B QAT UD-Q4_K_XL, every layer on the GPU with the experts of the first 25 layers on the CPU, 8k context,
+    # thinking on with a 768-token budget (the server default; the proxy sends the same budget per request as ``thinking_budget_tokens``, the key llama.cpp honours).
+    "26b-tuned": NightProfile("26b-tuned", model_file="models/gemma4-26b-night/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf", ngl=99, ctx=8192, kv="q8_0", n_cpu_moe=25,
+                              server_args=(("--reasoning", "on"), ("--reasoning-budget", str(nlp.PROFILES["26b-tuned"]["think_budget"]))), proxy="26b-tuned",
+                              # thinking (budget 768, the ceiling: 1,536 scored worse) only where the bench shows a gain; ~9x slower per call. The clean read turns it off itself.
+                              job_thinking=(("night_mind", "on"), ("self_review", "on"), ("dreaming", "weekly"), ("digest", "off")),
+                              # the jobs with NO fallback (night mind, self-review) before dreaming, which the 4B re-runs after the restore; the digest stays first (dreaming
+                              # consolidates the facts it extracts) and the day review last (it takes whatever time is left)
+                              job_order=("digest", "extract_prepass", "night_mind", "self_review", "struggle_proposals", "dreaming", "omi_cleanread", "omi_day_review"),
+                              retry_cpu_moe_step=5),           # 25 -> 30: every expert layer on the CPU (loaded in the 12-08 lab windows); --ngl 99 -> 93 was a no-op
+}
+#: GGML tensor type id -> (elements per block, bytes per block): gguf-py ``GGMLQuantizationType`` / ``GGML_QUANT_SIZES`` (llama.cpp gguf-py/gguf/constants.py, QK_K = 256).
+#: A tensor's bytes = elements / block x bytes per block (ggml_nbytes); an id not listed here is a file this probe cannot vouch for, so it is malformed.
+GGML_TYPE_SIZES = {0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34), 9: (32, 36), 10: (256, 84), 11: (256, 110),
+                   12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18),
+                   21: (256, 110), 22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56), 30: (1, 2),
+                   34: (256, 54), 35: (256, 66), 39: (32, 17), 40: (64, 36), 41: (128, 18), 42: (64, 18), 43: (1, 1)}
+#: ggml's dimension limit (``GGML_MAX_DIMS``, ggml/include/ggml.h in the opensrc llama.cpp 0.19.0 tree; gguf.cpp refuses more). A tensor with 0 dims (an empty
+#: shape: ``math.prod(()) == 1``, the row check skipped) is refused here too: no model tensor is a scalar.
+GGML_MAX_DIMS = 4
+#: the longest key or tensor name the probe reads (ggml's tensor names are under 64 bytes; GGUF keys are short): a guard against a lying length, not a style rule
+MAX_GGUF_NAME = 65536
+#: llama.cpp's expert-tensor pattern (``LLM_FFN_EXPS_REGEX``, common/common.h, b11194) and a tensor's layer (``blk.<i>.``)
+EXPERT_TENSOR_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")
+LAYER_RE = re.compile(r"blk\.(\d+)\.")
+
+
+def gguf_resident_split(path: str, n_cpu_moe: int) -> "dict[str, int]":
+    """Bytes of a GGUF's tensor data that stay RESIDENT with ``--n-cpu-moe N`` (everything but the experts of layers < N, which stay mmap'd page cache the kernel can drop)
+    and the CPU-side experts. Reads ONLY the header and the tensor table; a tensor's size is the gap to the next offset. Raises ValueError (OSError when unreadable) on
+    anything malformed: a non-GGUF v2/v3, a short read, an alignment that is not a power of two up to 1 MiB, a count or a length the file cannot hold,
+    a key or name over 64 KiB, two tensors with one name, dims outside 1..GGML_MAX_DIMS, an offset outside the data section, a zero dimension, two tensors at one offset, a tensor type llama.cpp does not know, a row that is not whole blocks, a tensor whose dims x type need more bytes than its gap
+    (a duplicate offset, an overlap, an undersized gap), no tensors, no resident bytes, or tensor data under a quarter of the file."""
+    import struct
+    scalar = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    total = os.path.getsize(path)
+    with open(path, "rb") as f:
+        def u(fmt: str) -> int:
+            raw = f.read(struct.calcsize(fmt))
+            if len(raw) != struct.calcsize(fmt):
+                raise ValueError(f"{path}: the GGUF header ends early")
+            return struct.unpack("<" + fmt, raw)[0]
+
+        def n_of(what: str) -> int:              # a count or length read from the file: never more than the file could hold (one byte each)
+            n = u("Q")
+            if n > total:
+                raise ValueError(f"{path}: {what} {n} is larger than the file")
+            return n
+
+        def text() -> str:                       # a key or a tensor name: never more than MAX_GGUF_NAME bytes (a lying length must not read GBs into memory)
+            n = n_of("a string length")
+            if n > MAX_GGUF_NAME:
+                raise ValueError(f"{path}: a {n}-byte key or tensor name")
+            raw = f.read(n)
+            if len(raw) != n:
+                raise ValueError(f"{path}: the GGUF header ends early")
+            return raw.decode("utf-8", "replace")
+
+        def skip(vtype: int) -> None:
+            if vtype in scalar:
+                f.seek(scalar[vtype], 1)
+            elif vtype == 8:
+                f.seek(n_of("a string length"), 1)
+            elif vtype == 9:
+                itype, n = u("I"), n_of("an array length")
+                if itype in scalar:
+                    f.seek(scalar[itype] * n, 1)
+                else:
+                    for _ in range(n):
+                        skip(itype)
+            else:
+                raise ValueError(f"unknown GGUF value type {vtype}")
+
+        if f.read(4) != b"GGUF" or u("I") not in (2, 3):
+            raise ValueError(f"{path} is not a GGUF v2/v3 file")
+        n_tensors, n_kv = n_of("the tensor count"), n_of("the key count")
+        align = 32
+        for _ in range(n_kv):
+            key, vtype = text(), u("I")
+            if key == "general.alignment" and vtype == 4:
+                align = u("I")
+                if not 0 < align <= 1 << 20 or align & (align - 1):
+                    raise ValueError(f"{path}: general.alignment {align} is not a power of two up to 1 MiB")
+            else:
+                skip(vtype)
+        infos, names = [], set()
+        for _ in range(n_tensors):
+            name = text()
+            if name in names:
+                raise ValueError(f"{path}: two tensors named alike")             # llama.cpp refuses a duplicate name (gguf.cpp)
+            names.add(name)
+            dims = u("I")
+            if not 1 <= dims <= GGML_MAX_DIMS:
+                raise ValueError(f"{path}: a tensor with {dims} dimensions")
+            shape = [u("Q") for _ in range(dims)]
+            ttype = u("I")
+            if ttype not in GGML_TYPE_SIZES:
+                raise ValueError(f"{path}: a tensor of unknown type {ttype}")
+            blck, tsize = GGML_TYPE_SIZES[ttype]
+            if shape and shape[0] % blck:
+                raise ValueError(f"{path}: a tensor row of {shape[0]} is not a whole number of {blck}-element blocks")
+            elems = math.prod(shape)
+            if elems <= 0:                      # a zero dimension: a tensor of 0 bytes would let a duplicate offset past the size check below
+                raise ValueError(f"{path}: a tensor with a zero dimension")
+            if elems // blck * tsize > total:
+                raise ValueError(f"{path}: a tensor larger than the file")
+            infos.append((u("Q"), elems // blck * tsize, name))
+        data = -(-f.tell() // align) * align
+    infos.sort()
+    if data > total or any(off > total - data for off, _, _ in infos):
+        raise ValueError(f"{path}: a tensor offset lies outside the data section")
+    out = {"total": total, "experts_cpu": 0, "resident": 0}
+    if any(infos[i + 1][0] <= infos[i][0] for i in range(len(infos) - 1)):
+        raise ValueError(f"{path}: two tensors share an offset")       # offsets STRICTLY increase, whatever the tensors' sizes
+    for i, (off, nbytes, name) in enumerate(infos):
+        size = (infos[i + 1][0] if i + 1 < len(infos) else total - data) - off
+        if size < nbytes:       # a duplicate offset (gap 0), an overlap, or a gap (or the file's end) too small for the tensor's own dims x type
+            raise ValueError(f"{path}: a tensor's {nbytes} bytes do not fit the {size} bytes before the next one")
+        layer = LAYER_RE.search(name)
+        cpu = bool(EXPERT_TENSOR_RE.search(name)) and layer is not None and int(layer.group(1)) < n_cpu_moe     # an expert not attributable to a layer is counted resident
+        out["experts_cpu" if cpu else "resident"] += size
+    # Plausibility: a model file IS its tensor data. No tensors, no bytes, a resident part of 0 (the arithmetic would call any box big enough), or tensor data under a
+    # quarter of the file is a malformed header, never a usable model (review on #2919: a padded header with zero tensors read as resident 0 and stopped the stack).
+    if not infos or out["resident"] <= 0 or out["experts_cpu"] + out["resident"] < total // 4:
+        raise ValueError(f"{path}: implausible tensor table ({len(infos)} tensors, {out['experts_cpu'] + out['resident']} of {total} bytes, {out['resident']} resident)")
+    return out
 KV_OPTIONS = ("q8_0", "q4_0")
 #: preference: the QAT file first (it is TRAINED for q4_0 and is the smaller file; Q4_K_M is only offered by --model or when it is the only file on disk), then KV q8_0
 #: (a q4_0 cache costs long-context accuracy; the jobs' prompts are 3-8k tokens, so 16k with q8_0 beats 32k with q4_0), then the larger context
@@ -214,6 +427,35 @@ def choose_levers(rows: "list[dict[str, Any]]", pin: "Optional[Levers]" = None, 
         if r["fits"]:
             return r
     return None
+
+
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` so that a reader, a kill or a failed write never sees an empty or half-written file: write a temp file in the SAME directory, fsync it,
+    then ``os.replace`` (atomic on one filesystem). On any failure the temp file is removed and the old file is left exactly as it was. The window's marker is the list of units
+    a recovery still has to wake: ``Path.write_text`` truncates first, and an empty marker reads as "no marker"."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def proc_starttime(stat_text: str) -> "Optional[int]":
+    """Field 22 of ``/proc/<pid>/stat`` (start time in clock ticks since boot): with the pid it names ONE process for the life of a boot. The command name (field 2) may contain
+    spaces and brackets, so the fields are counted from the LAST ')'. None when the text is not a stat line."""
+    try:
+        return int(stat_text.rsplit(")", 1)[1].split()[19])
+    except (IndexError, ValueError):
+        return None
 
 
 def high_order_mib(frag: "dict[int, int]", min_order: int = 9, page_kb: int = 4) -> float:
@@ -325,6 +567,51 @@ def job_idle_evidence(name: str, text: str) -> str:
     return ""
 
 
+#: What a stage/job record means in the morning's words: exactly one of these. ``status`` (above) stays the window's own verdict - it drives the exit code and the headline - and this is
+#: only how the report and the journal line SAY it, so a job that is switched off or had nothing to do never reads as work done.
+JOB_OUTCOMES = ("ran", "idle", "off", "skipped", "failed")
+#: the switch behind each job that has one (names only; never read here - the job reads its own flag and says ``status=flag_off`` / ``status=off``)
+JOB_FLAGS = {"extract_prepass": "ZOE_NIGHT_EXTRACT", "struggle_proposals": "ZOE_STRUGGLE_PROPOSALS", "self_review": "ZOE_SELF_REVIEW", "omi_cleanread": "ZOE_OMI_CLEAN_READ",
+             "omi_day_review": "ZOE_OMI_DAY_REVIEW", "omi_repass": "ZOE_OMI_NIGHT_REPASS"}
+_FLAG_OFF_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:flag_off|off)\b")
+_NOTHING_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:nothing_to_do|lane_day_only)\b")
+
+
+def job_outcome(rec: "dict[str, Any]") -> "tuple[str, str]":
+    """``(outcome, reason)`` for one job / stage record, outcome in ``JOB_OUTCOMES``. Pure; reads only ``status`` and ``notes`` (the job's own NIGHT_JOB lines and the window's notes):
+
+    * off     - the job ran clean or was skipped and says its switch is off (``status=flag_off`` / ``status=off``): the flag is named. (The router stages have no off record at
+                all: with ZOE_ROUTER_SELFTRAIN off they are not built and the night says nothing about the router.)
+    * idle    - clean, with nothing to do (status ``idle``, or ``status=nothing_to_do`` / ``lane_day_only`` in its line);
+    * ran     - clean, and it did its work;
+    * skipped - not started: no time, a precondition (e.g. off-box backup not configured), dropped for time, not run;
+    * failed  - anything else (degraded, timeout, killed, failed(rc N)): never folded into a success."""
+    status = str(rec.get("status") or "")
+    notes = [str(n) for n in rec.get("notes") or []]
+    name = str(rec.get("name") or "")
+    first = notes[0] if notes else ""
+    if status in (*OK_JOB_STATUSES, "skipped"):
+        if any(_FLAG_OFF_LINE.match(n) or "no input: flag_off" in n for n in notes):
+            return "off", f"its flag {JOB_FLAGS.get(name, '(unnamed)')} is off"
+    if status == "ok":
+        nothing = next((n for n in notes if _NOTHING_LINE.match(n)), "")
+        return ("idle", nothing[:160]) if nothing else ("ran", "")
+    if status == "idle":
+        said = next((n for n in notes if n.startswith("no input: ")), first)
+        return "idle", (said.removeprefix("no input: ") or "nothing to do")[:160]
+    if status in ("skipped", "no time", "not run"):
+        return "skipped", (first or status)[:160]
+    return "failed", status
+
+
+def outcome_counts(jobs: "list[dict[str, Any]]") -> "dict[str, int]":
+    """How many records of each outcome (every record counts once: a job that failed on the 12B and ran on the 4B is one ``failed`` and one ``ran``)."""
+    counts = {k: 0 for k in JOB_OUTCOMES}
+    for j in jobs or []:
+        counts[job_outcome(j)[0]] += 1
+    return counts
+
+
 def measured_keep_min(report_dir: Path, *, default: float = 12.0, floor: float = 10.0, ceiling: float = 28.0, nights: int = 7, load_min: float = 4.0, margin: float = 1.25,
                       min_nights: int = 3) -> float:
     """Minutes the 12B stage needs after the pre-jobs, from MEASURED history: the largest sum of the 12B jobs' wall times over the last ``nights`` real night reports, plus the load and
@@ -380,6 +667,11 @@ def night_ran_today(report_dir: Path, today: str) -> str:
 #: ``--skip-if-done`` only SKIPS from this local time on (minutes after midnight): before it, the run is the timer's first (02:50) slot and always starts; from it on, the run is a RETRY
 #: slot (03:05, 03:15) and needs positive evidence of a refused night
 RETRY_FROM_MIN = 3 * 60
+#: the launcher's / driver's exit when the deploy's start lock was never free and NOTHING was started (EX_TEMPFAIL). The night itself exits EXIT_REFUSED with a refused report.
+EXIT_START_LOCKED = 75
+#: the timer's retry slots (03:05, 03:15; minutes after midnight, the earliest each can fire - pinned to zoe-night-window.timer by a test). A sleep refused before any stop while a
+#: slot is still ahead DEFERS the sleep-independent stages to it: running them here would keep the unit active across the slot, and systemd leaves a running unit alone (the retry is lost)
+RETRY_SLOTS_MIN = (3 * 60 + 5, 3 * 60 + 15)
 
 
 def retry_decision(report_dir: Path, now: "dt.datetime") -> "tuple[bool, str]":
@@ -419,7 +711,9 @@ def _hhmm(text: str) -> int:
 @dataclasses.dataclass
 class NightCfg(bk.Cfg):
     """The bake-off's Cfg (lock path, floor, compaction, panel host, meminfo / buddyinfo paths, ports) with the night window's settings on top."""
-    cap_min: float = float(os.environ.get("NIGHT_CAP_MIN", "65"))
+    #: 95 since the router-train stage (2026-12-01): the window proper starts ~02:20 (timer 02:00 + the ~20 min pre-sleep phase) and must be over by end-by 03:55, so 95 is exactly
+    #: what the day leaves; the 12B jobs still end first and the stage takes only what is left (it was 65 when the window started ~02:50)
+    cap_min: float = float(os.environ.get("NIGHT_CAP_MIN", "95"))
     reserve_min: float = 12.0                      # kept back for the unload, the four restarts and the report
     min_avail_mb: float = float(os.environ.get("NIGHT_MIN_AVAIL_MB", "1200"))
     quiet_wait_max_min: float = float(os.environ.get("NIGHT_QUIET_WAIT_MIN", "30"))
@@ -465,6 +759,8 @@ class NightCfg(bk.Cfg):
     #: 12B's single 6,637 MiB weight buffer on 2026-10-09 (the 4B's ~4.4 GB buffer loads) and pages on demand; some speed cost, no quality cost. Default ON on a Jetson
     #: (/etc/nv_tegra_release exists); ``--no-unified`` / ``NIGHT_NO_UNIFIED=1`` turns it off. Only the 12B gets it: the 4B at 32k stays exactly the live brain's configuration.
     unified: bool = os.path.exists("/etc/nv_tegra_release") and os.environ.get("NIGHT_NO_UNIFIED") != "1"
+    #: ``--night-profile`` (the unit passes ``--night-profile=${ZOE_NIGHT_MODEL_PROFILE}``): a ``NIGHT_PROFILES`` key; an unknown name refuses the night in preflight, before any stop
+    night_profile: str = DEFAULT_NIGHT_PROFILE
     #: after this many CONSECUTIVE windows (same boot) on which the 12B failed to load, a timer-started window refuses before stopping anything: Zoe is not put to sleep every night for a load that fails
     max_load_failures: int = 2
     retry_load: bool = False
@@ -498,6 +794,22 @@ class NightCfg(bk.Cfg):
     #: PRE-JOBS run after the stops and BEFORE the 12B loads, while the box is at its emptiest (the 4B, Kokoro, the router and zoe-data all stopped): CPU work in its own capped
     #: scope that must not sit beside the 12B (MemAvailable floor). Default none; the unit passes ``--pre-jobs omi_repass`` (docs/knowledge/omi-night-repass.md).
     pre_jobs: tuple = ()
+    #: POST-JOBS run INSIDE the sleep, after the last 12B job, once the 12B is unloaded and memory compacted, BEFORE the restore (``router_train``: the router self-train on the graphics
+    #: processor; docs/knowledge/router-selftrain-loop.md). They get what is left of the cap (net of the restore reserve and ``post_margin_min``) and are SKIPPED, with a line in the
+    #: report, when that is under the job's own minimum. Default none; the unit passes ``--post-jobs router_train``. The stage never stops or starts a unit: the window's own restore wakes everything.
+    post_jobs: tuple = ()
+    #: ``--router-selftrain`` parsed (``parse_router_selftrain``): the router stages are built only when True. Default off: a run without the argument never self-trains.
+    router_selftrain: bool = False
+    post_margin_min: float = 2.0
+    #: AFTER-RESTORE stages (docs/knowledge/night-flow-plan-2026-12-01.md), run in FLOW_STAGES order with the brain and zoe-data back: ``router_finish``, ``voice_regression``,
+    #: ``serena_restart``, ``offbox_backup``, ``backup_verify``. Default none; the unit passes ``--after-stages``. Each is isolated (a failure never stops the next) and the plan drops the
+    #: lowest-priority ones when ``flow_end`` leaves too little time.
+    after_stages: tuple = ()
+    #: the whole flow must be over by this local time (minutes after midnight): the household's awake-by. Voice itself is back at ``end_by`` (the restore); this only bounds the post stages.
+    flow_end: int = _hhmm(os.environ.get("NIGHT_FLOW_END", "05:50"))
+    #: where the stage leaves the candidate it trained and scored inside the sleep; the post-restore step (ratchet + replay gate + deploy) reads it
+    selftrain_pending: Path = REPO / "data" / "router_selftrain" / "pending.json"
+    selftrain_script: Path = REPO / "scripts" / "maintenance" / "router_selftrain.py"
     #: PRE-SLEEP units (``--presleep``): the nightly backup and the memory export, SEQUENCED by this program (backup first, then the export - "a copy BEFORE the digest mutates
     #: the store") while Zoe is still awake. Started with ``systemctl --user start --wait`` so the units' own Nice/IO class and logs are unchanged. docs/knowledge/night-window.md section 19.
     presleep_units: tuple = ("zoe-backup.service", "zoe-memory-export.service")
@@ -578,6 +890,8 @@ class NightCfg(bk.Cfg):
         return f"{self.home}/training/logs/.training.lock"
 
     def model_path(self, key: str) -> str:
+        if key in NIGHT_PROFILES and NIGHT_PROFILES[key].model_file:          # a profile's fixed model file (its lever key is the profile's name)
+            return f"{self.home}/{NIGHT_PROFILES[key].model_file}"
         return f"{self.home}/{MODEL_FILES[key]}"
 
     @property
@@ -603,7 +917,7 @@ class NightHost(bk.Host):
     def mem_field_mb(self, path: str, name: str) -> float:
         return meminfo_mb(path, name)
 
-    def run_watched(self, argv: "list[str]", timeout: float, env: "Optional[dict]", tick: "Callable[[], None]", log_path: Path, interval: float = 5.0) -> Result:
+    def run_watched(self, argv: "list[str]", timeout: float, env: "Optional[dict]", tick: "Callable[[], None]", log_path: Path, interval: float = 5.0, grace_s: float = KILL_GRACE_S) -> Result:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)       # a job's output may carry household text: private, never in the report
         try:
@@ -617,24 +931,25 @@ class NightHost(bk.Host):
         try:
             while proc.poll() is None:
                 if self.mono() >= t_end:
-                    self._kill(proc)
+                    self._kill(proc, grace_s)
                     return Result(124, f"timeout after {timeout:.0f}s")
                 tick()
                 self.sleep(interval)
             return Result(proc.returncode, "")
         except BaseException:
-            self._kill(proc)
+            self._kill(proc, grace_s)
             raise
 
     @staticmethod
-    def _kill(proc: "subprocess.Popen") -> None:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+    def _kill(proc: "subprocess.Popen", grace_s: float = KILL_GRACE_S) -> None:
+        """SIGTERM, wait ``grace_s`` for the job's own handler to unwind (router_finish's rolls the swap back), then SIGKILL and wait 15 s."""
+        for sig, wait_s in ((signal.SIGTERM, grace_s), (signal.SIGKILL, KILL_GRACE_S)):
             try:
                 os.killpg(proc.pid, sig)
             except (ProcessLookupError, PermissionError):
                 return
             try:
-                proc.wait(timeout=15)
+                proc.wait(timeout=wait_s)
                 return
             except subprocess.TimeoutExpired:
                 continue
@@ -644,7 +959,7 @@ class NightDryHost(bk.DryHost):
     def mem_field_mb(self, path: str, name: str) -> float:
         return meminfo_mb(path, name)
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0) -> Result:
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0) -> Result:
         self.log("DRY-RUN would run (watched, timeout %.0fs): %s" % (timeout, shlex.join(argv)))
         return Result(0, "")
 
@@ -674,7 +989,7 @@ def translate_for_new_build(argv: "list[str]") -> "list[str]":
     return out
 
 
-def llm_spec(parked_text: str, cfg: NightCfg, lv: Levers) -> "dict[str, Any]":
+def llm_spec(parked_text: str, cfg: NightCfg, lv: Levers, profile: "Optional[NightProfile]" = None) -> "dict[str, Any]":
     """The 12B command: the parked deep-brain unit's ExecStart (``bakeoff.deep_clone_command``: loopback, the port, ``--ctx-size``, ``--parallel 1``, no vision flags) with
     ONLY these further changes, each logged: the chosen model file, the KV cache types, the MEASURED DEFAULTS written explicitly (``--n-gpu-layers``, ``--batch-size``/``--ubatch-size``,
     ``--fit off``, the b11194 binary with its renamed flags, unified memory: ``NightCfg``), ``--cache-ram`` capped (the llama.cpp default of 8 GiB is an OOM hazard on 15.6 GB
@@ -701,6 +1016,15 @@ def llm_spec(parked_text: str, cfg: NightCfg, lv: Levers) -> "dict[str, Any]":
             argv = [argv[0]] + translate_for_new_build(argv[1:])
         spec["env"] = {**spec["env"], "LD_LIBRARY_PATH": str(Path(cfg.binary).parent)}
     props = {**spec["props"], "MemorySwapMax": "0"}
+    if profile is not None and profile.model_file:          # a fixed profile (``NIGHT_PROFILES``); the 12b profile never enters here, so its command is unchanged
+        if profile.n_cpu_moe is not None:
+            _set_flag(argv, "--n-cpu-moe", str(profile.n_cpu_moe))
+            _set_flag(argv, "--load-mode", "mmap")          # explicit: ``auto`` disables mmap on an integrated GPU, so the CPU experts would be read into RAM
+            # llama.cpp maps the file with MAP_POPULATE before it allocates the CUDA buffer: the mapped expert pages leave no FREE memory and the Tegra allocation fails
+            # (lab 2026-12-07). A soft ceiling makes the kernel reclaim the unit's own page cache as it populates; ``load_12b`` lifts it once /health answers.
+            props["MemoryHigh"] = "5G"
+        for flag, value in profile.server_args:
+            _set_flag(argv, flag, value)
     if cfg.unified:
         spec["env"] = {**spec["env"], "GGML_CUDA_ENABLE_UNIFIED_MEMORY": "1"}
     return {**spec, "argv": argv, "props": props, "model": os.path.basename(cfg.model_path(lv.model)), "diff": argv_diff(spec["live_argv"], argv)}
@@ -778,15 +1102,21 @@ class JobSpec:
     best_effort: bool = False         # the night is not failed when this job runs out of time ("no time" / "timeout"): the next night retries it
     keep_s: float = 0.0               # a PRE-job: seconds of the window it must leave for the phases after it (exec_job clips its timeout by this)
     budget_flag: str = ""             # when set, exec_job appends ``<flag> <seconds>`` = the job's clipped timeout less BUDGET_MARGIN_S, so the job can plan inside it
+    min_s: float = 0.0                # a job that is useless below this many seconds is SKIPPED (status ``skipped``, a clear line) instead of started; 0 = the 120 s floor only
+    priority: int = 0                 # POST stages only: 1 = kept first when the time left cannot hold every stage's plan_s (``plan_after`` drops the highest numbers first)
+    plan_s: float = 0.0               # POST stages only: the typical wall time the plan counts (timeout_s is the cap)
+    unit: str = ""                    # POST stages that run an existing systemd service: ``systemctl --user start --wait <unit>``; on a timeout the unit is stopped too
+    grace_s: float = KILL_GRACE_S     # SIGTERM -> SIGKILL grace when the job is killed (a timeout or the window's abort); router_finish gets ROUTER_FINISH_GRACE_S
 
 
-def build_jobs(cfg: NightCfg, ctx_tokens: int = 16384, decode_tps: "Optional[float]" = None, prefill_tps: "Optional[float]" = None) -> "list[JobSpec]":
+def build_jobs(cfg: NightCfg, ctx_tokens: int = 16384, decode_tps: "Optional[float]" = None, prefill_tps: "Optional[float]" = None,
+               model_port: "Optional[int]" = None) -> "list[JobSpec]":
     """The night's jobs, in order: the digest first (reflection and dreaming read what it stores: ``zoe-nightly-dreaming`` documents its phase 1 as 'after fact
     extraction'), the dreaming cycle, then the night-mind pass. ``night_mind``: ``--night-mind-cmd`` / ``NIGHT_MIND_CMD`` wins (``{model_url}`` is the 12B's base URL,
     ``{model_url_v1}`` the same with /v1, ``{ctx_tokens}`` the served context, ``{decode_tps}`` / ``{prefill_tps}`` the measured decode / prefill speeds); otherwise ``zoe-night-mind.py --all-members`` when
     that file exists (its branch is not merged at the time of writing); otherwise it is reported as skipped, never faked."""
     t = cfg.job_timeout_s
-    base = f"http://127.0.0.1:{cfg.port}"
+    base = f"http://127.0.0.1:{cfg.port if model_port is None else model_port}"          # ``model_port``: the night proxy in front of the model (a profile with a proxy)
     jobs = {
         "digest": JobSpec("digest", [cfg.py, str(REPO / "scripts" / "night" / "jobs" / "night_digest.py")], t["digest"], fallback_4b=True, needs_loop_miss=True),
         "dreaming": JobSpec("dreaming", [cfg.py, str(REPO / "scripts" / "maintenance" / "zoe-nightly-dreaming.py"), "--skip-compaction"], t["dreaming"], fallback_4b=True),
@@ -872,7 +1202,7 @@ def _run_presleep(cfg: NightCfg, host: "bk.Host", log: "Callable[[str], None]", 
     t_now = dt.datetime.fromtimestamp(host.now())
     midnight = t_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     latest_epoch = midnight + (cfg.end_by - cfg.presleep_leave_min) * 60.0         # the window proper must be able to begin by here
-    for unit in cfg.presleep_units:
+    for unit in cfg.presleep_units:      # the backup always BEFORE the export
         if state.get(unit, {}).get("rc") == 0:
             log(f"presleep: {unit} already succeeded today; not started again")
             continue
@@ -1032,6 +1362,147 @@ def build_pre_jobs(cfg: NightCfg) -> "list[JobSpec]":
     return [specs[j] for j in cfg.pre_jobs if j in specs]
 
 
+#: the router-train stage needs a full round (~680 GPU steps at ~2.7 s + the model load = ~33 min; the count is fixed, a killed round yields nothing) plus ~15 min for the GGUF export and the
+#: two scratch scorings: under this it is skipped, with a line in the report, not started. Must equal router_selftrain.NIGHT_MIN_TRAIN_S + NIGHT_AFTER_TRAIN_RESERVE_S + the 60 s budget margin (a test pins it)
+ROUTER_TRAIN_MIN_S = 49 * 60.0
+
+
+#: the flag registry's truthy set (its bool reader in services/zoe-data, ``_TRUTHY``) - a test pins the parse against ``router_selftrain.py --armed``.
+_ARG_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def parse_router_selftrain(raw: "Optional[str]") -> bool:
+    """The ``--router-selftrain`` VALUE (an argument the night unit expands from its EnvironmentFile: ``--router-selftrain=${ZOE_ROUTER_SELFTRAIN}``) as a bool, by
+    the flag registry's bool rule (``env_bool``) with default False: 1/true/yes/on (case- and space-insensitive) = on; empty, 0/false/no/off, or anything unrecognised = off (env_bool
+    returns its default, False, for an unrecognised value). Pure. This file never reads ZOE_ROUTER_SELFTRAIN from the environment: an argv value is not an env read."""
+    return str(raw or "").strip().lower() in _ARG_TRUTHY
+
+
+def build_post_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "list[JobSpec]":
+    """The jobs that run INSIDE the sleep after the 12B jobs (``cfg.post_jobs``). ``router_train``: ``router_selftrain.py --night-train`` - GPU training of the router on the
+    mined candidate, export, and offline scoring of candidate and incumbent on one scratch rig; it leaves ``pending.json`` and promotes NOTHING (the ratchet needs the brain and the live
+    sidecar, so it runs after the restore: ``build_after_jobs``). Best effort, budgeted (``--budget-s``: it plans inside its own kill time), skipped under ``ROUTER_TRAIN_MIN_S``.
+    Never built while ZOE_ROUTER_SELFTRAIN is off: ``router_armed=False`` (the unit passed --router-selftrain off) builds NOTHING - no job, no record, no event, the
+    script's path untouched; the night carries no router trace at all. ``None`` (the dry-run plan) looks the script up as before."""
+    t = cfg.job_timeout_s
+    if router_armed is False:
+        return []
+    specs = {"router_train": JobSpec("router_train", [cfg.py, str(cfg.selftrain_script), "--night-train"] if cfg.selftrain_script.exists() else [], t.get("router_train", 3300.0),
+                                     best_effort=True, keep_s=cfg.post_margin_min * 60.0, budget_flag="--budget-s", min_s=ROUTER_TRAIN_MIN_S,
+                                     skip_reason="" if cfg.selftrain_script.exists() else f"{cfg.selftrain_script.name} not found")}
+    return [specs[j] for j in cfg.post_jobs if j in specs]
+
+
+@dataclasses.dataclass(frozen=True)
+class FlowStage:
+    """One stage of the single night flow (docs/knowledge/night-flow-plan-2026-12-01.md). ``needs`` is what the stage cannot run without; ``budget_s`` is the typical wall time the
+    plan counts, ``cap_s`` the hard cap; a ``skippable`` stage is dropped, highest ``priority`` number first, when the time left cannot hold every stage's budget; a stage that fails
+    NEVER blocks the restore or the stages after it."""
+    name: str
+    phase: str                  # pre | listen | think | learn | post
+    order: int                  # strictly increasing along the night
+    needs: "tuple[str, ...]"    # brain | zoe-data | 12b | gpu | quiet | network | nothing
+    budget_s: float
+    cap_s: float
+    skippable: bool
+    priority: int               # post stages: 1 = kept first; 0 = not a post stage / never dropped
+    body: str                   # what runs (a unit, a script mode or a built-in phase)
+
+
+#: The replay stage's cap = the service's own ``TimeoutStartSec`` with the documented quiet-box drop-in (scripts/setup/systemd/zoe-voice-regression.service.d/20-wait-quiet-box.conf:
+#: 5400 s = 45 min wait (``--max-wait-s 2700``) + 5 min Postgres wait + 30 min replay + 10 min slack). The wait is part of the service, so the cap must cover it: 1800 s stopped the unit
+#: after 30 min of waiting, before the replay began. Planned time (``budget_s``) stays 900 s: the wait only lasts when the box is busy, and the flow's end-by clips the cap anyway.
+VOICE_REGRESSION_CAP_S = 5400.0
+
+#: THE STAGE TABLE: the whole night, in order. Order 1-2 run awake (the pre-sleep phase, BEFORE the sleep: the off-box copy of the store happens before the digest mutates it), 3-5 inside the
+#: one sleep (the 12B's jobs keep priority: the learn stage only gets what they leave), 6 is the single restore, 7-11 run awake again after it. One stop and one restore per night.
+#: Between the restore and stage 7 the window's own CATCH-UP runs (``after_restore``, not a stage of its own): the 4B fallback of every job that did not finish on the 12B, then the weekly
+#: index-compaction trigger. Each is a backend-"4B" job whose kill time is clipped to the start of the voice gate (``blackouts[0][0]``, 04:10), so the post stages always start by then
+#: and ``plan_after`` - which measures the clock when it runs, AFTER the catch-up - counts their real time. tests/unit/test_night_flow_stages.py pins the worst case (see the flow doc).
+FLOW_STAGES: "tuple[FlowStage, ...]" = (
+    FlowStage("backup", "pre", 1, ("nothing",), 600.0, 1500.0, False, 0, "zoe-backup.service (presleep)"),
+    FlowStage("memory_export", "pre", 2, ("nothing",), 300.0, 1500.0, False, 0, "zoe-memory-export.service (presleep): the copy BEFORE the digest mutates the store"),
+    FlowStage("omi_repass", "listen", 3, ("gpu",), 1200.0, 2400.0, True, 0, "pre-job zoe-omi-repass.py (inside the sleep, before the 12B loads)"),
+    FlowStage("twelve_b_jobs", "think", 4, ("12b",), 1500.0, 0.0, False, 0, "digest, extract_prepass, dreaming, night_mind, struggle_proposals, self_review, omi_cleanread, omi_day_review"),
+    FlowStage("router_train", "learn", 5, ("gpu",), 2940.0, 3300.0, True, 0, "router_selftrain.py --night-train (skipped under 49 min left)"),
+    FlowStage("restore", "wake", 6, ("nothing",), 720.0, 720.0, False, 0, "the window's own restore: brain, Kokoro, router sidecar, zoe-data"),
+    FlowStage("router_finish", "post", 7, ("brain",), 600.0, 1500.0, True, 4, "router_selftrain.py --finish-pending (only with a candidate pending)"),
+    FlowStage("voice_regression", "post", 8, ("brain", "zoe-data", "quiet"), 900.0, VOICE_REGRESSION_CAP_S, True, 2, "zoe-voice-regression.service"),
+    FlowStage("serena_restart", "post", 9, ("nothing",), 60.0, 600.0, True, 3, "zoe-serena-pregate-restart.service (after the probe, never before)"),
+    FlowStage("offbox_backup", "post", 10, ("nothing", "network"), 900.0, 3600.0, True, 1, "zoe-offbox-backup.service (only when off-box backup is configured on this box)"),
+    FlowStage("backup_verify", "post", 11, ("nothing", "network"), 900.0, 2700.0, True, 5, "zoe-backup-verify.service"),
+)
+POST_STAGE_NAMES = tuple(s.name for s in FLOW_STAGES if s.phase == "post")
+#: The POST stages that do not need the sleep, the brain or a quiet household (``needs`` is only nothing / network): the off-box copy of the backup and the restore drill. They run even when
+#: the sleep was refused before anything was stopped. Left out on purpose: ``serena_restart`` (needs nothing, but it exists to clear the box for the replay and runs only behind it),
+#: ``router_finish`` (needs the brain; swaps the sidecar), ``voice_regression`` (needs a quiet household, the very thing that was missing).
+INDEPENDENT_AFTER_STAGES = tuple(s.name for s in FLOW_STAGES if s.phase == "post" and set(s.needs) <= {"nothing", "network"} and s.name != "serena_restart")
+#: ``systemctl is-active`` answers that mean a post-stage unit is already running: the flow then skips that stage and never claims (or stops) the unit
+UNIT_RUNNING_STATES = ("active", "activating", "deactivating", "reloading", "refreshing")
+#: How a post stage starts its unit. NIGHT_FLOW_STAGE=1 (set in the user manager for the length of the stage, always unset after) tells the off-box backup and the restore drill that the
+#: caller is the flow AFTER the sleep, so their "the night window owns the box" guards (clock band, night unit active) stand down; an OPEN sleep (the marker) still refuses them.
+#: The wrapper asks ONCE MORE whether the unit is already running, as its last act before the start (review on #2778): the driver's own check and its t0 are a process
+#: spawn and a set-environment call earlier, and a start someone else made in that gap would have left "inactive" after t0 and so looked like ours. Seen running here = it
+#: is NOT started, NOT waited on, and the wrapper exits FLOW_STAGE_FOREIGN_RC (the driver then records the stage as skipped and drops its claim). What is left is the instant
+#: between this check and the next command; a unit name shared with hand runs cannot close it from outside systemd (a second start merges into the first one's job).
+FLOW_STAGE_FOREIGN_RC = 75
+FLOW_STAGE_SCRIPT = ('systemctl --user set-environment NIGHT_FLOW_STAGE=1; '
+                     'case "$(systemctl --user is-active "$1" 2>/dev/null)" in ' + "|".join(UNIT_RUNNING_STATES) + ') '
+                     f'systemctl --user unset-environment NIGHT_FLOW_STAGE; exit {FLOW_STAGE_FOREIGN_RC};; esac; '
+                     'systemctl --user start --wait "$1"; rc=$?; '
+                     'systemctl --user unset-environment NIGHT_FLOW_STAGE; exit $rc')
+#: the unit a post stage starts (``systemctl --user start --wait``): the unit files stay, their TIMERS are gone (one flow, 2026-12-01)
+POST_STAGE_UNITS = {"voice_regression": "zoe-voice-regression.service", "serena_restart": "zoe-serena-pregate-restart.service",
+                    "offbox_backup": "zoe-offbox-backup.service", "backup_verify": "zoe-backup-verify.service"}
+#: A post stage asked a READ-ONLY question before its unit is started: ``(script, args, rc that means "not configured here", the report's reason)``. The off-box backup is an optional
+#: add-on (its owner steps: docs/knowledge/offbox-backup.md); on a box without it the stage is SKIPPED with this reason and the unit is never started, so a box that never set it up gets no
+#: failed unit every night. Any other answer (configured, or the question itself failing) starts the unit as before, and a real failure stays a failure.
+OFFBOX_NOT_CONFIGURED_RC = 6          # zoe_offbox.py's EXIT_NOT_CONFIGURED (a test pins the two together)
+OFFBOX_NOT_CONFIGURED_WHY = "off-box backup is not configured on this box"
+POST_STAGE_PRECHECKS = {"offbox_backup": (REPO / "scripts" / "maintenance" / "zoe_offbox.py", ("configured",), OFFBOX_NOT_CONFIGURED_RC, OFFBOX_NOT_CONFIGURED_WHY)}
+
+
+def flow_stage(name: str) -> FlowStage:
+    return next(s for s in FLOW_STAGES if s.name == name)
+
+
+def build_after_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "list[JobSpec]":
+    """The POST stages the unit asked for (``cfg.after_stages``), in flow order, as jobs. Each runs AFTER the restore with the brain and zoe-data back: ``router_finish`` is the ratchet half of
+    the router stage (live incumbent re-measure, replay gate, the UNCHANGED ratchet, deploy; only with a candidate pending); the others start their existing systemd service and wait for it."""
+    t = cfg.job_timeout_s
+    jobs: "list[JobSpec]" = []
+    for st in (s for s in FLOW_STAGES if s.phase == "post" and s.name in cfg.after_stages):
+        common = dict(best_effort=True, priority=st.priority, plan_s=st.budget_s)
+        if st.name == "router_finish" and router_armed is False:     # self-training off: the stage is not built at all (no record, no event); the script's path is not looked up
+            continue
+        if st.name == "router_finish":
+            ok = cfg.selftrain_script.exists()
+            jobs.append(JobSpec("router_finish", [cfg.py, str(cfg.selftrain_script), "--finish-pending"] if ok else [], t.get(st.name, st.cap_s), min_s=10 * 60.0,
+                                grace_s=ROUTER_FINISH_GRACE_S, skip_reason="" if ok else f"{cfg.selftrain_script.name} not found", **common))
+        else:
+            unit = POST_STAGE_UNITS[st.name]
+            jobs.append(JobSpec(st.name, ["bash", "-c", FLOW_STAGE_SCRIPT, "night-flow-stage", unit], t.get(st.name, st.cap_s), min_s=min(st.budget_s, 300.0), unit=unit, **common))
+    return jobs
+
+
+def stage_cleanup_s(job: "JobSpec") -> float:
+    """What a POST stage may still take AFTER its kill time, kept inside the flow end: the SIGTERM grace run_watched gives it, then (a unit stage) the driver's bounded
+    `systemctl stop` + unset, or (router_finish) the recovery's floor."""
+    return job.grace_s + ((STAGE_STOP_TIMEOUT_S + STAGE_UNSET_TIMEOUT_S) if job.unit else 0.0) + (NightWindow.RECOVER_FLOOR_S if job.name == "router_finish" else 0.0)
+
+
+def plan_after(jobs: "list[JobSpec]", left_s: float) -> "tuple[list[JobSpec], list[JobSpec]]":
+    """Which POST stages fit the time left: ``(kept, dropped)``, both in flow order. While the sum of the kept stages' ``plan_s`` exceeds ``left_s`` the stage with the HIGHEST priority number is
+    dropped (priority 1 is kept longest). Pure."""
+    kept = list(jobs)
+    dropped: "list[JobSpec]" = []
+    while kept and sum(j.plan_s for j in kept) > left_s:
+        victim = max(kept, key=lambda j: j.priority)
+        kept.remove(victim)
+        dropped.append(victim)
+    return kept, [j for j in jobs if j in dropped]
+
+
 def reflect_summary(res: dict) -> dict:
     """What a ``mpa_window.py --arm ZMA --reflect-only`` JSON says, reduced to the trial table (verdict per K cell, items, wall, calls, prompt peak)."""
     r = (res or {}).get("reflect") or {}
@@ -1188,13 +1659,21 @@ def describe_state(state: "dict[str, Any]") -> str:
 
 
 def summary_line(rec: "dict[str, Any]") -> str:
-    """ONE line for the journal: how the night went, in words and counts only (never a job's output)."""
-    jobs = ",".join(f"{j.get('name')}:{j.get('status')}@{j.get('backend')}" for j in rec.get("jobs") or []) or "-"
+    """ONE line for the journal: how the night went, in words and counts only (never a job's output). Each job reads ``name:status@backend``, except that a job whose outcome is
+    ``off`` or ``idle`` (``job_outcome``) says so instead of its raw ``ok``; the counts ``ran= idle= off= skipped= failed=`` follow the same rule."""
+    recs = rec.get("jobs") or []
+    labels = []
+    for j in recs:
+        out = job_outcome(j)[0]
+        labels.append(f"{j.get('name')}:{out if out in ('off', 'idle') else j.get('status')}@{j.get('backend')}")
+    jobs = ",".join(labels) or "-"
+    counts = " ".join(f"{k}={v}" for k, v in outcome_counts(recs).items())
     sp = (rec.get("speed") or {}).get("12B") or {}
     a = rec.get("arith") or {}
     outcome = re.sub(r"\s+", " ", str(rec.get("outcome", "?")))[:90]
     return (f"NIGHT_WINDOW_SUMMARY run={rec.get('run_id', '?')} outcome={outcome!r} exit={rec.get('exit', '?')} min={rec.get('elapsed_min', '?')}/{rec.get('cap_min', '?')} "
-            f"levers={a.get('chosen', '-')!r} decode_tps={sp.get('decode_tps', '-')}{' DECODE_SLOW' if rec.get('decode_alert') else ''} jobs={jobs} restore={str(rec.get('restore_status') or '-')[:60]!r}")
+            f"levers={a.get('chosen', '-')!r} decode_tps={sp.get('decode_tps', '-')}{' DECODE_SLOW' if rec.get('decode_alert') else ''} {counts}"
+            f" jobs={jobs} restore={str(rec.get('restore_status') or '-')[:60]!r}")
 
 
 def latest_night_summary(report_dir: Path) -> str:
@@ -1213,6 +1692,139 @@ def latest_night_summary(report_dir: Path) -> str:
     return summary_line(best[1]) if best[1] else "NIGHT_WINDOW_SUMMARY none: no night report yet (refused before anything ran, or no run)"
 
 
+#: THIS run's post-stage units (``NightWindow.own_stage``): one file per run, keyed by systemd's ``INVOCATION_ID`` (by hand: the driver's pid), ``{"stages": {unit: {"pre", "id"}}}``.
+#: ``pre`` is the unit's systemd InvocationID read BEFORE the start (the unit was inactive then: a running unit is skipped, never recorded) and ``t0_us`` the driver's CLOCK_MONOTONIC
+#: just before its start; ``id`` is filled only once the driver has SEEN the unit running under a NEW InvocationID whose ``InactiveExitTimestampMonotonic`` is at or after ``t0_us``
+#: - proof that the run it is watching is the one it started (a start someone else made between the check and ours left "inactive" before t0 and is never claimed). The unit's exit net (``--stop-own-stages``, ExecStopPost, same
+#: INVOCATION_ID) stops a unit ONLY while its current InvocationID still equals the recorded ``id``: never a backup, drill or replay someone else started (before, during or
+#: after this run), never a unit whose start was never confirmed, nothing after a retry slot that skipped (no file). The accepted side of the crash window: a run killed between the
+#: start and the confirmation (one poll, seconds) leaves its stage unit running UNOWNED - a backup that finishes beats a stopped foreign one. NIGHT_FLOW_STAGE is unset whenever the
+#: file lists any unit, confirmed or not (the only setter is this run's stage wrapper, which unsets it itself whenever it returns). Files of other invocations are never acted on;
+#: ones older than ``OWN_STAGES_STALE_H`` are deleted by the next exit net.
+OWN_STAGES_PREFIX = "own-stages-"
+OWN_STAGES_STALE_H = 48.0
+#: the driver's bound on `systemctl --user stop <stage unit>` (the stage units keep systemd's 90 s default TimeoutStopSec) and on the unset that follows it
+STAGE_STOP_TIMEOUT_S = 120.0
+STAGE_UNSET_TIMEOUT_S = 30.0
+
+
+def own_stages_key(invocation: "Optional[str]" = None) -> str:
+    inv = os.environ.get("INVOCATION_ID", "") if invocation is None else invocation
+    return inv or f"pid{os.getpid()}"
+
+
+def own_stages_path(cfg: "NightCfg", key: str) -> Path:
+    return cfg.night_dir / (OWN_STAGES_PREFIX + (re.sub(r"[^A-Za-z0-9_-]", "", key)[:64] or "none") + ".json")
+
+
+def read_own_stages(path: Path) -> "dict[str, dict[str, str]]":
+    """``{unit: {"pre", "id"}}`` from a run file, only names that are post-stage units (a damaged or foreign file can never make the net stop anything else). An entry without a
+    confirmed ``id`` (including an old ``{"units": [...]}`` file) is never stopped."""
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    raw = d.get("stages")
+    if not isinstance(raw, dict):
+        raw = {u: {} for u in d.get("units", []) if isinstance(u, str)} if isinstance(d.get("units"), list) else {}
+    return {u: {"pre": str((r or {}).get("pre") or ""), "id": str((r or {}).get("id") or ""), "t0_us": str((r or {}).get("t0_us") or "")} for u, r in raw.items()
+            if u in POST_STAGE_UNITS.values() and isinstance(r, dict)}
+
+
+def unit_invocation(host: "bk.Host", unit: str) -> str:
+    """The unit's current systemd InvocationID ('' when unknown). Read-only."""
+    try:
+        return host.run(["systemctl", "--user", "show", "-p", "InvocationID", "--value", unit], mutating=False).out.strip()
+    except Exception:  # noqa: BLE001 - unknown is never proof of ownership
+        return ""
+
+
+def unit_inactive_exit_us(host: "bk.Host", unit: str) -> "Optional[int]":
+    """systemd's ``InactiveExitTimestampMonotonic`` for the unit: CLOCK_MONOTONIC microseconds of the moment it last left "inactive" (its start job began executing).
+    None when it cannot be read, parsed, or was never set (0): unknown is never proof of ownership."""
+    try:
+        v = int(host.run(["systemctl", "--user", "show", "-p", "InactiveExitTimestampMonotonic", "--value", unit], mutating=False).out.strip())
+    except Exception:  # noqa: BLE001
+        return None
+    return v if v > 0 else None
+
+
+def owned_now(host: "bk.Host", unit: str, rec_id: str) -> bool:
+    """True only when ``unit`` is running under exactly the InvocationID this run confirmed as its own start."""
+    if not rec_id:
+        return False
+    try:
+        state = host.run(["systemctl", "--user", "is-active", unit], mutating=False).out.strip()
+    except Exception:  # noqa: BLE001
+        return False
+    return state in UNIT_RUNNING_STATES and unit_invocation(host, unit) == rec_id
+
+
+def stop_own_stages(cfg: "NightCfg", invocation: str, host: "bk.Host", log: "Callable[[str], None]" = print) -> int:
+    """The unit's exit net (``--stop-own-stages``): stop the post-stage units THIS invocation started and has not seen finish, unset NIGHT_FLOW_STAGE if it still had one open,
+    remove its file, and delete stale files of other invocations (never stopping anything for them). No INVOCATION_ID (a hand run) = nothing to identify, nothing stopped. Exit 0."""
+    if invocation:
+        path = own_stages_path(cfg, invocation)
+        recs = read_own_stages(path)
+        stopped: "list[str]" = []
+        for u, r in recs.items():
+            if not owned_now(host, u, r["id"]):
+                log(f"stop-own-stages: {u} left alone ({'its start was never confirmed' if not r['id'] else 'not running under the invocation this run started'})")
+                continue
+            try:
+                host.run(["systemctl", "--user", "stop", u], timeout=STAGE_STOP_TIMEOUT_S)
+                stopped.append(u)
+            except Exception as exc:  # noqa: BLE001 - one unit never keeps the next running
+                log(f"stop-own-stages: could not stop {u} ({type(exc).__name__})")
+        if recs:
+            try:
+                host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=STAGE_UNSET_TIMEOUT_S)
+            except Exception as exc:  # noqa: BLE001
+                log(f"stop-own-stages: could not unset NIGHT_FLOW_STAGE ({type(exc).__name__})")
+        log(f"stop-own-stages: {'stopped ' + ', '.join(stopped) if stopped else 'nothing of this run was left running'}")
+        with contextlib.suppress(OSError):
+            path.unlink()
+    else:
+        log("stop-own-stages: no INVOCATION_ID (not run by the unit); nothing to identify, nothing stopped")
+    cutoff = time.time() - OWN_STAGES_STALE_H * 3600.0
+    with contextlib.suppress(OSError):
+        for f in cfg.night_dir.glob(OWN_STAGES_PREFIX + "*.json"):
+            with contextlib.suppress(OSError):
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()                       # an old file is only deleted, never acted on
+    return EXIT_OK
+
+
+#: ``--skip-if-done`` leaves this note when a retry slot (03:05, 03:15) did nothing; the unit's ExecStopPost ``--summary`` of THAT invocation (same systemd ``INVOCATION_ID``) then prints
+#: one NIGHT_WINDOW_RETRY_SKIPPED line instead of a second (and third) copy of the night's NIGHT_WINDOW_SUMMARY. One summary line per night.
+RETRY_SKIP_FILE = "retry-skipped.json"
+
+
+def note_retry_skip(cfg: NightCfg, invocation: str, why: str) -> None:
+    """Record that this invocation was a retry slot that skipped. Best effort: a note that cannot be written only means the old (duplicate) summary line."""
+    reason = "already-ran" if "already ran" in why else "nothing-to-retry"
+    try:
+        cfg.night_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.night_dir / RETRY_SKIP_FILE).write_text(json.dumps({"invocation": invocation, "reason": reason, "why": why, "at": dt.datetime.now().isoformat(timespec="seconds")}))
+    except OSError:
+        pass
+
+
+def summary_for_invocation(cfg: NightCfg, invocation: str) -> str:
+    """The ``--summary`` line. Run by the unit's ExecStopPost (systemd gives it the unit's ``INVOCATION_ID``): when THIS invocation was a retry slot that skipped, a distinct
+    ``NIGHT_WINDOW_RETRY_SKIPPED`` line - never a repeat of the night's summary. Otherwise (and always by hand, with no INVOCATION_ID) the newest real night's summary. Read-only."""
+    if invocation:
+        try:
+            note = json.loads((cfg.night_dir / RETRY_SKIP_FILE).read_text())
+        except (OSError, ValueError):
+            note = {}
+        if isinstance(note, dict) and note.get("invocation") == invocation:
+            return f"NIGHT_WINDOW_RETRY_SKIPPED reason={note.get('reason', '?')} at={note.get('at', '?')}: this retry slot did nothing ({str(note.get('why', ''))[:120]}); tonight's summary is the earlier line"
+    return latest_night_summary(cfg.report_dir)
+
+
 # ── the window ───────────────────────────────────────────────────────────────
 
 class NightWindow(bk.Window):
@@ -1220,6 +1832,9 @@ class NightWindow(bk.Window):
 
     def __init__(self, cfg: NightCfg, host: bk.Host, log: "Callable[[str], None]", *, dry: bool = False, run_id: str = "", mode: str = "night"):
         super().__init__(cfg, host, log, dry=dry, run_id=run_id)
+        self.event_failures = 0
+        self.attempt_errors: "list[str]" = []
+        self.log = self.safe_log(self.log)             # a log write that fails never raises into a step (the restore's verdicts above all)
         self.test_lane_fd: "Optional[int]" = None
         self.cfg: NightCfg = cfg
         self.mode = mode
@@ -1242,21 +1857,53 @@ class NightWindow(bk.Window):
         self.rec: "dict[str, Any]" = {"run_id": self.run_id, "mode": mode, "events": [], "arith": {}, "restore": {}, "notes": []}
         self.outcome = "not started"
         self.restore_ok: "Optional[bool]" = None
+        self.refuse_start = ""                               # set by main() from --refuse-start: the launcher could not get the deploy's start lock; this run starts nothing
         self.started_iso = dt.datetime.fromtimestamp(host.now()).isoformat(timespec="seconds")
         self.report_paths: "list[Path]" = []
         self.marker_owner_alive = False
+        self.marker_owner_proven = False
+        self.marker_state = "open"
         self.fallback_allowed = True                   # False after a refusal for the HOUR: a manual run in daylight must not start the night's jobs
         self.last_load_why = ""                        # the diagnosis of the most recent failed 12B start
         self.load_ok = False                           # the 12B became healthy at least once on this run
         self.load_recorded = False                     # ``record_load`` has written this run's result to load_failures.json
+        self.profile_name = cfg.night_profile or DEFAULT_NIGHT_PROFILE      # the profile being loaded: --night-profile, or 12b after a fallback
+        self.profile_sizes: "dict[str, int]" = {}                            # a fixed profile's arithmetic entry (its RESIDENT bytes)
+        #: the night proxy's constructor (a seam: the tests hand in a double); started only by a profile with a proxy, stopped on every way out of ``run_jobs``
+        self.proxy_factory: "Callable[[str, str, str, float], Any]" = lambda upstream, profile, stats, speed: nlp.NightLLMProxy(upstream, profile, stats, speed_scale=speed)
         self.night_lost = ""                           # non-empty = the 12B never loaded on this night (after the one retry): the morning ALARM says why
 
     # ── bookkeeping ──
+    def safe_log(self, fn: "Callable[..., None]") -> "Callable[..., None]":
+        """``fn`` that never raises: a failed write falls back to one stderr line and is counted in ``event_failures`` (the restore's status says so)."""
+        def wrapped(msg, *a, **k):
+            try:
+                return fn(msg, *a, **k)
+            except Exception as exc:  # noqa: BLE001
+                self.event_failures = getattr(self, "event_failures", 0) + 1
+                try:
+                    print(f"night_window: could not write a log line ({type(exc).__name__}): {str(msg)[:200]}", file=sys.stderr, flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        return wrapped
+
     def event(self, msg: str) -> None:
-        self.log(msg)
-        ev = self.rec["events"]
-        if len(ev) < 400:
-            ev.append({"t_min": round(self.elapsed_min(), 1), "msg": msg[:400]})
+        """Log + remember one event. NEVER raises: an event is bookkeeping and must not decide any unit's fate (a log write that fails used to bubble into a restore step and mark a healthy
+        brain failed). A failed write falls back to a plain stderr line and is counted in ``event_failures`` so the restore's status can say so."""
+        try:
+            self.log(msg)
+        except Exception as exc:  # noqa: BLE001
+            self.event_failures = getattr(self, "event_failures", 0) + 1
+            try:
+                print(f"night_window: could not write an event ({type(exc).__name__}): {msg[:200]}", file=sys.stderr, flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            ev = self.rec["events"]
+            if len(ev) < 400:
+                ev.append({"t_min": round(self.elapsed_min(), 1), "msg": msg[:400]})
+        except Exception:  # noqa: BLE001
+            self.event_failures = getattr(self, "event_failures", 0) + 1
 
     def time_left_s(self) -> float:
         return max(0.0, (self.cap_min - self.cfg.reserve_min - self.elapsed_min()) * 60.0)
@@ -1313,12 +1960,24 @@ class NightWindow(bk.Window):
         except Exception as exc:  # noqa: BLE001 - diagnostics must never turn a dip into a crash
             return f"(holders unreadable: {type(exc).__name__})"
 
+    def mark_restore_failed(self) -> None:
+        """The restore gave up: say so IN the marker, so a retry that finds the lock held by someone else never mistakes this still-running (report-writing) owner for a window
+        that will wake the house."""
+        self.marker_state = "restore_failed"
+        self.write_marker()
+
     def write_marker(self) -> None:
         """The restore-only safety net: written BEFORE each stop, so a window killed half way can still be undone (the shell wrapper reads it)."""
         if self.dry:
             return
         self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
-        self.cfg.marker.write_text(json.dumps({"pid": os.getpid(), "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
+        try:
+            starttime, boot_id = proc_starttime(Path("/proc/self/stat").read_text()), Path(BOOT_ID_PATH).read_text().strip()
+        except OSError:
+            starttime, boot_id = None, ""
+        # ``state``: "open" while this window still owes (and will do) the restore; "restore_failed" once its restore gave up (``mark_restore_failed``). A retry may treat
+        # ONLY an "open" marker of a proven-live owner as "nothing to do": after a failed restore the owner is still alive for a moment (it writes its report) but owes nothing more.
+        write_atomic(self.cfg.marker, json.dumps({"pid": os.getpid(), "starttime": starttime, "boot_id": boot_id, "state": self.marker_state, "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
                                                "stopped": list(self.stopped), "transients": sorted(NIGHT_UNITS.values())}))
 
     # ── time ──
@@ -1427,6 +2086,15 @@ class NightWindow(bk.Window):
                 return False
             self.host.sleep(2.0)
 
+    def probe_once(self, unit: str) -> bool:
+        """ONE health request for ``unit`` (the same URL and expected answer as ``unit_healthy``, ``curl -m 3``): no loop, no sleep, so it costs at most about 3 s. True only on an answer
+        ``HEALTH[unit].ok`` accepts. Boundary method: hand it to ``self.attempt``."""
+        if self.dry:
+            self.log(f"DRY-RUN: would probe {HEALTH[unit].url} once")
+            return True
+        r = self.host.run(["curl", "-sf", "-m", "3", HEALTH[unit].url], mutating=False)
+        return bool(r.rc == 0 and HEALTH[unit].ok(r.out))
+
     # ── preflight ──
     def preflight(self) -> None:
         cfg, host = self.cfg, self.host
@@ -1439,6 +2107,11 @@ class NightWindow(bk.Window):
             elif any(host.run([str(cfg.night_busy_script), k], mutating=False).rc == 0 for k in (("voice", "deploy", "test") if cfg.repass_only else ("voice",))):
                 self.refuse(f"night_busy.sh voice/deploy/test says voice-sensitive work must pause now (the daytime pause, a lander or the 04:30 replay slot). A daytime {kind} needs the owner's OK: "
                             "`date +%F > ~/.zoe/agent-tools/voice-day-ok` lifts the daytime pause for today - remove the file afterwards")
+        if self.profile_name not in NIGHT_PROFILES:
+            self.refuse(f"--night-profile {self.profile_name!r} is not a night profile ({', '.join(NIGHT_PROFILES)}): check ZOE_NIGHT_MODEL_PROFILE in the unit's env file. Nothing was stopped")
+            self.profile_name = DEFAULT_NIGHT_PROFILE                              # the dry run only (a real run raised above): it goes on to print the default plan
+        elif self.profile_name != DEFAULT_NIGHT_PROFILE:
+            self.rec["profile"] = {"asked": self.profile_name, "chosen": self.profile_name, "ran": None}      # ``ran`` is set only by a load that succeeded
         if cfg.night_only and not (cfg.night_hours[0] <= nm <= cfg.night_hours[1]):
             self.fallback_allowed = False
             self.refuse(f"it is {now:%H:%M}: a night window starts between 01:30 and 03:40 (a manual run at another hour needs --anytime: Zoe would go silent while the household is awake)")
@@ -1472,7 +2145,11 @@ class NightWindow(bk.Window):
             for need in (cfg.hs_python, Path(bk.REPO) / "scripts/perf/zmb/mpa_window.py", cfg.bakeoff_dir / "mempalace-venv" / "bin" / "mempalace-mcp"):
                 if not host.exists(str(need)):
                     self.refuse(f"the trial needs {need} (the bake-off install): not found")
-        if not cfg.exploratory and not cfg.retry_load and self.load_failures() >= cfg.max_load_failures:
+        if self.profile_name in NIGHT_PROFILES and self.profile.model_file:
+            why = self.profile_unusable()
+            if why:
+                self.fall_back_profile(why)                                        # BEFORE anything is stopped: tonight is the 12b's, with a loud line in the report
+        if self.profile_name == DEFAULT_NIGHT_PROFILE and not cfg.exploratory and not cfg.retry_load and self.load_failures() >= cfg.max_load_failures:
             self.fallback_allowed = True
             self.refuse(f"the 12B failed to load on the last {self.load_failures()} windows on this boot (see {self.failures_path}); not putting Zoe to sleep for another try. "
                         "Fix the load (docs/knowledge/night-window.md 'when the 12B will not load'), then run once with --retry-load (or --trial); a reboot also resets this")
@@ -1725,9 +2402,16 @@ class NightWindow(bk.Window):
         return out
 
     def choose(self, avail: float, free: "Optional[float]" = None) -> "dict[str, Any]":
-        cfg = self.cfg
-        rows = evaluate(self.sizes, avail, cfg.min_avail_mb, cfg.job_reserve_mib, cfg.margin_mib, free_mib=free)
-        pick = choose_levers(rows, model=cfg.model_choice, ctx=cfg.ctx_choice, kv=cfg.kv_choice)
+        cfg, prof = self.cfg, self.profile
+        if prof.model_file:      # a fixed profile: its one lever set, its RESIDENT bytes (the KV estimate is the 12B's formula; the floor guard watches the real MemAvailable)
+            rows = evaluate(self.profile_sizes, avail, cfg.min_avail_mb, cfg.job_reserve_mib, cfg.margin_mib, models=(prof.name,), free_mib=free)
+            pick = choose_levers(rows, model=prof.name, ctx=prof.ctx, kv=prof.kv)
+            if not pick and self.may_fall_back():
+                self.fall_back_profile(f"it does not fit: MemAvailable {avail:.0f} MiB, MemFree {0 if free is None else free:.0f} MiB after the stops")
+                return self.choose(avail, free)
+        else:
+            rows = evaluate(self.sizes, avail, cfg.min_avail_mb, cfg.job_reserve_mib, cfg.margin_mib, free_mib=free)
+            pick = choose_levers(rows, model=cfg.model_choice, ctx=cfg.ctx_choice, kv=cfg.kv_choice)
         pre = self.rec.get("pre_stop") or {}
         self.rec["arith"] = {"avail_measured_mib": round(avail, 0), "free_measured_mib": None if free is None else round(free, 0),
                              "predicted_after_stops_mib": pre.get("predicted_after_stops_mib"), "avail_before_mib": pre.get("avail_mib"), "floor_mib": cfg.min_avail_mb, "job_reserve_mib": cfg.job_reserve_mib,
@@ -1864,24 +2548,35 @@ class NightWindow(bk.Window):
 
     # ── 12B load failures: diagnose, count, stop retrying every night ──
     @property
+    def profile(self) -> NightProfile:
+        return NIGHT_PROFILES[self.profile_name]
+
+    def failures_path_for(self, name: str) -> Path:
+        """The load-failure breaker's file, PER PROFILE: the 12b keeps ``load_failures.json``; a 26B failure never counts against the 12B."""
+        return self.cfg.night_dir / ("load_failures.json" if name == DEFAULT_NIGHT_PROFILE else f"load_failures-{name}.json")
+
+    @property
     def failures_path(self) -> Path:
-        return self.cfg.night_dir / "load_failures.json"
+        return self.failures_path_for(self.profile_name)
 
     def boot_id(self) -> str:
         return self.host.read("/proc/sys/kernel/random/boot_id").strip()
 
-    def load_failures(self) -> int:
-        """Consecutive windows, on THIS boot, on which the 12B failed to load (0 after a success or a reboot)."""
-        d = _json(self.host.read(str(self.failures_path)))
+    def load_failures(self, name: "Optional[str]" = None) -> int:
+        """Consecutive windows, on THIS boot, on which the profile's model (default: the one being loaded) failed to load (0 after a success or a reboot)."""
+        d = _json(self.host.read(str(self.failures_path_for(name or self.profile_name))))
         return int(d.get("count", 0)) if d.get("boot_id") == self.boot_id() and self.boot_id() else 0
 
-    def record_load(self, ok: bool, why: str = "") -> None:
+    def record_load(self, ok: bool, why: str = "", prior: "Optional[int]" = None) -> None:
+        """``prior``: the count to add one to instead of the file's (a mid-night death adds to the count the night's successful load had reset)."""
         if self.dry:
             return
         self.load_recorded = True                      # this run is in load_failures.json exactly once (``load_12b_with_retry`` records only if nothing did)
         try:
             self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
-            n = 0 if ok else self.load_failures() + 1
+            if ok and self.profile.proxy:
+                self.failures_before_ok = self.load_failures()      # what a mid-night death of this model adds to (``mid_night_fallback``; the 12b never dies mid-night)
+            n = 0 if ok else (self.load_failures() if prior is None else prior) + 1
             self.failures_path.write_text(json.dumps({"count": n, "boot_id": self.boot_id(), "last": self.started_iso, "why": why[:300]}))
         except OSError as exc:
             self.log(f"could not record the load result: {exc}")
@@ -1899,6 +2594,98 @@ class NightWindow(bk.Window):
         self.event("RAM when it failed: " + state)
         self.rec["load_diagnosis"] = {"lines": keep[-5:], "ram": state}
         return ("cuda_alloc" if any("cudaMalloc" in ln for ln in keep) else "died") + ": " + (keep[-1] if keep else "no error line in its journal")
+
+    # ── named night profiles: the same-night fallback to the 12b ──
+    def profile_unusable(self) -> str:
+        """Why tonight's fixed profile cannot be tried ('' = it can): its model file is missing, the build cannot run it (or ``--version`` does not confirm b11194), its
+        own breaker is tripped, or its tensor table is unreadable (an EMPTY file is malformed, not missing: it counts for the breaker). Called in preflight, BEFORE anything is stopped. Sets ``profile_sizes`` (the arithmetic's RESIDENT bytes) when usable."""
+        cfg, prof = self.cfg, self.profile
+        path = cfg.model_path(prof.name)
+        try:
+            size = self.host.file_size(path)
+        except Exception as exc:  # noqa: BLE001 - a size probe that raises (not just returns None) still falls back, before anything is stopped (its type only)
+            return f"its model file {path} could not be checked ({type(exc).__name__})"
+        if size is None:
+            return f"its model file {path} is not on disk"
+        if not cfg.binary or "b9733" in cfg.binary or "build-jetson-new" in cfg.binary:
+            return f"it needs the b11194 llama.cpp build (--reasoning, --n-cpu-moe); the binary is {cfg.binary or 'the parked unit binary'}"
+        n = self.load_failures(prof.name)
+        if not cfg.exploratory and not cfg.retry_load and n >= cfg.max_load_failures:
+            return (f"BREAKER: it failed to load on the last {n} windows on this boot ({self.failures_path_for(prof.name).name}); starting on 12b directly. "
+                    "--retry-load or a reboot tries it again")
+        try:
+            build = self.llama_build(cfg.binary)
+        except Exception as exc:  # noqa: BLE001 - missing, hung, non-zero exit: the build is unconfirmed (its type only)
+            build, err = None, type(exc).__name__
+        else:
+            err = "" if build is not None else "no build in its --version"
+        if build != REQUIRED_BUILD:
+            why = f"its llama.cpp build could not be confirmed as b{REQUIRED_BUILD} ({err or f'build {build}'}): {cfg.binary}"
+            self.record_load(False, why)                   # a 26B failure for ITS breaker, as an unreadable tensor table is
+            self.load_recorded = False
+            return why
+        try:
+            if not size:
+                raise ValueError("an empty GGUF")          # present but 0 bytes: MALFORMED (no tensor table), so it counts for the breaker, not as missing
+            split = self.resident_split(path, prof.n_cpu_moe) if prof.n_cpu_moe is not None else None
+        except Exception as exc:  # noqa: BLE001 - ANY failure of the probe falls back (its type only: a message could carry a path or file bytes)
+            why = f"its tensor table could not be read ({type(exc).__name__})"
+            self.record_load(False, why)                   # a 26B failure for ITS breaker (the profile is still 26b here) ...
+            self.load_recorded = False                     # ... and not this run's record: the 12b's own load still records itself
+            return why
+        if split is None:                                  # no MoE split: the whole file counts
+            self.profile_sizes = {prof.name: size}
+            return ""
+        self.profile_sizes = {prof.name: split["resident"]}
+        self.event(f"night profile {prof.name}: {split['total'] / MIB:.0f} MiB file = {split['experts_cpu'] / MIB:.0f} MiB experts on the CPU (mmap'd page cache) "
+                   f"+ {split['resident'] / MIB:.0f} MiB resident; the arithmetic counts the resident part")
+        return ""
+
+    def llama_build(self, binary: str) -> "Optional[int]":
+        """The build number ``binary --version`` reports (None when it reports none). Raises on a missing binary, a hang past ``BUILD_CHECK_TIMEOUT_S`` or a non-zero
+        exit. Runs the binary with its own directory as the library path (as the night unit does); ``--version`` loads no model. A seam: the tests replace it."""
+        env = {**os.environ, "LD_LIBRARY_PATH": str(Path(binary).parent)}
+        r = subprocess.run([binary, "--version"], capture_output=True, text=True, errors="replace", timeout=BUILD_CHECK_TIMEOUT_S, env=env, check=True)
+        m = BUILD_RE.search(r.stdout + "\n" + r.stderr)
+        return int(m.group(1)) if m else None
+
+    def resident_split(self, path: str, n_cpu_moe: int) -> "dict[str, int]":
+        """Seam over ``gguf_resident_split`` (it reads the file's header directly; the tests replace this)."""
+        return gguf_resident_split(path, n_cpu_moe)
+
+    def fall_back_profile(self, why: str) -> None:
+        """Tonight runs on the 12b instead of the asked profile: loud in the log, the events and the report (``rec['profile']``)."""
+        asked = self.profile_name
+        self.rec["profile"] = {**self.rec.get("profile", {"asked": asked}), "chosen": DEFAULT_NIGHT_PROFILE, "ran": None, "fallback": why[:300]}
+        self.event(f"NIGHT PROFILE FALLBACK: {asked} -> {DEFAULT_NIGHT_PROFILE}: {why[:300]}")
+        self.profile_name = DEFAULT_NIGHT_PROFILE
+
+    def may_fall_back(self) -> bool:
+        """A fixed profile may hand the night to the 12b unless the 12b's OWN breaker is tripped (then the night is lost the old way: that load is failing too)."""
+        return self.cfg.retry_load or self.cfg.exploratory or self.load_failures(DEFAULT_NIGHT_PROFILE) < self.cfg.max_load_failures
+
+    def load_night_model(self, pick: "dict[str, Any]") -> None:
+        """The night's load: the profile's model with its attempts (``load_12b_with_retry``); when a FIXED profile does not load, the 12b the same night (its own attempts, its
+        own breaker), and the jobs get what actually loaded (no proxy). Its failure is counted in the profile's breaker file only."""
+        try:
+            self.load_12b_with_retry(pick)
+            return
+        except Aborted as exc:
+            if self.load_ok or not self.profile.model_file or not self.may_fall_back():
+                raise
+            left = self.time_left_s()
+            if left < LOAD_RETRY_MIN_LEFT_S:
+                self.event(f"{self.profile_name} did not load and there is no room for the 12b fallback ({left:.0f}s left, it needs {LOAD_RETRY_MIN_LEFT_S:.0f}s)")
+                raise
+            failed = self.profile_name
+            self.fall_back_profile(f"it did not load ({str(exc)[:240]})")
+            self.rec["profile"]["failed_load"] = self.rec.pop("load_retry", None) or {"failures": [self.last_load_why[:300]]}
+            self.night_lost, self.load_recorded, self.last_load_why = "", False, ""
+        self.unload_llm()
+        self.compact_memory(f"before the 12b after {failed} did not load")
+        first = self.mem()
+        self.host.sleep(2.0)
+        self.load_12b_with_retry(self.choose(min(first, self.mem()), self.mem_free()))
 
     def load_12b_with_retry(self, pick: "dict[str, Any]") -> None:
         """``_load_12b_one_retry`` plus the lost-night bookkeeping: ANY exit before a load succeeded (a ``LoadFailed``, but also a refused ``systemd-run`` on either attempt, or the cap
@@ -1920,14 +2707,16 @@ class NightWindow(bk.Window):
         that can still be allocated on a fragmented box; slower decode, but a slow 12B beats a lost night). A night with no successful load is recorded once (``record_load``
         counts it as ONE failed window, not one per attempt) and leaves ``night_lost`` for the morning ALARM."""
         attempts: "list[str]" = []
+        step = self.profile.retry_cpu_moe_step if self.profile.n_cpu_moe is not None else 0     # a MoE profile: more experts on the CPU, not fewer GPU layers (a no-op at --ngl 99)
         for n in range(1, LOAD_MAX_ATTEMPTS + 1):
             last = n == LOAD_MAX_ATTEMPTS
-            drop = LOAD_LAST_RESORT_NGL_DROP if last else 0
+            drop = LOAD_LAST_RESORT_NGL_DROP if last and not step else 0
             try:
                 if n == 1:
                     self.load_12b(pick, last_attempt=False)
                 else:
-                    self.load_12b(pick, last_attempt=last, ngl_drop=drop, health_timeout_s=max(120.0, min(480.0, self.time_left_s() - 120.0)))
+                    self.load_12b(pick, last_attempt=last, ngl_drop=drop, health_timeout_s=max(120.0, min(480.0, self.time_left_s() - 120.0)),
+                                  **({"cpu_moe_add": step} if last and step else {}))
             except LoadFailed:
                 attempts.append(self.last_load_why[:300])
                 left = self.time_left_s()
@@ -1941,7 +2730,7 @@ class NightWindow(bk.Window):
                     raise
                 nxt = n + 1
                 self.event(f"12B start {n} failed ({self.last_load_why[:160]}): attempt {nxt} of {LOAD_MAX_ATTEMPTS} inside the cap ({left:.0f}s left) - stopping it, compacting, starting again"
-                           + (f" with {LOAD_LAST_RESORT_NGL_DROP} fewer GPU layers (last resort)" if nxt == LOAD_MAX_ATTEMPTS else ""))
+                           + ((f" with --n-cpu-moe raised by {step} (last resort)" if step else f" with {LOAD_LAST_RESORT_NGL_DROP} fewer GPU layers (last resort)") if nxt == LOAD_MAX_ATTEMPTS else ""))
                 self.unload_llm()
                 compacted = self.compact_memory(f"retry {n} after a failed 12B start")
                 self.host.sleep(3.0)
@@ -1954,15 +2743,23 @@ class NightWindow(bk.Window):
                 continue
             if n > 1:
                 self.rec["load_retry"]["loaded"] = True
-                self.event(f"12B loaded on attempt {n}" + (f" at ngl {self.rec['arith'].get('ngl_used')} (last resort)" if drop else ""))
+                self.event(f"12B loaded on attempt {n}" + (f" at ngl {self.rec['arith'].get('ngl_used')} (last resort)" if drop else "")
+                           + (f" at --n-cpu-moe {self.rec['arith'].get('n_cpu_moe_used')} (last resort)" if last and step else ""))
             return
 
-    def load_12b(self, pick: "dict[str, Any]", *, last_attempt: bool = True, health_timeout_s: float = 480.0, ngl_drop: int = 0) -> None:
-        """Start the 12B and wait for /health. ``last_attempt`` False = a failure is raised but NOT recorded in ``load_failures.json`` (the caller retries and records the night once)."""
-        cfg = self.cfg
+    def load_12b(self, pick: "dict[str, Any]", *, last_attempt: bool = True, health_timeout_s: float = 480.0, ngl_drop: int = 0, cpu_moe_add: int = 0) -> None:
+        """Start the 12B and wait for /health. ``last_attempt`` False = a failure is raised but NOT recorded in ``load_failures.json`` (the caller retries and records the night once).
+        ``cpu_moe_add``: a MoE profile's last resort, ``--n-cpu-moe`` raised by this (``NightProfile.retry_cpu_moe_step``)."""
+        prof = self.profile
+        if cpu_moe_add and prof.n_cpu_moe is not None:
+            prof = dataclasses.replace(prof, n_cpu_moe=prof.n_cpu_moe + cpu_moe_add)
+            self.rec["arith"]["n_cpu_moe_used"] = prof.n_cpu_moe
+        cfg = dataclasses.replace(self.cfg, ngl=prof.ngl) if prof.ngl is not None else self.cfg          # a fixed profile's GPU layers; the 12b keeps the unit's --ngl
         spec_cfg = dataclasses.replace(cfg, ngl=min(cfg.ngl, max(LOAD_MIN_NGL, cfg.ngl - ngl_drop))) if (ngl_drop and cfg.ngl) else cfg
         self.rec["arith"]["ngl_used"] = spec_cfg.ngl
-        spec = llm_spec(self.parked_text, spec_cfg, pick["levers"])
+        spec = llm_spec(self.parked_text, spec_cfg, pick["levers"], prof)
+        if prof.model_file:
+            self.event(f"night profile {prof.name}: {os.path.basename(cfg.model_path(prof.name))}, proxy {prof.proxy or 'none'}")
         self.event("12B command (generated from the parked unit's ExecStart, which is read and never edited): " + shlex.join(spec["argv"]))
         self.event("12B differs from the parked ExecStart in: " + "; ".join(spec["diff"]))
         self.event(f"12B environment: GGML_CUDA_ENABLE_UNIFIED_MEMORY={'1 (set: cudaMallocManaged)' if 'GGML_CUDA_ENABLE_UNIFIED_MEMORY' in spec['env'] else 'NOT set (plain cudaMalloc)'}; levers ngl={cfg.ngl or 'parked 99'}, batch={cfg.batch}/{cfg.ubatch}, fit_off={cfg.fit_off}, mlock={cfg.mlock}, binary={spec['argv'][0]}")
@@ -1979,7 +2776,12 @@ class NightWindow(bk.Window):
             raise LoadFailed(f"the 12B did not load ({why}); see `journalctl --user -u {NIGHT_UNITS['llm']}` and docs/knowledge/night-window.md 'when the 12B will not load'")
         self.record_load(True)
         self.load_ok = True
+        if "profile" in self.rec:
+            self.rec["profile"]["ran"] = self.profile_name                      # only now: the model of this profile answered /health
         self.floor_armed = True
+        if prof.n_cpu_moe is not None:             # the load-time ceiling (``llm_spec``) has done its job: lift it so the page cache may hold as many experts as there is room for
+            r = self.host.run(["systemctl", "--user", "set-property", "--runtime", NIGHT_UNITS["llm"], "MemoryHigh=infinity"])
+            self.event("load-time MemoryHigh ceiling lifted" if r.rc == 0 else f"could NOT lift the load-time MemoryHigh ceiling ({r.out.strip()[:120]}); decode will page harder")
         m = self.mem()
         self.rec["arith"]["load_s"] = round(self.host.mono() - self.rec["arith"].pop("load_started_s", self.host.mono()), 1)
         self.rec["arith"]["avail_after_load_mib"] = round(m, 0)
@@ -2012,7 +2814,7 @@ class NightWindow(bk.Window):
     def metrics(self, port: int) -> "dict[str, float]":
         return parse_metrics(self.host.run(["curl", "-sf", "-m", "5", f"http://127.0.0.1:{port}/metrics"], mutating=False).out)
 
-    def exec_job(self, job: JobSpec, backend: str, port: int, model_name: str, scale: int) -> "dict[str, Any]":
+    def exec_job(self, job: JobSpec, backend: str, port: int, model_name: str, scale: int, on_tick: "Optional[Callable[[], None]]" = None) -> "dict[str, Any]":
         rec: "dict[str, Any]" = {"name": job.name, "backend": backend, "status": "not run", "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
                                  "mem_low_mib": None, "notes": [], "best_effort": job.best_effort}
         self.jobs.append(rec)
@@ -2020,8 +2822,19 @@ class NightWindow(bk.Window):
             rec.update(status="skipped", notes=[job.skip_reason])
             self.event(f"job {job.name}: skipped - {job.skip_reason}")
             return rec
-        left = self.time_left_s() if backend in ("12B", "pre") else (self.cfg.blackout_list[0][0] - self.minutes_now()) * 60.0     # a 4B fallback must end before the voice gate
-        left -= job.keep_s                                                          # a pre-job leaves the 12B stage its share of the window
+        reserve = 0.0
+        if backend == "after":
+            reserve = stage_cleanup_s(job)                                     # its kill, grace, stop and cleanup (or recovery) also end before the flow's end
+            left = (self.cfg.flow_end - self.minutes_now()) * 60.0 - 60.0 - reserve       # a POST stage (the box is awake again) must end before the flow's end
+        else:
+            left = self.time_left_s() if backend in ("12B", "pre", "post") else (self.cfg.blackout_list[0][0] - self.minutes_now()) * 60.0     # a 4B fallback must end before the voice gate
+        left -= job.keep_s                                                          # a pre-job leaves the 12B stage its share of the window; a post-job its report margin
+        if job.min_s and left < job.min_s:
+            why = (f"only {max(0.0, left) / 60:.0f} min left before the {'restore' if backend == 'post' else 'end of the flow' if backend == 'after' else 'voice gate'}"
+                   + (f" after {reserve:.0f}s kept for stopping and cleaning up the stage" if reserve else "") + f"; this job needs {job.min_s / 60:.0f}")
+            rec.update(status="skipped", notes=[why])                              # "skipped" = a clear, deliberate line in the report; the next night retries it
+            self.event(f"job {job.name}: skipped - {why}")
+            return rec
         if left < 120:
             rec.update(status="no time", notes=[f"no time left ({left:.0f}s before the restore reserve)"])      # NOT "skipped": a requested job that never ran is unfinished work (exit 5 unless the 4B covered it)
             self.event(f"job {job.name}: skipped - no time left")
@@ -2036,15 +2849,27 @@ class NightWindow(bk.Window):
 
         def tick() -> None:
             low[0] = min(low[0], self.mem())
-            if backend in ("12B", "pre"):
+            if backend in ("12B", "pre"):          # "post" runs with the 12B unloaded and the floor disarmed: the trainer has its own memory guard
                 self.guard()
+            if on_tick is not None:
+                on_tick()
 
         self.event(f"job {job.name} on the {backend}: {os.path.basename(job.argv[1]) if len(job.argv) > 1 else job.argv[0]} (timeout {timeout:.0f}s)")
         t0 = self.host.mono()
         try:
-            res = self.host.run_watched(job.argv, timeout, self.job_env(port, model_name, scale), tick, log_path, self.cfg.metrics_poll_s)
+            extra = {} if job.grace_s == KILL_GRACE_S else {"grace_s": job.grace_s}          # only a stage that asked for a longer grace passes it (host doubles keep the old signature)
+            res = self.host.run_watched(job.argv, timeout, self.job_env(port, model_name, scale), tick, log_path, self.cfg.metrics_poll_s, **extra)
         except Aborted as exc:
             rec.update(status="killed", notes=[str(exc)], wall_s=round(self.host.mono() - t0, 1), mem_low_mib=round(low[0], 0))
+            if "profile" in self.rec:     # only a non-default profile's report reads them (its thinking line): a 12b night's abort is unchanged, no extra request
+                try:                      # the calls it made before the kill still count; best effort: a dead model leaves them None
+                    m1 = self.metrics(port)
+                    if "prompt_tokens_total" in m0 and "prompt_tokens_total" in m1:
+                        rec["tokens_prompt"] = int(m1["prompt_tokens_total"] - m0["prompt_tokens_total"])
+                    if "tokens_predicted_total" in m0 and "tokens_predicted_total" in m1:
+                        rec["tokens_predicted"] = int(m1["tokens_predicted_total"] - m0["tokens_predicted_total"])
+                except Exception:         # noqa: BLE001 - never mask the abort
+                    pass
             raise
         rec["wall_s"], rec["rc"], rec["mem_low_mib"] = round(self.host.mono() - t0, 1), res.rc, round(min(low[0], self.mem()), 0)
         m1 = self.metrics(port)
@@ -2145,13 +2970,293 @@ class NightWindow(bk.Window):
         self.host.sleep(2.0)
         return min(first, self.mem()), self.mem_free()
 
-    def run_jobs(self) -> None:
+    def run_jobs(self, only: "Optional[list[str]]" = None) -> None:
+        """The night's model jobs. ``only``: the names still to run, in that order (the rest of the night after a mid-night fallback to the 12b)."""
         model_name = os.path.basename(self.cfg.model_path(self.levers.model)) if self.levers else ""
         scale = digest_timeout_scale(self.speed.get("decode_tps"))
-        self.event(f"model-call timeouts scaled x{scale} for the 12B's measured decode speed ({self.speed.get('decode_tps')} tok/s)")
-        for job in build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps")):
-            self.guard()
-            self.exec_job(job, "12B", self.cfg.port, model_name, scale)
+        prof = self.profile
+        if not prof.proxy:                # the 12b: no proxy, nothing new started
+            self.event(f"model-call timeouts scaled x{scale} for the 12B's measured decode speed ({self.speed.get('decode_tps')} tok/s)")
+            jobs = build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps"))
+            if only is not None:
+                jobs = [j for n in only for j in jobs if j.name == n]
+            for job in jobs:
+                self.guard()
+                self.exec_noted(job, self.cfg.port, model_name, scale, None)
+            return
+        stats = self.cfg.night_dir / f"{self.run_id}-proxy-stats.json"
+        px = self.proxy_factory(f"http://127.0.0.1:{self.cfg.port}", prof.proxy, str(stats), scale)    # the speed scale reaches the proxy's upstream deadlines too
+        rest: "list[JobSpec]" = []
+        try:
+            px.start()                    # inside the try: start() has its serving thread up before it writes the stats file, and a failed write must still stop it
+            jscale = math.ceil(scale * px.timeout_scale * 10) / 10            # the measured decode speed times the proxy's thinking room + one retry
+            self.event(f"night proxy ({prof.proxy}) on port {px.port} in front of the model; model-call timeouts scaled x{jscale} (x{scale} for {self.speed.get('decode_tps')} tok/s, "
+                       f"x{px.timeout_scale} for the thinking room and one retry)")
+            rest = prof.ordered(build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps"), model_port=px.port))
+            while rest:
+                self.guard()
+                if not self.model_answers():          # the night model died or hung between jobs: the rest of the night goes to the 12b (``mid_night_fallback``)
+                    break
+                px.job_thinking = prof.thinks(rest[0].name, self.host.now())
+                self.exec_noted(rest.pop(0), px.port, model_name, jscale, px)
+        finally:                          # EVERY way out (a job's abort, the floor guard, the cap): the proxy stops and its counts reach the report
+            px.stop()
+            self.rec["proxy"] = {**px.stats(), "stats_file": str(stats)}
+            self.event("night proxy stopped: " + ", ".join(f"{k} {v}" for k, v in self.rec["proxy"].items() if isinstance(v, int) and v))
+        if rest:
+            self.mid_night_fallback(rest)
+
+    def exec_noted(self, job: JobSpec, port: int, model_name: str, scale: float, px: Any) -> None:
+        """``exec_job`` on the night model, then, on EVERY way out (its outcome, a guard's abort, any exception), the job's line in the report's profile section
+        (only a non-default profile has one; a 12b night's report is unchanged): which model ran it, its status and whether its calls thought. A job that did not
+        start (skipped, no time) is not listed."""
+        n0, c0 = len(self.jobs), (px.stats() if px is not None else None)
+        try:
+            self.exec_job(job, "12B", port, model_name, scale)
+        finally:
+            rec = self.jobs[n0] if len(self.jobs) > n0 else None
+            if rec is not None and "profile" in self.rec and rec["status"] not in ("skipped", "no time"):
+                exc = sys.exc_info()[1]
+                status = rec["status"]
+                if exc is not None and not (status == "killed" and isinstance(exc, Aborted)):      # a kill is already its own status; any other exception is said
+                    status = f"raised {type(exc).__name__}" if status == "not run" else f"{status}, then raised {type(exc).__name__}"
+                self.rec["profile"].setdefault("jobs", []).append({"job": rec["name"], "model": self.profile_name, "status": status,
+                                                                   "thinking": job_thinking(rec, c0, px.stats() if px is not None else None)})
+
+    def model_answers(self) -> bool:
+        """ONE /health request to the night model (``curl -m 3``, no loop): the cheap check between jobs."""
+        r = self.host.run(["curl", "-sf", "-m", "3", f"http://127.0.0.1:{self.cfg.port}/health"], mutating=False)
+        return r.rc == 0 and _status_ok(r.out)
+
+    def mid_night_fallback(self, rest: "list[JobSpec]") -> None:
+        """The profile's model stopped answering between jobs: counted in ITS breaker, then the 12b loads for the jobs not yet run (in tonight's order) when its own breaker allows
+        and a load fits in the time left; otherwise those jobs are recorded ``model down`` (a failed job, so the night reads failed unless the 4B fallback after the restore
+        covers it, as it does for the digest and dreaming), each with the reason. ONE switch a night: the 12b has no proxy, so this check never runs on it. A 12b that does not load ends the night the old way (abort, restore, night-lost alarm)."""
+        failed, names = self.profile_name, [j.name for j in rest]
+        why = f"the {failed} model stopped answering /health before job {names[0]}"
+        self.event(f"NIGHT MODEL DOWN: {why}")
+        self.record_load(False, why, prior=getattr(self, "failures_before_ok", 0))       # a failed window for ITS breaker, ON TOP of the count tonight's load reset
+        left = self.time_left_s()
+        if not self.may_fall_back() or left < LOAD_RETRY_MIN_LEFT_S:
+            skip = "the 12b's own breaker is tripped" if not self.may_fall_back() else f"no time for the 12b ({left:.0f}s left, a load needs {LOAD_RETRY_MIN_LEFT_S:.0f}s)"
+            self.rec["profile"]["model_down"] = f"{why}; the rest did NOT run: {skip}"
+            for job in rest:
+                if job.skip_reason:                        # not runnable tonight anyway: its own reason, as always
+                    self.exec_job(job, "12B", self.cfg.port, "", 1)
+                    continue
+                n = job.name
+                self.jobs.append({"name": n, "backend": "12B", "status": "model down", "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
+                                  "mem_low_mib": None, "notes": [f"{why}; {skip}"], "best_effort": False})
+                self.event(f"job {n}: not run - {why}; {skip}")
+            return
+        self.fall_back_profile(why)
+        self.unload_llm()
+        self.compact_memory(f"before the 12b after {failed} stopped answering")
+        self.load_ok, self.load_recorded, self.last_load_why = False, False, ""
+        first = self.mem()
+        self.host.sleep(2.0)
+        self.load_12b_with_retry(self.choose(min(first, self.mem()), self.mem_free()))
+        self.rec["profile"]["mid_night"] = names           # only once the 12b answered: a 12b that does not load leaves "ran: none loaded"
+        self.run_jobs(only=names)
+
+    def run_post_jobs(self) -> None:
+        """INSIDE the sleep, after the last 12B job and BEFORE the restore: unload the 12B, compact, then the post-jobs (the router self-train on the graphics processor).
+
+        The units the window stopped STAY stopped: the stage never stops, starts or restores anything, and the window's own restore (brain, Kokoro, router, zoe-data) follows
+        whatever happens here. Nothing in here may raise past this method: a stage failure is recorded and the restore proceeds. Skipped (a line in the report, the 12B is not even
+        unloaded) when less than the job's minimum is left before the restore reserve; a flag that is off is the script's own no-op (see ``build_post_jobs``)."""
+        cfg = self.cfg
+        # The ONE armed question comes FIRST, before the router stage's script path is even looked up; its answer is reused for the rest of the run.
+        armed = self.router_armed() if "router_train" in cfg.post_jobs else None
+        specs = build_post_jobs(cfg, armed)
+        if not specs:
+            return
+        try:
+            for job in specs:                     # self-training off: specs is empty - no 12B unload, no sudo, no compaction, no record, no event, no file looked at
+                left = self.time_left_s() - job.keep_s
+                if job.min_s and left < job.min_s:
+                    self.exec_job(job, "post", 0, "", 1)            # records the clear 'skipped - only N min left' line without touching the 12B
+                    continue
+                self.event(f"post-jobs: the 12B jobs are done; unloading the 12B and compacting for {job.name} ({left / 60:.0f} min left before the restore reserve)")
+                self.unload_llm()
+                if self.sudo_ok():
+                    self.compact_memory("before the post-jobs")
+                self.log_frag("before the post-jobs")
+                self.exec_job(job, "post", 0, "", 1)
+        except Exception as exc:  # noqa: BLE001 - a stage failure never prevents the restore (Aborted included: the cap's own guard)
+            self.event(f"post-jobs: FAILED with {type(exc).__name__}: {exc}; the restore goes ahead")
+            self.rec["notes"].append(f"post-jobs failed: {type(exc).__name__}: {exc}")
+
+    def router_armed(self) -> bool:
+        """Is the router stage armed tonight? The value the unit handed in (``--router-selftrain=${ZOE_ROUTER_SELFTRAIN}``, parsed by ``parse_router_selftrain`` into
+        ``cfg.router_selftrain``): nothing is read from the environment, nothing imported, nothing router-related launched or looked at to learn it. Off: the router stages are not
+        built and the night records nothing about the router at all - its report is main's. A hand run without the argument is off."""
+        return bool(self.cfg.router_selftrain)       # off writes NOTHING: no report field, no summary token, no markdown line (flag off = one value read, like main's night)
+
+    def _after_record(self, job: "JobSpec", status: str, why: str) -> None:
+        self.jobs.append({"name": job.name, "backend": "after", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
+                          "mem_low_mib": None, "notes": [why], "best_effort": True})
+        self.event(f"job {job.name}: {status} - {why}")
+
+    def stage_precheck(self, name: str) -> str:
+        """The reason a post stage is SKIPPED before its unit starts ('' = start it). Only a stage in ``POST_STAGE_PRECHECKS`` asks, and only its documented "not configured here" exit
+        skips it: any other answer - configured, a refusal, or the question itself failing - starts the unit, whose own exit then decides (a real failure stays loud)."""
+        pre = POST_STAGE_PRECHECKS.get(name)
+        if not pre:
+            return ""
+        script, args, rc_not_configured, why = pre
+        try:
+            res = self.host.run([self.cfg.py, str(script), *args], timeout=60.0, mutating=False)
+        except Exception as exc:  # noqa: BLE001 - an unanswerable question never skips a stage: the unit decides
+            self.event(f"job {name}: could not ask whether it is configured ({type(exc).__name__}); starting it")
+            return ""
+        return why if res.rc == rc_not_configured else ""
+
+    def run_after_jobs(self, only: "Optional[tuple[str, ...]]" = None) -> None:
+        """AFTER the restore, the rest of the night: the POST stages of FLOW_STAGES, in flow order, with the brain and zoe-data back, until ``flow_end``.
+
+        The plan (``plan_after``) drops the lowest-priority stages first when the time left cannot hold every stage's budget, and says so per stage. A stage that needs the brain is skipped
+        (not run blind) if the brain is not healthy. Every stage is isolated: whatever one does (fail, time out, raise) the next still runs - and none of this can touch the restore, which
+        has already happened. A stage that runs a systemd unit stops it again when it hits its timeout (``start --wait`` only ends the client)."""
+        cfg = self.cfg
+        # armed FIRST (the run's one answer, reused), before the stage's script path or pending.json is looked at; a call that does not include router_finish never asks
+        wanted = [n for n in cfg.after_stages if only is None or n in only]
+        armed = self.router_armed() if "router_finish" in wanted else False
+        jobs = [j for j in build_after_jobs(cfg, armed) if j.name in wanted]
+        if not jobs:
+            return
+        brain_ok = self.poll_health(HEALTH[BRAIN].url, HEALTH[BRAIN].ok, 5.0, guard=False)
+        runnable: "list[JobSpec]" = []
+        for job in jobs:
+            # self-training OFF: router_finish was never built - nothing planned, recorded or launched, not even pending.json looked at (an earlier candidate stays as it is)
+            if job.name == "router_finish" and not cfg.selftrain_pending.exists():
+                self._after_record(job, "idle", "no candidate is pending (a candidate exists only if the router stage ran tonight or on an earlier night)")
+            elif not brain_ok and "brain" in flow_stage(job.name).needs:
+                self._after_record(job, "skipped", "the brain is not answering after the restore")
+            elif why := self.stage_precheck(job.name):
+                self._after_record(job, "skipped", why)
+            else:
+                runnable.append(job)
+        left_s = (cfg.flow_end - self.minutes_now()) * 60.0 - 60.0
+        kept, dropped = plan_after(runnable, left_s)
+        for job in dropped:
+            self._after_record(job, "skipped", f"dropped for time (priority {job.priority}): {max(0.0, left_s) / 60:.0f} min left before {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}, "
+                                              f"the remaining stages need {sum(j.plan_s for j in runnable) / 60:.0f}")
+        for i, job in enumerate(kept):
+            # A stage's kill time leaves the plan_s of every LATER kept stage with a higher priority (a lower number): an early low-priority stage that overruns its typical time must
+            # not eat the off-box backup's (priority 1) share. exec_job clips the timeout by keep_s (and skips the stage when what is left is under its min_s).
+            reserve_s = sum(j.plan_s for j in kept[i + 1:] if j.priority < job.priority)
+            if reserve_s:
+                job = dataclasses.replace(job, keep_s=job.keep_s + reserve_s)
+            confirmed = [""]
+            confirm = None
+            if job.unit:
+                pre = unit_invocation(self.host, job.unit)
+                if (state := self.unit_state(job.unit)) in UNIT_RUNNING_STATES:
+                    # someone else started it (by hand, a landing, a rehearsal): `start --wait` would only wait on THEIR run and the timeout / exit net would then stop it - skip, never claim
+                    self._after_record(job, "skipped", f"{job.unit} is already {state} (started outside the flow): not started, not claimed, never stopped by the flow")
+                    continue
+                t0_us = int(self.host.mono() * 1_000_000)          # CLOCK_MONOTONIC us, taken right after the last "not running" read and before our start (the stage wrapper)
+                self.own_stage(job.unit, started=True, pre=pre, t0_us=t0_us)    # "starting": the net unsets NIGHT_FLOW_STAGE for it, but stops it only once confirmed below
+
+                def confirm(unit=job.unit, pre=pre, t0_us=t0_us) -> None:
+                    # OURS only when running under a NEW InvocationID that left "inactive" at or after t0: a start someone else made between the check and ours left it
+                    # earlier (InactiveExit < t0), our start then no-oped, and that unit is never claimed. Unreadable timestamp = not ours.
+                    if confirmed[0]:
+                        return
+                    try:
+                        if (self.unit_state(unit) in UNIT_RUNNING_STATES and (cur := unit_invocation(self.host, unit)) and cur != pre
+                                and (left_at := unit_inactive_exit_us(self.host, unit)) is not None and left_at >= t0_us):
+                            confirmed[0] = cur
+                            self.own_stage(unit, started=True, pre=pre, confirmed=cur, t0_us=t0_us)
+                    except Exception:  # noqa: BLE001 - a missed confirmation only means the unit is never stopped by the flow
+                        pass
+            try:
+                rec = self.exec_job(job, "after", cfg.live_health_port, "", 1, on_tick=confirm)
+            except Exception as exc:  # noqa: BLE001 - one stage never stops the next
+                self.event(f"job {job.name}: raised {type(exc).__name__}: {exc}; the next stage goes on")
+                rec = {"status": "killed"}
+            if job.unit and rec.get("rc") == FLOW_STAGE_FOREIGN_RC:
+                # the wrapper's last look found the unit already running: someone else started it after the driver's own check. Nothing was started or waited on by the flow.
+                rec.update(status="skipped", notes=[f"{job.unit} was started outside the flow between the driver's check and its start: not started, not claimed, never stopped by the flow"])
+                self.event(f"job {job.name}: skipped - {job.unit} was started outside the flow just before this stage's start")
+                confirmed[0] = ""                                 # whatever a tick saw in between was THEIR run: the claim is dropped below, and nothing is stopped
+            if job.name == "router_finish" and str(rec.get("status")) not in ("ok", "idle", "degraded", "skipped", "no time", "not run"):
+                self.recover_router(job, rec)                  # every timeout / kill / failure path: the deploy may have been cut off mid-swap
+            if job.unit and rec.get("status") in ("timeout", "killed"):
+                try:
+                    if owned_now(self.host, job.unit, confirmed[0]):
+                        self.host.run(["systemctl", "--user", "stop", job.unit], timeout=STAGE_STOP_TIMEOUT_S)
+                    else:
+                        self.event(f"job {job.name}: {job.unit} not stopped - it is not running under the invocation this run started")
+                    self.host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=STAGE_UNSET_TIMEOUT_S)
+                    self.own_stage(job.unit, started=False)   # stopped by the driver itself: nothing left for the exit net
+                except Exception as exc:  # noqa: BLE001 - the record stays, so the unit's exit net stops it
+                    self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
+            elif job.unit:
+                self.own_stage(job.unit, started=False)       # `start --wait` returned (or the stage never started): the unit is finished, the wrapper unset the variable
+
+    def own_stage(self, unit: str, *, started: bool, pre: str = "", confirmed: str = "", t0_us: int = 0) -> None:
+        """Keep this run's record of the post-stage units it started (``own_stages_path``): add ``unit`` with its pre-start InvocationID before the start, add the
+        ``confirmed`` InvocationID once the driver has seen its own start running, drop it once the driver has seen it finish or stopped it. The unit's exit net
+        (``--stop-own-stages``) stops only what is left AND still runs under the confirmed id. Never raises: a record that cannot be written is an event, and the stage still runs."""
+        if self.dry:
+            return
+        path = own_stages_path(self.cfg, own_stages_key())
+        try:
+            recs = read_own_stages(path)
+            if started:
+                recs[unit] = {"pre": pre, "id": confirmed, "t0_us": str(t0_us)}
+            else:
+                recs.pop(unit, None)
+            if recs:
+                self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"stages": recs}))
+                os.replace(tmp, path)
+            elif path.exists():
+                path.unlink()
+        except OSError as exc:
+            self.event(f"could not record the post-stage unit {unit} ({type(exc).__name__}); the exit net will not know about it (it is then never stopped by the net)")
+
+    RECOVER_CAP_S = 900.0     #: the recovery's own cap (what the removed zoe-data scheduler gave it)
+    RECOVER_FLOOR_S = 120.0   #: ...and the least it is ever given, even at or past the flow end: it is idempotent and normally takes seconds
+
+    def recover_timeout_s(self) -> float:
+        """The recovery runs even when the stage's timeout ate the flow, but its kill time is bounded by the flow end (never past it by more than the floor), so the unit - and with it
+        every lander / deploy pause that follows the unit - ends at ``flow_end`` and not 15 minutes after. A recovery cut off by this bound is safe: it keeps the deploy marker on disk
+        (see router_selftrain.py), so the next ``--recover`` or the next night's finish stage completes it, and the failure is loud (see ``recover_router``)."""
+        left = (self.cfg.flow_end - self.minutes_now()) * 60.0
+        return max(self.RECOVER_FLOOR_S, min(self.RECOVER_CAP_S, left))
+
+    def recover_router(self, job: "JobSpec", rec: "dict[str, Any]") -> None:
+        """``router_selftrain.py --recover`` after a router_finish that did not end cleanly (timeout, kill, raise, failure). The stage can be cut off AFTER the served model was swapped
+        but BEFORE the new one passed its live checks, which leaves the sidecar on an UNVERIFIED model; --recover is the idempotent cleanup (brain up, restore the last-known-good GGUF if
+        the on-disk deploy marker says a swap was in flight; safe when nothing is broken). A recovery that itself fails is LOUD: an event, a report note and an operator alarm file."""
+        cfg = self.cfg
+        why = f"router_finish ended {rec.get('status')}: running --recover (the served router model may be unverified)"
+        self.event(why)
+        try:
+            res = self.host.run([cfg.py, str(cfg.selftrain_script), "--recover"], timeout=self.recover_timeout_s(), mutating=True)
+            ok = res.rc == 0
+            detail = f"rc {res.rc}"
+        except Exception as exc:  # noqa: BLE001 - nothing here may stop the next stage
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            self.event("router_finish: --recover ok")
+            rec.setdefault("notes", []).append("router --recover ran after the stage ended " + str(rec.get("status")))
+            return
+        msg = (f"ROUTER RECOVERY FAILED ({detail}) after router_finish ended {rec.get('status')}: OPERATOR ACTION REQUIRED - the router sidecar may be serving an UNVERIFIED model; "
+               f"run: python3 {cfg.selftrain_script} --recover")
+        self.event(msg)
+        self.rec["notes"].append(msg)
+        rec.setdefault("notes", []).append(msg)
+        if not self.dry:
+            try:
+                cfg.report_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.report_dir / "ALARM-router-recovery").write_text(msg + "\n")
+            except OSError as exc:
+                self.log(f"could not write the router recovery alarm: {exc}")
 
     # ── the trial ──
     def start_shim(self) -> None:
@@ -2498,19 +3603,6 @@ class NightWindow(bk.Window):
         return m if m <= 600 else m - 1440        # a late-evening clock reads as 'before' the early-morning end_by
 
     # ── wake ──
-    def compact_before_brain(self) -> None:
-        """Before the 4B starts again: the 12B that just died may have left RAM fragmented, and a brain that fails on NvMap error 12 is the worst morning. Never raises."""
-        try:
-            self.log_frag("before restarting the brain")
-            if self.sudo_ok():
-                self.wait_pid_gone(NIGHT_UNITS["llm"])
-                self.compact_memory("before restarting the brain")
-            elif not self.contiguous_ok():
-                self.event(f"RESTORE ALARM: RAM is fragmented and passwordless sudo is not available: {BRAIN} is likely to fail with cudaMalloc out of memory / NvMap error 12. "
-                           f"Run: {bk.operator_compact_command(self.cfg.drop_caches)} and then: systemctl --user start {BRAIN}")
-        except Exception as exc:  # noqa: BLE001 - restore never raises
-            self.event(f"RESTORE ALARM: compaction before the brain start errored ({type(exc).__name__}: {exc})")
-
     def cold_start_guard(self) -> None:
         """Before the 4B starts: the page-cache drop loop that keeps a cold start off NvMap error 12 (``scripts/maintenance/brain_cold_start.sh``). When the installed unit already
         wires it as ``ExecStartPre`` (the tracked drop-in ``llama-server.service.d/50-cold-start.conf``) systemd runs it on this very start, so this does nothing (no double work); on a
@@ -2539,19 +3631,27 @@ class NightWindow(bk.Window):
                 self.event(f"RESTORE: {unit} out of time ({spec.budget_s:.0f}s budget) after {attempt - 1} try(s): the units behind it must still be woken")
                 break
             info["attempts"] = attempt
+
+            def step(what: str, fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
+                """One command of this try, through the one wrapper: a RAISED command is a failed command (recorded in ``info["errors"]``), never an exit from the retry loop."""
+                r = self.attempt(f"{unit} {what} (try {attempt})", fn, *args, **kwargs)
+                if not r.ok:
+                    info.setdefault("errors", []).append(f"try {attempt} {what}: {r.error}")
+                return r.value if r.ok else None
+
             if attempt >= 2:
                 self.event(f"RESTORE: {unit} not healthy after {spec.wait_s:.0f}s - retrying with a restart (try {attempt}/{spec.attempts})")
                 if pause:
-                    self.host.sleep(pause)
-                self.host.run(["systemctl", "--user", "reset-failed", unit], timeout=30)     # a start-limit-hit would refuse the next start outright
+                    step("backoff", self.host.sleep, pause)
+                step("reset-failed", self.host.run, ["systemctl", "--user", "reset-failed", unit], timeout=30)     # a start-limit-hit would refuse the next start outright
             if unit == BRAIN:
                 if attempt >= 2:
-                    self.compact_before_brain()
-                self.cold_start_guard()
+                    step("compaction", self.compact_before_brain)
+                step("cold-start guard", self.cold_start_guard)
             elif spec.compact:
-                self.compact_memory(f"before {unit} try {attempt}")
-            self.host.run(["systemctl", "--user", verb, unit], timeout=spec.wait_s + 60)
-            if self.poll_health(spec.url, spec.ok, spec.wait_s, unit=unit, guard=False):
+                step("compaction", self.compact_memory, f"before {unit} try {attempt}")
+            step(verb, self.host.run, ["systemctl", "--user", verb, unit], timeout=spec.wait_s + 60)
+            if step("health poll", self.poll_health, spec.url, spec.ok, spec.wait_s, unit=unit, guard=False):
                 info["ok"] = True
                 info["down_s"] = round(self.host.mono() - self.t_down[unit], 0) if unit in self.t_down else None
                 self.up_s[unit] = self.host.now()
@@ -2569,6 +3669,14 @@ class NightWindow(bk.Window):
         data = _json(raw)
         pid = data.get("pid")
         self.marker_owner_alive = bool(isinstance(pid, int) and pid != os.getpid() and self.host.exists(f"/proc/{pid}") and "night_window" in self.host.read(f"/proc/{pid}/cmdline"))
+        # PROVEN = the very process that wrote the marker (pid AND start time match): a pid reused by ANOTHER night_window run passes the check above but not this one. A marker
+        # without a start time (written by an older build) is never proven. Used only where "alive" must not be guessed (a refused retry reporting success).
+        # The two predicates differ ON PURPOSE; do not unify them. ``marker_owner_alive`` (pid + command line) guards "do not restore under a running window": being wrong in
+        # the alive direction only DELAYS a restore. ``marker_owner_proven`` lets a refused retry report SUCCESS, so it must not be guessable: the same boot, the same process
+        # (pid + start time; start time counts from boot, hence the boot id) and a marker still in state "open" (the owner has not given up its restore).
+        want, boot = data.get("starttime"), str(data.get("boot_id") or "")
+        self.marker_owner_proven = bool(self.marker_owner_alive and data.get("state") == "open" and isinstance(want, int) and boot
+                                        and self.host.read(BOOT_ID_PATH).strip() == boot and proc_starttime(self.host.read(f"/proc/{pid}/stat")) == want)
         self.stopped = [u for u in RESTORE_ORDER if u in (data.get("stopped") or [])]
         self.opened = True
         return True
@@ -2607,45 +3715,203 @@ class NightWindow(bk.Window):
         except OSError as exc:
             self.log(f"could not write the ALARM file: {exc}")
 
-    def restore(self) -> bool:
-        """Put everything back. Idempotent; wakes ONLY what this window stopped, and only the units that were active before; never raises. Order: brain, Kokoro, router, zoe-data."""
+    # ── the restore: EVERY external call goes through ``attempt`` (one wrapper that never raises); no try/except below decides which unit runs next ──
+    # tests/unit/test_night_window.py::test_the_restore_path_makes_every_external_call_through_the_one_wrapper scans this block.
+    def attempt(self, what: str, fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Res:
+        """Call ``fn`` and return a ``Res``; an exception is recorded (event + ``attempt_errors``) and becomes ``Res(ok=False)``. THE wrapper: nothing else in the restore path catches."""
+        try:
+            return Res(True, fn(*args, **kwargs))
+        except Exception as exc:  # noqa: BLE001
+            err = f"{what} raised {type(exc).__name__}: {exc}"
+            self.attempt_errors.append(err)
+            self.event(f"RESTORE: {err}; going on")
+            return Res(False, None, err)
+
+    def unit_healthy(self, unit: str, wait_s: float = 20.0) -> bool:
+        """THE health question, for every unit: True only on a real, answering /health. A probe that raises, or cannot be read, is False - and False always leads to the unit's full
+        ``bring_back`` (the brain: ``restore_brain``) with its retries."""
+        r = self.attempt(f"the {unit} health probe", self.poll_health, HEALTH[unit].url, HEALTH[unit].ok, wait_s, guard=False)
+        return bool(r.ok and r.value)
+
+    def stop_speech(self) -> bool:
+        """The restore's EXPLICIT speech stop (before the compaction and the brain's start): checked, one retry; a raised command is a failed try. True = stopped."""
+        for n in (1, 2):
+            r = self.attempt(f"stopping {KOKORO} (try {n}/2)", self.host.run, ["systemctl", "--user", "stop", KOKORO], timeout=90)
+            if r.ok and r.value.rc == 0:
+                self.event(f"RESTORE: {KOKORO} stopped before the brain ({n} try{'' if n == 1 else 's'})")
+                return True
+            if r.ok:
+                self.event(f"RESTORE: stopping {KOKORO} failed (try {n}/2)")
+        return False
+
+    def compact_before_brain(self) -> None:
+        """Before the 4B starts again: the 12B that just died may have left RAM fragmented, and a brain that fails on NvMap error 12 is the worst morning. Every step is an ``attempt``."""
+        self.attempt("the fragmentation log", self.log_frag, "before restarting the brain")
+        if self.attempt("the sudo check", self.sudo_ok).value is True:
+            self.attempt("the wait for the 12B to exit", self.wait_pid_gone, NIGHT_UNITS["llm"])
+            self.attempt("the compaction", self.compact_memory, "before restarting the brain")
+        else:
+            r = self.attempt("the contiguity check", self.contiguous_ok)
+            if not (r.ok and r.value):
+                self.event(f"RESTORE ALARM: RAM is fragmented and passwordless sudo is not available: {BRAIN} is likely to fail with cudaMalloc out of memory / NvMap error 12. "
+                           f"Run: {bk.operator_compact_command(self.cfg.drop_caches)} and then: systemctl --user start {BRAIN}")
+
+    def restore_brain(self, failed: "list[str]") -> "dict[str, Any]":
+        """Stop speech (checked), compact, then start the brain with its retries until /health answers. Used for the brain's own step AND whenever the brain is not healthy before
+        speech starts. A speech stop that FAILED is recorded and the brain is still tried (better than nothing); it is named in the report if the brain then fails."""
+        if BRAIN not in self.stopped and self.unit_healthy(BRAIN):
+            info = {"ok": True, "attempts": 0, "what": HEALTH[BRAIN].what, "note": "answered the re-probe: not restarted"}        # a brain that answers is NEVER restarted
+            self.book_woken(BRAIN, info, failed)
+            return info
+        if KOKORO in self.stopped and not self.stop_speech():
+            self.speech_stop_failed = True
+            self.attempt("the speech-stop report entry", self.record_restore, "speech_stop", {"ok": False, "attempts": 2, "what": f"stopping {KOKORO} before the brain's compaction FAILED twice: it may still be running"})
+            self.event(f"RESTORE: {KOKORO} could NOT be stopped - the brain is tried anyway")
+        self.attempt("compaction before the brain", self.compact_before_brain)
+        info = self.bring_back(BRAIN)
+        self.book_woken(BRAIN, info, failed)
+        return info
+
+    def mark_marker(self) -> None:
+        """The marker is BOOKKEEPING: a write that fails is noted (report + status) and never decides whether a service starts or flips a healthy unit to failed."""
+        r = self.attempt("the marker write", self.write_marker)
+        if not r.ok:
+            self.marker_note = f"the marker could not be updated ({r.error})"
+            self.rec["notes"].append(self.marker_note)
+
+    def event_note(self) -> str:
+        """``"; N event(s) could not be written (stderr has them)"`` when the restore lost any, else empty."""
+        n = getattr(self, "event_failures", 0)
+        return f"; {n} event(s) could not be written (stderr has them)" if n else ""
+
+    def book_woken(self, unit: str, info: "dict[str, Any]", failed: "list[str]") -> None:
+        """Record one unit's restore result. The VERDICT (the in-memory ``failed`` / ``stopped`` lists, from ``info["ok"]``) is settled FIRST; the report entry and the marker rewrite
+        come after it and can never change it."""
+        if info["ok"]:
+            if unit in self.stopped:
+                self.stopped.remove(unit)
+            if unit in failed:
+                failed.remove(unit)
+        elif unit not in failed:
+            failed.append(unit)
+        self.attempt(f"the {unit} report entry", self.record_restore, unit, info)
+        if info["ok"]:
+            self.mark_marker()
+
+    def start_speech(self, failed: "list[str]") -> bool:
+        """THE ONLY place speech is started (and the only caller of ``bring_back(KOKORO)``): it asks the brain's ACTUAL health itself, every time. A brain that is not healthy gets the brain's
+        FULL path (``restore_brain``: it re-probes first and never restarts a brain that answers, then compaction + retries) - one transient failed probe cannot skip speech, and a brain that really
+        is down is never beside speech. If the brain's full path already ran and failed in this restore there is no second round of retries, only ONE late probe (a single short health request, no polling): a brain that answers it is corrected to healthy and gets speech. Refusals are recorded as skips."""
+        if BRAIN in failed:
+            # the brain's full path already ran and failed in this restore: ONE late probe: a single ~3 s health request (no polling, no new retries), so a brain that stays down delays the later units by seconds, not by a 20 s poll. A brain that came back after its last retry still gets speech, and its verdict is corrected.
+            late = self.attempt(f"the {BRAIN} late probe", self.probe_once, BRAIN)
+            brain_ok = bool(late.ok and late.value)
+            if brain_ok:
+                self.event(f"RESTORE: {BRAIN} answered one late health request after its retries failed: its verdict is corrected to healthy")
+                self.book_woken(BRAIN, {"ok": True, "attempts": 0, "what": HEALTH[BRAIN].what, "note": "answered the late probe after its retries failed"}, failed)
+        else:
+            brain_ok = self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"])
+        if not brain_ok:
+            self.event(f"RESTORE: {KOKORO} NOT started - {BRAIN} is not healthy (speech is only started once the brain answers)")
+            if KOKORO not in failed:
+                failed.append(KOKORO)
+            self.attempt("the speech skip report entry", self.record_restore, KOKORO, {"ok": False, "attempts": 0, "what": HEALTH[KOKORO].what, "skipped": "the brain is not healthy"
+                                                                                      + ("; its stop FAILED, it may still be running" if self.speech_stop_failed else "")})
+            return False
+        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)
+        return True
+
+    def restore_unit(self, unit: str, failed: "list[str]") -> None:
+        """One unit's restore step. Brain: not in the marker -> probe; ANY not-healthy answer (including a probe that raised) -> ``restore_brain`` with its full retries."""
+        if unit == BRAIN:
+            if BRAIN not in self.stopped and self.unit_healthy(BRAIN):
+                return                                 # marker drift: the brain is not listed but IS healthy
+            if BRAIN not in self.stopped:
+                self.event(f"RESTORE: {BRAIN} is not in the marker but does not answer: restoring it before speech")
+            self.restore_brain(failed)
+            return
+        if unit == KOKORO:
+            self.start_speech(failed)
+            return
+        self.book_woken(unit, self.bring_back(unit), failed)
+
+    def settle_after_error(self, unit: str, failed: "list[str]", err: str) -> None:
+        """A step that raised past every ``attempt`` (a bug, not a command). ``unit_healthy`` False only ENTERS the unit's full path (brain: ``restore_brain``; speech: ``start_speech``, which
+        holds the brain gate; the rest: ``bring_back``), which books its own verdict; a probe that says healthy books the unit as it stands."""
+        if self.unit_healthy(unit):
+            self.book_woken(unit, {"ok": True, "attempts": 0, "what": HEALTH[unit].what, "error": err}, failed)
+            return
+        if unit == BRAIN:
+            r = self.attempt("the brain's full restore", self.restore_brain, failed)
+        elif unit == KOKORO:
+            r = self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here
+        else:
+            r = self.attempt(f"the {unit} full bring-back", self.bring_back, unit)
+            if r.ok:
+                self.book_woken(unit, r.value, failed)
+        if not r.ok:
+            self.book_woken(unit, {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "error": r.error}, failed)
+
+    def handle_unit(self, unit: str, failed: "list[str]") -> None:
+        """EVERYTHING one unit needs, as ONE call the loop makes through ``attempt``: its step, then the error settlement if the step raised. Nothing inside can break the loop over units."""
+        r = self.attempt(f"the {unit} step", self.restore_unit, unit, failed)
+        if not r.ok:
+            self.settle_after_error(unit, failed, r.error)
+
+    def restore_all(self) -> bool:
         cfg = self.cfg
         self.floor_armed = False
-        try:
-            self.event("RESTORE: stopping the 12B / 4B@32k clone / shim, then waking: " + (" > ".join(u for u in RESTORE_ORDER if u in self.stopped) or "(nothing was stopped)"))
-            for key in ("llm", "clone4", "shim"):
-                self.stop_transient(key)
-            failed: "list[str]" = []
-            for unit in RESTORE_ORDER:
-                if unit not in self.stopped:
-                    continue
-                if unit == BRAIN:
-                    self.compact_before_brain()
-                info = self.bring_back(unit)
-                self.rec["restore"][unit] = info
-                if info["ok"]:
-                    self.stopped.remove(unit)
-                    self.write_marker()
-                else:
-                    failed.append(unit)
-            if failed:
-                self.restore_status = "NOT HEALTHY: " + ", ".join(failed)
-                self.alarm(failed)
-                self.restore_ok = False
-                return False
-            if not self.dry:
-                for stale in (cfg.marker, cfg.report_dir / "ALARM"):
-                    if stale.exists():
-                        stale.unlink()
-            self.restore_status = "everything back and healthy"
-            self.restore_ok = True
-            self.event("RESTORE: " + self.restore_status)
-            return True
-        except Exception as exc:  # noqa: BLE001 - restore never raises
-            self.event(f"RESTORE FAILED with {type(exc).__name__}: {exc}")
+        failed: "list[str]" = []
+        self.speech_stop_failed = False
+        self.marker_note = None
+        self.event_failures = 0
+        self.event("RESTORE: stopping the 12B / 4B@32k clone / shim, then waking: " + (" > ".join(u for u in RESTORE_ORDER if u in self.stopped) or "(nothing was stopped)"))
+        for key in ("llm", "clone4", "shim"):
+            self.attempt(f"stopping the {key} transient", self.stop_transient, key)
+        for unit in RESTORE_ORDER:
+            if unit not in self.stopped and not (unit == BRAIN and KOKORO in self.stopped):
+                continue                  # (the brain is also checked when only speech is left to wake)
+            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)
+        for unit in RESTORE_ORDER:                    # a unit still listed as stopped without a verdict (its handling blew up before booking one) is NOT healthy
+            if unit in self.stopped and unit not in failed:
+                self.event(f"RESTORE: {unit} ended without a verdict: counted as NOT healthy")
+                failed.append(unit)
+        if failed:
+            self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
+            if not self.dry:                              # BEFORE the alarm: while the alarm writes its files this owner is still alive, and its marker must not read "open"
+                self.attempt("marking the marker restore_failed", self.mark_restore_failed)
+            self.attempt("the restore alarm", self.alarm, failed)
             self.restore_ok = False
-            self.alarm(list(self.stopped) or [BRAIN])
             return False
+        if not self.dry:
+            for stale in (cfg.marker, cfg.report_dir / "ALARM"):
+                self.attempt(f"removing {stale.name}", self.remove_file, stale)
+        self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
+        self.restore_ok = True
+        self.event("RESTORE: " + self.restore_status)
+        return True
+
+    def record_restore(self, unit: str, info: "dict[str, Any]") -> None:
+        self.rec["restore"][unit] = info
+
+    def remove_file(self, path: Path) -> None:
+        if path.exists():
+            path.unlink()
+
+    def restore(self) -> bool:
+        """Put everything back. Idempotent; wakes ONLY what this window stopped, and only the units that were active before; never raises. Order: brain, Kokoro, router, zoe-data.
+        Speech is stopped explicitly, RAM compacted, the brain started with retries until its /health answers, and ONLY THEN speech, the router, zoe-data. Speech is never started on a brain
+        whose ACTUAL health was not confirmed in this restore (whatever the marker lists). EVERY external call goes through ``attempt``; ``restore_status`` is always set."""
+        r = self.attempt("the restore", self.restore_all)
+        if r.ok:
+            return bool(r.value)
+        self.restore_ok = False                              # the safety net: only a bug in the restore's own code gets here
+        left = list(self.stopped) or [BRAIN]
+        self.restore_status = "NOT HEALTHY: " + ", ".join(left)
+        if not self.dry:                                  # before the alarm, as in ``restore_all``
+            self.attempt("marking the marker restore_failed", self.mark_restore_failed)
+        self.attempt("the restore alarm", self.alarm, left)
+        return False
 
     # ── the night reports, and a slow night ──
     def night_reports(self) -> "list[dict[str, Any]]":
@@ -2714,10 +3980,34 @@ class NightWindow(bk.Window):
             nxt += dt.timedelta(days=1)
         return nxt.timestamp() <= self.up_s.get(ZOE_DATA, self.host.now())
 
+    def retry_slot_ahead(self) -> "Optional[int]":
+        """The next retry slot of the timer still ahead TONIGHT (minutes after midnight), or None. Same night only: an evening run's report is dated the day before the slots."""
+        if self.mode != "night":
+            return None
+        now = self.minutes_now()
+        return next((m for m in RETRY_SLOTS_MIN if 0 <= now < m), None)
+
     def after_restore(self) -> None:
         """With the box awake again: the weekly index-compaction trigger (it asks zoe-data) and the 4B fallback for every job that did not finish on the 12B."""
         cfg = self.cfg
-        if self.mode != "night" or self.dry or not self.restore_ok:
+        if self.mode != "night" or self.dry:
+            return
+        if self.refuse_start:
+            self.event("start refused (the deploy's start lock): no fallback and no stage runs; the next retry slot tries again")
+            return
+        if not self.restore_ok:
+            if self.restore_ok is None and not self.opened and not self.stopped:
+                # The sleep was REFUSED before anything was stopped (household activity through the retry slots, the lock held, ...) and no 4B fallback was cleared: nothing is down, but the
+                # restore-gated stages must not run on a box that is not known quiet. The stages that do not depend on the sleep still run - their timers are gone, so this is their only run tonight.
+                nxt = self.retry_slot_ahead()
+                ahead = [nxt] if nxt is not None else []
+                if ahead and str(self.outcome).startswith("refused"):          # a plain refusal: the report reads `refused`, so the next slot WILL run (retry_decision)
+                    self.event(f"the sleep was refused before any stop: the sleep-independent stages ({', '.join(INDEPENDENT_AFTER_STAGES)}) wait for the "
+                               f"{ahead[0] // 60:02d}:{ahead[0] % 60:02d} retry slot, which runs them if it is refused too or after its restore")
+                    self.rec["notes"].append("sleep-independent stages deferred to the next retry slot")
+                    return
+                self.event("the sleep was refused before any stop: running the sleep-independent stages " + ", ".join(INDEPENDENT_AFTER_STAGES))
+                self.run_after_jobs(only=INDEPENDENT_AFTER_STAGES)
             return
         brain_ok = self.poll_health(HEALTH[BRAIN].url, HEALTH[BRAIN].ok, 5.0, guard=False)
         planned = build_jobs(cfg)
@@ -2742,6 +4032,7 @@ class NightWindow(bk.Window):
         if dreamt and not ran_full_dreaming:
             comp = JobSpec("index_compaction", [cfg.py, str(REPO / "scripts" / "maintenance" / "zoe-nightly-dreaming.py"), "--only-compaction"], cfg.job_timeout_s["compaction"])
             self.exec_job(comp, "4B", cfg.live_health_port, "", 1)
+        self.run_after_jobs()                       # LAST: the router's replay gate + ratchet + deploy, with the brain and the live sidecar back, before the voice-gate blackout
 
     def fallback_clearance(self) -> str:
         """A refused window may still run the night's jobs on the live 4B, but ONLY with the same guarantees as a real window: the brain-window lock is ours (a landing, the
@@ -2759,6 +4050,8 @@ class NightWindow(bk.Window):
             return self.run_dry()
         rc = EXIT_OK
         try:
+            if self.refuse_start:                # the deploy's start lock was never free: nothing is read, asked or started; the report below reads `refused`
+                raise Refused(self.refuse_start)
             self.note_presleep()                 # BEFORE the preflight: a REFUSED window's report carries a failed backup too
             self.preflight()
             if self.cfg.trial:
@@ -2783,9 +4076,11 @@ class NightWindow(bk.Window):
                 if self.cfg.trial:
                     self.run_trial(pick)
                 else:
-                    self.load_12b_with_retry(pick)
+                    self.load_night_model(pick)
                     self.guard()
                     self.run_jobs()
+                    if not self.cfg.exploratory:
+                        self.run_post_jobs()
             self.outcome = "ok"
         except Refused as exc:
             self.event(f"REFUSED: {exc}")
@@ -2801,6 +4096,13 @@ class NightWindow(bk.Window):
             restored = True
             if self.opened or self.stopped:
                 restored = self.restore()
+            elif self.refuse_start:
+                pass                                                # start-locked: no fallback, no stage - a deploy is restarting zoe-data
+            elif self.retry_slot_ahead() is not None and str(self.outcome).startswith("refused"):
+                # A sleep refused before any stop, with a retry slot still ahead: do NOT clear the 4B fallbacks now. They, and the after-restore stages behind them, would keep
+                # this unit active across the slot, and systemd leaves a running unit alone - the refused sleep would use up its own retry (review on #2778). The slot runs the
+                # night instead; the last slot, with none ahead, takes this path's `else` and runs the fallbacks then.
+                pass
             elif self.cfg.fallback_4b and self.mode == "night" and self.fallback_allowed:
                 why = self.fallback_clearance()
                 if why:
@@ -2822,6 +4124,8 @@ class NightWindow(bk.Window):
                     self.rec["notes"].append(f"{j['name']}: SILENT NO-OP on the 12B, covered by the 4B fallback")
             failing = [j["name"] for j in self.jobs if j["status"] not in (*OK_JOB_STATUSES, "skipped") and not (j["backend"] == "12B" and self.fallback_covered(j))
                        and not (j.get("best_effort") and j["status"] in ("no time", "timeout"))
+                       and not j["backend"] == "after"        # an AWAKE stage (router finish, the replay, Serena, off-box, verify) that fails, times out or raises is `degraded` in the headline and the report, never a red unit: only a failed restore or a failed 12B stage reddens the night
+                       and not (j["backend"] == "post" and j["status"] == "degraded")        # the router stage's exit 3 = "nothing to train / no CUDA / a candidate still pending": visible in the report, never a red night
                        and not (j["backend"] == "pre" and j["status"] == "degraded" and not self.cfg.rehearse and any(n.startswith("NIGHT_JOB omi_repass DEGRADED") for n in j["notes"]))]          # a re-pass that ran with a voter MISSING keeps the night green but reads `degraded` in the headline (a missing RUNTIME, exit 3 without that line, still fails); a rehearsal must be whole
             if rc == EXIT_OK and failing:
                 rc = EXIT_JOBS_FAILED
@@ -2869,6 +4173,21 @@ class NightWindow(bk.Window):
             for n in j["notes"]:
                 if "ALERT" in n:
                     L += [f"**ALERT ({j['name']}):** {n[:280]}", ""]
+        pr = r.get("profile") or {}
+        if pr:                                 # only a non-default profile writes this: a 12b night's report is unchanged
+            L += ["## Night model profile", "", f"- asked: {pr.get('asked')}; chosen: {pr.get('chosen')}; **ran: {pr.get('ran') or 'none loaded'}**" + (f"; **FELL BACK to 12b:** {pr['fallback']}" if pr.get("fallback") else "")]
+            if pr.get("model_down"):
+                L.append(f"- **night model down mid-night:** {pr['model_down']}")
+            if pr.get("mid_night"):
+                L.append(f"- **mid-night switch to 12b** for: {', '.join(pr['mid_night'])}")
+            if pr.get("jobs"):
+                L.append("- each job ran on: " + "; ".join(f"{j['job']} = {j['model']} (thinking {j['thinking']}, {j['status']})" for j in pr["jobs"]))
+            px = r.get("proxy") or {}
+            if px:
+                L += [f"- night proxy ({px.get('profile')}): calls {px.get('calls')}, ok {px.get('calls_ok')}, failed {px.get('calls_failed')}, retries {px.get('retries')} "
+                      f"(leaked {px.get('leaked')}, empty after thinking {px.get('empty_after_thinking')}, length cut {px.get('length_cut')}), upstream errors {px.get('upstream_errors')}, "
+                      f"timeout scale x{px.get('timeout_scale')}; counts only: `{px.get('stats_file')}`"]
+            L.append("")
         a = r.get("arith") or {}
         if a.get("chosen"):
             L += ["## Levers (chosen by arithmetic on the MEASURED MemAvailable after the stops)", "",
@@ -2887,9 +4206,12 @@ class NightWindow(bk.Window):
                 L.append(f"- box at {phase}: {describe_state(c)}" + ("; **WARNINGS: " + "; ".join(c.get("warnings") or []) + "**" if c.get("warnings") else ""))
             L.append("")
         if self.jobs:
-            L += ["## Jobs", "", "| job | on | status | wall | prompt tok | generated tok | MemAvailable low | note |", "|---|---|---|---|---|---|---|---|"]
+            c = outcome_counts(self.jobs)
+            L += ["## Jobs", "", "Outcome counts: " + ", ".join(f"{k} {v}" for k, v in c.items()) + " (ran = did work; idle = nothing to do; off = its flag is off; skipped = not started; failed = anything else)", "",
+                  "| job | on | outcome | status | wall | prompt tok | generated tok | MemAvailable low | note |", "|---|---|---|---|---|---|---|---|---|"]
             for j in self.jobs:
-                L.append(f"| {j['name']} | {j['backend']} | {j['status']} | {j['wall_s']} s | {j['tokens_prompt']} | {j['tokens_predicted']} | {j['mem_low_mib']} MiB | {'; '.join(j['notes'])[:160]} |")
+                out, why = job_outcome(j)
+                L.append(f"| {j['name']} | {j['backend']} | {out}{(': ' + why) if why and out != 'failed' else ''} | {j['status']} | {j['wall_s']} s | {j['tokens_prompt']} | {j['tokens_predicted']} | {j['mem_low_mib']} MiB | {'; '.join(j['notes'])[:160]} |")
             L.append("")
         if r.get("trial"):
             L += self.trial_report_lines(r)
@@ -2962,7 +4284,8 @@ class NightWindow(bk.Window):
                 base = Path(str(base) + "-" + self.started_iso[11:16].replace(":", ""))
             md, js = Path(str(base) + ".md"), Path(str(base) + ".json")
             md.write_text("\n".join(self.report_lines(rc)) + "\n")
-            js.write_text(json.dumps({**self.rec, "trial_mode": self.cfg.trial_mode, "outcome": self.outcome, "exit": rc, "jobs": self.jobs, "elapsed_min": round(self.elapsed_min(), 1), "cap_min": self.cap_min,
+            jobs_out = [{**j, "outcome": job_outcome(j)[0], "outcome_why": job_outcome(j)[1]} for j in self.jobs]       # the report's words; ``status`` is untouched
+            js.write_text(json.dumps({**self.rec, "trial_mode": self.cfg.trial_mode, "outcome": self.outcome, "exit": rc, "jobs": jobs_out, "outcome_counts": outcome_counts(self.jobs), "elapsed_min": round(self.elapsed_min(), 1), "cap_min": self.cap_min,
                                       "stack_stopped": self.stack_stopped, "fallback_4b_ran": any(j.get("backend") == "4B" for j in self.jobs),
                                       "restore_status": getattr(self, "restore_status", ""), "started": self.started_iso}, indent=1, default=str))
             for p in (md, js):
@@ -3031,6 +4354,11 @@ class NightWindow(bk.Window):
                 self.log("the 12B command, generated from the parked unit (never edited): " + shlex.join(spec["argv"]))
                 self.log("  differs from the parked ExecStart in: " + "; ".join(spec["diff"]))
                 self.log("  transient unit properties: " + ", ".join(f"{k}={v}" for k, v in spec["props"].items()))
+                prof = self.profile
+                if prof.model_file:
+                    pspec = llm_spec(self.parked_text, dataclasses.replace(cfg, ngl=prof.ngl) if prof.ngl is not None else cfg, Levers(prof.name, prof.ctx, prof.kv), prof)
+                    self.log(f"night profile {prof.name} (tried first; the 12B command above is its same-night fallback), proxy {prof.proxy or 'none'}, model-call timeouts "
+                             f"x{prof.timeout_scale()} on top of the speed scale: " + shlex.join(pspec["argv"]))
             except Refused as exc:
                 self.log(f"could not generate the 12B command: {exc}")
         else:
@@ -3060,6 +4388,17 @@ class NightWindow(bk.Window):
                          + f" [timeout {job.timeout_s:.0f}s, leaves {job.keep_s / 60:.0f} min for the 12B stage]")
             for job in build_jobs(cfg, default_pick["levers"].ctx if default_pick else 16384):
                 self.log(f"  job {job.name}: " + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})") + f" [timeout {job.timeout_s:.0f}s; 4B fallback {'yes' if job.fallback_4b and cfg.fallback_4b else 'no'}]")
+            for job in build_post_jobs(cfg):
+                self.log(f"  post-job {job.name} (INSIDE the sleep after the last 12B job; 12B unloaded + memory compacted; BEFORE the restore; built ONLY with --router-selftrain=on): "
+                         + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})") + f" [timeout {job.timeout_s:.0f}s; skipped under {job.min_s / 60:.0f} min left]")
+            for job in build_after_jobs(cfg):
+                st = flow_stage(job.name)
+                self.log(f"  after-restore stage {st.order} {job.name} (needs {'+'.join(st.needs)}; plan {job.plan_s / 60:.0f} min, cap {job.timeout_s / 60:.0f}; drop priority {job.priority}): "
+                         + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})"))
+            if "router_train" in cfg.post_jobs or "router_finish" in cfg.after_stages:
+                self.log(f"  router_train / router_finish: --router-selftrain={'on' if cfg.router_selftrain else 'off'} (the unit passes ZOE_ROUTER_SELFTRAIN from its EnvironmentFile; "
+                         "without the argument it is off): built only when on; when off neither exists - no record, no event, nothing in the report")
+            self.log(f"  the post stages end by {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}")
             self.log("  every job gets GEMMA_SERVER_URL=http://127.0.0.1:%d/v1, ZOE_DIGEST_LLM_TIMEOUT_SCALE=<from the measured decode speed>, MALLOC_ARENA_MAX=2 (nothing else is added; the environment is never printed)" % cfg.port)
         self.log("DRY-RUN: nothing was changed." + (f" A real run started now would be REFUSED ({len(self.dry_refusals)} reason(s) above)." if self.dry_refusals else ""))
 
@@ -3084,20 +4423,31 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sweep-stages", default="all", help="stages of the grid to run: all | 0-4 | 5,6,7 (0 control, 1 offload, 2 q4km, 3 quant, 4 ngl, 5 kv, 6 batch, 7 threads, 8 draft); later stages start from the best row an earlier run saved")
     ap.add_argument("--sweep-fresh", action="store_true", help="ignore the rows an earlier invocation saved in sweep-state.json")
     ap.add_argument("--summary", action="store_true", help="print ONE line about the newest real night (outcome, exit, minutes, jobs, restore) from its report and exit; read-only (the timer unit pipes it to the journal)")
+    ap.add_argument("--stop-own-stages", action="store_true", help="the unit's exit net: stop only the post-stage units THIS invocation (systemd INVOCATION_ID) started and did not see finish, then exit 0")
     ap.add_argument("--restore-only", action="store_true", help="put back whatever the marker file says a window stopped (idempotent)")
+    ap.add_argument("--refuse-start", default="", metavar="WHY",
+                    help="(the launcher passes this when the deploy's start lock was never free) start NOTHING: the night is recorded as refused with this reason - an ordinary "
+                         "refused report, so the timer's retry slots see it - and no stage, fallback or pre-sleep unit runs")
     ap.add_argument("--skip-if-done", action="store_true", help="exit 0 at once when a real night window already RAN today, whatever its outcome (the timer's retry slots only make up for a REFUSED night)")
     ap.add_argument("--anytime", action="store_true", help="allow a start outside 01:30-03:40 (manual runs)")
     ap.add_argument("--keep-zoe-data", action="store_true", help="do NOT stop zoe-data (needs ~2 GB of other headroom; refused if the window would cross 03:00 / the Sunday 04:00 loop)")
+    ap.add_argument("--night-profile", default=DEFAULT_NIGHT_PROFILE, help="the night model profile (" + ", ".join(NIGHT_PROFILES) + "): ZOE_NIGHT_MODEL_PROFILE as the unit expands it "
+                    "(--night-profile=${ZOE_NIGHT_MODEL_PROFILE}); empty = 12b; an unknown name refuses the night before anything is stopped; 26b-tuned falls back to 12b the same night "
+                    "when its file is missing, its breaker is tripped, it does not fit or it does not load")
     ap.add_argument("--model", choices=("auto", "qat", "q4km"), default="auto", help="auto = the QAT q4_0 file (smaller and trained for q4_0)")
     ap.add_argument("--ctx", type=int, choices=CTX_OPTIONS, default=None, help="pin --ctx-size (default: 8192, the measured winner; NIGHT_CTX)")
     ap.add_argument("--kv", choices=KV_OPTIONS, default=None, help="pin the KV cache type (default: q8_0, the measured winner: q4_0 OOMs at -ngl 38; NIGHT_KV)")
-    ap.add_argument("--cap-min", type=float, default=None, help="hard cap in minutes (default 65; never past --end-by)")
+    ap.add_argument("--cap-min", type=float, default=None, help="hard cap in minutes (default 95; never past --end-by)")
     ap.add_argument("--end-by", default=None, help="HH:MM local; the window must be over (zoe-data back) by then (default 03:55)")
     ap.add_argument("--catchup", action="store_true", help="with --presleep, any hour: the boot timer's catch-up for the removed Persistent=true backup / export timers - runs only if no backup succeeded in the last 26 h")
     ap.add_argument("--presleep", action="store_true", help="run the pre-sleep phase only (backup, then memory export, sequenced; idempotent per day) and exit 0; the unit's ExecStartPre=-")
     ap.add_argument("--repass-only", action="store_true", help="DAYTIME REAL re-pass: the night's stops / compaction / restore order and the real omi_repass pre-job (ZOE_OMI_NIGHT_REPASS=shadow|on, writes what that mode writes), cap ~25 min, NO 12B load and no 12B jobs (refuses 01:50-04:55 and while night_busy.sh voice/deploy/test is busy)")
     ap.add_argument("--rehearse-repass", action="store_true", help="DAYTIME REHEARSAL of the pendant re-pass: the real stops / compaction / restore order and the real omi_repass job on ONE recording, writing nothing (refuses 01:50-04:55 and while night_busy.sh voice is busy)")
     ap.add_argument("--pre-jobs", default=None, help="comma list of jobs that run after the stops and BEFORE the 12B loads (omi_repass; default none)")
+    ap.add_argument("--after-stages", default=None, help="comma list of POST stages run AFTER the restore, in flow order, until the flow's end (router_finish, voice_regression, serena_restart, offbox_backup, backup_verify; default none)")
+    ap.add_argument("--router-selftrain", default="off", help="ZOE_ROUTER_SELFTRAIN as the unit expands it from its EnvironmentFile (--router-selftrain=${ZOE_ROUTER_SELFTRAIN}); the flag registry's bool rule, "
+                    "anything unrecognised or empty = off; default off (hand runs and rehearsals pass --router-selftrain=on to rehearse the router stages)")
+    ap.add_argument("--post-jobs", default=None, help="comma list of jobs that run INSIDE the sleep after the last 12B job (12B unloaded, memory compacted) and BEFORE the restore (router_train; default none; a no-op while ZOE_ROUTER_SELFTRAIN is off)")
     ap.add_argument("--jobs", default=None, help="comma list, in order (default digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review)")
     ap.add_argument("--night-mind-cmd", default=None, help="the night-mind pass command line; {model_url} / {model_url_v1} are the 12B's base URL")
     ap.add_argument("--night-mind-mode", choices=("shadow", "enforce"), default=None, help="--mode handed to zoe-night-mind.py (default enforce: what the night has always run; shadow = calls and checks, nothing written)")
@@ -3173,6 +4523,18 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
         raise Refused(f"--end-by {cfg.end_by // 60:02d}:{cfg.end_by % 60:02d} is inside the voice gate ({cfg.blackouts[0][0] // 60:02d}:{cfg.blackouts[0][0] % 60:02d}-)")
     if args.jobs is not None:
         cfg.jobs = tuple(j.strip() for j in args.jobs.split(",") if j.strip())
+    cfg.router_selftrain = parse_router_selftrain(args.router_selftrain)      # an argv value, not an env read (the flag ratchet forbids a raw ZOE_* read in this file)
+    cfg.night_profile = str(args.night_profile or "").strip() or DEFAULT_NIGHT_PROFILE      # validated in preflight (a refusal with a report, not an argparse exit)
+    if args.post_jobs is not None:
+        cfg.post_jobs = tuple(j.strip() for j in args.post_jobs.split(",") if j.strip())
+    bad_post = [j for j in cfg.post_jobs if j not in ("router_train",)]
+    if bad_post:
+        raise Refused(f"unknown post-job(s) {', '.join(bad_post)} (router_train)")
+    if args.after_stages is not None:
+        cfg.after_stages = tuple(j.strip() for j in args.after_stages.split(",") if j.strip())
+    bad_after = [j for j in cfg.after_stages if j not in POST_STAGE_NAMES]
+    if bad_after:
+        raise Refused(f"unknown after-stage(s) {', '.join(bad_after)} ({', '.join(POST_STAGE_NAMES)})")
     if args.pre_jobs is not None:
         cfg.pre_jobs = tuple(j.strip() for j in args.pre_jobs.split(",") if j.strip())
     bad_pre = [j for j in cfg.pre_jobs if j not in ("omi_repass",)]
@@ -3229,9 +4591,15 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
         print(f"REFUSED: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     if args.summary:
-        print(latest_night_summary(cfg.report_dir))
+        print(summary_for_invocation(cfg, os.environ.get("INVOCATION_ID", "")))
         return EXIT_OK
+    if args.stop_own_stages:
+        lg = bk.Logger(None)
+        return stop_own_stages(cfg, os.environ.get("INVOCATION_ID", ""), (host_factory or (lambda l: NightHost(l)))(lg), lg)
     if args.presleep:
+        if args.refuse_start:
+            print(f"presleep: REFUSED, nothing started: {args.refuse_start}", file=sys.stderr)
+            return EXIT_START_LOCKED
         if cfg.night_only and not args.anytime and not args.catchup and not (60 <= (lambda n: n.hour * 60 + n.minute)(dt.datetime.now()) < cfg.end_by):
             print("presleep: outside the night hours; not started (pass --anytime to force)", file=sys.stderr)
             return EXIT_OK
@@ -3249,6 +4617,7 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
         go, why = retry_decision(cfg.report_dir, dt.datetime.now())
         if not go:
             print(f"[{dt.datetime.now():%H:%M:%S}] skip-if-done: {why}; a retry only makes up for a refused night", flush=True)
+            note_retry_skip(cfg, os.environ.get("INVOCATION_ID", ""), why)
             return EXIT_OK
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     mode = "restore" if args.restore_only else "trial" if cfg.trial else "sweep" if cfg.sweep else "rehearse" if cfg.rehearse else "repass-only" if cfg.repass_only else "night"
@@ -3258,13 +4627,22 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
     make_host = host_factory or (lambda lg: NightDryHost(lg) if args.dry_run else NightHost(lg))
     host = make_host(log)
     w = NightWindow(cfg, host, log, dry=args.dry_run, run_id=stamp, mode=mode)
+    w.refuse_start = str(args.refuse_start or "")
     if args.restore_only:
         if not args.dry_run:
             try:
                 w.take_lock()                  # BEFORE the marker is read, and held through the restore: two recoveries (or a recovery and a new window) must never overlap
             except Refused as exc:
                 log(f"restore-only: {exc}; a window (or another recovery) holds the brain lock and owns the wake-up, so this one does nothing")
-                return EXIT_REFUSED
+                # A LIVE window holding the lock is the normal case for the 10-minute retry timer during a daytime trial or a long night: nothing is stuck, so it is not a
+                # failure (2026-12-07: three trials left the retry unit failed and the health check exiting 1 every five minutes). Reading the marker takes no lock and
+                # changes nothing. Any other lock holder (a landing, a bake-off) with a marker whose owner is DEAD stays a refusal: that restore really is waiting. The owner
+                # must be PROVEN (same boot, pid and start time) and its marker still "open": a reused pid is not the owner, and an owner whose restore FAILED owes nothing more.
+                try:
+                    waiting_on_live_window = w.load_marker() and w.marker_owner_proven
+                except Exception:  # noqa: BLE001 - an unreadable marker must not turn a refusal into a success
+                    waiting_on_live_window = False
+                return EXIT_OK if waiting_on_live_window else EXIT_REFUSED
         try:
             return restore_only(w, log)
         finally:

@@ -44,6 +44,7 @@ CHUNK_TOKENS_ENV = "ZOE_DIGEST_CHUNK_TOKENS"
 DECODE_ENV = "ZOE_DIGEST_DECODE_TOK_S"
 PREFILL_ENV = "ZOE_DIGEST_PREFILL_TOK_S"
 SLOT_ENV = "ZOE_BRAIN_SLOT_TOKENS"            # the slot every digest pass talks to (memory_digest already reads it for the synthesis budget)
+TIMEOUT_SCALE_ENV = "ZOE_DIGEST_LLM_TIMEOUT_SCALE"   # the night window's ONE timeout scale for every night job's model call
 
 BASE_CTX = 8192
 BASE_CHUNK_TOKENS = 2400                       # owner's words per map call at the 8k slot (night_mind.BASE_CHUNK_TOKENS)
@@ -99,16 +100,77 @@ def prefill_tok_s() -> float:
     return _env_float(PREFILL_ENV, PREFILL_TOK_S, 5.0, 20000.0)
 
 
+def llm_timeout_scale() -> float:
+    """THE night jobs' model-call timeout scale: ``ZOE_DIGEST_LLM_TIMEOUT_SCALE`` (default 1.0 = unchanged), set by the night window for ITS
+    processes only (a slower model, and a thinking model's room); the live service never sets it. Every night job's per-call timeout multiplies
+    by it (the digest's fixed timeouts, ``night_mind`` / ``omi_day_review`` / the self-review's rate-derived ones). Read at call time. An
+    unparsable or non-positive value is 1.0."""
+    scale = env_float(TIMEOUT_SCALE_ENV, 1.0)
+    return scale if scale > 0 else 1.0
+
+
+#: the caller's OWN base timeout in seconds (before the scale), sent to the night LLM proxy (scripts/night/night_llm_proxy.py) so it can fit
+#: its thinking call and its retry inside what this caller waits, for any base. Only when the scale is not 1.0 (a default request is unchanged).
+CALLER_TIMEOUT_HEADER = "X-Zoe-Timeout-S"
+
+
+class NightTimeout(float):
+    """A scaled timeout (the number the caller waits) that remembers its base (``.base``), so the header can travel with it."""
+
+    base: float
+
+
+def scaled_timeout(seconds: float, *, ndigits: Optional[int] = None, allow_shrink: bool = False) -> float:
+    """THE helper every night job's model-call timeout comes from: ``seconds`` x ``llm_timeout_scale()`` (rounded to ``ndigits`` when given),
+    never SHORTER than ``seconds`` (a scale below 1 counts as 1) unless ``allow_shrink``: only the digest's own timeouts
+    (``memory_digest._llm_timeout``) pass it, keeping main's shorter wait for 0 < scale < 1. At a scale of exactly 1 (unset, unparsable,
+    <= 0) it returns ``seconds`` itself, so the default is byte-identical; at ANY other scale a ``NightTimeout`` carrying the base, so the
+    caller sends ``X-Zoe-Timeout-S: <base>`` (every caller sends its own base whenever the scale is not 1.0; the proxy is its only reader).
+    Callers never pass it to httpx themselves: ``client_kwargs`` does, with its header."""
+    scale = llm_timeout_scale()
+    if scale == 1.0:
+        return seconds
+    eff = scale if allow_shrink else max(1.0, scale)
+    out = NightTimeout(seconds * eff if ndigits is None else round(seconds * eff, ndigits))
+    out.base = float(seconds)
+    return out
+
+
+def timeout_headers(timeout: float) -> "dict[str, str]":
+    """``{X-Zoe-Timeout-S: <base>}`` for a ``scaled_timeout`` made at a scale other than 1, ``{}`` otherwise (llama-server reads only the headers
+    it knows - Authorization, X-Api-Key, Origin, Accept-Encoding, If-None-Match - so the extra one is harmless there too)."""
+    base = getattr(timeout, "base", None)
+    return {CALLER_TIMEOUT_HEADER: f"{base:.3f}".rstrip("0").rstrip(".")} if base else {}
+
+
+def client_kwargs(timeout: float, *, connect: Optional[float] = None) -> "dict":
+    """THE way a night job builds its model client: ``httpx.AsyncClient(**digest_pack.client_kwargs(<a scaled timeout>, connect=8.0))``. The
+    wait and the ``X-Zoe-Timeout-S`` header come from the SAME object, so they cannot disagree; at scale 1 the result is exactly the old
+    ``timeout=`` (no ``headers``). Night jobs pass no ``timeout=`` / ``headers=`` of their own, on the client or on a request
+    (``tests/test_night_timeout_scale.py`` scans the window's job table for it)."""
+    if connect is None:
+        out: dict = {"timeout": timeout}
+    else:
+        import httpx
+
+        out = {"timeout": httpx.Timeout(timeout, connect=connect)}
+    headers = timeout_headers(timeout)
+    if headers:
+        out["headers"] = headers
+    return out
+
+
 def default_chunk_tokens(ctx: int) -> int:
     return int(max(600, min(12000, BASE_CHUNK_TOKENS * (ctx / BASE_CTX))))
 
 
-def chunk_budget(fixed_tokens: int, out_tokens: int, *, ctx: Optional[int] = None) -> int:
+def chunk_budget(fixed_tokens: int, out_tokens: int, *, ctx: Optional[int] = None, think_tokens: int = 0) -> int:
     """Turn-tokens one map call may carry: the night mind's 2,400 at 8k (scaled with the slot), never more than what is left of the slot
-    once the instructions (``fixed_tokens``), the reply cap (``out_tokens``) and the margin are counted."""
+    once the instructions (``fixed_tokens``), the reply cap (``out_tokens``), a thinking model's room (``think_tokens``, default 0 = no
+    thinking: unchanged) and the margin are counted."""
     ctx = ctx or ctx_tokens()
     want = _env_int("ZOE_DIGEST_CHUNK_TOKENS", 0, 0, 20000) or default_chunk_tokens(ctx)
-    room = ctx - fixed_tokens - out_tokens - MARGIN_TOKENS
+    room = ctx - fixed_tokens - out_tokens - max(0, int(think_tokens)) - MARGIN_TOKENS
     return max(MIN_BUDGET, min(want, room))
 
 

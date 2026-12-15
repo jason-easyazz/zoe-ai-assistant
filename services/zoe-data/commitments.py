@@ -107,6 +107,7 @@ class _Lex:
     clause: "re.Pattern[str]"
     promise: tuple                     # ((kind, (compiled, ...)), ...)
     guards: tuple
+    conditions: tuple                  # the guards that are CONDITIONS ("if you ...", "let me know"), by lexicon index; the rest are offers
     negators: tuple
     rel: "re.Pattern[str]"
     numbers: dict
@@ -156,7 +157,8 @@ def _lex(lang: str) -> Optional[_Lex]:
         return _Lex(
             lang=lang, split=_rx(sec["sentence_split"]), clause=_rx(sec["clause_split"]),
             promise=tuple((k, tuple(_rx(f) for f in frags)) for k, frags in sec["promise"].items() if k in KINDS and frags),
-            guards=tuple(_rx(f) for f in sec.get("guards") or []), negators=tuple(_rx(f) for f in sec.get("negators") or []),
+            guards=(g := tuple(_rx(f) for f in sec.get("guards") or [])),
+            conditions=tuple(g[i] for i in sec.get("condition_guards") or [] if 0 <= i < len(g)), negators=tuple(_rx(f) for f in sec.get("negators") or []),
             rel=_rx(t["relative"]), numbers={k.lower(): float(v) for k, v in (t.get("numbers") or {}).items()},
             units={k.lower(): int(v) for k, v in (t.get("units") or {}).items()}, clock=_rx(t["clock"]),
             ap={k.lower(): v for k, v in (t.get("ap") or {}).items()}, named=named, named_re=named_re,
@@ -171,6 +173,23 @@ def _lex(lang: str) -> Optional[_Lex]:
     except Exception as exc:  # noqa: BLE001 - a lexicon that does not compile contributes nothing
         logger.warning("commitments: lexicon %s unusable (%s)", lang, type(exc).__name__)
         return None
+
+
+def promise_rules() -> tuple:
+    """``(guards, negators, conditions)``: the extractor's own veto lists, compiled, for every language that has a "commitments" section.
+    ``honest_promise`` reads these (one list) instead of keeping a second copy."""
+    import lexicons
+
+    g: list = []
+    n: list = []
+    c: list = []
+    for code in lexicons.LANGS:
+        lx = _lex(code)
+        if lx is not None:
+            g += lx.guards
+            n += lx.negators
+            c += lx.conditions
+    return tuple(g), tuple(n), tuple(c)
 
 
 # ── the time of a promise (pure) ────────────────────────────────────────────────────────────────────────
@@ -396,6 +415,19 @@ def _parse_iso(text: str) -> Optional[datetime]:
         return None
 
 
+def _pull():
+    """``proactive.pull``: the pull path's own rule for "can this candidate be pulled" (flags, expiry, MAX_SURFACED), shared here so the
+    card and the "ask me what's up" wording can never say what the pull cannot deliver."""
+    import proactive.pull as pull
+
+    return pull
+
+
+def _now_utc() -> datetime:
+    """The clock the armed / expiry reads use (one place, so a test can pin it)."""
+    return datetime.now(timezone.utc)
+
+
 def _walled(user_id: str, message: str) -> str:
     """Why a reply's promises must NOT be recorded ('' = record): a guest / unregistered id, an off-the-record turn, a distress turn."""
     import memory_provenance as mp
@@ -410,6 +442,38 @@ def _walled(user_id: str, message: str) -> str:
     except Exception:  # noqa: BLE001 - when the walls cannot be asked, nothing is recorded
         return "wall_error"
     return ""
+
+
+async def armed_now(user_id: str, message: str, before: str, through: str, *, now: Optional[datetime] = None) -> bool:
+    """True when the promise that ``through`` adds to ``before`` (the reply up to a sentence's start / its end) is ALREADY backed by an
+    armed, non-expired check-back in the pull queue (enforce, a tracked member, no off-record / distress wall, a subject not forgotten,
+    and an open commitment row with the same subject and due time whose candidate has not expired). The recorder runs after the reply,
+    so a promise made in THIS reply is never reported armed ahead of it: the "ask me what's up" wording is only ever said about a
+    check-back that exists. Never raises."""
+    try:
+        if mode() != "enforce" or _walled(user_id, message) or not _pull().pull_deliverable():
+            return False
+        from db_compat import get_compat_db
+
+        now = now or _now_utc()
+        seen = {(p.kind, p.due, p.about) for p in extract(before, now=now)}
+        for p in extract(through, now=now):
+            if p.kind != "check_back" or (p.kind, p.due, p.about) in seen or await _names_forgotten(user_id, p.about):
+                continue
+            async with get_compat_db() as db:
+                cur = await db.execute(
+                    "SELECT c.text, c.source_ref FROM commitments JOIN proactive_candidates c ON c.user_id = commitments.user_id "
+                    "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id "
+                    "WHERE commitments.user_id = ? AND commitments.kind = 'check_back' AND commitments.status IN ('open', 'owned') "
+                    "AND commitments.about = ? AND commitments.due_at = ? AND " + _pull().PULLABLE_SQL + " LIMIT 5",
+                    (user_id, p.about, _iso(p.due), *_pull().pullable_params(now)))
+                cands = [(str(r[0] or ""), str(r[1] or "")) for r in await cur.fetchall()]
+            for text, ref in cands:       # outside the connection: a MUTED candidate is one the pull would drop, so it is not "armed" either
+                if not await _pull().muted_now(user_id, text, ref):
+                    return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def schedule_record(user_id: str, session_id: str, reply_id: str, reply: str, message: str = "",
@@ -446,8 +510,11 @@ def schedule_record(user_id: str, session_id: str, reply_id: str, reply: str, me
 
 async def flush() -> None:
     """Await the recordings in flight (tests; a clean shutdown)."""
-    if _pending:
-        await asyncio.gather(*list(_pending), return_exceptions=True)
+    import now_card
+
+    mine = now_card._waitable(_pending)      # never a closed loop's task (it cannot finish) nor another loop's
+    if mine:
+        await asyncio.gather(*mine, return_exceptions=True)
 
 
 def _say(lang: str, key: str, about: str) -> str:
@@ -456,19 +523,23 @@ def _say(lang: str, key: str, about: str) -> str:
     return tpl.replace("{about}", f"{about} " if about else "").strip()
 
 
-async def _names_forgotten(user_id: str, about: str) -> bool:
+async def _names_forgotten(user_id: str, about: str, *, strict: bool = False) -> bool:
     """Does a promise's subject name an entity the member has forgotten (the in-flight tombstone, then the durable ledger)? A promise
-    about a forgotten person is never stored, fulfilled or owned up to. False when nothing can be asked (fail-open: the cascade's own
-    erase is the backstop)."""
+    about a forgotten person is never stored, fulfilled or owned up to. Default (record / sweep): False when nothing can be asked
+    (fail-open: the cascade's own erase is the backstop). ``strict=True`` (the now-card reader, which SERVES the subject): the strict
+    ledger read, and an outage counts as forgotten (fail CLOSED) - Review 5 December (#2796)."""
     if not (about or "").strip():
         return False
     try:
         import memory_forgotten
         import memory_tombstones
 
-        return bool(memory_tombstones.matching_tombstone(user_id, about) or await memory_forgotten.matches(user_id, about))
+        if memory_tombstones.matching_tombstone(user_id, about):
+            return True
+        return bool(await (memory_forgotten.matches(user_id, about, strict=True) if strict
+                           else memory_forgotten.matches(user_id, about)))
     except Exception:  # noqa: BLE001
-        return False
+        return bool(strict)
 
 
 async def record(user_id: str, session_id: str, reply_id: str, promises: Sequence[Promise], tools: Sequence[str] = (), *,
@@ -481,6 +552,7 @@ async def record(user_id: str, session_id: str, reply_id: str, promises: Sequenc
         return 0
     gen = erase_gate.generation(user_id) if scheduled_at is None else scheduled_at
     made = 0
+    armed: list = []
     try:
         from db_compat import get_compat_db
 
@@ -513,10 +585,24 @@ async def record(user_id: str, session_id: str, reply_id: str, promises: Sequenc
                     logger.info("COMMITMENT mode=%s event=recorded kind=%s lang=%s due_in_s=%d tool=%d about=%d", md, p.kind, p.lang,
                                 int((p.due - when).total_seconds()), has_tool, int(bool(p.about)))
                     if md == "enforce" and p.kind == "check_back":
-                        await _arm_candidate(db, user_id, cid, "checkback", p, due_hold=True, now=when)
+                        if await _arm_candidate(db, user_id, cid, "checkback", p, due_hold=True, now=when):
+                            armed.append(cid)
                 await db.commit()
+            try:        # a check-back really armed in the pull queue (enforce only) is a receipt the write-claim guard can see; a shadow row never is
+                import write_receipts
+                for cid in armed:
+                    write_receipts.record(user_id, "promise", cid, "commitments.arm")
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001 - a missing table (0044 not applied) or a DB blip costs only the record
         logger.warning("commitments: record failed (%s) - the promise is not tracked", type(exc).__name__)
+    if made:        # the ledger changed: the member's now card is rebuilt in the background so a new promise shows today, not tomorrow
+        try:
+            import now_card
+
+            now_card.mark_dirty(user_id)
+        except Exception:  # noqa: BLE001
+            pass
     return made
 
 
@@ -622,9 +708,10 @@ async def _make_reminder(db, user_id: str, title: str, now: datetime) -> str:
     from ``users`` (a tracked member with no row is a plain ``user``); a role that may not create reminders gets none and the promise
     is owned up to instead. '' on any failure."""
     from models import ReminderCreate
-    from reminder_service import create_reminder_record
+    from reminder_service import create_reminder_record, stamps_now
     from time_utils import zoe_timezone
 
+    stamps_at = stamps_now()      # the Zoe OS reminders door is told who the reminder is for: stamped before anything is awaited
     local = (now + timedelta(minutes=1)).astimezone(zoe_timezone())
     try:
         cur = await db.execute("SELECT role FROM users WHERE id = ?", (user_id,))
@@ -636,7 +723,7 @@ async def _make_reminder(db, user_id: str, title: str, now: datetime) -> str:
     try:
         made = await create_reminder_record(
             ReminderCreate(title=title, due_date=local.strftime("%Y-%m-%d"), due_time=local.strftime("%H:%M")), user=user, db=db,
-            now_utc=now, schedule=False)       # this function owns the (+45 s) schedule below: exactly one job per reminder
+            now_utc=now, schedule=False, stamps_at=stamps_at)       # this function owns the (+45 s) schedule below: exactly one job per reminder
         rid = str(made.get("id") or "")
     except Exception as exc:  # noqa: BLE001 - HTTPException (role / date) or a DB failure: she owns it up instead
         logger.warning("commitments: late reminder not created (%s)", type(exc).__name__)
@@ -644,10 +731,12 @@ async def _make_reminder(db, user_id: str, title: str, now: datetime) -> str:
     if not rid:
         return ""
     try:
-        from proactive.triggers.reminders import on_connection, schedule_reminder
+        from proactive.triggers.reminder_scan import schedule_reminder_at
+        from proactive.triggers.reminders import on_connection
 
         with on_connection(db):     # on the connection this sweep already holds: waiting for a second one is how a full pool deadlocks
-            await schedule_reminder(user_id=user_id, message=title, send_at=now + timedelta(seconds=45), item_id=rid)
+            await schedule_reminder_at(db, rid, user_id, now + timedelta(seconds=45),
+                                       unlocked_row={"user_id": user_id, "title": title})     # re-read inside the lock (the reminder is a row)
     except Exception as exc:  # noqa: BLE001 - the scan loop picks the row up if the direct schedule failed
         logger.warning("commitments: direct schedule failed (%s) - the reminder scan will fire it", type(exc).__name__)
     return rid
@@ -869,3 +958,53 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
             raise
         logger.warning("commitments: promises naming a forgotten entity NOT erased (%s)", type(exc).__name__)
         return 0
+
+
+# ── readers for the now card (open promises: what Zoe said she would do and has not yet done) ───────────────────────────────
+
+async def open_promises(user_id: str, limit: int = 2, *, cmode: Optional[str] = None) -> list:
+    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up ARMED check-backs (a candidate sits in the pull queue: only those
+    can fire, so a shadow-era row or a reminder promise is never listed), soonest due first, at most ``limit``; a promise
+    whose subject names something the member has forgotten is left out. Raises on a failed read (the caller fails closed)."""
+    from db_compat import get_compat_db
+
+    uid = (user_id or "").strip()
+    strict = (cmode or mode()) != "off"          # (the caller's one mode read, passed down) ZOE_COMMITMENTS=off reads exactly as main did (every open or owned row); only shadow / enforce are strict
+    if not uid or (strict and not _pull().pull_deliverable()):     # selector or pull-not-push off: nothing can be pulled, so no promise is listed
+        return []
+    gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ")") if strict else ""
+    extra = _pull().pullable_params(_now_utc()) if strict else ()
+    async with get_compat_db() as db:
+        cur = await db.execute(
+            "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned')" + gate +
+            " ORDER BY due_at, id LIMIT ?", (uid, *extra, max(1, int(limit)) * 3))
+        rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
+    out = []
+    for row in rows:                      # asked AFTER the connection is returned (the forget check may borrow its own)
+        if row[3].strip() and not await _names_forgotten(uid, row[3], strict=True):
+            out.append(row)
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False, cmode: Optional[str] = None) -> dict:
+    """``{id: full subject}`` of the ids among ``ids`` that are still open or owned-up for this member (the WHOLE ``about``, so a mute
+    or forget named past the card's 90-char cut still matches - Review 5 December (#2796)); a subject naming something forgotten
+    is left out (strict, fail closed). Raises on a failed read (the caller fails closed)."""
+    from db_compat import get_compat_db
+
+    want = [str(i) for i in ids if str(i)]
+    armed = armed and (cmode or mode()) != "off"       # ZOE_COMMITMENTS=off: the unarmed read main had
+    if not want or (armed and not _pull().pull_deliverable()):
+        return {}
+    marks = ",".join("?" for _ in want)
+    async with get_compat_db() as db:
+        gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ")") if armed else ""
+        extra = _pull().pullable_params(_now_utc()) if armed else ()
+        cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks}){gate}",
+                               (user_id, *want, *extra))
+        rows = [(str(r["id"]), str(r["about"] or "")) for r in await cur.fetchall()]
+    return {i: a for i, a in rows if not (a.strip() and await _names_forgotten(user_id, a, strict=True))}
