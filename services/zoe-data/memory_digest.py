@@ -13,6 +13,7 @@ Scheduled by routers/system.py at 3am daily.
 Manual trigger: POST /api/memories/digest?user_id=jason
 """
 import memory_actor
+import night_dry_run
 import asyncio
 import functools
 import json
@@ -36,7 +37,6 @@ import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
 from routers.journal import CREATED_AT_VALID_TIMESTAMP_SQL
-from typed_env import env_float
 from user_filters import GUEST_USERS, drop_synthetic_users, is_unidentified, message_owner_expr
 import distress_handoff   # the distress hand-off's text test: a turn it enforces is never digested
 from memory_provenance import off_record_sql as _off_record_sql
@@ -72,8 +72,7 @@ def _llm_timeout(seconds: float) -> float:
     that decodes several times slower and sets the scale for ITS processes only; the live service never does.
     Read at call time so a test or a runner can set it after import. An unparsable or non-positive value is 1.0.
     """
-    scale = env_float("ZOE_DIGEST_LLM_TIMEOUT_SCALE", 1.0)
-    return seconds * (scale if scale > 0 else 1.0)
+    return digest_pack.scaled_timeout(seconds, allow_shrink=True)     # as before: this one honours 0 < scale < 1
 
 
 def _pass_timeout(legacy_s: float, system: str, prompt: str, max_tokens: int) -> float:
@@ -204,12 +203,12 @@ async def _under_owner_lock(svc: Any, user_id: str, fn: Callable[[], Any]) -> An
     loop = asyncio.get_running_loop()
     locks = getattr(svc, "_user_locks", None)
     for attempt in range(_WRITE_TRIES):
-        await loop.run_in_executor(None, _wait_for_maintenance_gate)
+        await loop.run_in_executor(None, night_dry_run.carry(_wait_for_maintenance_gate))   # run_in_executor copies no context
         try:
             if locks is None:
-                return await loop.run_in_executor(None, _bounded)
+                return await loop.run_in_executor(None, night_dry_run.carry(_bounded))
             async with locks.setdefault(user_id, asyncio.Lock()):
-                return await loop.run_in_executor(None, _bounded)
+                return await loop.run_in_executor(None, night_dry_run.carry(_bounded))
         except MemoryServiceError:
             if attempt == _WRITE_TRIES - 1:
                 raise
@@ -1090,7 +1089,7 @@ async def run_turn_digest(
         try:
             _t_llm = time.monotonic()
             async def _llm() -> str:
-                async with httpx.AsyncClient(timeout=_llm_timeout(20.0 if _max_tokens == 256 else _CLAIM_TIMEOUT_S)) as client:
+                async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(20.0 if _max_tokens == 256 else _CLAIM_TIMEOUT_S))) as client:
                     resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
                     resp.raise_for_status()
                     return resp.json()["choices"][0]["message"]["content"].strip()
@@ -1454,16 +1453,21 @@ async def run_turn_digest(
 
 @erase_gate.scheduled_at_call("user_id")      # an on-demand run is scheduled when called; the nightly pass's earlier snapshot wins
 @_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
-async def run_memory_digest(user_id: str, db=None) -> dict:
+async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> dict:
     """Extract facts from today's chat history and write to MemPalace + memory_items.
 
     Args:
         user_id: The user to run the digest for.
         db:      asyncpg database connection (optional — opens its own if None).
+        dry_run: a PRACTICE run (``night_dry_run``): no write, the same model calls, reads approximate; each write it would have
+                 made is counted by kind (``night_dry_run.summary()``). Default False = unchanged.
 
     Returns:
         dict with keys: user_id, extracted, new, skipped_duplicates, error (if any).
     """
+    if dry_run:                                         # an overlapping practice call holds the mode too
+        async with night_dry_run.async_scope():        # waits for every task it started: nothing writes after the practice run returns
+            return await run_memory_digest(user_id, db)
     result: dict = {
         "user_id": user_id,
         "extracted": 0,
@@ -1477,7 +1481,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
         # hook indexes each turn as it is said, this closes any gap it left). Bounded, never raises.
         try:
             import exact_words
-            await exact_words.backfill_recent(user_id)
+            if not night_dry_run.skip("digest.exact_words_backfill"):
+                await exact_words.backfill_recent(user_id)
         except Exception:  # noqa: BLE001
             pass
         chat_text = await _load_todays_messages(user_id, db)
@@ -1566,7 +1571,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         if "attributed" in verdict.reasons:
                             _count_drop("digest", "observation_attributed_to_user")
                         result["observations_held"] = result.get("observations_held", 0) + 1
-                        if _passes_quality_gate(verdict.text):
+                        if _passes_quality_gate(verdict.text) and not night_dry_run.skip("digest.held_observation"):
                             try:
                                 # stored PENDING (never served) - or, when it disputes something the owner said, as the
                                 # disputed candidate the authority wall always made of it (the owner is asked)
@@ -1610,6 +1615,9 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
 
                 if drops_value(existing_fact, fact):
                     continue        # never replace a row with one that holds less (QA round 10): both stay
+                if night_dry_run.skip("digest.supersede"):
+                    superseded_any = True       # the real supersede ends this fact's handling: so does the practice one
+                    break
                 try:
                     new_ref = await svc.review(
                         candidate.id,
@@ -1665,6 +1673,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                 _count_drop("digest", "dedup_reconcile", gate=False)
                 logger.info("memory_digest: dedup-skip kept=%s cand=%s", target_id, _log_redaction.utterance_tag(fact))
                 continue
+            if op == "update" and target_id and night_dry_run.skip("digest.reconcile_supersede"):
+                continue
             if op == "update" and target_id:
                 try:
                     new_ref = await svc.review(
@@ -1685,6 +1695,8 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         continue
                 except Exception as exc:
                     logger.warning("memory_digest: supersede failed (%s) — plain ingest", _log_redaction.exc_tag(exc))
+            if night_dry_run.skip("digest.ingest"):
+                continue
             try:
                 ref = await svc.ingest(
                     fact,
@@ -1760,7 +1772,7 @@ async def _emotional_call(transcript: str, timeout: float) -> "list | None":
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             raw = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "[]").strip()
@@ -1844,6 +1856,8 @@ async def _emotional_memory_pass(user_id: str, chat_text: str, svc) -> int:
                 continue
         except Exception:
             pass
+        if night_dry_run.skip("digest.emotional_ingest"):
+            continue
         try:
             ref = await svc.ingest(
                 moment,
@@ -2062,6 +2076,8 @@ async def _redact_forgotten_transcript(user_id: str, db=None) -> None:
     The same healthy pass finishes any forget cascade that could not reach a derived store when the member asked (portrait, card,
     loops, contacts ...): ``memory_forget_cascade.retry_pending`` re-runs just those steps from the ledger hashes, so no name is
     needed and the member never has to say the forget again."""
+    if night_dry_run.skip("digest.forget_redact_sweep"):
+        return                  # a practice run changes no transcript; the transcript filter (_skip_forgotten_turns) still holds
     try:
         import forget_redact
         await forget_redact.sweep_transcripts(user_id, db=db)
@@ -2247,7 +2263,7 @@ async def _facts_call(transcript: str, timeout: float) -> list[dict]:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout)) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             raw = resp.json()
@@ -2409,7 +2425,7 @@ async def _is_contradiction(new_fact: str, existing_fact: str) -> bool:
         "stream": False,
     }
     try:
-        async with httpx.AsyncClient(timeout=_llm_timeout(15.0)) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(15.0))) as client:
             resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
             resp.raise_for_status()
             text = resp.json()["choices"][0]["message"]["content"].strip()
@@ -2761,6 +2777,56 @@ async def run_digest_for_all_active_users(db=None, cutoff=None) -> list[dict]:
     return results
 
 
+_WINDOW_REPORT_SCAN_FILES = 8                  # newest reports (by mtime) the gate will look at
+_WINDOW_REPORT_MAX_BYTES = 512 * 1024          # a larger report is doubt, not data
+
+
+def window_digest_finished(now=None, report_dir=None, max_age_h: float = 8.0) -> bool:
+    """True only when tonight's night-window report says its digest stage FINISHED (status ``ok`` or ``idle``), so the 03:00 loop need not run the digest again.
+
+    Reads the report the window already writes (``NIGHT_REPORT_DIR`` or ``~/.zoe/night-reports``, ``*.json``): a ``mode: night`` report whose ``started`` (local ISO) is
+    within ``max_age_h`` before ``now`` and whose ``jobs`` hold a ``digest`` job with a finished status. FAIL OPEN: a missing, unreadable, malformed, stale or
+    future-dated report, or a digest that did not finish, returns False and the loop runs the digest as it always did. Never raises.
+    BOUNDED: only the newest ``_WINDOW_REPORT_SCAN_FILES`` files by mtime are looked at, and a file over ``_WINDOW_REPORT_MAX_BYTES`` counts as doubt (skipped).
+    It does blocking file I/O, so the async loop must call it through ``asyncio.to_thread``.
+    """
+    import datetime as _dtm
+    import json as _json
+    import os as _os
+    from pathlib import Path as _Path
+
+    try:
+        now_dt = now or _dtm.datetime.now()
+        rdir = _Path(report_dir) if report_dir else _Path(_os.environ.get("NIGHT_REPORT_DIR") or _os.path.expanduser("~/.zoe/night-reports"))
+        days = {now_dt.strftime("%Y-%m-%d"), (now_dt - _dtm.timedelta(days=1)).strftime("%Y-%m-%d")}
+        stamped = []
+        for f in rdir.glob("*.json"):
+            try:
+                stamped.append((f.stat().st_mtime, f))
+            except OSError:
+                continue
+        for _mt, f in sorted(stamped, key=lambda t: t[0], reverse=True)[:_WINDOW_REPORT_SCAN_FILES]:
+            if f.name[:10] not in days:
+                continue
+            try:
+                if f.stat().st_size > _WINDOW_REPORT_MAX_BYTES:
+                    continue
+                d = _json.loads(f.read_text())
+                if not isinstance(d, dict) or d.get("mode") != "night":
+                    continue
+                age_h = (now_dt - _dtm.datetime.fromisoformat(str(d.get("started")))).total_seconds() / 3600.0
+                if not (0.0 <= age_h <= max_age_h):
+                    continue
+                for j in d.get("jobs") or []:
+                    if isinstance(j, dict) and j.get("name") == "digest" and j.get("status") in ("ok", "idle"):
+                        return True
+            except (OSError, ValueError, TypeError):
+                continue
+    except Exception:  # noqa: BLE001 - fail open: the digest runs
+        return False
+    return False
+
+
 async def run_nightly_digest_pass(db=None) -> dict:
     """Selection + per-user digest + input probe, all against ONE cutoff instant.
 
@@ -2810,7 +2876,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
     """Use Gemma to extract concept tags from a fact. Returns [] on failure."""
     prompt = _CONCEPT_EXTRACTION_PROMPT.format(fact=fact[:300])
     try:
-        async with httpx.AsyncClient(timeout=_llm_timeout(10.0)) as client:
+        async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(10.0))) as client:
             resp = await client.post(
                 f"{_GEMMA_URL}/v1/chat/completions",
                 json={
@@ -2819,8 +2885,7 @@ async def _extract_concept_tags(fact: str) -> list[str]:
                     "max_tokens": 60,
                     "temperature": 0.1,
                 },
-                timeout=_llm_timeout(10.0),
-            )
+            )                       # the client's timeout (the same _llm_timeout(10.0)) and its X-Zoe-Timeout-S headers apply
         text = resp.json()["choices"][0]["message"]["content"].strip()
         start = text.find("[")
         end = text.rfind("]") + 1
@@ -3151,7 +3216,7 @@ async def _synthesis_pass(user_id: str) -> dict:
             prompt = _build_synthesis_prompt(tag, sample)
 
             try:
-                async with httpx.AsyncClient(timeout=_llm_timeout(20.0)) as client:
+                async with httpx.AsyncClient(**digest_pack.client_kwargs(_llm_timeout(20.0))) as client:
                     resp = await client.post(
                         f"{_GEMMA_URL}/v1/chat/completions",
                         json={
@@ -3190,6 +3255,7 @@ async def _synthesis_pass(user_id: str) -> dict:
                     created_ids=created_ids,
                     acting=memory_actor.AUTOMATIC,
                 )
+                night_dry_run.note_sources(user_id, source_ids)      # a practice run's in-memory insight is served only while these live
                 if ref:
                     # The SOURCE post-check, beside ingest's own member-mark post-check (erase_watermark.guarded_write): ingest
                     # released the owner lock before writing, so a forget/reject of a source can land in the gap. Same rule:
@@ -3472,7 +3538,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
                    if chunked else _llm_timeout(45.0))
         cov.calls += 1
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(**digest_pack.client_kwargs(timeout)) as client:
                 resp = await client.post(f"{_GEMMA_URL}/v1/chat/completions", json=payload)
                 resp.raise_for_status()
                 raw = resp.json()["choices"][0]["message"]["content"] or ""
@@ -3589,7 +3655,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
 
 
 @_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
-async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True) -> dict:
+async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True, *, dry_run: bool = False) -> dict:
     """Run the full dreaming cycle for a user.
 
     Called by nightly-training-cycle.sh after run_memory_digest.
@@ -3600,10 +3666,19 @@ async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool =
     Phase 3 (Synthesis)   — runs weekly (Sunday): long-term synthesis
     Phase 4 (Portrait)    — runs weekly (Sunday): synthesizes user portrait in SQLite
     Phase 5 (Agent Sync)  — runs weekly (Sunday): regenerate ZOE_SELF.md
-    """
-    import datetime
 
-    is_sunday = datetime.datetime.utcnow().weekday() == 6
+    ``dry_run``: a practice run (``night_dry_run``): no write, the same model calls, reads approximate (each night write's
+    ``erase_watermark.guarded_write`` and the storage doors refuse and count it). Default False = unchanged.
+    """
+    if dry_run:      # inside this call's own night cycle (the inner call keeps the outer, earlier start); an overlapping call holds the mode too
+        async with night_dry_run.async_scope():
+            return await run_dreaming_cycle(user_id, db, run_agent_sync_phase)
+    import datetime
+    from time_utils import today_for_zoe_tz
+
+    # The weekly night is the one that STARTS on the household's local Sunday evening (the small hours of Monday): take the local date six hours back,
+    # so a 02:30 Monday run reads as Sunday in the HOUSEHOLD zone (``ZOE_TIMEZONE``, else ``time_utils``' own default; the UTC weekday was right only by the accident of an eastern zone).
+    is_sunday = today_for_zoe_tz(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=6)).weekday() == 6
     result: dict = {"user_id": user_id}
 
     rem = await _rem_reinforce_pass(user_id)

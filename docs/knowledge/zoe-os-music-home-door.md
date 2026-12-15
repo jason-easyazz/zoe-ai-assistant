@@ -8,7 +8,7 @@ timestamp: 2026-11-28T00:00:00Z
 
 # Zoe OS music and home-control doors
 
-**Status 2026-11-28: built, flag-dark (`ZOE_OS_MUSIC` and `ZOE_OS_HOME` unset = `off`). Nothing on this page is live.** These
+**Status 2026-12-07: both doors are LIVE (`ZOE_OS_MUSIC=kernel` and `ZOE_OS_HOME=kernel` in the running process; the code default stays `off`).** These
 are ACTION areas: nothing is stored in Zoe for either. The kernel decides and records the action; the command goes to Music
 Assistant or Home Assistant as before. Same mechanism as the other areas
 ([zoe-os-alarms-door.md](zoe-os-alarms-door.md) for "told afterwards").
@@ -209,7 +209,10 @@ full adult's change is sent `not_checked`; anyone else only on a device set `eve
 
 **What the data model knows.** Classes: yes (the entity id's domain). Rooms: the room table (a panel's room, and each device's
 room, set on the panel or the phone) resolves "the light" at that panel and "set the bedroom to 21"; there is no link from a
-member to a room, so "a child's own room" cannot be used and is not part of any setting.
+member to a room, so "a child's own room" cannot be used and is not part of any setting. A TYPED request on a panel carries its
+panel id, so it is always room-scoped. A SPOKEN one is room-scoped only with `ZOE_ROOM_VOICE` on (default off): the voice lane's
+stored context carries no panel id, and with the flag the resolver reads the panel that heard the turn
+(`skybridge_service._room_eids_for_context`); with it off a spoken "turn on the light" has no room and asks, as before.
 
 ## 5. What crosses the socket and reaches the log [code]
 

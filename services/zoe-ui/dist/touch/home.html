@@ -478,6 +478,50 @@
   .evd .evqrbox{display:flex;flex-direction:column;align-items:center;gap:10px;width:244px;padding:16px 16px 14px;border-radius:20px;background:#1d2234;border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.55)}
   .evd .evqrc{width:180px;height:180px;background:#fff;border-radius:12px;padding:8px}
   .evd .evqrcap{font-size:18px;text-align:center;line-height:1.25}
+  /* ---- The NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD): the event sheet before it is saved. Same tokens as the sheet;
+     every control >= 48 px; one open/close motion on the design system's motion tokens (off under reduced motion). ---- */
+  .estmc.evcard{min-height:0;max-height:96%;scrollbar-width:none}
+  .estmc.evcard::-webkit-scrollbar{display:none}
+  .evcard.editing .evcrow{display:none}   /* a picker open: the picker alone (its steppers show the values), so it fits the 720 px stage */
+  .estmc.evcard.in{animation:evcin var(--sky-dur-base,320ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  .estmc.evcard.out{animation:evcout var(--sky-dur-fast,180ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  @keyframes evcin{from{opacity:0;transform:translateY(18px) scale(.97)}to{opacity:1;transform:none}}
+  @keyframes evcout{from{opacity:1;transform:none}to{opacity:0;transform:translateY(12px) scale(.98)}}
+  .evcard .evh{padding:22px 110px 16px 48px}
+  .evcard .evbadges{margin-bottom:10px}
+  .evcard .evnew{border-color:var(--accent);color:var(--accent);font-weight:600}
+  .evcard .evtrow{display:flex;align-items:center;gap:18px}
+  .evcard .evtrow .evt{flex:1;min-width:0;font-size:44px;margin:0}
+  .evcard .evt.none{color:var(--ink-soft);font-weight:500}
+  .evcard .evbody{padding:16px 48px;gap:14px 48px}
+  .evcard .evl{display:flex;align-items:center;gap:12px;margin-bottom:4px;min-height:24px}
+  .evcard .evl2{margin-top:16px}
+  .evcard .evchk{min-height:30px;padding:0 12px;font-size:14px;letter-spacing:.04em;text-transform:none}
+  .evcard .evcline{display:flex;align-items:center;gap:16px}
+  .evcard .evcline .evv{flex:1;min-width:0;font-size:25px}
+  .evcard .evnone{color:var(--ink-soft)}
+  .evcard .evcacts{display:flex;gap:10px;flex:none}
+  .evcard .evcacts.end{justify-content:flex-end;margin-top:12px}
+  .evcard .evbtn.evsm{min-height:52px;padding:0 20px;font-size:19px}
+  .evcard .evcrow.chg .evv{color:var(--accent);transition:color var(--sky-dur-slow,560ms)}
+  .evcard .evced{padding:14px 18px 16px;border-radius:20px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12)}
+  .evcard .dtp{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap}
+  .evcard .dtg{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .evcard .dtg button{width:64px;height:52px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#fff;font-size:16px;cursor:pointer;padding:0}
+  .evcard .dtg .dtv{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums;min-width:64px;text-align:center;line-height:1}
+  .evcard .dtg .dtl{font-size:12px;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.1em}
+  .evcard .dtsep{width:1px;align-self:stretch;background:rgba(255,255,255,.14);margin:2px 4px}
+  .evcard .evlens{display:flex;flex-wrap:wrap;gap:10px}
+  .evcard .evlen{min-height:56px;padding:0 22px;border-radius:999px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:var(--ink);font:inherit;font-size:20px;cursor:pointer}
+  .evcard .evlen.on{background:var(--accent);border-color:var(--accent);color:#0b0e17;font-weight:700}
+  .evcard .evcats{display:flex;flex-wrap:wrap;gap:10px}
+  .evcard .evchip{display:inline-flex;align-items:center;gap:8px;min-height:56px;padding:0 20px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:19px;cursor:pointer}
+  .evcard .evchip.on{box-shadow:0 0 0 3px color-mix(in srgb,var(--cc) 40%,transparent);font-weight:700}
+  .evcard .evck{font-style:normal;width:16px}
+  .evcard .evcstat{font-size:19px;color:var(--ink-soft);padding:12px 0 0}
+  .evcard .evcstat.st-saved{color:#66d6a3;font-weight:600}
+  .evcard .evcstat.st-error{color:#ff9db0}
+  .evcard .evcstat.st-wait{color:var(--amber)}
   .evd .evcats{display:flex;flex-wrap:wrap;gap:12px}
   .evd .evchip{display:inline-flex;align-items:center;gap:10px;min-height:60px;padding:0 26px 0 14px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:22px;font-weight:600;cursor:pointer}
   .evd .evchip .evck{width:28px;height:28px;display:grid;place-items:center;font-style:normal;font-size:20px;font-weight:800;border-radius:50%;border:2px solid currentColor;flex:none}
@@ -2215,8 +2259,14 @@
     try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoePermissions)window.ZoePermissions.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
+    try{if(window.__zoeItemCard)window.__zoeItemCard.drop();}catch(e){}      // the just-added card is the session's too
     estClose();
-    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});}
+    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});
+    // the notifications list an orb press drew (a member's own card, js/touch-voice-session.js) belongs to the session it was asked for
+    // ONLY that card: a notifications card the voice path pushed (flag off, or a spoken turn) is not the press's, so it stays as on main
+    // `_touchEl` is only ever set by a touch press (flag on): flag off this one test is all that runs
+    if(typeof _touchEl!=='undefined'&&_touchEl){var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;
+      if(document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}}
   // A guest page painted with a voice grant (VGRANT, below) is painted for THAT grant: a new, dropped or changed grant is a change.
   function vgGrant(){try{return (!sessionMember()&&window.ZoeVoiceGrant&&window.ZoeVoiceGrant.header())||'';}catch(e){return '';}}
   function vgKey(){var g=vgGrant();return g?'|v'+g:'';}
@@ -4641,13 +4691,29 @@
   }
   // Notifications: the member's unread rows (GET /api/notifications/pending), words only. Their Done / That's me buttons live on the
   // ONE notifications card (js/touch-review-cards.js), which the orb press / "what's up?" pushes to this panel - opened from here the same way.
+  // Flag off - and NOT KNOWN yet (`_listOn` null before the orb poll answers) counts as off - `wireSetNotes` is ONE read of `_listOn`
+  // and then MAIN'S OWN LINES, byte for byte (same URL, same two parallel requests, the same single callback). Only when the page
+  // KNOWS touch notifications are on does `wireSetNotesTouch` run: the `?panel=1` read, the receipt filter and the "Clear" wording.
+  // Settings opened before the first poll with the flag ON draws as main until that poll answers: `paintTouch` (the poll's touch
+  // side) then wires this list again, once.
   function wireSetNotes(){var s0=sessKey();
+    if(_listOn===true)return wireSetNotesTouch(s0);
     Promise.all([apiGet('/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
       var ns=(r[0]&&r[0].notifications)||[],card=!!(r[1]&&('notify' in r[1]));
       if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
       _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
           +(n.message?' <small style="color:var(--ink-soft)">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')
         +(card?'<div class="srow2"><span>Done, That’s me and the rest are on the card</span><button class="sbtn" data-act="notecard">Show the card</button></div>'
+          :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
+    }).catch(function(e){_setErr('setNote','notifications',e,s0);});
+  }
+  function wireSetNotesTouch(s0){
+    Promise.all([apiGet('/api/notifications/pending?panel=1'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
+      var touch=!!(r[1]&&r[1].notify_touch===true),raw=(r[0]&&r[0].notifications)||[],ns=touch?raw.filter(function(n){return !/^reminder_(created|snoozed|acknowledged)$/.test(String(n.type||''));}):raw,card=!!(r[1]&&('notify' in r[1]));
+      if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
+      _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
+          +(n.message?' <small style="color:var(--ink-soft)">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')
+        +(card?'<div class="srow2"><span>'+(touch?'Clear':'Done')+', That’s me and the rest are on the card</span><button class="sbtn" data-act="notecard">Show the card</button></div>'
           :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
     }).catch(function(e){_setErr('setNote','notifications',e,s0);});
   }
@@ -5061,6 +5127,134 @@
   }
   // Spoken "close" while the sheet is up (called from ZoeEstateVoice.transcript). Returns true when it closed.
   window.__evdVoiceClose=function(t){if(!evdLive()||!EVD||!EVD.isCloseUtterance(t))return false;evdClose();return true;};
+
+  // EVCARD-BEGIN ---- The JUST-ADDED EVENT CARD (server flag ZOE_PANEL_EVENT_CARD). Zoe has already SAVED the event; the card
+  // shows it while the requester may still change it. Pushes (the executor's panel_item_card) carry NO words: open / changed /
+  // removed / close name the card, and the page fetches the item BY ID (GET /api/ui/panel/item-card), which says "gone" once it
+  // is closed, removed or erased. Touch changes go to POST /api/ui/panel/item-card. The card closes when Zoe stops LISTENING
+  // (a card opened by voice) or when its few seconds run out (one opened without a voice session); the server enforces both.
+  var EVC_FIRST_MS=12000,EVC_AFTER_DONE_MS=3000,EVC_LISTEN_END_MS=7000,EVC_TURN_MS=30000,EVC_RECHECK_MS=2000,
+    EVC_REMOVED_MS=1200,EVC_END_POLL_MS=150,EVC_END_WAIT_MS=4000,EVC_FADE_MS=200,EVC_CLOSE_RETRY_MS=1500;
+  var _evc=null,_evcSeq=0;      // _evcSeq: moves on every open and close, so a late fetch never paints a closed card
+  function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
+  function evcUrl(e){return '/api/ui/panel/item-card?panel_id='+encodeURIComponent(e.pid)+'&card_id='+encodeURIComponent(e.cid);}
+  function evcRender(){var e=_evc,m=document.getElementById('estModal');if(!e||!m||!e.f)return;
+    var left=e.until?(e.until-Date.now())/1000:null;
+    m.innerHTML=EVD.renderAddedCard(e.f,{guessed:e.guessed,editor:e.editor,dtHtml:e.editor==='when'?_dtHtml():'',
+      status:e.st,line:e.line,flash:e.flash,secsLeft:left});
+    e.flash=[];m.classList.add('on');m.onclick=evcClick;
+    if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}}
+  function evcTimer(e,name,ms,fn){if(e[name])clearTimeout(e[name]);e[name]=ms==null?null:setTimeout(function(){if(_evc===e)fn();},ms);}
+  function evcStop(){_evcSeq++;var e=_evc;if(!e)return;['tEnd','tCheck','tTick'].forEach(function(k){if(e[k])clearTimeout(e[k]);});_evc=null;}
+  function evcHide(){evcStop();var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
+    if(!c||RM){estClose();return;}c.classList.add('out');setTimeout(function(){if(!_evc)estClose();},EVC_FADE_MS);}
+  // Ended (listening stopped, its seconds ran out, Done): the server is told, the event stands.
+  // A failed close is retried once; one that still did not land is sent again on the next contact (a re-check, a reconnect).
+  // The server also ends a voice card on its own clock and on any non-follow-up turn, so a lost close never leaves it revisable.
+  var _evcOwed=null;
+  function evcCloseSend(pid,cid,again){return apiJson('POST','/api/ui/panel/item-card',{panel_id:pid,card_id:cid,op:'close'})
+    .then(function(){if(_evcOwed&&_evcOwed.cid===cid)_evcOwed=null;})
+    .catch(function(){if(again){setTimeout(function(){evcCloseSend(pid,cid,false);},EVC_CLOSE_RETRY_MS);}else{_evcOwed={pid:pid,cid:cid};}});}
+  // A change still on its way (queued or unanswered) is waited for first, up to EVC_END_WAIT_MS: the close ends the server's
+  // window, and a change behind it would be refused and lost. One that failed or never landed is SAID before the card goes.
+  function evcEnd(){var e=_evc;if(!e)return;
+    if(!e.endSaid&&(e.busy||Object.keys(e.want).length)){e.ending=(e.ending||0)+1;
+      if(e.ending*EVC_END_POLL_MS<=EVC_END_WAIT_MS){evcTimer(e,'tEnd',EVC_END_POLL_MS,evcEnd);return;}
+      e.want={};e.endFail=true;}
+    if(e.endFail&&!e.endSaid){e.endSaid=true;e.line='That change didn’t reach Zoe.';evcRender();evcTimer(e,'tEnd',EVC_AFTER_DONE_MS,evcEnd);return;}
+    evcCloseSend(e.pid,e.cid,true);evcHide();}
+  // Fetch THIS card's item by id and paint it; "gone" (closed, removed, erased) clears the card at once.
+  // A snapshot read before the person's latest touch change (e.rev moved) is stale: dropped, the change's own push refetches.
+  // One read while a change is still on its way keeps the person's values over the server's.
+  // Reads are applied in the order they were BEGUN: one that answers after a newer read was applied is dropped (a poll begun
+  // before a spoken change must never repaint over that change's own refresh).
+  function evcFetch(e,flash){var seq=_evcSeq,rev=e.rev,q=++e.rq;
+    return apiGet(evcUrl(e)).then(function(r){if(_evc!==e||seq!==_evcSeq||e.st==='removed')return;
+      if(r&&r.state==='unavailable'){evcBlank(e);return;}      // the read failed (not "gone"): the card stays, WITHOUT its words, and the re-check asks again
+      if(!r||r.state!=='open'||!r.data){evcHide();return;}
+      if(e.rev!==rev||q<e.rdone)return;
+      e.rdone=q;
+      var pend=evcPending(e);
+      var c=r.data.card||{};e.f=Object.assign({},r.data,pend);e.guessed=(c.guessed||[]).filter(function(k){return !(flash||[]).includes(k);});
+      if(e.editor==='when'&&!Object.keys(pend).length){_dtInit(e.f.date,e.f.time||null);e.dt0=_dtGet();}      // the steppers follow a spoken change
+      // a LISTENING card's end comes from the voice events (evcVoice), never from the server's deadline: that deadline is the turn
+      // timeout, and counting it here would keep the card up long after Zoe stopped listening (the re-check still ends a card the server closed)
+      if(c.window_ms!=null&&!c.listening){e.until=Date.now()+c.window_ms;evcTimer(e,'tEnd',c.window_ms,evcEnd);}
+      e.flash=(flash||[]).slice();evcRender();})
+    .catch(function(err){if(_evc!==e)return;if(/404|403/.test(String(err&&err.message)))evcHide();else evcBlank(e);});}
+  // A read that did not succeed says nothing about whether the event is still there (a close can have been lost): the words
+  // come off the screen until a read succeeds again. The card itself stays, so nothing jumps and the re-check goes on.
+  function evcBlank(e){var m=document.getElementById('estModal');if(_evc!==e||!m||!e.f)return;e.f=null;e.editor=null;
+    m.innerHTML='<div class="evcard"><div class="evcstat">Checking…</div></div>';m.classList.add('on');m.onclick=null;}
+  // The safety net: a close push can be lost, so the drawn card re-checks itself by id.
+  function evcCheckLoop(e){evcTimer(e,'tCheck',EVC_RECHECK_MS,function(){evcFetch(e).then(function(){if(_evc===e)evcCheckLoop(e);});});}
+  function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderAddedCard||!p.card_id)return false;
+    if(_evcOwed)evcCloseSend(_evcOwed.pid,_evcOwed.cid,false);      // the next contact: an owed close goes first
+    if(_evc&&_evc.cid===String(p.card_id))return true;
+    if(_evc)evcStop();
+    if(evdLive())evdClose();
+    _evcSeq++;
+    var e={pid:String(p.panel_id||''),cid:String(p.card_id),f:null,guessed:[],editor:null,st:'added',line:'',flash:[],until:null,
+      rev:0,want:{},busy:null,dt0:null,rq:0,rdone:0};
+    _evc=e;
+    evcTimer(e,'tEnd',EVC_FIRST_MS,evcEnd);      // no voice event at all (no follow-up window on this path): it ends
+    evcFetch(e);evcCheckLoop(e);return true;}
+  function evcSend(body){var e=_evc;if(!e)return Promise.resolve(null);body.panel_id=e.pid;body.card_id=e.cid;
+    return apiJson('POST','/api/ui/panel/item-card',body).then(function(r){if(_evc!==e)return r;
+      if(r&&(r.status==='closed'||r.status==='gone')){e.line=r.line||'';evcRender();evcTimer(e,'tEnd',1500,evcHide);}
+      else if(r&&r.status==='failed'){e.line=r.line||'';evcRender();}
+      return r;}).catch(function(err){if(_evc!==e)return null;
+        e.line=/auth|403/.test(String(err&&err.message))?'Only the person who added it can change it.':'That change didn’t reach Zoe.';
+        evcRender();return null;});}
+  // Touch changes go ONE at a time, in order, and only the newest value of a field still waiting is sent: rapid taps end on
+  // the last one, never on an earlier request that reached the server late.
+  function evcPending(e){var o=Object.assign({},e.want);if(e.busy&&!(e.busy.field in o))o[e.busy.field]=e.busy.value;return o;}
+  function evcPump(e){if(e.busy||_evc!==e)return;var k=Object.keys(e.want)[0];if(k==null)return;
+    var v=e.want[k];delete e.want[k];e.busy={field:k,value:v};
+    evcSend({op:'revise',field:k,value:v}).then(function(r){e.busy=null;e.rev++;      // a read begun before this answer is older than it: dropped
+      if(e.ending&&(!r||r.status==='failed'))e.endFail=true;evcPump(e);});}
+  function evcSet(field,value){var e=_evc;if(!e||!e.f)return;e.f[field]=String(value);e.rev++;e.want[field]=String(value);evcPump(e);}
+  // Only the field a stepper actually moved is sent (against what the steppers last showed), so stepping the day can never send
+  // back a time the person changed by voice meanwhile.
+  function evcDtChanged(){var e=_evc;if(!e||!e.f)return;var dt=_dtGet(),was=e.dt0||{};
+    if(dt.date&&dt.date!==was.date)evcSet('date',dt.date);
+    if(dt.time&&dt.time!==was.time)evcSet('time',dt.time);
+    e.dt0=dt;evcRender();}
+  function evcRemoved(e){e.st='removed';e.editor=null;evcRender();evcTimer(e,'tEnd',EVC_REMOVED_MS,evcHide);}
+  function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e||e.st==='removed')return;
+    if(ev.target===m){evcEnd();return;}
+    var chip=ev.target.closest('.evchip');
+    if(chip){evcSet('category',chip.getAttribute('data-cat'));e.editor=null;evcRender();return;}
+    var len=ev.target.closest('.evlen');
+    if(len){evcSet('duration',len.getAttribute('data-min'));evcRender();return;}
+    var b=ev.target.closest('[data-x]');
+    if(!b||ev.target.closest('.dtp'))return;          // a stepper: evcDtChanged sends it
+    var x=b.getAttribute('data-x');e.line='';
+    if(x==='close')evcEnd();
+    else if(x==='remove')evcSend({op:'remove'}).then(function(r){if(r&&r.status==='removed'&&_evc===e)evcRemoved(e);});
+    else if(x==='when'){e.editor='when';_dtInit(e.f.date,e.f.time||null);e.dt0=_dtGet();evcRender();}
+    else if(x==='cat'){e.editor='cat';evcRender();}
+    else if(x==='done'){e.editor=null;evcRender();}}
+  // The executor's panel_item_card: open, changed (refetch at once and flash those rows), removed, close.
+  function evcPush(p){p=p||{};if(p.kind&&p.kind!=='event')return false;
+    if(p.op==='open')return evcOpen(p);
+    var e=_evc;if(!e||String(p.card_id||'')!==e.cid)return false;      // a push about another card never touches this one
+    if(p.op==='changed'){evcFetch(e,(p.fields||[]).map(String));return true;}
+    if(p.op==='removed'){evcRemoved(e);return true;}
+    if(p.op==='close'){evcHide();return true;}
+    return false;}
+  // Zoe's listening, from the voice events this page already gets: a card opened by voice stays while she listens for a
+  // follow-up and ends when she stops (a window that closes unanswered: no transcript within its 5 s, plus slack).
+  function evcVoice(kind){var e=_evc;if(!e||e.until)return;
+    if(kind==='listening')evcTimer(e,'tEnd',EVC_LISTEN_END_MS,evcEnd);
+    else if(kind==='transcript')evcTimer(e,'tEnd',EVC_TURN_MS,evcEnd);
+    else if(kind==='done')evcTimer(e,'tEnd',EVC_AFTER_DONE_MS,evcEnd);}
+  function evcRecheck(){var o=_evcOwed;if(o)evcCloseSend(o.pid,o.cid,false);var e=_evc;if(e)evcFetch(e);}
+  // The session changed (clearPrivate): the card belongs to the session that drew it. Every pending answer, timer and push
+  // about it is dropped, so nothing of it is painted for the new session (the server ends the card on its own clock).
+  function evcDrop(){_evcOwed=null;evcStop();}
+  window.__zoeItemCard={push:evcPush,voice:evcVoice,recheck:evcRecheck,drop:evcDrop,live:function(){return evcLive();}};
+  // EVCARD-END
 
   // ---- Day: full-screen — today's events + reminders (+ comms when a source exists) ----
   function wireDay(){
@@ -5519,6 +5713,7 @@
     // transcript arrives. Safety timeout clears the state if no further
     // voice event lands (e.g. wake false-trigger).
     listening:function(){
+      if(window.__zoeItemCard)window.__zoeItemCard.voice('listening');
       // A wake is activity: on the night clock the orb is hidden and the dock is gone, so
       // the "listening" cue below would be invisible and the panel looked dead to "Hey Zoe".
       // Wake it first (show() clears the drift flags; the re-arm below runs after it).
@@ -5532,7 +5727,7 @@
       // here is what left the last answer on screen forever.
       armAutoHome(VOICE_HOLD_MS);
       if(_lisT)clearTimeout(_lisT);_lisT=setTimeout(function(){orb.classList.remove('listening');},20000);},
-    transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
+    transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;if(window.__zoeItemCard)window.__zoeItemCard.voice('transcript');orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
       window.__voiceArrivedAt=0;   // new turn — see listening()
       if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // the last turn's card does not sit over this turn
       _userTookOver=false;
@@ -5564,7 +5759,7 @@
       _askFallT=setTimeout(function(){_askFallT=null;askShowAnswer(heardNow,t);},1200);},
     // Zoe finished speaking: THIS is when the dwell clock should start.
     // d = the voice:done payload; "let's talk" opens/closes a conversation here.
-    done:function(d){orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
+    done:function(d){if(window.__zoeItemCard)window.__zoeItemCard.voice('done');orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
       if(d&&d.conversation_end)_voiceConvUntil=0;
       else if(d&&d.conversation_mode)_voiceConvUntil=Date.now()+VOICE_CONV_HOLD_MS;
       if(_cur!=='home'&&_cur!=='sleep'){_voiceScreen=true;armAutoHome();}}
@@ -5626,7 +5821,71 @@
   // guest. That press opens the mic instead - a verified voice asking "what's up?" opens the member's own short session.
   // The same holds for a member whose dot is lit by notifications alone (the proactive selector reports nothing): /pull would be
   // refused, so that press opens the verified listen too. Only a selector-reported item uses /pull.
-  var _pullT=null,_dotVoiceOnly=false;
+  // The press that needs NO voice (owner, 2026-11-24): a dot lit by notifications opens the LIST - POST /api/panel/notifications/open
+  // answers the card itself (a member session: their own; the kiosk: the household's wall-safe rows + one locked row), drawn by the
+  // same js/touch-review-cards.js. Nothing is spoken and no mic opens. The mic stays one press away: with the list open, or with no
+  // dot, the press listens as ever. Nothing to list (or a refusal) falls back to the listen.
+  // `_listOn` is the inbox poll's `notify_touch` (ZOE_NOTIFICATIONS_PANEL_TOUCH): absent = the press is EXACTLY the old one and
+  // /open is never asked - no round trip before the mic. null = not polled yet (unknown), so Settings knows to read the answer.
+  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false,_dotPull=false,_listOn=null,_touchSeen=false,_orbPoll=function(){};
+  // `_touchEl`: the card ELEMENT the orb press drew. A session change closes the notifications card only while that same node is still
+  // the one on screen: a card another source rendered replaces the node (showCard builds a new one), a card the session rejects does not.
+  var _touchEl=null;
+  function orbList(idlePrompt,more){   // `more`: the list on screen ran out of rows and asks for the next ones - never opens the mic
+    if(_convLive||_orbBusy)return;
+    _orbBusy=true;orb.classList.add('busy');
+    function listen(refused){panelVoice(refused?'Say "what\'s up?" - I\'ll check it\'s you':(idlePrompt||'Nothing new — ask Zoe anything'));}
+    var s0=sessKey();   // the list is a member's: painted only for the session that asked (SESSCHECK), a late answer is dropped
+    zfetch('/api/panel/notifications/open',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify({panel_id:_panelDevId()})},8000)
+      .then(function(r){return r.ok?r.json():null;})
+      .then(function(d){orb.classList.remove('busy');_orbBusy=false;
+        if(more&&!listOpen())return;   // the list was closed while the next rows were on their way: it stays closed
+        if(!sessLive(s0))return;
+        if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));
+          // DRAWN, not just sent: the card is refused when it is one member's and another member's voice session is open. Then the
+          // press must not do nothing - it opens the mic, which checks who is speaking.
+          if(listOpen()){_touchEl=document.getElementById('zvs-card');return;}
+          if(!more)listen(true);return;}
+        if(d)_orbPoll();
+        if(!more)listen(!d);})
+      .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0)&&!more)listen(true);});
+  }
+  function listOpen(){return !!(window.ZoeVoiceSession&&window.ZoeVoiceSession.cardKind&&window.ZoeVoiceSession.cardKind()==='notifications');}
+  // A row of a member's card opens a screen that reads with THIS page's session, so the card must be this page's member's:
+  // the card's own member (not merely whoever's voice session is open now) is this page's member, and an open voice session
+  // is that member's too. Unknown on any side = no.
+  function voiceCardIsMine(){var u=sessionMember(),v=window.ZoeVoiceSession,low=function(x){return String(x||'').toLowerCase();},
+    own=low(v&&v.cardMember&&v.cardMember()),s=(v&&v.state)?v.state():null,me=low(u&&u.user_id);
+    if(!me||!own||own!==me)return false;
+    return !(s&&s.open)||low(s.member_id)===me;}
+  window.ZoeCardMine=voiceCardIsMine;   // js/touch-review-cards.js asks it before it opens a member's row out to its full words
+  // What this page KNOWS of ZOE_NOTIFICATIONS_PANEL_TOUCH (the inbox poll's `notify_touch`, no request of its own): js/touch-review-cards.js
+  // makes its `zoe:card-acted` / `zoe:card-more` events only while this says yes. Flag off (or not yet polled) = no event object at all.
+  window.ZoeNotifyTouch=function(){return _listOn===true;};
+  // A private card is one member's: when a voice session opens for SOMEONE ELSE the card goes (it arrived with no session open,
+  // by PIN or a moment before the other member spoke). Flag off (no `notify_touch`): the card is left as it was, as before.
+  window.addEventListener('zoe:voice-session',function(e){if(!_listOn)return;var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,
+    own=String((v&&v.cardMember&&v.cardMember())||'');
+    if((d.state==='open'||d.state==='renewed')&&own&&own!==String(d.member_id||'')&&v.closeCard)v.closeCard();});
+  // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
+  window.addEventListener('zoe:card-open',function(e){var t=String((e&&e.detail&&e.detail.target)||'');
+    if(t==='voice'){panelVoice('Say "what\'s up?" - I\'ll check it\'s you');return;}
+    if(!FULL[t]&&!CARD[t])return;
+    // The transcript check reads with the member's own session or a transcript-check card token; this list's token is neither (the
+    // voice card that carries one does its own hand-off, zoe:voice-card above). A page with no member session must not be walked into it.
+    if(t==='checks'&&!sessionMember()){toast('Sign in to open the transcript check');return;}
+    // A card a verified VOICE opened is that member's; a screen opened from it reads with this page's own session. With no member
+    // session here that is the guest view, where the row just tapped is not shown: the card stays up and says why instead.
+    // "A member session" is not enough: the page may be signed in as ANOTHER member than the card's, and the row would open that one's screen.
+    if(e.detail.voice===true&&!voiceCardIsMine()){toast('Sign in on this panel to open that');return;}
+    if(window.ZoeVoiceSession&&window.ZoeVoiceSession.closeCard)window.ZoeVoiceSession.closeCard();
+    show(t);});
+  // A row cleared (or answered): the dot is re-read now, not at the next minute's poll. Flag off (no `notify_touch`): no extra poll.
+  window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});
+  // The list ran out of shown rows with more waiting ("And N more"): fetch the next ones into the same card. Flag off: nothing.
+  // Only for a card this page opened by a press (`touch`): a card a verified voice opened is never swapped for this page's list.
+  window.addEventListener('zoe:card-more',function(e){if(!(e&&e.detail&&e.detail.touch===true))return;
+    if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)||'')==='notifications')orbList('',true);});
   function orbPull(){
     if(_convLive||_orbBusy)return;
     _orbBusy=true;
@@ -5645,8 +5904,25 @@
       })
       .then(function(){_orbBusy=false;});
   }
+  // A tap is pointerdown THEN click, and js/touch-voice-session.js closes a card on a pointerdown outside it (capture, on document) -
+  // the orb included - so by the orb's click the list is already gone. Whether the list was open is read when a press on the ORB
+  // begins: window capture runs before any document listener. Flag off: one flag read, nothing kept.
+  var _downOpen=false;
+  window.addEventListener('pointerdown',function(e){if(!_listOn)return;var t=e&&e.target;_downOpen=!!(t&&(t===orb||(orb.contains&&orb.contains(t)))&&listOpen());},true);
+  function downOpen(){var w=_downOpen;_downOpen=false;return w;}
+  // Touch notifications on: true = the press was the list's (the mic on the list's second press, or the list itself); false = the
+  // old press decides. A selector-reported item (`_dotPull`) skips the list and pulls aloud.
+  function orbPressList(idlePrompt){
+    var free=!orb.classList.contains('busy')&&!orb.classList.contains('listening'),ready=free&&orb.classList.contains('has');
+    // Settings "Show the card" is the only press with a prompt; with the list, its fallback words say the list was empty
+    if(downOpen()||listOpen()){panelVoice();return true;}
+    if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt&&'Nothing new — say “what’s up?” to hear the rest');return true;}
+    return false;
+  }
   // ONE press path: the orb, and Settings › Notifications "Show the card" (with its own prompt when there is no dot to collect).
+  // Flag off: one flag read (`_listOn`), then MAIN'S OWN LINES. On: the list's part first (`orbPressList`), then the same lines.
   function orbPress(idlePrompt){
+    if(_listOn&&orbPressList(idlePrompt))return;
     var ready=orb.classList.contains('has')&&!orb.classList.contains('busy')&&!orb.classList.contains('listening');
     if(ready&&_dotVoiceOnly)panelVoice('Say "what\'s up?" - I\'ll check it\'s you');
     else if(ready)orbPull();
@@ -5660,15 +5936,21 @@
   // `notify_any` (the kiosk poll) is a bare boolean: someone in the house has a non-private one waiting - never a count or whose.
   (function(){
     function paint(on,review,voiceOnly){_dotVoiceOnly=!!(on&&voiceOnly);orb.classList.toggle('has',!!on);orb.classList.toggle('review',!!review);}
+    // What only the touch press reads (`_dotNotes`: the dot is lit by notifications; `_dotPull`: a selector item is waiting).
+    // ... and, the first time a poll says on, a Settings list already open (drawn as main before the page knew) is wired again.
+    function paintTouch(d,on,pullable){if(!_touchSeen){_touchSeen=true;if(typeof _cur!=='undefined'&&_cur==='settings'&&typeof wireSetNotes==='function')wireSetNotes();}_dotNotes=!!(on&&(!!(d&&!d.quiet&&d.notify_any===true)||!!(d&&!d.quiet&&d.notify>0)));_dotPull=!!(on&&pullable);}
     function poll(){
       var s=sid();if(!s){paint(false,false);return;}
       zfetch('/api/proactive/inbox',{headers:{'X-Session-ID':s},credentials:'include',signal:reqSig(8000)})
         .then(function(r){return r.ok?r.json():null;})
         .then(function(d){var mine=!!(d&&!d.quiet&&((d.enabled&&d.count>0)||d.notify>0));
           var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);
-          paint(mine||!!(d&&!d.quiet&&d.notify_any===true),!!(d&&d.review===true&&!d.quiet),!pullable);})
+          paint(mine||!!(d&&!d.quiet&&d.notify_any===true),!!(d&&d.review===true&&!d.quiet),!pullable);
+          // the poll's ONE read of the flag, and the one choice it makes: off, nothing past main's line runs
+          if(_listOn=!!(d&&d.notify_touch===true))paintTouch(d,mine||!!(d&&!d.quiet&&d.notify_any===true),pullable);})
         .catch(function(){});
     }
+    _orbPoll=poll;
     poll();setInterval(poll,60000);
     document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});
   })();
@@ -5853,11 +6135,11 @@
     }).catch(function(){});}catch(e){}
 })();
 </script>
-<script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-4"></script>
-<script src="/js/touch-review-cards.js?v=rc-2"></script>
+<script src="/js/touch-event-detail.js?v=ed-7"></script>
+<script src="/js/touch-voice-session.js?v=vs-7"></script>
+<script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
+<script src="/js/touch-ui-executor.js?v=estate-15-item-card"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>
 </body>
 </html>

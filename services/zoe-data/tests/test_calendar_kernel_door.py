@@ -41,7 +41,7 @@ from test_os_shadow import SVC
 
 pytestmark = pytest.mark.ci_safe
 
-ON_MAIN = json.loads((Path(__file__).parent / "fixtures" / "calendar_as_on_main.json").read_text("utf-8"))
+ON_MAIN = scenarios.expected_now(json.loads((Path(__file__).parent / "fixtures" / "calendar_as_on_main.json").read_text("utf-8")))      # main's record + the named intended difference
 OTHER_FLAGS = ("ZOE_OS_LISTS", "ZOE_OS_REMINDERS", "ZOE_OS_ALARMS")
 SEEDED = 7                          # the events every scenario world starts with
 

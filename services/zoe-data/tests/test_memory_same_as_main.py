@@ -37,7 +37,8 @@ rule and as the model, a richer fact) and its held beliefs, a named-relations li
 the per-turn extractor's new row and the background save's fallback.
 
 Left out on purpose: access ticks (bookkeeping on every recall). The ten call sites in ``NOT_RUN`` below cannot write a row a
-member authored (derivation: the docstring of ``NOT_RUN``).
+member authored (derivation: the docstring of ``NOT_RUN``), plus the two rejects (the history's ``_reject_versions``, the replay's
+``finish_parked`` with physical erase OFF) that main has no behaviour for (see their entries in ``NOT_RUN``).
 
 Every scenario runs with NO model and NO database: an unscripted request to the model fails as an unreachable endpoint does
 (``memory_scenarios.Model``), so a record never depends on whether this box's brain is listening, and the stores
@@ -202,21 +203,34 @@ def _row(record, row_id):
 #: the call sites of a mutating ``MemoryService`` method (``tests/memory_writers.py`` ``SITES``, itself checked against the code
 #: by ``test_memory_one_writer.py``) that NO scenario runs through its real function: (module, function, method). Exact, so
 #: the list cannot grow unseen: a new call site must be run by an entry scenario or be added here.
-#: What is left is the ten sites that cannot create, edit, relink, archive, supersede or delete a row a MEMBER authored
+#: What is left is the nine sites that cannot create, edit, relink, archive, supersede or delete a row a MEMBER authored
 #: (re-derived from the code, 2026-11-23): each only ``ingest``s a NEW row under an inferred writer label that the service
 #: never ranks as the member's words (``ingest`` never retires or rewrites another row: only a same-source row still pending
-#: under the same id is overwritten) - the hindsight candidate (pending), the synthesis insight, the music-taste digest, the
+#: under the same id is overwritten) - the synthesis insight, the music-taste digest, the
 #: profile analysis, the baseline and prompt-packet seeders; or erases only ids its own night write just CREATED (the
 #: synthesis undo, ``_undo_night_write``); or records a held candidate under the model's label (``_edge_may_change``); or
 #: deletes a harness-shaped id that is refused when it is a registered account (``forget_synthetic_user``).
 NOT_RUN = {
-    ("hindsight_retain_candidates.py", "create_hindsight_retain_candidate", "ingest"),
     ("memory_digest.py", "_synthesis_pass", "erase_rows"), ("memory_digest.py", "_synthesis_pass", "ingest"),
     ("memory_digest.py", "run_music_taste_digest", "ingest"), ("mempalace_baseline.py", "run_mempalace_baseline", "ingest"),
     ("person_extractor.py", "_edge_may_change", "record_candidate"),
     ("routers/memories.py", "forget_synthetic_user", "delete_user"), ("routers/user_profile.py", "analyze_profile", "ingest"),
     ("zoe_memory_prompt_packet_measure.py", "seed_prompt_packet_measure_memories", "ingest"),
     ("memory_service.py", "_undo_night_write", "erase_rows"),
+    # The screen / guardian forget's whole-history walk (#2766): it rejects the OTHER versions of a row the member (or their guardian)
+    # asked to forget. ``main`` has no such step - its forget takes the row and its twins only - so there is no main record for a
+    # scenario to equal; the behaviour is pinned by ``test_memory_space_sources.py`` (history deeper than 64, wider than 1,000,
+    # a loop, a failed read, a retired target) and its writer is listed in ``tests/memory_writers.py`` (``passes_on``).
+    ("memory_space.py", "_reject_versions", "review"),
+    # The repeat of a screen / guardian forget whose target is already erased (#2766) finishes the erase it noted. ``main`` has no such
+    # step (its repeat answers "gone"), so no main record exists; pinned by ``test_memory_space_sources.py`` (the failed-scrub and
+    # exception-between-delete-and-scrub tests).
+    ("memory_space.py", "_finish_marked", "erase_rows"),
+    # The replay of a parked forget with physical erase OFF (#2766) rejects the parked rows it finds still approved: on ``main`` it
+    # returned with them untouched, so they stayed readable for ever. No main record exists for that state (the scenario above runs
+    # with erase ON, where the replay is unchanged - its record still equals main's); pinned by ``test_memory_space_sources.py``
+    # (``test_a_crash_with_physical_erase_off_is_finished_by_the_replay_every_row_rejected``).
+    ("turn_forget.py", "finish_parked", "review"),
 }
 
 #: the writer scenarios: what each must reach AS THE DIRECT CALLER, and the negative control run for it (the change made at that

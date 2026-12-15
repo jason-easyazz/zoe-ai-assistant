@@ -129,6 +129,12 @@ os.environ.setdefault("ZOE_HOST_LAN_IP", "192.168.1.218")
 # The session-wide value, kept so test_live_store_isolation can prove this layer on its own (the per-test fixture overrides the variable).
 os.environ["ZOE_TEST_SESSION_WARM_SPEAKER_STATE"] = os.environ["ZOE_WARM_SPEAKER_STATE"]
 
+# ``forget_session`` (stdlib-only) keeps its epochs at a module-level path under ``~/.zoe`` with no env knob. Session-wide pin here, so a
+# module-scoped fixture or a thread that outlives its test still cannot reach the live file; the autouse fixture below adds per-test isolation.
+import forget_session as _forget_session  # noqa: E402
+
+_forget_session._PATH = type(_forget_session._PATH)(ZOE_TEST_STORE_DIR) / "forget_session_epochs.json"
+
 
 import pytest  # noqa: E402
 
@@ -254,6 +260,22 @@ def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
     local_text_logs._TURN_EPOCH.set(None)
 
 
+def pytest_configure(config) -> None:
+    """Arm the offline guard for the OFFLINE TIER's files in this lane (tools/ci/offline_guard.py): a tier test that
+    reaches for a non-loopback address fails by name. Pinned by tests/unit/test_offline_tier.py."""
+    if any(getattr(p, "ZOE_OFFLINE_GUARD_PLUGIN", False) for p in config.pluginmanager.get_plugins()):
+        return                                # already loaded with -p (offline_tier.py, --offline-tier)
+    import importlib.util
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tools", "ci", "offline_guard.py")
+    if not os.path.isfile(src) or config.pluginmanager.has_plugin("offline_guard"):
+        return                                # a copy of this conftest outside the repo (isolation tests), or already registered
+    spec = importlib.util.spec_from_file_location("offline_guard", src)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("offline_guard", mod)
+    spec.loader.exec_module(mod)
+    config.pluginmanager.register(mod, "offline_guard")
+
+
 @pytest.fixture(autouse=True)
 def _exact_words_in_process_index():
     """The owner's verbatim-turn index (``exact_words``) is a Postgres table in production; no test has that pool. Since
@@ -309,6 +331,19 @@ def _self_review_private_dirs(monkeypatch, tmp_path):
     monkeypatch.setenv("ZOE_SELF_REVIEW_IMPROVER_DIR", str(tmp_path / "self-improver"))
     monkeypatch.setenv("ZOE_NIGHT_EXTRACT_DIR", str(tmp_path / "night-extract"))     # the shadow night pre-pass's proposals: the cascade / member erase use a per-test dir
     yield
+
+
+@pytest.fixture(autouse=True)
+def _forget_session_epochs_off_the_live_home(monkeypatch, tmp_path):
+    """``forget_session`` persists each member's latest-forget epoch to ``~/.zoe/forget_session_epochs.json`` and has no env knob, so
+    every test whose forget changed something wrote the box's LIVE file (measured 2026-11-14 with a throwaway HOME: 22 ``ci_safe``
+    files, real member ids among the keys), and the epochs an earlier test left there changed the sidecar session id a later test saw
+    (``test_flue_client_wire`` failed on a home that had run the suite before). Each test gets its own file and an empty table."""
+    import forget_session
+
+    monkeypatch.setattr(forget_session, "_PATH", tmp_path / "forget_session_epochs.json")
+    monkeypatch.setattr(forget_session, "_EPOCH", {})
+    monkeypatch.setattr(forget_session, "_LOADED", False)
 
 
 @pytest.fixture(autouse=True)

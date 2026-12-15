@@ -49,6 +49,14 @@ with open(_GIT_CONFIG, "w", encoding="utf-8") as _fh:
     _fh.write("[user]\n\tname = Zoe Test\n\temail = zoe-test@example.invalid\n")
 os.environ.update(GIT_CONFIG_GLOBAL=_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
 
+# ``forget_session`` (stdlib-only) keeps its epochs at a module-level path under ``~/.zoe`` with no env knob. Session-wide pin here, so a
+# module-scoped fixture or a thread that outlives its test still cannot reach the live file; the autouse fixture below adds per-test isolation.
+_STATE_DIR = tempfile.mkdtemp(prefix="zoe-unit-state-")
+atexit.register(shutil.rmtree, _STATE_DIR, ignore_errors=True)
+import forget_session as _forget_session  # noqa: E402
+
+_forget_session._PATH = Path(_STATE_DIR) / "forget_session_epochs.json"
+
 
 def _repo_module_names() -> frozenset[str]:
     names = {p.stem for p in _ZOE_DATA.glob("*.py") if not p.name.startswith(("test_", "__"))}
@@ -83,6 +91,22 @@ def _evict_stubs() -> dict[str, str]:
     for name in stubs:
         sys.modules.pop(name, None)
     return stubs
+
+
+def pytest_configure(config) -> None:
+    """Arm the offline guard for the OFFLINE TIER's files in this lane (tools/ci/offline_guard.py): a tier test that
+    reaches for a non-loopback address fails by name. Pinned by tests/unit/test_offline_tier.py."""
+    if any(getattr(p, "ZOE_OFFLINE_GUARD_PLUGIN", False) for p in config.pluginmanager.get_plugins()):
+        return                                # already loaded with -p (offline_tier.py, --offline-tier)
+    import importlib.util
+    src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "ci", "offline_guard.py")
+    if not os.path.isfile(src) or config.pluginmanager.has_plugin("offline_guard"):
+        return                                # a copy of this conftest outside the repo (isolation tests), or already registered
+    spec = importlib.util.spec_from_file_location("offline_guard", src)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("offline_guard", mod)
+    spec.loader.exec_module(mod)
+    config.pluginmanager.register(mod, "offline_guard")
 
 
 def pytest_collectstart(collector) -> None:
@@ -179,6 +203,27 @@ def _harness_quiet_hours_not_wall_clock(monkeypatch):
     (both checks skipped, no ssh). ``test_harness_quiet.py`` clears it in its own autouse fixture, which runs
     after this one, so the real hours and panel rules are still tested there."""
     monkeypatch.setenv("ZOE_HARNESS_FORCE", "1")
+
+
+@pytest.fixture(autouse=True)
+def _forget_session_epochs_off_the_live_home(monkeypatch, tmp_path):
+    """``forget_session`` persists each member's latest-forget epoch to ``~/.zoe/forget_session_epochs.json`` and has no env knob, so
+    every test whose forget changed something wrote the box's LIVE file (measured 2026-11-14 with a throwaway HOME: 22 ``ci_safe``
+    files, real member ids among the keys), and the epochs an earlier test left there changed the sidecar session id a later test saw
+    (``test_flue_client_wire`` failed on a home that had run the suite before). Each test gets its own file and an empty table."""
+    import forget_session
+
+    monkeypatch.setattr(forget_session, "_PATH", tmp_path / "forget_session_epochs.json")
+    monkeypatch.setattr(forget_session, "_EPOCH", {})
+    monkeypatch.setattr(forget_session, "_LOADED", False)
+
+
+@pytest.fixture(autouse=True)
+def _night_extract_off_the_live_home(monkeypatch, tmp_path):
+    """The shadow night pre-pass keeps its proposals and erase marks under ``~/.zoe/night-extract`` unless ``ZOE_NIGHT_EXTRACT_DIR``
+    is set; a member erase reaches it. The zoe-data lane pins it per test, this lane did not (``test_memory_service_fixes.py`` wrote
+    ``.erased.json`` and ``.lock`` there)."""
+    monkeypatch.setenv("ZOE_NIGHT_EXTRACT_DIR", str(tmp_path / "night-extract"))
 
 
 @pytest.fixture(autouse=True)

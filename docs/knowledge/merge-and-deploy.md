@@ -123,9 +123,10 @@ with the mandatory gate never running — a gate that can silently not-run is no
   It is `docs/` and not every `*.md` on purpose: the persona `services/zoe-core/SOUL.md` is read at runtime.
   Like any change to this file it takes effect for the deploy AFTER the one that carries it.
 - **A deploy waits out an open night window.** The first step of `deploy.yml` ("Wait out an open night window")
-  polls every 30 s while `~/.zoe/night-window/WINDOW_OPEN` exists (the 12B window has stopped zoe-data, the 4B,
-  Kokoro and the router), up to 75 min, and FAILS LOUDLY after that rather than restart zoe-data beside the loaded
-  12B. Re-run the deploy once the window has ended. The "Restart zoe-data" step repeats the same bounded wait
+  polls every 30 s while `zoe-night-window.service` is active (the whole night flow, start to last stage) or
+  `~/.zoe/night-window/WINDOW_OPEN` exists (the 12B window has stopped zoe-data, the 4B, Kokoro and the router),
+  up to 250 min, and FAILS LOUDLY after that rather than restart zoe-data beside the loaded 12B. An unreadable
+  unit state counts as active. Re-run the deploy once the flow has ended. The "Restart zoe-data" step repeats the same bounded wait
   immediately before `systemctl --user restart`, so a window that opens mid-deploy is not restarted beside either
   (it deliberately does NOT take `/tmp/zoe-brain-window.lock`, which benches and landings hold for hours; the
   remaining race is the instant between that check and the restart). Pinned by `tests/unit/test_deploy_night_window_wait.py`.
@@ -194,8 +195,9 @@ and is still the deploy's `target` — i.e. nothing merged after it before its d
    The window frees ~2 GB; hold the other PRs (drop `auto-merge`) while a voice PR lands, or it goes behind again. The PR's `voice-gate` check re-runs green
    (`--expect-revision <head> --allow-reuse`).
 3. **Nothing may overwrite the artifact** before the deploy reads it — it is a single shared slot
-   (`~/.cache/zoe/voice_regression_last.json`): no other PR's probe, and not the nightly
-   `zoe-voice-regression.timer` (04:30), which replays the LIVE checkout and replaces it.
+   (`~/.cache/zoe/voice_regression_last.json`): no other PR's probe, and not the night flow's
+   voice-regression stage (it runs inside `zoe-night-window.service`, which pauses landings for its whole run; on a night the unit
+   did not finish, the 04:00-04:55 slot is held for the separate regression-service path), which replays the LIVE checkout and replaces it.
 4. **Merge** (squash, never `--admin`). The deploy log should read
    `voice-gate: OK — voice replay-gate PASS (… tree-identical to <merge-sha> …)`, or, when the evidence
    is for an earlier head of the PR, `… REUSED evidence for <probed> at <merge-sha>: N path(s) differ …`.
@@ -211,17 +213,17 @@ and is still the deploy's `target` — i.e. nothing merged after it before its d
 ### Landing a panel-program PR (owner, 2026-11-15: "panel programs should be tested")
 
 The panel's own voice programs (`scripts/setup/zoe_voice_*.py`, `zoe_enroll_flow.py`, the
-`zoe-voice.service` unit, `deploy-pi-voice.sh`, `pi_voice_daemon_install.sh`, `pi-requirements.txt`)
+`zoe-voice.service` unit, `panel_care.py`, `pi_voice_daemon_install.sh`, `pi-requirements.txt`)
 are voice scope (`VOICE_PATH_WIDE_PATTERNS` in `scripts/maintenance/voice_gate_check.py`), so they land
 through the voice lander with a replay, never through the docs chain on CI alone. The replay proves the
 server side the panel talks to; the panel program itself is proven by its own tests in CI and then by
 the deploy, which is a separate step on the Pi and goes in this order:
 
-1. `DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh` from a clean checkout of the merged `main`: read
-   the plan (the files it would ship, the backup suffix, any unit it would install).
-2. Only then the real `bash scripts/setup/deploy-pi-voice.sh`, then on the Pi
-   `systemctl --user restart zoe-voice` and one spoken turn (wake word, a short command, a reply).
-3. Rollback is the deploy's own `.bak-<suffix>` copies.
+1. `python3 scripts/setup/panel_care.py deploy --dry-run` from a clean checkout of the merged `main`: read
+   the plan (what the panel runs now, the files it would ship, the backup suffix).
+2. Only then the real `python3 scripts/setup/panel_care.py deploy` (it restarts and verifies the daemon itself,
+   and reverts on any failed check), then one spoken turn (wake word, a short command, a reply).
+3. Rollback by hand is the deploy's own `.bak-<suffix>` copies: `docs/knowledge/panel-care.md`.
 
 ### Reusing replay evidence across a voice-free update (since 2026-11-11)
 
@@ -380,36 +382,45 @@ sidecars, HACS, …) do **not** block and are gitignored. The runner's `reset --
 The rule itself lives in [scripts/AGENTS.md](../../scripts/AGENTS.md) ("Brain-window quiet hours"), and is a
 **measured pause**, not a fixed blackout (owner decision 2026-10-19, replacing the 01:50-04:55 span of 2026-10-13):
 
-- voice landings and harnesses (including `land_voice_pr.sh`) do not START from 01:55 until tonight's window has
-  finished (fallback: paused until 03:30 if the window never ran), nor in 04:00-04:55 (the nightly 04:30 voice
-  regression owns the single voice-gate artifact slot);
-- deploys (merges that trigger `deploy.yml`) pause from 02:25 (the window starts its pre-sleep phase at 02:30) until the window has finished (same 03:30 fallback);
+- the night is ONE flow run by one unit, `zoe-night-window.service` (timer 02:00): pre-sleep stages (training prep,
+  backup, memory export), Zoe asleep from about 02:20 until 03:55 at the latest, then the awake stages (router finish,
+  voice regression, code-tool restart, off-box backup, backup verify) inside the same unit until 05:50 at the latest
+  ([night-flow-plan-2026-12-01.md](night-flow-plan-2026-12-01.md));
+- voice landings and harnesses (including `land_voice_pr.sh`) do not START from 01:55 until tonight's unit has
+  finished (fallback: paused until 03:30 if the unit never ran); the pause is released the moment the unit goes
+  inactive, not at a fixed time. The fixed 04:00-04:55 slot (the replay owns the single voice-gate artifact slot) is
+  held ONLY on a night the unit did not finish, for the old separate regression-service path;
+- deploys (merges that trigger `deploy.yml`) pause from 01:55 until the unit has finished (same 03:30 fallback);
+  `deploy.yml` itself waits while the unit is active or the window marker exists, bounded at 250 minutes, and treats an
+  unreadable unit state as active;
 - agent test runs pause while the night window or `zoe-backup.service` is active;
 - any work at all pauses while `zoe-night-window.service` is active;
 - one-night override (2026-11-28): `~/.zoe/agent-tools/night-skip`, written after midnight with that day's date (`date +%F`),
-  lifts the 01:55/02:25 fall-backs and that night's 02:20 deadline, only while `zoe-night-window.timer` is inactive (the 04:00-04:55 replay slot still holds).
+  lifts the 01:55 fall-backs and that night's 01:50 deadline, only while `zoe-night-window.timer` is inactive (the 04:00-04:55 slot held on a night the unit did not finish still holds).
   Per night only, never a running window; meant for a night whose window was cancelled, so it costs that night's 12B jobs and backup;
-- unchanged: nothing may hold `/tmp/zoe-brain-window.lock` or be a live lander past the window's 20-min busy grace
-  (gone by 03:10). Since 2026-10-27 the lander enforces this itself against `night_busy.sh deadline` (the next 02:20):
+- unchanged: nothing may hold `/tmp/zoe-brain-window.lock` or be a live lander past the window's 20-min busy grace,
+  i.e. gone before the pre-sleep stops. The lander enforces this itself against `night_busy.sh deadline` (the next 01:50):
   gate first, every wait deadline-bounded, no probe start with under 25 min left, lock held only for the probe, post-probe
-  CI wait bounded. The window waits for a held lock instead of refusing, and retries at 03:05 / 03:15 (see
+  CI wait bounded. The window waits for a held lock instead of refusing, and retries at 03:05 / 03:15 only after a refused start (see
   [night-window.md](night-window.md) section 16).
+  The lander takes its night gate and that deadline from ONE call (`night_busy.sh voice-deadline`, one clock reading, 2026-12-07): asked in two
+  calls, "may run" at 01:54:59 could be followed a second later by tomorrow's deadline, a day of budget across tonight's window.
 
 The operator-local gate that landers consult is `~/.zoe/agent-tools/night_busy.sh voice|deploy|test` (exit 0 =
 pause, 1 = may run). This section keeps the why.
 
-**The measurement.** `zoe-night-window.service` was observed 2026-10-12 to 2026-10-18: it started at 02:50 (plus up
-to 2 min timer jitter) and finished between 02:52 and 03:10 every night - roughly 15 minutes, not the "about an
-hour, over by 03:55" the 2026-10-13 span was sized for. The owner asked "doesn't the night brain only take like 15
-minutes", and the answer was yes, so the pause now tracks the window (`ExecMainExitTimestamp` after 02:45 means
-tonight's has finished) with a 03:30 fallback instead of idling the box for 3 h 5 min.
+**The measurement.** `zoe-night-window.service` was observed 2026-10-12 to 2026-10-18 (when it started at 02:50 and
+finished between 02:52 and 03:10 every night - roughly 15 minutes, not the "about an hour, over by 03:55" the
+2026-10-13 span was sized for). The owner asked "doesn't the night brain only take like 15 minutes", and the answer
+was yes, so the pause tracks the unit (active-state check, and `ExecMainExitTimestamp` after 01:55 means tonight's
+has finished) with a 03:30 fallback instead of idling the box for a fixed span.
 
-The 12B night window (`scripts/night/night_window.py`, timer 02:30 +0-2 min - backup + export first, sleep at about 02:50; see [night-window.md](night-window.md))
+The 12B night window (`scripts/night/night_window.py`, timer 02:00 +0-2 min - pre-sleep stages first, sleep at about 02:20; see [night-window.md](night-window.md))
 takes the **brain**. On 2026-10-13 a lander that was sleeping (waiting, but still a live `land_voice_pr.sh`
-process) at 02:50 made the window wait and then refuse, and the 12B night was lost. That incident is why a voice
+process) when the window reached its stops made the window wait and then refuse, and the 12B night was lost. That incident is why a voice
 lander must not start from 01:55 (a lander holds the brain-window lock for up to ~45 min) and why a deploy, whose
-`zoe-data` restart collides with the window's stops, pauses from 02:25. The 04:00-04:55 voice pause is the
-nightly voice regression, not the window.
+`zoe-data` restart collides with the pre-sleep stages and the window's stops, pauses from 01:55. The 04:00-04:55 voice pause is the
+old separate regression-service slot, held only on a night the unit did not finish.
 
 What the window does about it (read-only facts, pinned by `tests/unit/test_night_window_landing_contract.py`):
 
@@ -749,3 +760,7 @@ matched a symlink) and `tests/unit/test_no_tracked_symlinks.py`. After the fix d
     systemctl --user restart flue-zoe-telegram
 
 Never commit a worktree's `node_modules` symlink; the guard test fails any tracked symlink into `/home/` or any tracked `node_modules`.
+
+## Docs-only CI fast path (2026-12-06)
+
+`validate.yml` starts with a `changes` job (`tools/ci/changed_scope.py`). On a pull request whose every changed path is a plain docs markdown file - `.md` under `docs/` or at the repo root, not `AGENTS.md`/`CLAUDE.md`, not under `docs/research/` (a test scans it), and whose file name no test or tool mentions (`git grep -F` over the non-markdown tracked files) - the heavy lanes (`zoe-auth`, the zoe-data and tests/unit shards, `collect`, and the informational `zoe-data-py312`) skip their install and test STEPS. The jobs still run and conclude `success` in seconds, so `validate`'s rule "every needed job must SUCCEED, skipped is red" is unchanged; `validate` only skips the shard-ledger proof (no shard ran, nothing to partition). Still run on a docs PR: `checks` (validate_structure, critical files, actionlint, Alembic), a household-data canary step in `checks` (the shards that normally carry it are skipped; same missing-key policy as `tests/unit/test_privacy_canary.py`), `secret-scan`, and the verdict. Fails closed: a push, a merge_group event, a checkout that is not a merge commit (diffed locally, never read from the API), an empty list, 2900+ files or any doubt is `docs_only=false` = every lane runs, exactly as before. Pinned by `tests/unit/test_ci_docs_only_fast_path.py`. To switch it off, make the `changes` step print `docs_only=false` (or delete the `needs: [changes]` gating) - nothing else depends on it.

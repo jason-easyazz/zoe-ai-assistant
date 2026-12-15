@@ -56,9 +56,12 @@ services:
     # Require both GREEN. Runbook (incl. the YouTube Music
     # re-auth risk on restart): docs/knowledge/music-ytdlp-js-runtime.md
     #
-    # Digest of ghcr.io/music-assistant/server:2.10.3 (released 2026-09-11; closes
-    # GHSA-5fch-fp25-3g2p, GHSA-m6c2-h3pf-84q7, GHSA-j369-4c4w-7qmq on 2.8.7, which
-    # matters because network_mode:host puts :8095 on the LAN). Previous pin:
+    # Digest of ghcr.io/music-assistant/server:2.10.16 (built 2026-12-10; the vendor's
+    # security update, and like every 2.9.9+ release it closes GHSA-5fch-fp25-3g2p,
+    # GHSA-m6c2-h3pf-84q7, GHSA-j369-4c4w-7qmq on 2.8.7, which matters because
+    # network_mode:host puts :8095 on the LAN). The live container was moved
+    # 2.8.7 -> 2.10.16 on 2026-12-14 (runbook). Previous pins:
+    # 2.10.3 @ sha256:885872224fa541c0faefc936625c939ba705a00e89c180f89e877f58448ea5d5 (never ran live),
     # 2.8.7 @ sha256:eef3ee7810d0e4702afa4a0ff55b10bbbfcaa16c98a277fe1b7f4cb6d5d426b4.
     #
     # ADOPT ONLY VIA THE B0.12 RECIPE (runbook below): DEPLOY zoe-data first.
@@ -72,7 +75,7 @@ services:
     # zoe-data that predates that switch would make the panel's Reconnect report
     # success and leave the stale cookie in place.
     # Runbook: docs/knowledge/music-ytdlp-js-runtime.md (B0.12 recipe).
-    image: ghcr.io/music-assistant/server@sha256:885872224fa541c0faefc936625c939ba705a00e89c180f89e877f58448ea5d5
+    image: ghcr.io/music-assistant/server@sha256:438e425a7490754c6319e7fbacbbd409680922e22a10a991c6b4425101f9c3f6
     container_name: zoe-music-assistant
     network_mode: host
     volumes:

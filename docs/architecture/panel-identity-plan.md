@@ -47,7 +47,7 @@ Face model: InsightFace **buffalo_sc** pack (SCRFD-500M detector + `w600k_mbf.on
 
 **PR 1.2 — Pi daemon: local matching**
 - In `zoe_voice_daemon.py`: replace the `/api/voice/identify` POST with local cosine vs the synced cache; attach `voice_user_id`+`voice_score` to the turn payload. Still gated by `SPEAKER_ID_ENABLED`.
-- Fix or document the `deploy-pi-voice.sh` path/user discrepancy (live daemon = user `pi`, `/home/pi/.zoe-voice/`, `systemctl --user restart zoe-voice` via ssh `zoe-pi`).
+- Done (2026-12-03): `scripts/setup/panel_care.py` replaced the old deploy script; it reaches the panel through an ssh alias with home-relative paths, so no user or path is baked in (runbook `docs/knowledge/panel-care.md`).
 
 **Ops enable + verification**
 - Enroll Jason (3+ utterances) via the existing Voice Identity section in `services/zoe-ui/dist/touch/settings.html`; set `SPEAKER_ID_ENABLED=true` on the Pi; restart.
@@ -142,7 +142,7 @@ Settings "Face Identity" card beside Voice Identity: consent text → capture 3 
 
 ## Critical files
 
-- `scripts/setup/zoe_voice_daemon.py`, new `scripts/setup/zoe_face_id.py`, `scripts/setup/pi-requirements.txt`, `scripts/setup/deploy-pi-voice.sh`
+- `scripts/setup/zoe_voice_daemon.py`, new `scripts/setup/zoe_face_id.py`, `scripts/setup/pi-requirements.txt`, `scripts/setup/panel_care.py`
 - `services/zoe-data/routers/voice_tts.py` (merge :2671-2703, enroll/identify :5060-5279), new `services/zoe-data/routers/face_id.py`, `services/zoe-data/routers/panel_auth.py` (:768 step-up)
 - `services/zoe-data/alembic/versions/` (consent + face_profiles migrations)
 - new `services/zoe-data/identity_presence.py`, `services/zoe-data/routers/ha_control.py` (read-only reuse), HA config (operator: companion app, device_tracker, person entities)

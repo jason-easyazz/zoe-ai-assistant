@@ -983,8 +983,10 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
     implied = _take_deferred_write()     # taken (cleared) on EVERY turn, replay included, so it never outlives its turn
     if kwargs.get("replay_isolation"):
         return inner
-    inner = _contraction_repaired(inner)    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
-    inner = _tool_text_guarded(inner)    # call SYNTAX is never shown or spoken (tool_text_guard)
+    import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
+
+    inner = _ftt.tap(_contraction_repaired(inner), "contraction")    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
+    inner = _ftt.tap(_tool_text_guarded(inner), "tool_text")    # call SYNTAX is never shown or spoken (tool_text_guard)
     try:
         import write_claim_guard
         import write_receipts
@@ -992,9 +994,10 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
         if write_claim_guard.mode() == "off":
             return inner
         started = write_receipts.begin()
-        write_claim_guard.note_pending_capture(user_id, message)     # post-turn capture is queued for this turn: a memory claim is honest
-        return write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
-                                             session_id=session_id)
+        # The post-turn capture queued for this turn (it makes a memory claim honest) is noted INSIDE the stream, after its
+        # off-loop warm-up: noting it here read the guard's lexicon on the event loop when a turn beat the start-up warm-up.
+        return _ftt.tap(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
+                                                       session_id=session_id, note_capture=True), "claim_guard")
     except Exception:  # noqa: BLE001 - bookkeeping must never stop a turn
         logger.warning("write-claim guard unavailable - reply not checked", exc_info=True)
         return inner
@@ -1185,7 +1188,88 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
             await aclose()
 
 
+def _receipts_clock() -> float:
+    try:
+        import write_receipts
+
+        return float(write_receipts.now())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _receipts_turn() -> str:
+    """This turn's receipt id (the one the write-claim guard's ``begin`` set when the stream was built), or a fresh one when the guard
+    is off. Taken AFTER the lane stream is built, so a tool's receipt (recorded in this context) carries it."""
+    try:
+        import write_receipts
+
+        return write_receipts.current_turn() or str(write_receipts.begin().turn)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _backed(user_id: str, started: float, turn: str):
+    """A check-in is backed when a REMINDER was made in THIS turn (a write receipt of this turn's id, as the write-claim guard reads
+    them). A "promise" receipt is recorded after the reply ends, so it can only belong to an earlier turn's reply and never backs this one."""
+    def backed() -> bool:
+        import write_receipts
+
+        return bool(turn) and write_receipts.has(user_id, started, "reminder", turn=turn)
+
+    return backed
+
+
+def _can_arm(user_id: str, message: str):
+    """``honest_promise``'s enforce test: would the recorder arm a check-back for this sentence (``commitments.armed_now``, async: an ALREADY armed check-back)?"""
+    import commitments
+
+    async def can_arm(before: str, through: str) -> bool:
+        return await commitments.armed_now(user_id, message, before, through)
+
+    return can_arm
+
+
+async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs: dict[str, Any], message: str = "") -> str:
+    """One-shot form of ``honest_promise``: the returned text only (``reply`` stays what she said, for the ledger). A turn that made a
+    reminder is untouched; the replay harness is never rewritten."""
+    if kwargs.get("replay_isolation") or not reply:
+        return reply
+    try:
+        import commitments
+
+        if commitments.mode() == "off":      # off: no honest_promise import at all
+            return reply
+        import honest_promise
+        import write_receipts
+
+        if write_receipts.has(user_id, started, "reminder"):          # this turn's id (``started`` is the turn's TurnStart)
+            return reply
+        return await honest_promise.rewrite_text_async(reply, _can_arm(user_id, message))
+    except Exception:  # noqa: BLE001
+        return reply
+
+
 def _brain_streaming_lanes(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
+    """The lanes, then the honest-promise filter OUTSIDE the commitments recorder (so the ledger still sees what she said)."""
+    try:
+        import commitments                  # already loaded by the app; the ONE flag read - off / replay import and touch nothing else
+
+        filtering = not kwargs.get("replay_isolation") and commitments.mode() != "off"
+        if filtering:
+            import honest_promise
+    except Exception:  # noqa: BLE001
+        filtering = False
+    if not filtering:
+        return _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
+    started = _receipts_clock()
+    out = _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
+    try:
+        return honest_promise.wrap(out, _can_arm(user_id, message), _backed(user_id, started, _receipts_turn()))
+    except Exception:  # noqa: BLE001 - a filter must never stop a turn
+        return out
+
+
+def _brain_streaming_lanes_tracked(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
     use_flue, failover, observed = _lane_choice(_route_)
     if use_flue:
         if failover:
@@ -1228,11 +1312,11 @@ async def brain_oneshot(message: str, session_id: str, user_id: str = "", **kwar
             else:
                 reply = await _flue_oneshot_labeled(message, session_id, user_id, **kwargs)
             reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
-            return reply
+            return await _honest_promise_text(reply, started, user_id, kwargs, message)
         lane = _fallback_lane()
         _log_lane(attempted=lane, served=lane, outcome="dispatched", session_id=session_id)
         reply = await _fallback_oneshot(message, session_id, user_id, **kwargs)
         reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
-        return reply
+        return await _honest_promise_text(reply, started, user_id, kwargs, message)
     finally:
         _provenance_commit(user_id, reply, message, session_id, token, replay=bool(kwargs.get("replay_isolation")))

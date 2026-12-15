@@ -479,6 +479,28 @@ def test_a_forget_whose_erase_failed_is_retryable(env):
     assert as_(env, PARENT, "admin").post(f"/api/memories/curation/members/{KID}/rows/{other.id}/forget", headers=H).status_code == 404
 
 
+def test_a_forget_whose_physical_scrub_did_not_confirm_is_never_reported_removed(env):
+    """Register 2026-11-19 (#2679 review r4, pre-existing): the curator's forget answered 200 when ``erase_rows`` came back with
+    ``physical.ok`` False - the rows were gone but the words could still be on disk. It now says it could not finish (the rule
+    ``memory_space.forget_row`` keeps), and the finished-audit row records it as not ok."""
+    rid = _curated_teacher(env)
+
+    async def unconfirmed(user_id, ids, **_k):
+        return {"rows_removed": len(list(ids)), "audit_removed": 0, "physical": {"ok": False}}
+
+    env.svc.erase_rows = unconfirmed
+    r = as_(env, PARENT, "admin").post(f"/api/memories/curation/members/{KID}/rows/{rid}/forget", headers=H)
+    assert r.status_code == 503 and "couldn't finish erasing" in r.text, r.text
+    # control: a confirmed scrub is a plain success
+    assert curate(env, "Juno's coach is Mr Okafor", "school").status_code == 200
+    rid2 = next(r.id for r in rows_of(env, KID) if r.id != rid)
+
+    async def confirmed(user_id, ids, **_k):
+        return {"rows_removed": len(list(ids)), "audit_removed": 0, "physical": {"ok": True}}
+    env.svc.erase_rows = confirmed
+    assert as_(env, PARENT, "admin").post(f"/api/memories/curation/members/{KID}/rows/{rid2}/forget", headers=H).status_code == 200
+
+
 def test_a_curated_note_older_than_a_page_of_newer_rows_is_still_reachable(env):
     """Codex #2158: the page limit was applied BEFORE the curated filter, so 1,000 newer approved rows hid an older curated note
     (edit / forget 404, the child could not remove it either)."""

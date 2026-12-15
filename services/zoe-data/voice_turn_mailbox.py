@@ -48,7 +48,7 @@ class Mailbox:
     def _key(panel_id: str, utt_id: str) -> str:
         return f"{(panel_id or '-')[:80]}|{utt_id}"
 
-    def _prune(self) -> None:
+    def _expire_old(self) -> None:
         now = time.monotonic()
         while self._slots:
             k, slot = next(iter(self._slots.items()))
@@ -57,7 +57,7 @@ class Mailbox:
             self._slots.pop(k, None)
 
     def _slot(self, key: str) -> _Slot:
-        self._prune()
+        self._expire_old()
         slot = self._slots.get(key)
         if slot is None:
             slot = self._slots[key] = _Slot()
