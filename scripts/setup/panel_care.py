@@ -1206,23 +1206,27 @@ def cmd_reflex_bank(a: argparse.Namespace) -> int:
         # re-verify what is about to be sent against what was checked: a file changed since the preflight is refused
         if {rel: (a.bank_dir / rel).read_bytes() for rel in ship} != data:
             raise Fail(3, "REFUSED: the bank changed while it was being checked. Nothing was sent; re-run.")
-        sent = 0
-        for rel in ship:
-            dst = panel.p(f"{REFLEX_BANK_REL}/{rel}")
-            sha = hashlib.sha256(data[rel]).hexdigest()
-            if panel.sha256(dst) == sha:
-                continue
-            d, name = dst.rsplit("/", 1)
-            tmp = f"{d}/.{name}.panel-care-tmp"
-            r = panel.run(f"mkdir -p {q(d)} && rm -f {q(tmp)} && cat > {q(tmp)} "
-                          f"&& [ \"$(sha256sum < {q(tmp)} | cut -c1-64)\" = {q(sha)} ] && chmod 644 {q(tmp)} "
-                          f"&& mv -f {q(tmp)} {q(dst)} || {{ rm -f {q(tmp)}; exit 1; }}", stdin=data[rel])
-            if r.returncode != 0:
-                raise Fail(4, f"could not write {rel.rsplit('/', 1)[-1]} of bank {rel.rsplit('/', 1)[0]} (copy or sha256 check "
-                              "failed). A bank whose manifest did not land is never loaded; re-run to finish it.")
-            sent += 1
-        say(f"==> reflex bank shipped and sha256-verified ({sent} written, {len(ship) - sent} already there). It is used "
-            f"from the daemon's next start (REFLEX_MODE shadow; see docs/knowledge/voice-reflex.md).")
+        todo = [rel for rel in ship if panel.sha256(panel.p(f"{REFLEX_BANK_REL}/{rel}")) != hashlib.sha256(data[rel]).hexdigest()]
+        if todo:
+            # stage every file inside this run's lock dir (plain stdin writes, sha256-checked, like the deploy's staging), then
+            # ONE job renames them in, takes before each manifest; the lock dir (and anything left staged) goes at the unlock
+            stage = panel.p(f"{LOCK}/bank.{panel.gen}")
+            if panel.run(f"mkdir {q(stage)}").returncode != 0:
+                raise Fail(4, "could not make the staging directory on the panel. Nothing was changed.")
+            moves = []
+            for n, rel in enumerate(todo):
+                tmp, dst = f"{stage}/{n}", panel.p(f"{REFLEX_BANK_REL}/{rel}")
+                sha = hashlib.sha256(data[rel]).hexdigest()
+                r = panel.run(f"cat > {q(tmp)} && [ \"$(sha256sum < {q(tmp)} | cut -c1-64)\" = {q(sha)} ] && chmod 644 {q(tmp)}",
+                              stdin=data[rel])
+                if r.returncode != 0:
+                    raise Fail(4, "could not stage the bank on the panel (copy or sha256 check failed). Nothing was changed.")
+                moves.append(f"mkdir -p {q(dst.rsplit('/', 1)[0])} && mv -f {q(tmp)} {q(dst)}")
+            if panel.job(" && ".join(moves)).returncode != 0:
+                raise Fail(4, "the bank's renames did not all land. A bank whose manifest did not land is never loaded; re-run "
+                              "to finish it.")
+        say(f"==> reflex bank shipped and sha256-verified ({len(todo)} written, {len(ship) - len(todo)} already there). It is "
+            f"used from the daemon's next start (REFLEX_MODE shadow; see docs/knowledge/voice-reflex.md).")
         return 0
     finally:
         _unlock(panel)

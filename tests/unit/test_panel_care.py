@@ -1410,8 +1410,10 @@ def test_a_rendered_bank_ships_verified_with_the_manifest_last_and_no_restart(bw
     assert _panel_bank(bw) == [f"{rel}/manifest.json", f"{rel}/mm_01.wav", f"{rel}/mm_02.wav", f"{rel}/mm_03.wav"]
     for n in ("manifest.json", "mm_01.wav"):
         assert (bw.home / ".zoe-voice" / "reflex" / rel / n).read_bytes() == (b / n).read_bytes()
-    writes = [ln for ln in bw.ssh_log().splitlines() if "cat > " in ln and "/reflex/" in ln]
-    assert len(writes) == 4 and "manifest.json" in writes[-1]              # the manifest goes LAST: a cut run is never loaded
+    staged = [ln for ln in bw.ssh_log().splitlines() if ln.startswith("cat > ") and "/bank." in ln]
+    (job,) = [ln for ln in bw.ssh_log().splitlines() if "mv -f " in ln and "/reflex/" in ln]   # ONE job renames them in
+    assert len(staged) == 4 and job.count("mv -f ") == 4
+    assert job.rindex("manifest.json") > max(job.rindex(f"mm_0{i}.wav") for i in (1, 2, 3))  # manifest LAST: a cut run is never loaded
     assert bw.restarts() == 0 and not (bw.home / ".zoe-voice" / pc.LOCK).exists()
     loaded = _rx().load_bank("af_sky", str(bw.home / ".zoe-voice" / "reflex"), _rx().Settings(enabled=True))
     assert loaded.bank is not None and loaded.bank.sha8 == b.name          # the panel's loader takes what was shipped
@@ -1500,7 +1502,7 @@ def test_the_refusal_names_counts_and_kind_never_names_or_contents(tmp_path):
     assert why == "entry_set_mismatch extra=1 missing=0 not_regular=0"
 
 
-def test_a_take_that_lands_wrong_on_the_panel_stops_before_the_manifest(bw, monkeypatch, capsys):
+def test_a_take_that_arrives_altered_is_refused_and_nothing_reaches_the_bank(bw, monkeypatch, capsys):
     root = _bank(bw.tmp)
     real_run = pc.Panel.run
 
@@ -1510,9 +1512,7 @@ def test_a_take_that_lands_wrong_on_the_panel_stops_before_the_manifest(bw, monk
         return real_run(self, cmd, stdin=stdin, timeout=timeout)
     monkeypatch.setattr(pc.Panel, "run", corrupting)
     assert bw.run("reflex-bank", str(root)) == 4
-    shipped = _panel_bank(bw)
-    assert not any(p.endswith("manifest.json") for p in shipped) and not any("panel-care-tmp" in p for p in shipped)
-    assert "never loaded" in capsys.readouterr().out
-    assert not (bw.home / ".zoe-voice" / pc.LOCK).exists()
+    assert _panel_bank(bw) == [] and "Nothing was changed" in capsys.readouterr().out
+    assert not (bw.home / ".zoe-voice" / pc.LOCK).exists()                     # the staging (inside the lock dir) is gone too
     monkeypatch.setattr(pc.Panel, "run", real_run)                  # control: the same tree, an honest transfer, lands
     assert bw.run("reflex-bank", str(root)) == 0 and any(p.endswith("manifest.json") for p in _panel_bank(bw))
