@@ -639,3 +639,56 @@ def test_every_failure_message_is_one_sentence_on_one_line(env, tmp_path, case):
     r = subprocess.run(["bash", str(SCRIPT), *args], env=env.env, capture_output=True, text=True, timeout=60)
     assert r.returncode != 0, (case, r.stdout)
     _one_sentence(r)
+
+
+def _router_entry(missing):
+    e = {"role": "router", "path": "models/functiongemma-270m/pinned.gguf", "sha256": _sha(b"right"), "bytes": 5}
+    if missing == "sha":
+        e["sha256"] = "UNSET"
+    else:
+        e.pop("bytes")
+    return e
+
+
+@pytest.mark.parametrize("missing", ["sha", "size"])
+@pytest.mark.parametrize("where", ["existing", "fresh"])
+def test_router_incomplete_lock_entry_is_refused(env, tmp_path, missing, where):
+    """A router file whose lock entry has an UNSET sha or no size is refused (plain sentence, non-zero), never accepted as
+    unpinned and never size-filled from the file; no .ready marker appears. Control: restore the old
+    `!= "UNSET"` / size-from-file lines in router_file_ok and these fail (exit 0)."""
+    rd = _router_env(env, tmp_path, "mismatch")
+    _edit_lock(env, lambda d: d["models"].append(_router_entry(missing)))
+    if where == "existing":
+        (rd / "pinned.gguf").write_bytes(b"right")
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert "incomplete entry" in r.stderr
+    _one_sentence(r)
+    assert not list(rd.glob("*.ready"))
+    if where == "existing":
+        assert (rd / "pinned.gguf").read_bytes() == b"right"       # never deleted over a lock problem
+        assert not any(c.startswith("hf download") for c in calls(env))
+
+
+def test_failed_removal_of_old_marker_fails_the_download(env):
+    """A stale .ready that cannot be removed must fail the replacement, not survive it. Control: put `2>/dev/null` back
+    with no check on the rm in verified_download; the run then exits 0 with the stale marker still there."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))       # present but wrong: it will be replaced
+    (env.models / f"{BRAIN}.ready").write_text("stale\n")
+    _tool(env, "rm", '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *.ready) exit 1;; esac; done\nexec /bin/rm "$@"\n')
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not remove the old marker" in r.stderr
+    _one_sentence(r)
+    assert fetches(env) == []                                        # failed before anything was fetched
+    assert (env.models / BRAIN).read_bytes() == b"x" * len(BRAIN_BYTES)
+
+
+def test_models_dir_without_a_value_is_a_plain_failure(env):
+    """--models-dir as the last argument must hit the script's own sentence, not bash's unbound-variable error."""
+    r = subprocess.run(["bash", str(SCRIPT), "--models-dir"], env=env.env, capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0
+    assert "unbound" not in r.stderr
+    assert "needs a folder" in r.stderr
+    _one_sentence(r)

@@ -78,7 +78,11 @@ verified_download() {
   local rn=""
   (( replaced )) && rn=", and the file already there did not match its checksum so I left it untouched"
 
-  rm -f "$ready" 2>/dev/null
+  # A stale marker must never outlive a replacement: if it cannot be removed, the download fails before anything is fetched.
+  if [[ -e "$ready" || -L "$ready" ]] && ! rm -f -- "$ready" 2>/dev/null; then
+    err "I could not remove the old marker file ($ready) for $name, so remove it yourself and run this again."
+    return 1
+  fi
   if [[ -n "$bytes" ]]; then
     got=0; [[ -f "$part" ]] && got="$(_vd_size "$part")"
     (( got > bytes )) && { rm -f "$part" 2>/dev/null; got=0; }

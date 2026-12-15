@@ -10,7 +10,7 @@
 # Safe to re-run: a file that already matches its pinned sha256 (models.lock) is not fetched again; a download goes to
 # <name>.part (resumable), is renamed only after size + sha256 match, then <name>.ready is written last. A failure is one
 # plain sentence and a non-zero exit; an existing good file is never deleted. A file whose sha256 or size is UNSET/missing in the
-# lock is never installed: an existing one is kept untouched, a missing one is refused. The router decoder (not pinned) must
+# lock is never installed: an existing one is kept untouched, a missing one is refused; a router file with an incomplete lock entry is refused too. The router decoder (not pinned) must
 # download with exit 0 and a non-empty .gguf, else the partial file is removed so the next run tries again. Overrides: ZOE_MODELS_LOCK, ZOE_MODEL_BASE_URL.
 #
 # Usage:
@@ -32,7 +32,9 @@ ROUTER_REPO="unsloth/functiongemma-270m-it"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --models-dir) MODELS_DIR="$2"; shift 2 ;;
+    --models-dir)
+      [[ $# -ge 2 && -n "$2" ]] || die "The option --models-dir needs a folder after it, so run this again with a folder or leave the option out."
+      MODELS_DIR="$2"; shift 2 ;;
     --with-router) WITH_ROUTER=1; shift ;;
     -h|--help) grep '^#' "$0" | grep -v '^#!' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "I do not know the option $1, so run this with --help to see the choices." ;;
@@ -50,14 +52,16 @@ verified_download "$MODELS_DIR" "$BRAIN_FILE" "${BASE_URL}/${BRAIN_FILE}" "$LOCK
 verified_download "$MODELS_DIR" "$MTP_FILE" "${BASE_URL}/${MTP_FILE}" "$LOCK" || exit 1
 
 # router_file_ok <file>: 0 = non-empty and (only if models.lock happens to pin it) matching its sha256 + size.
-# Sets ROUTER_WHY (empty|mismatch) on failure and ROUTER_PINNED=1 when the lock verified it. Prints nothing.
+# A lock entry that exists but is incomplete (sha256 UNSET or no size) is refused (return 2, ROUTER_WHY=incomplete), never
+# treated as unpinned and never filled in from the file. Sets ROUTER_WHY (empty|mismatch|incomplete) on failure and ROUTER_PINNED=1 when the lock verified it. Prints nothing.
 ROUTER_WHY=""; ROUTER_PINNED=0
 router_file_ok() {
   local f="$1" pin want
   [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }
   # The router is normally unpinned (replaced by design); verify only when the lock has an entry for this file.
-  if pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)" && [[ "${pin%% *}" != "UNSET" ]]; then
-    want="${pin##* }"; [[ "$want" == "-" ]] && want="$(_vd_size "$f")"
+  if pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)"; then
+    want="${pin##* }"
+    if [[ "${pin%% *}" == "UNSET" || "$want" == "-" ]]; then ROUTER_WHY=incomplete; return 2; fi
     if [[ "$(_vd_hash "$f")" != "${pin%% *}" || "$(_vd_size "$f")" != "$want" ]]; then ROUTER_WHY=mismatch; return 1; fi
     ROUTER_PINNED=1
   fi
@@ -65,11 +69,14 @@ router_file_ok() {
 # router_prune: judge each .gguf on its own. Remove only a file that is itself empty or fails its lock check; never touch a
 # good one. Returns 0 if at least one good file remains, 1 (ROUTER_WHY=none|empty|mismatch) if none does.
 router_prune() {
-  local f good=0
+  local f good=0 rc
   ROUTER_WHY=none
   compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || return 1
   for f in "$ROUTER_DIR"/*.gguf; do
-    if router_file_ok "$f"; then good=1; else rm -f "$f" 2>/dev/null; fi
+    router_file_ok "$f" && rc=0 || rc=$?
+    # An incomplete lock entry is not the file's fault: keep the file and stop; the caller refuses with a plain sentence.
+    if (( rc == 2 )); then return 1; fi
+    if (( rc == 0 )); then good=1; else rm -f "$f" 2>/dev/null; fi
   done
   (( good ))
 }
@@ -91,6 +98,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     if (( ROUTER_PINNED )); then ok "router model already present — skipping"
     else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
   else
+    [[ "$ROUTER_WHY" != "incomplete" ]] || die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file."
     # No good router file is left here (bad ones were removed above), so a failed fetch below can only delete what it made.
     # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
     if ! have_cmd hf && ! have_cmd huggingface-cli; then
@@ -107,6 +115,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     if ! router_prune; then
       case "$ROUTER_WHY" in
         none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
+        incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for the router file, so I will not accept it without proof it is the right file." ;;
         empty) die "The router decoder download left an empty model file, so I removed it and you can run this again or skip --with-router." ;;
         *) die "The router decoder file does not match its pinned checksum, so I removed it and you can run this again." ;;
       esac
