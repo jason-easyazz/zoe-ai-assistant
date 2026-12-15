@@ -10,6 +10,7 @@ See `docs/architecture/memory.md` for the full design.
 
 from __future__ import annotations
 
+import memory_actor
 import datetime
 import json
 import logging
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from auth import (
     _has_valid_internal_token,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_internal_token,
@@ -47,6 +49,9 @@ import memory_slot_check
 import provenance_speech
 
 logger = logging.getLogger(__name__)
+
+#: a forget refused BEFORE it changed anything because a row's earlier versions could not all be read (memory_space.ChainIncomplete)
+CHAIN_UNREAD_DETAIL = "I couldn't check every earlier version of that, so I haven't forgotten any of it yet. Try again in a moment."
 
 router = APIRouter(prefix="/api/memories", tags=["memories"])
 
@@ -167,6 +172,7 @@ async def create_memory_proposal(
     other proposals land as `status='pending'` and surface in the review
     queue. The write goes straight into MemPalace — no SQLite mirror.
     """
+    acting = memory_actor.member(user["user_id"])
     await require_feature_access(db, user, feature="memories", action="write")
     if len(body.content or "") > PROPOSAL_MAX_CHARS or len(body.source_excerpt or "") > PROPOSAL_MAX_CHARS:
         raise HTTPException(status_code=413, detail=f"content too long (max {PROPOSAL_MAX_CHARS} characters)")
@@ -190,6 +196,7 @@ async def create_memory_proposal(
             tags=tags,
             entity_type=body.entity_type,
             entity_id=body.entity_id,
+            acting=acting,
         )
     except MemoryServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -234,17 +241,22 @@ async def review_memory(
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    acting = memory_actor.member(user["user_id"])
     await require_feature_access(db, user, feature="memories", action="review")
     action = (body.action or "").lower().strip()
     if action not in {"approve", "reject", "edit"}:
         raise HTTPException(status_code=400, detail="action must be approve|reject|edit")
     svc = _svc()
-    # Safety: callers can only review their own memories unless they're admin.
-    current = await svc.get(memory_id)
+    # Safety: callers can only review their own memories unless they're admin. A STRICT read: a failed read is not "not found"
+    # (a guardian's forget would otherwise answer as if there were nothing to forget while the row is still there).
+    try:
+        current = await svc.get(memory_id, strict=True)
+    except MemoryServiceError:
+        raise HTTPException(status_code=503, detail="Memory is unavailable right now.")
     if current is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     owner = current.metadata.get("user_id") or current.metadata.get("wing")
-    is_admin = (user.get("role") or "").lower() == "admin"
+    is_admin = admin_role_or((user.get("role") or "").lower(), ("admin",))
     if owner and owner != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Cannot review another user's memory")
     import memory_space
@@ -255,7 +267,10 @@ async def review_memory(
         # the twins one utterance left go with it, so a feeling cannot survive in a sibling row (memory_space.guardian_forget).
         # A row an earlier guardian forget rejected but did not finish resumes here too (guardian_forget_open).
         try:
-            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc)
+            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc, acting=acting)
+        except memory_space.ChainIncomplete:   # nothing was changed: say so plainly
+            logger.warning("memories review: guardian forget refused, history unreadable")
+            raise HTTPException(status_code=503, detail=CHAIN_UNREAD_DETAIL)
         except Exception as exc:  # noqa: BLE001 - half done: say so, the retry finishes it
             logger.warning("memories review: guardian forget failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=503, detail="That forget did not finish. Try again in a moment.")
@@ -273,6 +288,7 @@ async def review_memory(
             # an admin reviewing ANOTHER user's row acts as an operator, not as the account
             # (memory_authority: only the account itself is user_confirmed on its own rows)
             origin="admin" if (is_admin and owner and owner != user["user_id"]) else None,
+            acting=acting,
         )
     except MemoryServiceError as exc:
         # ValueErrors from bad input become 400, missing-row becomes 404.
@@ -356,6 +372,9 @@ async def forget_my_memory(
 
     try:
         outcome = await memory_space.forget_row(uid, memory_id, svc=_svc())
+    except memory_space.ChainIncomplete:   # nothing was changed: say so plainly
+        logger.warning("memories/mine forget refused, history unreadable")
+        raise HTTPException(status_code=503, detail=CHAIN_UNREAD_DETAIL)
     except Exception as exc:  # noqa: BLE001 - the forget may be half done: say so, the retry finishes it
         logger.warning("memories/mine forget failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="I couldn't finish forgetting that. Try again in a moment.")
@@ -405,6 +424,7 @@ async def correct_my_memory(
     wall and the same no-oracle 404 as the forget."""
     _memories_voice_on()
     uid = _member_or_refuse(request, user)
+    acting = memory_actor.member(uid)      # the member's one snapshot: before the feature check is awaited, carried to every ask below
     await require_feature_access(db, user, feature="memories", action="review")
     text = " ".join(str((body or {}).get("text") or "").split())
     if not text or len(text) > 280:
@@ -412,7 +432,7 @@ async def correct_my_memory(
     import memory_space
 
     try:
-        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc())
+        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc(), acting=acting)
     except Exception as exc:  # noqa: BLE001
         logger.warning("memories/mine correct failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="I couldn't change that just now. Try again in a moment.")
@@ -771,6 +791,10 @@ def _build_memory_prompt_packet(
     return result
 
 
+_PEOPLE_LINES_RULE = ("(Lines tagged [people] are facts about other people, never the member's own notes or facts; "
+                      "the member's notes live in their notes list.)")
+
+
 def _fold_relational_block(
     packet: dict[str, Any], block: dict[str, Any]
 ) -> dict[str, Any]:
@@ -788,7 +812,9 @@ def _fold_relational_block(
     refs = block.get("refs") or []
     if not lines:
         return packet
-    section = "## People & important dates\n" + "\n".join(lines)
+    # one rule line, only when this section exists (the stable prompt prefix is untouched): a contact's notes are about
+    # that person ("what notes do I have?" must never read them out as the member's own)
+    section = ("## People & important dates\n" + _PEOPLE_LINES_RULE + "\n" + "\n".join(lines))
     existing = packet.get("packet") or ""
     packet["packet"] = f"{existing}\n\n{section}" if existing else section
     packet["refs"] = list(packet.get("refs") or []) + list(refs)
@@ -1551,8 +1577,9 @@ async def forget_user(
     Audited to `mempalace_audit`. Idempotent — a second call returns
     `{removed: 0}`.
     """
+    acting = memory_actor.member(admin["user_id"])
     try:
-        removed = await _svc().delete_user(target_user, actor=admin["user_id"])
+        removed = await _svc().delete_user(target_user, actor=admin["user_id"], acting=acting)
     except MemoryServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"user_id": target_user, "removed": removed, **_physical_note()}
@@ -1654,7 +1681,7 @@ async def forget_synthetic_user(target_user: str, request: Request):
                    "real users need the admin forget",
         )
     try:
-        removed = await _svc().delete_user(target_user, actor="internal:forget-synthetic")
+        removed = await _svc().delete_user(target_user, actor="internal:forget-synthetic", acting=memory_actor.AUTOMATIC)
     except MemoryServiceError as exc:
         # delete_user removes memory rows before audit rows, so a raise here can
         # be a PARTIAL delete — it must be visible in the audit log, not just a 400.

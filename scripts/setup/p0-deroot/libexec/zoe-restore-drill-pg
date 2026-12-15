@@ -41,7 +41,7 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 # Same digest as docker-compose.yml zoe-database (tests/unit/test_restore_drill.py pins them equal).
-PINNED_IMAGE="pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f"
+PINNED_IMAGE="pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd"
 NAME=zoe-restore-drill
 NET=zoe-restore-drill-net
 MEM=512m

@@ -723,11 +723,11 @@ async def test_batch_accept_executes_every_offer_and_names_them(monkeypatch):
 
     done, cleared = [], []
 
-    async def execute(sid, uid):
+    async def execute(sid, uid, **_kw):
         done.append(sid)
         return {"ok": sid != "o3"}
 
-    async def resolved(sid, uid):
+    async def resolved(sid, uid, **_kw):
         cleared.append(sid)
         return True
 
@@ -755,7 +755,7 @@ async def test_batch_accept_executes_every_offer_and_names_them(monkeypatch):
 async def test_single_offer_execution_text_is_unchanged(monkeypatch):  # negative control
     import pending_suggestions as ps
 
-    async def execute(sid, uid):
+    async def execute(sid, uid, **_kw):
         return {"ok": True}
 
     monkeypatch.setattr(ps, "execute_suggestion", execute)
@@ -922,7 +922,7 @@ async def test_accepted_set_is_exactly_the_asked_set_over_real_rows(monkeypatch)
 
         executed = []
 
-        async def fake_execute(sid, uid):
+        async def fake_execute(sid, uid, **_kw):
             executed.append(sid)
             return {"ok": True, "result": {"created": True}}
 
@@ -957,7 +957,7 @@ async def _accept(monkeypatch, conn, slots, flag=True):
     if flag:
         monkeypatch.setenv("ZOE_CONTACTS_CONVERSATIONAL", "1")
 
-    async def execute_suggestion(sid, uid):
+    async def execute_suggestion(sid, uid, **_kw):
         return {"ok": True, "action": "person_create",
                 "result": await ps._execute_action(conn, "person_create", slots, uid)}
 

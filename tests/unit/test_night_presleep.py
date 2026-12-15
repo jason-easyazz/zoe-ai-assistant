@@ -131,7 +131,8 @@ def test_the_unit_start_timeout_covers_the_pre_sleep_phase_plus_the_whole_window
     body = "\n".join(ln for ln in (SYSTEMD / "zoe-night-window.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
     t = int(re.search(r"^TimeoutStartSec=(\d+)", body, re.M).group(1))
     cfg = nw.NightCfg()
-    assert t >= (cfg.end_by - (2 * 60 + 30) + 15) * 60            # from the 02:30 start to end-by (the pre-sleep phase + the window + its restore) plus 15 minutes of slack
+    assert t >= (cfg.end_by - (2 * 60) + 15) * 60                 # from the 02:00 start to end-by (the pre-sleep phase + the window + its restore) plus 15 minutes of slack
+    assert t >= (nw.NightCfg().flow_end - (2 * 60) + 15) * 60     # ... and, since the post-restore stages are part of the same unit, to the flow's 05:50 end
 
 
 def test_the_boot_catchup_runs_only_when_no_backup_succeeded_in_the_last_day(tmp_path):
@@ -308,3 +309,272 @@ def test_the_sequence_stops_when_a_result_cannot_be_checkpointed(tmp_path, monke
     monkeypatch.setattr(nw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only filesystem")))
     nw.run_presleep(cfg, host, host.log)
     assert [c.split()[-1] for c in started(host)] == ["zoe-backup.service"], "an unrecorded backup must not be followed by more work (the next slot would repeat it)"
+
+
+# ── installer snapshot / rollback contract (outside reliability audit, 2026-12-06) ─────────────────────────────────────────────────────────────────
+# (a) every replaced timer's state is snapshotted BEFORE any disable, atomically, and an existing snapshot is never overwritten; (b) a failed install or a failed
+# uninstall restore keeps the snapshot and exits non-zero "INCOMPLETE", and a retry completes; uninstall restores each timer to its OWN recorded state.
+
+INSTALLER = str(REPO / "scripts/night/install_night_window.sh")
+REPLACED = ("zoe-backup.timer", "zoe-memory-export.timer", "zoe-dreaming.timer", "zoe-voice-regression.timer", "zoe-serena-pregate-restart.timer",
+            "zoe-offbox-backup.timer", "zoe-backup-verify.timer")
+ORIGINALLY_DISABLED = "zoe-backup-verify.timer"
+
+
+class Box:
+    """A systemctl double with per-timer enabled / active state files, a next run for every enabled+active timer, injectable failures (one pattern per line in
+    `fail`), and an order probe: a `disable --now` of a timer whose state the snapshot does not hold yet is logged as DISABLED-BEFORE-SNAPSHOT."""
+
+    def __init__(self, tmp_path):
+        self.d, self.log, self.failf = tmp_path / "state", tmp_path / "ctl.log", tmp_path / "fail"
+        self.d.mkdir(parents=True)
+        self.unit_dir, self.night = tmp_path / "u", tmp_path / "n"
+        self.snap = self.night / "INSTALLED"
+        for t in REPLACED:
+            if t != ORIGINALLY_DISABLED:
+                (self.d / f"{t}.enabled").touch()
+                (self.d / f"{t}.active").touch()
+        sc = tmp_path / "fakectl"
+        sc.write_text(f"""#!/bin/bash
+echo "$@" >> {self.log}
+D={self.d}
+u="${{@: -1}}"
+if [ -e {self.failf} ]; then while IFS= read -r f; do [ -n "$f" ] && case "$*" in *"$f"*) exit 1 ;; esac; done < {self.failf}; fi
+case "$*" in
+  *is-enabled*) if [ -e "$D/$u.enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+  *is-active*) if [ -e "$D/$u.active" ]; then echo active; else echo inactive; exit 3; fi ;;
+  *NextElapseUSecRealtime*) if [ -e "$D/$u.enabled" ] && [ -e "$D/$u.active" ]; then echo "Mon 2026-12-07 02:00:00 AWST"; fi ;;
+  *"disable --now"*) grep -q "^${{u}}_was=" {self.snap} 2>/dev/null || echo "DISABLED-BEFORE-SNAPSHOT $u" >> {self.log}; rm -f "$D/$u.enabled" "$D/$u.active" ;;
+  *"enable --now"*) touch "$D/$u.enabled" "$D/$u.active" ;;
+  *" disable "*) rm -f "$D/$u.enabled" ;;
+  *" enable "*) touch "$D/$u.enabled" ;;
+  *" stop "*) rm -f "$D/$u.active" ;;
+  *" start "*) touch "$D/$u.active" ;;
+esac
+exit 0
+""")
+        sc.chmod(0o755)
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "NIGHT_DIR": str(self.night), "NIGHT_UNIT_DIR": str(self.unit_dir), "NIGHT_SYSTEMCTL": str(sc)}
+
+    def run(self, *a):
+        return subprocess.run(["bash", INSTALLER, *a], capture_output=True, text=True, timeout=60, env=self.env)
+
+    def fail(self, *patterns):
+        self.failf.write_text("\n".join(patterns) + "\n") if patterns else self.failf.unlink(missing_ok=True)
+
+    def state(self, t):
+        return ("enabled" if (self.d / f"{t}.enabled").exists() else "disabled", "active" if (self.d / f"{t}.active").exists() else "inactive")
+
+
+def _assert_original(box):
+    for t in REPLACED:
+        assert box.state(t) == (("disabled", "inactive") if t == ORIGINALLY_DISABLED else ("enabled", "active")), t
+
+
+def test_the_snapshot_holds_every_replaced_timer_and_is_taken_before_the_first_disable(tmp_path):
+    """Control run while writing: `snapshot` moved after the disable loop, with the loop reading the live state -> DISABLED-BEFORE-SNAPSHOT is logged and the first
+    assertion fails. (With the loop keyed on the snapshot, as it is, a misplaced snapshot disables nothing - the second assertion catches that.)"""
+    box = Box(tmp_path)
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = box.log.read_text()
+    assert "DISABLED-BEFORE-SNAPSHOT" not in log, "a timer was disabled before the snapshot recorded it"
+    assert log.index("disable --now zoe-backup.timer") > 0 and "disable --now zoe-offbox-backup.timer" in log, "control: the replaced timers WERE disabled"
+    snap = box.snap.read_text()
+    for t in REPLACED:
+        want = ("disabled", "inactive") if t == ORIGINALLY_DISABLED else ("enabled", "active")
+        assert f"{t}_was={want[0]}" in snap and f"{t}_active={want[1]}" in snap, t
+    assert "disable --now zoe-backup-verify.timer" not in log, "an originally-disabled timer is not touched"
+    assert not list(box.night.glob("INSTALLED.tmp.*")), "written through a temp file and renamed"
+
+
+@pytest.mark.parametrize("step", ["unitdir", "daemon-reload", "disable --now zoe-backup.timer", "disable --now zoe-dreaming.timer", "disable --now zoe-offbox-backup.timer",
+                                  "enable --now zoe-night-presleep-catchup.timer", "enable --now zoe-night-window-restore-retry.timer", "enable --now zoe-night-window.timer"])
+def test_a_failure_at_any_install_step_keeps_the_snapshot_exits_non_zero_and_a_re_run_completes(tmp_path, step):
+    """Control run while writing: fail_install made to delete the snapshot -> `box.snap.exists()` fails for every step."""
+    box = Box(tmp_path)
+    if step == "unitdir":
+        box.unit_dir.mkdir()
+        box.unit_dir.chmod(0o555)                                                   # the copy step fails
+    else:
+        box.fail(step)
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout, r.stdout + r.stderr
+    assert box.snap.exists(), "a failed install keeps the snapshot"
+    first = box.snap.read_text()
+    _assert_original(box)                                                           # what this run switched off was put back
+    box.unit_dir.chmod(0o755) if box.unit_dir.exists() else None
+    box.fail()
+    r2 = box.run()
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert box.snap.read_text() == first, "the re-run kept the first snapshot"
+    r3 = box.run("--uninstall")
+    assert r3.returncode == 0 and not box.snap.exists(), r3.stdout
+    _assert_original(box)
+
+
+def test_uninstall_with_a_timer_that_will_not_re_enable_keeps_the_snapshot_then_a_retry_restores_and_removes_it(tmp_path):
+    """Control run while writing: the `[ -z "$bad" ] || incomplete` line made a no-op -> the uninstall exits 0 and deletes the snapshot; the first assertion fails."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    box.fail("enable --now zoe-memory-export.timer")
+    r = box.run("--uninstall")
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout and "NOT restored: zoe-memory-export.timer" in r.stdout, r.stdout
+    assert box.snap.exists(), "the rollback information is kept"
+    assert box.state("zoe-backup.timer") == ("enabled", "active"), "the others were still restored"
+    box.fail()
+    r2 = box.run("--uninstall")
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert not box.snap.exists(), "removed only once every timer is verified back"
+    _assert_original(box)
+
+
+def test_an_originally_disabled_timer_is_still_disabled_after_uninstall(tmp_path):
+    """Control run while writing: restore_timer made to enable every recorded timer -> zoe-backup-verify.timer ends enabled and this fails."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    assert box.run("--uninstall").returncode == 0
+    assert box.state(ORIGINALLY_DISABLED) == ("disabled", "inactive")
+    assert f"enable --now {ORIGINALLY_DISABLED}" not in box.log.read_text() and f"enable {ORIGINALLY_DISABLED}" not in box.log.read_text()
+
+
+LEGACY_SNAPSHOT = ("installed=2026-11-11T00:00:00+08:00\ndreaming_timer_was=enabled\ndreaming_timer_left_enabled=0\n"
+                   "zoe-backup.timer_was=enabled\nzoe-memory-export.timer_was=enabled\n")   # the older installer's record format, as found on a box
+
+
+def _legacy_box(tmp_path):
+    box = Box(tmp_path)
+    box.night.mkdir(parents=True)
+    box.snap.write_text(LEGACY_SNAPSHOT)
+    for t in ("zoe-dreaming.timer", "zoe-backup.timer", "zoe-memory-export.timer"):     # the older installer stopped them
+        (box.d / f"{t}.enabled").unlink()
+        (box.d / f"{t}.active").unlink()
+    return box
+
+
+@pytest.mark.parametrize("reinstall_first", [False, True])
+def test_uninstall_restores_dreaming_from_an_older_installers_record(tmp_path, reinstall_first):
+    """An older installer recorded the dreaming timer as dreaming_timer_was. Control run while writing: uninstall/restore_timer reading only
+    zoe-dreaming.timer_was -> the dreaming timer stays disabled and this fails (both paths)."""
+    box = _legacy_box(tmp_path)
+    if reinstall_first:
+        r = box.run()
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "zoe-dreaming.timer_was=enabled" in box.snap.read_text(), "the reinstall kept the original record, not the stopped state"
+    r = box.run("--uninstall")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.state("zoe-dreaming.timer")[0] == "enabled", r.stdout
+    assert box.state("zoe-backup.timer")[0] == "enabled" and box.state("zoe-memory-export.timer")[0] == "enabled"
+    assert not box.snap.exists()
+
+
+def test_a_second_install_never_overwrites_an_existing_snapshot(tmp_path):
+    """The first snapshot is the truth. Control run while writing: snapshot() made to re-read every timer -> the reinstall records the timers it had disabled itself
+    as disabled and this fails."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    first = box.snap.read_text()
+    assert box.state("zoe-backup.timer") == ("disabled", "inactive")                 # the live box now reads disabled ...
+    assert box.run().returncode == 0
+    assert box.snap.read_text() == first, "... and the reinstall did not record that"
+    # an older, partial snapshot is completed (appended), never rewritten
+    box2 = Box(tmp_path / "b")
+    box2.night.mkdir()
+    box2.snap.write_text("installed=then\nzoe-backup.timer_was=disabled\nzoe-backup.timer_active=inactive\n")
+    assert box2.run().returncode == 0
+    snap2 = box2.snap.read_text()
+    assert snap2.startswith("installed=then\nzoe-backup.timer_was=disabled\n") and "zoe-dreaming.timer_was=enabled" in snap2
+    assert "disable --now zoe-backup.timer" not in box2.log.read_text(), "the recorded (first) state decides, not the live one"
+
+
+# ---- a failed install never leaves the NEW timers on (review on #2778, 2026-12-07) ---------------------------------
+NEW_TIMERS = ("zoe-night-presleep-catchup.timer", "zoe-night-window-restore-retry.timer", "zoe-night-window.timer")
+
+
+def _half_enabling(box):
+    """Make the double behave like systemd can: a FAILING `enable --now` has already enabled the timer (the symlink is made) before the start fails."""
+    sc = Path(box.env["NIGHT_SYSTEMCTL"])
+    body = sc.read_text()
+    probe = f'if [ -e {box.failf} ]; then'
+    assert body.count(probe) == 1
+    half = f'case "$*" in *"enable --now"*) if [ -e {box.failf} ] && grep -qF -- "enable --now $u" {box.failf}; then touch "$D/$u.enabled"; fi ;; esac\n'
+    sc.write_text(body.replace(probe, half + probe))
+
+
+@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.parametrize("step", range(3))
+def test_a_failure_at_each_enable_step_leaves_no_new_timer_on_and_the_old_ones_back(tmp_path, step, half):
+    """Control run 2026-12-07: `rollback_enabled` removed from fail_install -> red at step 1 and 2 (the catch-up timer, then the restore-retry timer too, stay on)
+    and, with the half-enabling double, at every step."""
+    box = Box(tmp_path)
+    if half:
+        _half_enabling(box)
+    box.fail(f"enable --now {NEW_TIMERS[step]}")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout, r.stdout + r.stderr
+    for t in NEW_TIMERS:
+        assert box.state(t) == ("disabled", "inactive"), (t, box.state(t))           # none of the new timers is left on
+    _assert_original(box)                                                           # and the old nightly schedule is back
+    log = box.log.read_text()
+    for t in NEW_TIMERS[:step]:                                                     # every one that had been switched on was switched off again, before the old came back
+        assert log.rindex(f"disable --now {t}") < log.rindex("enable --now zoe-backup.timer"), t
+    box.fail()
+    assert box.run().returncode == 0                                                # a re-run completes
+    for t in NEW_TIMERS:
+        assert box.state(t) == ("enabled", "active"), t
+
+
+def test_a_failed_re_install_changes_nothing_a_working_install_had(tmp_path):
+    """Over a working install: the new timers were already on and the old ones already off. A re-install that fails must leave exactly that - not switch the working
+    night timers off, and not switch the old timers back on beside them."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    before = {t: box.state(t) for t in (*NEW_TIMERS, *REPLACED)}
+    assert all(before[t] == ("enabled", "active") for t in NEW_TIMERS) and before["zoe-backup.timer"] == ("disabled", "inactive")
+    box.fail("enable --now zoe-night-window.timer")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout
+    assert {t: box.state(t) for t in before} == before
+
+
+# ---- a replaced timer that is RUNNING without being enabled (review on #2778, 2026-12-07) ----------------------------
+RUNNING_NOT_ENABLED = "zoe-offbox-backup.timer"
+
+
+def _running_not_enabled(tmp_path):
+    box = Box(tmp_path)
+    (box.d / f"{RUNNING_NOT_ENABLED}.enabled").unlink()                              # started by hand: active, not enabled
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "active")
+    return box
+
+
+def test_a_replaced_timer_running_without_being_enabled_is_stopped_and_uninstall_starts_it_again(tmp_path):
+    """Control run 2026-12-07: the stop branch removed from the install loop -> the timer is still active after the install (it would fire beside the night flow)."""
+    box = _running_not_enabled(tmp_path)
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "inactive"), "it would still run beside the night flow"
+    snap = box.snap.read_text()
+    assert f"{RUNNING_NOT_ENABLED}_was=disabled" in snap and f"{RUNNING_NOT_ENABLED}_active=active" in snap
+    assert box.state(ORIGINALLY_DISABLED) == ("disabled", "inactive") and f"stop {ORIGINALLY_DISABLED}" not in box.log.read_text(), "a timer that was simply off is not touched"
+    r = box.run("--uninstall")
+    assert r.returncode == 0 and not box.snap.exists(), r.stdout + r.stderr
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "active"), "back exactly as it was: running, not enabled"
+
+
+def test_a_failed_install_starts_the_running_not_enabled_timer_again(tmp_path):
+    box = _running_not_enabled(tmp_path)
+    box.fail("enable --now zoe-night-window.timer")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "active")
+    for t in NEW_TIMERS:
+        assert box.state(t) == ("disabled", "inactive"), t
+
+
+def test_an_install_that_cannot_stop_the_running_not_enabled_timer_fails_and_puts_everything_back(tmp_path):
+    box = _running_not_enabled(tmp_path)
+    box.fail(f"stop {RUNNING_NOT_ENABLED}")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout and "could not stop" in r.stdout
+    assert box.state("zoe-backup.timer") == ("enabled", "active") and box.state(RUNNING_NOT_ENABLED)[1] == "active"

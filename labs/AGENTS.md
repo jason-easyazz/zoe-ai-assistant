@@ -105,6 +105,13 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
 
 ## Child DOX Index
 
+- `anticipation/` - **the anticipation lab** (`docs/knowledge/anticipation.md`): 35 invented household-days (two adults, a child, a guest;
+  placeholder names), hand-labelled with the offers a thoughtful human assistant would make (`days.py`; `DEV` 18 / `HELD` 17,
+  the held-out ones labelled before the harness first ran), and `run_lab.py`, which runs the engine's PURE modules
+  (`services/zoe-data/anticipation_situations.py` / `_rules.py` / `_learning.py`, imported read-only) and prints precision and
+  recall against the labels, privacy violations from a checker that does not use the engine's clamp (must be 0; non-zero exits
+  1), offers per person per day, and precision / recall after 30 / 90 / 180 simulated days of yes / no feedback. No database, no
+  model, no network; deterministic. Hand-run under the light pre-check lock; never CI-wired. README is the record.
 - `dock-pins-mockup/` — design spec + reproducible mockup for **user-pinned dock
   controls** on the touch panel (`SPEC-dock-pinned-controls.md`, `dock-mockup.html`,
   `shoot.js`). Research only; nothing here is wired to production. Verified against
@@ -120,6 +127,11 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   through the live Kokoro sidecar after deploying an augmented voices bin. Not
   wired anywhere; deployment (augmented voices bin + env flip) is a documented
   operator step gated on the voice replay harness — see its README.
+- `presence/` — the presence-fusion lab: synthetic multi-day household traces with ground truth (`household.py`,
+  placeholder people), a harness that runs `services/zoe-data/presence_fusion.py` over them and prints the numbers per
+  sensor set (`harness.py`; chunk with `--seed N --save f.jsonl`, then `--report f.jsonl`), and its own checks
+  (`test_lab.py`, hand-run). Stdlib only, reads nothing live. Results and the "which sensor buys the most" table:
+  `docs/knowledge/presence-fusion.md`.
 - `flue-harness-spike/` — Flue autonomous-harness substrate spike (scout → implement
   → verify → openPR slice); README + RUNBOOK + FINDINGS are records, not contracts.
 - `flue-executor/` — Phase 1 of the Multica executor migration
@@ -265,7 +277,12 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `web_search` then refuses for that turn. The markers and neutraliser are mirrored in the
   Telegram bot (`src/untrusted.ts`) and zoe-data (`untrusted_content.py`) and pinned equal
   by `tests/unit/test_untrusted_fence_markers.py`: change all three or none
-  (`test/quoted_untrusted.test.ts`).
+  (`test/quoted_untrusted.test.ts`). Every copy normalises FIRST (`foldCompatLookalikes`:
+  a character whose NFKC form is exactly one of the checked ASCII characters is folded to
+  it; everything else stays byte-identical, so other scripts are never rewritten), and all
+  copies are held to one vector file, `test/fixtures/untrusted-fence-vectors.json`
+  (`test/untrusted_fence_vectors.test.ts` in both packages). Look-alikes are derived by
+  class at test time, never listed in the repo.
   Carries the **harness overlay seam** (flag-dark `ZOE_BRAIN_HARNESS_DIR`, self-evolution
   Phase 0 S-M, `src/harness.ts`, README "Harness overlay"): soul, the eight overlay doctrine
   slots (`src/doctrines.ts`), the English manner block, tool DESCRIPTIONS and the recall
@@ -549,11 +566,20 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   reads the diff) requires the supervised gate (one sandboxed process per base node, verdict = exit
   status + token; its in-process residual is in the README). Has its
   own AGENTS.md with the Forbidden list. Local net: `python3 -m pytest labs/self-heal/tests` (fake
-  engine, throwaway repos); `e2e_scratch.py` is the synthetic end-to-end proof.
+  engine, throwaway repos; run it in parts); `e2e_scratch.py` is the synthetic end-to-end proof. v4 (lab,
+  fake engine only): the `propose(fault_packet) -> patch` engine protocol, landing with no GitHub
+  (proof on the merged tree, health window, ledger, rollback, kill recovery) and the loop driver
+  (`loop_scratch.py` prints the result JSON with the measures).
 - `memory-claims-lab/` - **the memory-correction golden set's baseline runner** (2026-11-14): `run_baseline.py` scores TODAY'S
   `value_correction` / `memory_quality` / emergency-filing code against `services/zoe-data/tests/fixtures/memory_claims_golden.json`
   on in-memory doubles (no database, no model, no network) as a REPORT (PASS / FAIL / NOT_RUNNABLE), never a gate.
   `baseline-today.json` is the committed score; `test_memory_claims_golden.py` pins it. Synthetic data only.
+- `first-boot/` - **the first-boot simulator** (2026-11-14; design `docs/architecture/first-boot.md`): drives
+  `services/zoe-data/first_boot.py` (the ordered setup checklist), `first_boot_probe.py` (reads it from the real tables) and the
+  flow script (`lexicons_data/first_boot.json` + `first_boot_en.json`) against a throwaway SQLite store with scripted synthetic
+  people (silence, "later", mistakes, a child answering, walking away, power loss). `--today` makes every step whose mechanism is
+  `missing` fail, so it reports where a buyer stops. Hand-run under `flock /tmp/zoe-precheck.lock`; its own checks are
+  `test_sim.py` (plain asserts, not CI). No live database, model or network.
 - `zoe-os/` — **Zoe OS kernel** (binding local contract: [zoe-os/AGENTS.md](zoe-os/AGENTS.md); `docs/architecture/zoe-os.md`): stdlib Python, SQLite in a temp dir,
   synthetic people. An event spine (closed set of kinds, private by default, durable append, capability-filtered
   subscriptions, bounded queues with lag-to-replay, replay, forget with cascade + on-disk erase + a re-publish
