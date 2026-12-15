@@ -709,7 +709,18 @@ def _apply_told(s: dict, told: dict, parked_ts: float) -> dict:
     elif kind == "flap":
         s.update(flap=True, flap_n=told.get("flap_n") or 0, owed=False)
     elif kind == "up":
-        s.update(alerted=False, owed=False)
+        # the recovery was said, so that outage is CLOSED: its incident ends when the check came back, and its failure
+        # streak and start no longer count. Without this a single later failure would be reported at once as the old outage
+        # ("it stopped N minutes ago") and later drops would be counted against the old incident.
+        back = s.get("back_at")
+        ended = back if back is not None else parked_ts
+        for i in s["incidents"]:
+            if i[1] is None and i[0] == s.get("since"):
+                i[1] = ended
+        # still up since (back_at kept): a clean slate. Out again while the message was held (back_at dropped by the count):
+        # that is a NEWER observation, kept as one failure of a fresh streak whose start the next failing check sets.
+        s.update(alerted=False, owed=False, since=None, fails=0 if back is not None else min(1, s.get("fails", 0)))
+        s.pop("back_at", None)
     elif kind == "steady":
         s.update(flap=False, flap_n=0)
         s["incidents"] = [i for i in s["incidents"] if i[0] > parked_ts]

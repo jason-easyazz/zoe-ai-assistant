@@ -1154,3 +1154,27 @@ def test_the_guard_catches_the_old_messages():
     for old in ("Zoe health: DOWN: kokoro-tts :10201 (URLError)", "Zoe health: recovered: kokoro-tts :10201 (HTTP 200)",
                 "DOWN: memory (MemAvailable 821 MB)", "Check: journalctl --user -u zoe-data / ~/.zoe-logs/x.log"):
         assert _LOG_SHAPE.search(old), old
+
+
+def test_a_recovery_that_lands_late_closes_its_outage_so_one_new_failure_is_not_the_old_outage():
+    """Review PRRT_kwDOPZpkks7EhJOz: the recovery is QUEUED, delivered between runs, and the next probe fails once. The old
+    outage was closed by its recovery, so one failure says nothing (two in a row are needed) and a second starts a NEW
+    outage from its own start, not "it stopped 20 minutes ago". Control: with no late recovery the outage simply continues."""
+    name = _every_check_failing()[0].name
+    down, up = C(name, False, "x", code="failing"), C(name, True, "x")
+    box = FakeOutbox()
+    st, _s, _t, _h = _cycle([down], {}, NOW, [], box)
+    st, sent, _t, _h = _cycle([down], st, NOW + 300, ["delivered"], box)
+    assert len(sent) == 1 and st[name]["alerted"]
+    st, sent, tried, _h = _cycle([up], st, NOW + 600, ["queued"], box)          # back, but the recovery is only queued
+    assert sent == [] and len(tried) == 1
+    box.retry_delivers(NOW + 1020)                                              # it lands between runs
+    st, sent, tried, held = _cycle([down], st, NOW + 1200, [], box)             # ONE failure after the told recovery
+    assert not held and tried == [] and sent == [], "one failure after a told recovery is not an outage yet"
+    s = st[name]
+    assert s["fails"] == 1 and not s["alerted"] and s["since"] == NOW + 1200
+    assert all(i[1] is not None for i in s["incidents"] if i[0] == NOW), "the told outage's incident is closed"
+    st, sent, _t, _h = _cycle([down], st, NOW + 1500, ["delivered"], box)       # the second: a NEW outage, from its own start
+    assert len(sent) == 1 and st[name]["since"] == NOW + 1200
+    assert "20 minutes" not in sent[0] and "25 minutes" not in sent[0]
+    assert len(box.received) == 3 and box.overwrites == 0                       # down, recovered, down again
