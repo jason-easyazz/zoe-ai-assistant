@@ -163,11 +163,14 @@ async def test_a_validation_error_never_puts_the_models_words_in_the_log(monkeyp
     marker = "ZZ_WOMBLE_SECRET_WORDS"
     content = json.dumps({"component": "Stack", "children": []})
 
-    def _quoting_validator(_tree):
-        # Stands in for any validator message that quotes what it rejected (the messages vary by rule).
-        raise ui_compose.CardContractError(f"unknown component {marker!r}")
+    def quoting_validator(_tree):
+        # A validator (or a parser) that quotes what it rejected, as third-party ones do.
+        raise ui_compose.CardContractError(f"rejected {marker}")
 
-    monkeypatch.setattr(ui_compose, "validate_component_tree", _quoting_validator)
+    monkeypatch.setattr(ui_compose, "validate_component_tree", quoting_validator)
+    with pytest.raises(ui_compose.CardContractError) as raised:
+        quoting_validator({})
+    assert marker in str(raised.value), "precondition: the error message does carry the words"
 
     class _R:
         def raise_for_status(self):
