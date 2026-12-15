@@ -273,6 +273,9 @@ def test_autoland_does_not_queue_a_voice_pr_with_open_review_threads(rig):
     pending = rig.home / "voice-pending.txt"
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
     assert not pending.exists() or pending.read_text() == "", "open threads: not queued"
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))     # a second pass on the same head: no second line
+    log = (rig.home / "logs" / "land_queue.log").read_text()
+    assert log.count("#7 voice-path has an unresolved review thread") == 1, log
     st["threads"]["7"] = {"total": 2, "unresolved": []}
     rig.set_state(st)
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
