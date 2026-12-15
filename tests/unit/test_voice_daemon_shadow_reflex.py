@@ -306,6 +306,23 @@ def test_the_close_polls_the_player_only_when_the_reflex_is_switched_on(daemon, 
     assert ("committed" in daemon._turn_close) is (mode != "off")
 
 
+def test_a_committed_speculative_turn_is_decided_on_its_own_close(daemon, monkeypatch):
+    """A speculative stream starts BEFORE its recording closes, so its record has no close yet when it is made. The shadow
+    decision takes the close stamped since (as the log line does), instead of calling a committed turn not_committed.
+    CONTROL: a speculative turn whose recording never closed (no newer close) stays not_committed."""
+    monkeypatch.setattr(daemon, "REFLEX_MODE", "shadow")
+    _close(daemon)
+    fs = daemon._FirstSound(speculative=True, win="wake")          # started before its own close: nothing taken yet
+    assert fs._close is None
+    stale = daemon._FirstSound(speculative=True, win="wake")
+    stale.shadow_reflex()
+    assert stale.skip == "not_committed"
+    _close(daemon)                                                 # its recording closes (committed)
+    daemon._turn_close.update(seq=int(daemon._turn_close.get("seq", 0)) + 1)
+    fs.shadow_reflex()
+    assert fs._close is not None and fs.skip != "not_committed"
+
+
 def test_the_close_never_waits_on_the_speech_lock(daemon, monkeypatch):
     """The recording thread must not stall behind the speech lock: while another thread holds it the close returns at once
     with busy unknown (None), which the decision treats as busy (silence). CONTROL: lock free and no player = not busy."""

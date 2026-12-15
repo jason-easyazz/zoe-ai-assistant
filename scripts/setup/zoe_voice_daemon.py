@@ -4622,6 +4622,8 @@ class _FirstSound:
             done_at = getattr(job, "done_at", None)
             if done_at is not None:
                 self.speaker(job.claim, done_at)
+        if self._close is None and self._speculative:
+            self._take_close()   # a speculative stream started before its recording closed: take that close now, as the log line does
         self.skip = _shadow_reflex_skip(self)
 
     def _take_close(self) -> None:
