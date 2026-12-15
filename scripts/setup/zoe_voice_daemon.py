@@ -923,6 +923,18 @@ def _active_playback() -> "tuple[subprocess.Popen, float] | None":
         return None
     return proc, started
 
+def _playback_busy_nowait() -> "bool | None":
+    """Whether a player is running, WITHOUT waiting: called from the recording thread at the close, which must never
+    stall behind the speech lock. None (unknown) when the lock is held right now."""
+    if not _tts_process_lock.acquire(blocking=False):
+        return None
+    try:
+        proc, started = _tts_process, _tts_started_at
+    finally:
+        _tts_process_lock.release()
+    return not (proc is None or started is None or proc.poll() is not None)
+
+
 # ── Resemblyzer singleton (cached to avoid ~60s reload per call on Pi) ───────
 _voice_encoder = None
 _voice_encoder_lock = threading.Lock()
@@ -3964,7 +3976,8 @@ class _SpeakerJob:
             claim = None
         with self._lock:
             self.claim = claim
-            self.done_at = time.monotonic()   # when the claim was ready (read by the reflex shadow only)
+            if REFLEX_MODE != "off":   # reflex-only: with REFLEX_MODE off the scorer is main's (no clock read under the lock)
+                self.done_at = time.monotonic()   # when the claim was ready (read by the reflex shadow only)
             self._done.set()
             utt = self.deferred_utt
         if utt:
@@ -4448,11 +4461,11 @@ def _close_hour() -> "int | None":
 
 def _stamp_reflex_inputs(t: float, endpointer: "_Endpointer", stop_reason: str, t_close: "float | None") -> None:
     """The extra close-time inputs the shadow reflex decision needs (REFLEX_MODE shadow / on only): committed, another
-    player at the close (a lock and a poll()), the speech length, the idle time since the previous close, whether the
+    player at the close (a non-blocking lock try and a poll(); unknown when the lock is held), the speech length, the idle time since the previous close, whether the
     previous reply asked a question, the local hour. Never raises into the close."""
     prev_t = _turn_close.get("t")
     try:
-        busy = _active_playback() is not None
+        busy = _playback_busy_nowait()
     except Exception:  # noqa: BLE001
         busy = None
     speech = getattr(endpointer, "_speech_chunks", None)
@@ -4610,6 +4623,8 @@ class _FirstSound:
             done_at = getattr(job, "done_at", None)
             if done_at is not None:
                 self.speaker(job.claim, done_at)
+        if self._close is None and self._speculative:
+            self._take_close()   # a speculative stream started before its recording closed: take that close now, as the log line does
         self.skip = _shadow_reflex_skip(self)
 
     def _take_close(self) -> None:
