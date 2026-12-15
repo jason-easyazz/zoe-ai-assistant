@@ -36,6 +36,8 @@ import first_text_trace as _first_text_trace
 import voice_reply_shape as _reply_shape
 import voice_speculation as _speculation
 import voice_phrases as _vp
+import panel_event_card as _pec
+import panel_item_card as _pic
 import voice_stt_stream as _stt_stream
 import voice_utterance_shape as _utterance_shape
 import voice_turn_timing as _voice_turn_timing
@@ -4020,6 +4022,10 @@ async def voice_command(
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
     panel_id = _lane_panel_id(payload, caller, "command")
+    if _pec.enabled():      # the just-added card hears every turn on its panel: any turn that is not a follow-up ends listening
+        _pic.note_turn(panel_id, window_turn=(payload or {}).get("window") in ("followup", "conversation"),
+                       at=(payload or {}).get("_t_turn_start"),
+                       utt=str((payload or {}).get("utt_id") or "") if isinstance((payload or {}).get("utt_id"), str) else "")
     # Only a member's OWN session is not the panel; every in-process caller keeps the panel lookups it always had.
     _panel_caller = (caller or {}).get("source") != "session"
     identified_user_id: Optional[str] = None
@@ -4453,6 +4459,29 @@ async def voice_command(
         await _cf_top.handle(text, effective_user, session_id, speaker_verified=_speaker_verified)
     except Exception as _cf_exc:
         logger.debug("voice/command feedback record failed (non-fatal): %s", _cf_exc)
+
+    # ── The just-added item card (ZOE_PANEL_EVENT_CARD; off = this one flag read, nothing else): while the requester's card is
+    # open, a follow-up turn's edit, "no" / "cancel" / "undo" or "yes" acts on the SAVED item by id; a new wake word closes it.
+    if _pec.enabled():
+        _lc_card = text.lower().strip().rstrip(".!?")
+        _card_dismiss = _pec.is_dismiss(text)      # "close the window": the card goes, the saved event stays
+        _card_retry = (payload or {}).get("utt_id")      # the daemon retrying the utterance that MADE the card: falls through to the add, which answers from its first save
+        _card_said = None if (isinstance(_card_retry, str) and _pic.made_by(panel_id, _card_retry)) else await _pic.spoken(
+            panel_id, effective_user, text,
+            window_turn=(payload or {}).get("window") in ("followup", "conversation"),
+            cancel=not _card_dismiss and (_is_form_cancel_command(_lc_card) or _pec.is_extra_cancel(text) or _pec.is_undo(text)),
+            confirm=_card_dismiss or ("?" not in text and (_is_form_confirm_command(_lc_card) or _pec.is_extra_confirm(text))))
+        if _card_said is not None:
+            _card_reply = _card_said.line
+            _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+            if _card_said.mark and _pic.forgot_since(_card_said.mark) and _card_reply != _pic.OK_LINE:
+                _card_reply = _pic.OK_LINE      # a forget landed while the line was made: none of the item's words
+                _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+            return {
+                "ok": True, "panel_id": panel_id, "reply": _card_reply,
+                "audio_base64": base64.b64encode(_card_audio.body).decode("ascii"),
+                "content_type": _card_audio.media_type,
+            }
 
     # ── Active action-form panel: route voice to field-filling ─────────────
     # When the touch panel has an action form open (calendar_event or shopping_list),
@@ -5433,16 +5462,49 @@ async def voice_command(
                         str(_cal_form_data["title"] or ""), str(_parsed_date), str(_parsed_time or ""),
                         _form_live,
                     )
-                    if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
-                        await _broadcast_action_form_panel(
-                            panel_id=panel_id,
-                            panel_type="calendar_event",
-                            data=_cal_form_data,
-                            title="New Calendar Event",
-                            turn_key=_turn_key,
-                            owner_user_id=effective_user,
-                        )
-                    _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                    if _form_live and _pec.enabled():
+                        # The just-added card: saved NOW for the requester, "Added: ...", and the card shows it while Zoe keeps
+                        # listening (the daemon's follow-up window); a typed turn's card closes after a few seconds.
+                        _card_mark = _pic.seen(effective_user)      # before the first await
+                        # the daemon's one id per utterance: its retry of a failed stream is the SAME save, never a second event
+                        _card_utt = (payload or {}).get("utt_id")
+                        _card_key = (f"utt:{panel_id}:{effective_user}:{_card_utt}"
+                                     if isinstance(_card_utt, str) and _card_utt else _turn_key)
+                        _added = await _pic.add(
+                            _pec.KIND, panel_id, effective_user,
+                            {"slots": slots, "date": str(_parsed_date), "time": str(_parsed_time or ""),
+                             "date_said": bool(_date_raw and _parse_date(_date_raw)), "time_said": bool(_parsed_time)},
+                            turn_key=_card_key, listening=_t_turn_start is not None,
+                            utt=_card_utt if isinstance(_card_utt, str) else "")
+                        reply_text = _added.line
+                        _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                        if _added.forgotten or _pic.forgot_since(_card_mark):
+                            # a forget overtook the save or the line: none of the item's words are said or shown
+                            if not _added.forgotten:
+                                reply_text = _pic.OK_LINE
+                                _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                            # ... and the turn is not stored when the forget is about it: a member erase, or an entity forget
+                            # naming the event's title or the turn's words (an entity forget moves no erase generation, so the
+                            # memory passes' gate would not catch it, and the chat save has none). An unrelated forget keeps it.
+                            if await _pic.forget_touches(_card_mark, (text, _cal_form_data.get("title"))):
+                                return {
+                                    "ok": True, "panel_id": panel_id, "reply": reply_text,
+                                    "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
+                                    "content_type": _cal_audio.media_type,
+                                }
+                        elif _added.card_id:
+                            _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
+                    else:
+                        if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
+                            await _broadcast_action_form_panel(
+                                panel_id=panel_id,
+                                panel_type="calendar_event",
+                                data=_cal_form_data,
+                                title="New Calendar Event",
+                                turn_key=_turn_key,
+                                owner_user_id=effective_user,
+                            )
+                        _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
                     return {
@@ -7726,6 +7788,8 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
         ack_variant = {"audio_path": ""}
 
     logger.info("voice/wake panel=%s", panel_id)
+    if _pec.enabled():      # a listening window opened on this panel: its just-added card stays revisable a little longer
+        _pic.note_wake(panel_id)
 
     # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
     # timestamp nothing reads).
