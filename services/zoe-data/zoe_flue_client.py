@@ -304,7 +304,8 @@ def _wire_version() -> int:
     return _WIRE_2
 
 
-def _endpoint(session_id: str, *, stream: bool = False) -> str:
+def _sidecar_sid(session_id: str) -> str:
+    """The session id the sidecar is addressed with (``_endpoint``'s path segment, before URL-encoding)."""
     sid = (session_id or "default").strip() or "default"
     # After a forget the sidecar's own history of this conversation still holds what was forgotten: address a fresh session instead
     # (forget_session). The member comes from the session map the turn envelope fills; an unknown session is addressed unchanged.
@@ -313,6 +314,41 @@ def _endpoint(session_id: str, *, stream: bool = False) -> str:
 
         sid = forget_session.sidecar_session(_SESSION_UID.get(sid), sid)
     except Exception:  # noqa: BLE001 - never stop a turn over this
+        pass
+    return sid
+
+
+# The hash of the id each session's sidecar was LAST ADDRESSED with, noted by ``_endpoint`` (in memory, newest 256).
+_ADDRESSED_SID_HASH: dict[str, str] = {}
+_ADDRESSED_SID_MAX = 256
+
+
+def _note_addressed(session_id: str, sid: str) -> None:
+    key = (session_id or "default").strip() or "default"
+    _ADDRESSED_SID_HASH.pop(key, None)
+    _ADDRESSED_SID_HASH[key] = _short_hash(sid)
+    while len(_ADDRESSED_SID_HASH) > _ADDRESSED_SID_MAX:
+        _ADDRESSED_SID_HASH.pop(next(iter(_ADDRESSED_SID_HASH)))
+
+
+def sidecar_session_hash(session_id: str) -> str:
+    """10-hex sha256 of the id the sidecar was addressed with THIS turn: the ``sid=`` that joins ``VOICE TIMING`` to the
+    sidecar's ``FLUE_EARLY_TEXT`` line (which hashes its own instance id the same way). Never the raw id. Never raises.
+
+    Read from what ``_endpoint`` noted when it built the request, never recomputed here: recomputing reads the forget
+    epoch from disk on the voice loop at the end of the turn, and after a forget rotated the session mid-turn it would
+    name a session the turn never spoke to. ``-`` when the sidecar was not addressed for this session."""
+    try:
+        return _ADDRESSED_SID_HASH.get((session_id or "default").strip() or "default", "-")
+    except Exception:  # noqa: BLE001 - instrumentation must never fail a turn
+        return "-"
+
+
+def _endpoint(session_id: str, *, stream: bool = False) -> str:
+    sid = _sidecar_sid(session_id)
+    try:
+        _note_addressed(session_id, sid)
+    except Exception:  # noqa: BLE001 - instrumentation must never fail a turn
         pass
     # URL-encode the sid as a single path segment: a raw session id containing
     # '/', '?', '#', or '..' would otherwise change the route (path traversal /
@@ -2664,6 +2700,9 @@ _KV_WARM_IDENTITY = "guest"
 _KV_WARM_MAX_S = 10.0   # a cold prefill is ~4 s (2.7k tokens at ~670 tok/s): 2x headroom, and the cap on how long a command can queue behind a stalled warm
 _KV_WARM_SESSION_TURNS = 8
 _kv_warm_inflight = False
+# Read-only timing record of the current / last warm (time.monotonic; 0 = never), for the VOICE TIMING ``slot=`` field
+# (``kv_warm_state``). Written only by ``warm_kv_prefix``; nothing reads it to decide anything.
+_kv_warm_clock: dict = {"started": 0.0, "acquired": 0.0, "ended": 0.0, "keeper": False}
 _kv_warm_session: dict = {"id": "", "uses": 0, "seq": 0}
 
 
@@ -3025,6 +3064,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         brain_scheduler.note("prefix_keeper" if yield_to_helpers else "wake_prewarm")   # declared exceptions: one log line + count
         slot_token = brain_slot_guard.turn_started(keeper=yield_to_helpers)
         acquired = True
+        _kv_warm_clock["acquired"] = time.monotonic()
         starts_after_mine = brain_slot_guard.starts()   # any later start is a REAL turn, even one already finished
         session_id = _kv_warm_session_id()
         res = await _kv_warm_turn(session_id, state, warm_msg)
@@ -3054,6 +3094,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
 
     try:
         _kv_warm_inflight = True
+        _kv_warm_clock.update(started=time.monotonic(), acquired=0.0, ended=0.0, keeper=bool(yield_to_helpers))
         outcome, prompt_n, cache_n = await asyncio.wait_for(_warm_all(), timeout=cap_s)
     except asyncio.TimeoutError:
         outcome = "failed:timeout"
@@ -3076,6 +3117,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
             except BaseException as err:  # noqa: BLE001 - incl. a second cancel: we are already unwinding
                 abort = f"error:{type(err).__name__}"
         _kv_warm_inflight = False
+        _kv_warm_clock["ended"] = time.monotonic()
         if acquired:
             brain_slot_guard.turn_finished(keeper=yield_to_helpers, token=slot_token)
         # A dedicated line, NOT FLUE_PROMPT_CACHE: the warm is cold by design, and mixing its rows into that log would
@@ -3086,6 +3128,12 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
             requested_card,
         )
     return outcome
+
+
+def kv_warm_state() -> dict:
+    """Read-only snapshot of the wake / keeper warm for the VOICE TIMING ``slot=`` field: ``inflight``, ``keeper``, and
+    the monotonic ``started`` / ``acquired`` (slot taken; 0 = still preparing) / ``ended`` stamps (0 = not yet)."""
+    return {"inflight": bool(_kv_warm_inflight), **_kv_warm_clock}
 
 
 def _owed_questions(user_id: str) -> list:
