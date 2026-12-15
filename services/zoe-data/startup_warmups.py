@@ -15,6 +15,12 @@ that is matched against it: the live box logged it as a 1.3 s ``EVENT_LOOP_BLOCK
 (no zoe-data frame on the stack: routing runs before any endpoint). ``prebuild_route_tables`` asks every included router for
 its effective routes once, in a thread; FastAPI caches them under its own lock. On a FastAPI without lazy includes it finds
 nothing to do.
+
+3. The medical-safety patterns (``warm_safety_patterns``). ``medical_safety`` builds its large detector regexes lazily
+(``lru_cache``) on the first turn after a start: the live box logged it as a 450-763 ms ``EVENT_LOOP_BLOCK ...
+medical_safety.py:_sa_present_re`` on 13 of 72 voice turns (every one the first after a restart; 2026-12-05 first-sound deep
+dive). ``warm_safety_patterns`` runs the pure detectors once on a neutral line, in a thread, so the patterns are built
+before anyone speaks.
 """
 from __future__ import annotations
 
@@ -77,3 +83,60 @@ def prebuild_route_tables(app) -> int:
     except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
         logger.info("route table pre-build stopped (%s) after %d router(s)", type(exc).__name__, built)
     return built
+
+
+def write_claim_guard_wanted() -> bool:
+    """Is the write-claim guard on? ONE flag read, no import of the guard: start-up creates no warm-up task or thread when it
+    is off (``ZOE_WRITE_CLAIM_GUARD`` = off / 0 / false / no / disabled). Never raises."""
+    try:
+        import typed_env
+
+        return typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() not in ("0", "false", "off", "no", "disabled")
+    except Exception:  # noqa: BLE001 - unreadable = the guard's own default (on)
+        return True
+
+
+def warm_write_claim_guard() -> bool:
+    """Blocking (run it in a thread): the write-claim guard's lexicon and tool table (two small JSON files), so the first judged
+    claim of a voice reply reads no file on the event loop. Guard off = nothing read. Never raises."""
+    try:
+        import write_claim_guard
+
+        return write_claim_guard.warm()
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
+        logger.info("write-claim guard warm-up skipped (%s)", type(exc).__name__)
+        return False
+
+
+def warm_safety_patterns() -> bool:
+    """Blocking (run it in a thread): build medical_safety's lazy detector regexes. True when done; False (never an exception)
+    otherwise, and the first turn simply pays today's lazy cost. Pure: the detectors only read the line they are given."""
+    try:
+        import medical_safety
+
+        line = "warm-up line with nothing in it"
+        medical_safety.detect(line)
+        medical_safety.detect_strict(line)
+        medical_safety.self_assessment(line)
+        medical_safety.speaker_call_now(line)
+        return True
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
+        logger.info("safety pattern warm-up skipped (%s)", type(exc).__name__)
+        return False
+
+
+def schedule_honest_promise_warm(spawn) -> bool:
+    """Start-up: have ``honest_promise.warm`` (the commitments lexicon load) run off the loop via ``spawn(fn)`` - unless
+    ``ZOE_COMMITMENTS`` is off, where the filter is never built, so nothing is imported, loaded or scheduled (main exactly). True when
+    scheduled. The one flag read is ``commitments.mode()`` itself. Never raises."""
+    try:
+        import commitments
+
+        if commitments.mode() == "off":       # the flag's own parser (0|false|no|none|off), not a private list
+            return False
+        import honest_promise
+
+        spawn(honest_promise.warm)
+        return True
+    except Exception:  # noqa: BLE001 - a warm-up must never break start-up
+        return False
