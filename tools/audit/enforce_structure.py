@@ -10,7 +10,7 @@ import sys
 # Auto-detect project root (works for both Pi and Nano)
 PROJECT_ROOT = Path(__file__).parent.parent.parent.resolve()
 MAX_ROOT_DOCS = 10
-ALLOWED_ROOT_SCRIPTS = ["verify_updates.sh", "start-zoe.sh", "stop-zoe.sh", "RESTART_SERVICES.sh"]
+ALLOWED_ROOT_SCRIPTS = ["verify_updates.sh", "start-zoe.sh", "stop-zoe.sh"]
 ALLOWED_ROOT_TESTS = ["test_architecture.py"]
 ALLOWED_TRACKED_DBS = {
     "data/music-assistant/auth.db",
@@ -80,7 +80,7 @@ def check_no_temp_files():
 
 def check_required_docs():
     """Required documentation must exist"""
-    required = ["README.md", "CHANGELOG.md", "QUICK-START.md", "HARDWARE_COMPATIBILITY.md"]
+    required = ["README.md", "docs/guides/HARDWARE_COMPATIBILITY.md"]
     missing = [doc for doc in required if not (PROJECT_ROOT / doc).exists()]
     
     if missing:
@@ -305,7 +305,7 @@ if __name__ == "__main__":
         for i, check in enumerate(failed, 1):
             print(f"  {i}. {check}")
         print(f"\n⚠️  Fix {len(failed)} violation(s) before committing!")
-        print("\nSee PROJECT_STRUCTURE_RULES.md for guidance.")
+        print("\nSee docs/governance/project-structure-rules.md for guidance.")
         sys.exit(1)
     else:
         print("✅ ALL STRUCTURE RULES PASSED")

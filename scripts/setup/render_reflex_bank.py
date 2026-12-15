@@ -45,7 +45,7 @@ import zoe_voice_reflex as RX  # noqa: E402
 DEFAULT_TEXTS = ("Mm.", "Mm...")
 DEFAULT_STYLE_LENS = (20, 60, 120)
 DEFAULT_SPEEDS = (0.94, 1.0, 1.06)
-REPLY_STYLE_LEN = 120           # W1 ZOE_KOKORO_STYLE_PIN_LEN default: the row pinned replies use (the reference level)
+REPLY_STYLE_LEN = 120           # the planned W1 Kokoro style-pin length (not built on the server): the reference row
 FADE_MS = 10
 PEAK_CAP_DBFS = -1.0
 SIDECAR_URL = "http://127.0.0.1:10201"
