@@ -33,7 +33,8 @@ from .sandbox import Sandbox
 AUDIT_KEYS = {"ts", "run", "step", "outcome", "ticket", "dispatch", "landing", "engine",
               "rule", "reason", "found", "skipped", "fault_class", "fault_key", "test", "plan",
               "seconds", "rc", "files", "lines", "gates", "sha", "branch", "pr", "review", "snapshot",
-              "applied", "restored", "verify", "issue", "chosen", "checkpoint", "error", "bins", "sandbox", "fix_s"}
+              "applied", "restored", "verify", "issue", "chosen", "checkpoint", "error", "bins", "sandbox",
+              "proof", "merge", "fix_s"}
 #: The outcomes that are a VERIFIED fix proof (the reproduction passed): they carry `fix_s`, seconds from the fault being
 #: detected (the detect run that ticketed it) to that proof. A lab measure; no other outcome carries it.
 VERIFIED = ("healed_local", "healed")
@@ -72,7 +73,7 @@ class LandCtx:
 
 
 class Runner:
-    def __init__(self, cfg: Config, *, engine=None, applier=None, now=None, board="auto"):
+    def __init__(self, cfg: Config, *, engine=None, applier=None, now=None, board="auto", landing=None):
         cfg.validate()   # the hard floor holds even for a Config built in code and then mutated
         self.cfg = cfg
         try:   # absolute, checked paths from a fixed trusted PATH, before anything runs
@@ -84,7 +85,7 @@ class Runner:
         if engine is None:
             engine, self.engine_skips = select_engine(cfg)
         self.engine = engine          # None = no engine linked: detect and report, never touch code
-        self.landing = make_landing(cfg, applier)
+        self.landing = landing or make_landing(cfg, applier)   # `landing`: an injected adapter (locallander)
         self.now = now or dt.datetime.now
         self.run_id = uuid.uuid4().hex[:8]
         Path(cfg.state_dir).mkdir(parents=True, exist_ok=True)
@@ -244,6 +245,12 @@ class Runner:
                 raise Refused(e.rule, "recover") from None
             if intent:
                 f = state.fault(rec["ticket"]["fault_key"])
+                finish = getattr(self.landing, "finish_intent", None)
+                if finish and finish(intent):   # proven + applied, only the health window was cut short: kept
+                    rec.update(landing_intent=None, status="healed", recovered=True)
+                    state.save()
+                    self.audit("recover", "healed", tid, sha=intent["to"])
+                    continue
                 try:
                     restored, err = self.landing.rollback_intent(intent), ""
                 except Exception as e:   # noqa: BLE001
@@ -324,7 +331,7 @@ class Runner:
                 self.audit("live_guard", "ALARM", ticket.id, reason="live_head_changed")
                 return self._finish(state, ticket, "discarded", why="live_checkout_changed")
             if not res.ok:
-                return self._finish(state, ticket, "discarded", why="engine_failed")
+                return self._finish(state, ticket, "discarded", why=getattr(res, "reason", "") or "engine_failed")
 
             # inspect BEFORE anything is staged; a violation discards the worktree, nothing staged
             self.step("diff_policy", ticket.id)
