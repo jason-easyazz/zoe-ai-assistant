@@ -170,8 +170,27 @@ def test_the_sql_memo_summary_tick_reports_a_stale_change(monkeypatch):
     import db_pool
     seen = []
     monkeypatch.setattr(arl, "report_stale", lambda **k: seen.append(1))
-    db_pool._sql_memo_fill({})
+    db_pool._sql_memo_after_tick()
     assert seen == [1]
+
+
+def test_the_stale_report_runs_with_the_summary_lock_free(monkeypatch):
+    """report_stale can write a log line; the summary lock must not be held then. Control: calling it from the fill
+    callback (under the lock) makes the non-blocking acquire fail."""
+    import db_pool
+    free = []
+    summary = db_pool._SQL_MEMO_SUMMARY
+
+    def probe(**_k):
+        got = summary.lock.acquire(blocking=False)
+        free.append(got)
+        if got:
+            summary.lock.release()
+
+    monkeypatch.setattr(arl, "report_stale", probe)
+    summary.started -= summary.every_s + 1
+    assert summary.tick() is True
+    assert free == [True]
 
 
 def test_a_delete_after_an_edit_of_a_ringing_alarm_is_not_counted_twice():

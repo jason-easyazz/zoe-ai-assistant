@@ -33,9 +33,12 @@ class Summary:
 
     def __init__(self, name: str, counters: tuple, hists: Optional[dict] = None, *, every_s: float = SUMMARY_EVERY_S,
                  clock: Callable[[], float] = time.monotonic, log: Optional[logging.Logger] = None,
-                 fill: Optional[Callable[[dict], None]] = None):
-        """``fill(counters)``, when given, sets counters at write time (a delta of numbers the caller keeps anyway)."""
+                 fill: Optional[Callable[[dict], None]] = None, after: Optional[Callable[[], None]] = None):
+        """``fill(counters)``, when given, sets counters at write time (a delta of numbers the caller keeps anyway) and runs
+        UNDER the lock, so it must stay cheap and must never log. ``after()``, when given, runs once per written line with the
+        lock RELEASED: the place for work that may write a log line or otherwise block."""
         self.name, self.counters, self.hists, self.fill = name, tuple(counters), dict(hists or {}), fill
+        self.after = after
         self.every_s, self.clock, self.log = every_s, clock, log or logger
         self.lock = threading.Lock()
         self._reset(clock())
@@ -80,6 +83,11 @@ class Summary:
                     self.fill(self.c)
                 span, c, h = now - self.started, self.c, self.h
                 self._reset(now)
+            if self.after is not None:
+                try:
+                    self.after()   # lock released: a synchronous log write here cannot stall a thread waiting on the lock
+                except Exception:  # noqa: BLE001
+                    pass
             parts = [f"s={int(span)}"] + [f"{k}={int(v)}" for k, v in c.items()]
             for k, edges in self.hists.items():
                 parts += [f"{n}={v}" for n, v in zip(bucket_names(k, edges), h[k])]

@@ -606,20 +606,24 @@ def _sql_memo_fill(c: dict) -> None:
     info = _adapt_sql_memo.cache_info()
     if info.hits < _SQL_MEMO_BASE[0] or info.misses < _SQL_MEMO_BASE[1]:
         _SQL_MEMO_BASE[:] = [0, 0]     # cache_clear() reset the counters
+    c["hits"], c["misses"], c["size"] = info.hits - _SQL_MEMO_BASE[0], info.misses - _SQL_MEMO_BASE[1], info.currsize
+    _SQL_MEMO_BASE[:] = [info.hits, info.misses]
+
+
+def _sql_memo_after_tick() -> None:
+    """Runs after the summary lock is released (report_stale can write a log line, which must not block a caller on that lock)."""
     try:   # a ring change nobody read is reported at this tick (ALARM_RING_SEEN ms=-1); no timer or thread
         import alarm_ring_lateness
         alarm_ring_lateness.report_stale()
     except Exception:  # noqa: BLE001
         pass
-    c["hits"], c["misses"], c["size"] = info.hits - _SQL_MEMO_BASE[0], info.misses - _SQL_MEMO_BASE[1], info.currsize
-    _SQL_MEMO_BASE[:] = [info.hits, info.misses]
 
 
 try:
     import perf_summary as _perf_summary
 
     _SQL_MEMO_SUMMARY = _perf_summary.Summary("SQL_ADAPT_MEMO", ("hits", "misses", "size"), fill=_sql_memo_fill,
-                                                log=logger)
+                                                after=_sql_memo_after_tick, log=logger)
 except Exception:  # noqa: BLE001 - no instrument, the rewrite is unchanged
     _SQL_MEMO_SUMMARY = None
 

@@ -63,6 +63,38 @@ def test_one_line_per_interval_never_per_call(caplog):
     assert line == "DEMO_SUMMARY s=600 a=500 b=2 ms_le5=0 ms_le10=500 ms_le20=0 ms_le50=0 ms_le100=0 ms_le200=0 ms_le500=0 ms_gt500=0"
 
 
+def test_after_hook_runs_with_the_lock_free_and_fill_runs_under_it():
+    """``after`` (the place for anything that may log) must not hold the summary lock; ``fill`` does. Control: the fill probe
+    sees the lock taken, so the same probe in ``after`` proves the lock was released."""
+    seen = {}
+    clk = Clock()
+
+    def probe(key):
+        def go(*_a):
+            got = s.lock.acquire(blocking=False)
+            seen[key] = got
+            if got:
+                s.lock.release()
+        return go
+
+    s = ps.Summary("T", ("n",), fill=probe("fill"), after=probe("after"), every_s=10, clock=clk)
+    clk.t += 11
+    assert s.tick() is True
+    assert seen == {"fill": False, "after": True}
+
+
+def test_a_raising_after_hook_still_writes_the_line(caplog):
+    caplog.set_level(logging.INFO, logger="perf_summary")
+    clk = Clock()
+
+    def boom():
+        raise RuntimeError("x")
+
+    s = ps.Summary("T", ("n",), after=boom, every_s=10, clock=clk)
+    clk.t += 11
+    assert s.tick() is True and _lines(caplog, "T")
+
+
 def test_bucket_edges_are_inclusive_upper_bounds():
     s = ps.Summary("DEMO", (), {"len": ps.LEN_BUCKETS}, clock=Clock())
     for v in (1, 2, 3, 32, 33):
