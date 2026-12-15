@@ -181,6 +181,25 @@ def test_tools_member_other_and_harness_are_separate():
     assert d["harness"] == {"n": 2, "tool": 2, "recall": 2}
 
 
+def test_voice_timing_old_and_new_line_shapes_both_parse():
+    """2026-11-29: VOICE TIMING gains a tail (traffic_class= sid= first_audio_ms= first_tts_ms= slot= slot_wait_ms=
+    dispatch_epoch_ms=) and FLUE_EARLY_TEXT gains sid= recv_ms= accept_epoch_ms=. Old and new lines read the same
+    brain_ttft; a traffic_class=probe line is not the household's. Negative control run: _TRAFFIC_RE back to
+    ``traffic=`` only -> the probe line is counted as a member sample (n=3, not 2)."""
+    old = f"VOICE TIMING turn=1 session={MSESS} path=stream pre_brain_ms=200 memory_packet_ms=0 (history=0 memory=0 domain=0) brain_ttft_ms=1000 llm_first_token_ms=1"
+    tail = (" traffic_class={c} sid=0a1b2c3d4e first_audio_ms=2100 first_tts_ms=180 slot=late_warm slot_wait_ms=640"
+            " dispatch_epoch_ms=1764400000123")
+    lines = parsed([L("06T10:00:00", old), L("06T10:01:00", old + tail.format(c="household")),
+                    L("06T10:02:00", old.replace("1000", "9000") + tail.format(c="probe"))])
+    m = sc.m_brain_first_text(lines, SINCE, UNTIL, MEMBERS)
+    assert m["n"] == 2 and m["data"]["brain_ttft_p50_ms"] == 1000.0
+    f = sc.fields(old + tail.format(c="household"))
+    assert (f["first_audio_ms"], f["slot"], f["slot_wait_ms"], f["sid"]) == ("2100", "late_warm", "640", "0a1b2c3d4e")
+    early = sc.fields("FLUE_EARLY_TEXT first_delta_ms=456 first_sentence_ms=900 deltas=3 deduped=3 enabled=1"
+                      " sid=0a1b2c3d4e recv_ms=2 accept_epoch_ms=1764400000400")
+    assert (early["sid"], early["recv_ms"], early["first_delta_ms"]) == ("0a1b2c3d4e", "2", "456")
+
+
 def test_voice_timing_member_sessions_only():
     def vt(i, sess, ms):
         return L(f"06T10:0{i}:00", f"VOICE TIMING turn={i} session={sess} path=stream pre_brain_ms=200 "
