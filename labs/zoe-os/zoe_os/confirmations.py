@@ -48,6 +48,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import uuid
 
 from . import door as _door
 from .door import NOT_IN_MANIFEST, PANEL, Door
@@ -65,6 +66,7 @@ ACCESS_CHANGED = "access_changed"
 SAY = {DECLINED: "Denied. It did not run. Do not run it again or ask again; a new request needs a fresh ask.",
        ALREADY_RUN: "That approval was already used. It authorises nothing else; a new request needs a fresh ask."}
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
+_ROW = re.compile(r"[0-9a-f]{32}\Z")      # a row id: ``uuid4().hex``, made HERE (never by the database, never by a caller)
 _COLS = ("id", "expires", "state", "skill", "person", "via", "surface", "area", "verb", "target", "parts", "owner", "visibility",
          "args_hash", "turn", "utterance", "question", "started_by", "answer", "answer_id", "intent", "ended")
 _SELECT = f"SELECT {', '.join(_COLS)} FROM confirmations "
@@ -100,11 +102,12 @@ class Confirmations:
         with self.spine._lock:
             known = self._decide(row, stamps, question=True)["known"]
             now, spec = self.spine._clock(), self.door.areas[area]
-            made = self.db.execute(
-                "INSERT INTO confirmations (ts, expires, state, skill, person, via, surface, area, verb, target, parts, owner,"
-                " visibility, args_hash, turn, utterance, question, started_by, fence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (now, now + ttl_s, ASKED, skill, person if known else PANEL, via, surface, area, verb, target, row["parts"], owner,
-                 visibility, args_hash, turn, utterance, question, started_by, target if spec.fenced else None)).lastrowid
+            made = uuid.uuid4().hex
+            self.db.execute(
+                "INSERT INTO confirmations (id, ts, expires, state, skill, person, via, surface, area, verb, target, parts, owner,"
+                " visibility, args_hash, turn, utterance, question, started_by, fence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (made, now, now + ttl_s, ASKED, skill, person if known else PANEL, via, surface, area, verb, target, row["parts"], owner,
+                 visibility, args_hash, turn, utterance, question, started_by, target if spec.fenced else None))
             self.door.records_in_use = True
             return {"confirmation": made, "expires": now + ttl_s, "record": RECORD}
 
@@ -118,10 +121,10 @@ class Confirmations:
 
     # ---- the answer ------------------------------------------------------------------------------------------------
     def answer(self, skill: str, answer: str, answer_id: str, person: str, *, surface: str, question: str,
-               confirmation: int | None = None, via: str | None = None, newest_utterance: str | None = None, stamps=None) -> dict:
+               confirmation: str | None = None, via: str | None = None, newest_utterance: str | None = None, stamps=None) -> dict:
         """A yes or a no. ``{"confirmation": row id, "answer": answer}``, the same for the same answer delivered again."""
         if answer not in (YES, NO) or via not in (None, PANEL) or not isinstance(person, str) \
-                or (confirmation is not None and type(confirmation) is not int):
+                or (confirmation is not None and not (isinstance(confirmation, str) and _ROW.match(confirmation))):
             raise ValueError("malformed answer")
         answer_id, surface, question = (_door._id(v, optional=False) for v in (answer_id, surface, question))
         newest_utterance, who = _door._id(newest_utterance), PANEL if via == PANEL else person
@@ -138,7 +141,7 @@ class Confirmations:
                 return self._answered(done["id"], answer)
             if confirmation is None:        # a bare yes: only the newest unanswered question they saw, with nothing said since
                 found = self.db.execute(_SELECT + "WHERE skill = ? AND surface = ? AND person = ? AND (via = ? OR (via IS NULL AND ? IS NULL))"
-                                        " AND state = 'asked' AND expires > ? ORDER BY id DESC LIMIT 1",
+                                        " AND state = 'asked' AND expires > ? ORDER BY ts DESC, id DESC LIMIT 1",
                                         (skill, surface, who, via, via, self.spine._clock())).fetchone()
                 if found is None:
                     self._refuse(skill, None, NOTHING_ASKED)
@@ -163,7 +166,7 @@ class Confirmations:
             return self._answered(row["id"], answer)
 
     @staticmethod
-    def _answered(confirmation: int, answer: str) -> dict:
+    def _answered(confirmation: str, answer: str) -> dict:
         return {"confirmation": confirmation, "answer": answer} | ({"say": SAY[DECLINED]} if answer == NO else {})
 
     @staticmethod
@@ -172,7 +175,7 @@ class Confirmations:
         return row["ended"] or row["state"]
 
     # ---- the run ---------------------------------------------------------------------------------------------------
-    def run(self, skill: str, confirmation: int, args_hash: str, *, stamps=None) -> dict:
+    def run(self, skill: str, confirmation: str, args_hash: str, *, stamps=None) -> dict:
         """The one go-ahead: ``{"ask": the door's ask id to report against, "seq": the receipt}``, given once."""
         if not isinstance(args_hash, str) or not _HASH.match(args_hash):
             raise ValueError("malformed run")
@@ -220,7 +223,7 @@ class Confirmations:
                 f"UPDATE confirmations SET state = ?, ended = ? WHERE person = ? AND state IN (?, ?) AND area IN ({marks})",
                 (WITHDRAWN, ACCESS_CHANGED, person, ASKED, CONFIRMED, *areas)).rowcount}
 
-    def state(self, skill: str, confirmation: int) -> dict:
+    def state(self, skill: str, confirmation: str) -> dict:
         with self.spine._lock:
             row = self._row(skill, confirmation)
             return {"confirmation": row["id"], "state": row["state"], "expires": row["expires"]}
@@ -238,10 +241,10 @@ class Confirmations:
             return {"cleared": self.db.execute("DELETE FROM uncertain_targets WHERE target = ?", (target,)).rowcount}
 
     # ---- the row ---------------------------------------------------------------------------------------------------
-    def _row(self, skill: str, confirmation: int) -> dict:
+    def _row(self, skill: str, confirmation: str) -> dict:
         """This skill's row, with a question nobody answered in time (or a yes nobody ran in time) ended ``expired``."""
         found = self.db.execute(_SELECT + "WHERE id = ? AND skill = ?", (confirmation, skill)).fetchone() \
-            if type(confirmation) is int else None
+            if isinstance(confirmation, str) and _ROW.match(confirmation) else None
         if found is None:
             self._refuse(skill, None, NO_SUCH)
         row = dict(zip(_COLS, found))

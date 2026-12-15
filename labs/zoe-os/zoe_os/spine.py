@@ -110,7 +110,7 @@ CREATE INDEX IF NOT EXISTS intent_person ON intents(person);
 CREATE INDEX IF NOT EXISTS intent_accept ON intents(accept_seq) WHERE accept_seq IS NOT NULL;
 CREATE INDEX IF NOT EXISTS intent_undo ON intents(undoes) WHERE undoes IS NOT NULL;
 CREATE TABLE IF NOT EXISTS confirmations (
-  id INTEGER PRIMARY KEY, ts REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL, skill TEXT NOT NULL,
+  id TEXT PRIMARY KEY, ts REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL, skill TEXT NOT NULL,
   person TEXT NOT NULL, via TEXT, surface TEXT NOT NULL, area TEXT NOT NULL, verb TEXT NOT NULL, target TEXT, parts TEXT NOT NULL,
   owner TEXT, visibility TEXT, args_hash TEXT NOT NULL, turn TEXT NOT NULL, utterance TEXT NOT NULL, question TEXT NOT NULL,
   started_by TEXT NOT NULL, fence TEXT, answer TEXT, answer_id TEXT, intent INTEGER, ended TEXT

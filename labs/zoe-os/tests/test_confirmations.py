@@ -64,7 +64,9 @@ class Box:
     def ask(self, person=OWNER, verb=OPEN, target=LOCK, *, area="home", n=1, skill="door", **over):
         kw = {"surface": HALL, "args_hash": H, "utterance": f"utt-{n}", "question": f"q-{n}", "started_by": "member_spoken",
               "turn": f"turn-{n}", "target": target} | over
-        return self.c.ask(skill, area, verb, person, **kw)["confirmation"]
+        made = self.c.ask(skill, area, verb, person, **kw)["confirmation"]
+        self.now += 0.001                # each question a moment after the last: "newest" is by time (``ts``), as in life
+        return made
 
     def yes(self, row, n=1, person=OWNER, *, answer="yes", answer_id=None, **over):
         kw = {"surface": HALL, "question": f"q-{n}", "confirmation": row} | over
@@ -201,7 +203,7 @@ def test_a_tap_that_names_one_row_and_another_rows_question_is_refused_and_chang
     assert why(box.yes, a, surface="panel-den") == C.NOT_YOURS                     # another surface
     assert why(box.yes, a, via="panel") == C.NOT_YOURS                             # nobody identified
     assert why(box.c.answer, "lister", "yes", "ans-9", OWNER, surface=HALL, question="q-1", confirmation=a) == C.NO_SUCH
-    assert why(box.yes, 999) == C.NO_SUCH
+    assert why(box.yes, "0" * 32) == C.NO_SUCH
     assert box.states() == {a: "asked", b: "asked"}
     assert box.yes(b, n=2) == {"confirmation": b, "answer": "yes"} and box.states() == {a: "asked", b: "confirmed"}
 

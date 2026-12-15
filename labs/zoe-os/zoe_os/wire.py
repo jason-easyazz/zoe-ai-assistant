@@ -84,13 +84,13 @@ OPS.update({
     "confirm_ask": {**OPS["door_ask"], "turn": _ID_STR, "started_by": _ID_STR, "surface": _ID_STR, "args_hash": _ID_STR,
                     "utterance": _ID_STR, "question": _ID_STR, "ttl_s": ((int,), False)},
     "confirm_answer": {"answer": _ID_STR, "answer_id": _ID_STR, "person": _ID_STR, "surface": _ID_STR, "question": _ID_STR,
-                       "confirmation": ((int,), False), "via": (_OPT_STR, False), "newest_utterance": (_OPT_STR, False),
+                       "confirmation": (_OPT_STR, False), "via": (_OPT_STR, False), "newest_utterance": (_OPT_STR, False),
                        "stamps": ((dict,), False)},
-    "confirm_run": {"confirmation": ((int,), True), "args_hash": _ID_STR, "stamps": ((dict,), False)},
+    "confirm_run": {"confirmation": _ID_STR, "args_hash": _ID_STR, "stamps": ((dict,), False)},
     "confirm_withdraw": {"turn": _ID_STR},
     # a person's access was narrowed: their open rows end now (``area``: only that area's)
     "confirm_withdraw_pending": {"person": _ID_STR, "area": (_OPT_STR, False)},
-    "confirm_state": {"confirmation": ((int,), True)},
+    "confirm_state": {"confirmation": _ID_STR},
     "target_read": {"area": _ID_STR, "target": _ID_STR},
 })
 

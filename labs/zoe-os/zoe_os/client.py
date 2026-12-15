@@ -132,7 +132,7 @@ class Client:
     def confirm_answer(self, answer: str, answer_id: str, person: str, **more) -> dict:
         return self.call("confirm_answer", answer=answer, answer_id=answer_id, person=person, **more)
 
-    def confirm_run(self, confirmation: int, args_hash: str, **more) -> dict:
+    def confirm_run(self, confirmation: str, args_hash: str, **more) -> dict:
         return self.call("confirm_run", confirmation=confirmation, args_hash=args_hash, **more)
 
     def confirm_withdraw(self, turn: str) -> dict:
@@ -141,7 +141,7 @@ class Client:
     def confirm_withdraw_pending(self, person: str, area: str | None = None) -> dict:
         return self.call("confirm_withdraw_pending", person=person, **({} if area is None else {"area": area}))
 
-    def confirm_state(self, confirmation: int) -> dict:
+    def confirm_state(self, confirmation: str) -> dict:
         return self.call("confirm_state", confirmation=confirmation)
 
     def target_read(self, area: str, target: str) -> dict:
