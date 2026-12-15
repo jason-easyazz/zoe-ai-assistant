@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import asyncio
 import time
 from pathlib import Path
 
@@ -526,13 +527,13 @@ async def test_endpoint_runs_the_lookup_on_the_tool_budget(monkeypatch, _no_netw
     calls: list[tuple] = []
     monkeypatch.setattr(system, "fetch_web_fallback", lambda *a, **k: calls.append((a, k)) or WebFallbackOutcome(WEB_LOOKUP_RESULTS, "tavily", _rows(1)))
     await system.web_search(_body(), None)
-    assert calls == [
-        (
-            (SENT, 5, re_mod.WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S),
-            {"enrich_prices": False, "deadline_s": re_mod.WEB_SEARCH_TOOL_DEADLINE_S,
-             "max_redirects": MAX_REDIRECTS, "max_response_bytes": MAX_PROVIDER_BYTES},
-        )
-    ]
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    # the lookup gets what the names read left of the ONE budget: a hair under the full deadline, never more
+    left = kwargs.pop("deadline_s")
+    assert re_mod.WEB_SEARCH_TOOL_DEADLINE_S - 1.0 < left <= re_mod.WEB_SEARCH_TOOL_DEADLINE_S
+    assert args == (SENT, 5, re_mod.WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S)
+    assert kwargs == {"enrich_prices": False, "max_redirects": MAX_REDIRECTS, "max_response_bytes": MAX_PROVIDER_BYTES}
 
 
 # ── one end-to-end deadline (Greptile + Codex #1702) ─────────────────────────
@@ -691,3 +692,21 @@ async def test_a_name_added_a_moment_ago_does_not_survive_the_scrub(monkeypatch)
     after = scrub_query(q, await wt.household_private_terms())   # ... and the very next lookup already knows it
     assert not after.send or "willow" not in after.query
     assert after.send, "the control above is only meaningful if the rest of the query still goes out"
+
+
+@pytest.mark.asyncio
+async def test_a_slow_names_read_is_refused_inside_the_deadline_and_nothing_is_sent(monkeypatch, _no_network):
+    """The private-names read is inside the one end-to-end budget: a database that does not answer is "names unreadable"
+    (refuse, nothing leaves the box), never a wait past the brain tool's own HTTP deadline."""
+    monkeypatch.setenv(FLAG, "1")
+    monkeypatch.setattr(system, "WEB_SEARCH_TOOL_NAMES_WAIT_S", 0.05)
+
+    async def _hangs():
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(system, "household_private_terms", _hangs)
+    calls = _fake_lookup(monkeypatch, WebFallbackOutcome(WEB_LOOKUP_RESULTS, "tavily", _rows(1)))
+    t0 = time.monotonic()
+    out = await system.web_search(_body(), None)
+    assert time.monotonic() - t0 < 5
+    assert calls == [] and out["status"] == "refused" and out["detail"] == "query withheld (private_names_unreadable)"

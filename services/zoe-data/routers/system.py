@@ -2528,6 +2528,10 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
 # its length).
 
 
+#: the most the private-names read may take out of the lookup's one end-to-end budget (it is normally a few ms)
+WEB_SEARCH_TOOL_NAMES_WAIT_S = 2.0
+
+
 class _WebSearchBody(BaseModel):
     query: str
     max_results: int = WEB_SEARCH_TOOL_MAX_RESULTS
@@ -2549,7 +2553,14 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     max_results = max(1, min(int(body.max_results or WEB_SEARCH_TOOL_MAX_RESULTS), WEB_SEARCH_TOOL_MAX_RESULTS))
     # PRIVACY (docs/knowledge/web-lookup.md): what leaves the house is the SCRUBBED
     # query, never `query`. Names unreadable -> refuse (when in doubt, do not send).
-    terms = await household_private_terms()
+    # The names read sits INSIDE the one end-to-end budget (the brain's tool gives up at its own HTTP deadline): a slow
+    # database connection is "names unreadable" (refuse), never a wait past the deadline.
+    t_start = time.monotonic()
+    try:
+        terms = await asyncio.wait_for(household_private_terms(), timeout=WEB_SEARCH_TOOL_NAMES_WAIT_S)
+    except asyncio.TimeoutError:
+        logger.warning("web_lookup: private names not read within %.1fs - lookup refused", WEB_SEARCH_TOOL_NAMES_WAIT_S)
+        terms = None
     if (body.user_id or "").strip():
         # The Zoe OS lookups door: this search leaves the box for the turn's member (as intent-dispatch notes them). Noted
         # BEFORE the thread hop: ``to_thread`` copies the context, so the door on that thread knows who is asking.
@@ -2576,9 +2587,10 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
     provider = LiveProvider(lambda *a, **k: fetch_web_fallback(*a, **k))
     try:
+        left = max(0.1, WEB_SEARCH_TOOL_DEADLINE_S - (time.monotonic() - t_start))   # what the names read did not use
         outcome = await asyncio.wait_for(
-            asyncio.to_thread(lookup, provider, scrub, max_results=max_results, deadline_s=WEB_SEARCH_TOOL_DEADLINE_S),
-            timeout=WEB_SEARCH_TOOL_DEADLINE_S + 0.5,
+            asyncio.to_thread(lookup, provider, scrub, max_results=max_results, deadline_s=left),
+            timeout=left + 0.5,
         )
     except asyncio.TimeoutError:
         outcome = WebFallbackOutcome(
