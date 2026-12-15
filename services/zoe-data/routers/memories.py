@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from auth import (
     _has_valid_internal_token,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_internal_token,
@@ -255,7 +256,7 @@ async def review_memory(
     if current is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     owner = current.metadata.get("user_id") or current.metadata.get("wing")
-    is_admin = (user.get("role") or "").lower() == "admin"
+    is_admin = admin_role_or((user.get("role") or "").lower(), ("admin",))
     if owner and owner != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Cannot review another user's memory")
     import memory_space
@@ -790,6 +791,10 @@ def _build_memory_prompt_packet(
     return result
 
 
+_PEOPLE_LINES_RULE = ("(Lines tagged [people] are facts about other people, never the member's own notes or facts; "
+                      "the member's notes live in their notes list.)")
+
+
 def _fold_relational_block(
     packet: dict[str, Any], block: dict[str, Any]
 ) -> dict[str, Any]:
@@ -807,7 +812,9 @@ def _fold_relational_block(
     refs = block.get("refs") or []
     if not lines:
         return packet
-    section = "## People & important dates\n" + "\n".join(lines)
+    # one rule line, only when this section exists (the stable prompt prefix is untouched): a contact's notes are about
+    # that person ("what notes do I have?" must never read them out as the member's own)
+    section = ("## People & important dates\n" + _PEOPLE_LINES_RULE + "\n" + "\n".join(lines))
     existing = packet.get("packet") or ""
     packet["packet"] = f"{existing}\n\n{section}" if existing else section
     packet["refs"] = list(packet.get("refs") or []) + list(refs)

@@ -276,6 +276,9 @@ class World:
 
         _set(restraint, "stamp", lambda md, text: None)
         _set(memory_service._erase_watermark, "record", marked)
+        # main's record predates the erase mark's state row (#2831, ZOE_COMMITMENTS, default shadow = on): compared with it OFF, where
+        # delete_user makes exactly main's calls. The on path (the state row) is pinned by test_erase_watermark / test_honest_promises.
+        _setenv("ZOE_COMMITMENTS", "off")
         _set(memory_service, "_user_opted_out", opted_in)
         _set(memory_service, "get_memory_service", lambda: self.svc)
         Model(self, {}).install()

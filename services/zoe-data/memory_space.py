@@ -511,6 +511,8 @@ CHAIN_WALK_LIMIT = 10_000
 #: a forget's twin search compares each row of the history with each approved row of the owner; more comparisons than this
 #: is REFUSED the same way (nothing changed), so no forget can hold a worker thread without end
 TWIN_WORK_LIMIT = 20_000_000
+#: the history walk gives the event loop back after this many rows visited, so a wide or deep history cannot monopolise it
+WALK_YIELD_EVERY = 64
 
 
 class ChainIncomplete(RuntimeError):
@@ -587,11 +589,15 @@ async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: 
     ``get``: a failed read RAISES :class:`ChainIncomplete` (a read failure is never "that version is absent"); None from a
     strict read means only that the store holds no such row."""
     frontier = list(start)
+    work = 0
     while frontier:
         nxt = []
         for r in frontier:
             meta = r.metadata or {}
-            near = list(by_successor.get(r.id, ()))
+            rev = by_successor.get(r.id) or ()
+            if len(rev) > CHAIN_WALK_LIMIT:     # BEFORE any copy or visit: one row named by more rows than the bound is refused outright
+                raise ChainIncomplete("this fact has more versions than a forget can check, so the forget did not start")
+            near = []
             for key in HISTORY_LINKS:
                 other = str(meta.get(key) or "").strip()
                 if other and other not in seen and other in own_ids:      # not the owner's id: never read, never followed
@@ -602,7 +608,10 @@ async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: 
                             f"a version could not be read ({type(exc).__name__}), so the forget did not start") from exc
                     if got is not None:
                         near.append(got)
-            for o in near:
+            for o in (*rev, *near):
+                work += 1
+                if work % WALK_YIELD_EVERY == 0:
+                    await asyncio.sleep(0)      # a deep or wide history never holds the loop for more than this many rows
                 if o.id not in seen and pa._owns(o.metadata or {}, user_id):
                     _admit(seen, o)
                     nxt.append(o)
@@ -708,7 +717,9 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     if not rid:
         return "gone"
     ref = await _read_target(svc, rid)
-    if ref is None or not pa._owns(ref.metadata or {}, user_id):
+    if ref is None:         # already erased: unless its scrub never confirmed (its id is still noted as scrub-pending), nothing here to forget
+        return "forgotten" if await _finish_marked(svc, user_id, rid, actor=user_id, acting=acting) else "gone"
+    if not pa._owns(ref.metadata or {}, user_id):
         return "gone"
     status = str((ref.metadata or {}).get("status") or "approved").lower()
     if status not in ("approved", "rejected", *RETIRED_STATUSES):
@@ -735,23 +746,87 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     chain_new = sum(1 for c in chain if str((c.metadata or {}).get("status") or "").lower() != "rejected")
     gone.extend(await _reject_versions(user_id, chain, svc, actor=user_id, note="forget_memory_space", acting=acting))
     physical = False
+    unconfirmed = False
+    can_erase = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
-        if physical_erase_enabled():
-            # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
-            erased = await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)", acting=acting)
+        can_erase = physical_erase_enabled()
+    reason = "forgotten by request (memories screen)"
+    # ORDER (no shadow plan means no durable lead, so each step may only remove what a later retry no longer needs): EVERY row's
+    # words first (saved turn, index entry, transcript line - their leads are the rows still in the store), then the rest of the
+    # history's rows, and the TARGET row LAST. An interruption anywhere leaves the row the person asked about, so the repeat finds it,
+    # walks the history again and finishes (a deleted target would answer "gone").
+    if can_erase:
+        physical = True
+    words_erased = 0
+    for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index, and the saved transcript line is taken off the record (flagged ``off_record``, as the spoken forget does; the history itself stays)
+        words_erased += await pa._erase_history_words(user_id, _explained_for(c.id, c), c.text or "")
+    words_erased += await pa._erase_history_words(user_id, exp, ref.text or "")
+    words_erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
+    if can_erase:
+        # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it. ORDER: the
+        # rest of the history, THEN the requested row alone, so an interruption leaves the row the repeat looks for
+        retry, noted, taken = await _begin_erase_note(svc, user_id, gone, ref.id, plan)
+        rest = [g for g in taken if g != ref.id]
+        if rest:
+            erased = await svc.erase_rows(user_id, rest, actor=user_id, reason=reason, acting=acting, finish_missing=retry)
             plan.note_erase(result=erased)
-            physical = True
-    erased = await pa._erase_history_words(user_id, exp, ref.text or "")
-    for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
-        erased += await pa._erase_history_words(user_id, _explained_for(c.id, c), c.text or "")
-    erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
+            if _physical_unconfirmed(erased):   # the TARGET stays (rejected): the repeat finds it, and its scrub covers the palace
+                raise RuntimeError("physical erase did not confirm")
+        done = await svc.erase_rows(user_id, [ref.id], actor=user_id, reason=reason, acting=acting, finish_missing=retry)
+        plan.note_erase(result=done)
+        if _physical_unconfirmed(done):         # the plan (when there is one) stays parked; the person is told, never "forgotten"
+            raise RuntimeError("physical erase did not confirm")
+        await _end_erase_note(svc, user_id, ref.id, noted)
     await plan.ok()
     logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
-    if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not erased and not physical:
+    if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not words_erased and not physical:
         return "gone"          # already forgotten earlier and nothing was left to remove
     return "forgotten"
+
+
+async def _begin_erase_note(svc: Any, owner: str, gone: list, target: str, plan: Any) -> tuple:
+    """``(retry, noted, ids)`` before a history forget's physical erases (``ids``: what this attempt took plus what an earlier attempt noted). With NO durable plan the ids about to go are noted BEFORE the
+    first delete in a small file beside the store (``MemoryService.mark_scrub_pending``: ids only, no row or audit write - a forget
+    that confirms leaves the store as main's does): an exception or crash part way (a row deleted before its audit trail, every row
+    deleted before the scrub) would otherwise leave the person's repeat with no row to find. ``retry`` = an earlier forget of this
+    ``target`` left its note: the repeat's erases run with ``finish_missing`` (clean the audit trail and scrub even for rows already
+    gone). A repeat that finds the target itself gone does the same through :func:`_finish_marked`. With a plan, nothing is noted."""
+    prior = list(await svc.scrub_pending_ids(owner, target)) if hasattr(svc, "scrub_pending_ids") else []
+    ids = [*dict.fromkeys([*prior, *gone])]     # the repeat erases what it newly found AND what the earlier attempt noted
+    noted = False
+    if getattr(plan, "entry", None) is None and hasattr(svc, "mark_scrub_pending"):
+        noted = await svc.mark_scrub_pending(owner, target, ids)
+        if noted is False:  # (None = no store directory, a stand-in: nothing to note in) no lead for a repeat could be kept: nothing is deleted ("couldn't start the forget, try again")
+            raise RuntimeError("could not note the erase before starting it")
+    return bool(prior), bool(noted), ids
+
+
+async def _end_erase_note(svc: Any, owner: str, target: str, noted: bool) -> None:
+    """Every erase and scrub of the forget confirmed: its note of pending ids goes."""
+    if noted:
+        await svc.clear_scrub_pending(owner, target)
+
+
+async def _finish_marked(svc: Any, owner: str, row_id: str, *, actor: str, acting: Any) -> bool:
+    """The repeat of a forget whose target row is already gone: when an earlier forget's note of the ids it was erasing is still
+    there, it did not finish. Erase them again with ``finish_missing`` (audit trail and scrub for rows already gone); RAISES while
+    that does not confirm. False = nothing noted (really gone)."""
+    ids = list(await svc.scrub_pending_ids(owner, row_id)) if hasattr(svc, "scrub_pending_ids") else []
+    if not ids:
+        return False
+    if _physical_unconfirmed(await svc.erase_rows(owner, ids, actor=actor, reason="forgotten by request (finished)", acting=acting,
+                                                  finish_missing=True)):
+        raise RuntimeError("physical erase did not confirm")
+    await svc.clear_scrub_pending(owner, row_id)
+    return True
+
+
+def _physical_unconfirmed(result: Any) -> bool:
+    """True when an ``erase_rows`` answer says the physical scrub did not confirm (``physical.ok`` is False)."""
+    phys = result.get("physical") if isinstance(result, dict) else None
+    return isinstance(phys, dict) and phys.get("ok") is False
 
 
 def _chain_words(chain: list) -> list:
@@ -781,7 +856,9 @@ def guardian_forget_open(meta: dict) -> bool:
     finish (its twins / physical erase / verbatim words may remain), so the retry resumes every remaining step instead of the review
     route treating the already-rejected row as an ordinary reject and reporting success."""
     status = str((meta or {}).get("status") or "approved").lower()
-    return status == "approved" or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget")
+    # a retired version (superseded / archived) is the member's words too: a forget by its id takes the whole history
+    return (status == "approved" or status in RETIRED_STATUSES
+            or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget"))
 
 
 async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None,
@@ -797,6 +874,8 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     ref = await _read_target(svc, rid) if rid else None
+    if ref is None and rid:
+        return "forgotten" if await _finish_marked(svc, owner, rid, actor=actor, acting=acting) else "gone"
     if ref is None or not pa._owns(ref.metadata or {}, owner):
         return "gone"
     if not guardian_forget_open(ref.metadata or {}):
@@ -816,16 +895,28 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
     gone.extend(await _reject_versions(owner, chain, svc, actor=actor, note="guardian_forget", acting=acting, origin="admin"))
+    can_erase = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
-        if physical_erase_enabled():
-            erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian", acting=acting)
-            plan.note_erase(result=erased)
-    await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
-    for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
+        can_erase = physical_erase_enabled()
+    for c in (*twins, *chain):      # EVERY row's words first (see forget_row's ORDER), then the rest of the rows, the target LAST
         await pa._erase_history_words(owner, _explained_for(c.id, c), c.text or "")
+    await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
     await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
+    if can_erase:
+        retry, noted, taken = await _begin_erase_note(svc, owner, gone, ref.id, plan)      # see forget_row
+        rest = [g for g in taken if g != ref.id]
+        if rest:
+            erased = await svc.erase_rows(owner, rest, actor=actor, reason="forgotten by a guardian", acting=acting, finish_missing=retry)
+            plan.note_erase(result=erased)
+            if _physical_unconfirmed(erased):   # the target stays (rejected): the repeat finds it
+                raise RuntimeError("physical erase did not confirm")
+        done = await svc.erase_rows(owner, [ref.id], actor=actor, reason="forgotten by a guardian", acting=acting, finish_missing=retry)
+        plan.note_erase(result=done)
+        if _physical_unconfirmed(done):
+            raise RuntimeError("physical erase did not confirm")
+        await _end_erase_note(svc, owner, ref.id, noted)
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"

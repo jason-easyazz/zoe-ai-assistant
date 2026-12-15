@@ -27,6 +27,7 @@ from typing import Optional
 import asyncio
 import httpx
 import relay_ingress
+import typed_env
 from fastapi import APIRouter, Depends, HTTPException, Request
 from auth import get_current_user, require_admin
 from database import get_db
@@ -151,6 +152,10 @@ def parse_token_expiry(value) -> datetime:
 
 
 def is_refused_token_role(role: str) -> bool:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): no device token for ANY admin spelling
+
+        return permissions_identity.is_admin_account(role)
     return str(role or "").strip().lower() in _REFUSED_TOKEN_ROLES
 
 

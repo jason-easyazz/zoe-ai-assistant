@@ -119,7 +119,7 @@ if have_cmd nvidia-smi || [[ -f /etc/nv_tegra_release ]]; then
   ok "NVIDIA/Jetson platform detected"
 else
   warn "No NVIDIA/Jetson platform detected — the LLM + voice steps assume CUDA."
-  warn "See HARDWARE_COMPATIBILITY.md; continuing (host services may need tuning)."
+  warn "See docs/guides/HARDWARE_COMPATIBILITY.md; continuing (host services may need tuning)."
 fi
 
 # ── 2. Secrets / .env ───────────────────────────────────────────────────────

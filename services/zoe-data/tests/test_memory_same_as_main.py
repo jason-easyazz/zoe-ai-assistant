@@ -203,15 +203,14 @@ def _row(record, row_id):
 #: the call sites of a mutating ``MemoryService`` method (``tests/memory_writers.py`` ``SITES``, itself checked against the code
 #: by ``test_memory_one_writer.py``) that NO scenario runs through its real function: (module, function, method). Exact, so
 #: the list cannot grow unseen: a new call site must be run by an entry scenario or be added here.
-#: What is left is the ten sites that cannot create, edit, relink, archive, supersede or delete a row a MEMBER authored
+#: What is left is the nine sites that cannot create, edit, relink, archive, supersede or delete a row a MEMBER authored
 #: (re-derived from the code, 2026-11-23): each only ``ingest``s a NEW row under an inferred writer label that the service
 #: never ranks as the member's words (``ingest`` never retires or rewrites another row: only a same-source row still pending
-#: under the same id is overwritten) - the hindsight candidate (pending), the synthesis insight, the music-taste digest, the
+#: under the same id is overwritten) - the synthesis insight, the music-taste digest, the
 #: profile analysis, the baseline and prompt-packet seeders; or erases only ids its own night write just CREATED (the
 #: synthesis undo, ``_undo_night_write``); or records a held candidate under the model's label (``_edge_may_change``); or
 #: deletes a harness-shaped id that is refused when it is a registered account (``forget_synthetic_user``).
 NOT_RUN = {
-    ("hindsight_retain_candidates.py", "create_hindsight_retain_candidate", "ingest"),
     ("memory_digest.py", "_synthesis_pass", "erase_rows"), ("memory_digest.py", "_synthesis_pass", "ingest"),
     ("memory_digest.py", "run_music_taste_digest", "ingest"), ("mempalace_baseline.py", "run_mempalace_baseline", "ingest"),
     ("person_extractor.py", "_edge_may_change", "record_candidate"),
@@ -223,6 +222,10 @@ NOT_RUN = {
     # scenario to equal; the behaviour is pinned by ``test_memory_space_sources.py`` (history deeper than 64, wider than 1,000,
     # a loop, a failed read, a retired target) and its writer is listed in ``tests/memory_writers.py`` (``passes_on``).
     ("memory_space.py", "_reject_versions", "review"),
+    # The repeat of a screen / guardian forget whose target is already erased (#2766) finishes the erase it noted. ``main`` has no such
+    # step (its repeat answers "gone"), so no main record exists; pinned by ``test_memory_space_sources.py`` (the failed-scrub and
+    # exception-between-delete-and-scrub tests).
+    ("memory_space.py", "_finish_marked", "erase_rows"),
     # The replay of a parked forget with physical erase OFF (#2766) rejects the parked rows it finds still approved: on ``main`` it
     # returned with them untouched, so they stayed readable for ever. No main record exists for that state (the scenario above runs
     # with erase ON, where the replay is unchanged - its record still equals main's); pinned by ``test_memory_space_sources.py``

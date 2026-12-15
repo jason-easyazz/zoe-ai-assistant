@@ -1505,7 +1505,8 @@ async def _erase_history_words(user_id: str, exp: "mp.Explained", *extra: str) -
     """The words step of the Memories-screen forget and the guardian's forget (``memory_space.forget_row`` / ``guardian_forget``),
     for EACH row of the history they take. :func:`_erase_words` (shared, unchanged, with the spoken "forget it") preceded by the
     index turn BY ID through ``exact_words.finish_parked``: the saved transcript turn is found from the index entry's OWN words
-    (they can differ from the row's text and quote) and flagged, THEN the entry goes - so its only lead is never erased first.
+    (they can differ from the row's text and quote) and flagged ``off_record`` (taken off the record - the same flag the spoken forget
+    sets; the saved history itself stays), THEN the entry goes - so its only lead is never erased first.
     Called only INSIDE a forget that already parked every id it will touch (``_plan_forget`` with every row's words and turn id)
     and that applies the whole parked plan (:func:`_apply_parked_words`) before ``plan.ok()``. RAISES on a store failure."""
     import exact_words

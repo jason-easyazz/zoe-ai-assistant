@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import memory_actor
 import memory_authority as auth
 import memory_service
 import memory_space
@@ -938,13 +939,14 @@ def test_an_expired_archived_duplicate_is_forgotten_too(svc, forget):
 
 
 @pytest.mark.parametrize("forget", _forgetters())
-def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, monkeypatch, forget):
-    """Physical erase on; the forget stops AFTER the rows are erased but BEFORE an earlier version's words go (a crash injected
-    into that version's words step). The version's saved turn is worded unlike its quote and text, so only its turn id leads to
-    it - and with the row erased, only the PARKED plan holds that id. The replay of the parked plan
-    (``turn_forget.finish_parked``) then leaves nothing of the version readable: no row, no index turn, the saved transcript turn
-    off the record. Control run: ``_chain_turns`` returning ``[]`` (only the target's turn id parked) -> red for both forgetters
-    (the version's turn stayed in the index and on the record)."""
+def test_a_crash_in_a_versions_words_step_is_finished_by_the_replay_from_the_parked_turn_id(svc, words, monkeypatch, forget):
+    """Physical erase on, a durable plan parked. The forget stops IN an earlier version's words step - which now runs BEFORE any
+    history row is erased - so every row is still in the store (rejected) and that version's words are still readable. The
+    version's saved turn is worded unlike its quote and text, so only its turn id leads to it; the PARKED plan holds that id.
+    The replay of the parked plan (``turn_forget.finish_parked``) then leaves that turn off the index and the record
+    even though this process never finished the step. (The state "row erased, words still there" can no longer arise from this
+    forget: the rows go after every version's words.) Control run: ``_chain_turns`` returning ``[]`` (only the target's turn id
+    parked) -> red for both forgetters (the version's turn stayed in the index and on the record)."""
     import exact_words as xw
     import os_shadow
     import provenance_answers as pa
@@ -986,7 +988,7 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     monkeypatch.setattr(pa, "_erase_history_words", crash)
     with pytest.raises(RuntimeError):
         run(forget(svc, head))
-    assert _status(svc, "demo-crash-ver") is None, "the row erase ran before the crash"
+    assert _status(svc, "demo-crash-ver") is not None, "the version's row is erased only after every version's words"
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])), "the crash left the version's turn behind"
     monkeypatch.setattr(os_shadow, "plan_erase", real_plan)
     monkeypatch.setattr(pa, "_erase_history_words", real_words)
@@ -994,6 +996,259 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     run(turn_forget.finish_parked(ME, parked[0]))
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])) == [], "the replay did not find the version's turn"
     assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-crash"][1] or ""), "the version's saved turn is still on the record"
+
+def _erasing_store(svc, monkeypatch):
+    """The real erase_rows over the stand-in store (as the crash test above), physical erase on, no audit / byte scrub."""
+    import tempfile
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    monkeypatch.setattr(svc, "_data_dir", tempfile.mkdtemp(prefix="zoe-erase-pending-"))     # the pending-ids note lands here
+
+    async def scrubbed(_needles):
+        return {}
+    monkeypatch.setattr(svc, "_physical_erase", scrubbed)
+    monkeypatch.setattr(svc, "_append_audit_sync", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: 0)
+    monkeypatch.setattr(svc, "_delete_ids", lambda ids: [svc._col.rows.pop(i, None) for i in ids])
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("stop_at", ["words_1", "words_2", "words_3", "words_4", "first_erase", "target_erase"])
+def test_an_interruption_after_each_step_leaves_the_target_so_the_retry_finishes(svc, words, monkeypatch, forget, stop_at):
+    """No shadow state. Every version has its OWN indexed turn and transcript line. The forget stops at each step (the k-th words
+    erase, the history rows' erase, the target's erase); until the LAST erase the requested row is still in the store (the repeat
+    does not answer "gone"), and the repeat leaves no version's words, row or turn behind. Control: rows erased BEFORE the words
+    (the previous order) -> the words_* and first_erase cases lose the leads to earlier versions' words (red)."""
+    import exact_words as xw
+    import provenance_answers as pa
+    from memory_provenance import OFF_RECORD_JSON_MARK
+
+    _erasing_store(svc, monkeypatch)
+    head, ids = _versions(svc, 3)
+    everyone = [head, *ids]
+    for n, rid in enumerate(everyone, 1):
+        _said(svc, words, rid, f"Tea version number {n} is rooibos", n)
+    real_erase, real_words = svc.erase_rows, pa._erase_history_words
+    calls = {"erase": 0, "words": 0}
+
+    async def erase(user_id, rows, **kw):
+        calls["erase"] += 1
+        if stop_at == "target_erase" and calls["erase"] == 2:
+            assert list(rows) == [head]          # the target goes alone, last
+        if stop_at == "first_erase" and calls["erase"] == 1:
+            assert head not in list(rows), "the target was in the first erase"
+            raise RuntimeError("stopped before the history rows were erased")
+        out = await real_erase(user_id, rows, **kw)
+        if stop_at == "target_erase" and calls["erase"] == 2:
+            raise RuntimeError("stopped after the target erase")
+        return out
+
+    async def words_step(*a, **k):
+        calls["words"] += 1
+        if stop_at == f"words_{calls['words']}":
+            raise RuntimeError("stopped in the words step")
+        return await real_words(*a, **k)
+    monkeypatch.setattr(svc, "erase_rows", erase)
+    monkeypatch.setattr(pa, "_erase_history_words", words_step)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    if stop_at != "target_erase":
+        assert _status(svc, head) is not None, "the requested row was erased before the rest: a repeat would say gone"
+        assert all(_status(svc, v) is not None for v in everyone), "a history row was erased before every version's words"
+    monkeypatch.setattr(pa, "_erase_history_words", real_words)
+    monkeypatch.setattr(svc, "erase_rows", real_erase)
+    run(forget(svc, head))
+    assert [_status(svc, v) for v in everyone] == [None] * 4
+    for n in range(1, 5):
+        assert run(xw.get_backend().get(ME, [f"demo-turn-{n}"])) == [], f"version {n}'s indexed turn is still readable"
+        assert OFF_RECORD_JSON_MARK in str(words.rows[f"demo-msg-{n}"][1] or ""), f"version {n}'s saved transcript line is still readable"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("fails_at", ["history_scrub", "target_scrub"])
+def test_a_failed_scrub_with_no_shadow_plan_is_finished_by_the_repeat(svc, monkeypatch, forget, fails_at):
+    """No shadow state, so no durable plan. A scrub that does not confirm leaves residue of rows already deleted; the person's repeat
+    must still find a row to erase (the target is kept, or put back as a content-free rejected marker) and scrub again, never answer
+    "gone" with residue on disk. Control: no marker / target erased after a failed history scrub -> the repeat finds nothing and the
+    residue stays (red)."""
+    _erasing_store(svc, monkeypatch)
+    state = {"calls": 0, "residue": set(), "fail_on": 1 if fails_at == "history_scrub" else 2, "pending": set()}
+    real_erase = svc.erase_rows
+    real_delete = svc._delete_ids
+
+    def delete(ids):
+        state["pending"].update(ids)
+        return real_delete(ids)
+
+    async def scrub(_needles):
+        state["calls"] += 1
+        if state["calls"] == state["fail_on"] and not state.get("done"):
+            state["residue"] |= state["pending"]
+            return {"ok": False}
+        state["residue"].clear()
+        state["pending"].clear()
+        return {"ok": True}
+    monkeypatch.setattr(svc, "_physical_erase", scrub)
+    monkeypatch.setattr(svc, "_delete_ids", delete)
+    head, ids = _versions(svc, 2)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert state["residue"], "precondition: the failed scrub left residue"
+    state["done"] = True
+    assert run(forget(svc, head)) == "forgotten", "the repeat found nothing to finish"
+    assert not state["residue"], state
+    assert [_status(svc, v) for v in [head, *ids]] == [None] * 3
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_exception_between_the_target_delete_and_its_scrub_leaves_a_lead_for_the_repeat(svc, monkeypatch, forget):
+    """No shadow plan. The target's rows are deleted and the scrub then RAISES (a crash / exception, not an unconfirmed answer):
+    the content-free marker written BEFORE the delete is the repeat's lead - it scrubs again and the marker goes. Control: the
+    marker written only after an unconfirmed result -> the repeat answers "gone" and the residue stays (red)."""
+    _erasing_store(svc, monkeypatch)
+    state = {"calls": 0, "residue": set(), "pending": set()}
+    real_delete = svc._delete_ids
+
+    def delete(ids):
+        state["pending"].update(ids)
+        return real_delete(ids)
+
+    async def scrub(_needles):
+        state["calls"] += 1
+        if state["calls"] == 2 and not state.get("done"):
+            state["residue"] |= state["pending"]
+            raise RuntimeError("the process stopped between the delete and the scrub")
+        state["residue"].clear()
+        state["pending"].clear()
+        return {"ok": True}
+    monkeypatch.setattr(svc, "_physical_erase", scrub)
+    monkeypatch.setattr(svc, "_delete_ids", delete)
+    head, ids = _versions(svc, 2)
+    with pytest.raises(Exception):
+        run(forget(svc, head))
+    assert state["residue"] and _status(svc, head) is None, "precondition: the target is gone with residue"
+    state["done"] = True
+    assert run(forget(svc, head)) == "forgotten", "the repeat found nothing to finish"
+    assert not state["residue"], state
+    assert [_status(svc, v) for v in [head, *ids]] == [None] * 3, "a row is left"
+    assert run(svc.scrub_pending_ids(ME, head)) == [], "the pending note is left"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_repeat_erases_the_ids_an_earlier_attempt_noted_too(svc, monkeypatch, forget):
+    """A history row deleted by an earlier attempt (gone from the store, so the repeat's walk no longer finds it) is still erased -
+    its audit trail cleaned - because the repeat unions the noted ids with what it found. Control: only the newly found ids passed
+    to erase_rows -> the earlier row's id is missing from the repeat's erase (red)."""
+    _erasing_store(svc, monkeypatch)
+    head, ids = _versions(svc, 2)
+    run(svc.mark_scrub_pending(ME, head, [head, *ids]))
+    for rid in ids:                                   # the earlier attempt deleted the history rows, then stopped
+        svc._col.rows.pop(rid, None)
+    erased = []
+    real = svc.erase_rows
+
+    async def spy(user_id, rows, **kw):
+        erased.append((list(rows), kw.get("finish_missing")))
+        return await real(user_id, rows, **kw)
+    monkeypatch.setattr(svc, "erase_rows", spy)
+    assert run(forget(svc, head)) == "forgotten"
+    assert {i for rows, _fm in erased for i in rows} >= set(ids), erased
+    assert all(fm for _rows, fm in erased), "the repeat must run with finish_missing"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_nothing_is_deleted_when_the_erase_note_cannot_be_kept(svc, monkeypatch, forget):
+    """No shadow plan and the pending note cannot be written: the request fails BEFORE any row is deleted."""
+    _erasing_store(svc, monkeypatch)
+
+    async def cannot(*_a, **_k):
+        return False
+    monkeypatch.setattr(svc, "mark_scrub_pending", cannot)
+    head, ids = _versions(svc, 2)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert all(_status(svc, v) is not None for v in [head, *ids]), "a row was deleted with no lead kept"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("damage", ["corrupt", "unreadable"])
+def test_an_unreadable_erase_note_is_try_again_never_gone(svc, monkeypatch, forget, damage):
+    """The target is gone and its erase note is the only lead; the note cannot be read (corrupt, or an I/O / permission error). The
+    forget RAISES (the route answers "try again"); it never answers "gone" over residue that is still there, and the note is left
+    as it was. Control: ``scrub_pending_ids`` reading any failure as [] -> the repeat answers "gone" (red)."""
+    _erasing_store(svc, monkeypatch)
+    head, ids = _versions(svc, 1)
+    assert run(svc.mark_scrub_pending(ME, head, [head, *ids])) is True
+    for rid in (head, *ids):
+        svc._col.rows.pop(rid, None)
+    note = svc._scrub_pending_file()
+    if damage == "corrupt":
+        note.write_text("{not json")
+    else:
+        real = type(note).read_text
+
+        def deny(self, *a, **k):
+            if self.name == "scrub-pending.json":
+                raise PermissionError("denied")
+            return real(self, *a, **k)
+        monkeypatch.setattr(type(note), "read_text", deny)
+    with pytest.raises(Exception):
+        run(forget(svc, head))
+    assert note.exists(), "the unreadable note was removed"
+
+
+def test_a_missing_erase_note_still_reads_as_nothing_pending(svc, monkeypatch):
+    _erasing_store(svc, monkeypatch)
+    assert run(svc.scrub_pending_ids(ME, "no-such-row")) == []
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_physical_scrub_that_did_not_confirm_is_not_forgotten(svc, monkeypatch, forget):
+    """erase_rows answering physical.ok == false: the request FAILS (the route says 'try again') and a durable plan stays parked.
+    Control: ignoring ``physical.ok`` -> returns 'forgotten' (red)."""
+    import os_shadow
+
+    _erasing_store(svc, monkeypatch)
+    real_erase = svc.erase_rows
+
+    async def unconfirmed(user_id, rows, **kw):
+        out = await real_erase(user_id, rows, **kw)
+        return {**out, "physical": {"ok": False}}
+    monkeypatch.setattr(svc, "erase_rows", unconfirmed)
+    plans = []
+    real_note = os_shadow.Plan.note_erase
+
+    def note(self, *, result):
+        plans.append(self)
+        return real_note(self, result=result)
+    monkeypatch.setattr(os_shadow.Plan, "note_erase", note)
+    head, _ids = _versions(svc, 2)
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        run(forget(svc, head))
+    assert plans, "the failed scrub was never recorded on the plan"
+
+
+def test_the_complete_listing_never_fetches_another_members_document():
+    """A row whose wing is this member but whose user_id is another's matches the query; its DOCUMENT must never be fetched."""
+    fetched = []
+
+    class Col:
+        rows = {"mine-1": ("my words", {"user_id": ME, "wing": ME}),
+                "theirs-1": ("their private words", {"user_id": OTHER, "wing": ME})}
+
+        def get(self, where=None, ids=None, include=None):
+            sel = list(ids) if ids is not None else list(self.rows)
+            out = {"ids": sel, "metadatas": [self.rows[i][1] for i in sel]}
+            if "documents" in (include or []):
+                fetched.extend(sel)
+                out["documents"] = [self.rows[i][0] for i in sel]
+            return out
+
+    fake = SimpleNamespace(_collection=lambda: Col())
+    got = memory_service.MemoryService._list_all_rows_sync(fake, ME, True)
+    assert [r.id for r in got] == ["mine-1"]
+    assert "theirs-1" not in fetched, fetched
+
 
 # ── round 9: a sensitive excerpt is never quoted; the let-go scan reads the store a fixed number of times ──────────
 
@@ -1325,6 +1580,72 @@ def test_a_listing_past_the_inline_allowance_is_never_scanned_on_the_loop(svc, m
     assert run(forget(svc, head)) == "forgotten"
     assert seen["loop"] == 0 and seen["handed"] >= 4 and seen["thread"] >= 4 * 99, seen      # the ref itself is never compared
     assert pa.TWIN_INLINE_WORK < 100
+
+
+def _walk_yield_spy(monkeypatch):
+    """Count the ``asyncio.sleep(0)`` hand-backs the history walk makes (memory_space's own asyncio reference)."""
+    import asyncio
+
+    seen = {"yields": 0}
+    real = asyncio.sleep
+
+    async def sleep(delay, *a, **k):
+        if delay == 0:
+            seen["yields"] += 1
+        return await real(delay, *a, **k)
+    monkeypatch.setattr(memory_space.asyncio, "sleep", sleep)
+    return seen
+
+
+def _wide(svc, n):
+    """A head and ``n`` rows that each name it as their duplicate (reverse edges only: the walk makes no read for them)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    for i in range(n):
+        _clone(svc, head, f"demo-dup-{i:04d}", status="archived", duplicate_of=head)
+    return head
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_wide_history_walk_gives_the_loop_back_every_so_often(svc, monkeypatch, forget):
+    """The reverse-only walk has no read to await: it must hand the loop back every ``WALK_YIELD_EVERY`` rows. Control: with the
+    yield removed (``WALK_YIELD_EVERY`` huge) the count is zero and this assertion fails."""
+    head = _wide(svc, 400)
+    seen = _walk_yield_spy(monkeypatch)
+    assert run(forget(svc, head)) == "forgotten"
+    assert seen["yields"] >= 400 // memory_space.WALK_YIELD_EVERY, seen
+
+
+def test_control_without_the_walk_yield_nothing_is_handed_back(svc, monkeypatch):
+    head = _wide(svc, 400)
+    monkeypatch.setattr(memory_space, "WALK_YIELD_EVERY", 10 ** 9)
+    seen = _walk_yield_spy(monkeypatch)
+    assert run(memory_space.forget_row(ME, head, svc=svc)) == "forgotten"
+    assert seen["yields"] == 0, seen
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_one_row_named_by_more_rows_than_the_bound_is_refused_before_the_walk_visits_any(svc, monkeypatch, forget):
+    """The bound is checked on the reverse-edge list BEFORE it is copied or visited: refused, nothing changed, no yield made."""
+    head = _wide(svc, 30)
+    monkeypatch.setattr(memory_space, "CHAIN_WALK_LIMIT", 10)
+    seen = _walk_yield_spy(monkeypatch)
+    before = {rid: _status(svc, rid) for rid in svc._col.rows}
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(forget(svc, head))
+    assert {rid: _status(svc, rid) for rid in svc._col.rows} == before
+    assert seen["yields"] == 0
+
+
+@pytest.mark.parametrize("old_status", ["superseded", "archived"])
+def test_a_guardian_forget_by_a_retired_id_takes_the_whole_history(svc, old_status):
+    """An admin reject of a superseded / archived row of a member is that member's forget of the WHOLE history (was: ordinary
+    review of that one row, history intact). Control: ``guardian_forget_open`` without the retired statuses -> 'gone'."""
+    head, ids = _versions(svc, 3)
+    _set_meta(svc, ids[0], status=old_status)
+    assert memory_space.guardian_forget_open(svc._col.rows[ids[0]][1])
+    assert run(memory_space.guardian_forget(ME, ids[0], actor="demo_bar_admin0001", svc=svc)) == "forgotten"
+    assert [_status(svc, v) for v in [head, *ids]] == ["rejected"] * 4
 
 
 def test_the_inline_allowance_is_low_milliseconds_of_worst_case_work():

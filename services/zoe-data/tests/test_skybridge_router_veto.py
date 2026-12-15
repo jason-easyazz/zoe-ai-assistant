@@ -253,7 +253,7 @@ async def test_resolve_veto_router_chat_declines_before_any_side_effect(resolved
 async def test_resolve_veto_even_when_a_matcher_fires_on_the_live_utterance(resolved, monkeypatch, caplog):
     # Belt and braces: had the people matcher still claimed the live utterance
     # (the pre-fix classifier), the router's chat verdict alone must stop it.
-    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None: _intent())
+    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None, **_k: _intent())
     caplog.set_level(logging.INFO, logger="skybridge_service")
     result = await sky.resolve_skybridge_request(LIVE_UTTERANCE, "jason", router_decision=_two_stage("chat"))
     assert result["handled"] is False and result["vetoed"] is True
@@ -437,7 +437,7 @@ async def test_voice_router_chat_vetoes_skybridge_and_continues_to_brain_lanes(m
 async def test_voice_live_utterance_vetoed_not_challenged_even_if_matcher_fires(monkeypatch, resolved):
     # pre-fix classifier + a guest speaker: without the veto this turn would have
     # raised a PIN challenge or said "I found 0 contacts." — it must go on instead.
-    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None: _intent())
+    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None, **_k: _intent())
     _wire_voice(monkeypatch, _two_stage("chat"))
     with pytest.raises(_PastSkybridge):
         await _say(LIVE_UTTERANCE)
@@ -573,3 +573,75 @@ async def test_voice_named_calendar_under_a_lists_verdict_is_answered_by_skybrid
     await _say(CALENDAR_ASK)
     assert "skybridge=calendar action=show decision=allow reason=named_domain" in caplog.text
     assert ("lists", "show") not in resolved
+
+
+# ── 5. the voice lane hands its panel to the list-surface binding (#2813 cross-review) ──
+# The voice lane's stored Skybridge context carries no panel id, so the resolver's surface came out "" for every voice turn: a
+# member's list add by voice at one panel and their "No, Friday" at another were the "same surface", and the re-ask could become a
+# list correction (a write). The lane now passes ``surface=panel_id``; these drive the REAL voice_command -> resolver.
+
+def _calendar_read_ctx(age_s: float) -> dict:
+    import time as _t
+
+    return {"intent": {"domain": "calendar", "action": "show"}, "cards": [],
+            sky._CALENDAR_READ_KEY: {"label": "saturday", "start": "2026-06-13", "end": "2026-06-13", "ts": _t.time() - age_s}}
+
+
+async def _say_at(panel: str, text: str):
+    return await voice_command(
+        {"text": text, "panel_id": panel, "session_id": f"session-{panel}"},
+        caller={"user_id": "guest", "panel_id": panel},
+        stream=False,
+        db=object(),
+    )
+
+
+async def test_voice_turn_binds_its_panel_as_the_list_surface(monkeypatch, resolved):
+    import list_service
+
+    seen = []
+    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda *_a, **_k: seen.append(list_service.current_surface.get()))
+    _wire_voice(monkeypatch, _two_stage("calendar"))
+    with pytest.raises(_PastSkybridge):
+        await _say_at("panel-a", "No, Friday.")
+    assert "panel-a" in seen, seen
+    assert list_service.current_surface.get() is None                     # bound for the call only
+
+
+async def test_voice_add_at_another_panel_does_not_turn_this_panels_re_ask_into_a_list_write(monkeypatch, resolved):
+    """Voice turn at panel B makes a list add (newer than panel A's calendar answer); "No, Friday" at panel A answers the
+    calendar. Without the lane passing its panel, both turns bind surface "" and the re-ask became a list correction."""
+    import list_service
+
+    list_service.clear_recent_adds()
+    orig = sky.classify_skybridge_intent
+    verdicts = []
+
+    def _spy(message, context=None, **kw):
+        if message == "add milk":              # the add the resolver would make during panel B's turn, under its bound surface
+            list_service.note_recent_add(kw.get("speaker"), "list-1", "item-1")
+            return None
+        got = orig(message, context, **kw)
+        if list_service.current_surface.get() is not None:      # the resolver's own call (other pre-checks bind no surface)
+            verdicts.append(None if got is None else (got.domain, got.action))
+        return None                            # stop here: the verdict is what is under test
+    monkeypatch.setattr(sky, "classify_skybridge_intent", _spy)
+    _wire_voice(monkeypatch, _two_stage("calendar"))
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    with pytest.raises(_PastSkybridge):
+        await _say_at("panel-b", "add milk")
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    with pytest.raises(_PastSkybridge):
+        await _say_at("panel-a", "No, Friday.")
+    assert ("calendar", "show") in verdicts and ("lists", "correct_last_item") not in verdicts, verdicts
+    # control: the same add made at panel A itself keeps the list correction (it is the newer window at THIS panel)
+    list_service.clear_recent_adds()
+    verdicts.clear()
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    with pytest.raises(_PastSkybridge):
+        await _say_at("panel-a", "add milk")
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    with pytest.raises(_PastSkybridge):
+        await _say_at("panel-a", "No, Friday.")
+    assert ("lists", "correct_last_item") in verdicts, verdicts
+    list_service.clear_recent_adds()

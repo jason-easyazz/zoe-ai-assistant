@@ -667,3 +667,18 @@ def test_heating_air_con_and_fans_are_not_refused_as_unsupported(q):
     out = ask(q)                                    # None = not refused: the turn goes on to the real home tool
     assert out is None or (not out.startswith("No") and "only control the lights" not in out), out
     assert sm.classify_can_you(q.split("can you ", 1)[1], "en")[0] == "supported", sm.classify_can_you(q, "en")
+
+
+def test_a_request_about_the_persons_own_things_is_not_a_web_ask():
+    """Review (codex, #2814): with web lookup off, "search my notes for Google" / "find my notes about the internet" got the web
+    refusal. A local object named = a local lookup, unless the web is named as the PLACE to look."""
+    for text in ("can you search my notes for google", "can you find my notes about the internet", "could you search my shopping list for bing",
+                 "can you look through our calendar for the internet bill", "can you find my reminders about the web hosting bill"):
+        q = sm.classify(text)
+        assert q is not None and q.kind == "can_you", text
+        assert sm.classify_can_you(q.x, q.lang)[0] != "dark", text
+        assert run(sm.answer(q, UID, live=UP)) is None, text
+    for text in ("can you search my notes online", "can you search the web for pizza", "can you google it",
+                 "are you able to look stuff up on the internet for me", "can you find my reminders on the internet"):
+        q = sm.classify(text)
+        assert q is not None and sm.classify_can_you(q.x, q.lang) == ("dark", "web_lookup"), text

@@ -271,6 +271,7 @@ NOT_HOUSEHOLD: dict[str, str] = {
     "services/zoe-data/tts_waterfall.py::*": "a temporary WAV of Zoe's own reply for playback",
     "services/zoe-data/routers/telegram_media.py::telegram_*": "temporary audio files of one request, removed after it",
     "scripts/maintenance/ha_intents_corpus.py::*": "the public Home Assistant intents corpus",
+    "scripts/night/night_window.py::write_atomic": "the night window's own marker (process id, state, unit names); no household words",
     "scripts/maintenance/mtp_draft_vocab_trim.py::*": "token ids",
     "scripts/maintenance/zoe_cheap_pr_agent.py::*": "edits a repo file",
     "services/zoe-data/self_model.py::<module>": "the self-model snapshot (capability facts from code; --snapshot only)",

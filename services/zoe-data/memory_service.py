@@ -119,6 +119,7 @@ _AUDIT_NULL_EMBEDDING: tuple[float, ...] = (1.0,) + (0.0,) * 383
 # ONE chromadb.PersistentClient per resolved palace dir, shared by the drawers and the
 # audit collections (the name predates the drawers moving onto it). Two clients on
 # different spellings of one path would be two systems writing one SQLite.
+import night_dry_run as _night_dry_run  # noqa: E402 - the practice mode (stdlib only, no zoe-data imports)
 _AUDIT_CLIENTS: dict[str, Any] = {}
 _AUDIT_CLIENTS_LOCK = threading.Lock()
 
@@ -143,11 +144,25 @@ def _palace_client(data_dir: str) -> Any:
                     # keep hnswlib's index-file writes free of the remains of freed text. See memory_residue.
                     import memory_residue
                     memory_residue.enable_heap_scrub()
+                import night_dry_run
+                practice = night_dry_run.active()
+                if practice and not os.path.isfile(os.path.join(key, "chroma.sqlite3")):
+                    return night_dry_run.empty_client()   # a practice run on a store that does not exist yet: empty, nothing created
                 import chromadb
                 _check_palace_format(key, getattr(chromadb, "__version__", "0"))
-                client = chromadb.PersistentClient(path=key)
+                if practice:
+                    # chromadb 1.5.9 opens with migrations "apply" (rust/sqlite/src/config.rs): an out-of-date store would be migrated,
+                    # a write. "validate" opens an up-to-date store without changing it and refuses one that needs a migration.
+                    try:
+                        client = chromadb.PersistentClient(path=key, settings=chromadb.Settings(migrations="validate"))
+                    except Exception as exc:  # noqa: BLE001 - the type only
+                        raise night_dry_run.StoreNeedsMigration(f"cannot practise on a store that needs migration ({type(exc).__name__})") from None
+                else:
+                    client = chromadb.PersistentClient(path=key)
                 _AUDIT_CLIENTS[key] = client
-    return client
+    import night_dry_run
+    # a night job's practice run: every collection this client hands out refuses writes (counted), whoever asks for it
+    return night_dry_run.read_only_client(client) if night_dry_run.active() else client
 
 
 def _check_palace_format(palace_dir: str, chromadb_version: str) -> None:
@@ -1206,14 +1221,6 @@ def is_guest_memory_user(user_id: str | None) -> bool:
     return is_unidentified(user_id)
 
 
-def _recall_shielded(user_id: str, row_id: Any, text: Any) -> bool:
-    """A row an unfinished forget of ``user_id``'s keeps out of their recall (``memory_tombstones.recall_hidden``). A dict lookup
-    when the member has no shield; never raises."""
-    import memory_tombstones
-
-    return memory_tombstones.recall_hidden(user_id, str(row_id or ""), str(text or ""))
-
-
 def _memory_status_visible(metadata: Mapping[str, Any]) -> bool:
     status = str(metadata.get("status", "approved") or "approved").strip().lower()
     return status not in _BLOCKED_READ_STATUSES
@@ -2143,7 +2150,7 @@ def scrub_pii_matchable(text: str) -> tuple[str, Optional[str]]:
 #: Cap for the verbatim evidence stored beside a fact (metadata
 #: ``source_excerpt``). The write boundary owns BOTH the scrub and the cut, so
 #: producers pass the whole utterance. Sized above the 220-char utterance cut
-#: hindsight_retain_candidates uses so its appended "\nEvidence: <refs>" survives.
+#: producers use so an appended "\nEvidence: <refs>" survives.
 _SOURCE_EXCERPT_MAX_CHARS = 400
 
 
@@ -2995,8 +3002,9 @@ class MemoryService:
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "delete_user")
         # The durable erase WATERMARK before anything is erased (erase_watermark: memory_forgotten, no text): every transcript miner,
         # in this process or another, skips the member's turns at or before it. Fail closed: no mark, nothing erased (caller retries).
+        track_state = _erase_watermark.commitments_on()     # the ONE flag read of this delete (no import): off = the marks exactly as before
         try:
-            await _erase_watermark.record(user_id, actor=actor)
+            await _erase_watermark.record(user_id, actor=actor, **({"state": _erase_watermark.IN_PROGRESS} if track_state else {}))     # START mark (off: main's call)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: erase watermark not recorded ({type(exc).__name__})") from exc
         # The Zoe OS list shadow's kernel record (os_shadow.py): every list item proposed to it, in its events, receipts and driver. Fail
@@ -3165,6 +3173,12 @@ class MemoryService:
                     carried_speaker.forget_user(user_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: carried speaker not dropped for a deleted user (%s)", type(exc).__name__)
+                # The presence-fusion store (presence_fusion.py: which signals saw the member, when and in which room). In memory, no words.
+                try:
+                    import presence_fusion
+                    presence_fusion.forget_user(user_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("memory_service: presence observations not erased for a deleted user (%s)", type(exc).__name__)
                 needles: list[str] = []
                 try:
                     ids = await self._run_sync(self._list_ids_for_user, user_id)
@@ -3235,7 +3249,7 @@ class MemoryService:
         if pendant_failure is not None:   # the pendant erase fails CLOSED (reached only when nothing in the lock raised)
             raise MemoryServiceError(f"delete_user failed: pendant erasure failed ({type(pendant_failure).__name__})") from pendant_failure
         try:   # ... and the watermark moved to the END of the erase: a turn said while it ran is not mined either. Fail closed: a
-            await _erase_watermark.record(user_id, actor=actor)     # failure is not "forgotten" (the start mark still holds; retry)
+            await _erase_watermark.record(user_id, actor=actor, **({"state": _erase_watermark.DONE} if track_state else {}))     # failure is not "forgotten" (the start mark still holds; retry)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: final erase watermark not recorded ({type(exc).__name__})") from exc
         # LAST, once every eraser above has confirmed: what an earlier forget of theirs left parked for erase (the Zoe OS shadow's
@@ -4689,6 +4703,70 @@ class MemoryService:
                     texts.append(str(doc or ""))
         return owned, texts
 
+    # ---- erase-pending leads (the Memories-page / guardian forget with NO shadow plan) ------------------------------------------
+    # A forget deletes rows, their audit trail and then scrubs the store file. With no durable plan, an exception or crash part way
+    # (a row deleted before its audit trail, or every row deleted before the scrub) would leave the person's repeat with no row to
+    # find. So the ids it is about to erase (ids only, never text) are noted in a small file beside the store BEFORE the first
+    # delete, keyed by the row the person asked about, and removed once everything confirmed. No row or audit write: a forget that
+    # confirms leaves the store exactly as before.
+    _scrub_pending_lock = threading.Lock()
+
+    def _scrub_pending_file(self) -> Path:
+        return Path(getattr(self, "_data_dir", _MEMPALACE_DATA)) / "scrub-pending.json"
+
+    def _scrub_pending_edit_sync(self, user_id: str, target: str, ids: Optional[list]) -> bool:
+        path = self._scrub_pending_file()
+        if not path.parent.is_dir():
+            return False        # no store directory (a stand-in store): there is nowhere to note it, as with no note API at all
+        assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "erase pending note")
+        with self._scrub_pending_lock:
+            try:
+                data = json.loads(path.read_text("utf-8"))
+            except FileNotFoundError:
+                data = {}       # an unreadable note is never overwritten: the leads in it may be the only ones left
+            mine = dict(data.get(user_id) or {})
+            if ids:
+                mine[target] = [str(i) for i in ids]
+            else:
+                mine.pop(target, None)
+            if mine:
+                data[user_id] = mine
+            else:
+                data.pop(user_id, None)
+            if data:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data), "utf-8")
+                os.replace(tmp, path)
+            elif path.exists():
+                path.unlink()
+        return True
+
+    async def mark_scrub_pending(self, user_id: str, target: str, ids: Iterable[str]) -> Optional[bool]:
+        """Note the ``ids`` a forget of ``target`` is about to erase (ids only). True = noted; False = it could not be written;
+        None = there is no store directory to note it in (a stand-in store: treated as having no note API)."""
+        try:
+            return True if await self._run_sync(self._scrub_pending_edit_sync, user_id, target, list(ids)) else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("MEMORY_ERASE_PENDING not noted (%s)", type(exc).__name__)
+            return False
+
+    async def clear_scrub_pending(self, user_id: str, target: str) -> None:
+        try:
+            await self._run_sync(self._scrub_pending_edit_sync, user_id, target, None)
+        except Exception as exc:  # noqa: BLE001 - a leftover note only costs one more (idempotent) erase on the next repeat
+            logger.warning("MEMORY_ERASE_PENDING not cleared (%s)", type(exc).__name__)
+
+    async def scrub_pending_ids(self, user_id: str, target: str) -> list:
+        """The ids noted for ``target`` by an earlier forget that did not finish; [] when none (no note file). RAISES when the note cannot be
+        read: the forget then answers "try again", never "gone" over residue that is still there."""
+        def read() -> list:
+            try:
+                data = json.loads(self._scrub_pending_file().read_text("utf-8"))
+            except FileNotFoundError:
+                return []       # no note file = nothing pending; ANY other failure raises (never "nothing pending")
+            return list((data.get(user_id) or {}).get(target) or [])
+        return await self._run_sync(read)
+
     def _delete_audit_for_rows_sync(self, row_ids: list[str], *, user_id: Optional[str] = None) -> int:
         """Delete the per-row audit trail (it carries the row's text in ``before`` / ``after`` and the
         forget note in ``reason``) of rows being erased. Tombstones are never matched: they name no row."""
@@ -4992,6 +5070,8 @@ class MemoryService:
         return md
 
     def _note_recent_auto(self, user_id: str, mem_id: str, text: str) -> None:
+        if _night_dry_run.active():                  # a practice ingest stores nothing: no process-wide trace of it either
+            return
         now = time.monotonic()
         rows = [r for r in self._recent_auto.get(user_id, ()) if now - r[0] <= _RECENT_AUTO_TTL_S]
         rows.append((now, mem_id, text))
@@ -5023,7 +5103,8 @@ class MemoryService:
     def _remember_seen_key(self, user_id: str, idem_key: str) -> None:
         """Add an idempotency key to the fast-path cache, tracked by user_id
         so delete_user() can purge it (see _seen_keys_by_user)."""
-        self._seen_keys.add(idem_key, user_id)
+        if not _night_dry_run.active():
+            self._seen_keys.add(idem_key, user_id)
         self._seen_keys_by_user.setdefault(user_id, set()).add(idem_key)
 
     def _on_seen_key_evicted(self, idem_key: str, user_id: Any) -> None:
@@ -5043,7 +5124,7 @@ class MemoryService:
                                  "identity_drop", "emergency_unfiled"})
 
     def _bump(self, status: str, source: str) -> None:
-        if _METRICS_OK:
+        if _METRICS_OK and not _night_dry_run.active():
             memory_write_count.labels(source=source, status=status).inc()
         if status in self._REFUSED_STATUSES:
             try:
@@ -5116,7 +5197,8 @@ class MemoryService:
         # Every executor call holds a collection lease for its whole duration, so the
         # index compaction can drain in-flight work before it swaps the collection.
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _leased_call, fn, *args)
+        import night_dry_run    # run_in_executor does not copy the context: a practice run's mode goes with the call (carry)
+        return await loop.run_in_executor(None, night_dry_run.carry(_leased_call), fn, *args)
 
     def _track_background_task(self, coro, *, name: str) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro, name=name)
@@ -5168,7 +5250,7 @@ class MemoryService:
     def _scope_where(user_id: str) -> dict[str, Any]:
         return {"$or": [{"user_id": user_id}, {"wing": user_id}, {"visibility": "family"}]}
 
-    def _visible_rows(self, user_id: str, now: datetime.datetime, *, shield: bool = True) -> list[MemoryRef]:
+    def _visible_rows(self, user_id: str, now: datetime.datetime) -> list[MemoryRef]:
         """Every row this user may read (unexpired, visible, status-visible) —
         the shared filter under both the ranked and the recency reads."""
         col = self._collection()
@@ -5176,26 +5258,11 @@ class MemoryService:
             where=self._scope_where(user_id),
             include=["documents", "metadatas"],
         )
-        return self._filter_visible(result, user_id, now, shield=shield)
-
-    async def served_rows(self, user_id: str, *, shield: bool = True) -> list[MemoryRef]:
-        """Every row the recall reads may serve ``user_id`` (their own rows and family-visible rows, unexpired, status-visible),
-        unranked and uncut. A topic forget reads it to find what recall serves that its own-row listing cannot (a family row
-        another member shared) and to READ BACK, after it erased, that nothing it was asked to forget is still served.
-        ``shield=False``: rows the recall shield withholds included. RAISES on a store failure ("could not look" is never
-        "nothing there")."""
-        if is_guest_memory_user(user_id):
-            return []
-        self._require(user_id, "user_id is required")
-        now = datetime.datetime.now(datetime.timezone.utc)
-        try:
-            return await self._run_sync(functools.partial(self._visible_rows, user_id, now, shield=shield))
-        except Exception as exc:
-            raise MemoryServiceError(f"served_rows failed: {type(exc).__name__}") from exc
+        return self._filter_visible(result, user_id, now)
 
     @staticmethod
     def _filter_visible(
-        result: Mapping[str, Any], user_id: str, now: datetime.datetime, *, shield: bool = True
+        result: Mapping[str, Any], user_id: str, now: datetime.datetime
     ) -> list[MemoryRef]:
         docs = result.get("documents") or []
         metas = result.get("metadatas") or []
@@ -5210,8 +5277,6 @@ class MemoryService:
             if not _memory_visible_to_user(meta, user_id):
                 continue
             if not _memory_status_visible(meta):
-                continue
-            if shield and _recall_shielded(user_id, rid, doc):
                 continue
             filtered.append(MemoryRef(id=rid, text=doc or "", metadata=dict(meta)))
         return filtered
@@ -5338,8 +5403,6 @@ class MemoryService:
                     if not _memory_status_visible(md):
                         continue
                 elif not self._valid_as_of(col, md, as_of_ts):
-                    continue
-                if _recall_shielded(user_id, rid, doc):
                     continue
                 seen.add(rid)
                 hits.append(MemoryRef(id=rid, text=doc or "", metadata=md, score=float(dist or 0.0)))
@@ -5533,16 +5596,22 @@ class MemoryService:
         return rows
 
     def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
-        result = self._collection().get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]},
-                                        include=["documents", "metadatas"])
+        col = self._collection()
+        # Metadata FIRST, no documents: a row whose ``wing`` matches while its ``user_id`` names another member is dropped here, so
+        # no other member's words are ever fetched into this request. Only the owner's own ids then have their documents read.
+        head = col.get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]}, include=["metadatas"])
+        own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
+               if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
         now = datetime.datetime.now(datetime.timezone.utc)
         rows = []
-        for rid, doc, meta in zip(result.get("ids") or [], result.get("documents") or [], result.get("metadatas") or []):
-            md = dict(meta) if isinstance(meta, dict) else {}
-            expires = md.get("expires_at")
-            if expires and not include_expired and _memory_expired(expires, now):
-                continue
-            rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
+        for i in range(0, len(own), 200):
+            got = col.get(ids=own[i:i + 200], include=["documents", "metadatas"])
+            for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+                md = dict(meta) if isinstance(meta, dict) else {}
+                expires = md.get("expires_at")
+                if expires and not include_expired and _memory_expired(expires, now):
+                    continue
+                rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
         return rows
 
@@ -5613,6 +5682,9 @@ class MemoryService:
         vs 44-58 ms without, against the fallback's 0.40 s budget. Coalescing keeps a burst of packets (the harness, a busy
         household) to one write per user instead of two per packet. Same final metadata: ``access_count`` +1 per read that
         returned the row, the same distinct-query bookkeeping; only ``last_accessed`` is the flush time."""
+        import night_dry_run
+        if night_dry_run.skip("memory.tick_access"):     # a night job's practice run: the tick is a write, suppressed at its source
+            return
         delay = _tick_defer_s()
         if delay <= 0.0:
             coro = self._tick_access(user_id, ids) if query is None else self.tick_access(user_id, ids, query=query)
@@ -6022,7 +6094,9 @@ def get_memory_service() -> MemoryService:
     global _service_singleton
     if _service_singleton is None:
         _service_singleton = MemoryService()
-    return _service_singleton
+    import night_dry_run
+    # a night job's practice run: reads are the real ones, every write method is counted and refused
+    return night_dry_run.read_only_memory(_service_singleton) if night_dry_run.active() else _service_singleton
 
 
 __all__ = ["MemoryService", "MemoryRef", "MemoryServiceError", "get_memory_service", "scrub_pii"]

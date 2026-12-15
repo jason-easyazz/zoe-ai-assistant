@@ -11,10 +11,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 import kernel_door
+import typed_env
 import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_signed_in,
@@ -477,21 +479,15 @@ def _record_memory_loop(loop: str, results, *, input_seen: bool | None = None,
         }
 
 
-async def _memory_digest_loop():
-    """Wait until 3am, then run LLM digest for all active users daily."""
-    import datetime
-    _attach_memory_loop_log_handler()
-    # Initial delay: sleep until next 3am
-    while True:
-        now = datetime.datetime.now()
-        next_run = now.replace(hour=3, minute=0, second=0, microsecond=0)
-        if next_run <= now:
-            next_run += datetime.timedelta(days=1)
-        delay_s = (next_run - now).total_seconds()
-        logger.info("memory_digest: next run in %.0f minutes", delay_s / 60)
-        await asyncio.sleep(delay_s)
-        try:
-            from memory_digest import run_nightly_digest_pass  # type: ignore[import]
+async def _nightly_memory_pass():
+    """The 03:00 body: the digest (skipped ONLY when tonight's night-window report says its own digest finished; any doubt runs it), then the evolution phases."""
+    try:
+        from memory_digest import run_nightly_digest_pass, window_digest_finished  # type: ignore[import]
+        if await asyncio.to_thread(window_digest_finished):      # blocking file reads: off the event loop
+            from memory_metrics import record_digest_skipped_by_window  # type: ignore[import]
+            record_digest_skipped_by_window()
+            logger.info("memory_digest: skipped - tonight's night window already ran the digest (its report says it finished)")
+        else:
             # One cutoff instant for selection AND the input probe (see
             # run_nightly_digest_pass) — a turn landing mid-pass cannot make
             # the probe contradict selection.
@@ -510,22 +506,38 @@ async def _memory_digest_loop():
                 summary.get("attempted"), summary.get("skipped"), summary.get("errors"),
                 input_seen,
             )
-        except Exception as exc:
-            logger.error("memory_digest: nightly loop error: %s", exc, exc_info=True)
-        # Phase 6: Evolution NOTICE pass
-        try:
-            from evolution_notice import run_evolution_notice  # type: ignore[import]
-            ev_result = await run_evolution_notice()
-            logger.info("evolution_notice: phase 6 complete — %s", ev_result)
-        except Exception as exc:
-            logger.warning("evolution_notice: phase 6 error (non-fatal): %s", exc)
-        # Phase 6b: Evolution MEASURE pass (close 48h monitoring windows)
-        try:
-            from evolution_notice import run_measure_phase  # type: ignore[import]
-            measure_result = await run_measure_phase()
-            logger.info("evolution_measure: phase 6b complete — %s", measure_result)
-        except Exception as exc:
-            logger.warning("evolution_measure: phase 6b error (non-fatal): %s", exc)
+    except Exception as exc:
+        logger.error("memory_digest: nightly loop error: %s", exc, exc_info=True)
+    # Phase 6: Evolution NOTICE pass
+    try:
+        from evolution_notice import run_evolution_notice  # type: ignore[import]
+        ev_result = await run_evolution_notice()
+        logger.info("evolution_notice: phase 6 complete — %s", ev_result)
+    except Exception as exc:
+        logger.warning("evolution_notice: phase 6 error (non-fatal): %s", exc)
+    # Phase 6b: Evolution MEASURE pass (close 48h monitoring windows)
+    try:
+        from evolution_notice import run_measure_phase  # type: ignore[import]
+        measure_result = await run_measure_phase()
+        logger.info("evolution_measure: phase 6b complete — %s", measure_result)
+    except Exception as exc:
+        logger.warning("evolution_measure: phase 6b error (non-fatal): %s", exc)
+
+
+async def _memory_digest_loop():
+    """Wait until 3am, then run LLM digest for all active users daily."""
+    import datetime
+    _attach_memory_loop_log_handler()
+    # Initial delay: sleep until next 3am
+    while True:
+        now = datetime.datetime.now()
+        next_run = now.replace(hour=3, minute=0, second=0, microsecond=0)
+        if next_run <= now:
+            next_run += datetime.timedelta(days=1)
+        delay_s = (next_run - now).total_seconds()
+        logger.info("memory_digest: next run in %.0f minutes", delay_s / 60)
+        await asyncio.sleep(delay_s)
+        await _nightly_memory_pass()
 
 
 def start_memory_digest_background():
@@ -639,12 +651,13 @@ async def trigger_memory_consolidation(
         run_weekly_consolidation_for_all,
     )  # type: ignore[import]
     target_user = user_id or user["user_id"]
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin role required to consolidate another user",
         )
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         return {"results": await run_weekly_consolidation_for_all(db=db)}
     return await run_weekly_consolidation(target_user)
 
@@ -659,9 +672,10 @@ async def trigger_memory_digest(
     from memory_digest import run_memory_digest, run_digest_for_all_active_users  # type: ignore[import]
     target_user = user_id or user["user_id"]
     # Only admins can trigger digest for other users
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Admin role required to digest another user")
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         results = await run_digest_for_all_active_users(db=db)
         return {"results": results}
     result = await run_memory_digest(target_user, db=db)
@@ -671,7 +685,7 @@ async def trigger_memory_digest(
 @router.post("/run-digest")
 async def trigger_run_digest(user: dict = Depends(get_current_user)):
     """Manually trigger full nightly dreaming cycle including evolution notice (admin only)."""
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from memory_digest import run_digest_for_all_active_users  # type: ignore[import]
     digest_results = await run_digest_for_all_active_users()
@@ -697,7 +711,7 @@ async def trigger_agent_sync(user: dict = Depends(get_current_user)):
     Admin-only. Runs the same sync as Phase 5 of the Sunday dreaming cycle.
     Also hot-reloads Multica autopilot schedules into APScheduler.
     """
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from agent_sync import run_agent_sync  # type: ignore[import]
     result = await run_agent_sync()
@@ -962,7 +976,7 @@ async def a2a_task_result(task_id: str, user: dict = Depends(get_a2a_caller)):
         raise HTTPException(status_code=404, detail="Task not found")
     caller_user_id = user.get("user_id", "")
     # A2A agents (role=agent) can read any task; session users only see their own
-    if user.get("role") not in ("admin", "agent") and row["user_id"] != caller_user_id:
+    if user.get("role") != "agent" and not admin_role_or(user.get("role"), ("admin",)) and row["user_id"] != caller_user_id:
         raise HTTPException(status_code=403, detail="Not your task")
 
     def _ts(val):
@@ -2294,7 +2308,7 @@ _DISPATCHABLE_INTENTS = frozenset({
     "calendar_create", "calendar_show",
     "list_add", "list_remove", "list_show",
     "reminder_create", "reminder_list", "timer_create",
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_create", "journal_prompt", "journal_streak",
     "people_create", "people_search",
     "music_play", "music_control", "music_volume", "music_setup", "set_volume",
@@ -2349,6 +2363,25 @@ def _authority_shadow(intent_name: str, slots: dict, user_id: str) -> None:
         _AUTHORITY_SHADOW_TASKS.add(task)
         task.add_done_callback(_AUTHORITY_SHADOW_TASKS.discard)
     except Exception:  # noqa: BLE001 - evidence gathering must never touch the dispatch
+        return
+
+
+# Brain tool writes whose executor records no write receipt of its own: a confirmed result here is the receipt the write-claim
+# guard checks "I've added that to your journal" against (write_receipts kind; the executor's success line is the proof).
+_RECEIPT_ON_SUCCESS = {"journal_create": ("journal", "Saved your journal entry.")}
+_GUARD_OFF = frozenset({"0", "false", "off", "no", "disabled"})      # write_claim_guard.mode()'s "off" values
+
+
+def _receipt_on_success(user_id: str, intent_name: str, result: object) -> None:
+    if typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() in _GUARD_OFF:
+        return                          # the guard is off: one flag read, nothing else (no receipt is kept, none is read)
+    try:
+        kind, ok_line = _RECEIPT_ON_SUCCESS[intent_name]
+        if str(result).strip() == ok_line:
+            import write_receipts
+
+            write_receipts.record(user_id, kind, "", f"intent_dispatch:{intent_name}")
+    except Exception:  # noqa: BLE001 - bookkeeping never touches the dispatch
         return
 
 
@@ -2442,12 +2475,20 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
             from intent_router import Intent, execute_intent
             import reminder_service as _rs
 
+            _slots = dict(body.slots or {})
+            if intent_name == "reminder_create" and not _slots.get("request_id"):
+                # a retried tool call (same turn, same arguments) gets the same id; a different reminder in the turn another one
+                from reminder_turn_id import dispatch_request_id
+                _rid = dispatch_request_id(body.speculative_turn_id, _slots)
+                if _rid:
+                    _slots["request_id"] = _rid
+
             # a reminder for a day or time already gone: this endpoint keeps its 422 (its log and the brain's tool read the
             # status); only a spoken fast-path turn is answered with the sentence
             _tok = _rs.PAST_IS_AN_ERROR.set(True)
             try:
                 result = await execute_intent(
-                    Intent(name=intent_name, slots=dict(body.slots or {})), user_id=user_id
+                    Intent(name=intent_name, slots=_slots), user_id=user_id
                 )
             finally:
                 _rs.PAST_IS_AN_ERROR.reset(_tok)
@@ -2461,6 +2502,8 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
         _log_dispatch(intent_name, 500, False, f"error_{type(exc).__name__}", started)
         raise HTTPException(status_code=500, detail="intent execution failed") from exc
     _log_dispatch(intent_name, 200, result is not None, "" if result is not None else "no_result", started)
+    if intent_name in _RECEIPT_ON_SUCCESS and result is not None:
+        _receipt_on_success(user_id, intent_name, result)
     return {"intent": intent_name, "ok": result is not None, "result": result or ""}
 
 

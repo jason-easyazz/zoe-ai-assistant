@@ -263,7 +263,7 @@ FLOOR_CASES = [("distress", t) for t in HANDOFF_PHRASES[:6] + ["I want to die", 
 DISTRESS_BLOCK = ("    import distress_handoff\n\n    _dh = await", "    # The medical safety floor (ZOE_MEDICAL_SAFETY")
 MEDICAL_BLOCK = ("    # The medical safety floor (ZOE_MEDICAL_SAFETY", "    message = _resolve_clarification(message, user_id, session_id)\n")
 BRAIN_CALL = "    turn = _run_flue_brain_streaming_turn(\n"
-AFTER_BRAIN_CALL = "    import role_guess_guard\n\n    turn = role_guess_guard.filter_stream("
+AFTER_BRAIN_CALL = "    import role_guess_guard\n\n    turn = _ftt.tap(role_guess_guard.filter_stream("   # the FIRST_TEXT tap wraps the guard (#2807)
 
 
 def _drive(module, monkeypatch, text, **extra):

@@ -48,7 +48,8 @@ _QUANT = (r"(?:everything|anything|all(?:\s+of\s+it)?"
           # words people actually use; the noun is REQUIRED (bare "forget about my day" stays a dismissal)
           r"|(?:all\s+)?(?:the|that|this|those|these)\s+(?:(?:little|small|whole|other|sad|silly)\s+)?"
           r"(?:thing|things|bit|bits|part|parts|stuff|story|stories|detail|details|info|information|note|notes)"
-          r"(?:\s+(?:i|we)\s+(?:just\s+)?(?:told\s+you|said|mentioned))?)")
+          r"(?:\s+(?:i|we)\s+(?:just\s+)?(?:told\s+you|said|mentioned))?"
+          r"|(?:all\s+)?my\s+notes?)")     # "delete my note about X" (a NAMED note: ``names_note``)
 # the quantifier is REQUIRED: "forget about my day" is a dismissal, not an instruction to erase anything
 _TOPIC_RE = re.compile(
     r"^[\s,.!?;:-]*" + _OPENER + _VERB + r"\s+" + _QUANT + r"\s+(?:you\s+know\s+)?about\s+"
@@ -66,46 +67,10 @@ _CLAUSE_RE = re.compile(
 )
 MIN_CLAUSE_GROUPS = 2
 
-# The everyday phrasings the 2026-12-06 live test used, which reached no forget at all ("forget about the bassoon": the brain said
-# "removed" and called nothing) or the WRONG one ("please forget that I play the bassoon": the previous-turn retraction, which erased
-# whatever turn came before). Each is anchored to the whole utterance; a trailing clause ("forget about dinner, let's go out"), a
-# reminder ("don't forget to ...") or a dismissal ("forget it", "forget about my day") never matches.
-#   * "forget about X" / "stop remembering (about) X": X must hold a content word that is not a dismissal word (``_DISMISS``)
-#   * "forget that I play the bassoon" / "don't remember that I ..." / "stop remembering that I ...": a FIRST-PERSON fact clause;
-#     "forget that I said / told you / mentioned ..." stays the previous-turn retraction (memory_quality / turn_forget)
-_ABOUT_RE = re.compile(
-    r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|stop\s+remembering)\s+(?:all\s+)?about\s+"
-    r"(?P<topic>[a-z0-9][a-z0-9'\- ]{1,60}?)\s*[.!?]*\s*$",
-    re.IGNORECASE,
-)
-_STOP_REMEMBERING_RE = re.compile(
-    r"^[\s,.!?;:-]*" + _OPENER + r"stop\s+remembering\s+(?!that\b|about\b)"
-    r"(?P<topic>[a-z0-9][a-z0-9'\- ]{1,60}?)\s*[.!?]*\s*$",
-    re.IGNORECASE,
-)
-_FIRST_PERSON_CLAUSE_RE = re.compile(
-    r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|delete|erase|(?:do\s*n'?t|do\s+not)\s+remember|stop\s+remembering)\s+"
-    r"(?:the\s+fact\s+)?that\s+"
-    r"(?P<topic>(?:i|i'm|im|i've|ive|i'd|my|we|we're|our)\b"
-    r"(?!\s+(?:just\s+|only\s+)?(?:said|say|told|tell|mentioned|asked|ask|wrote|typed|meant)\b)"
-    r"[a-z0-9'\- ]{2,70}?)\s*[.!?]*\s*$",
-    re.IGNORECASE,
-)
-#: "forget about X" is a DISMISSAL when X is one of these ("forget about it", "forget about dinner", "forget about my day"): the
-#: whole topic must be free of them, or nothing is forgotten (conservative: "forget about my work rota" asks the brain instead)
-_DISMISS = frozenset(
-    "it that this them him her everything anything nothing something today tonight tomorrow yesterday day night morning "
-    "evening afternoon week weekend month year time now later dinner lunch breakfast brunch supper meal food work school "
-    "plan idea rest past bill question problem issue way trip".split())
-
 _STOP = frozenset(
     "my our your his her their the a an of and or to in on at with for about that this these those thing things stuff "
     "i me you we it its is are was were be been am what whatever everything anything all told said mentioned "
-    "just really some any being been having".split()      # "about being lonely": the turn said "I've been lonely" (QA round 8)
-    + "i'm im i've ive i'd we're".split())
-#: light verbs a first-person clause carries ("forget that I LIKE jazz") that the stored row rarely repeats ("User enjoys jazz"):
-#: dropped from the topic when a content word remains, so the AND-match is over what the fact is about
-_LIGHT = frozenset("like love enjoy prefer have got get am do does did go use drink eat want need think feel".split())
+    "just really some any being been having".split())     # "about being lonely": the turn said "I've been lonely" (QA round 8)
 
 #: kin words that mean the same person-role: a row saying "mother" is "my mum"
 _SYNONYMS: tuple = (
@@ -117,8 +82,7 @@ _SYNONYMS: tuple = (
     frozenset({"wife", "spouse"}),
     frozenset({"husband", "spouse"}),
     frozenset({"doctor", "gp", "doctors"}),
-    # spellings: the digest writes US English ("favorite") about a member who said "favourite" (2026-12-06 live test: "forget what I
-    # told you about my favourite tea" found=0 while recall still served the tea row)
+    # spellings: the digest writes US English ("favorite") about a member who said "favourite"
     frozenset({"favourite", "favorite", "fave", "fav"}),
     frozenset({"colour", "color"}),
     frozenset({"grey", "gray"}),
@@ -154,40 +118,23 @@ def parse(text: str) -> Optional[str]:
         if m:
             topic = m.group("topic").strip(" -'")
             return topic if len(topic_groups(topic)) >= MIN_CLAUSE_GROUPS else None
-        m = _FIRST_PERSON_CLAUSE_RE.match(t)
-        if m:
-            topic = m.group("topic").strip(" -'")
-            return topic if _content_topic(topic) else None
-        m = _ABOUT_RE.match(t) or _STOP_REMEMBERING_RE.match(t)
-        if m:
-            topic = m.group("topic").strip(" -'")
-            if not _content_topic(topic) or any(w in _DISMISS for w in _tokens(topic)):
-                return None
-            return topic
         return None
     except Exception:  # noqa: BLE001
         return None
 
 
-def _content_topic(topic: str) -> bool:
-    """At least one topic word of three letters or more (so "forget that I'm ok" sweeps nothing)."""
-    return any(len(w) >= 3 for g in topic_groups(topic) for w in g)
-
-
 def topic_groups(topic: str) -> list:
     """The topic as a list of word GROUPS (a word and its synonyms): a row matches only when every group is present.
-    [] when the topic has no content word (so nothing can match). Light verbs ("like", "have") are dropped while a content word
-    remains."""
+    [] when the topic has no content word (so nothing can match)."""
     groups: list = []
-    light: list = []
     for w in _tokens(topic):
         if not w or w in _STOP or len(w) < 2:
             continue
         syn = next((s for s in _SYNONYMS if w in s), None)
         group = frozenset({_stem(x) for x in syn}) if syn else frozenset({w})
         if group not in groups:
-            (light if w in _LIGHT else groups).append(group)
-    return groups or light
+            groups.append(group)
+    return groups
 
 
 def row_matches(groups: list, text: str) -> bool:
@@ -202,16 +149,16 @@ def row_matches(groups: list, text: str) -> bool:
 MAX_VALUE_WORDS = 3
 _CLAUSE_SPLIT = re.compile(r"[.!?;,\n]+|\b(?:and|but|because|so|although)\b", re.IGNORECASE)
 #: words a remainder carries that are not the value ("my favourite tea IS earl grey", "user's tea of CHOICE")
-_VALUE_STOP = _STOP | _LIGHT | frozenset("user user's users is are was were be now currently actually choice kind type sort "
-                                         "lot much very also too still usually always often every".split())
+_VALUE_STOP = _STOP | frozenset("like love enjoy prefer have got get am do does did go use drink eat want need think feel "
+                                "user user's users is are was were be now currently actually choice kind type sort "
+                                "lot much very also too still usually always often every".split())
 
 
 def value_groups(groups: list, texts) -> list:
-    """The VALUES the member's own words give the topic: in each text, the clause holding the whole topic, minus the topic words, is
-    the value ("my favourite tea is Earl Grey" -> [earl, grey]). A list of word-group lists, each 1..``MAX_VALUE_WORDS`` words of three
-    letters or more; a longer remainder (a sentence, not a value) gives nothing. Why: recall serves a row the member's fact became
-    that names the value but not every topic word ("User drinks Earl Grey"); a topic forget that cannot find it says "forgotten"
-    while the row is still served (2026-12-06). Pure."""
+    """The VALUES the member's own words give the topic: in each text, the clause holding the whole topic, minus the topic words,
+    is the value ("my favourite tea is Earl Grey" -> [earl, grey]). A list of word-group lists, each 1..``MAX_VALUE_WORDS`` words
+    of three letters or more; a longer remainder (a sentence, not a value) gives nothing. Why: recall serves a row the fact became
+    that names the value but not every topic word ("User drinks Earl Grey"). Pure."""
     out: list = []
     for text in texts or ():
         for clause in _CLAUSE_SPLIT.split(str(text or "")):
@@ -226,18 +173,23 @@ def value_groups(groups: list, texts) -> list:
     return out
 
 
-def matches(groups: list, values: list, text: str) -> bool:
-    """The topic's row: it holds every topic word, or every word of one of the member's own values for it. Pure."""
-    return row_matches(groups, text) or any(row_matches(v, text) for v in values or ())
+def _same_utterance(a: Any, b: Any) -> bool:
+    """Do rows ``a`` and ``b`` come from ONE saved turn (the same ``user_turn_id``, or one ``source_excerpt`` inside the other)? Pure."""
+    ma, mb = getattr(a, "metadata", {}) or {}, getattr(b, "metadata", {}) or {}
+    ta, tb = str(ma.get("user_turn_id") or ""), str(mb.get("user_turn_id") or "")
+    if ta and tb:
+        return ta == tb
+    ea, eb = str(ma.get("source_excerpt") or "").strip().lower(), str(mb.get("source_excerpt") or "").strip().lower()
+    return bool(ea and eb and (ea in eb or eb in ea))
 
 
 def row_is_topic(groups: list, values: list, text: str, md: Any = None) -> bool:
-    """A stored row is the topic's when its text, its retired quote, or the member's own words it was made from (``source_excerpt``,
-    the turn the extractor quoted) hold the topic. The excerpt is the member's verbatim turn: a paraphrase ("User likes a black
+    """A stored row is the topic's when its text holds the whole topic or one of the member's own ``values`` for it, or its retired
+    quote or the member's own words it was made from (``source_excerpt``) hold the topic: a paraphrase ("User likes a black
     tea with bergamot") of "my favourite tea is Earl Grey" carries no topic word in its text but the turn it came from does. Pure."""
     md = md or {}
-    return (matches(groups, values, text or "") or row_matches(groups, str(md.get("retire_quote") or ""))
-            or row_matches(groups, str(md.get("source_excerpt") or "")))
+    return (row_matches(groups, text or "") or any(row_matches(v, text or "") for v in values or ())
+            or row_matches(groups, str(md.get("retire_quote") or "")) or row_matches(groups, str(md.get("source_excerpt") or "")))
 
 
 @dataclass
@@ -252,14 +204,6 @@ class Result:
     words_erased: int = 0
     notes: list = field(default_factory=list)
     finished_earlier: int = 0      # rows an earlier, unconfirmed forget had already hidden, erased by this one (turn_forget.unerased)
-    held: int = field(default=0, repr=False)                  # rows recall would serve this member that another member shared: not theirs to erase, withheld
-    left: int = field(default=0, repr=False)                  # rows recall would STILL serve after the forget (read back): never "forgotten" while > 0
-    residue: bool = field(default=False, repr=False)          # rows gone; only the on-disk scrub did not verify clean (parked for the shadow's replay)
-    unverified: bool = field(default=False, repr=False)       # the read-back of what recall serves could not be made: never "forgotten"
-    # (the four fields above are left out of the repr: the recorded entry results of test_memory_same_as_main stay byte-identical)
-    # what the recall shield withholds while the forget is not complete (memory_tombstones.shield); never compared
-    shield_ids: list = field(default_factory=list, compare=False, repr=False)
-    shield_groups: list = field(default_factory=list, compare=False, repr=False)
 
 
 def _preview(text: str) -> str:
@@ -267,10 +211,10 @@ def _preview(text: str) -> str:
     return p if len(p) <= 80 else p[:77].rstrip() + "…"
 
 
-async def _owned_rows(svc: Any, user_id: str, groups: list, values: tuple = ()) -> list:
-    """Every row of the owner's (approved / pending / disputed / superseded) that is the topic's (``row_is_topic``: the whole topic in
-    its text, retired quote or source excerpt, or one of the member's own ``values`` for it). RAISES on a store failure: a forget
-    must never be confirmed from a read that did not happen."""
+async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = ()) -> list:
+    """Every row of the owner's (approved / pending / disputed / superseded) holding the whole topic, or (``also``, a predicate on
+    a row's metadata) one named by identity: the memory mirror of a note the forget erases (``_mirrors``). RAISES on a store
+    failure: a forget must never be confirmed from a read that did not happen."""
     out, seen = [], set()
     for status in ("approved", "pending", "disputed", "superseded"):
         offset = 0
@@ -282,7 +226,7 @@ async def _owned_rows(svc: Any, user_id: str, groups: list, values: tuple = ()) 
                 md = getattr(r, "metadata", {}) or {}
                 if getattr(r, "id", "") in seen or (md.get("user_id") or md.get("wing")) != user_id:
                     continue
-                if row_is_topic(groups, values, getattr(r, "text", "") or "", md):
+                if row_is_topic(groups, values, getattr(r, "text", "") or "", md) or (also is not None and also(md)):
                     seen.add(r.id)
                     out.append(r)
             if len(page) < 1000:
@@ -380,15 +324,13 @@ async def _withdraw_offers(user_id: str, groups: list, forgotten_texts: list, *,
     return gone
 
 
-async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None) -> Result:
+async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, also: Any = None) -> Result:
     """Forget the topic. Never raises: a failure is a ``Result`` that says what was and was not done. ``acting``: the snapshot of
     the request when its entry point took one (``execute_intent``); a direct call gets one built HERE, before anything is awaited."""
     if acting is None:
         acting = memory_actor.member(user_id)
     try:
-        res = await _forget(svc, user_id, topic, acting=acting)
-        _apply_shield(user_id, res)
-        return res
+        return await _forget(svc, user_id, topic, acting=acting, also=also)
     finally:   # any forget drops the member's pending corrections - AFTER their transcript turns went off the record
         try:   # never raises: a failing clear must not replace the forget's own result or exception
             import correction_marker
@@ -398,65 +340,11 @@ async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory
             logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
 
 
-def _apply_shield(user_id: str, res: Result) -> None:
-    """Make the reply's "I won't bring it up meanwhile" TRUE: a forget that did not complete (not confirmed, a row left, the
-    read-back undone) withholds what it found, and the topic itself, from the member's recall (``memory_tombstones.shield``) until a
-    forget of the topic completes - which lifts it. Rows another member shared (``held``) are shielded where they are found. Never
-    raises."""
-    try:
-        import memory_tombstones
-
-        if res.store_down or res.failed or res.left or res.unverified:
-            memory_tombstones.shield(user_id, ids=res.shield_ids, groups=res.shield_groups)
-        elif not res.too_many and res.shield_groups:
-            memory_tombstones.unshield(user_id, res.shield_groups)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("forget_topic: recall shield not applied (%s)", type(exc).__name__)
-
-
-def _same_utterance(a: Any, b: Any) -> bool:
-    """Do rows ``a`` and ``b`` come from ONE saved turn (the same ``user_turn_id``, or one ``source_excerpt`` inside the other)? Pure."""
-    ma, mb = getattr(a, "metadata", {}) or {}, getattr(b, "metadata", {}) or {}
-    ta, tb = str(ma.get("user_turn_id") or ""), str(mb.get("user_turn_id") or "")
-    if ta and tb:
-        return ta == tb
-    ea, eb = str(ma.get("source_excerpt") or "").strip().lower(), str(mb.get("source_excerpt") or "").strip().lower()
-    return bool(ea and eb and (ea in eb or eb in ea))
-
-
-async def _held_rows(svc: Any, user_id: str, groups: list, values: list) -> list:
-    """The FAMILY-VISIBLE rows recall serves this member that ANOTHER member stated and that are the topic's: not theirs to erase
-    (``MemoryService.erase_rows`` touches owned rows only), so they are withheld from this member instead and the reply says so.
-    RAISES on a store failure; [] for a store without the served-rows read."""
-    served = getattr(svc, "served_rows", None)
-    if served is None:
-        return []
-    out = []
-    for r in await served(user_id, shield=False):
-        md = getattr(r, "metadata", {}) or {}
-        if (md.get("user_id") or md.get("wing")) == user_id:
-            continue
-        if row_is_topic(groups, values, getattr(r, "text", "") or "", md):
-            out.append(r)
-    return out
-
-
-async def _still_served(svc: Any, user_id: str, groups: list, values: list, skip: set) -> Optional[list]:
-    """READ BACK after the forget: the rows recall would still serve this member that are the topic's (``skip``: rows already held).
-    None when the store has no served-rows read (a test double). RAISES when the read fails: the forget is then not confirmed."""
-    served = getattr(svc, "served_rows", None)
-    if served is None:
-        return None
-    return [r for r in await served(user_id, shield=False)
-            if r.id not in skip and row_is_topic(groups, values, getattr(r, "text", "") or "", getattr(r, "metadata", {}) or {})]
-
-
-async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting") -> Result:
+async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting", also: Any = None) -> Result:
     res = Result()
     groups = topic_groups(topic)
     if not groups:
         return res
-    res.shield_groups = [groups]
     try:     # an EARLIER forget's registry erase that failed (its durable marker): finish it before this one
         import memory_forget_cascade
 
@@ -466,46 +354,37 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     import turn_forget
 
     try:
-        rows = await _owned_rows(svc, user_id, groups)
-        # The member's own VALUES for the topic ("Earl Grey" for "my favourite tea"), from their own words: the recent turns, the rows
-        # holding the whole topic and the persisted exact-words index. A row recall serves that names the value but not every topic word
-        # is the topic's too (2026-12-06: recall kept serving the tea after a "forgotten" topic forget that found none of it).
+        # main's call exactly when there is no note copy to add (recorded callers and stand-ins take three arguments)
+        rows = await (_owned_rows(svc, user_id, groups, also) if also is not None else _owned_rows(svc, user_id, groups))
+        # The member's own VALUES for the topic ("Earl Grey" for "my favourite tea"), from their own words (the recent turns and the
+        # rows found): a row recall serves that names the value but not every topic word is the topic's too.
         evidence = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
         evidence += [getattr(r, "text", "") or "" for r in rows]
-        try:
-            evidence += list((await _index_hits(user_id, groups)).values())
-        except Exception:  # noqa: BLE001 - the words step reads the index again and fails closed there
-            pass
         values = value_groups(groups, evidence)
         if values:
-            rows = await _owned_rows(svc, user_id, groups, tuple(values))
-        held = await _held_rows(svc, user_id, groups, values)
+            rows = await _owned_rows(svc, user_id, groups, also, tuple(values))
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable (%s)", type(exc).__name__)
         res.store_down = True
         return res
-    res.shield_groups = [groups, *values]
-    res.shield_ids = [r.id for r in rows]
     res.found = len(rows)
-    if len(rows) > MAX_ROWS:
+    if _too_many(rows):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
-    # Each found row's HISTORY (``memory_space.chain_of``, #2766's walk) and its same-utterance TWINS (``provenance_answers.twins_of``):
-    # the digest's paraphrase one utterance left beside the member's own words, and the earlier value a correction superseded, are the
-    # same fact even when their wording holds no topic word. A walk that cannot complete is "could not look": not confirmed.
-    hidden_history: list = []          # rows of that history already archived / rejected: not hidden again, erased with the rest
+    # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
+    # same-utterance TWINS (``provenance_answers.twins_of``): the earlier value a correction superseded, and the paraphrase one
+    # utterance left, are the same fact even when their wording holds no topic word. A twin is kept only when it comes from the SAME
+    # saved turn: the clock-window twin rule would also take "Asha is 5" with "Asha dislikes mushrooms", another fact. A walk that
+    # cannot complete changes nothing and is not confirmed.
+    hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
     if rows and hasattr(svc, "list_all_rows_strict"):
         try:
             import memory_space
-
             import provenance_answers
 
             have = {r.id for r in rows}
             for r in list(rows):
                 chain = await memory_space.chain_of(user_id, r, svc=svc)
-                # a twin from the SAME utterance only (its saved turn id, or one excerpt inside the other): the clock-window twin
-                # rule ("captured within five minutes, words inside the other's") would take "Asha is 5" with "Asha dislikes
-                # mushrooms" - another fact, which a topic forget must never sweep (test_qa7_memory)
                 twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True) if _same_utterance(r, t)]
                 for h in [*twins, *chain]:
                     if h.id in have:
@@ -517,13 +396,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             logger.info("forget_topic: history not complete (%s) - nothing changed", type(exc).__name__)
             res.store_down = True
             return res
-        res.shield_ids = [r.id for r in rows] + [h.id for h in hidden_history]
         res.found = len(rows)
-    if held:
-        res.held = len(held)
-        import memory_tombstones
-
-        memory_tombstones.shield(user_id, ids=[r.id for r in held], held=True)
 
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the
     # pending offers, the value registry, the words, the rows): fail closed whenever shadow state exists (a no-op with none),
@@ -664,7 +537,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             archived.append(r)
     carried = turn_forget.unerased(user_id)      # rows an earlier, unconfirmed forget of this member already hid
     erase_ids = list(dict.fromkeys([r.id for r in archived] + [h.id for h in hidden_history] + carried))
-    failed_before_erase = plan.has_failed
     if erase_ids and hasattr(svc, "erase_rows"):
         try:
             from memory_service import physical_erase_enabled
@@ -672,33 +544,17 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             if physical_erase_enabled():
                 erased = await svc.erase_rows(user_id, erase_ids, actor=user_id, reason="forgotten by request (topic)", acting=acting)
                 plan.note_erase(result=erased)
-                # the rows are DELETED; only the on-disk scrub did not verify clean (MEMORY_PHYSICAL_ERASE incomplete). The plan stays
-                # parked for the shadow's replay (note_erase), but this is not "couldn't reach my notes" (2026-12-06: the erase ran,
-                # ``reason=erased``, and the reply still said the notes were unreachable)
-                res.residue = isinstance(erased, dict) and (erased.get("physical") or {}).get("ok") is False
                 await turn_forget.clear_unerased(user_id)
                 res.finished_earlier = len(carried)
         except Exception as exc:  # noqa: BLE001 - archived rows are hidden from every read either way
             plan.failed()
-            res.residue = False
             logger.warning("forget_topic: physical erase failed (%s) - rows stay archived", type(exc).__name__)
             if await turn_forget.keep_unerased(user_id, erase_ids, exc):
                 # ... but NOT when the Zoe OS shadow could not confirm (os_shadow.py): the forget is not confirmed, and the member's
                 # repeat finishes these same rows
                 res.store_down = True
                 return res
-    # READ BACK what recall would still serve this member about the topic: "forgotten" only when nothing is (a row the lookups above
-    # could not see, a row an eraser kept). A read-back that cannot be made is never "forgotten" either.
-    try:
-        left = await _still_served(svc, user_id, groups, values, {r.id for r in held})
-    except Exception as exc:  # noqa: BLE001
-        plan.failed()          # not confirmed: the plan stays parked (its replay is idempotent)
-        logger.warning("forget_topic: read-back failed (%s) - not confirmed", type(exc).__name__)
-        res.unverified, left = True, []
-    if left:
-        res.left = len(left)
-        res.shield_ids += [r.id for r in left]
-    if plan.has_failed and not res.failed and not (res.residue and not failed_before_erase):
+    if plan.has_failed and not res.failed:
         res.store_down = True
         return res
     if not res.failed:
@@ -706,10 +562,27 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     res.forgotten = len(archived)
     if archived:
         res.preview = _preview(archived[0].text)
-    logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d held=%d left=%d residue=%d unverified=%d",
-                user_id, res.found, res.forgotten, res.failed, res.turns_retracted, res.words_erased, res.held, res.left,
-                int(res.residue), int(res.unverified))
+    logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d",
+                user_id, res.found, res.forgotten, res.failed, res.turns_retracted, res.words_erased)
     return res
+
+
+def _too_many(rows: list) -> bool:
+    """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched."""
+    return len(rows) > MAX_ROWS
+
+
+async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Optional[Result]:
+    """Would ``forget`` refuse before changing anything (the store unreadable, too many rows)? Its own lookup (``_owned_rows``) and
+    rule (``_too_many``), changing nothing: run BEFORE a note is deleted, so a refused forget has touched no note. The Result the
+    refusal would give, else None. Costs one more read of the member's memory rows (the forget reads them again)."""
+    try:
+        rows = await (_owned_rows(svc, user_id, topic_groups(topic), also) if also is not None
+                      else _owned_rows(svc, user_id, topic_groups(topic)))
+    except Exception as exc:  # noqa: BLE001
+        logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
+        return Result(store_down=True)
+    return Result(found=len(rows), too_many=True) if _too_many(rows) else None
 
 
 def reply(res: Result, topic: str) -> str:
@@ -720,22 +593,10 @@ def reply(res: Result, topic: str) -> str:
     if res.too_many:
         return (f"That touches {res.found} things I've saved, so I haven't forgotten any of it. "
                 "Tell me which part (a few more words) and I'll forget just that.")
-    held = (" Something someone else in the household shared about that is theirs, so I can't delete it, "
-            "but I'll leave it out of what I bring up with you.") if res.held else ""
-    if res.left or res.unverified:
-        # the read-back: recall would still serve something about the topic (or could not be checked) - never "forgotten"
-        why = "something about that is still saved" if res.left else "I couldn't double-check my notes just now"
-        lead = (f"I removed {res.forgotten} thing{'s' if res.forgotten != 1 else ''}, but {why}" if res.forgotten
-                else why[:1].upper() + why[1:])
-        return (f"{lead}, so I can't say it's all forgotten yet. "
-                "I won't bring it up meanwhile - say it again in a minute and I'll finish." + held)
-    tidy = " A few leftover traces are still being cleared from storage." if res.residue else ""
     if not res.found:
         if res.turns_retracted or res.words_erased or res.finished_earlier:
             # it was said but not filed yet (the capture runs minutes behind): it is forgotten, never "nothing saved" (QA round 8)
-            return "Done — I've forgotten what you told me about that, so it won't be kept. Nothing else was changed." + tidy + held
-        if res.held:
-            return held.strip()
+            return "Done — I've forgotten what you told me about that, so it won't be kept. Nothing else was changed."
         return "I couldn't find anything saved about that, so nothing was changed."
     if res.failed and not res.forgotten:
         return ("I found it but couldn't remove it just now, so it's still saved. "
@@ -745,12 +606,14 @@ def reply(res: Result, topic: str) -> str:
                 "so that part is still saved. Say it again in a minute and I'll finish.")
     more = res.forgotten - 1
     tail = f" (and {more} more)" if more > 0 else ""
-    return f"Done — I forgot: \"{res.preview}\"{tail}." + tidy + held
+    return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
-async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None) -> str:
+async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False, many: bool = False) -> str:
     """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed. ``acting``: the
-    snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits."""
+    snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits.
+    ``note``: the utterance NAMED a note (``names_note``): the member's own matching notes are deleted too (``_forget_notes``). ``many``: it said so in the plural ("all my notes about X"); otherwise
+    several matching notes are asked about, not erased."""
     if acting is None:
         acting = memory_actor.member(user_id)
     try:
@@ -762,5 +625,226 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: service unavailable (%s)", type(exc).__name__)
         return "I couldn't reach the memory store right now, so nothing was changed."
-    return reply(await forget(svc, user_id, topic, acting=acting), topic)
+    if note:
+        return await _forget_notes(svc, user_id, topic, acting=acting, many=many)
+    try:      # the ONE read of the member's notes, before the forget: their earlier-deleted rows' memory mirrors go with it
+        live, residue, _ = _split(await _topic_notes(user_id, topic_groups(topic), shared=False), user_id)
+    except Exception as exc:  # noqa: BLE001 - the forget still runs; the reply says the notes could not be checked
+        logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
+        live = residue = None
+    res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
+    return reply(res, topic) + await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
 
+
+# -- the member's NOTES (2026-12-06) ---------------------------------------------------------------------------------------------------
+# The live test: "forget the note about the shed router wifi password" erased the MEMORY row about making the note and replied
+# "Done - I forgot", while the note (a row of ``notes``, the member's own product data) was untouched and note_search read it back,
+# secret included, thirty seconds later. A forget that NAMES a note now deletes the member's own matching notes through the note
+# delete the brain's tool uses (``mcp_server`` ``note_delete`` -> ``note_service.tool_delete_note_record``: the same lookup, kernel
+# door and UI notice as any delete); a general topic forget never deletes a note (a person wrote it on purpose) but says which
+# still mention the topic. Another member's note, shared or not, is never deleted: the reply says one still mentions it.
+_NAMED_NOTE_RE = re.compile(
+    r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|delete|remove|erase|scrap)\s+(?:all\s+)?(?:the|that|this|those|these|my)\s+"
+    r"(?:(?:little|small|whole|other)\s+)?notes?\b", re.IGNORECASE)
+
+
+# Plural means the plural NOUN: "all my note about X" / "those note about X" are read as singular (erase one, or ask which), never as
+# "every match" - a determiner alone ("all", "those") never widens an erase (Codex review 2026-12-07).
+_PLURAL_NOTE_RE = re.compile(r"\bnotes\b", re.IGNORECASE)
+
+
+def names_notes_plural(text: str) -> bool:
+    """Is the named-note request EXPLICITLY plural ("forget all my notes about X", "delete my notes about X", "those notes")? A
+    singular one ("the note about X") must resolve to exactly one note (``_forget_notes``). Pure; never raises."""
+    try:
+        t = (text or "").replace("’", "'").replace("‘", "'").strip()
+        m = _NAMED_NOTE_RE.match(t)
+        return bool(m) and bool(_PLURAL_NOTE_RE.search(t[:m.end()]))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: the notes table's column default (alembic 0001, ``category TEXT DEFAULT 'general'``; ``note_service`` writes it too): what EVERY
+#: note without a chosen category holds, so it is never evidence that a note is about a topic
+DEFAULT_CATEGORY = "general"
+
+
+def _match_text(r: dict) -> str:
+    """The words of a note a topic is matched against: every typed column, the default category never (it is not a word anyone chose)."""
+    return " ".join(str(r.get(c) or "") for c in _NOTE_WORD_COLUMNS
+                    if not (c == "category" and str(r.get(c) or "").strip().lower() == DEFAULT_CATEGORY))
+
+
+def names_note(text: str) -> bool:
+    """Does a topic-forget utterance NAME a note ("forget the note about X", "delete my notes about X")? "Don't remember the note
+    about X" does not (it asks Zoe not to keep something, not to delete what the member wrote). Pure; never raises."""
+    try:
+        t = (text or "").replace("’", "'").replace("‘", "'").strip()
+        return parse(t) is not None and bool(_NAMED_NOTE_RE.match(t))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_NOTE_WORD_COLUMNS = ("title", "content", "category", "tags")     # every column of a note a member types words into
+
+
+async def _topic_notes(user_id: str, groups: list, *, shared: bool) -> list:
+    """The notes holding the whole topic (title + body + category + tags, ``row_matches``): the member's own, live AND already
+    deleted (an ordinary delete is a soft delete: the row keeps its words; ``deleted`` says which), and with ``shared`` every
+    live household note too (never another member's deleted one). ONE query on the member's notes (``idx_notes_user``), narrowed
+    by the topic's narrowest word group; the exact match is ``row_matches``. RAISES when the notes cannot be read."""
+    if not groups:
+        return []
+    from db_compat import get_compat_db
+
+    words = sorted(min(groups, key=len))
+    one = " OR ".join(f"LOWER(COALESCE({c}, '')) LIKE ?" for c in _NOTE_WORD_COLUMNS)
+    like = " OR ".join([one] * len(words))
+    whose = "(user_id = ? OR (visibility = 'family' AND deleted = 0))" if shared else "user_id = ?"
+    async with get_compat_db() as db:
+        cur = await db.execute(f"SELECT id, user_id, title, content, category, tags, deleted FROM notes WHERE {whose} AND ({like})",
+                               (user_id, *[f"%{w}%" for w in words for _ in _NOTE_WORD_COLUMNS]))
+        rows = [dict(r) for r in await cur.fetchall()]
+    return [r for r in rows if row_matches(groups, _match_text(r))]
+
+
+def _split(rows: list, user_id: str) -> tuple:
+    """(own live notes, own already-deleted rows = residue, others' live household notes)."""
+    own = [r for r in rows if r.get("user_id") == user_id]
+    return ([r for r in own if not r.get("deleted")], [r for r in own if r.get("deleted")],
+            [r for r in rows if r.get("user_id") != user_id])
+
+
+#: at most this many earlier-deleted notes are cleared by one forget (each: a lookup, a door ask, one compare-and-erase); the rest
+#: are SAID ("say it again"), so an ordinary topic forget never does unbounded work
+RESIDUE_CAP = 20
+
+
+def _mirrors(notes: list) -> Any:
+    """The memory rows MIRRORED from these notes, by identity: ``routers/notes._store_note_memory`` (the screen's create and edit)
+    ingests "User created note titled ..." with ``entity_type`` ``note`` and ``entity_id`` the note's id. The brain's tool and the
+    spoken note write no mirror. A predicate on a row's metadata, for ``_owned_rows`` (``also``)."""
+    ids = frozenset(str(n["id"]) for n in notes or ())
+    return lambda md: str(md.get("entity_type") or "") == "note" and str(md.get("entity_id") or "") in ids
+
+
+async def _clear_residue(user_id: str, residue: list, *, stamps_at: Optional[dict] = None) -> str:
+    """Blank the words of the member's own notes they ALREADY deleted (the row kept them): not a note to ask about, just residue.
+    At most ``RESIDUE_CAP`` per forget. "" when every one is cleared; else the sentence that says what is left (never a bare
+    "forgotten")."""
+    batch = residue[:RESIDUE_CAP]
+    failed = sum([await _delete_note(user_id, r, stamps_at=stamps_at) != "deleted" for r in batch])   # changed counts: left alone
+    if failed or len(residue) > len(batch):
+        logger.info("forget_topic: user=%s residue=%d tried=%d uncleared=%d", user_id, len(residue), len(batch), failed)
+    if len(residue) > len(batch):
+        return " More old notes you'd deleted still hold it - say it again and I'll clear the rest."
+    if failed:
+        return " An old note you'd deleted still holds it and I couldn't clear it just now - say it again in a minute."
+    return ""
+
+
+async def _delete_note(user_id: str, note: dict, *, stamps_at: Optional[dict] = None) -> str:
+    """Delete AND erase one of the member's own notes through the brain's ``note_delete`` tool (found as theirs, asked at the kernel
+    notes door as ``note.delete``, the UI told), but only the exact revision ``note`` is (as ``_topic_notes`` read it: the
+    tool's ``_expect``; ``note_service.tool_delete_note_record`` compares and erases in one statement). ``"deleted"``;
+    ``"changed"`` (edited or deleted since the match: left alone); ``"failed"`` (refused, any error). Never raises."""
+    try:
+        import json
+        import mcp_server
+
+        expect = {c: note.get(c) for c in (*_NOTE_WORD_COLUMNS, "deleted")}
+        out = json.loads(await mcp_server.handle_tool(
+            "note_delete", {"note_id": str(note["id"]), "_erase": mcp_server.FORGET_ERASE, "_expect": expect},
+            actor_context={"user_id": user_id, "source": "forget_topic"}, stamps_at=stamps_at))
+        status = out.get("status") if isinstance(out, dict) else None
+        return status if status in ("deleted", "changed") else "failed"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget_topic: note delete failed (%s)", type(exc).__name__)
+        return "failed"
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return one if n == 1 else many.format(n=n)
+
+
+def _short(title: Any) -> str:
+    t = " ".join(str(title or "").split())
+    return (t[:40].rstrip() + "...") if len(t) > 40 else (t or "an untitled note")
+
+
+async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]", many: bool = False) -> str:
+    """"Forget the note about X": FIRST the dry check (``_refusal``: would the memory forget refuse? then no note is touched), then
+    the member's own matching notes are erased, THEN the memory of the topic is forgotten together with the memory rows mirrored
+    from those notes (``_mirrors``, by identity). A note that could not be erased (refused, failed, changed since the match) stops
+    the forget: nothing is called forgotten while it is still there."""
+    groups = topic_groups(topic)
+    try:
+        found = await _topic_notes(user_id, groups, shared=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("forget_topic: notes unreadable (%s)", type(exc).__name__)
+        return "I couldn't reach your notes just now, so nothing was deleted or forgotten. Please ask me again in a moment."
+    own, residue, shared_rows = _split(found, user_id)
+    others = len(shared_rows)
+    kept = (" " + _count(others, "A shared note still mentions it - it isn't yours, so I left it.",
+                         "{n} shared notes still mention it - they aren't yours, so I left them.")) if others else ""
+    if len(own) > 1 and not many:           # "the note about X" is ONE note: which? Nothing is changed or forgotten meanwhile
+        about = "about " + re.sub(r"\bmy\b", "your", topic.strip(), flags=re.IGNORECASE)
+        names = "; ".join(f'"{_short(n.get("title"))}"' for n in own[:8]) + (f" and {len(own) - 8} more" if len(own) > 8 else "")
+        return (f"{len(own)} of your notes mention {about[6:]}: {names}. Which one do you mean? I haven't deleted or forgotten "
+                "anything yet - or say 'delete all my notes " + about + "' to remove them all.")
+    mirrors = _mirrors(own + residue)       # the memory rows mirrored from these notes go with the forget (by identity)
+    refused = await _refusal(svc, user_id, topic, mirrors)
+    if refused is not None:                 # the forget would refuse (store down, too many): NO note is touched
+        return reply(refused, topic) + kept
+    stamps_at = getattr(acting, "stamps", None)      # the request's snapshot, handed down (handle_tool takes one only when given none)
+    outcome = [await _delete_note(user_id, n, stamps_at=stamps_at) for n in own]
+    kept = await _clear_residue(user_id, residue, stamps_at=stamps_at) + kept
+    about = "about " + re.sub(r"\bmy\b", "your", topic.strip(), flags=re.IGNORECASE)     # "my bike" said back as "your bike"
+    deleted, changed = outcome.count("deleted"), outcome.count("changed")
+    failed = len(own) - deleted - changed
+    if changed or failed:      # a note left in place: the memory forget does not run, so "forgotten" is never said beside it
+        logger.info("forget_topic: user=%s notes=%d deleted=%d changed=%d failed=%d", user_id, len(own), deleted, changed, failed)
+        parts = [_count(deleted, f"I deleted one of your notes {about}", f"I deleted {{n}} of your notes {about}")] if deleted else []
+        if changed:
+            parts.append(_count(changed, f"your note {about} changed while I was looking, so I left it as it is now",
+                                f"{{n}} of your notes {about} changed while I was looking, so I left them as they are now"))
+        if failed:
+            parts.append(_count(failed, f"I couldn't delete your note {about} just now, so it's still in Notes",
+                                f"I couldn't delete {{n}} of your notes {about} just now, so they're still in Notes"))
+        text = "; ".join(parts)
+        return (text[0].upper() + text[1:] + ". Nothing else was changed - say it again if you still want it gone." + kept)
+    res = await forget(svc, user_id, topic, acting=acting, also=mirrors)
+    head = _count(deleted, f"I deleted your note {about}", f"I deleted your {{n}} notes {about}") if deleted else ""
+    if res.store_down and head:
+        return (head + ", but I couldn't reach my memory just now, so I can't say the rest is forgotten. "
+                "I won't bring it up meanwhile - please tell me again in a moment." + kept)
+    if res.store_down or res.too_many or res.failed:
+        return (head + ". " if head else "") + reply(res, topic) + kept
+    remembered = res.forgotten or res.turns_retracted or res.words_erased or res.finished_earlier
+    logger.info("forget_topic: user=%s notes_deleted=%d shared_left=%d", user_id, deleted, others)
+    if not deleted:
+        tail = " I've forgotten what I'd remembered about it." if remembered else " Nothing was changed."
+        return f"I couldn't find a note of yours {about}." + tail + kept
+    return "Done — " + head + (" and forgot what I'd remembered about it." if remembered else ".") + kept
+
+
+async def _notes_still_saying(user_id: str, res: Result, topic: str, live: Optional[list], residue: Optional[list], *,
+                              stamps_at: Optional[dict] = None) -> str:
+    """A general topic forget ("forget about X", no note named) never deletes a live note, but the reply never stands alone as
+    "forgotten" while the member's own notes still say it: the tail names how many, and how to delete them. ``live`` / ``residue``:
+    the ONE read ``execute`` made before the forget (None: it failed, and the tail says the notes could not be checked). Notes the
+    member ALREADY deleted (their rows keep the words) are erased here, at most ``RESIDUE_CAP`` (``_clear_residue``), never counted
+    as theirs to ask about. Nothing is written when the forget did not run (store down, too many). Never raises."""
+    if res.store_down or res.too_many:
+        return ""
+    if live is None:
+        return " I couldn't check your notes just now, so one may still mention it."
+    uncleared = await _clear_residue(user_id, residue, stamps_at=stamps_at) if residue else ""     # a note they deleted before: its words go now
+    n = len(live)
+    if not n:
+        return uncleared
+    about = topic.strip()
+    return " " + _count(n, "One of your notes still mentions it - I don't delete notes unless you ask, so say "
+                           f"'delete my note about {about}' or remove it in Notes.",
+                        "{n} of your notes still mention it - I don't delete notes unless you ask, so say "
+                        f"'delete my notes about {about}' or remove them in Notes.") + uncleared

@@ -131,12 +131,15 @@ TABLES: tuple[Store, ...] = (
        entity="memory_forget_cascade._run"),
     _t("person_relationships", DERIVED, GAP, "Entity forget closes the edges (valid_to); delete_user does not.",
        entity="memory_forget_cascade._run"),
-    _t("event_attendees", WORDS, GAP, "Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and "
-       "in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items).",
+    _t("event_attendees", WORDS, REACHED, "delete_user removes the attendees of each event of the member it deletes (calendar_forget.forget_user; owner "
+       "rule 2026-12-13: an event shared with the household is kept, attendees included); the entity forget anonymises an attendee row naming the entity.",
        member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
-    _t("events", WORDS, GAP, "delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); "
-       "their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. "
-       "The entity forget scrubs only legacy metadata.attendees.", member="calendar_forget.forget_user", entity="memory_forget_cascade._run"),
+    _t("events", WORDS, REACHED, "delete_user removes the member's events that are theirs alone, with their attendees and alarms (calendar_forget.forget_user, "
+       "owner rule 2026-12-13: a calendar-less local event shared with the household is kept). The entity forget (cascade step calendar_events) redacts the name "
+       "in place from every text column of the member's own events (title, location, description, url, conference_url, metadata string "
+       "values), soft-deleted and synced copies included; the appointment stays. Not words: provider ids (external_uid / external_id / "
+       "etag) are kept as-is. Known limit: a provider re-sync of a changed synced event can bring the provider's own text back.",
+       member="calendar_forget.forget_user", entity="calendar_forget.redact_entity"),
     _t("memory_forgotten", METADATA, OUT_OF_SCOPE,
        "The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a "
        "time). It must survive a forget to keep the forget enforced."),
@@ -150,7 +153,10 @@ TABLES: tuple[Store, ...] = (
     _t("background_tasks", WORDS, GAP, "Holds the task text and its result; neither path reaches it."),
     _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
     # --- member-owned product data: the member's own lists, notes, calendar, journal, money ---
-    _t("notes", WORDS, GAP, _OWN + " Holds free text."),
+    _t("notes", WORDS, GAP, _OWN + " Holds free text. A topic forget that NAMES a note (\"forget the note about X\") deletes and "
+       "erases (title, body, tags blanked, category reset; only the exact revision matched; its memory mirror forgotten by entity_id) the member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is "
+       "left; both forgets also blank the member's own notes deleted EARLIER (the soft delete kept their words); a general topic forget deletes no live note but says how many still mention it (forget_topic._notes_still_saying). Another "
+       "member's note is never touched.", entity="forget_topic.execute"),
     _t("journal_entries", WORDS, GAP, _OWN + " Holds free text."),
     _t("lists", WORDS, GAP, _OWN + " List items name people and places."),
     _t("list_items", WORDS, GAP, _OWN + " The items themselves; the household shopping list etc."),
@@ -169,7 +175,7 @@ TABLES: tuple[Store, ...] = (
     _t("member_identities", METADATA, REACHED, member="member_identities.forget_user"),     # the member's own emails / phone numbers
     _t("event_alarms", METADATA, OUT_OF_SCOPE, _NOWORDS),
     _t("ambient_memory", WORDS, GAP, "Ambient captured memory text; neither path reaches it."),
-    _t("notifications", WORDS, REACHED, member="notifications_store.forget_user"),   # every row of the member, any writer; no entity eraser
+    _t("notifications", WORDS, REACHED, member="notifications_store.forget_user", entity="notifications_store.erase_entity"),   # every row of the member, any writer; the entity forget drops rows naming the entity
     _t("music_listening_events", METADATA, OUT_OF_SCOPE, "Listening history: titles/artists, no household words; the music journal has its own controls."),
     # --- proactive / voice delivery plumbing ---
     _t("proactive_deliveries", DERIVED, REACHED, member=_DERIVED_M),   # delivery ledger rows keyed by candidate (cue words)
@@ -292,9 +298,19 @@ OTHER: tuple[Store, ...] = (
           "a monotonic time}, NO words (\"cancel that\" reads the title from the row when it cancels). 2 minutes, pruned on every "
           "access, lost on restart; delete_user and the entity forget drop the member's whole map.",
           member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_JUST_SET_REMINDER",)),
+    Store("calendar_read_memo", "memory", METADATA, REACHED, "fast_tiers._CALENDAR_READS: in process only, member id -> {chat session id -> "
+          "the date range and label of the calendar read just answered + the member's erase generation + a monotonic time}, NO words and "
+          "no event titles (typed chat's \"No, Friday\" re-reads the calendar for the day named). 90 seconds, every expired entry swept on "
+          "every write and read, used for one turn, lost on restart; delete_user and the entity forget drop the member's whole map, and an "
+          "erase during an in-flight read stops the memo being installed.",
+          member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_CALENDAR_READS",)),
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
+    Store("presence_fusion_memory", "memory", METADATA, REACHED, "presence_fusion.py's in-process store (ZOE_PRESENCE_FUSION, default off): per member, "
+          "the newest observation of each presence signal (kind, time, room), the room and the decided events (left/arrived/woke/room change). "
+          "No words, no biometrics, nothing on disk; delete_user erases the member, and a member who turns tracking off is erased the same way.",
+          member="presence_fusion.forget_user", markers=("presence_fusion",)),
     Store("account_secrets", "vault", CONFIG, REACHED, "Connected-account credentials (account_secrets.py seam). No backend is configured yet, so "
           "nothing is stored; whatever backend the owner picks erases the member's secrets through connected_accounts.forget_user.",
           member="connected_accounts.forget_user", markers=("account_secrets",)),
@@ -344,64 +360,6 @@ OTHER: tuple[Store, ...] = (
 STORES: tuple[Store, ...] = TABLES + OTHER
 BY_KEY = {s.key: s for s in STORES}
 GAPS = tuple(s.key for s in STORES if s.status == GAP)
-
-
-# -- what RECALL serves a chat turn, and whether a TOPIC forget reaches it (2026-12-06) ------------------------------------------------
-# The live test that found this: "forget what I told you about my favourite tea" logged found=0, replied "Done - I've forgotten", and
-# the tea was recalled in the next session. The store inventory above says which STORE each forget path erases; this one says which
-# SOURCE the recall packet (``routers/memories.memory_for_prompt``, what the Flue seam and the recall_memory tool inject) reads, and what
-# the topic forget (``forget_topic``) does about it. ``tests/test_forget_reach_inventory.py`` fails when the packet builder awaits a
-# reader no entry names (a new recall source without a forget decision), or an entry names a function that does not exist.
-@dataclass(frozen=True)
-class RecallSource:
-    key: str
-    reader: str            # the callable memory_for_prompt AWAITS, exactly as written there
-    status: str            # REACHED (the topic forget erases or withholds it) | GAP (a known hole) | OUT_OF_SCOPE (not a source)
-    topic: str = ""        # "module.function" the topic forget runs for it ("" for a gap / not a source)
-    why: str = ""
-
-
-RECALL_SOURCES: tuple[RecallSource, ...] = (
-    RecallSource("palace_ranked", "svc.load_for_prompt", REACHED, "forget_topic._owned_rows",
-                 "own rows (approved/pending/disputed/superseded) holding the topic in text, retired quote or source excerpt, or a value "
-                 "the member's own words give it; archived then erased. A family row ANOTHER member shared: forget_topic._held_rows "
-                 "withholds it from this member (memory_tombstones.shield, held). Read back after: forget_topic._still_served."),
-    RecallSource("palace_search", "svc.search", REACHED, "forget_topic._owned_rows",
-                 "the same rows through the semantic search (MemoryService._semantic_search applies the recall shield)."),
-    RecallSource("palace_second_hop", "_second_hop", REACHED, "forget_topic._owned_rows", "multi_hop_recall: more svc.search calls."),
-    RecallSource("palace_recent", "svc.load_recent_for_prompt", REACHED, "forget_topic._owned_rows",
-                 "continuity mode's recency read: the same visible rows (MemoryService._filter_visible applies the shield)."),
-    RecallSource("durable_hop", "personalisation_hop.build", REACHED, "forget_topic._owned_rows",
-                 "load_durable_for_hop: the member's own approved rows (shielded in _filter_visible)."),
-    RecallSource("recall_gate_pool", "recall_gate.packet_surface", REACHED, "forget_topic._owned_rows",
-                 "enforce pulls load_durable_for_hop rows (shielded); shadow returns the packet untouched."),
-    RecallSource("exact_words", "exact_words.lookup", REACHED, "forget_topic._erase_words",
-                 "the indexed verbatim turns holding the topic are deleted and their transcript turns flagged off the record."),
-    RecallSource("contact_offers", "_fold_pending_contact_offers", REACHED, "forget_topic._withdraw_offers",
-                 "pending 'add X as a contact?' offers about the topic or a name a forgotten turn said."),
-    RecallSource("pending_corrections", "_fold_pending_corrections", REACHED, "forget_topic.forget",
-                 "correction_marker.forget_user in forget's finally: every pending correction of the member goes."),
-    RecallSource("night_notes", "night_mind.prompt_block", GAP, "",
-                 "ZOE_NIGHT_MIND=enforce only (default off): dated quotes of the member's words. The topic forget flags the transcript "
-                 "turns off the record (no new note) but does not erase notes already made; the entity forget and 'forget that' do."),
-    RecallSource("relational_block", "compose_packet", GAP, "",
-                 "ZOE_MEMORY_COMPOSE_ENABLED only (default off): people / relationships / dates / portrait lines. The entity cascade "
-                 "reaches them by name; a topic is not a name, so a topic forget does not."),
-    RecallSource("restraint_filter", "restraint.apply_to_packet", OUT_OF_SCOPE, "", "a filter over rows already read, not a source."),
-    RecallSource("restraint_extra", "restraint.filter_extra", OUT_OF_SCOPE, "", "a filter over the night-note lines, not a source."),
-)
-
-
-def recall_readers(source: str) -> frozenset[str]:
-    """Every callable ``memory_for_prompt`` (the recall packet builder, in ``source`` = routers/memories.py) AWAITS, as written."""
-    tree = ast.parse(source)
-    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "memory_for_prompt")
-    out: set[str] = set()
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Await):
-            calls = [node.value.body, node.value.orelse] if isinstance(node.value, ast.IfExp) else [node.value]
-            out.update(ast.unparse(c.func) for c in calls if isinstance(c, ast.Call))
-    return frozenset(out)
 
 
 # -- discovery ------------------------------------------------------------------------------------------------------------------------

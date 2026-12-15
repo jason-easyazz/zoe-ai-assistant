@@ -85,6 +85,29 @@ def prebuild_route_tables(app) -> int:
     return built
 
 
+def write_claim_guard_wanted() -> bool:
+    """Is the write-claim guard on? ONE flag read, no import of the guard: start-up creates no warm-up task or thread when it
+    is off (``ZOE_WRITE_CLAIM_GUARD`` = off / 0 / false / no / disabled). Never raises."""
+    try:
+        import typed_env
+
+        return typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() not in ("0", "false", "off", "no", "disabled")
+    except Exception:  # noqa: BLE001 - unreadable = the guard's own default (on)
+        return True
+
+
+def warm_write_claim_guard() -> bool:
+    """Blocking (run it in a thread): the write-claim guard's lexicon and tool table (two small JSON files), so the first judged
+    claim of a voice reply reads no file on the event loop. Guard off = nothing read. Never raises."""
+    try:
+        import write_claim_guard
+
+        return write_claim_guard.warm()
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
+        logger.info("write-claim guard warm-up skipped (%s)", type(exc).__name__)
+        return False
+
+
 def warm_safety_patterns() -> bool:
     """Blocking (run it in a thread): build medical_safety's lazy detector regexes. True when done; False (never an exception)
     otherwise, and the first turn simply pays today's lazy cost. Pure: the detectors only read the line they are given."""
@@ -99,4 +122,21 @@ def warm_safety_patterns() -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
         logger.info("safety pattern warm-up skipped (%s)", type(exc).__name__)
+        return False
+
+
+def schedule_honest_promise_warm(spawn) -> bool:
+    """Start-up: have ``honest_promise.warm`` (the commitments lexicon load) run off the loop via ``spawn(fn)`` - unless
+    ``ZOE_COMMITMENTS`` is off, where the filter is never built, so nothing is imported, loaded or scheduled (main exactly). True when
+    scheduled. The one flag read is ``commitments.mode()`` itself. Never raises."""
+    try:
+        import commitments
+
+        if commitments.mode() == "off":       # the flag's own parser (0|false|no|none|off), not a private list
+            return False
+        import honest_promise
+
+        spawn(honest_promise.warm)
+        return True
+    except Exception:  # noqa: BLE001 - a warm-up must never break start-up
         return False
