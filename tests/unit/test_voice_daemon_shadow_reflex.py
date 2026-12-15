@@ -199,7 +199,7 @@ def test_reflex_mode_off_runs_no_reflex_work_and_logs_a_dash(daemon, monkeypatch
     assert _f(line, "skip") == "-" and calls == [] and ok is True and len(writes) == 3
     # flag-off is byte-equal to main's line: no speaker pair, the pre-reflex format exactly
     assert "spk=" not in line and FS.FIRST_SOUND_RE.match(line), line
-    for k in ("committed", "busy", "speech_ms", "idle_s", "prev_q", "hour"):
+    for k in ("committed", "speech_ms", "idle_s", "prev_q"):   # (busy / hour are set by the _close helper itself)
         assert k not in daemon._turn_close, k        # and the close stamped none of the reflex inputs
 
 
