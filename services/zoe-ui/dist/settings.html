@@ -1778,6 +1778,14 @@ async function doResetPassword() {
 
 async function deleteUser(id) {
   const name = (usersById[id] || {}).username || 'this user';
+  // Never erase the signed-in admin themselves: the sign-in service refuses a self-delete, but only AFTER the erase would have run.
+  // Fail closed: if we cannot tell who is signed in, refuse. Uses the already-loaded user; asks "who am I" only when that is missing.
+  let meId = currentUser && currentUser.user_id;
+  if (!meId) {
+    try { const me = await apiCall('GET', '/api/auth/user'); meId = me && me.user_id; } catch (e) { meId = null; }
+  }
+  if (!meId) { toast('Not deleted: could not tell who is signed in', 'error'); return; }
+  if (String(meId) === String(id)) { toast('You cannot delete your own account here', 'error'); return; }
   if (!confirm(`Permanently delete user "${name}" and everything Zoe keeps about them?`)) return;
   // The full erase FIRST (what Zoe keeps about the member), the sign-in only after it succeeded, and "deleted" only after both.
   // The erase is idempotent: if it fails, nothing is removed and Delete can simply be tried again.
