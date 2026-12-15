@@ -17,9 +17,9 @@ via Pi's extension hooks.
 > (extensions/tools). The retired Docker monolith that once held this name was
 > removed from the working tree and remains in git history only — do not revive it.
 
-> **Status: wired default `core` brain lane.** zoe-core (Pi on Gemma 4 E4B-QAT)
-> is the code default in `services/zoe-data/brain_dispatch.py` (`pi --mode rpc` via
-> `zoe_core_client.py`) — the lane below the live `flue` sidecar
+> **Status: wired `core` brain lane (not the code default).** zoe-core (Pi on Gemma 4 E4B-QAT)
+> is selected with `ZOE_BRAIN_BACKEND=core` in `services/zoe-data/brain_dispatch.py` (`pi --mode rpc` via
+> `zoe_core_client.py`; the code default is `flue`) — the lane below the live `flue` sidecar
 > (`labs/flue-zoe-brain-2x`, reached via `ZOE_BRAIN_BACKEND=flue`, live on this
 > deployment; 2.x since 2026-08-09). `zoe_agent.py` is the *legacy* last-resort lane,
 > not the brain. Extend zoe-core; do not retire it. Only the OLD Docker monolith

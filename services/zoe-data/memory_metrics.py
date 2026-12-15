@@ -563,6 +563,17 @@ def record_digest_run(results, *, now: float | None = None,
     )
 
 
+def record_digest_skipped_by_window(*, now: float | None = None) -> dict:
+    """Record a 03:00 pass that did NOT run the digest because the night window's own digest finished tonight.
+
+    An IDLE run (input_seen=False, no users): it refreshes the last-run timestamp so the status does not read stale, and holds the zero-effect
+    streak so it neither extends nor resets it, so the alert cannot fire on a night the window did the work. ``skipped_by_window`` marks it.
+    """
+    summary = record_digest_run([], now=now, input_seen=False)
+    summary["skipped_by_window"] = True
+    return summary
+
+
 def record_consolidation_run(results, *, now: float | None = None,
                              input_seen: bool | None = None) -> dict:
     """Record a completed weekly consolidation run (timestamp + summed effects)."""
@@ -625,6 +636,7 @@ def memory_loop_status(now: float | None = None) -> dict:
             "idle": last_idle,
             "idle_streak": _IDLE_STREAK.get(loop, 0),
             "verdict": info.get("verdict") if info else None,
+            "skipped_by_window": bool(info and info.get("skipped_by_window")),
         }
         if not info:
             out[loop] = {
