@@ -283,7 +283,7 @@ Every row says WHEN IT WAS TRUE as well as WHEN ZOE LEARNED IT. No flag: the sta
 * **A pair is ordered by when each was said, never by arrival alone.** `memory_temporal.said_time` (`said_at`, else `added_ts` /
   `added_at`) orders the nightly conflict pass and the weekly contradiction pass (`said_order_key`: said time, then arrival, then id);
   `supersede_by` refuses a successor said BEFORE the row it would retire (`SUPERSEDE_ORDER_REFUSED`), and the nightly digest drops a
-  fact that a row said after its turn contradicts (`guard_said_before_current`; a row with no `said_at` counts at its arrival, with no invented lag; the live turn digest stamps `said_at` on every row it writes, `TURN_STAMP_SLACK_S` covering the reply latency). Authority stays above time: an inferred row said later still never retires a stated one. A restore keeps the
+  fact that a row said after its turn contradicts (`guard_said_before_current`; a row with no `said_at` counts at its arrival, with no invented lag; with `ZOE_MEMORY_IMPLICIT_SUPERSEDE` on, the live turn digest stamps `said_at` on every row it writes: the saved time of the user's message when `routers/chat.py` passes it (`turn_at`), else the digest's own start, as on the voice lane, which does not pass it. Held-observation, emotional-moment, weekly-consolidation, synthesis and music writes are not stamped: no single turn time exists there). Authority stays above time: an inferred row said later still never retires a stated one. A restore keeps the
   said time through `captured_at` (arrival is backdated to it).
 
 * **Half-open**: a row is true on `[valid_from, min(invalid_at, valid_until))`. A successor's `valid_from` IS its predecessor's

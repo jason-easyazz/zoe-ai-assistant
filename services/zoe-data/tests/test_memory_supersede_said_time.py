@@ -237,14 +237,32 @@ def test_nightly_digest_said_after_turn():
 
 
 def test_same_turn_row_does_not_win_but_a_later_correction_does():
-    """A row the live turn digest stamped for turn T (its start, seconds after T) is the SAME turn, so the nightly re-read of T
-    still supersedes it; a correction stamped 2 minutes later, or an unstamped one that arrived 2 minutes later, wins. Controls:
-    a row stamped before T never wins."""
+    """A row the live turn digest stamped with turn T's own time is the SAME turn: the nightly re-read of T still supersedes it. A
+    correction as a separate later turn wins, even 2 seconds later, stamped or unstamped. Control: a row stamped before T never wins."""
     turn = BASE.timestamp()
-    assert memory_digest.said_after_turn({"said_at": turn + 8, "added_ts": turn + 8}, turn) is False       # same turn
-    assert memory_digest.said_after_turn({"said_at": turn + 120, "added_ts": turn + 120}, turn) is True    # stamped correction
-    assert memory_digest.said_after_turn({"added_ts": turn + 120}, turn) is True                           # unstamped correction
-    assert memory_digest.said_after_turn({"said_at": turn - 60, "added_ts": turn + 120}, turn) is False    # control
+    assert memory_digest.said_after_turn({"said_at": turn, "added_ts": turn + 8}, turn) is False          # same turn
+    assert memory_digest.said_after_turn({"said_at": turn + 2, "added_ts": turn + 2}, turn) is True       # correction 2 s later
+    assert memory_digest.said_after_turn({"said_at": turn + 120, "added_ts": turn + 120}, turn) is True    # stamped, 2 minutes
+    assert memory_digest.said_after_turn({"added_ts": turn + 120}, turn) is True                          # unstamped, 2 minutes
+    assert memory_digest.said_after_turn({"said_at": turn - 60, "added_ts": turn + 120}, turn) is False   # control
+
+
+def test_chat_marks_the_turn_time_only_with_the_flag_on(monkeypatch):
+    """routers/chat.py marks the saved-message time (inherited by the post-turn tasks) only with the flag on; off, nothing is set."""
+    import contextvars
+    from routers import chat
+
+    def run(env):
+        monkeypatch.delenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", raising=False)
+        if env:
+            monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+
+        def go():
+            chat._mark_turn_at()
+            return chat._TURN_AT.get()
+        return contextvars.copy_context().run(go)
+
+    assert isinstance(run(True), float) and run(False) is None
 
 
 def test_two_undated_facts_are_still_resolved():

@@ -10,6 +10,7 @@ Tiered architecture (Jetson + Pi):
 """
 import asyncio
 import concurrent.futures
+import contextvars
 import json
 import logging
 import re
@@ -1137,6 +1138,21 @@ def _capture_words(user_message: str) -> str:
     return words
 
 
+# The moment this turn's user message was saved (set only with ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on). Tasks scheduled from the turn
+# inherit it, so the turn digest can stamp its rows with the turn's own time (``memory_digest.run_turn_digest(turn_at=)``).
+_TURN_AT: contextvars.ContextVar = contextvars.ContextVar("zoe_chat_turn_at", default=None)
+
+
+def _mark_turn_at() -> None:
+    try:
+        import memory_supersede
+
+        if memory_supersede.enabled():
+            _TURN_AT.set(time.time())
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
                                           assistant_response: str, *, calendar_reask: bool = False) -> bool:
     """True when every memory pass ran cleanly (or there was nothing to capture);
@@ -1233,6 +1249,8 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
                 assistant_response,
                 session_id=session_id,
                 source="turn_digest",
+                # only when the flag marked the turn: otherwise the call is exactly as before
+                **({"turn_at": _TURN_AT.get()} if _TURN_AT.get() else {}),
             ),
             # USER MESSAGE ONLY — never mine the assistant reply for facts.
             # Feeding f"{user_message}\n{assistant_response}" here stored Zoe's
@@ -1672,6 +1690,7 @@ async def chat_stream_generator(
     _bind_reminder_turn(user_id, session_id, client_msg_id)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
+    _mark_turn_at()
     await _save_chat_message(session_id, "user", message, user_id=user_id)
     # Frustration signal detection (non-blocking, session-scoped)
     _check_frustration(session_id, user_id, message)
@@ -2665,6 +2684,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             # nightly digest would see an empty chat_messages table for any
             # voice / CLI clients that opt out of SSE.
             if message:
+                _mark_turn_at()
                 await _save_chat_message(session_id, "user", message, user_id=user_id)
             if approval_token:
                 approved = await _resolve_approval(user_id, approval_token)

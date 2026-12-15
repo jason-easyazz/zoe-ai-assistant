@@ -184,7 +184,7 @@ def test_ab_scenario_supersedes_old_race_and_card_shows_10k(monkeypatch, caplog)
     assert old_meta["status"] == "superseded"                     # kept, never deleted
     assert old_meta["superseded_by_id"] == new_id                 # the replacement, not the tombstone
     assert isinstance(old_meta["invalid_at"], float)
-    assert new["supersedes_id"] == old and new["valid_from"] == new["said_at"] <= new["added_ts"]   # the turn digest stamps said_at
+    assert new["supersedes_id"] == old and new["valid_from"] == new["said_at"] <= new["added_ts"]   # flag on: the turn's time is stamped
     assert tomb["memory_type"] == "state_change" and "state_change" in tomb["tags"].split(",")
     assert new["memory_type"] == "event" and tomb["valid_from"] == tomb["said_at"] <= tomb["added_ts"]
     assert col.rows[home][1]["status"] == col.rows[cello][1]["status"] == "approved"
@@ -250,11 +250,9 @@ def test_flag_off_turn_digest_calls_are_byte_identical(monkeypatch):
     monkeypatch.setattr(memory_service, "get_memory_service", lambda: _Rec())
     _patch_llm(monkeypatch, RACE_FACTS)
     asyncio.run(memory_digest.run_turn_digest(UID, SAY, session_id="s1"))
-    # the only addition to the legacy call: the turn's own time, as ``said_at``
-    assert all(set(kw["metadata"]) == {"said_at"} and isinstance(kw["metadata"]["said_at"], float) for _t, kw in calls)
-    assert [(t, kw["memory_type"], kw["tags"]) for t, kw in calls] == [
-        (TOMBSTONE, "event", ["turn_digest", "auto_extract"]),
-        (TEN_K, "event", ["turn_digest", "auto_extract"]),
+    assert [(t, kw["memory_type"], kw["tags"], kw["metadata"]) for t, kw in calls] == [
+        (TOMBSTONE, "event", ["turn_digest", "auto_extract"], None),
+        (TEN_K, "event", ["turn_digest", "auto_extract"], None),
     ]
 
 
