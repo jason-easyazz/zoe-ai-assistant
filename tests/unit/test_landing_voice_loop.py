@@ -109,6 +109,7 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     (rig.home / "voice-pending.txt").write_text("8 /w/8 b8 pr8\n")   # autoland re-added it while it waits
     r = cycle()
     assert "#8" not in r.stdout + r.stderr and not (rig.home / "queue-voice-batch.txt").read_text().strip(), "a waiting PR is not run"
+    assert (rig.home / "voice-pending.txt").read_text() == "", "and does not stay in voice-pending to stall the lane"
     st = json.loads(rig.state_file.read_text()); st["threads"]["8"] = {"total": 1, "unresolved": []}; rig.set_state(st)
     r = cycle()                                       # third cycle: 8's threads answered -> re-queued (in line under ZOE_LANDING_ONCE)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -294,12 +295,12 @@ def test_autoland_leaves_a_waiting_voice_pr_to_the_voice_loop(rig):
 def test_waiting_checks_are_rate_limited(rig):
     """the per-cycle waiting re-check must not add GitHub calls to every voice batch: once per LANDING_WAITING_EVERY_S."""
     prs(rig)
-    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-pending.txt"
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
     wf.write_text("7 /w/7 b7 pr7\n")
     call = lambda: subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
                                   env=rig.env(LANDING_WAITING_EVERY_S="300"), capture_output=True, text=True, timeout=60)
     call()
-    assert pf.read_text().startswith("7 "), "first call checks (threads clear) and re-queues"
+    assert pf.read_text().startswith("7 ") and wf.read_text() == "", "first call checks (threads clear) and moves it to promoted"
     pf.write_text(""); wf.write_text("7 /w/7 b7 pr7\n")
     n = len(rig.gh_calls()); call()
     assert len(rig.gh_calls()) == n and pf.read_text() == "", "second call inside the window makes no GitHub call"

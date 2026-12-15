@@ -6,7 +6,7 @@
 #   - probe PASSED but not merged (rc 12: went BEHIND/DIRTY, or the CI wait ended) -> back at the FRONT of voice-pending.txt
 #   - on a hold list (rc 10) -> dropped with one log line (autoland re-queues it once released)
 #   - draft or unresolved/unreadable review threads (rc 6) -> moved to voice-waiting.txt with one log line; each cycle re-checks
-#     the waiting PRs and puts one back in the queue once it is out of draft with zero unresolved threads (no other step needed)
+#     the waiting PRs in the background and folds one back into the next batch once it is out of draft with zero unresolved threads
 # ZOE_LANDING_ONCE=1 runs a single cycle (tests / dry runs).
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
 cd "$LANDING_REPO" || exit 1
@@ -14,11 +14,18 @@ P=$LANDING_HOME; mkdir -p "$P/logs"
 while true; do
   sleep "${ZOE_LANDING_LOOP_SLEEP:-90}"; while landing_others_busy || grep -qE '^[0-9]+$' "$P/chain-pending.txt" 2>/dev/null; do sleep 60; done
   # background: never delays this batch (ZOE_LANDING_ONCE - tests - runs it in line so a single cycle is deterministic)
-  if [ -n "${ZOE_LANDING_ONCE:-}" ]; then landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-pending.txt"
-  else landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-pending.txt" & fi
-  # a PR waiting on review threads is not run, even if autoland re-added it to voice-pending meanwhile (no pending-file rewrite)
-  w=$(awk 'NF{printf "%s%s",(n++?"|":""),$1}' "$P/voice-waiting.txt" 2>/dev/null)
-  grep -E '^[0-9]+ ' "$P/voice-pending.txt" | awk '!seen[$1]++' | { if [ -n "$w" ]; then grep -vE "^($w) "; else cat; fi; } > "$P/queue-voice-batch.txt" 2>/dev/null; [ -s "$P/queue-voice-batch.txt" ] || { [ -n "${ZOE_LANDING_ONCE:-}" ] && exit 0; sleep 300; continue; }
+  if [ -n "${ZOE_LANDING_ONCE:-}" ]; then landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-promoted.txt"
+  else landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-promoted.txt" & fi
+  # the batch, under the waiting lock (held only for these file moves): pending + PRs the promoter re-queued, minus any PR still
+  # waiting on review threads (autoland may have re-added it); the promoted file is emptied here, so a promotion is never lost
+  ( flock -w 60 8 || true
+    w=$(awk 'NF{printf "%s%s",(n++?"|":""),$1}' "$P/voice-waiting.txt" 2>/dev/null)
+    cat "$P/voice-pending.txt" "$P/voice-promoted.txt" 2>/dev/null | grep -E '^[0-9]+ ' | awk '!seen[$1]++' \
+      | { if [ -n "$w" ]; then grep -vE "^($w) "; else cat; fi; } > "$P/queue-voice-batch.txt"
+    : > "$P/voice-promoted.txt"
+    [ -s "$P/queue-voice-batch.txt" ] || : > "$P/voice-pending.txt"   # only waiting PRs were left: clear them, nothing stalls
+  ) 8>"$P/voice-waiting.txt.lock"
+  [ -s "$P/queue-voice-batch.txt" ] || { [ -n "${ZOE_LANDING_ONCE:-}" ] && exit 0; sleep 300; continue; }
   : > "$P/voice-pending.txt"; : > "$P/queue-voice-front.txt"; bash "$LANDING_DIR/land_queue.sh" "$P/queue-voice-batch.txt"
   while read -r pr rest; do [ -z "$pr" ] && continue; case "$(gh pr view "$pr" --json state --jq .state 2>/dev/null)" in MERGED|CLOSED) continue;; esac
     if [ "$(gh pr view "$pr" --json mergeable --jq .mergeable 2>/dev/null)" = CONFLICTING ]; then echo "$pr $rest" >> "$P/needs-hand-merge.txt"; echo "[$(date '+%F %T')] voice-loop #$pr PARKED: conflicting, needs a hand merge (needs-hand-merge.txt) - not retried" >> "$LANDING_LOG"; continue; fi

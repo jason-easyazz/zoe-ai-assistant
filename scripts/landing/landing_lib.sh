@@ -81,38 +81,37 @@ landing_waiting_add(){
   ( flock -w 60 8 || true; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1" ) 8>"$1.lock"
 }
 
-# landing_promote_waiting <waiting-file> <pending-file>: every line of the waiting file whose PR is out of draft with ZERO unresolved
-# threads goes back to the pending file (APPEND only - the pending file is never rewritten here; one log line); merged/closed PRs are
-# dropped; anything else (draft, open or unreadable threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it
-# runs) to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND, so it never delays a ready batch; it holds the
-# waiting file's lock (one scan at a time; adds wait for it). Bounded: at most once every LANDING_WAITING_EVERY_S (300 s), each gh
-# call capped at 15 s, the whole scan at LANDING_WAITING_BUDGET_S (30 s). Entries the budget did not reach go FIRST next time, so a
-# slow head of the list cannot starve the rest. (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
+# landing_promote_waiting <waiting-file> <promoted-file>: every PR in the waiting file that is out of draft with ZERO unresolved threads
+# moves to the promoted file (one log line); the voice loop folds that file into its next batch. Merged/closed PRs are dropped;
+# anything else (draft, open or unreadable threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it runs)
+# to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND; the GitHub checks run WITHOUT the lock, which is held
+# only for the final file update (so the batch build never waits on GitHub). Bounded: at most once every LANDING_WAITING_EVERY_S
+# (300 s), each gh call capped at 15 s, the whole scan at LANDING_WAITING_BUDGET_S (30 s); PRs the budget did not reach go FIRST
+# next time. (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
 landing_promote_waiting(){
-  local wf=$1 pf=$2
+  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n promote="" gone="" checked=""
   [ -s "$wf" ] || return 0
-  (
-    flock -n 8 || exit 0
-    stamp="$wf.checked"; now=$(date +%s)
-    [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${LANDING_WAITING_EVERY_S:-300}" ] || exit 0
-    echo "$now" > "$stamp"
-    unreached=$(mktemp); kept=$(mktemp)
-    while read -r pr rest; do
-      [ -z "$pr" ] && continue
-      if [ $(( $(date +%s) - now )) -ge "${LANDING_WAITING_BUDGET_S:-30}" ]; then echo "$pr $rest" >> "$unreached"; continue; fi
-      st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$kept"; continue; }
-      case "$st" in MERGED*|CLOSED*) continue;; "OPEN false") ;; *) echo "$pr $rest" >> "$kept"; continue;; esac
-      n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
-      case "$n" in ''|*[!0-9]*) n=unreadable;; esac
-      if [ "$n" = 0 ]; then
-        grep -qE "^$pr " "$pf" 2>/dev/null || echo "$pr $rest" >> "$pf"
-        echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"
-      else
-        echo "$pr $rest" >> "$kept"
-      fi
-    done < "$wf"
-    cat "$unreached" "$kept" > "$wf.new" && mv -f "$wf.new" "$wf"; rm -f "$unreached" "$kept"
+  exec 7>"$wf.scan"; flock -n 7 || return 0                       # one scan at a time
+  now=$(date +%s)
+  [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${LANDING_WAITING_EVERY_S:-300}" ] || { exec 7>&-; return 0; }
+  echo "$now" > "$stamp"
+  while read -r pr rest; do
+    [ -z "$pr" ] && continue
+    [ $(( $(date +%s) - now )) -ge "${LANDING_WAITING_BUDGET_S:-30}" ] && break
+    checked="$checked $pr"
+    st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || continue
+    case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) continue;; esac
+    n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
+    [ "$n" = 0 ] && promote="$promote $pr"
+  done < <(cat "$wf")
+  ( flock -w 60 8 || true
+    awk -v promote="$promote" -v gone="$gone" -v checked="$checked" -v mf="$mf" '
+      BEGIN{ split(promote,a," "); for(k in a) P[a[k]]=1; split(gone,b," "); for(k in b) G[b[k]]=1; split(checked,c," "); for(k in c) C[c[k]]=1 }
+      NF{ if ($1 in P) print >> mf; else if ($1 in G) next; else if ($1 in C) late[++m]=$0; else print }
+      END{ for(i=1;i<=m;i++) print late[i] }' "$wf" > "$wf.new" && mv -f "$wf.new" "$wf"
   ) 8>"$wf.lock"
+  for pr in $promote; do echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"; done
+  exec 7>&-
 }
 
 landing_requeue_decision(){
