@@ -1796,7 +1796,8 @@ async function deleteUser(id) {
     return;
   }
   try {
-    await apiCall('DELETE', `/api/admin/users/${encodeURIComponent(id)}`);
+    // permanent=true: without it the sign-in service only deactivates the account, and this page would say "deleted" too early.
+    await apiCall('DELETE', `/api/admin/users/${encodeURIComponent(id)}?permanent=true`);
     toast('User deleted', 'success');
     loadUsers();
   } catch (e) {

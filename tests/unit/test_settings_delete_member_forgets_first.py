@@ -26,9 +26,12 @@ def test_the_erase_is_called_before_the_sign_in_delete():
 
 def test_a_failed_erase_stops_before_the_sign_in_delete_and_deleted_is_said_only_at_the_end():
     body = _delete_user_body()
-    first_try = body.index("try {")
-    first_catch_return = body.index("return;", first_try)
-    assert first_catch_return < body.index("/api/admin/users/"), "a failed erase must return before the sign-in delete"
+    # Anchored on the erase call itself: the catch that follows IT must return before the sign-in delete.
+    forget = body.index("/api/memories/users/${encodeURIComponent(id)}/forget")
+    erase_catch = body.index("} catch (e) {", forget)
+    signin = body.index("/api/admin/users/")
+    assert forget < erase_catch < signin
+    assert "return;" in body[erase_catch:signin], "a failed erase must return before the sign-in delete"
     assert body.count("toast('User deleted'") == 1
     assert body.index("toast('User deleted'") > body.index("/api/admin/users/")
 
@@ -97,8 +100,15 @@ def test_successful_erase_then_exactly_one_sign_in_delete_after_it():
     r = _run()
     calls = r["calls"]
     assert len(_deletes(r)) == 1
-    assert calls.index("POST /api/memories/users/u-kid/forget") < calls.index("DELETE /api/admin/users/u-kid")
+    assert calls.index("POST /api/memories/users/u-kid/forget") < calls.index("DELETE /api/admin/users/u-kid?permanent=true")
     assert _said_deleted(r)
+
+
+def test_the_sign_in_delete_is_permanent_not_a_deactivate():
+    """The sign-in service only deactivates without permanent=true; the page must not say "deleted" for that."""
+    body = _delete_user_body()
+    assert "/api/admin/users/${encodeURIComponent(id)}?permanent=true" in body
+    assert body.count("apiCall('DELETE'") == 1
 
 
 @needs_node
