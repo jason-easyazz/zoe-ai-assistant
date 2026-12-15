@@ -60,13 +60,18 @@ systemctl --user show llama-server -p ExecStart | grep -o 'llama.cpp-b1[0-9]*' |
 
 ## 2. Restart in the brain window
 
-Take the lock for the whole restart + probe so nothing else touches the brain. Stop Kokoro first only for the probe (step 4);
-the restart itself needs no Kokoro stop.
+Take the lock for the whole restart + probe so nothing else touches the brain. Stop Kokoro around the restart too (below):
+a running Kokoro's ~2 GB of GPU memory made the brain fail to load on BOTH builds during the 2026-12-05 switch.
 
 ```bash
 exec 9>/tmp/zoe-brain-window.lock && flock -x 9      # held until this shell exits or you run: exec 9>&-
+systemctl --user stop kokoro-tts                     # 2026-12-05: Kokoro's ~2 GB of GPU memory made BOTH builds fail to load (NvMap error 12)
 systemctl --user restart llama-server                # ExecStartPost waits up to 120 s for /health
+systemctl --user start kokoro-tts                    # only after the brain is healthy
 ```
+
+The same order applies to the ROLLBACK: stop Kokoro, restart the brain, start Kokoro (the b13004 switch,
+[llama-cpp-bump-b13004-ab.md](llama-cpp-bump-b13004-ab.md), lost six minutes to this).
 
 ## 3. Verify
 
@@ -127,7 +132,7 @@ Restores both host-local files from the backup directory and restarts the brain 
 (`$D` is the backup dir from step 1; if the shell is gone, `D=$(ls -dt ~/.zoe/unit-backups/*-llama-b11982 | head -1)`).
 
 ```bash
-exec 9>&- ; cp -a "$D"/llama-server.service ~/.config/systemd/user/ && cp -a "$D"/80-swa-full.conf ~/.config/systemd/user/llama-server.service.d/ && systemctl --user daemon-reload && flock -x /tmp/zoe-brain-window.lock systemctl --user restart llama-server && curl -sf http://127.0.0.1:11434/health
+exec 9>&- ; cp -a "$D"/llama-server.service ~/.config/systemd/user/ && { [ ! -e "$D"/80-swa-full.conf ] || cp -a "$D"/80-swa-full.conf ~/.config/systemd/user/llama-server.service.d/; } && systemctl --user daemon-reload && flock -x /tmp/zoe-brain-window.lock sh -c 'systemctl --user stop kokoro-tts; systemctl --user restart llama-server; systemctl --user start kokoro-tts' && curl -sf http://127.0.0.1:11434/health
 ```
 
 After a rollback, `readlink /proc/$(systemctl --user show -p MainPID --value llama-server)/exe` must name `llama.cpp-b11194`.

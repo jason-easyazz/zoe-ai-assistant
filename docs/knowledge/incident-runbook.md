@@ -1072,13 +1072,13 @@ WantedBy=default.target          # user unit; no User=/Group=
 Then confirm: `systemctl --user is-active zoe-voice` = `active`, `curl -s 127.0.0.1:7777/health`.
 Read logs via `~/.zoe-voice/voice.log` or `journalctl -u zoe-voice` (system journal, see §23).
 
-**Prevention (landed).** `deploy-pi-voice.sh` now ships only the daemon, `zoe_voice_announce.py`
+**Prevention (landed; the script was replaced on 2026-12-03 by `scripts/setup/panel_care.py`, which never ships or installs a unit and reverts itself on a failed check - `docs/knowledge/panel-care.md`).** `deploy-pi-voice.sh` shipped only the daemon, `zoe_voice_announce.py`
 and `pi-requirements.txt` (backups `<file>.bak-<ts>` kept by rsync), **never touches the installed
 unit by default** and just restarts. `--install-unit` renders a Pi unit for `PI_DAEMON_DIR`/`PI_VENV`
 and refuses when a unit exists unless `--force-unit` (unit backup `zoe-voice.service.bak-<ts>`).
 After the restart it checks `is-active` (20 s), `/health` and per-file md5 against the local copies,
 exits 4 and prints the rollback if any fails. Rollback = restore the `.bak-<ts>` files and
-`systemctl --user restart zoe-voice`. Pinned by `tests/unit/test_deploy_pi_voice_script.py`.
+`systemctl --user restart zoe-voice`. Now pinned by `tests/unit/test_panel_care.py`.
 
 **Rule of thumb.** `scripts/setup/*.service` files are Jetson templates unless the name says
 otherwise; a deploy to another host must render, never copy, them.

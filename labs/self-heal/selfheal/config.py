@@ -57,6 +57,7 @@ DEFAULT_FORBIDDEN = [
 HARD_FORBIDDEN = tuple(DEFAULT_FORBIDDEN)
 MAX_DAILY_CAP, MAX_PER_FAULT_CAP, MAX_DIFF_LINES, MAX_PARK_AFTER = 3, 2, 300, 2
 MAX_SANDBOX_MEM_MB, MAX_SANDBOX_PROCS, MAX_SANDBOX_DISK_MB = 2048, 64, 256
+MAX_ENGINE_TURNS, MAX_ENGINE_TOKENS = 40, 400_000   # the propose() budgets, as the engine reports them
 HARD_QUIET = ("01:30", "05:00")
 # The live checkout of THIS box, refused as repo / integration / apply target / worktree parent
 # whatever the config says (`live_checkout` in the config is an ADDITIONAL refused path).
@@ -127,6 +128,8 @@ class Config:
     engine_fallbacks: list = field(default_factory=list)   # tried in order when `engine` is unavailable
     multica_kill_switch: str = str(HOME / ".zoe" / "multica_dispatch_paused")   # read, never touched
     engine_timeout_s: int = 600
+    engine_max_turns: int = MAX_ENGINE_TURNS      # propose() budgets (selfheal/proposer.py); may only be lowered
+    engine_max_tokens: int = MAX_ENGINE_TOKENS
     codex_bin: str = "codex"         # basename must be `codex`
     codex_args: list = field(default_factory=list)    # REFUSED unless empty: no extra engine flags
     claude_bin: str = "claude"       # basename must be `claude`
@@ -185,6 +188,9 @@ class Config:
     integration_branch: str = "main"
     health_checks: list = field(default_factory=list)   # argv lists, allow-listed (see check_health_argv)
     health_timeout_s: int = 120
+    unit_shape: str = "sold_unit"                        # sold_unit (no remote at all) | this_unit (also prints the PR commands)
+    health_window_s: int = 0                             # locallander: poll the health probe this long after apply
+    health_interval_s: int = 5
     apply_target: str = ""                               # lab: none; refused if it is the live checkout
 
     @classmethod
@@ -217,7 +223,8 @@ class Config:
         for name, cap in (("daily_cap", MAX_DAILY_CAP), ("per_fault_cap", MAX_PER_FAULT_CAP),
                           ("diff_line_cap", MAX_DIFF_LINES), ("not_healed_park_after", MAX_PARK_AFTER),
                           ("sandbox_mem_mb", MAX_SANDBOX_MEM_MB), ("sandbox_procs", MAX_SANDBOX_PROCS),
-                          ("sandbox_disk_mb", MAX_SANDBOX_DISK_MB)):
+                          ("sandbox_disk_mb", MAX_SANDBOX_DISK_MB),
+                          ("engine_max_turns", MAX_ENGINE_TURNS), ("engine_max_tokens", MAX_ENGINE_TOKENS)):
             v = getattr(self, name)
             if not isinstance(v, int) or v < 0 or v > cap:
                 raise ValueError(f"{name}={v!r}: caps may only be lowered (0..{cap})")
@@ -249,6 +256,10 @@ class Config:
             check_script_argv(self.voice_replay_cmd, "voice_replay_cmd")
         for argv in self.health_checks:
             check_health_argv(argv, self.python)
+        if self.unit_shape not in ("sold_unit", "this_unit"):
+            raise ValueError(f"unit_shape must be sold_unit|this_unit, not {self.unit_shape!r}")
+        if not all(isinstance(getattr(self, n), int) and getattr(self, n) >= 0 for n in ("health_window_s", "health_interval_s")):
+            raise ValueError("health_window_s / health_interval_s must be non-negative integers")
         if self.unattended() and SUPERVISED_GATE not in self.local_gates:
             raise ValueError("full + local landing lands with no human reading the diff: local_gates must "
                              f"include {SUPERVISED_GATE!r} (the JUnit gate can be forged from inside the run)")

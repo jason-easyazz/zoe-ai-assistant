@@ -16,10 +16,8 @@ docker-compose -f docker-compose.yml -f docker-compose.jetson.yml up -d
 
 ### Raspberry Pi 5 (CPU)
 
-```bash
-cd /home/zoe/assistant
-docker-compose -f docker-compose.yml -f docker-compose.pi.yml up -d
-```
+Retired as a server target: `docker-compose.pi.yml` was a no-op and has been
+removed. Pi touch-panel/voice setup lives under `scripts/setup/`.
 
 **Note:** Both platforms use identical path structure (`/home/zoe/assistant`) after adding `zoe` user to Pi.
 
@@ -41,7 +39,6 @@ Platform-specific overrides add:
 ```
 docker-compose.yml              # Base config (works on both)
 docker-compose.jetson.yml       # GPU overrides (Jetson only)
-docker-compose.pi.yml           # CPU overrides (Pi only)
 ```
 
 ## What's Different?
@@ -106,5 +103,4 @@ The `PROJECT_ROOT` environment variable in docker-compose.yml is set to `/home/z
 
 - `docs/PLATFORM_COMPARISON_REPORT.md` - Detailed comparison
 - `docker-compose.jetson.yml` - GPU override details
-- `docker-compose.pi.yml` - CPU override details
 

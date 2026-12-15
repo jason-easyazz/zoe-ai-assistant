@@ -106,6 +106,22 @@ True when done:
 - "She doesn't talk about it." No unprompted remarks about tuning; a plain answer when asked.
 - "Forget me means forget this too." The member's row goes with the member forget.
 
+## Carried verified speaker (built, dark, NOT wired)
+
+`services/zoe-data/carried_speaker.py` holds who was last confidently verified in a panel's window, in memory only, for a short
+ttl; listen pace reads it BEFORE a recording starts because it can never use the next turn's own voice score. Call sites to add
+in `routers/voice_tts.py` (line numbers deliberately not pinned; re-read on main):
+
+```python
+# beside _note_voice_speaker:
+if _scope_identity_user:
+    carried_speaker.note_verified(panel_id, _scope_identity_user)   # the server-verified member of THIS turn
+else:
+    carried_speaker.note_unverified(panel_id)
+# and on a wake turn's start: carried_speaker.on_wake(panel_id); on a voice-session close: carried_speaker.on_session_close(panel_id)
+# at each done frame: listen_pace.done_frame_field(panel_id, carried_speaker.current(panel_id), child=...)
+```
+
 ## Not built yet
 
 - The panel side: `_Endpointer` keyword arguments for the three tails, the recorders passing the profile in.

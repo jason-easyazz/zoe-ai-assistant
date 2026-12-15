@@ -1,6 +1,6 @@
 """Pins the brain unit's llama.cpp serving flags against the build it targets (B0.4).
 
-The template runs llama.cpp b11982 (``%h/llama.cpp-b11982/build-jetson``; moved from b11194, same flag
+The template runs llama.cpp b13004 (``%h/llama.cpp-b13004/build-jetson``; moved from b11194 to b11982 to b13004, same flag
 spellings) with
 FlashAttention ON and a q8_0 K+V cache, replay-gated 2026-09-27. Three couplings
 break the brain at STARTUP rather than in any test, so they are pinned here:
@@ -16,7 +16,7 @@ break the brain at STARTUP rather than in any test, so they are pinned here:
   draft-mtp unit must run ONE slot. And ``--fit`` defaults ON, so ``--fit off``
   must be explicit for the written config to be the served config.
 * ExecStart and LD_LIBRARY_PATH must name the SAME build — mixing b9733 libs
-  with the b11982 binary (or vice versa) is an ABI mismatch.
+  with the b13004 binary (or vice versa) is an ABI mismatch.
 
 B6.6 (2026-09-27, docs/knowledge/brain-flags-tuning-2026-09.md) adds two sizing
 couplings that fail at RUNTIME, not startup:
@@ -281,8 +281,8 @@ def _service_section(unit: Path) -> str:
     return m.group(1)
 
 
-# Builds that spell the weight lock `--load-mode mmap+mlock` (b11194 removed `--mlock`; b11982 keeps that).
-NEW_FLAG_BUILDS = ("b11194", "b11982")
+# Builds that spell the weight lock `--load-mode mmap+mlock` (b11194 removed `--mlock`; b11982 and b13004 keep that).
+NEW_FLAG_BUILDS = ("b11194", "b11982", "b13004")
 
 
 def _router_mlock_problems(unit: Path) -> list[str]:
