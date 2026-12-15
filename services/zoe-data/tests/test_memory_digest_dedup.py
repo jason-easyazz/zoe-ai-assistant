@@ -173,6 +173,17 @@ def test_turn_digest_control_a_genuine_duplicate_is_still_skipped_and_counted(mo
     assert led.summary(24)["reasons"] == {"guard_dedup_overlap": 1}   # the skip is on the ledger
 
 
+def test_turn_digest_stamps_said_at_on_the_row_it_writes_and_on_the_supersede(monkeypatch):
+    """Every row the live turn digest writes carries the turn's time, so the nightly re-read never reads it as a LATER statement."""
+    import time
+    t0 = time.time()
+    add, upd = _Svc(), _Svc(rows=[_Row("stored-1", STORED)])
+    _turn(monkeypatch, add, SHORT)
+    _turn(monkeypatch, upd, LONG)
+    stamped = [add.ingested[0][1]["metadata"]["said_at"], upd.reviewed[0][1]["metadata"]["said_at"]]
+    assert all(t0 <= t <= time.time() for t in stamped)
+
+
 # ── nightly digest ───────────────────────────────────────────────────────────
 
 def test_nightly_digest_keeps_the_new_names_when_the_fact_is_not_a_duplicate(monkeypatch):

@@ -986,6 +986,10 @@ async def run_turn_digest(
     Returns a summary dict: {"new": N, "skipped_duplicates": N, "error": ...}
     """
     result: dict = {"user_id": user_id, "new": 0, "skipped_duplicates": 0, "skipped_low_quality": 0}
+    # When this turn was said: this runs right after the reply, and the turn's own saved time is not passed in, so the moment
+    # the digest starts stands for it (it trails the saved message by the reply latency: ``TURN_STAMP_SLACK_S``). Every row it
+    # writes carries it as ``said_at``, so the nightly re-read never mistakes the row for a later statement.
+    turn_said_now = time.time()
 
     # Nobody identified (a guest / an unrecognised voice): nothing durable is filed, for anyone. The words cannot be attributed
     # to a member later without proof, and the shared guest bucket is not a person's memory (DISCARD; the model call is saved too).
@@ -1351,7 +1355,7 @@ async def run_turn_digest(
                         # feeling is carried onto a superseded neutral fact, and
                         # a neutral update clears the old one ("" overrides the
                         # value the edit would otherwise carry forward).
-                        metadata={"affect": fact_affect},
+                        metadata={"affect": fact_affect, "said_at": turn_said_now},
                         source_excerpt=fact_excerpt,
                         # authority: the user's OWN turn is the anchor; the new row is THIS
                         # writer's (session/turn), never the superseded row's
@@ -1386,7 +1390,7 @@ async def run_turn_digest(
                     confidence=0.82,
                     status="approved",
                     tags=fact_tags,
-                    metadata={"affect": fact_affect} if fact_affect else None,
+                    metadata={**({"affect": fact_affect} if fact_affect else {}), "said_at": turn_said_now},
                     source_excerpt=fact_excerpt,
                     anchor_text=fact_anchor_text,
                     prompt_text=prompt_text or None,
@@ -2245,17 +2249,21 @@ def turn_said_at(chat_text: str, turn_id: str | None) -> float | None:
     return None
 
 
+#: a row the live turn digest stamped (``said_at`` = when the digest started) trails its turn's saved time by the reply latency
+TURN_STAMP_SLACK_S = 30.0
+
+
 def said_after_turn(meta: dict, turn_said: float | None) -> bool:
     """Was the stored row SAID after the turn the nightly digest is reading (``memory_temporal.said_time``)? A row with no
     ``said_at`` is dated by its arrival, taken as is (no invented lag: a correction made minutes after the turn must count as
-    later). False when either time is unknown:
+    later); a stamped ``said_at`` gets ``TURN_STAMP_SLACK_S`` (the live digest stamps its own start, just after the turn). False when either time is unknown:
     the digest then behaves as it always has."""
     from memory_temporal import said_time
 
     ts, exact = said_time(meta or {})
     if ts is None or turn_said is None:
         return False
-    return ts > turn_said
+    return ts > turn_said + (TURN_STAMP_SLACK_S if exact else 0.0)
 
 
 class ExtractorError(RuntimeError):

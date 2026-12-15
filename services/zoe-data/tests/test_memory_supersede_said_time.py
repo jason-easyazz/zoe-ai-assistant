@@ -236,6 +236,17 @@ def test_nightly_digest_said_after_turn():
     assert memory_digest.said_after_turn(afternoon, None) is False and memory_digest.said_after_turn({}, turn) is False
 
 
+def test_same_turn_row_does_not_win_but_a_later_correction_does():
+    """A row the live turn digest stamped for turn T (its start, seconds after T) is the SAME turn, so the nightly re-read of T
+    still supersedes it; a correction stamped 2 minutes later, or an unstamped one that arrived 2 minutes later, wins. Controls:
+    a row stamped before T never wins."""
+    turn = BASE.timestamp()
+    assert memory_digest.said_after_turn({"said_at": turn + 8, "added_ts": turn + 8}, turn) is False       # same turn
+    assert memory_digest.said_after_turn({"said_at": turn + 120, "added_ts": turn + 120}, turn) is True    # stamped correction
+    assert memory_digest.said_after_turn({"added_ts": turn + 120}, turn) is True                           # unstamped correction
+    assert memory_digest.said_after_turn({"said_at": turn - 60, "added_ts": turn + 120}, turn) is False    # control
+
+
 def test_two_undated_facts_are_still_resolved():
     """Rows with no time at all are not skipped: the pair is still made (the id decides), and the store gate does not
     refuse it (unknown is not "earlier")."""
