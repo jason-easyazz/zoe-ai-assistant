@@ -31,4 +31,5 @@ rules. Neither is ci_safe or wired into CI. Report unrun tests explicitly.
 - fake_instrument.py: synthetic child for offline adapter tests.
 - run_window.sh: single owner entry; service/timer files are uninstalled templates.
 - README.md: classification/evidence, statistics, commands and unproven claims.
+- refresh_surface.py: re-pins surface.json lines from current source (run after main moves; strict check unchanged).
 - surface.json/windows.json: public contracts; runs/: ignored private numeric evidence.

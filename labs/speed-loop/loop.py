@@ -61,12 +61,20 @@ def load_surface(path=HERE / 'surface.json'):
 
 def verify_source(knob, root=None):
     """Resolve a read/definition by AST, then verify its advertised location."""
+    root, tree, matches = find_source(knob, root)
+    if len(matches) != 1 or matches[0].lineno != knob['line']:
+        raise ValueError('source symbol/line mismatch')
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+    return _check_region(knob, matches, parents)
+
+
+def find_source(knob, root=None):
+    """Return (root, tree, matching AST nodes) for a knob; no line check."""
     root = Path(root) if root else Path(__file__).resolve().parents[2]
     path = (root / knob['file']).resolve()
     if not path.is_relative_to(root.resolve()):
         raise ValueError('forbidden source')
     tree = ast.parse(path.read_text())
-    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
     matches = []
     for node in ast.walk(tree):
         if knob['kind'] == 'constant':
@@ -81,8 +89,10 @@ def verify_source(knob, root=None):
                      in {'flag', 'env_bool', 'env_int', '_int_env', 'get', 'getenv'})
         if match:
             matches.append(node)
-    if len(matches) != 1 or matches[0].lineno != knob['line']:
-        raise ValueError('source symbol/line mismatch')
+    return root, tree, matches
+
+
+def _check_region(knob, matches, parents):
     node = matches[0]
     while node in parents:
         node = parents[node]
