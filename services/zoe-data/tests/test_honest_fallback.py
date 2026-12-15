@@ -15,7 +15,8 @@ Negative controls, each run for real (code broken, test seen failing, code resto
   C6 ``_compose`` keeps only the first kind -> the several-receipts test fails.
   C7 ``write_tools_ran`` returns False -> the maybe-partial and voice-route tests fail.
   Cpieces: keep holding after the reply diverges from the sentinel -> the release-timing test fails.
-  Cuser: the row read passes the row's OWNER instead of the turn's user -> the other-user test fails.
+  Cuser: ``l.user_id = ?`` replaced by ``? IS NOT NULL`` in the list read (real SQLite) -> the other-user test fails.
+  Cturn: ``write_receipts.since`` ignores ``turn`` -> the unstamped test's other-turn assertion fails.
   C1v: ``voice_line`` returns None -> the voice-route test fails.
 """
 from __future__ import annotations
@@ -25,6 +26,8 @@ import contextvars
 import json
 import time
 from contextlib import asynccontextmanager
+
+import sqlite3
 
 import pytest
 
@@ -81,6 +84,43 @@ def _clean(monkeypatch):
     hf.reset()
 
 
+# The two list tables with the real columns (alembic 0001_initial_schema; server defaults dropped, they are Postgres-only).
+_LIST_TABLES = (
+    "CREATE TABLE lists (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, list_type TEXT NOT NULL DEFAULT "
+    "'shopping', description TEXT, visibility TEXT NOT NULL DEFAULT 'family', deleted INTEGER DEFAULT 0, created_at TEXT, "
+    "updated_at TEXT)",
+    "CREATE TABLE list_items (id TEXT PRIMARY KEY, list_id TEXT NOT NULL, text TEXT NOT NULL, completed INTEGER DEFAULT 0, "
+    "priority TEXT DEFAULT 'normal', category TEXT, quantity TEXT, sort_order INTEGER DEFAULT 0, parent_id TEXT, "
+    "assigned_to TEXT, deleted INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)",
+)
+
+
+class _SqliteDB:
+    """A real in-memory SQLite handle: the production SQL runs as written, so its WHERE clause is what decides."""
+
+    def __init__(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        for ddl in _LIST_TABLES:
+            self.conn.execute(ddl)
+
+    async def execute(self, sql, params):
+        return _Cursor(self.conn.execute(sql, params).fetchone())
+
+
+@pytest.fixture
+def sqldb(monkeypatch):
+    real = _SqliteDB()
+
+    @asynccontextmanager
+    async def _open():
+        yield real
+
+    monkeypatch.setattr(hf, "_open_db", _open)
+    yield real
+    real.conn.close()
+
+
 @pytest.fixture
 def db(monkeypatch):
     fake = _FakeDB({})
@@ -114,6 +154,9 @@ def lane(monkeypatch):
         for d in box["deltas"]:
             if d is _WRITE:
                 _write()
+                continue
+            if callable(d):           # something that happens mid-turn (e.g. another turn writes), after this turn began
+                d()
                 continue
             yield d
 
@@ -242,13 +285,29 @@ async def test_a_row_read_that_times_out_gives_the_kind_only_line(lane, db):
 
 
 @pytest.mark.asyncio
-async def test_a_row_of_another_user_is_never_named(lane, db):
-    """The read is for THAT user: a row the user does not own reads as missing, so the line is kind-only.
-    Control: dropping the user param from the read (the fake then matches any owner) names it and this fails."""
-    db.rows["item-x"] = ("someone-else", {"name": "secret thing", "target": "shopping"})
+async def test_a_row_of_another_user_is_never_named(lane, sqldb):
+    """The read is for THAT user: an item on another user's PERSONAL list reads as missing, so the line is kind-only. The
+    production SQL runs on a real SQLite DB, so only its WHERE clause decides. In-test controls: the user's own personal item
+    and another user's household (``family``) item ARE named, so the read itself works.
+    Control Cuser: ``l.user_id = ?`` replaced by ``? IS NOT NULL`` in ``_NAME_SQL["list"]`` -> the first assertion fails."""
+    c = sqldb.conn
+    c.execute("INSERT INTO lists (id, user_id, name, visibility) VALUES ('list-o', 'member-other-3', 'invented private', 'personal')")
+    c.execute("INSERT INTO lists (id, user_id, name, visibility) VALUES ('list-m', ?, 'invented mine', 'personal')", (UID,))
+    c.execute("INSERT INTO lists (id, user_id, name, visibility) VALUES ('list-f', 'member-other-3', 'shopping', 'family')")
+    c.execute("INSERT INTO list_items (id, list_id, text) VALUES ('item-x', 'list-o', 'invented secret thing')")
+    c.execute("INSERT INTO list_items (id, list_id, text) VALUES ('item-m', 'list-m', 'invented pencils')")
+    c.execute("INSERT INTO list_items (id, list_id, text) VALUES ('item-f', 'list-f', 'invented flour')")
     lane["deltas"] = [_WRITE]
     lane["writes"] = [("list", "item-x")]
     assert _text(await _collect(bd.brain_streaming("add it", "sess-1", UID))) == f"{vp.say('honest_list')} {LOST}"
+    wr.reset()
+    lane["writes"] = [("list", "item-m")]
+    assert _text(await _collect(bd.brain_streaming("add it", "sess-2", UID))) == \
+        f"I added invented pencils to your invented mine list. {LOST}"
+    wr.reset()
+    lane["writes"] = [("list", "item-f")]
+    assert _text(await _collect(bd.brain_streaming("add it", "sess-3", UID))) == \
+        f"I added invented flour to your shopping list. {LOST}"
 
 
 @pytest.mark.asyncio
@@ -267,15 +326,14 @@ async def test_an_unstamped_tool_dispatch_receipt_still_counts(lane, db):
         wr.begin()
         wr.record(UID, "list", "item-other", "tool")
 
+    # A concurrent turn of the same user writes WHILE this turn runs (after it began), stamped with ITS turn, in a context of
+    # its own: the timestamp cannot exclude it, only the turn predicate of ``write_receipts.since`` can.
+    # Control Cturn: ``since`` ignoring ``turn`` -> the other turn's receipt counts and this assertion fails.
+    db.rows["item-other"] = (UID, {"name": "invented other thing", "target": "shopping"})
     lane["writes"] = []
-    lane["deltas"] = [_WRITE, UNREACHABLE]
-
-    async def _run():
-        stream = bd.brain_streaming("hm", "sess-2", UID)
-        contextvars.copy_context().run(_other_turn)   # a concurrent turn of the same user writes, stamped with ITS turn
-        return _text(await _collect(stream))
-
-    assert await _run() == UNREACHABLE
+    lane["unstamped"] = False
+    lane["deltas"] = [lambda: contextvars.Context().run(_other_turn), UNREACHABLE]
+    assert _text(await _collect(bd.brain_streaming("hm", "sess-2", UID))) == UNREACHABLE
 
 
 @pytest.mark.asyncio
