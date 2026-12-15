@@ -76,33 +76,43 @@ PY
 #   rc 12 (probe PASSED, then BEHIND/DIRTY or the CI wait ended unmerged): FRONT of the queue - it was ready and lost its turn to
 #   something else, so it must not wait behind every newer PR (it is still re-probed: the evidence binds to the exact head/tree).
 #   Every other rc keeps today's behaviour: back in the queue.
+# landing_waiting_add <waiting-file> <line>: append under the waiting file's lock (the promoter rewrites that file).
+landing_waiting_add(){
+  ( flock -w 60 8 || true; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1" ) 8>"$1.lock"
+}
+
 # landing_promote_waiting <waiting-file> <pending-file>: every line of the waiting file whose PR is out of draft with ZERO unresolved
-# threads goes back to the pending file (one log line); merged/closed PRs are dropped; anything else (draft, open or unreadable
-# threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it runs) to refill a PR dropped on rc 6.
+# threads goes back to the pending file (APPEND only - the pending file is never rewritten here; one log line); merged/closed PRs are
+# dropped; anything else (draft, open or unreadable threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it
+# runs) to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND, so it never delays a ready batch; it holds the
+# waiting file's lock (one scan at a time; adds wait for it). Bounded: at most once every LANDING_WAITING_EVERY_S (300 s), each gh
+# call capped at 15 s, the whole scan at LANDING_WAITING_BUDGET_S (30 s). Entries the budget did not reach go FIRST next time, so a
+# slow head of the list cannot starve the rest. (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
 landing_promote_waiting(){
-  local wf=$1 pf=$2 pr rest st n keep stamp="$1.checked" now
+  local wf=$1 pf=$2
   [ -s "$wf" ] || return 0
-  # bounded so it never holds up ready voice PRs for long: at most once every ZOE_LANDING_WAITING_EVERY_S (300 s), each gh call capped
-  # at 15 s, and the WHOLE scan capped at ZOE_LANDING_WAITING_BUDGET_S (30 s) - entries not reached stay waiting for the next scan
-  local start budget=${ZOE_LANDING_WAITING_BUDGET_S:-30}
-  now=$(date +%s); [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${ZOE_LANDING_WAITING_EVERY_S:-300}" ] || return 0
-  echo "$now" > "$stamp"; start=$now
-  keep=$(mktemp)
-  while read -r pr rest; do
-    [ -z "$pr" ] && continue
-    if [ $(( $(date +%s) - start )) -ge "$budget" ]; then echo "$pr $rest" >> "$keep"; continue; fi
-    st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$keep"; continue; }
-    case "$st" in MERGED*|CLOSED*) continue;; "OPEN false") ;; *) echo "$pr $rest" >> "$keep"; continue;; esac
-    n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
-    case "$n" in ''|*[!0-9]*) n=unreadable;; esac
-    if [ "$n" = 0 ]; then
-      grep -qE "^$pr " "$pf" 2>/dev/null || echo "$pr $rest" >> "$pf"
-      echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"
-    else
-      echo "$pr $rest" >> "$keep"
-    fi
-  done < "$wf"
-  mv -f "$keep" "$wf"
+  (
+    flock -n 8 || exit 0
+    stamp="$wf.checked"; now=$(date +%s)
+    [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${LANDING_WAITING_EVERY_S:-300}" ] || exit 0
+    echo "$now" > "$stamp"
+    unreached=$(mktemp); kept=$(mktemp)
+    while read -r pr rest; do
+      [ -z "$pr" ] && continue
+      if [ $(( $(date +%s) - now )) -ge "${LANDING_WAITING_BUDGET_S:-30}" ]; then echo "$pr $rest" >> "$unreached"; continue; fi
+      st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { echo "$pr $rest" >> "$kept"; continue; }
+      case "$st" in MERGED*|CLOSED*) continue;; "OPEN false") ;; *) echo "$pr $rest" >> "$kept"; continue;; esac
+      n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
+      case "$n" in ''|*[!0-9]*) n=unreadable;; esac
+      if [ "$n" = 0 ]; then
+        grep -qE "^$pr " "$pf" 2>/dev/null || echo "$pr $rest" >> "$pf"
+        echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"
+      else
+        echo "$pr $rest" >> "$kept"
+      fi
+    done < "$wf"
+    cat "$unreached" "$kept" > "$wf.new" && mv -f "$wf.new" "$wf"; rm -f "$unreached" "$kept"
+  ) 8>"$wf.lock"
 }
 
 landing_requeue_decision(){
