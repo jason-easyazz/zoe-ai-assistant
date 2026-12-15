@@ -34,7 +34,7 @@ _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 # _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
 _vd_mark_ready() {
   printf '%s  %s\n' "$2" "$(_vd_size "$3")" 2>/dev/null > "$1" || {
-    err "$4 is in place and verified, but I could not write its marker file ($1), so I am reporting a failure. Remove whatever is at that path and run this again."
+    err "$4 is in place and verified but I could not write its marker file ($1), so remove whatever is at that path and run this again."
     return 1
   }
 }
@@ -76,7 +76,7 @@ verified_download() {
     replaced=1
   fi
   local rn=""
-  (( replaced )) && rn=" The file already there did not match its checksum and I left it untouched."
+  (( replaced )) && rn=", and the file already there did not match its checksum so I left it untouched"
 
   rm -f "$ready" 2>/dev/null
   if [[ -n "$bytes" ]]; then
@@ -84,7 +84,7 @@ verified_download() {
     (( got > bytes )) && { rm -f "$part" 2>/dev/null; got=0; }
     need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
     if (( have < need )); then
-      err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir. Free up space and run this again.$rn"
+      err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir, so free up space and run this again$rn."
       return 1
     fi
   fi
@@ -92,7 +92,7 @@ verified_download() {
   if [[ -z "$bytes" || ! -f "$part" || "$(_vd_size "$part")" != "$bytes" ]]; then
     # Silent always: progress output on a terminal would print ahead of the one-sentence failure message.
     if ! curl -fL -s --retry 3 -C - -o "$part" "$url"; then
-      err "The download of $name stopped before it finished (network or server problem). Run this again and it will carry on from where it stopped.$rn"
+      err "The download of $name stopped before it finished (network or server problem), so run this again and it will carry on from where it stopped$rn."
       return 1
     fi
   fi
@@ -100,11 +100,11 @@ verified_download() {
   if [[ -n "$sha" ]]; then
     if [[ -n "$bytes" && "$(_vd_size "$part")" != "$bytes" ]] || [[ "$(_vd_hash "$part")" != "$sha" ]]; then
       rm -f "$part" 2>/dev/null
-      err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy. Run this again, and if it repeats check the network.$rn"
+      err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy, so run this again and if it repeats check the network$rn."
       return 1
     fi
   fi
-  mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir.$rn"; return 1; }
+  mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir$rn."; return 1; }
   if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1; fi
   ok "$name downloaded and verified$( (( replaced )) && printf " (replaced a copy that did not match its checksum)")"
   return 0

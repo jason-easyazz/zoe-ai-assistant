@@ -363,6 +363,8 @@ case "$FAKE_HF_MODE" in
   partial) echo part > "$d/router.gguf"; exit 1 ;;
   partial_pinned) echo part > "$d/router.gguf"; printf right > "$d/pinned.gguf"; exit 1 ;;
   empty) : > "$d/router.gguf" ;;
+  none) : ;;
+  mismatch) printf wrong > "$d/pinned.gguf" ;;
 esac
 """
 
@@ -566,3 +568,74 @@ def test_curl_failure_on_a_terminal_prints_only_the_sentence(env):
     lines = [l for l in out.decode().replace("\r", "\n").splitlines() if l.strip()]
     assert p.returncode != 0
     assert len(lines) == 1 and "download of" in lines[0] and "######" not in out.decode(), lines
+
+
+def _one_sentence(r):
+    line = _plain_one_line(r)
+    plain = line.replace("\x1b[0m", "").replace("\x1b[0;31m", "")
+    assert plain.rstrip().endswith("."), line
+    assert ". " not in plain.rstrip()[:-1], line      # a second sentence would show as ". " mid-line
+    return line
+
+
+def _gguf_env(env, tmp_path, hf_mode, pip_noisy=False):
+    bindir = _sandbox(env, tmp_path)
+    env.env["FAKE_HF_MODE"] = hf_mode or "ok"
+    if pip_noisy:
+        (bindir / "pip3").write_text("#!/usr/bin/env bash\necho boom >&2\nexit 1\n"); (bindir / "pip3").chmod(0o755)
+    elif hf_mode is not None:
+        (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    return bindir
+
+
+@pytest.mark.parametrize("case", [
+    "unknown_arg", "lock_missing", "lock_no_entry", "lock_bad_entry", "pin_missing", "mkdir", "space", "curl",
+    "corrupt", "mismatch_curl", "mv", "marker", "pip_fails", "hf_still_missing", "router_mkdir", "hf_fails",
+    "hf_empty", "hf_no_file", "hf_pin_mismatch"])
+def test_every_failure_message_is_one_sentence_on_one_line(env, tmp_path, case):
+    """Every message that precedes a non-zero exit: exactly one line, one sentence (ends with a single full stop, no
+    '. ' mid-line). Control: a6afe8e84 had two- and three-sentence messages (e.g. 'Run this again.' as its own sentence)."""
+    args = ["--models-dir", str(env.models)]
+    if case == "unknown_arg":
+        args = ["--bogus"]
+    elif case == "lock_missing":
+        Path(env.env["ZOE_MODELS_LOCK"]).unlink()
+    elif case == "lock_no_entry":
+        _edit_lock(env, lambda d: d["models"].pop(0))
+    elif case == "lock_bad_entry":
+        _edit_lock(env, lambda d: d["models"][0].update(sha256="nothex"))
+    elif case == "pin_missing":
+        _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
+    elif case == "mkdir":
+        (tmp_path / "blocker").write_text("file"); args = ["--models-dir", str(tmp_path / "blocker" / "m")]
+    elif case == "space":
+        env.env["FAKE_FREE_BYTES"] = "1024"
+    elif case == "curl":
+        _tool(env, "curl", "#!/usr/bin/env bash\nexit 22\n")
+    elif case == "corrupt":
+        env.write_lock(brain_sha="0" * 64)
+    elif case == "mismatch_curl":
+        env.models.mkdir(); (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))
+        _tool(env, "curl", "#!/usr/bin/env bash\nexit 22\n")
+    elif case == "mv":
+        _tool(env, "mv", "#!/usr/bin/env bash\nexit 1\n")
+    elif case == "marker":
+        env.models.mkdir(); (env.models / BRAIN).write_bytes(BRAIN_BYTES); (env.models / f"{BRAIN}.ready").mkdir()
+    else:   # router cases
+        args += ["--with-router"]
+        mode = {"hf_fails": "partial", "hf_empty": "empty", "hf_no_file": "none", "hf_pin_mismatch": "mismatch"}.get(case, "ok")
+        if case == "pip_fails":
+            _gguf_env(env, tmp_path, None, pip_noisy=True)
+        elif case == "hf_still_missing":
+            bindir = _gguf_env(env, tmp_path, None)
+            (bindir / "pip3").write_text("#!/usr/bin/env bash\nexit 0\n"); (bindir / "pip3").chmod(0o755)
+        else:
+            _gguf_env(env, tmp_path, mode)
+        if case == "router_mkdir":
+            (tmp_path / "models").write_text("file"); args = ["--models-dir", str(tmp_path / "m2"), "--with-router"]
+        if case == "hf_pin_mismatch":
+            _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                           "sha256": _sha(b"right"), "bytes": 5}))
+    r = subprocess.run(["bash", str(SCRIPT), *args], env=env.env, capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0, (case, r.stdout)
+    _one_sentence(r)

@@ -35,7 +35,7 @@ while [[ $# -gt 0 ]]; do
     --models-dir) MODELS_DIR="$2"; shift 2 ;;
     --with-router) WITH_ROUTER=1; shift ;;
     -h|--help) grep '^#' "$0" | grep -v '^#!' | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) die "Unknown argument: $1" ;;
+    *) die "I do not know the option $1, so run this with --help to see the choices." ;;
   esac
 done
 
@@ -97,18 +97,18 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
       log "Installing huggingface_hub CLI…"
       piplog="$(mktemp "${TMPDIR:-/tmp}/zoe-hf-install.XXXXXX" 2>/dev/null)" || piplog="${TMPDIR:-/tmp}/zoe-hf-install.log"
       pip3 install -U "huggingface_hub[cli]" >"$piplog" 2>&1 \
-        || die "I could not install the Hugging Face tool the router download needs (details are in $piplog). Run: pip3 install -U 'huggingface_hub[cli]'"
+        || die "I could not install the Hugging Face tool the router download needs (details are in $piplog), so run pip3 install -U 'huggingface_hub[cli]' yourself and try again."
     fi
     HF="hf"; have_cmd hf || HF="huggingface-cli"
     have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
     mkdir -p "$ROUTER_DIR" 2>/dev/null || die "I could not create the folder $ROUTER_DIR, so the router decoder was not downloaded."
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 \
-      || { router_discard_unproven; die "The router decoder download failed part way, so I removed any file that was not proven good. Run this again, or skip --with-router."; }
+      || { router_discard_unproven; die "The router decoder download failed part way, so I removed any file that was not proven good and you can run this again or skip --with-router."; }
     if ! router_prune; then
       case "$ROUTER_WHY" in
-        none) die "The router decoder download produced no model file; it is built on the box, so skip --with-router." ;;
-        empty) die "The router decoder download left an empty model file, so I removed it. Run this again, or skip --with-router." ;;
-        *) die "The router decoder file does not match its pinned checksum, so I removed it. Run this again." ;;
+        none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
+        empty) die "The router decoder download left an empty model file, so I removed it and you can run this again or skip --with-router." ;;
+        *) die "The router decoder file does not match its pinned checksum, so I removed it and you can run this again." ;;
       esac
     fi
     ok "router model downloaded (not checksum-verified: the router is replaced by design, so it is not pinned)"
