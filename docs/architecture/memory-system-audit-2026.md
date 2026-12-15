@@ -5,6 +5,8 @@ date: 2026-07-09
 scope: Zoe memory subsystem vs the 2026 agent-memory field + best-practice gap analysis
 ---
 
+> A July 2026 snapshot, superseded by the October loss audit and the [forget-reach register](../knowledge/forget-reach.md).
+
 # Zoe Memory System — Audit & Field Comparison (2026)
 
 **Verdict:** Zoe's memory system is *mature and closely aligned with 2026 best

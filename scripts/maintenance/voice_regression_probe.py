@@ -185,6 +185,14 @@ VAD_MIN_USABLE = 8
 # Newest-first scan budget: off-format members (24 kHz resamples, non-RIFF) are
 # skipped, so look past N — but boundedly, never the whole 1000+ file corpus.
 VAD_SCAN_FACTOR = 4
+# Near-silent captures are not speech the model missed - there is no speech in them. The panel keeps 4.64 s
+# recordings of false wakes; on 2026-11-29 and again 2026-12-07 a few of them among the newest 24 tipped this
+# stage under its floor and failed unrelated PRs (each time they were moved to quarantine by hand). All 11
+# quarantined false wakes peak at <= 1068 of 32767; the quietest real speech among the newest 96 clips on
+# 2026-12-07 peaks at 1525. A clip whose loudest sample is below this floor is SKIPPED (counted in
+# `silent_skipped`, never scored). It cannot hide a dead model: a dead VAD still scores ~0 on every audible
+# clip, and too few audible clips is a "skip", never a pass.
+VAD_SILENT_PEAK = 1200           # int16 peak amplitude (~3.7% of full scale)
 VAD_FRAME_BYTES = 640            # 20 ms of int16 @16 kHz — the live frame size
 VAD_DEFAULT_MODEL_PATH = "/home/zoe/models/silero_vad.onnx"  # mirrors voice_vad
 VAD_STAGE_MIN_MEM_MB = 400       # the stage peaks ~100 MB; never OOM the box for it
@@ -334,6 +342,29 @@ FLAKY_FAIL_MIN = 2        # failures (of 3 runs) that make a clip regressed
 # so each clip gets at most FLAKY_EXTRA_RUNS + 1 retries (a count, never a loop). The
 # extra retry is decisive: OK passes the clip (listed flaky), CANT_DO/ERROR/EMPTY fail it.
 FLAKY_EMPTY_RERUNS = 1
+
+
+def router_watch_block(report: dict[str, Any], baseline: dict[str, Any] | None,
+                       owner_labels: dict[str, dict[str, Any]], sample_dir: str) -> dict[str, Any] | None:
+    """The artifact's ``router_watch`` block for this replay (None if it cannot be derived).
+    Informational only (router promotion, docs/knowledge/router-promotion-2026-12.md)."""
+    try:
+        ids = baseline_clip_ids(baseline) or None
+        return vcc.router_watch(report.get("rows") or [], baseline, owner_labels or {}, ids,
+                                lambda r: _row_clip_id(r, sample_dir))
+    except Exception:  # noqa: BLE001 - an informational block must never break the probe
+        return None
+
+
+def router_watch_line(w: dict[str, Any] | None) -> str:
+    """One console line: counts only, never a transcript."""
+    if not w:
+        return "router watch: n/a (no per-clip route labels to compare)"
+    return (f"router watch (informational): recall_memory handed back "
+            f"{w['recall_memory_handed_back']}/{w['recall_memory_expected']} "
+            f"(+{w['recall_memory_other_tool']} other tool); chat clips now acting "
+            f"{w['chat_now_tool']}/{w['chat_expected']}; unjudged {w['unjudged']} "
+            f"- expected = owner label, else baseline route labels")
 
 
 def _profile_of(baseline: dict[str, Any] | None) -> dict[str, dict[str, Any]] | None:
@@ -934,6 +965,7 @@ def _vad_block(status: str, reason: str = "", **fields: Any) -> dict[str, Any]:
         "status": status,            # pass | fail | skip | error
         "reason": reason,
         "clips": 0,                  # usable clips actually scored
+        "silent_skipped": 0,         # near-silent captures (peak < VAD_SILENT_PEAK) left out
         "speech_detected": 0,        # clips whose peak prob reached the threshold
         "pass_frac": None,
         "min_pass_frac": VAD_MIN_PASS_FRAC,
@@ -984,13 +1016,25 @@ def _vad_model_path(vad_mod: Any) -> str:
     return os.environ.get("ZOE_SILERO_VAD_MODEL", "").strip() or VAD_DEFAULT_MODEL_PATH
 
 
-def _newest_usable_clips(sample_dir: str, n: int) -> list[bytes]:
+def _pcm_peak(raw: bytes) -> int:
+    """Largest absolute int16 sample in little-endian mono PCM (0 for empty)."""
+    import array
+    a = array.array("h")
+    a.frombytes(raw[: len(raw) - len(raw) % 2])
+    if sys.byteorder != "little":
+        a.byteswap()
+    return max((abs(x) for x in a), default=0)
+
+
+def _newest_usable_clips(sample_dir: str, n: int, stats: dict[str, int] | None = None) -> list[bytes]:
     """PCM of the newest `n` USABLE corpus clips (16 kHz mono int16), newest first.
 
     Newest by capture time (mtime, name tiebreak) and TOP-LEVEL only — the same
     selection semantics as replay_samples._select, so quarantine-*/ captures
     never re-enter. Off-format members are skipped, not failed: they are a
-    known corpus fact (24 kHz resamples, non-RIFF), not a VAD bug."""
+    known corpus fact (24 kHz resamples, non-RIFF), not a VAD bug. Near-silent
+    members (peak below VAD_SILENT_PEAK: false-wake captures) are skipped the
+    same way and counted in ``stats["silent_skipped"]`` when ``stats`` is given."""
     import wave
 
     paths = glob.glob(os.path.join(sample_dir, "*.wav"))
@@ -1009,11 +1053,16 @@ def _newest_usable_clips(sample_dir: str, n: int) -> list[bytes]:
             with wave.open(p, "rb") as w:
                 if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (16000, 1, 2):
                     continue
-                out.append(w.readframes(w.getnframes()))
+                raw = w.readframes(w.getnframes())
         except (wave.Error, OSError, EOFError):
             # NARROW on purpose: an unreadable member is corpus hygiene; a broad
             # except would also swallow a real failure and shrink the sample.
             continue
+        if _pcm_peak(raw) < VAD_SILENT_PEAK:
+            if stats is not None:
+                stats["silent_skipped"] = stats.get("silent_skipped", 0) + 1
+            continue
+        out.append(raw)
     return out
 
 
@@ -1048,19 +1097,22 @@ def run_vad_check(service_dir: str, sample_dir: str, clips: int, *,
         threshold = float(vad_mod.speech_threshold())
     except Exception:
         threshold = 0.5
-    pcm = _newest_usable_clips(sample_dir, clips)
+    sel: dict[str, int] = {}
+    pcm = _newest_usable_clips(sample_dir, clips, sel)
+    silent = sel.get("silent_skipped", 0)
     if len(pcm) < min_usable:
         return _vad_block("skip", f"only {len(pcm)} usable 16k mono clips in the newest "
-                          f"slice of {sample_dir} (< {min_usable}) — corpus too thin "
-                          "to judge the model", clips=len(pcm), threshold=threshold,
-                          model=model)
+                          f"slice of {sample_dir} (< {min_usable}; {silent} near-silent "
+                          "skipped) — corpus too thin to judge the model", clips=len(pcm),
+                          silent_skipped=silent, threshold=threshold, model=model)
     peaks: list[float] = []
     for raw in pcm:
         vad = vad_mod.create_vad()      # fresh recurrent state per clip, as live
         if vad is None:
             return _vad_block("fail", f"model present at {model_path} but create_vad() "
                               "returned None — the service would silently fall back to "
-                              "RMS energy VAD", threshold=threshold, model=model)
+                              "RMS energy VAD", threshold=threshold, silent_skipped=silent,
+                              model=model)
         peak = 0.0
         for i in range(0, len(raw), VAD_FRAME_BYTES):   # 20 ms frames, streaming state
             peak = max(peak, float(vad.process(raw[i:i + VAD_FRAME_BYTES])))
@@ -1070,6 +1122,7 @@ def run_vad_check(service_dir: str, sample_dir: str, clips: int, *,
     frac = detected / len(peaks)
     ordered = sorted(peaks)
     fields = dict(clips=len(peaks), speech_detected=detected, pass_frac=round(frac, 3),
+                  silent_skipped=silent,
                   threshold=threshold,
                   min_max_prob=[round(ordered[0], 4), round(ordered[-1], 4)],
                   median_max_prob=round(ordered[len(ordered) // 2], 4), model=model)
@@ -1359,7 +1412,8 @@ def emit_result(args, *, status: str, summary: dict[str, Any],
                 speed_comparison: str = "not-applicable",
                 flaky: dict[str, Any] | None = None,
                 clip_eval: dict[str, Any] | None = None,
-                cold: dict[str, Any] | None = None) -> dict[str, Any]:
+                cold: dict[str, Any] | None = None,
+                router_watch: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write the durable, machine-readable RESULT ARTIFACT — on EVERY exit path.
 
     This is the whole point of the gate's hardening: a skip / timeout / error
@@ -1428,6 +1482,11 @@ def emit_result(args, *, status: str, summary: dict[str, Any],
         "clip_summary": (clip_eval or {}).get("summary"),
         "clip_results": list((clip_eval or {}).get("results") or []),
         "self_test": bool(getattr(args, "self_test", False)),
+        # ROUTER-PROMOTION WATCH (voice_clip_checks.router_watch): recall_memory hand-backs and
+        # chat clips that now act, with what each number means. Counts + clip ids only.
+        # INFORMATIONAL: never read by the status above or by voice_gate_check. None when
+        # the run never replayed.
+        "router_watch": router_watch,
     }
     write_json(args.results, payload)
     if is_main_lane_run(payload):
@@ -1714,7 +1773,8 @@ def _vad_stage(args) -> dict[str, Any]:
 
 def _print_vad(vad: dict[str, Any]) -> None:
     if vad.get("status") in ("pass", "fail") and vad.get("clips"):
-        print(f"  VAD: {vad['speech_detected']}/{vad['clips']} newest clips >= "
+        print(f"  VAD: {vad['speech_detected']}/{vad['clips']} newest audible clips "
+              f"({vad.get('silent_skipped', 0)} near-silent skipped) >= "
               f"{vad['threshold']} (floor {vad['min_pass_frac']:.0%}), per-clip peak "
               f"range {vad['min_max_prob']}, model md5 {(vad.get('model') or {}).get('md5')} "
               f"-> {vad['status'].upper()}")
@@ -2167,6 +2227,10 @@ def main(reexec: bool = False) -> int:
         for r in clip_eval["results"]:
             if r["result"] == "fail":
                 print(f"    FAIL clip {r['clip_id']}: {r['why']}")
+    # Router-promotion watch (docs/knowledge/router-promotion-2026-12.md): two counts the
+    # landing session reads on a router replay. Informational - never feeds `status`.
+    router_watch = router_watch_block(report, baseline, owner_labels, args.sample_dir)
+    print(f"  {router_watch_line(router_watch)}")
     for w in warnings:
         print(f"WARN {w}")
     interp = summary.get("interpreter") or {}
@@ -2255,7 +2319,8 @@ def main(reexec: bool = False) -> int:
         reason_parts.append(f"VAD {vad['status'].upper()}: {vad.get('reason')}")
     emit_result(args, status=status, summary=summary, said_vs_did=said_vs_did,
                 speed_deltas=speed_deltas, baseline=baseline, reason="; ".join(reason_parts),
-                vad=vad, speed_comparison=speed_comparison, flaky=flaky, clip_eval=clip_eval, cold=cold)
+                vad=vad, speed_comparison=speed_comparison, flaky=flaky, clip_eval=clip_eval, cold=cold,
+                router_watch=router_watch)
 
     print(f"Results: {args.results}  Trend: {args.trend}  (status={status})")
     if status == "error":

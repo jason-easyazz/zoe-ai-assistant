@@ -42,7 +42,6 @@ TRACE_SURFACES = {
     "chat",
     "voice",
     "memory",
-    "hindsight",
     "graphiti",
     "mempalace",
     "graphify",

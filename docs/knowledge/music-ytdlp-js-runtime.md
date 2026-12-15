@@ -1,7 +1,7 @@
 ---
 type: Runbook
 title: Music path yt-dlp JavaScript runtime
-description: How the live Music Assistant container solves YouTube's nsig/sig JS challenge (MA bakes deno; we only pin the image), the sh -lc PATH artifact that produced a false "no JS runtime" diagnosis, the read-only probe (JS solve + PO-token plugin/server major match), the 2026-09-25 bgutil mismatch outage and the recreate rule, the MA 2.10 setup-flow API break and zoe-data's version switch, the canonical B0.12 recipe (interim step 0, then 2.10.3 adoption), and the apply/rollback procedure with the YouTube Music re-auth risk.
+description: (Live on MA 2.10.16 since 2026-12-14.) How the live Music Assistant container solves YouTube's nsig/sig JS challenge (MA bakes deno; we only pin the image), the sh -lc PATH artifact that produced a false "no JS runtime" diagnosis, the read-only probe (JS solve + PO-token plugin/server major match), the 2026-09-25 bgutil mismatch outage and the recreate rule, the MA 2.10 setup-flow API break and zoe-data's version switch, the canonical B0.12 recipe (interim step 0, then 2.10.16 adoption), and the apply/rollback procedure with the YouTube Music re-auth risk.
 tags: [music, music-assistant, yt-dlp, youtube, deno, bgutil, po-token, docker, operations]
 timestamp: 2026-09-28T00:00:00Z
 ---
@@ -218,14 +218,33 @@ did not load the provider at all). Fixed: the sign-in only saves a cookie that c
 session and that YouTube confirms is signed in, and wipes a stale one first. See
 [incident-runbook.md](incident-runbook.md) §10.
 
-## MA 2.10.x — pinned; adopt ONLY via the B0.12 recipe below
+## MA 2.10.x — pinned and live (2.10.16); the B0.12 recipe below is how it was adopted
 
-The compose pin is **2.10.3** (`sha256:885872224fa5…`, released 2026-09-11, ≥14 d
-old; 2.10.4 clears the 14-day rule on 2026-10-02). It closes the three advisories
-against 2.8.7 — GHSA-5fch-fp25-3g2p (OAuth-callback XSS + bearer-token theft,
-fixed 2.9.9), GHSA-m6c2-h3pf-84q7, GHSA-j369-4c4w-7qmq — which matter because
-`network_mode: host` puts :8095 on the LAN. Stage 1 (`--engine-only`) is green
-(deno 2.9.5).
+The compose pin is **2.10.16** (`sha256:438e425a7490…`, built 2026-12-10, the
+vendor's security update; the owner waived the 14-day hold for it). Like every
+release from 2.9.9 it closes the three advisories against 2.8.7 —
+GHSA-5fch-fp25-3g2p (OAuth-callback XSS + bearer-token theft),
+GHSA-m6c2-h3pf-84q7, GHSA-j369-4c4w-7qmq — which matter because
+`network_mode: host` puts :8095 on the LAN.
+
+**Adopted live 2026-12-14** (2.8.7 → 2.10.16 in one step, steps 2–4 of the recipe
+below, with the image supplied by an override file outside the repo so the live
+checkout stayed clean until this pin merged). What that run showed:
+
+- stage 1 green (deno 2.9.5); the container was healthy in ~10 s; the log shows
+  `Migrated provider setup values into setup_data` and the library schema moving
+  38 → 58 — both one-way, so rollback is the store backup plus the 2.8.7 digest;
+- a fresh container installed yt-dlp 2026.12.12 and bgutil plugin 2.0.2 (server
+  2.0.2: majors match); aiosendspin is 11.0.0, music-assistant-models 1.1.205;
+- every command zoe-data's ≥2.10 path sends still exists in 2.10.16
+  (`config/providers/{setup,reconfigure,get_entries}`, `config/flows/{submit,abort,get}`);
+- AirPlay, Cast, DLNA, Sonos and Sendspin providers loaded and the players
+  registered without re-pairing prompts in the log;
+- YouTube Music came back `cookies have expired` — expected (the container had
+  been stopped for 11 days); the panel **Reconnect** is the fix (step 5);
+- the FULL probe first read UNHEALTHY on a healthy engine: yt-dlp 2026.12 returns
+  an HLS manifest URL for the probe client, with `n`/`sig` as path segments. The
+  probe now accepts both URL shapes and is green.
 
 2.10 changed the provider-config API zoe-data drives (read from the 2.10.3 image
 source, diffed command-by-command against 2.8.7). zoe-data now picks the API by
@@ -249,7 +268,7 @@ On first start 2.10 **migrates `settings.json` one way**
 **rolling back to 2.8.7 needs the store restored from a backup**, not just the old
 digest.
 
-## B0.12 recipe — getting YouTube Music back, then onto 2.10.3
+## B0.12 recipe — getting YouTube Music back, then onto 2.10.x (run for 2.10.16 on 2026-12-14)
 
 **Step 0 — today, on 2.8.7 (no image change).** Fixes the plugin mismatch and the
 stale yt-dlp; keeps the pre-2.10 reconnect path the live zoe-data already speaks.
@@ -264,7 +283,7 @@ scripts/maintenance/music_jsruntime_probe.sh       # HEALTHY, incl. "PO-token pl
 Then re-auth on the panel (the cookies have rotated): **Music → Browse → Sources →**
 amber **Reconnect** on YouTube Music → scan the QR → sign in to Google on the phone.
 
-**Steps 1–6 — the 2.10.3 adoption** (a planned window; YouTube Music re-auth is
+**Steps 1–6 — the 2.10.16 adoption** (a planned window; YouTube Music re-auth is
 needed again at the end):
 
 1. **Deploy zoe-data carrying the version switch** (#1723): sync the live checkout
@@ -273,7 +292,7 @@ needed again at the end):
 2. **Stopped store backup** — consistent SQLite, and root-only files readable:
    ```bash
    docker stop zoe-music-assistant
-   docker run --rm -v /home/zoe/.zoe:/z --entrypoint sh ghcr.io/music-assistant/server:2.10.3 \
+   docker run --rm -v /home/zoe/.zoe:/z --entrypoint sh ghcr.io/music-assistant/server:2.10.16 \
      -c 'tar -C /z -czf /z/music-assistant.backup-$(date +%Y%m%d-%H%M).tgz music-assistant'
    ```
 3. **Re-create on the pinned digest**, replacing (not duplicating) the container in
@@ -293,7 +312,7 @@ needed again at the end):
    reconfigure flow: it must end **Connected**, and a search must return results.
    An amber row that stays amber after a "success" means zoe-data was not
    restarted (step 1).
-6. **Players** — Sendspin moves aiosendspin 4.4.0 → 9.1.1 (PIN pairing changed at
+6. **Players** — Sendspin moves aiosendspin 4.4.0 → 11.0.0 (PIN pairing changed at
    9.0.0): re-pair each Sendspin player that shows as needing setup. The AirPlay
    provider has a new backend with explicit streaming modes (`auto` / `ap2_ptp` /
    `ap2_ntp` / `ap2_compat` / `raop`): play to **"Zoe Panel"** (shairport-sync 5.1,

@@ -11,6 +11,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+import typed_env
 from auth import get_current_user
 from database import get_db
 
@@ -21,7 +22,14 @@ router = APIRouter(prefix="/api/portrait", tags=["portrait"])
 
 def _require_self_or_admin(user: dict, target_user_id: str) -> None:
     """Raise 403 if the requesting user is neither the target nor an admin."""
-    if user["user_id"] != target_user_id and user.get("role") not in ("admin", "family-admin"):
+    if user["user_id"] == target_user_id:
+        return
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): the one admin set
+
+        if not permissions_identity.is_admin_account(user.get("role")):
+            raise HTTPException(status_code=403, detail="Access denied")
+    elif user.get("role") not in ("admin", "family-admin"):
         raise HTTPException(status_code=403, detail="Access denied")
 
 

@@ -187,7 +187,7 @@ def test_each_cue_stores(svc):
 def test_note_that_also_keeps_the_note(svc, monkeypatch):
     seen = []
 
-    async def fake_note(intent, user_id):
+    async def fake_note(intent, user_id, **_kw):
         seen.append((intent.name, intent.slots["content"], user_id))
         return "Saved your note."
 
