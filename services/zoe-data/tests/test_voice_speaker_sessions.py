@@ -270,6 +270,37 @@ def test_household_item_keeps_structure_only_and_only_household_lists(clock):
     assert s2[PANEL].get("household") is None
 
 
+def test_a_named_list_never_enters_the_panel_wide_context(clock):
+    """PRIVACY: the intent router gives a NAMED list as ``{"list_type": "", "list_name": name}`` (``_list_slots``). The empty
+    type is in ``_HOUSEHOLD_LISTS``, so the type check alone let a private list's name and item into the panel-wide item, and
+    the next voice's "show the list" / "remove that" resolved to it. A named (or phrased) list stays in the speaker's own slot.
+    In-test control: an ordinary household shopping add from A still resolves for B, exactly as before.
+    Control run: dropping the ``list_name`` condition from ``_household_item`` made the named-list assertions fail."""
+    import intent_router
+
+    named = intent_router._list_slots("the invented club list")
+    assert named == {"list_type": "", "list_name": "invented club"}, "rig: the router's named-list shape changed"
+    s: dict = {}
+    _say(s, A, "list_add", {"item": "invented present", **named}, "add an invented present to the invented club list")
+    assert s[PANEL].get("household") is None, "a named list entered the panel-wide context"
+    clock.t += 10
+    vss.commit(s, PANEL, B)
+    assert vss.turn_context(s, PANEL, B).resolve_coreference("show the list") == (None, None)
+    assert vss.turn_context(s, PANEL, B).resolve_coreference("remove that") == (None, None)
+    # ... while A's own follow-up still works (refused for B, not broken)
+    assert vss.turn_context(s, PANEL, A).resolve_coreference("show the list") == ("list_get_items",
+                                                                                   {"list_name": "invented club"})
+
+    # control: a household list type still enters the panel-wide context, as before
+    s2: dict = {}
+    _say(s2, A, "list_add", {"item": "invented bread", **intent_router._list_slots("shopping")}, "add invented bread")
+    assert s2[PANEL]["household"].slots == {"item": "invented bread", "list_type": "shopping"}
+    clock.t += 10
+    vss.commit(s2, PANEL, B)
+    assert vss.turn_context(s2, PANEL, B).resolve_coreference("remove that") == ("list_remove_item",
+                                                                                 {"item": "invented bread"})
+
+
 def test_household_item_never_enters_the_brain_prompt(clock):
     """WALL: the household item feeds the coreference resolver and nothing else. What the intent classifier is told about
     "the previous turn" (``intent_router`` reads ``context.last_text`` / ``last_intent``) is the speaker's own only, and no

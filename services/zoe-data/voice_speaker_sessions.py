@@ -266,7 +266,10 @@ def _household_item(intent_name: str, slots: Any) -> Optional[HouseholdNow]:
         return None
     raw = dict(slots or {})
     if intent_name.startswith("list_add"):
-        if str(raw.get("list_phrase") or "").strip() or str(raw.get("list_type") or "").strip().lower() not in _HOUSEHOLD_LISTS:
+        # The router gives a NAMED list as {"list_type": "", "list_name": name}: the empty type alone would pass, so any
+        # named or phrased list stays in the speaker's own slot and never reaches the panel-wide context.
+        if (str(raw.get("list_phrase") or "").strip() or str(raw.get("list_name") or "").strip()
+                or str(raw.get("list_type") or "").strip().lower() not in _HOUSEHOLD_LISTS):
             return None
     keep = HOUSEHOLD_NOW_INTENTS[intent_name]
     kept = raw if keep is None else {k: raw[k] for k in keep if k in raw}
