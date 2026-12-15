@@ -157,5 +157,5 @@ button, the drift home still firing. Then set `ZOE_PANEL_COMPOSE=local` and ask 
 5. A second factor (the owner's phone present) before a private composed card.
 6. Choose where model composing runs (section 2) and set `ZOE_PANEL_COMPOSE_URL`.
 7. Desktop: `ui_compose` still posts to the brain with no slot logic, and the panel's tapped ask (`/api/chat/`) still
-   pays for a composed card the estate discards. The dead `ZOE_COMPOSE_VOICE_BUDGET_S` line is still in the live `.env`.
+   pays for a composed card the estate discards. The dead compose voice-budget line (a flag with no reader) is still in the live `.env`.
 8. The local composer's word lists are English only.
