@@ -894,7 +894,7 @@ test('a no after a yes withdraws it: the hash is cleared and a row that still ca
 });
 
 test('a no said AFTER the errand is queued and BEFORE its worker starts means it never begins; once started it cannot be cancelled', async () => {
-  // Controls run (each in a temp copy, see ERRANDS.md): (a) the lane reading the row's snapshot instead of the live ticket
+  // Controls run, each in a temp copy of the lab: (a) the lane reading the row's snapshot instead of the live ticket
   // -> the withdrawn run started and the first block failed; (b) decide() refusing a no on a queued errand -> the first
   // assertion failed; (c) the workerStarted flag never set -> the last block failed.
   const made = ticketFor();
