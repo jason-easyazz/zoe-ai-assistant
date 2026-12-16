@@ -4944,8 +4944,6 @@ async def voice_command(
                 voice_stt_snap_count.labels(reason=_snap_decision.reason,
                                             safety=_snap.safety if _snap is not None else "none",
                                             mode=_snap_mode).inc()
-                logger.info("STT_SNAP_DECIDE reason=%s safety=%s mode=%s candidates=%d", _snap_decision.reason,
-                            _snap.safety if _snap is not None else "none", _snap_mode, int(_snap_decision.candidates))
             except Exception:  # noqa: BLE001
                 pass
             if _snap is not None:

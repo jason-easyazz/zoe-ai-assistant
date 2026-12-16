@@ -2348,6 +2348,5 @@ dropped on cancel, `voice:done` still sent). Writes, history rows, memory passes
 held. Residual, unchanged and documented in docs/architecture/b1-speculative-turn-start.md: the brain's own session may keep
 the prefix user message when a speculative call is cancelled mid-generation (a sidecar-side fix).
 
-**STT snap trial counters**: `zoe_voice_stt_snap_count{reason,safety,mode}` and one `STT_SNAP_DECIDE reason= safety= mode=
-candidates=` line per decision (counts only), so the shadow week has its denominator (eligible turns by reason), not only
-the snapped rows.
+**STT snap trial counters**: `zoe_voice_stt_snap_count{reason,safety,mode}`, an in-memory counter incremented once per decision
+(no log line on the turn path), so the shadow week has its denominator (eligible turns by reason), not only the snapped rows.

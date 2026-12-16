@@ -470,7 +470,7 @@ def test_follow_up_hearing_note(monkeypatch):
 
 # ── the STT snap trial's counters ────────────────────────────────────────────────────────────────────────────────────────
 
-def test_every_snap_decision_is_counted(monkeypatch):
+def test_every_snap_decision_is_counted(monkeypatch, caplog):
     from voice_metrics import voice_stt_snap_count
     monkeypatch.setenv("ZOE_STT_SNAP", "shadow")
 
@@ -478,8 +478,10 @@ def test_every_snap_decision_is_counted(monkeypatch):
         return sum(s.value for m in voice_stt_snap_count.collect() for s in m.samples if s.name.endswith("_total"))
     before = total()
     seen: list = []
-    _post(_app(monkeypatch, seen, text="turn of the kitchen light"))
+    with caplog.at_level("DEBUG"):
+        _post(_app(monkeypatch, seen, text="turn of the kitchen light"))
     assert total() == before + 1
+    assert "STT_SNAP_DECIDE" not in caplog.text, "the count is in memory; no per-decision log write on the turn path"
 
 
 # ── B1.1: a speculative turn leaves no trace on the screen until it is committed ────────────────────────────────────────
