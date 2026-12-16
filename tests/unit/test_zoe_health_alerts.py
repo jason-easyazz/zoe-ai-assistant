@@ -244,6 +244,38 @@ def test_an_undelivered_dropping_out_summary_is_said_again():
     assert lines and "keeps dropping out" in lines[0]
 
 
+def test_an_owed_dropping_out_summary_is_still_said_after_the_check_recovers():
+    """The summary failed to send (or was queued and then given up by the outbox), and the service came back before the next
+    run: the summary is still said, once, as "back now", and is told only once a delivery confirms it. A queued summary that
+    the outbox DOES deliver late is never said twice.
+    Control run: with ``plan`` ignoring ``flap_owed`` (the old code), the recovery run sent only "My voice is back. It was
+    out for 15 minutes." and the summary was never said."""
+    name = "kokoro-tts :10201"
+    down, up = C(name, False, "x", code="no-answer"), C(name, True, "x", code="ok")
+    _sent, st0 = _replay(SAMPLE[:2] + [(6 * H, 15)], end=6 * H)          # the third drop, one failure in
+    for first, settle in (("failed", None), ("queued", "gives_up")):
+        box = FakeOutbox()
+        st, sent, tried, _h = _cycle([down], st0, 6 * H + 300, [first], box, stored=False)
+        assert sent == [] and "keeps dropping out" in tried[0] and not st[name]["flap"]
+        if settle:
+            getattr(box, settle)()
+        st, sent, tried, held = _cycle([up], st, 6 * H + 900, ["delivered"], box)   # back before the next run
+        assert not held and len(sent) == 1, first
+        assert "keeps dropping out: 3 times" in sent[0] and "It is back now." in sent[0], (first, sent)
+        assert st[name]["flap"] is True and not st[name].get("flap_owed") and not st[name]["owed"]
+        st, sent, _t, _h = _cycle([up], st, 6 * H + 1200, [], box)
+        assert sent == [], "said once"
+    # queued, the service comes back while it is held, then the outbox delivers it late: nothing is said twice
+    box = FakeOutbox()
+    st, _s, tried, _h = _cycle([down], st0, 6 * H + 300, ["queued"], box)
+    st, sent, _t, held = _cycle([up], st, 6 * H + 900, [], box)
+    assert held and sent == []
+    box.retry_delivers(6 * H + 1000)
+    st, sent, _t, held = _cycle([up], st, 6 * H + 1200, [], box)
+    assert not held and sent == [] and st[name]["flap"] is True and not st[name].get("flap_owed")
+    assert sum("keeps dropping out" in m for m in box.received) == 1
+
+
 # ── the planned-window marker ───────────────────────────────────────────────────────────────────────────────────
 
 NOW = 1_800_000_000.0
@@ -1231,6 +1263,29 @@ def test_a_second_outage_still_going_when_the_old_recovery_lands_is_told_from_it
     assert not held and len(sent) == 1 and "15 minutes" in sent[0], sent       # from ITS start (+900), not the first outage's
     assert st[name]["alerted"] and st[name]["since"] == NOW + 900
     assert len(box.received) == 3 and box.overwrites == 0
+
+
+def test_a_second_outage_that_ends_on_the_run_the_old_recovery_lands_is_still_told():
+    """Review thread PRRT_kwDOPZpkks7EvGwR: recovery queued at minute 10, failures at 15, 20 and 25, the recovery lands at 27,
+    healthy at 30. The second outage was promoted untold AND not owed, so the healthy run cleared it unsaid. Now it is owed
+    and its recovery is said once, with its own length. Control run: ``_promote_later`` setting owed=False (the old code)
+    -> ``sent`` was empty and this failed. Control below: a lone failed probe while held is still a blip, not owed."""
+    name, down, up, box, st = _two_outages_setup()
+    for t in (900, 1200, 1500):
+        st, _s, _t, held = _cycle([down], st, NOW + t, [], box)
+        assert held
+    box.retry_delivers(NOW + 1620)
+    st, sent, tried, held = _cycle([up], st, NOW + 1800, ["delivered"], box)
+    assert not held and len(sent) == 1 and "15 minutes" in sent[0], sent
+    assert any(i[0] == NOW + 900 and i[1] == NOW + 1800 for i in st[name]["incidents"]), "kept in the incident history"
+    st, sent, tried, _h = _cycle([up], st, NOW + 2100, [], box)
+    assert sent == [] and tried == [] and len(box.received) == 3 and box.overwrites == 0, "said once"
+    # control: one failed probe while held, then healthy when it lands -> nothing
+    name, down, up, box, st = _two_outages_setup()
+    st, _s, _t, held = _cycle([down], st, NOW + 1500, [], box)
+    box.retry_delivers(NOW + 1620)
+    st, sent, tried, held = _cycle([up], st, NOW + 1800, [], box)
+    assert sent == [] and tried == [] and len(box.received) == 2
 
 
 def test_a_blip_while_the_recovery_is_held_is_not_an_outage():

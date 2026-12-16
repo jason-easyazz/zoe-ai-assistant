@@ -403,12 +403,14 @@ def _down_line(c: Check, w: dict, since: float, now: float) -> str:
     return f"{w['headline']} {w['means']} {when} {todo} ({_code_said(c, w)})"
 
 
-def _flap_line(c: Check, w: dict, incidents: list, now: float) -> str:
+def _flap_line(c: Check, w: dict, incidents: list, now: float, back: bool = False) -> str:
+    """``back``: the summary was owed (never delivered) and the check has recovered since, so it is said with "back now"."""
     done = [i[1] - i[0] for i in incidents if i[1]]
     each = f", for about {say_duration(sum(done) / len(done))} each time" if done else ""
-    over = f" {_overrun_said(c, w, now)} {TODO_OVERRUN}" if c.overrun else ""
+    over = f" {_overrun_said(c, w, now)} {TODO_OVERRUN}" if c.overrun and not back else ""
+    state = "It is back now." if back else "It is out again now."
     return (f"{_cap(w['noun'])} keeps dropping out: {len(incidents)} times in the last "
-            f"{say_duration(now - incidents[0][0])}{each}. It is out again now.{over} When it is out: {w['means']} "
+            f"{say_duration(now - incidents[0][0])}{each}. {state}{over} When it is out: {w['means']} "
             f"Rather than message you every time, I'll only tell you if a drop lasts more than "
             f"{say_duration(FLAP_LONG_S)}, and once it has stayed steady for {say_duration(FLAP_WINDOW_S)}. "
             f"({w['tech']}: keeps dropping out{', window overran' if c.overrun else ''})")
@@ -587,7 +589,15 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
         elif c.ok:
             for i in incidents:
                 i[1] = now if i[1] is None else i[1]
-            if s["alerted"] or s.get("owed"):     # owed: an outage whose alert never got through is still reported, once
+            owed_flap = [i for i in incidents if _incident_told(i) or i[0] == s.get("since")] if s.get("flap_owed") else []
+            if len(owed_flap) >= FLAP_COUNT:
+                # a "keeps dropping out" summary that never got through is still owed after the check came back: it is said
+                # now (as "back now"), in place of the plain recovery line, and kept owed until a delivery confirms it
+                w = words(c)
+                others.append((_flap_line(c, w, owed_flap, now, back=True), "flap", c.name, w["noun"]))
+                _mark_told(incidents, s.get("since"))
+                s.update(flap=True, flap_n=len(owed_flap), flap_owed=False)
+            elif s["alerted"] or s.get("owed"):     # owed: an outage whose alert never got through is still reported, once
                 since = s.get("since")
                 if since is not None and s.get("back_at"):   # said late: the length runs to when it came BACK, not to now
                     since += now - s["back_at"]
@@ -601,6 +611,7 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
                 incidents = []
             s.update(fails=0, alerted=False, since=None, owed=False)
             s.pop("back_at", None)
+            s.pop("flap_owed", None)
         else:
             s.pop("back_at", None)                 # out again before its recovery was told: one longer outage
             if not s["fails"] or s.get("since") is None:
@@ -623,7 +634,7 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
                               and (_incident_told(i) or i[0] == s["since"])]
                     if len(recent) >= FLAP_COUNT:
                         others.append((_flap_line(c, words(c), recent, now), "flap", c.name, words(c)["noun"]))
-                        s.update(flap=True, flap_n=len(recent), owed=False)
+                        s.update(flap=True, flap_n=len(recent), owed=False, flap_owed=False)
                     else:
                         downs.append((c, words(c), s["since"]))
                         s.update(alerted=True, owed=False)
@@ -746,7 +757,7 @@ def _apply_told(s: dict, told: dict, parked_ts: float) -> dict:
     if kind in ("down", "long"):
         s.update(alerted=True, owed=False)
     elif kind == "flap":
-        s.update(flap=True, flap_n=told.get("flap_n") or 0, owed=False)
+        s.update(flap=True, flap_n=told.get("flap_n") or 0, owed=False, flap_owed=False)
     elif kind == "up":
         # the recovery was said, so that outage is CLOSED: its incident ends when the check came back, and its failure
         # streak and start no longer count. Without this a single later failure would be reported at once as the old outage
@@ -777,7 +788,16 @@ def _promote_later(s: dict) -> None:
     if not L:
         return
     if L.get("since") is not None:
-        s.update(since=L["since"], fails=int(L.get("fails") or 0), alerted=False, owed=False)
+        fails = int(L.get("fails") or 0)
+        # already a real outage (FAILS_TO_ALERT failures) whose alert could not be sent while the message was held: it is
+        # OWED, so a recovery on the very next run still says it ("back, out for ...") instead of clearing it unsaid
+        # (while dropping out, a short drop is suppressed by design, exactly as ``plan`` does: counted, not owed)
+        real = fails >= FAILS_TO_ALERT
+        s.update(since=L["since"], fails=fails, alerted=False, owed=real and not s.get("flap"))
+        if real and not any(i[0] == L["since"] for i in s["incidents"]):
+            s["incidents"] = s["incidents"] + [[L["since"], None, bool(s.get("flap"))]]
+            if s.get("flap"):
+                s["flap_n"] = s.get("flap_n", 0) + 1
     elif L.get("back") is not None:
         began = L["back"] - float(L.get("dur") or 0.0)
         s.update(since=began, fails=0, alerted=False, owed=True, back_at=L["back"])
@@ -892,7 +912,8 @@ def run_cycle(checks: list[Check], state: dict, now: float, deliver: Optional[Ca
 def undelivered(state_before: dict, state_after: dict) -> dict:
     """The state to persist when this run's alerts were NOT delivered: a DOWN that did not reach anyone stays
     pending (alerted=False) so the next run retries it, instead of being recorded as sent and never repeated. The same
-    holds for a "keeps dropping out" summary (flap): undelivered, it is said again next run."""
+    holds for a "keeps dropping out" summary (flap): undelivered, it is said again next run, and still said if the check
+    has recovered by then (``flap_owed``; ``plan`` says it as "back now")."""
     out = dict(state_after)
     for name, s in state_after.items():
         if not isinstance(s, dict) or name == QUEUED_KEY:
@@ -903,7 +924,7 @@ def undelivered(state_before: dict, state_after: dict) -> dict:
             out[name] = {**out[name], "alerted": False}
             reverted = True
         if s.get("flap") and not before.get("flap"):
-            out[name] = {**out[name], "flap": False}
+            out[name] = {**out[name], "flap": False, "flap_owed": True}     # the summary itself stays owed, even once back
             reverted = True
         if reverted:      # not heard: it does not count toward dropping out, and its recovery is still owed
             incidents = [list(i) for i in out[name].get("incidents", [])]

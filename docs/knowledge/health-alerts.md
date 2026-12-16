@@ -46,7 +46,8 @@ more human, not like reading a log".
   A planned window that overran keeps its guidance here too: the summary and the long-drop line name the window and
   say someone technical may need to start it again (never "it normally restarts by itself").
 - Deterministic English, no model call. Delivery goes through the same outbox (`send_run`, `undelivered`); an undelivered
-  summary is retried like an undelivered outage alert. Exact texts: `tests/unit/test_zoe_health_alerts.py`.
+  summary is retried like an undelivered outage alert, and is still said (as "It is back now") if the service came back
+  before it got through. Exact texts: `tests/unit/test_zoe_health_alerts.py`.
 
 ## What each check means
 
