@@ -120,7 +120,9 @@ def _log(p: list, clock) -> None:
     try:
         ms = int(round((clock() - p[0]) * 1000))
         ev = p[1] if p[1] in EVENTS else "other"
-        logger.info("ALARM_RING_SEEN event=%s ms=%d changes=%d", ev, ms if 0 <= ms <= STALE_MS else -1, p[2])
+        import perf_summary  # the one off-loop log mechanism: a line written on the event loop must not block it
+
+        perf_summary.emit(logger, "ALARM_RING_SEEN event=%s ms=%d changes=%d", ev, ms if 0 <= ms <= STALE_MS else -1, p[2])
     except Exception:  # noqa: BLE001
         pass
 

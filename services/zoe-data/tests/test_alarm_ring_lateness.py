@@ -37,6 +37,8 @@ def _clean():
 
 
 def _lines(caplog):
+    import perf_summary
+    perf_summary.flush()                                          # a line written on a running loop is emitted by the perf-summary thread
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("ALARM_RING_SEEN")]
 
 
@@ -201,3 +203,51 @@ def test_a_delete_after_an_edit_of_a_ringing_alarm_is_not_counted_twice():
     arl.seen_by_panel(clock=clk)
     arl.changed("deleted", {"id": "e1"}, clock=clk)                        # no longer ringing: not a second change
     assert arl._pending is None
+
+
+def _blocking_handler(logger_name):
+    """A handler that blocks until released: a log write made ON the event loop would hang the loop here."""
+    import threading
+
+    entered, release, seen = threading.Event(), threading.Event(), []
+
+    class Slow(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            release.wait(5)
+            seen.append((record.getMessage(), threading.get_ident()))
+
+    lg = logging.getLogger(logger_name)
+    handler = Slow()
+    lg.addHandler(handler)
+    lg.setLevel(logging.INFO)
+    return lg, handler, entered, release, seen
+
+
+def test_the_line_is_written_off_the_event_loop_through_perf_summary():
+    """Called with a loop running (the panel's ring-state read), the log write must not run on the loop: the handler blocks
+    until released and finish_read still returns. Control: with ``logger.info`` back in ``_log`` the handler runs inline and
+    ``seen`` is already filled when the call returns (the loop would be stuck for the whole write)."""
+    import asyncio
+    import threading
+
+    import perf_summary
+    lg, handler, entered, release, seen = _blocking_handler("alarm_ring_lateness")
+    clk = Clock()
+
+    async def on_loop():
+        arl.changed("rang", {"id": "a"}, clock=clk)
+        clk.t += 1
+        arl.finish_read(arl.begin_read(), clock=clk)              # returned although the handler is still blocked
+        return threading.get_ident()
+
+    try:
+        loop_thread = asyncio.run(asyncio.wait_for(on_loop(), 3))
+        assert not seen
+        release.set()
+        perf_summary.flush()
+        assert entered.is_set() and len(seen) == 1 and seen[0][0].startswith("ALARM_RING_SEEN ")
+        assert seen[0][1] != loop_thread
+    finally:
+        release.set()
+        lg.removeHandler(handler)

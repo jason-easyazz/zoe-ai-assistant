@@ -1019,7 +1019,9 @@ def log_held_after_forget(path: str, user_id, *, pattern=None, texts=None) -> No
     """One ``FORGET_CORRECTION_HELD path=<enum> held=<n> live=<n>`` INFO line at a forget's completion. Never raises."""
     try:
         held, live = held_after_forget(user_id, pattern=pattern, texts=texts)
-        logger.info("FORGET_CORRECTION_HELD path=%s held=%d live=%d", path if path in FORGET_HELD_PATHS else "other", held, live)
+        import perf_summary  # the one off-loop log mechanism: a forget runs on the event loop and must not block it on a log write
+
+        perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", path if path in FORGET_HELD_PATHS else "other", held, live)
     except Exception:  # noqa: BLE001
         pass
 

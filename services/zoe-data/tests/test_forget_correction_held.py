@@ -43,6 +43,8 @@ def seeded():
 
 
 def _lines(caplog):
+    import perf_summary
+    perf_summary.flush()                                          # a line written on a running loop is emitted by the perf-summary thread
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("FORGET_CORRECTION_HELD")]
 
 
@@ -298,3 +300,47 @@ def test_the_instrument_still_sees_a_correction_a_forget_left_behind(forget_env,
     res = run(forget_topic.forget(_Svc(("r1", "The book club meets at the library")), A, "the book club"))
     assert res.forgotten == 1
     assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]
+
+
+def _blocking_handler(logger_name):
+    """A handler that blocks until released: a log write made ON the event loop would hang the loop here."""
+    import threading
+
+    entered, release, seen = threading.Event(), threading.Event(), []
+
+    class Slow(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            release.wait(5)
+            seen.append((record.getMessage(), threading.get_ident()))
+
+    lg = logging.getLogger(logger_name)
+    handler = Slow()
+    lg.addHandler(handler)
+    lg.setLevel(logging.INFO)
+    return lg, handler, entered, release, seen
+
+
+def test_the_line_is_written_off_the_event_loop_through_perf_summary():
+    """A forget runs on the event loop: with a loop running, the log write must not block it. The handler blocks until
+    released and log_held_after_forget still returns. Control: with ``logger.info`` back in it the handler runs inline and
+    ``seen`` is filled when the call returns."""
+    import threading
+
+    import perf_summary
+    lg, handler, entered, release, seen = _blocking_handler("value_correction")
+
+    async def on_loop():
+        vc.log_held_after_forget("member", A)                     # returned although the handler is still blocked
+        return threading.get_ident()
+
+    try:
+        loop_thread = asyncio.run(asyncio.wait_for(on_loop(), 3))
+        assert not seen
+        release.set()
+        perf_summary.flush()
+        assert entered.is_set() and len(seen) == 1 and seen[0][0] == "FORGET_CORRECTION_HELD path=member held=3 live=3"
+        assert seen[0][1] != loop_thread
+    finally:
+        release.set()
+        lg.removeHandler(handler)
