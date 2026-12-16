@@ -11,7 +11,7 @@
 # <name>.part (resumable), is renamed only after size + sha256 match, then <name>.ready is written last. A failure is one
 # plain sentence and a non-zero exit; an existing good file is never deleted. A file whose sha256 or size is UNSET/missing in the
 # lock is never installed: an existing one is kept untouched, a missing one is refused; a router file with an incomplete lock entry is refused too. The router decoder (not pinned) must
-# download with exit 0 and a non-empty .gguf, else the partial file is removed so the next run tries again. Overrides: ZOE_MODELS_LOCK, ZOE_MODEL_BASE_URL.
+# download with exit 0 and a non-empty .gguf, else the partial file is removed so the next run tries again. Overrides: ZOE_MODELS_LOCK, MODEL_DOWNLOAD_BASE_URL.
 #
 # Usage:
 #   scripts/setup/download_gguf_models.sh [--models-dir DIR] [--with-router]
@@ -45,7 +45,7 @@ done
 # shellcheck source=scripts/setup/lib/verified_download.sh
 source "${ROOT_DIR}/scripts/setup/lib/verified_download.sh"
 LOCK="${ZOE_MODELS_LOCK:-${ROOT_DIR}/models.lock}"
-BASE_URL="${ZOE_MODEL_BASE_URL:-https://huggingface.co/${BRAIN_REPO}/resolve/main}"
+BASE_URL="${MODEL_DOWNLOAD_BASE_URL:-https://huggingface.co/${BRAIN_REPO}/resolve/main}"
 
 step "Gemma 4 E4B-QAT brain + MTP drafter → ${MODELS_DIR}"
 verified_download "$MODELS_DIR" "$BRAIN_FILE" "${BASE_URL}/${BRAIN_FILE}" "$LOCK" || exit 1
