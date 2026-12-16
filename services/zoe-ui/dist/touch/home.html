@@ -1341,7 +1341,6 @@
 <!-- before the estate script: a ?domain=memories arrival calls into it during boot -->
 <script src="/js/touch-memories-space.js?v=mem-1"></script>
 <script src="/js/touch-transcript-check.js?v=tc-1"></script>
-<script src="/js/touch-check-zoe.js?v=cz-1"></script>
 <script src="/js/touch-alarm-sound.js?v=as-1"></script>
 <script src="/js/touch-alarms.js?v=al-4"></script>
 <script>
@@ -1977,7 +1976,7 @@
     apiGet('/api/panels/'+encodeURIComponent(_panelDevId())+'/config').then(function(d){
       if(!d||!Array.isArray(d.pinned)){unknown();return;}
       _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;
-      _czOn=d.check_zoe===true;if(_czOn&&_cur==='settings')wireSetCheckZoe();   // ZOE_CHECK_PAGE: from THIS live answer only, never the cache
+      _czOn=d.check_zoe===true;if(_czOn)czLoad(function(){if(_cur==='settings')wireSetCheckZoe();});   // ZOE_CHECK_PAGE: from THIS live answer only, never the cache
       if(d.routines===true)routinesOn();   // ZOE_ROUTINES on: the server says so in the config it already sends; off: no key, nothing runs
       cb&&cb();
     }).catch(unknown);
@@ -4889,6 +4888,14 @@
   // quiet:true - an optional page's failure must not flip the global "Can't reach Zoe" indicator.
   function czRequest(path){return zfetch(path,{headers:{'X-Session-ID':sid()},credentials:'include',quiet:true})
     .then(function(r){return r.json().then(function(j){return {status:r.status,json:j};},function(){return {status:r.status,json:null};});});}
+  // ZOE_CHECK_PAGE off (no `check_zoe` in the panel config): the script is never requested and no element is made.
+  function czLoad(cb){
+    if(czMod()){cb();return;}
+    if(_czScript)return;
+    try{var sc=document.createElement('script');_czScript=sc;sc.src='/js/touch-check-zoe.js?v=cz-1';sc.async=true;
+      sc.onload=function(){cb();};sc.onerror=function(){_czScript=null;};document.head.appendChild(sc);}catch(e){_czScript=null;}
+  }
+  var _czScript=null;
   function czMod(){return (typeof window!=='undefined'&&window.ZoeCheckZoe)||null;}
   function wireSetCheckZoe(){
     var row=document.getElementById('setCheckZoe'),CZ=czMod();if(!_czOn||!row||!CZ)return;

@@ -188,16 +188,20 @@ async def check_speech_output(ctx: _Ctx) -> str:
     return "slow" if d.get("degraded") else "ok"
 
 
-async def check_home_bridge(ctx: _Ctx) -> str:
+async def _probe_off_loop(name: str) -> str:
+    """``self_model.probe`` re-reads its neutral JSON file on every call (blocking disk I/O), so it runs on a worker thread
+    under its own short-lived loop, never on the server's event loop. Its own cache and timeout apply unchanged."""
     import self_model
 
-    return "ok" if await self_model.probe("home") == "ok" else "down"
+    return await asyncio.to_thread(lambda: asyncio.run(self_model.probe(name)))
+
+
+async def check_home_bridge(ctx: _Ctx) -> str:
+    return "ok" if await _probe_off_loop("home") == "ok" else "down"
 
 
 async def check_music(ctx: _Ctx) -> str:
-    import self_model
-
-    state = await self_model.probe("music")
+    state = await _probe_off_loop("music")
     return state if state in ("ok", "asleep") else "down"
 
 

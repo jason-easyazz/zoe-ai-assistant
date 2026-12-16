@@ -222,6 +222,33 @@ const run = (box, code) => vm.runInContext(code, box);
   check('control: a chat without session id is seen', () => red('chatSession', plant('if(th)cb.session_id=th;', '')));
   check('control: a dead agenda row is seen', () => red('agendaTap', plant("show('day');editEvent(e)", "show('day')")));
   check('control: a typed field in Settings is seen', () => red('settingsScreen', plant("'<div class=\"srow2\"><span>No pendant linked to you yet</span></div>'", "'<input type=\"text\" id=\"pendCode\">'")));
+  // Check Zoe is off by default: with ZOE_CHECK_PAGE off the page requests and creates NOTHING for its script; on, it loads it.
+  check('no static check-zoe script tag: a flag-off page loads nothing extra', () => assert(!/<script[^>]*touch-check-zoe\.js/.test(HOME)));
+  {
+    const ld = /function czLoad\(cb\)\{[\s\S]*?\n  \}\n  var _czScript=null;/.exec(HOME);
+    const cfgLine = /_czOn=d\.check_zoe===true;if\(_czOn\)czLoad\(function\(\)\{[^\n]*?\}\);/.exec(HOME);
+    check('the loader and the config line are present', () => assert(ld && cfgLine));
+    const mkCz = (cfg) => {
+      const added = [];
+      const b = { _czOn: false, _cur: 'day', d: cfg, added, window: {}, wired: 0, wireSetCheckZoe() { b.wired++; },
+        document: { createElement: () => ({}), head: { appendChild: (e) => added.push(e) } } };
+      vm.createContext(b);
+      vm.runInContext(ld[0] + '\nfunction czMod(){return window.ZoeCheckZoe||null;}\n' + cfgLine[0].replace(/_cur===/g, '_cur==='), b);
+      return b;
+    };
+    const off = mkCz({ pinned: [] });                       // flag off: the panel config carries no check_zoe key
+    check('flag off: no script element and no request for it', () => { assert.strictEqual(off.added.length, 0); assert.strictEqual(off._czOn, false); });
+    const on = mkCz({ pinned: [], check_zoe: true });
+    check('flag on: the script is added once, and wires the row only after it loads', () => {
+      assert.strictEqual(on.added.length, 1); assert.strictEqual(on.added[0].src, '/js/touch-check-zoe.js?v=cz-1');
+      on._cur = 'settings'; on.window.ZoeCheckZoe = {}; on.added[0].onload(); assert.strictEqual(on.wired, 1);
+    });
+    check('control: an ungated loader would add the script with the flag off', () => {
+      const bad = { _czOn: false, added: [], window: {}, document: { createElement: () => ({}), head: { appendChild: (e) => bad.added.push(e) } } };
+      vm.createContext(bad); vm.runInContext(ld[0] + '\nfunction czMod(){return window.ZoeCheckZoe||null;}\nczLoad(function(){});', bad);
+      assert.strictEqual(bad.added.length, 1);
+    });
+  }
   check('control: a bare fetch in Settings is seen', () => red('settingsScreen', plant("apiGet('/api/omi/health')", "fetch('/api/omi/health').then(function(r){return r.json();})")));
   check('control: a Settings link to a desktop page is seen', () => red('settingsScreen', plant("if(a==='contacts')show('person');", "if(a==='contacts')location.href='/people.html';")));
   check('control: a typed pendant link instead of the voice path is seen', () => red('settingsScreen', plant("if(a==='pendlink')panelVoice(", "if(a==='pendlink')phoneForm(")));

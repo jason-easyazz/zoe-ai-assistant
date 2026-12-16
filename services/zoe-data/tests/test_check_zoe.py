@@ -317,3 +317,41 @@ def test_home_and_music_use_the_self_model_probes(monkeypatch):
     states.update(home="ok", music="weird")
     assert run(cz.check_home_bridge(None)) == "ok"
     assert run(cz.check_music(None)) == "down"
+
+
+def test_the_probes_run_off_the_event_loop(monkeypatch):
+    """``self_model.probe`` reads its JSON from disk on every call: the handler must run it on a worker thread, so a slow
+    read never stalls the loop. Negative control: calling ``self_model.probe`` directly in ``check_home_bridge`` ->
+    the thread assertion and the ticker assertion both fail."""
+    import threading
+
+    import self_model
+
+    real_neutral = self_model.neutral
+    threads = []
+
+    def slow_neutral():
+        threads.append(threading.current_thread())
+        time.sleep(0.4)                                   # a slow disk
+        return real_neutral()
+    monkeypatch.setattr(self_model, "neutral", slow_neutral)
+    monkeypatch.setattr(self_model, "_probe_cache", {})
+
+    async def main():
+        loop_thread = threading.current_thread()
+        ticks = []
+
+        async def ticker():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.02)
+        t = asyncio.ensure_future(ticker())
+        await asyncio.sleep(0)
+        await asyncio.gather(cz.check_home_bridge(None), cz.check_music(None))
+        t.cancel()
+        return loop_thread, ticks
+
+    loop_thread, ticks = asyncio.run(main())
+    assert threads and all(th is not loop_thread for th in threads)      # never read on the loop's thread
+    gaps = [b - a for a, b in zip(ticks, ticks[1:])]
+    assert len(ticks) >= 5 and max(gaps) < 0.3                           # the loop kept ticking during the 0.4 s reads

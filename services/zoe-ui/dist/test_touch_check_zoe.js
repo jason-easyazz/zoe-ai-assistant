@@ -142,8 +142,8 @@ function boot() {
   eq(all(host, 'czrow').length, 1, 'a stale answer from the earlier mount is dropped');
 
   // ---- Part B: home.html wiring ----
-  const iScript = home.indexOf('<script src="/js/touch-check-zoe.js');
-  ok(iScript > 0 && iScript < home.indexOf('var FULL='), 'script loads before the estate script');
+  ok(!home.includes('<script src="/js/touch-check-zoe.js'), 'no static script tag: flag off, the page loads nothing extra');
+  ok(/czLoad\(function\(\)\{if\(_cur==='settings'\)wireSetCheckZoe\(\);\}\)/.test(home) && /_czOn=d\.check_zoe===true;if\(_czOn\)czLoad/.test(home), 'the script is injected only from the live config answer saying check_zoe is on');
   ok(/zoecheck:\{home:true[^\n]*\n\s*html:'<div class="chttl">Check Zoe<\/div><div class="chmeta" id="czMeta"><\/div><div class="czf" id="czBody"><\/div>'\}/.test(home), 'the zoecheck stage');
   ok(home.includes("if(window.ZoeCheckZoe)window.ZoeCheckZoe.unmount();"), 'show() unmounts it on every navigation');
   ok(home.includes("if(id==='zoecheck')wireCheckZoe();"), 'show() wires the stage');
@@ -199,6 +199,38 @@ function boot() {
     ungated.ctx.wireSetCheckZoe();
     await settle();
     ok(ungated.calls.zfetch.length === 1, 'control: without the gate the off page would request');
+  }
+
+  // ---- Part D: czLoad (the lazy loader), run from home.html's own source ----
+  {
+    const i0 = home.indexOf('function czLoad(cb){'), i1 = home.indexOf('function czMod(){');
+    ok(i0 > 0 && i1 > i0, 'czLoad present');
+    const loader = home.slice(i0, i1);
+    function runLoader(withMod) {
+      const appended = [];
+      const ctx = { window: withMod ? { ZoeCheckZoe: {} } : {}, document: { createElement: () => ({}), head: { appendChild: (e) => appended.push(e) } }, appended, called: 0 };
+      vm.runInNewContext(loader + ';function czMod(){return window.ZoeCheckZoe||null;}', ctx);
+      return ctx;
+    }
+    // flag off: czLoad is never called (the config handler gates it), so no script element is ever created
+    const gate = home.slice(home.indexOf('_czOn=d.check_zoe===true;'), home.indexOf('_czOn=d.check_zoe===true;') + 140);
+    ok(/if\(_czOn\)czLoad/.test(gate), 'off: the loader is behind the flag');
+    const on = runLoader(false);
+    let cb = 0;
+    on.czLoad(() => cb++);
+    eq(on.appended.length, 1, 'on: exactly one script element is added');
+    eq(on.appended[0].src, '/js/touch-check-zoe.js?v=cz-1', 'for the one script');
+    on.czLoad(() => cb++);
+    eq(on.appended.length, 1, 'a second config answer does not add it twice');
+    on.appended[0].onload();
+    eq(cb, 1, 'on load the Settings row is wired');
+    const have = runLoader(true);
+    have.czLoad(() => cb++);
+    eq(have.appended.length, 0, 'already loaded: no second request');
+    eq(cb, 2, 'and the row is wired at once');
+    // control: a loader that appends with the flag off would show up
+    const ungated = home.replace('if(_czOn)czLoad', 'czLoad');
+    ok(!/if\(_czOn\)czLoad/.test(ungated), 'control: the gate check can fail');
   }
 
   console.log(checks + ' checks passed');
