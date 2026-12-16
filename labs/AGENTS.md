@@ -105,6 +105,13 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
 
 ## Child DOX Index
 
+- `anticipation/` - **the anticipation lab** (`docs/knowledge/anticipation.md`): 35 invented household-days (two adults, a child, a guest;
+  placeholder names), hand-labelled with the offers a thoughtful human assistant would make (`days.py`; `DEV` 18 / `HELD` 17,
+  the held-out ones labelled before the harness first ran), and `run_lab.py`, which runs the engine's PURE modules
+  (`services/zoe-data/anticipation_situations.py` / `_rules.py` / `_learning.py`, imported read-only) and prints precision and
+  recall against the labels, privacy violations from a checker that does not use the engine's clamp (must be 0; non-zero exits
+  1), offers per person per day, and precision / recall after 30 / 90 / 180 simulated days of yes / no feedback. No database, no
+  model, no network; deterministic. Hand-run under the light pre-check lock; never CI-wired. README is the record.
 - `dock-pins-mockup/` — design spec + reproducible mockup for **user-pinned dock
   controls** on the touch panel (`SPEC-dock-pinned-controls.md`, `dock-mockup.html`,
   `shoot.js`). Research only; nothing here is wired to production. Verified against
@@ -559,11 +566,19 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   reads the diff) requires the supervised gate (one sandboxed process per base node, verdict = exit
   status + token; its in-process residual is in the README). Has its
   own AGENTS.md with the Forbidden list. Local net: `python3 -m pytest labs/self-heal/tests` (fake
-  engine, throwaway repos); `e2e_scratch.py` is the synthetic end-to-end proof.
+  engine, throwaway repos; run it in parts); `e2e_scratch.py` is the synthetic end-to-end proof. v4 (lab,
+  fake engine only): the `propose(fault_packet) -> patch` engine protocol, landing with no GitHub
+  (proof on the merged tree, health window, ledger, rollback, kill recovery) and the loop driver
+  (`loop_scratch.py` prints the result JSON with the measures).
 - `memory-claims-lab/` - **the memory-correction golden set's baseline runner** (2026-11-14): `run_baseline.py` scores TODAY'S
   `value_correction` / `memory_quality` / emergency-filing code against `services/zoe-data/tests/fixtures/memory_claims_golden.json`
   on in-memory doubles (no database, no model, no network) as a REPORT (PASS / FAIL / NOT_RUNNABLE), never a gate.
   `baseline-today.json` is the committed score; `test_memory_claims_golden.py` pins it. Synthetic data only.
+- `plan-loop/` - **the plan loop lab** (2026-11-14): `corpus.json` is 56 frozen synthetic multi-part asks (reminders, lists, calendar, timers,
+  memory, tool faults, and the adversarial set: child / guest / unrecognised voice / list deletion / repeated tool / planted
+  instructions); `harness.py` runs them through the real `services/zoe-data/plan_loop*.py` with a scripted planner and in-memory
+  tool fakes and prints the numbers (false claims must be 0; ground truth is the fake world). No database, model or network.
+  Local net: `python3 -m pytest labs/plan-loop/test_harness.py`. Record: `docs/knowledge/plan-loop.md`.
 - `first-boot/` - **the first-boot simulator** (2026-11-14; design `docs/architecture/first-boot.md`): drives
   `services/zoe-data/first_boot.py` (the ordered setup checklist), `first_boot_probe.py` (reads it from the real tables) and the
   flow script (`lexicons_data/first_boot.json` + `first_boot_en.json`) against a throwaway SQLite store with scripted synthetic
