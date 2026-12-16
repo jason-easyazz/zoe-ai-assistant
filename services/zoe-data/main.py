@@ -2885,7 +2885,7 @@ async def websocket_push(
             await websocket.close(1008, "Panel not bound to this certificate")
             return
         # Panel token or bound browser session verified; subscribe to panel push.
-        await broadcaster.connect_panel(websocket, subscribe_panel_id)
+        await broadcaster.connect_panel(websocket, subscribe_panel_id, alias=panel_id)
         # Clean up under the RESOLVED id we actually subscribed to — not the
         # connecting alias. A browser that connected as panel_<alias> but resolved
         # to panel_<registered> would otherwise hand disconnect the wrong channel.

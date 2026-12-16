@@ -49,6 +49,11 @@ def playlist_name_for_user(user_id: str) -> str:
     return f"{DISCOVERY_PLAYLIST_NAME} — {uid[:1].upper()}{uid[1:]}" if uid \
         else DISCOVERY_PLAYLIST_NAME
 
+
+def is_per_user_playlist_name(name: Any) -> bool:
+    """True for a name ``playlist_name_for_user`` builds for one member (the shared ``Zoe Discovery`` is not one)."""
+    return str(name or "").startswith(f"{DISCOVERY_PLAYLIST_NAME} — ")
+
 _DATA_DIR = Path(__file__).resolve().parent / "data" / "music_discovery"
 RECOMMENDATIONS_PATH = Path(
     os.environ.get("ZOE_MUSIC_DISCOVERY_JSON", str(_DATA_DIR / "recommendations.json"))
