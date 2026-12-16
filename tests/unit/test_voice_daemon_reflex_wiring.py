@@ -170,14 +170,14 @@ def _turn(daemon, monkeypatch, caplog, *, mode, bank=None, hold=False, talk=True
         return proc
 
     monkeypatch.setattr(daemon, "_PLATFORM", types.SimpleNamespace(start_pcm_stream=start))
-    if stamps is not None:                      # REAL time the reply path entered its first chunk
-        real_feed = daemon._feed_pcm_chunk
+    if stamps is not None:                      # REAL time the reply path entered its first chunk (its audio line's decode)
+        import base64 as _b64
+        real_decode = _b64.b64decode
 
-        def _feed(aplay, wav_bytes):
-            if aplay is None:
-                stamps.setdefault("feed", time.perf_counter())
-            return real_feed(aplay, wav_bytes)
-        monkeypatch.setattr(daemon, "_feed_pcm_chunk", _feed)
+        def _decode(raw, *a, **k):
+            stamps.setdefault("feed", time.perf_counter())
+            return real_decode(raw, *a, **k)
+        monkeypatch.setattr(daemon, "base64", types.SimpleNamespace(**{**vars(_b64), "b64decode": _decode}))
     registered = []
     real_register = daemon._register_tts_process
     monkeypatch.setattr(daemon, "_register_tts_process", lambda p: (registered.append(p.pid), real_register(p)))
@@ -452,9 +452,59 @@ def test_off_does_no_reflex_work_on_the_first_audio_path(daemon, monkeypatch, ca
                         break
                     indent = len(head) - len(head.lstrip())
                 j -= 1
-            assert head.strip().startswith('if REFLEX_MODE != "off":'), (i, head)
+            # the turn's ONE mode read (``reflex_on``, read once in _do_single_turn_stream) or, at start, the mode itself
+            assert head.strip() in ("if reflex_on:", 'if REFLEX_MODE != "off":  # off: no reflex work at start either'), (i, head)
             gated += 1
     assert gated == 7                                              # every call site was checked (none renamed away)
+
+
+class _CountedMode(str):
+    """A REFLEX_MODE value that counts every comparison made against it (each one is a read of the mode)."""
+    reads = 0
+
+    def __eq__(self, other):
+        type(self).reads += 1
+        return str.__eq__(self, other)
+
+    def __ne__(self, other):
+        type(self).reads += 1
+        return str.__ne__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def test_an_off_turn_reads_the_mode_exactly_once(daemon, monkeypatch, caplog, bank):
+    """REFLEX_MODE off: a whole streamed turn (POST, first audio chunk, done frame, FIRST_SOUND line) makes ONE mode read."""
+    monkeypatch.setattr(daemon, "REFLEX_MODE", _CountedMode("off"))
+    clock = FS._Clock(100.0)
+    writes, _posts = FS._stream_turn_setup(daemon, monkeypatch, clock)
+    monkeypatch.setattr(daemon, "_PLATFORM", types.SimpleNamespace(start_pcm_stream=lambda *a: FS._FakeProc(writes)))
+    monkeypatch.setattr(daemon.requests, "post", lambda url, json=None, **kw: FS._FakeResp(FS._wire(), clock),
+                        raising=False)
+    monkeypatch.setattr(daemon, "_speaker_claim_to_attach", lambda _w: SH._claim(daemon, 0.40))
+    SH._close(daemon, hour=12)
+    _CountedMode.reads = 0
+    with caplog.at_level(logging.INFO, logger=daemon.log.name):
+        assert daemon._do_single_turn_stream(FS._FakePA(), b"RIFFwav", wake_turn=True)
+    assert len(writes) == 3 and FS._msgs(caplog, "FIRST_SOUND")   # the turn streamed its reply and logged its line
+    assert _CountedMode.reads == 1, _CountedMode.reads
+
+
+def test_a_worker_that_cannot_start_leaves_the_reflex_silent_and_the_daemon_up(daemon, monkeypatch, bank):
+    monkeypatch.setattr(daemon, "REFLEX_MODE", "shadow")
+    monkeypatch.setattr(daemon, "PANEL_PLATFORM", "pi")
+    monkeypatch.setattr(daemon, "_REFLEX_WORKER", None)
+
+    def boom(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", boom)
+    daemon._reflex_init()                                       # must not raise: startup goes on
+    assert daemon._REFLEX_WORKER is None
+    SH._close(daemon, hour=12)
+    fs = daemon._FirstSound(speculative=False, win="wake")
+    daemon._reflex_begin(fs)
+    assert fs.reflex is None and daemon._REFLEX_CUR is None    # no worker, no reflex
 
 
 def test_off_never_touches_the_turns_reflex_controller(daemon, monkeypatch, caplog, bank):
