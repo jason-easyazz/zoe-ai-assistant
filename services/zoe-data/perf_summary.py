@@ -3,8 +3,12 @@
 The measurement-gap instruments (gap audit 2026-11-14.6) need a live number for code that runs many times a minute: the SQL
 rewrite memo (``db_pool``), the search query embed (``memory_service``) and the palace MiniLM batches (``palace_embed``). A line per
 call would flood the app log, so each keeps plain counters and a fixed-bucket histogram, and the call that finds the interval
-elapsed writes one ``<NAME>_SUMMARY`` line and starts the next interval. Cost per call: one lock, one monotonic read, a few integer
-adds. Codes, counts and milliseconds only: the line never carries text, ids or arguments.
+elapsed writes one ``<NAME>_SUMMARY`` line and starts the next interval. Codes, counts and milliseconds only: the line never carries
+text, ids or arguments.
+
+Cost per call. Off the event loop: one lock, one monotonic read, a few integer adds. ON the event loop (the SQL path runs there) NO lock
+is ever taken: an observation is ``put_nowait`` on a SimpleQueue and applied by the background thread, and ``tick`` is one monotonic read
+plus plain attribute reads; when the interval has elapsed the locked close-out is queued for that thread too.
 
 An interval with no call writes nothing (and its counts wait for the next call): a quiet service is silent, not zero.
 Buckets are fixed so the scorecard can merge lines across intervals and restarts (``labs/felt-scorecard``).
@@ -32,10 +36,33 @@ LEN_BUCKETS = (1, 2, 4, 8, 16, 32)              # upper edges, texts per batch; 
 # SimpleQueue: no lock a caller can wait on, no thread started) and one background thread writes it; with no loop (a worker
 # thread, a script, a test) it is written right here, as before. The thread is started by ``start_worker()`` from a non-loop
 # context: app startup (``main.lifespan``) or the first off-loop emit/flush. A line queued before it exists simply waits.
-# Importing this module starts nothing. The queue is drained at interpreter exit.
+# Importing this module starts nothing. The queue is drained at interpreter exit. With no worker yet, the backlog is capped
+# (``_MAX_BACKLOG``, checked with ``qsize()``: no lock) so a loop that never sees the worker start cannot grow memory per call.
 _q: "queue.SimpleQueue" = queue.SimpleQueue()
 _worker: Optional[threading.Thread] = None
 _worker_lock = threading.Lock()
+_MAX_BACKLOG = 50_000
+
+
+def _on_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _put_from_loop(item) -> None:
+    """The ONLY thing the event loop does with the queue: a lock-free ``put_nowait`` (dropped past the cap while no worker exists)."""
+    if _worker is None and _q.qsize() >= _MAX_BACKLOG:
+        return
+    _q.put_nowait(item)
+
+
+def _start_if_waiting() -> None:
+    """Off the loop only: start the worker when items queued on the loop are waiting for it (a flag turned on after start-up)."""
+    if _worker is None and not _q.empty():
+        start_worker()
 
 
 def _drain() -> None:
@@ -47,8 +74,14 @@ def _drain() -> None:
             if isinstance(item, threading.Event):   # a flush() marker: everything queued before it has been written
                 item.set()
                 continue
-            log, msg, args = item
-            log.info(msg, *args)
+            kind = item[0]
+            if kind == "obs":                        # an observation made on the loop: applied here, under the summary lock
+                item[1]._observe(item[2], item[3])
+            elif kind == "tick":                     # an elapsed interval seen on the loop: the locked close-out runs here
+                item[1]._close(item[2], run_after=False)
+            else:
+                _, log, msg, args = item
+                log.info(msg, *args)
         except Exception:  # noqa: BLE001 - an instrument never breaks anything
             pass
 
@@ -104,14 +137,11 @@ def start_worker_if_needed() -> bool:
 def emit(log: logging.Logger, msg: str, *args) -> None:
     """Write one log line: queued for the background thread when a loop is running in this thread (never blocks), inline otherwise.
     An off-loop emit also starts the worker when lines are already waiting for it (a flag turned on after start-up)."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        if _worker is None and not _q.empty():
-            start_worker()   # off the loop: safe to take the lock and start the thread; the waiting lines are written by it
+    if not _on_loop():
+        _start_if_waiting()   # off the loop: safe to take the lock and start the thread; the waiting lines are written by it
         log.info(msg, *args)
         return
-    _q.put_nowait((log, msg, args))
+    _put_from_loop(("log", log, msg, args))
 
 
 def flush() -> None:
@@ -139,6 +169,7 @@ class Summary:
         self.after = after
         self.every_s, self.clock, self.log = every_s, clock, log or logger
         self.lock = threading.Lock()
+        self._tick_queued = False   # set on the loop when a close-out is queued, cleared by the worker: one queued close-out at a time
         self._reset(clock())
 
     def _reset(self, now: float) -> None:
@@ -151,9 +182,14 @@ class Summary:
         self.observe({}, **inc)
 
     def observe(self, values: dict, **inc: int) -> None:
-        """One observation per histogram named in ``values`` (plus counter adds) and a tick. Never raises."""
+        """One observation per histogram named in ``values`` (plus counter adds) and a tick. Never raises. On the event loop it
+        takes no lock: the observation is queued and applied by the worker thread."""
         try:
-            self._observe(values, inc)
+            if _on_loop():
+                _put_from_loop(("obs", self, values, inc))
+            else:
+                _start_if_waiting()
+                self._observe(values, inc)
         except Exception:  # noqa: BLE001
             return
         self.tick()
@@ -169,9 +205,33 @@ class Summary:
                     self.c[k] += int(v)
 
     def tick(self) -> bool:
-        """Write the line and start the next interval when it has elapsed. True when a line was written. Never raises."""
+        """Write the line and start the next interval when it has elapsed. True when a line was written (or, on the event loop,
+        queued for the worker thread). Never raises."""
         try:
             now = self.clock()
+            if now - self.started < self.every_s:
+                return False
+            if _on_loop():   # no lock here: the locked close-out (fill, counters, reset) is queued; ``after`` is lock-free by contract
+                if self._tick_queued:
+                    return False
+                self._tick_queued = True
+                _put_from_loop(("tick", self, now))
+                self._run_after()
+                return True
+            return self._close(now)
+        except Exception:  # noqa: BLE001 - an instrument never breaks the call it measures
+            return False
+
+    def _run_after(self) -> None:
+        if self.after is not None:
+            try:
+                self.after()   # lock released: a synchronous log write here cannot stall a thread waiting on the lock
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _close(self, now: float, *, run_after: bool = True) -> bool:
+        """Off the loop only (a caller's thread, or the worker): the locked close-out and the line."""
+        try:
             if now - self.started < self.every_s:
                 return False
             with self.lock:
@@ -181,11 +241,8 @@ class Summary:
                     self.fill(self.c)
                 span, c, h = now - self.started, self.c, self.h
                 self._reset(now)
-            if self.after is not None:
-                try:
-                    self.after()   # lock released: a synchronous log write here cannot stall a thread waiting on the lock
-                except Exception:  # noqa: BLE001
-                    pass
+            if run_after:
+                self._run_after()
             parts = [f"s={int(span)}"] + [f"{k}={int(v)}" for k, v in c.items()]
             for k, edges in self.hists.items():
                 parts += [f"{n}={v}" for n, v in zip(bucket_names(k, edges), h[k])]
@@ -193,3 +250,5 @@ class Summary:
             return True
         except Exception:  # noqa: BLE001 - an instrument never breaks the call it measures
             return False
+        finally:
+            self._tick_queued = False   # after the reset: the loop may queue the NEXT interval's close-out

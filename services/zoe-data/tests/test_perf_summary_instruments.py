@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import threading
 import uuid
 
 import pytest
@@ -474,3 +475,86 @@ def test_instrument_register_covers_every_call_site():
     pat = re.compile(r"perf_summary\.(?:emit|Summary)\(")
     users = {p.name for p in root.glob("*.py") if p.name != "perf_summary.py" and pat.search(p.read_text(encoding="utf-8"))}
     assert users == set(ps.INSTRUMENTS), (users ^ set(ps.INSTRUMENTS))
+
+
+class _LoopWatchLock:
+    """A real lock that records every acquire made from the thread running the event loop (``loop_ident``)."""
+
+    def __init__(self):
+        self._l = threading.Lock()
+        self.loop_ident = None
+        self.on_loop = []
+
+    def acquire(self, blocking=True, timeout=-1):
+        if threading.get_ident() == self.loop_ident:
+            self.on_loop.append("acquire")
+        return self._l.acquire(blocking, timeout)
+
+    def release(self):
+        self._l.release()
+
+    def locked(self):
+        return self._l.locked()
+
+    __enter__ = acquire
+
+    def __exit__(self, *_a):
+        self.release()
+
+
+def test_on_loop_observe_tick_and_emit_take_no_lock_and_drain_once_the_worker_starts(monkeypatch):
+    """Review of #2521: on the event loop (the SQL path) observe/add/tick/emit must take NO lock, neither the summary lock nor the
+    worker lock, and must not start a thread. With no worker yet the work waits in the queue, and is applied correctly once an
+    off-loop flush starts the worker. Control: the same summary used off the loop does take its lock (the probe works)."""
+    import asyncio
+
+    _fresh_worker_state()
+    seen = []
+    lg = logging.getLogger("perf_summary_lockfree_test")
+    lg.handlers[:] = [type("H", (logging.Handler,), {"emit": lambda self, r: seen.append(r.getMessage())})()]
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    clk = Clock()
+    s = ps.Summary("LOCKFREE", ("a", "b"), {"ms": ps.MS_BUCKETS}, every_s=10, clock=clk, log=lg)
+    s.lock = _LoopWatchLock()
+    wlock = _LoopWatchLock()
+    monkeypatch.setattr(ps, "_worker_lock", wlock)
+
+    async def on_loop():
+        s.lock.loop_ident = wlock.loop_ident = threading.get_ident()
+        for _ in range(3):
+            s.observe({"ms": 7.0}, a=1)
+        s.add(b=2)
+        clk.t += 11
+        assert s.tick() is True                  # queued; a second tick before the worker ran queues nothing more
+        assert s.tick() is False
+        ps.emit(lg, "LOOPLINE %d", 1)
+
+    asyncio.run(on_loop())
+    assert s.lock.on_loop == [] and wlock.on_loop == []   # not one lock acquire on the loop thread
+    assert ps._worker is None and not seen                # nothing started on the loop; the work waits in the queue
+    ps.flush()                                            # off the loop: starts the worker, which applies and writes it
+    assert seen == ["LOCKFREE_SUMMARY s=11 a=3 b=2 ms_le5=0 ms_le10=3 ms_le20=0 ms_le50=0 ms_le100=0 ms_le200=0 ms_le500=0 ms_gt500=0",
+                    "LOOPLINE 1"]
+    s.lock.loop_ident = threading.get_ident()             # control: off the loop the same call does take the summary lock
+    s.add(a=1)
+    assert s.lock.on_loop == ["acquire"]
+    _fresh_worker_state()
+
+
+def test_lifespan_starts_the_worker_through_a_thread_not_on_the_loop():
+    """Review of #2521: main.lifespan runs on the event loop, and start_worker_if_needed takes a lock and calls Thread.start, so it
+    must be handed to asyncio.to_thread and never called directly there."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).resolve().parent.parent / "main.py").read_text(encoding="utf-8"))
+    (life,) = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan"]
+
+    def named(node):
+        return isinstance(node, ast.Attribute) and node.attr == "start_worker_if_needed"
+
+    direct = [c for c in ast.walk(life) if isinstance(c, ast.Call) and named(c.func)]
+    via_thread = [c for c in ast.walk(life) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                  and c.func.attr == "to_thread" and c.args and named(c.args[0])]
+    assert direct == [] and len(via_thread) == 1
