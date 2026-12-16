@@ -19,8 +19,10 @@ guard) and once more before the voice route falls back to its own ``turn_failed`
 * neither: the reply is left exactly as it was.
 
 The success path pays nothing measurable: text deltas pass straight through once the reply stops being a prefix of the
-sentinel (one ``startswith`` per delta until then, which for almost every reply is the first delta), tool sentinels are kept
-by reference (at most 64), and nothing is read. Flag off: the stream is not wrapped at all. The replay harness
+sentinel (one ``startswith`` per delta until then, which for almost every reply is the first delta), a tool sentinel is reduced
+at once to (tool name, write verdict) - never its arguments or any text - at most 64 per turn, and nothing is read. The turn's
+entry is dropped when the turn ends (bounded by a cap and a max age besides); since it holds nothing a person said or anything
+remembered, there is nothing for forget or member-delete to clean. Flag off: the stream is not wrapped at all. The replay harness
 (``replay_isolation``) is never wrapped. The brain call and the write are never re-run here.
 """
 from __future__ import annotations
@@ -29,6 +31,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Iterable, Optional, Sequence
 
@@ -43,7 +46,10 @@ _SENTINEL_PREFIXES = ("__TOOL__:", "__THINKING__:")
 _MAX_SENTINELS = 64
 _MAX_NAMES = 4          # more items than this in one kind: the kind-only line (a list of five names is not a spoken line)
 _MAX_NAME_CHARS = 60
-_MAX_TURNS = 256
+#: backstops for the in-process turn table (the owning call site removes its entry when the turn ends): at most this many
+#: entries, and none older than this, even if a path misses its cleanup
+_MAX_TURNS = 64
+_TURN_MAX_AGE_S = 120.0
 
 #: brain tools that change something (labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts "writes"); names only, never arguments
 WRITE_TOOLS = frozenset({
@@ -76,15 +82,21 @@ def is_failed_reply(text: Optional[str]) -> bool:
 # ── what the turn did ───────────────────────────────────────────────────────────────────────────────────────────────
 
 class _Turn:
-    __slots__ = ("started", "sentinels")
+    """What the voice route's fallback needs of a turn, and NOTHING else: when it began and which write-shaped tools ran, as
+    (tool name from the fixed tables above, write verdict) pairs. Never a sentinel, an argument or any text, so nothing a
+    person said or anything remembered is held here - which is also why no forget / member-delete hook is needed."""
+    __slots__ = ("started", "marks", "at")
 
     def __init__(self, started: float) -> None:
         self.started = started
-        self.sentinels: list = []
+        self.marks: list = []
+        self.at = time.monotonic()
 
 
 # The newest turn per (user, session), so the voice route's own fallback (it runs after the brain stream was cancelled by its
-# timeout, in another task) can find the turn's TurnStart and the tool sentinels it saw. Bounded; in process.
+# timeout, in another task) can find the turn's start and its tool marks. The entry is removed when the turn ends: a stream
+# that finishes, the one-shot form, and the voice route's read (``voice_line``) each remove it; a cancelled or failed stream
+# leaves it for that read. ``_MAX_TURNS`` / ``_TURN_MAX_AGE_S`` bound whatever a path misses. In process.
 _TURNS: "OrderedDict[tuple, _Turn]" = OrderedDict()
 
 
@@ -92,44 +104,74 @@ def _key(user_id: Optional[str], session_id: Optional[str]) -> tuple:
     return ((user_id or "").strip() or "guest", (session_id or "").strip())
 
 
+def _prune(now: float) -> None:
+    for k in [k for k, t in _TURNS.items() if now - t.at > _TURN_MAX_AGE_S]:
+        _TURNS.pop(k, None)
+    while len(_TURNS) > _MAX_TURNS:
+        _TURNS.popitem(last=False)
+
+
 def note_turn(user_id: Optional[str], session_id: Optional[str], started: float) -> _Turn:
-    """A brain turn began: remember its start (and, later, its tool sentinels) for the voice route's fallback. Never raises."""
+    """A brain turn began: remember its start (and, later, its tool marks) for the voice route's fallback. Never raises."""
     turn = _Turn(started)
     try:
         k = _key(user_id, session_id)
         _TURNS[k] = turn
         _TURNS.move_to_end(k)
-        while len(_TURNS) > _MAX_TURNS:
-            _TURNS.popitem(last=False)
+        _prune(turn.at)
     except Exception:  # noqa: BLE001
         pass
     return turn
 
 
+def end_turn(user_id: Optional[str], session_id: Optional[str], turn: Optional[_Turn] = None) -> None:
+    """The turn is over: drop its entry (only ``turn`` itself, when given: a newer turn of the same key is kept). Never raises."""
+    try:
+        k = _key(user_id, session_id)
+        if turn is None or _TURNS.get(k) is turn:
+            _TURNS.pop(k, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _tool_mark(delta: str) -> Optional[tuple]:
+    """``(tool name, write verdict)`` for a write-shaped tool's ``__TOOL__`` sentinel, else None. The verdict is True (a write),
+    False (a grouped tool whose ``action`` is not a write) or None (a grouped tool with no action seen yet). Only a name from the
+    fixed tables is returned: never an argument or any text."""
+    if not isinstance(delta, str) or not delta.startswith("__TOOL__:"):
+        return None
+    try:
+        ev = json.loads(delta[len("__TOOL__:"):])
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(ev, dict) or ev.get("phase") not in ("start", "args", None):
+        return None
+    name = str(ev.get("name") or "").strip()
+    if name in WRITE_TOOLS:
+        return (name, True)
+    if name in _GROUPED_WRITE_ACTIONS:
+        args = ev.get("args")
+        if isinstance(args, dict) and "action" in args:
+            return (name, str(args.get("action") or "").strip().lower() in _GROUPED_WRITE_ACTIONS[name])
+        return (name, None)
+    return None
+
+
+def _marks_wrote(marks: Iterable[tuple]) -> bool:
+    grouped_seen: dict = {}
+    for name, verdict in marks or ():
+        if verdict is True:
+            return True
+        if verdict is False:
+            grouped_seen[name] = False
+        else:
+            grouped_seen.setdefault(name, True)       # no action seen: counted, the cautious side
+    return any(grouped_seen.values())
+
+
 def write_tools_ran(sentinels: Iterable[str]) -> bool:
     """A write-shaped brain tool was called (``phase`` start / args). Names and the grouped tools' ``action`` only."""
-    grouped_seen: dict = {}
-    for d in sentinels or ():
-        if not isinstance(d, str) or not d.startswith("__TOOL__:"):
-            continue
-        try:
-            ev = json.loads(d[len("__TOOL__:"):])
-        except Exception:  # noqa: BLE001
-            continue
-        if not isinstance(ev, dict) or ev.get("phase") not in ("start", "args", None):
-            continue
-        name = str(ev.get("name") or "").strip()
-        if name in WRITE_TOOLS:
-            return True
-        if name in _GROUPED_WRITE_ACTIONS:
-            args = ev.get("args")
-            if isinstance(args, dict) and "action" in args:
-                if str(args.get("action") or "").strip().lower() in _GROUPED_WRITE_ACTIONS[name]:
-                    return True
-                grouped_seen[name] = False
-            else:
-                grouped_seen.setdefault(name, True)
-    return any(grouped_seen.values())
+    return _marks_wrote(m for m in (_tool_mark(d) for d in sentinels or ()) if m is not None)
 
 
 def _turn_receipts(user_id: Optional[str], started: float) -> list:
@@ -255,7 +297,19 @@ def _kind_line(kind: str, names: Optional[list], targets: list) -> str:
         return _vp.say("honest_forget")
     if kind == "list_removed":
         return _vp.say("honest_list_removed")
-    return _vp.say("honest_removed")       # calendar_removed / reminder_removed / timer_removed
+    if kind in _REMOVED_KINDS:
+        return _vp.say("honest_removed")
+    if kind == "journal":                  # routers.system: recorded only on journal_create's own success line
+        return _vp.say("honest_journal")
+    if kind == "calendar_changed":         # skybridge move_event: recorded only for a real move
+        return _vp.say("honest_calendar_changed")
+    if kind == "promise":                  # commitments.arm: a check-back really armed
+        return _vp.say("honest_promise")
+    return _vp.say("honest_done")          # music / message / *_changed / unknown: kind-neutral, never a removal claim
+
+
+#: the receipt kinds that ARE a removal (write_receipts.KINDS); only these may say "I removed that"
+_REMOVED_KINDS = frozenset({"calendar_removed", "reminder_removed", "timer_removed"})
 
 
 def _compose(receipts: Sequence, found: dict) -> str:
@@ -277,7 +331,8 @@ def _compose(receipts: Sequence, found: dict) -> str:
     return " ".join(s for s in sentences if s)
 
 
-async def honest_reply(user_id: Optional[str], started: float, sentinels: Iterable[str] = ()) -> Optional[str]:
+async def honest_reply(user_id: Optional[str], started: float, sentinels: Iterable[str] = (),
+                       marks: Iterable[tuple] = ()) -> Optional[str]:
     """What a failed turn says instead of its fallback, or None to leave the reply as it is. Never raises."""
     try:
         receipts = _turn_receipts(user_id, started)
@@ -287,7 +342,7 @@ async def honest_reply(user_id: Optional[str], started: float, sentinels: Iterab
             logger.info("TURN_HONEST_FALLBACK action=receipts kinds=%s count=%d named=%d",
                         ",".join(sorted({r.kind for r in receipts})), len(receipts), len(found))
             return line
-        if write_tools_ran(sentinels):
+        if _marks_wrote(marks) or write_tools_ran(sentinels):
             logger.info("TURN_HONEST_FALLBACK action=maybe_partial")
             return _vp.say("turn_maybe_partial")
         return None
@@ -305,14 +360,17 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     sentinel; sentinels are never held (held text, if any, goes out first, so the order is kept)."""
     fallback = _unreachable_text()
     turn = note_turn(user_id, session_id, started)
+    finished = False
     held: list = []
     acc = ""
     holding = True
     try:
         async for delta in inner:
             if delta.startswith(_SENTINEL_PREFIXES):
-                if delta.startswith("__TOOL__:") and len(turn.sentinels) < _MAX_SENTINELS:
-                    turn.sentinels.append(delta)
+                if delta.startswith("__TOOL__:") and len(turn.marks) < _MAX_SENTINELS:
+                    mark = _tool_mark(delta)
+                    if mark is not None:
+                        turn.marks.append(mark)
                 if held:
                     if acc.strip():
                         holding = False          # text came before a tool call: this reply is not the bare sentinel
@@ -334,17 +392,21 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
                 held.clear()
             yield delta
         if holding and acc.strip() in ("", fallback):
-            line = await honest_reply(user_id, started, turn.sentinels)
+            line = await honest_reply(user_id, started, marks=turn.marks)
             if line:
                 yield line
+                finished = True
                 return
         for piece in held:
             yield piece
+        finished = True
     except Exception:
         for piece in held:          # real text already generated goes out before the error propagates (as unwrapped)
             yield piece
         raise
     finally:
+        if finished:          # a stream that ran to its end: the turn is over. Cancelled / failed: the voice route reads it next
+            end_turn(user_id, session_id, turn)
         aclose = getattr(inner, "aclose", None)
         if aclose is not None:
             try:
@@ -356,11 +418,14 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
 async def guard_reply(reply: str, user_id: Optional[str], started: float, session_id: str = "") -> str:
     """The one-shot form: ``reply`` unless it is a failed reply and the turn wrote. (A one-shot lane shows no tool sentinels,
     so only receipts can speak here.)"""
-    note_turn(user_id, session_id, started)
-    if not is_failed_reply(reply):
-        return reply
-    line = await honest_reply(user_id, started)
-    return line or reply
+    turn = note_turn(user_id, session_id, started)
+    try:
+        if not is_failed_reply(reply):
+            return reply
+        line = await honest_reply(user_id, started)
+        return line or reply
+    finally:
+        end_turn(user_id, session_id, turn)
 
 
 async def voice_line(user_id: Optional[str], session_id: Optional[str], dispatched_at: float, *,
@@ -371,13 +436,18 @@ async def voice_line(user_id: Optional[str], session_id: Optional[str], dispatch
     or a replay instrument's turn: None, without reading anything."""
     if replay or not enabled():
         return None
+    turn = None
     try:
+        _prune(time.monotonic())
         turn = _TURNS.get(_key(user_id, session_id))
         if turn is not None and turn.started >= dispatched_at:
-            return await honest_reply(user_id, turn.started, turn.sentinels)
+            return await honest_reply(user_id, turn.started, marks=turn.marks)
         return await honest_reply(user_id, dispatched_at)
     except Exception:  # noqa: BLE001
         return None
+    finally:
+        if turn is not None:
+            end_turn(user_id, session_id, turn)   # the route's fallback is the end of this turn
 
 
 def reset() -> None:

@@ -13,7 +13,7 @@ Negative controls, each run for real (code broken, test seen failing, code resto
   C4 ``honest_fallback.enabled`` returns True -> the flag-off pin fails.
   C5 ``honest_reply`` returns the maybe line when there is no receipt and no write tool -> the no-receipt test fails.
   C6 ``_compose`` keeps only the first kind -> the several-receipts test fails.
-  C7 ``write_tools_ran`` returns False -> the maybe-partial and voice-route tests fail.
+  C7 ``_marks_wrote`` returns False -> the maybe-partial and voice-route tests fail.
   Cpieces: keep holding after the reply diverges from the sentinel -> the release-timing test fails.
   Cuser: ``l.user_id = ?`` replaced by ``? IS NOT NULL`` in the list read (real SQLite) -> the other-user test fails.
   Cturn: ``write_receipts.since`` ignores ``turn`` -> the unstamped test's other-turn assertion fails.
@@ -252,7 +252,7 @@ async def test_a_diverging_reply_is_released_at_once_not_at_the_end():
 
 @pytest.mark.asyncio
 async def test_a_write_tool_with_no_receipt_says_it_may_have_happened(lane, db):
-    """Control C7 (``write_tools_ran`` returns False): the try-again sentinel stands and this fails."""
+    """Control C7 (``_marks_wrote`` returns False): the try-again sentinel stands and this fails."""
     lane["deltas"] = [_tool("add_reminder"), _tool("add_reminder", "args", title="x"), UNREACHABLE]
     text = _text(await _collect(bd.brain_streaming("remind me", "sess-1", UID)))
     assert text == vp.say("turn_maybe_partial")
@@ -467,9 +467,15 @@ async def test_voice_route_line_uses_the_turn_brain_dispatch_began(lane, db):
     await it.__anext__()          # the tool sentinel; the write lands next; then the route "times out"
     await it.aclose()
     wr.record(UID, "list", "item-v", "tool")      # (aclose stopped the fake before its write: land it as the tool would)
-    assert await hf.voice_line(UID, "panel-sess", t_dispatch) == f"I added matches to your shopping list. {LOST}"
     assert await hf.voice_line(UID, "panel-sess", t_dispatch, replay=True) is None
+    assert await hf.voice_line(UID, "panel-sess", t_dispatch) == f"I added matches to your shopping list. {LOST}"
     wr.reset()
+    # the route's read ENDED that turn; the next turn sees its tool and no receipt
+    t_dispatch = time.monotonic()
+    it = bd.brain_streaming("add matches", "panel-sess", UID).__aiter__()
+    lane["writes"] = []
+    await it.__anext__()
+    await it.aclose()
     assert await hf.voice_line(UID, "panel-sess", t_dispatch) == vp.say("turn_maybe_partial")   # the tool was seen
     assert await hf.voice_line(UID, "other-sess", time.monotonic()) is None
 
@@ -549,6 +555,90 @@ def test_startup_warms_the_module_only_when_the_flag_is_on(monkeypatch, flag_on)
     assert ("honest_fallback" in sys.modules) is flag_on
     main_src = (pathlib.Path(startup_warmups.__file__).parent / "main.py").read_text(encoding="utf-8")
     assert "startup_warmups.schedule_honest_fallback_warm(" in main_src
+
+
+_MARKER = "INVENTED-MARKER-7f3"
+
+
+def _table_dump() -> str:
+    return repr([(k, t.started, t.marks, t.at) for k, t in hf._TURNS.items()])
+
+
+async def _inner(*deltas, raise_at_end=False):
+    for d in deltas:
+        yield d
+    if raise_at_end:
+        raise RuntimeError("invented lane failure")
+
+
+@pytest.mark.asyncio
+async def test_the_turn_table_never_holds_tool_arguments_or_text(lane, db):
+    """A tool call whose args carry the person's words: the turn table keeps only (tool name, write verdict) - the words are
+    nowhere in it. CONTROL: that mark still makes the voice route say the maybe-partial line (the guard still works).
+    Control Cargs (the raw sentinel stored): the marker shows up in the table and the first assertion fails."""
+    stream = hf.guard_stream(_inner(_tool("add_reminder", phase="args", text=_MARKER), UNREACHABLE), UID, time.monotonic(), "s-m")
+    it = stream.__aiter__()
+    await it.__anext__()                       # the tool sentinel went through; then the route times out
+    await it.aclose()
+    assert hf._TURNS and _MARKER not in _table_dump()
+    assert [t.marks for t in hf._TURNS.values()] == [[("add_reminder", True)]]
+    assert await hf.voice_line(UID, "s-m", 0.0) == vp.say("turn_maybe_partial")          # control: the guard still works
+    assert not hf._TURNS                                                                 # and the route's read ended it
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["success", "exception", "cancel"])
+async def test_the_turn_entry_ends_with_its_turn(lane, db, end):
+    """Success: gone when the stream ends. Exception / cancellation: kept only for the voice route's fallback read, which ends
+    it (and the max age ends it if nothing reads it). Control Cend (no ``end_turn``): an entry outlives its turn."""
+    started = time.monotonic()
+    if end == "success":
+        assert _text(await _collect(hf.guard_stream(_inner("invented reply"), UID, started, "s-e"))) == "invented reply"
+        assert not hf._TURNS
+        return
+    if end == "exception":
+        with pytest.raises(RuntimeError):
+            await _collect(hf.guard_stream(_inner("x", raise_at_end=True), UID, started, "s-e"))
+    else:
+        it = hf.guard_stream(_inner(_tool("set_timer"), "y"), UID, started, "s-e").__aiter__()
+        await it.__anext__()
+        await it.aclose()
+    assert len(hf._TURNS) == 1 and _MARKER not in _table_dump()
+    await hf.voice_line(UID, "s-e", 0.0)
+    assert not hf._TURNS
+
+
+@pytest.mark.asyncio
+async def test_the_one_shot_form_ends_its_turn(lane, db):
+    assert await hf.guard_reply("invented reply", UID, time.monotonic(), "s-o") == "invented reply"
+    assert not hf._TURNS
+
+
+def test_the_turn_table_has_a_cap_and_a_max_age(monkeypatch):
+    """Backstops for a path that misses its cleanup: never more than ``_MAX_TURNS`` entries, none older than the max age."""
+    for i in range(hf._MAX_TURNS + 10):
+        hf.note_turn(UID, f"s-cap-{i}", 0.0)
+    assert len(hf._TURNS) == hf._MAX_TURNS
+    hf.reset()
+    old = hf.note_turn(UID, "s-old", 0.0)
+    old.at -= hf._TURN_MAX_AGE_S + 1
+    hf.note_turn(UID, "s-new", 0.0)
+    assert list(k[1] for k in hf._TURNS) == ["s-new"]
+
+
+@pytest.mark.parametrize("kind", ["journal", "calendar_changed", "music", "message", "promise", "invented_kind"])
+def test_no_kind_but_a_removal_claims_a_removal(kind):
+    """Every receipt kind with no removal behind it gets its own verified line or the kind-neutral one - never "I removed
+    that". CONTROL: a real removal receipt still says it. Control Cremoved (the old catch-all): these kinds say it."""
+    import types
+
+    removed = vp.say("honest_removed")
+    line = hf._compose([types.SimpleNamespace(kind=kind, row_id="")], {})
+    assert removed not in line and "remov" not in line.lower() and "took that off" not in line.lower()
+    expected = {"journal": "honest_journal", "calendar_changed": "honest_calendar_changed", "promise": "honest_promise"}
+    assert line == f"{vp.say(expected.get(kind, 'honest_done'))} {LOST}"
+    for real in ("calendar_removed", "reminder_removed", "timer_removed"):                # control
+        assert hf._compose([types.SimpleNamespace(kind=real, row_id="")], {}) == f"{removed} {LOST}"
 
 def test_replay_isolation_is_never_wrapped():
     """The replay harness is never touched: its stream object comes back as is (the claim guard's exemption, kept)."""

@@ -79,6 +79,22 @@
       "_why": "honest_fallback: a calendar / reminder / timer removal landed before the turn failed",
       "variants": ["I removed that."]
     },
+    "honest_journal": {
+      "_why": "honest_fallback: a journal entry the brain's tool saved (journal receipt) landed before the turn failed",
+      "variants": ["I saved your journal entry."]
+    },
+    "honest_calendar_changed": {
+      "_why": "honest_fallback: an event was really moved (calendar_changed receipt) before the turn failed",
+      "variants": ["I moved that event."]
+    },
+    "honest_promise": {
+      "_why": "honest_fallback: a check-back was armed (promise receipt) before the turn failed",
+      "variants": ["I'll check back with you on that."]
+    },
+    "honest_done": {
+      "_why": "honest_fallback: a receipt of a kind with no line of its own (music, message, a change, anything new) landed before the turn failed; kind-neutral, never a removal",
+      "variants": ["I did that part."]
+    },
     "honest_lost_rest": {
       "_why": "honest_fallback: closes the done-lines; says the rest of the reply was lost",
       "variants": ["I lost the rest of my reply there."]
