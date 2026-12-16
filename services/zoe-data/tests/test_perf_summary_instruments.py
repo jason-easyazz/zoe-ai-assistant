@@ -83,6 +83,47 @@ def test_after_hook_runs_with_the_lock_free_and_fill_runs_under_it():
     assert seen == {"fill": False, "after": True}
 
 
+def test_the_line_is_written_off_the_event_loop_and_still_emitted():
+    """With a loop running (the SQL path) tick() must return without the handler having run inline: the handler blocks until
+    released, and tick still returns. The line is emitted afterwards, from another thread. Control: with no loop the write is
+    inline, in the caller's thread, before tick returns."""
+    import asyncio
+    import threading
+
+    entered, release, seen = threading.Event(), threading.Event(), []
+
+    class Slow(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            release.wait(5)
+            seen.append((record.getMessage(), threading.get_ident()))
+
+    lg = logging.getLogger("perf_summary_offloop_test")
+    lg.handlers[:] = [Slow()]
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    clk = Clock()
+    s = ps.Summary("OFFLOOP", ("n",), every_s=10, clock=clk, log=lg)
+
+    async def on_loop():
+        clk.t += 11
+        assert s.tick() is True            # returned although the handler is still blocked
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(on_loop())
+    assert not seen                        # the handler had not finished when tick returned
+    release.set()
+    ps.flush()
+    assert entered.is_set() and len(seen) == 1 and seen[0][0].startswith("OFFLOOP_SUMMARY ")
+    assert seen[0][1] != loop_thread       # emitted from the background thread
+
+    release.set()                          # control: no loop running = written inline, in this thread, before tick returns
+    seen.clear()
+    clk.t += 11
+    assert s.tick() is True
+    assert len(seen) == 1 and seen[0][1] == threading.get_ident()
+
+
 def test_a_raising_after_hook_still_writes_the_line(caplog):
     caplog.set_level(logging.INFO, logger="perf_summary")
     clk = Clock()

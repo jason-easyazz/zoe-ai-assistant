@@ -11,8 +11,11 @@ Buckets are fixed so the scorecard can merge lines across intervals and restarts
 """
 from __future__ import annotations
 
+import asyncio
+import atexit
 import bisect
 import logging
+import queue
 import threading
 import time
 from typing import Callable, Optional
@@ -22,6 +25,56 @@ logger = logging.getLogger(__name__)
 SUMMARY_EVERY_S = 600.0                         # one line per 10 minutes of activity, at most
 MS_BUCKETS = (5, 10, 20, 50, 100, 200, 500)     # upper edges, ms; the last bucket is "gt500"
 LEN_BUCKETS = (1, 2, 4, 8, 16, 32)              # upper edges, texts per batch; the last bucket is "gt32"
+
+
+# The summary line is written by the log handlers (file I/O, rotation). Called from the event loop (the SQL path runs there) that
+# would block every request for the write, so with a loop running in this thread the write goes to one background thread; with no
+# loop (a worker thread, a script, a test) it is written right here, as before. The queue is drained at interpreter exit.
+_q: "queue.Queue" = queue.Queue()
+_worker: Optional[threading.Thread] = None
+_worker_lock = threading.Lock()
+
+
+def _drain() -> None:
+    while True:
+        item = _q.get()
+        try:
+            if item is None:
+                return
+            log, msg, args = item
+            log.info(msg, *args)
+        except Exception:  # noqa: BLE001 - an instrument never breaks anything
+            pass
+        finally:
+            _q.task_done()
+
+
+def _stop_worker() -> None:
+    w = _worker
+    if w is not None and w.is_alive():
+        _q.put(None)
+        w.join(timeout=2.0)
+
+
+def emit(log: logging.Logger, msg: str, *args) -> None:
+    """Write one log line: off the event loop when one is running in this thread, inline otherwise."""
+    global _worker
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        log.info(msg, *args)
+        return
+    with _worker_lock:
+        if _worker is None or not _worker.is_alive():
+            _worker = threading.Thread(target=_drain, name="perf-summary-log", daemon=True)
+            _worker.start()
+            atexit.register(_stop_worker)
+    _q.put((log, msg, args))
+
+
+def flush() -> None:
+    """Wait until every queued line has been written (tests, shutdown)."""
+    _q.join()
 
 
 def bucket_names(prefix: str, edges: tuple) -> list:
@@ -91,7 +144,7 @@ class Summary:
             parts = [f"s={int(span)}"] + [f"{k}={int(v)}" for k, v in c.items()]
             for k, edges in self.hists.items():
                 parts += [f"{n}={v}" for n, v in zip(bucket_names(k, edges), h[k])]
-            self.log.info("%s_SUMMARY %s", self.name, " ".join(parts))
+            emit(self.log, "%s_SUMMARY %s", self.name, " ".join(parts))
             return True
         except Exception:  # noqa: BLE001 - an instrument never breaks the call it measures
             return False
