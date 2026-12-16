@@ -574,8 +574,9 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
     member shared, so it is looked up ONLY in the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - a row id that
     is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
-    memory", never "it's gone"). The scan of the listing runs in a worker thread (a member can hold thousands of rows), and the
-    listing plus the scan share ONE read budget."""
+    memory", never "it's gone"). The listing plus the scan share ONE read budget. A listing within :data:`TWIN_INLINE_WORK` rows is
+    scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
+    of rows - is scanned in a worker thread."""
     if not row_id or not user_id:
         return None
     lister = getattr(svc, "list_all_rows_strict", None)
@@ -584,6 +585,8 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
 
     async def look() -> Optional[Any]:
         rows = await lister(user_id=user_id, include_expired=True)
+        if len(rows) <= TWIN_INLINE_WORK:
+            return _pick_own_row(rows, row_id, user_id)
         return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
     return await asyncio.wait_for(look(), READ_BUDGET_S)
 
