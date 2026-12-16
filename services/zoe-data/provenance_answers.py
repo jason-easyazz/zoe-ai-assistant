@@ -90,6 +90,9 @@ EXTRA_SENTENCES = {
 UNMATCHED_REPLY = ("I had some notes about you in front of me, but nothing in that answer came from them.")
 FORGOTTEN_REPLY = "That came from a note I've since removed, so I can't show you where it came from."
 NOT_YOURS_REPLY = ("That came from a note someone else in the house shared with me, so I won't repeat it.")
+#: the source id is not one of the asker's own rows: someone else's, or a row of theirs that has since been erased. Which one is not
+#: checked - telling them apart would mean reading a row that may not be theirs (:func:`_own_row`).
+NOT_FOUND_REPLY = ("That came from a note I can't show you - it isn't one of yours, or it's since been removed.")
 UNVERIFIED_ROW_REPLY = ("That came from something said at the panel that I couldn't tie to you, so I won't quote it.")
 GUEST_REPLY = ("I don't keep anything about guests, so there's nothing for me to show. "
                "Sign in and I can tell you what I know about you.")
@@ -563,6 +566,24 @@ def _svc_default():
 
 def _owns(meta: dict, user_id: str) -> bool:
     return str((meta or {}).get("user_id") or (meta or {}).get("wing") or "").strip().lower() == (user_id or "").strip().lower()
+
+
+async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
+    """The member's OWN row ``row_id`` (any status, expired included), or None when it is not one of theirs or no longer exists.
+
+    OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
+    member shared, so it is looked up ONLY in the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - a row id that
+    is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
+    memory", never "it's gone")."""
+    if not row_id or not user_id:
+        return None
+    lister = getattr(svc, "list_all_rows_strict", None)
+    if lister is None:
+        raise RuntimeError("this memory store cannot list a member's rows, so the row could not be checked")
+    for r in await asyncio.wait_for(lister(user_id=user_id, include_expired=True), READ_BUDGET_S):
+        if r.id == row_id and _owns(r.metadata or {}, user_id):
+            return r
+    return None
 
 
 def _row_epoch(meta: dict) -> Optional[float]:
@@ -1080,16 +1101,16 @@ class Evidence:
 
 async def evidence_for_row(user_id: str, row_id: str, *, svc: Any = None) -> Evidence:
     """Re-read one row and decide what may be said about it. A row that is gone, not approved, not the asker's or unverified
-    comes back with ``refusal`` set and no words."""
+    comes back with ``refusal`` set and no words. Only the asker's own rows are read (:func:`_own_row`)."""
     import memory_authority as auth
     import own_words
     import recall_evidence
 
     svc = svc or _svc_default()
-    ref = await asyncio.wait_for(svc.get(row_id), READ_BUDGET_S)
+    ref = await _own_row(user_id, row_id, svc)
     ev = Evidence(row_id=row_id)
     if ref is None:
-        ev.refusal = FORGOTTEN_REPLY
+        ev.refusal = NOT_FOUND_REPLY
         return ev
     meta = ref.metadata or {}
     if str(meta.get("status") or "approved").lower() != "approved":
@@ -1327,7 +1348,7 @@ async def fix(user_id: str, session_id: str, utterance: str, value: str, exp: "m
         if not new:
             mp.mark_explained(user_id, exp.row_id, text=exp.text, quote=exp.quote, awaiting_fix=True, now=now)
             return FIX_NEEDS_SENTENCE
-        old_ref = await asyncio.wait_for(svc.get(exp.row_id), READ_BUDGET_S)
+        old_ref = await _own_row(user_id, exp.row_id, svc)
         twins = await twins_of(user_id, old_ref, svc=svc, strict=strict_twins) if old_ref is not None else []
         await _speculation_barrier()
         res = await correction_apply.apply_row_correction(user_id, exp.row_id, new, utterance=utterance, session_id=session_id,
@@ -1357,7 +1378,7 @@ async def _finish_superseded(user_id: str, session_id: str, utterance: str, valu
     the new words - ``memory_space.correct_row`` retires the twins that remain. "" when the row is not in that state."""
     import memory_space
 
-    ref = await asyncio.wait_for(svc.get(row_id), READ_BUDGET_S)
+    ref = await _own_row(user_id, row_id, svc)        # the asker's own row only: another member's id is never read
     if ref is None or str((ref.metadata or {}).get("status") or "").lower() != "superseded":
         return ""
     new = fix_text(ref.text or "", value)
@@ -1563,8 +1584,8 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
         return await _forget_turn(user_id, exp, svc=svc, acting=acting)
     try:
         svc = svc or _svc_default()
-        ref = await asyncio.wait_for(svc.get(exp.row_id), READ_BUDGET_S)
-        if ref is None or not _owns(ref.metadata or {}, user_id):
+        ref = await _own_row(user_id, exp.row_id, svc)
+        if ref is None:
             mp.clear_explained(user_id)
             return FORGET_GONE_REPLY
         if str((ref.metadata or {}).get("status") or "approved").lower() != "approved":

@@ -1,0 +1,108 @@
+"""provenance_answers reads ONLY the acting member's own rows: a row id taken from a reply record or an explained answer is looked up
+in the owner's scoped listing (``pa._own_row`` -> ``list_all_rows_strict(user_id=...)``), never fetched by a bare id.
+
+One spy test per read site (explain's ``evidence_for_row``, the fix's twin lookup, ``_finish_superseded``, ``forget_it``): the
+store's collection records every id it is asked to load, and an id that belongs to another (invented) member must never appear.
+Each site also has its own-row control (the member's own row is still read and used). Synthetic data only, fake Chroma.
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+import memory_actor
+import memory_provenance as mp
+import provenance_answers as pa
+from test_provenance_answers import NOW, OTHER, ROW_SISTER, SAY_SISTER, UID, _clean, put, run, svc  # noqa: F401 - fixtures
+
+pytestmark = pytest.mark.ci_safe
+
+
+@pytest.fixture
+def loaded(svc):  # noqa: F811 - the imported fixture
+    """Every id the store's collection is asked to LOAD (``get(ids=...)``), in order."""
+    seen: list = []
+    real_get = svc._col.get
+
+    def spy_get(*, ids=None, **kw):
+        if ids is not None:
+            seen.extend(ids)
+        return real_get(ids=ids, **kw)
+    svc._col.get = spy_get
+    return seen
+
+
+def _other_row(svc, **kw):  # noqa: F811
+    return put(svc, ROW_SISTER, user=OTHER, excerpt=SAY_SISTER, scope="shared", **kw)
+
+
+def _explained(row_id: str) -> "mp.Explained":
+    return mp.Explained(seq=1, row_id=row_id, ts=NOW, text=ROW_SISTER, quote="", turn_id="")
+
+
+def test_explain_never_loads_another_members_row(svc, loaded):  # noqa: F811
+    other = _other_row(svc)
+    loaded.clear()
+    ev = run(pa.evidence_for_row(UID, other.id, svc=svc))
+    assert ev.refusal == pa.NOT_FOUND_REPLY and not ev.wording
+    assert other.id not in loaded, loaded
+    # own-row control: the member's own row is still read and worded
+    own = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    loaded.clear()
+    ev = run(pa.evidence_for_row(UID, own.id, svc=svc))
+    assert not ev.refusal and ev.wording == ROW_SISTER and own.id in loaded
+
+
+def test_the_fix_twin_lookup_never_loads_another_members_row(svc, loaded, monkeypatch):  # noqa: F811
+    """The fix's own re-read of the named row (for its twins): even past the evidence check, another member's id is not loaded."""
+    import correction_apply
+
+    monkeypatch.setenv("ZOE_CORRECTION_APPLY", "1")
+    other = _other_row(svc)
+
+    async def passed(user_id, row_id, *, svc=None):     # the evidence wall stubbed open: the twin lookup must hold on its own
+        return pa.Evidence(row_id=row_id, wording=ROW_SISTER)
+
+    async def applied(user_id, row_id, new, **_kw):
+        return SimpleNamespace(reply="Fixed.")
+    monkeypatch.setattr(pa, "evidence_for_row", passed)
+    monkeypatch.setattr(correction_apply, "apply_row_correction", applied)
+    loaded.clear()
+    assert run(pa.fix(UID, "s1", "no, it's Tuesday", "Tuesday", _explained(other.id), svc=svc)) == "Fixed."
+    assert other.id not in loaded, loaded
+    # own-row control: the member's own row IS read for its twins
+    own = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    loaded.clear()
+    assert run(pa.fix(UID, "s1", "no, it's Tuesday", "Tuesday", _explained(own.id), svc=svc)) == "Fixed."
+    assert own.id in loaded
+
+
+def test_finish_superseded_never_loads_or_corrects_another_members_row(svc, loaded, monkeypatch):  # noqa: F811
+    import memory_space
+
+    other = _other_row(svc)
+    svc._col.rows[other.id][1]["status"] = "superseded"
+    corrected = []
+
+    async def correct_row(user_id, row_id, new, **_kw):
+        corrected.append(row_id)
+        return "corrected"
+    monkeypatch.setattr(memory_space, "correct_row", correct_row)
+    acting = memory_actor.member(UID)
+    loaded.clear()
+    assert run(pa._finish_superseded(UID, "s1", "no, it's Tuesday", "Tuesday", other.id, svc=svc, acting=acting)) == ""
+    assert other.id not in loaded and not corrected, (loaded, corrected)
+    # own-row control: the member's own superseded row is finished
+    own = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    svc._col.rows[own.id][1]["status"] = "superseded"
+    out = run(pa._finish_superseded(UID, "s1", "no, it's Tuesday", "Tuesday", own.id, svc=svc, acting=acting))
+    assert out.startswith("Fixed: ") and corrected == [own.id]
+
+
+def test_forget_it_never_loads_another_members_row(svc, loaded):  # noqa: F811
+    other = _other_row(svc)
+    loaded.clear()
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_GONE_REPLY
+    assert other.id not in loaded, loaded
+    assert svc._col.rows[other.id][1]["status"] == "approved"            # untouched
