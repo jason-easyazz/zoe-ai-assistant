@@ -112,6 +112,7 @@ This index gives every record one status.
 | [zoe-action-agent-2026-10.md](zoe-action-agent-2026-10.md) | 2026-10-12 | open | research only; owner answers pending |
 | [zoe-context-audit-2026-09-29.md](zoe-context-audit-2026-09-29.md) | 2026-09-29 | absorbed 2026-10-18 | audit PRs merged; retire by 2026-11-17 |
 | [zoe-memory-bench-design-2026-10-05.md](zoe-memory-bench-design-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | bench built (zmb); retire by 2026-11-17 |
+| [trailcurrent-2026-12-17.md](trailcurrent-2026-12-17.md) | 2026-12-17 | open | TrailCurrent (open-source offline vehicle platform, MIT) read from its site and GitHub: architecture, phone-led setup, panel/dial/media screens; lessons for music, panel and non-technical setup (issue #3023, map #3013) |
 
 ## Lane bundles
 
