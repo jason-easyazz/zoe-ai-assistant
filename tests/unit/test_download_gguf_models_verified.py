@@ -900,6 +900,36 @@ def test_router_file_that_cannot_be_removed_is_not_taken_for_a_good_one_next_run
     assert (rd / "router.gguf").stat().st_size > 0
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can empty a read-only file, so the case cannot be built")
+def test_router_file_that_can_be_neither_removed_nor_emptied_is_refused_every_later_run(env, tmp_path):
+    """The partial cannot be removed (rm stubbed) AND cannot be truncated (read-only file): the first run fails loudly, and
+    the NEXT run, with rm still broken, must refuse it too rather than take a non-empty unpinned file for a complete model.
+    Once the owner removes the file by hand the run recovers (the stale marker does not refuse a fresh download).
+    Control: without the .unusable marker the second run said 'already present' and exited 0."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF.replace("partial) echo part > \"$d/router.gguf\"; exit 1 ;;",
+                                               "partial) echo part > \"$d/router.gguf\"; chmod 0444 \"$d/router.gguf\"; exit 1 ;;"))
+    (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "partial"
+    _tool(env, "rm", _RM_STUB.format(match=".gguf"))
+    rd = tmp_path / "models/functiongemma-270m"
+    r = _run_router(env)
+    assert r.returncode != 0 and "could not remove" in _one_sentence(r)
+    assert (rd / "router.gguf").stat().st_size > 0, "setup: the file must be neither removable nor emptiable"
+    assert (rd / "router.gguf.unusable").exists()
+    for _ in range(2):  # refused on every later run, rm still broken
+        r2 = _run_router(env)
+        assert r2.returncode != 0 and "already present" not in r2.stdout
+        assert "marked unusable" in _one_sentence(r2)
+    assert sum(c.startswith("hf download") for c in calls(env)) == 1, "a refused file must not be fetched over"
+    # the owner clears it by hand; a fresh good download is then accepted
+    _tool(env, "rm", '#!/usr/bin/env bash\nexec /bin/rm "$@"\n')
+    (rd / "router.gguf").unlink()
+    env.env["FAKE_HF_MODE"] = "ok"
+    assert _run_router(env).returncode == 0
+    assert (rd / "router.gguf").stat().st_size > 0
+
+
 def test_pinned_mismatch_router_file_that_cannot_be_removed_fails_in_one_sentence(env, tmp_path):
     rd = _router_with_pinned_file(env, tmp_path, b"wrong")
     _tool(env, "rm", _RM_STUB.format(match=".gguf"))

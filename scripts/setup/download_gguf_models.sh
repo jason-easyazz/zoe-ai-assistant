@@ -57,17 +57,25 @@ verified_download "$MODELS_DIR" "$MTP_FILE" "${BASE_URL}/${MTP_FILE}" "$LOCK" ||
 # the file. Sets ROUTER_WHY (empty|mismatch|incomplete|damaged) on failure and ROUTER_PINNED=1 when the lock verified it.
 ROUTER_WHY=""; ROUTER_PINNED=0
 # _router_rm <file>: remove a bad router file or stop. If it cannot be removed, empty it first so a later run cannot take the
-# leftover for a good unpinned model (an empty file is always refused), then die with one sentence.
+# leftover for a good unpinned model (an empty file is always refused). If it cannot be emptied either, leave a <file>.unusable
+# tombstone that router_file_ok refuses on every later run. Then die with one sentence; if no refusing state could be left at
+# all, the sentence says so and tells the owner to remove the file by hand before running this again.
 _router_rm() {
   rm -f -- "$1" 2>/dev/null || true   # set -e must not end the run before the sentence below
   if [[ -e "$1" || -L "$1" ]]; then
-    : > "$1" 2>/dev/null || true
+    if ! { : > "$1"; } 2>/dev/null || [[ -s "$1" ]]; then
+      if ! { printf 'unusable\n' > "$1.unusable"; } 2>/dev/null; then
+        die "I could not remove the bad router file $(basename "$1") or mark it unusable, so remove it yourself from the router folder before you run this again."
+      fi
+    fi
     die "I could not remove the bad router file $(basename "$1"), so remove it yourself from the router folder and run this again."
   fi
 }
 router_file_ok() {
   local f="$1" pin want prc=0
   ROUTER_PINNED=0
+  # A file marked unusable (it could not be removed or emptied) is never accepted and never counted as good.
+  if [[ -e "$f.unusable" || -L "$f.unusable" ]]; then ROUTER_WHY=unusable; return 2; fi
   [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }
   pin="$(lock_pin "$LOCK" "$(basename "$f")" 2>/dev/null)" || prc=$?
   case "$prc" in
@@ -92,6 +100,11 @@ ROUTER_BLOCKED=""
 router_prune() {
   local f good=0 rc goodpinned=0 why=""
   ROUTER_WHY=none; ROUTER_BLOCKED=""
+  # A tombstone whose model file is gone (the owner removed it) is stale: drop it so a fresh download is not refused.
+  for f in "$ROUTER_DIR"/*.gguf.unusable; do
+    [[ -e "$f" ]] || continue
+    [[ -e "${f%.unusable}" || -L "${f%.unusable}" ]] || rm -f -- "$f" 2>/dev/null || true
+  done
   compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || return 1
   for f in "$ROUTER_DIR"/*.gguf; do
     router_file_ok "$f" && rc=0 || rc=$?
@@ -133,12 +146,13 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
   if router_prune; then
     if (( ROUTER_PINNED )); then ok "router model already present — skipping"
     else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
-    [[ -z "$ROUTER_BLOCKED" ]] || warn "I left $(basename "$ROUTER_BLOCKED") in the router folder alone and did not accept it, because I could not check it or its model checksum list entry is incomplete or damaged."
+    [[ -z "$ROUTER_BLOCKED" ]] || warn "I left $(basename "$ROUTER_BLOCKED") in the router folder alone and did not accept it, because I could not check it, it is marked unusable, or its model checksum list entry is incomplete or damaged."
   else
     case "$ROUTER_WHY" in
       incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file." ;;
       damaged) die "The model checksum list has a damaged entry for a router file, so I will not accept it without proof it is the right file." ;;
       unknown) die "I could not check a router file because a checking tool failed, so I left it untouched and will not accept it until it is checked." ;;
+      unusable) die "A router file is marked unusable because an earlier run could not remove it, so remove it yourself from the router folder and run this again." ;;
     esac
     # No good router file is left here (bad ones were removed above), so a failed fetch below can only delete what it made.
     # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
@@ -160,6 +174,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
         none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
         incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for the router file, so I will not accept it without proof it is the right file." ;;
         unknown) die "I could not check the router file because a checking tool failed, so I left it untouched and will not accept it until it is checked." ;;
+        unusable) die "A router file is marked unusable because it could not be removed, so remove it yourself from the router folder and run this again." ;;
         empty) die "The router decoder download left an empty model file, so I removed it and you can run this again or skip --with-router." ;;
         *) die "The router decoder file does not match its pinned checksum, so I removed it and you can run this again." ;;
       esac
