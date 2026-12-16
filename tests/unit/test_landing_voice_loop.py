@@ -156,6 +156,21 @@ def test_the_scan_budget_bounds_the_whole_scan_even_when_a_call_hangs(rig):
     assert wf.read_text().split()[0] in ("7", "8") and (not pf.exists() or pf.read_text() == ""), "nothing promoted, nothing lost"
 
 
+def test_a_pr_whose_thread_check_the_budget_cut_short_keeps_its_place(rig):
+    """review round 10: a PR is 'checked' (moved behind unreached ones) only once BOTH checks ran; if the budget ends during its
+    thread check it stays FIRST, so slow state queries cannot rotate an answered PR forever without its threads being read."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n")
+    shim = rig.tmp / "slow-threads-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" graphql "*) sleep 20;; esac\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="3"); env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert [ln.split()[0] for ln in wf.read_text().splitlines()] == ["7", "8"], "7's threads were never read: it stays first"
+
+
 def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     """after_voice_more.sh for real (one cycle, the REAL land_queue.sh): a PR on the hold list is skipped by the queue
     (rc 10) and must leave voice-pending.txt EMPTY with one log line - re-queueing it looped every cycle and a
@@ -344,6 +359,11 @@ def test_autoland_skips_a_pr_of_a_running_voice_batch(rig):
             time.sleep(0.1)
         run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
         assert not pending.exists() or pending.read_text() == "", "batch running: autoland leaves it to the voice loop"
+        (rig.home / "queue-voice-batch.txt").write_text("99 /w/99 b99 pr99\n")   # a batch of OTHER PRs (review round 10)
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert pending.read_text().startswith("7 "), "not in the running batch: queued as on main, not delayed"
+        pending.write_text("")
+        (rig.home / "queue-voice-batch.txt").write_text("7 /w/7 b7 pr7\n")
     finally:
         os.killpg(holder.pid, signal.SIGKILL); holder.wait()   # the sleep child holds the lock too
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))

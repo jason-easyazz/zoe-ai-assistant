@@ -93,7 +93,7 @@ landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > 
 # time left), plus at most two 10 s lock waits. PRs the budget did not reach go FIRST next time. (Internal shell variables, not
 # ZOE_ flags - like LANDING_BATCH_MAX.)
 landing_promote_waiting(){
-  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n left promote="" gone="" checked=""
+  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n rc left promote="" gone="" checked=""
   [ -s "$wf" ] || return 0
   exec 7>"$wf.scan"; flock -n 7 || return 0                       # one scan at a time
   now=$(date +%s)
@@ -106,11 +106,13 @@ landing_promote_waiting(){
   while read -r pr rest; do
     [ -z "$pr" ] && continue
     left=$(( ${LANDING_WAITING_BUDGET_S:-30} - ($(date +%s) - now) )); [ "$left" -ge 1 ] || break
-    checked="$checked $pr"
     st=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || continue
-    case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) continue;; esac
+    case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) checked="$checked $pr"; continue;; esac
     left=$(( ${LANDING_WAITING_BUDGET_S:-30} - ($(date +%s) - now) )); [ "$left" -ge 1 ] || break
-    n=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
+    n=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null); rc=$?
+    # only once both checks ran: a PR whose thread check was cut short (timeout) keeps its place at the FRONT
+    case $rc in 0) ;; 124|137) break;; *) n=unreadable;; esac
+    checked="$checked $pr"
     [ "$n" = 0 ] && promote="$promote $pr"
   done < "$snap"
   rm -f "$snap"
