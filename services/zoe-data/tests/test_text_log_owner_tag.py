@@ -89,7 +89,7 @@ def test_the_tag_maps_members_guests_and_nobody_to_distinct_values(logs):
     assert ltl._classify(ANN) == ANN
     assert {ltl._classify(u) for u in ("guest", "voice-guest", "guest-abc")} == {ltl.GUEST_TAG}
     assert {ltl._classify(u) for u in (None, "", "unknown", "voice-daemon", "family-admin", "__household__", "@guest")} == {ltl.UNKNOWN_TAG}
-    assert ltl.GUEST_TAG != ltl.UNKNOWN_TAG and ltl._classify(ltl.GUEST_TAG) == ltl.UNKNOWN_TAG      # a fixed tag is never a member id
+    assert len({ltl.GUEST_TAG, ltl.NAMED_GUEST_TAG, ltl.UNKNOWN_TAG}) == 3 and ltl._classify(ltl.NAMED_GUEST_TAG) == ltl.UNKNOWN_TAG and ltl._classify(ltl.GUEST_TAG) == ltl.UNKNOWN_TAG      # a fixed tag is never a member id
 
 
 def test_intent_miss_lines_carry_member_guest_and_unknown_tags(logs):
@@ -117,7 +117,7 @@ def test_the_turn_speaker_and_a_named_guest_tag_lines_whose_site_has_no_user_id(
     ltl.append_line(ltl.VOICE_STT, stt("ann typing"))
     _guest_bound(monkeypatch)                                 # a named guest's voice wins over any session
     ltl.append_line(ltl.VOICE_STT, stt("guest speaking"), owner=ANN)
-    assert [r["owner"] for r in rows(logs["stt"])] == [BOB, ANN, ltl.GUEST_TAG]
+    assert [r["owner"] for r in rows(logs["stt"])] == [BOB, ANN, ltl.NAMED_GUEST_TAG]
 
 
 def test_the_router_shadow_writer_tags_from_the_turn(logs, monkeypatch):
@@ -190,31 +190,33 @@ def _tag(line: str, owner: str) -> str:
 
 
 def _seed(paths) -> None:
-    """Each log: an UNTAGGED old line, and lines of ann, bob, a guest and nobody; the router log also has a rotated ``.1``."""
+    """Each log: an UNTAGGED old line, and lines of ann, bob, a generic guest, a named guest and nobody; rotated ``.1`` segments."""
     paths["router"].with_name(paths["router"].name + ".1").write_text("\n".join([
         shadow("0" * 12, "old untagged words"), _tag(shadow("1" * 12, "ann rotated"), ANN), _tag(shadow("2" * 12, "bob rotated"), BOB)]) + "\n")
     paths["router"].write_text("\n".join([
         shadow("3" * 12), _tag(shadow("4" * 12), ANN), _tag(shadow("5" * 12, "bob"), BOB),
-        _tag(shadow("6" * 12, "guest"), ltl.GUEST_TAG), _tag(shadow("7" * 12, "nobody"), ltl.UNKNOWN_TAG)]) + "\n")
+        _tag(shadow("6" * 12, "guest"), ltl.GUEST_TAG), _tag(shadow("7" * 12, "nobody"), ltl.UNKNOWN_TAG),
+        _tag(shadow("8" * 12, "named"), ltl.NAMED_GUEST_TAG)]) + "\n")
     paths["miss"].write_text("\n".join([
         miss("untagged"), _tag(miss("ann"), ANN), _tag(miss("bob"), BOB), _tag(miss("guest"), ltl.GUEST_TAG),
-        _tag(miss("nobody"), ltl.UNKNOWN_TAG)]) + "\n")
+        _tag(miss("nobody"), ltl.UNKNOWN_TAG), _tag(miss("named"), ltl.NAMED_GUEST_TAG)]) + "\n")
     paths["stt"].with_name(paths["stt"].name + ".1").write_text("\n".join([stt("untagged rotated"), _tag(stt("ann rotated"), ANN)]) + "\n")
-    paths["stt"].write_text("\n".join([_tag(stt("bob"), BOB), _tag(stt("ann"), ANN), _tag(stt("guest"), ltl.GUEST_TAG)]) + "\n")
+    paths["stt"].write_text("\n".join([_tag(stt("bob"), BOB), _tag(stt("ann"), ANN), _tag(stt("guest"), ltl.GUEST_TAG),
+                                       _tag(stt("nobody"), ltl.UNKNOWN_TAG), _tag(stt("named"), ltl.NAMED_GUEST_TAG)]) + "\n")
 
 
-def test_a_member_erase_removes_only_theirs_and_the_untagged_lines(logs):
+def test_a_member_erase_removes_theirs_and_every_cannot_tell_line_and_keeps_the_rest(logs):
     _seed(logs)
     router1 = logs["router"].with_name(logs["router"].name + ".1")
     stt1 = logs["stt"].with_name(logs["stt"].name + ".1")
     assert ltl.erase_all_text(ANN) > 0
-    # router: ann's lines go WHOLE (live + rotated); an untagged line's text is cleared as before (its hash stays)
+    # router: ann's lines go WHOLE (live + rotated); an untagged / @unknown / generic @guest line's text is cleared as on main
     assert [(r["utt"][0], r.get("utt_text"), r.get("owner")) for r in rows(router1)] == [("0", None, None), ("2", "bob rotated", BOB)]
     assert [(r["utt"][0], r.get("owner")) for r in rows(logs["router"])] == [
-        ("3", None), ("5", BOB), ("6", ltl.GUEST_TAG), ("7", ltl.UNKNOWN_TAG)]
-    assert rows(logs["router"])[1]["utt_text"] == "bob"
-    assert [r["text"] for r in rows(logs["miss"])] == ["bob", "guest", "nobody"]
-    assert rows(stt1) == [] and [r["transcript"] for r in rows(logs["stt"])] == ["bob", "guest"]
+        ("3", None), ("5", BOB), ("6", ltl.GUEST_TAG), ("7", ltl.UNKNOWN_TAG), ("8", ltl.NAMED_GUEST_TAG)]
+    assert [r.get("utt_text") for r in rows(logs["router"])] == [None, "bob", None, None, "named"]
+    assert [r["text"] for r in rows(logs["miss"])] == ["bob", "named"]
+    assert rows(stt1) == [] and [r["transcript"] for r in rows(logs["stt"])] == ["bob", "named"]
     snapshot = {k: p.read_bytes() for k, p in {**logs, "r1": router1}.items()}
     assert ltl.erase_all_text(ANN) == 0                                                    # a second erase is a no-op
     assert {k: p.read_bytes() for k, p in {**logs, "r1": router1}.items()} == snapshot
@@ -314,3 +316,64 @@ def test_flag_off_the_member_erase_is_mains_household_wide_clear(logs, monkeypat
     assert ltl.erase_all_text() == n_with_id
     assert {p: p.read_bytes() for p in files} == after_with_id
     assert rows(logs["miss"]) == [] and rows(logs["stt"]) == [] and all("utt_text" not in r for r in rows(logs["router"]))
+
+
+# ── the voice STT line waits for the turn's speaker ─────────────────────────────────────────────────────────────────────────────
+
+async def test_a_held_stt_line_is_written_unchanged_once_the_speaker_is_identified(logs):
+    """Negative control: make ``append_line`` ignore ``hold`` -> the line is written at STT time tagged by the request principal."""
+    line = stt("ann speaking")
+    assert ltl.append_line(ltl.VOICE_STT, line, ltl.writer_epoch(), hold=True) is True
+    assert rows(logs["stt"]) == []                                             # held: the speaker is not known yet
+    ltl.turn_identified(ANN)
+    assert logs["stt"].read_text() == _tag(line, ANN) + "\n"                 # exactly as built, plus the tag
+    ltl.append_line(ltl.INTENT_MISSES, miss("later in the turn"))             # the turn's later lines are theirs too
+    assert rows(logs["miss"])[-1]["owner"] == ANN
+    ltl.erase_all_text(ANN)                                                    # and the member erase removes them
+    assert rows(logs["stt"]) == [] and rows(logs["miss"]) == []
+
+
+async def test_a_held_stt_line_is_still_written_when_the_turn_never_identifies(logs, monkeypatch):
+    """Negative control: drop the task done-callback in ``_hold_until_identified`` -> the line is lost."""
+    import asyncio
+
+    _acting(monkeypatch, "guest")                                              # the panel's generic principal at STT time
+
+    async def transcribe_only():
+        ltl.append_line(ltl.VOICE_STT, stt("never identified"), hold=True)
+    await asyncio.create_task(transcribe_only())
+    await asyncio.sleep(0)                                                     # the done callback runs on the next loop pass
+    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("never identified", ltl.GUEST_TAG)]
+    logs["stt"].write_text(logs["stt"].read_text() + _tag(stt("bob's"), BOB) + "\n")
+    ltl.erase_all_text(ANN)                                                    # cannot tell whose: a member erase clears it
+    assert [r["transcript"] for r in rows(logs["stt"])] == ["bob's"]
+
+
+async def test_a_voice_turn_identified_after_the_audio_tags_its_stt_line_with_the_member(logs, monkeypatch):
+    """The real ``voice_command``: the STT line was built before the turn; the panel's fresh PIN member is resolved inside it and
+    the held line (and the turn's later lines) carry that member, not the panel's generic principal. Negative control: pass the raw
+    request principal to ``turn_identified`` instead of ``effective_user`` -> the line is tagged ``@guest``."""
+    from routers import voice_tts
+    from test_voice_identity_freshness import _ts
+    from test_voice_path_identity import PANEL_A, _KeyedStore, _cmd, _device, _wire
+
+    store = _KeyedStore()
+    seen = _wire(monkeypatch, store)
+    store.sessions[PANEL_A] = {"user_id": "u-pin", "last_seen_at": _ts(30)}    # a member who just signed in with their PIN
+    _acting(monkeypatch, "guest")
+    voice_tts._log_voice_stt_sample(route="turn", panel_id=PANEL_A, audio_bytes=1, suffix=".wav", transcript="whats on")
+    assert rows(logs["stt"]) == []
+    assert await _cmd(seen, _device(PANEL_A), panel_id=PANEL_A) == "u-pin"
+    got = rows(logs["stt"])
+    assert [(r["transcript"], r["owner"]) for r in got] == [("whats on", "u-pin")]
+    ltl.append_line(ltl.INTENT_MISSES, miss("a miss after it"))
+    assert rows(logs["miss"])[-1]["owner"] == "u-pin"
+
+
+async def test_flag_off_the_stt_line_is_written_at_stt_time_byte_identical(logs, monkeypatch):
+    monkeypatch.setenv("ZOE_TEXT_LOG_OWNER_TAG", "off")
+    line = stt("written now")
+    assert ltl.append_line(ltl.VOICE_STT, line, hold=True) is True
+    assert logs["stt"].read_text() == line + "\n"                              # main's write, at main's point
+    ltl.turn_identified(ANN)
+    assert logs["stt"].read_text() == line + "\n"

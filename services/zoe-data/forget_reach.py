@@ -229,7 +229,7 @@ OTHER: tuple[Store, ...] = (
           markers=("mempalace_drawers", "mempalace_audit", "memory_service.py")),   # the last is the ONE module allowed to open a collection
     Store("router_shadow_log", "file", WORDS, REACHED, "Utterance text ages out after ZOE_TEXT_LOG_RETENTION_DAYS (default 30), a record naming a forgotten "
           "entity is dropped (cascade step text_logs), a member erase clears the text layer (with ZOE_TEXT_LOG_OWNER_TAG=on: drops that member's tagged lines "
-          "and clears untagged ones; other people's tagged lines stay). Hash-only untagged rows hold no words.",
+          "and clears every line that cannot tell whose it is - untagged, @unknown, generic @guest; another member's and a named guest's lines stay). Hash-only untagged rows hold no words.",
           member="local_text_logs.erase_all_text", entity="local_text_logs.erase_entity", markers=("router_head_shadow.jsonl",)),
     Store("intent_miss_log", "file", WORDS, REACHED, "Same module and rules as the router shadow log (records are dropped, not stripped).",
           member="local_text_logs.erase_all_text", entity="local_text_logs.erase_entity", markers=("intent-misses.jsonl",)),

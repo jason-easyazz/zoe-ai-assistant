@@ -2922,7 +2922,9 @@ def _log_voice_stt_sample(
         if error:
             record["error"] = error[:500]
         local_text_logs.append_line(local_text_logs.VOICE_STT, json.dumps(record, ensure_ascii=False), epoch,
-                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000))
+                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000),
+                                    hold=True)      # ZOE_TEXT_LOG_OWNER_TAG on: waits for the turn's speaker; off: written now
+
     except Exception as exc:
         logger.debug("voice STT audit log failed: %s", exc)
 
@@ -4083,11 +4085,14 @@ async def voice_command(
     # A turn with no verdict at all (the gate off) stays unlabelled = a legacy clip, exactly as before.
     import voice_clips as _voice_clips
 
+    # ZOE_TEXT_LOG_OWNER_TAG (default off: this one read, nothing else): the turn's text-log lines carry whose words they are
+    _text_log_tags = env_str("ZOE_TEXT_LOG_OWNER_TAG", "off").strip().lower() == "on"
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
-        import local_text_logs as _ltl_owner
+        if _text_log_tags:
+            import local_text_logs as _ltl_owner
 
-        _ltl_owner.note_owner(identified_user_id)      # ZOE_TEXT_LOG_OWNER_TAG (default off: one flag read): this turn's log lines are theirs
+            _ltl_owner.note_owner(identified_user_id)      # the router line below is computed before the speaker is final
     elif (_clip_guest := _named_guests.current()) is not None:
         _voice_clips.record("guest", _clip_guest.person_id)
     elif _speaker_verified is False:
@@ -4334,6 +4339,12 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    if _text_log_tags:
+        import local_text_logs as _ltl_owner
+
+        # the speaker is final: the identity this turn's own writes are attributed to (a fresh PIN member included); the STT line
+        # held since the clip was transcribed is written now, tagged with them
+        _ltl_owner.turn_identified(effective_user)
     # ZOE_VOICE_SESSION_PER_SPEAKER: the speaker is final here, so the turn is keyed ONCE (it never migrates) and this is the
     # one place a committed utterance touches a conversation's idle clock - its own speaker's, nobody else's.
     _slot_key: Optional[str] = None

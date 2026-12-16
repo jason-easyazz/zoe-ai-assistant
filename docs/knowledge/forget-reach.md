@@ -54,12 +54,19 @@ use the resulting directory descriptor for file operations, including deletes; a
   backlog before the first sweep if you want the old text (`ZOE_TEXT_LOG_RETENTION_DAYS=keep` pauses the sweep).
 - **Owner tags (`ZOE_TEXT_LOG_OWNER_TAG`, default `off`):** with it off the lines carry no user id, so a member erase clears the text
   layer household-wide (hash-only rows hold no words and stay). The owner overruled that design on 2026-12-16 ("tag everything"): with it
-  `on`, every NEW line of the three logs carries an `owner` field added after the existing ones - the speaker's member id, `@guest` (a named
-  guest or a guest principal) or `@unknown` (nobody identified) - and a member erase (`erase_all_text(user_id)`) drops that member's lines
-  whole (hash and features too) plus every untagged line (cleared as before, so after the first erase none remain); other members',
-  guest and unknown lines stay. It reaches the rotated segments exactly as before, under the same lock. The recall-gate trace and the
-  Telegram capture corpus stay household-wide. A panel clip's STT line is written before the speaker is identified, so it takes the
-  request's principal (usually `@guest`), not the member.
+  `on`, every NEW line of the three logs carries an `owner` field added after the existing ones - the speaker's member id,
+  `@named-guest` (a named guest the server matched by voice), `@guest` (a generic guest principal: nobody named) or `@unknown` (nobody
+  identified). The tag is the identity the turn's own writes are attributed to (a voice-identified member, or a fresh-PIN member at the
+  panel). A voice STT line is built when the clip is transcribed, before the speaker is known, so it is HELD unchanged (same `ts`, fields
+  and erase epoch) and written once the turn resolves its speaker; a turn that never gets that far writes it when its request ends,
+  tagged with the request's principal. A member erase (`erase_all_text(user_id)`) then:
+  - **theirs goes:** every line tagged with that member is dropped whole (hash and features too);
+  - **cannot-tell goes too:** every line that cannot say whose it is (untagged, `@unknown`, a generic `@guest`) gets main's household-wide
+    rule - dropped from the intent-miss and STT logs, text stripped from the router log - because it may be that member's words;
+  - **another member's lines and a named guest's lines stay.**
+
+  It reaches the rotated segments exactly as before, under the same lock. A second erase finds nothing to change. The recall-gate trace
+  and the Telegram capture corpus stay household-wide.
 - `~/training/data/production-feedback.jsonl` (message + reply verbatim, no retention) is **no longer written** unless
   `ZOE_TRAINING_FEEDBACK_LOG=1`.
 
@@ -275,7 +282,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `openclaw_run_state` | pg_table | words | gap | - | Dead since OpenClaw was retired but may hold old request/response text; goes with the table drop in the OpenClaw removal PR. |
 | `palace_sqlite` | palace | words | reached | member: `memory_service.delete_user` / entity: `memory_residue.scrub_sqlite` | MemoryService.delete_user hard-deletes the rows, purges the audit trail and runs the physical erase (free pages, FTS5, WAL, orphan HNSW dirs); entity forget sweeps + memory_residue.scrub_sqlite. |
 | `chroma_collections` | chroma | words | reached | member: `memory_service._delete_ids` / entity: `memory_residue.scrub_sqlite` | The palace's Chroma collections (drawers/audit) are the same store: rows deleted by id, then physically erased and verified. |
-| `router_shadow_log` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | Utterance text ages out after ZOE_TEXT_LOG_RETENTION_DAYS (default 30), a record naming a forgotten entity is dropped (cascade step text_logs), a member erase clears the text layer (with ZOE_TEXT_LOG_OWNER_TAG=on: drops that member's tagged lines and clears untagged ones; other people's tagged lines stay). Hash-only untagged rows hold no words. |
+| `router_shadow_log` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | Utterance text ages out after ZOE_TEXT_LOG_RETENTION_DAYS (default 30), a record naming a forgotten entity is dropped (cascade step text_logs), a member erase clears the text layer (with ZOE_TEXT_LOG_OWNER_TAG=on: drops that member's tagged lines and clears every line that cannot tell whose it is - untagged, @unknown, generic @guest; another member's and a named guest's lines stay). Hash-only untagged rows hold no words. |
 | `intent_miss_log` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | Same module and rules as the router shadow log (records are dropped, not stripped). |
 | `recall_gate_trace` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | ~/.zoe/recall-gate-trace/: the owner's opt-in trace (ZOE_RECALL_GATE_TRACE, default off) - the owner's words + row text per gate decision, 0600, 7-day retention, never off-box. A member erase clears it household-wide (via local_text_logs.erase_all_text), an entity forget drops every line naming the entity (via local_text_logs.erase_entity, cascade step text_logs); both inside that module's erase barrier, which the trace's appends honour. |
 | `production_feedback_log` | file | words | out_of_scope | - | Stopped at the source: no longer written unless ZOE_TRAINING_FEEDBACK_LOG=1 (default off): it held the message and Zoe's reply verbatim with no retention. Nothing reads it; an opt-in copy would be outside the cascade, so do not opt in. |
