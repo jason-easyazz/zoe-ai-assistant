@@ -541,7 +541,7 @@ class _RecordingBroadcaster:
         self.connect_calls: list = []
         self.disconnect_calls: list = []
 
-    async def connect_panel(self, _ws, panel_id):
+    async def connect_panel(self, _ws, panel_id, alias=None):
         self.connect_panel_calls.append(panel_id)
 
     async def connect(self, _ws, channel, user_id=None):

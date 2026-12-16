@@ -400,7 +400,10 @@ async def _notify_panel(panel_id: str, view: dict[str, Any], *, wake: bool) -> N
             # A ``push_`` id: delivered by either panel push path, never acked into
             # the ui-action ledger (it is not a ledger action).
             "action": {"id": f"push_handoff_{view['id']}_{time.time_ns()}", "action_type": "handoff_update",
-                       "panel_id": panel_id, "payload": view}})
+                       "panel_id": panel_id, "payload": view}},
+            # the secret-free view (status, provider, a status sentence; no member id or words): like the PIN prompt it also
+            # reaches a socket that connected as this panel's alias, on its own channel only
+            transient=True)
     except Exception as exc:  # noqa: BLE001 — the card also polls as a fallback
         logger.warning("auth_handoff: panel broadcast failed (%s): %s", panel_id, exc)
     if wake:
