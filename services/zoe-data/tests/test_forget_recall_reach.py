@@ -209,3 +209,33 @@ def test_a_twin_from_another_utterance_is_not_swept_with_the_topic(svc):
     _seed(svc, "r-other", "User's dog is named Teddy.", user_turn_id="turn-2")
     res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert res.forgotten == 1 and svc._col.rows["r-other"][1]["status"] == "approved"
+
+
+def test_the_history_and_twin_scans_share_one_inline_allowance_and_run_off_the_loop(svc, monkeypatch):
+    """Review blocker: each found row's twin scan ran ON the event loop over a SCAN_LIMIT listing (up to MAX_ROWS of them). Now the
+    store is indexed once and every twin scan shares ONE ``TWIN_INLINE_WORK`` allowance (``memory_space.history_of``'s rule): past
+    it, the scans run in worker threads. Measured by every ownership check (``_owns``: once per row a scan or the index looks at)
+    made on the loop thread.
+    Control run: with the per-row ``twins_of(..., strict=True)`` (no candidates, no shared allowance) this counted 600+ on the loop."""
+    import threading
+
+    import provenance_answers as pa
+
+    for i in range(200):
+        _seed(svc, f"r-filler-{i:03d}", f"User keeps invented note number {i} about the garden shed.")
+    _seed(svc, "r-tea", SAID, user_turn_id="turn-1")
+    _seed(svc, "r-digest", "User's favorite tea is Earl Grey.", user_turn_id="turn-1", authority="user_stated_derived")
+    _seed(svc, "r-mint", "my favourite tea after dinner is peppermint", user_turn_id="turn-2")
+    loop_thread, on_loop = threading.get_ident(), []
+    real = pa._owns
+
+    def owns(*a, **k):
+        if threading.get_ident() == loop_thread:
+            on_loop.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(pa, "_owns", owns)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 3 and not res.store_down, res
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    assert svc._col.rows["r-filler-000"][1]["status"] == "approved"

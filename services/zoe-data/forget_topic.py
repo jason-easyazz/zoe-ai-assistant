@@ -383,9 +383,18 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             import provenance_answers
 
             have = {r.id for r in rows}
+            # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
+            # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
+            # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop
+            inline = provenance_answers.new_inline_budget()
+            index = await memory_space.history_index(user_id, svc, inline_budget=inline)
+            approved = index[1]
+            if len(rows) * len(approved) > memory_space.TWIN_WORK_LIMIT:
+                raise memory_space.ChainIncomplete("too many rows to check for twins")
             for r in list(rows):
-                chain = await memory_space.chain_of(user_id, r, svc=svc)
-                twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True) if _same_utterance(r, t)]
+                chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
+                twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
+                                                                       inline_budget=inline) if _same_utterance(r, t)]
                 for h in [*twins, *chain]:
                     if h.id in have:
                         continue
