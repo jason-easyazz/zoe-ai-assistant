@@ -26,6 +26,7 @@ import kernel_door
 import local_text_logs as ltl
 import named_guests
 import recall_gate_trace
+import semantic_router as _REAL_SR
 
 pytestmark = pytest.mark.ci_safe
 
@@ -333,17 +334,19 @@ async def test_a_held_stt_line_is_written_unchanged_once_the_speaker_is_identifi
     assert rows(logs["stt"]) == [] and rows(logs["miss"]) == []
 
 
-async def test_a_held_stt_line_is_still_written_when_the_turn_never_identifies(logs, monkeypatch):
-    """Negative control: drop the task done-callback in ``_hold_until_identified`` -> the line is lost."""
+@pytest.mark.parametrize("principal", ["guest", BOB])
+async def test_a_held_stt_line_is_still_written_when_the_turn_never_identifies(logs, monkeypatch, principal):
+    """A line never attributed ends cannot-tell (``@unknown``), whatever principal the request carried at STT time - a member's id
+    there is a guess, not the speaker. Negative control: drop the task done-callback in ``open_turn`` -> the line is lost."""
     import asyncio
 
-    _acting(monkeypatch, "guest")                                              # the panel's generic principal at STT time
+    _acting(monkeypatch, principal)                                            # the request principal at STT time
 
     async def transcribe_only():
         ltl.append_line(ltl.VOICE_STT, stt("never identified"), hold=True)
     await asyncio.create_task(transcribe_only())
     await asyncio.sleep(0)                                                     # the done callback runs on the next loop pass
-    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("never identified", ltl.GUEST_TAG)]
+    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("never identified", ltl.UNKNOWN_TAG)]
     logs["stt"].write_text(logs["stt"].read_text() + _tag(stt("bob's"), BOB) + "\n")
     ltl.erase_all_text(ANN)                                                    # cannot tell whose: a member erase clears it
     assert [r["transcript"] for r in rows(logs["stt"])] == ["bob's"]
@@ -377,3 +380,67 @@ async def test_flag_off_the_stt_line_is_written_at_stt_time_byte_identical(logs,
     assert logs["stt"].read_text() == line + "\n"                              # main's write, at main's point
     ltl.turn_identified(ANN)
     assert logs["stt"].read_text() == line + "\n"
+
+
+# ── every line a voice turn writes before its speaker is resolved waits for it (review #3007) ─────────────────────────────────────
+
+def _routing_router(monkeypatch, path: Path):
+    """``semantic_router`` for ``voice_command``: enabled, and ``route`` writes its shadow line through the REAL writer (as
+    ``_head_shadow`` / ``_log_two_stage`` do), before the turn's speaker is resolved."""
+    import types
+
+    sr = _REAL_SR                                     # ``_wire`` has already put a stub in ``sys.modules``
+
+    def route(text):
+        sr._append_shadow_line(str(path), shadow("d" * 12, text))
+        return {"routed": "chat", "domain": "chat", "score": 0.5, "ms": 1.0, "scores": {}}
+
+    monkeypatch.setitem(sys.modules, "semantic_router", types.SimpleNamespace(is_enabled=lambda: True, route=route))
+
+
+@pytest.mark.parametrize("principal", ["guest", BOB])
+async def test_a_pin_resolved_turn_tags_its_router_line_with_the_member_and_their_erase_removes_it(logs, monkeypatch, principal):
+    """A device turn whose speaker is a fresh PIN member, resolved INSIDE ``voice_command`` after the router has logged the
+    utterance. The router line carries that member (not the request principal: ``@guest``, or worse another member, whose tag would
+    survive the real speaker's erase) and is gone after their erase; another member's line stays.
+    Negative control: drop ``open_turn()`` in ``voice_command`` -> the router line is tagged with ``principal`` at route time."""
+    from routers import voice_tts
+    from test_voice_identity_freshness import _ts
+    from test_voice_path_identity import PANEL_A, _KeyedStore, _cmd, _device, _wire
+
+    store = _KeyedStore()
+    seen = _wire(monkeypatch, store)
+    _routing_router(monkeypatch, logs["router"])
+    store.sessions[PANEL_A] = {"user_id": "u-pin", "last_seen_at": _ts(30)}    # a member who just signed in with their PIN
+    _acting(monkeypatch, principal)
+    logs["router"].write_text(_tag(shadow("b" * 12, "bob's own"), BOB) + "\n")   # another member's line, already there
+    assert await _cmd(seen, _device(PANEL_A), panel_id=PANEL_A) == "u-pin"
+    assert [(r["utt"][0], r["owner"]) for r in rows(logs["router"])] == [("b", BOB), ("d", "u-pin")]
+    ltl.erase_all_text("u-pin")
+    assert [(r["utt"][0], r["owner"]) for r in rows(logs["router"])] == [("b", BOB)]
+
+
+async def test_a_router_line_written_off_the_loop_waits_for_the_speaker(logs, monkeypatch):
+    """``route`` runs in ``asyncio.to_thread`` (the copied context sees the turn's hold): its line is held with the STT line and
+    both are tagged with the resolved speaker; a turn that never resolves one leaves its router line ``@unknown``.
+    Negative control: tag in ``submit_line`` without consulting ``_HELD`` -> the router line is tagged with the principal."""
+    import asyncio
+
+    import semantic_router as sr
+
+    _acting(monkeypatch, BOB)
+
+    async def turn(identify):
+        before = (len(rows(logs["router"])), len(rows(logs["stt"])))
+        ltl.append_line(ltl.VOICE_STT, stt("heard"), hold=True)
+        assert await asyncio.to_thread(sr._append_shadow_line, str(logs["router"]), shadow("e" * 12, "heard")) is True
+        assert (len(rows(logs["router"])), len(rows(logs["stt"]))) == before    # both held: nobody is known yet
+        if identify:
+            ltl.turn_identified(ANN)
+    await asyncio.create_task(turn(True))
+    assert [r["owner"] for r in rows(logs["router"])] == [ANN] and [r["owner"] for r in rows(logs["stt"])] == [ANN]
+    await asyncio.create_task(turn(False))
+    await asyncio.sleep(0)
+    assert [r["owner"] for r in rows(logs["router"])] == [ANN, ltl.UNKNOWN_TAG]
+    ltl.erase_all_text(BOB)                                                     # the never-attributed line: every member's erase
+    assert [(r["owner"], "utt_text" in r) for r in rows(logs["router"])] == [(ANN, True), (ltl.UNKNOWN_TAG, False)]

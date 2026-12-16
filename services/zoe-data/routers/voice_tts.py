@@ -4085,14 +4085,16 @@ async def voice_command(
     # A turn with no verdict at all (the gate off) stays unlabelled = a legacy clip, exactly as before.
     import voice_clips as _voice_clips
 
-    # ZOE_TEXT_LOG_OWNER_TAG (default off: this one read, nothing else): the turn's text-log lines carry whose words they are
+    # ZOE_TEXT_LOG_OWNER_TAG (default off: this one read, nothing else): the turn's text-log lines carry whose words they are.
+    # The speaker is final only further down (a fresh PIN member, a panel binding, a named guest), so every line written before
+    # then (the router lines just below) is held until ``turn_identified`` tags it with them.
     _text_log_tags = env_str("ZOE_TEXT_LOG_OWNER_TAG", "off").strip().lower() == "on"
+    if _text_log_tags:
+        import local_text_logs as _ltl_owner
+
+        _ltl_owner.open_turn()
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
-        if _text_log_tags:
-            import local_text_logs as _ltl_owner
-
-            _ltl_owner.note_owner(identified_user_id)      # the router line below is computed before the speaker is final
     elif (_clip_guest := _named_guests.current()) is not None:
         _voice_clips.record("guest", _clip_guest.person_id)
     elif _speaker_verified is False:
@@ -4342,8 +4344,8 @@ async def voice_command(
     if _text_log_tags:
         import local_text_logs as _ltl_owner
 
-        # the speaker is final: the identity this turn's own writes are attributed to (a fresh PIN member included); the STT line
-        # held since the clip was transcribed is written now, tagged with them
+        # the speaker is final: the identity this turn's own writes are attributed to (a fresh PIN member included); the lines
+        # held since the turn opened (the STT line, the router lines) are written now, tagged with them
         _ltl_owner.turn_identified(effective_user)
     # ZOE_VOICE_SESSION_PER_SPEAKER: the speaker is final here, so the turn is keyed ONCE (it never migrates) and this is the
     # one place a committed utterance touches a conversation's idle clock - its own speaker's, nobody else's.
