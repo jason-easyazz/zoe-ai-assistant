@@ -327,8 +327,45 @@ async def get_pending_ui_actions(
         item = dict(r)
         item["payload"] = json.loads(item["payload"] or "{}")
         item["requires_confirmation"] = bool(item.get("requires_confirmation", 0))
+        if item.get("action_type") == "panel_announce" and not await _scoped_announce_ok(db, item, panel_id):
+            continue
         actions.append(item)
     return {"actions": actions, "count": len(actions)}
+
+
+async def _scoped_announce_ok(db, item: dict, panel_id: str) -> bool:
+    """A member-scoped ``panel_announce`` (``scope_member``, set by mcp_server's announce tool) is re-checked at DELIVERY: it
+    can wait up to an hour in the queue. The member still fresh on THIS panel = their text; otherwise the household-safe line
+    when the caller gave one, else the row is skipped. Presence unreadable = not there (fail closed). The scope keys never
+    reach the panel. False = do not deliver."""
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    member = payload.pop("scope_member", None)
+    safe = payload.pop("guest_safe_message", None)
+    if not member:
+        return True
+    try:
+        import proactive.presence as presence
+
+        tier, _seen = await presence.panel_presence_tier(str(member), panel_id=str(panel_id))
+        if tier == presence.TIER_OWNER:
+            return True
+    except Exception:  # noqa: BLE001 - fail closed
+        pass
+    if safe:
+        payload["message"] = str(safe)
+        return True
+    try:
+        await db.execute(
+            """UPDATE ui_actions SET status = 'skipped', error_code = 'presence_lapsed',
+                   error_message = 'Member no longer at the panel', updated_at = NOW()
+               WHERE id = ?""",
+            (item.get("id"),),
+        )
+        await db.commit()
+    except Exception:  # noqa: BLE001 - still never delivered
+        pass
+    logger.info("panel_announce dropped at delivery: member no longer at the panel")
+    return False
 
 
 @router.post("/actions/{action_id}/ack")
