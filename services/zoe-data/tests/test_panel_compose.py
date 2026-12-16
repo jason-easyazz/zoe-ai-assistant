@@ -21,7 +21,7 @@ Negative controls run (each change made, the named test seen red, then restored)
   NC7 ``_run``: wait_for timeout raised to 60 s                    -> test_a_timeout_leaves_the_text
   NC8 ``note_turn``: do not cancel the task in flight              -> test_a_new_turn_cancels_the_compose_in_flight
   NC9 ``compose_card``: ignore ``may_decline`` (always allow None) -> test_the_decline_root_is_opt_in
-  NC10-NC12 (where the model composer may run) and NC13: in the docstrings of those tests.
+  NC10-NC12 and NC14 (where the model composer may run) and NC13: in the docstrings of those tests.
 """
 from __future__ import annotations
 
@@ -368,6 +368,38 @@ async def test_model_composing_never_runs_on_the_voice_brain(monkeypatch):
     assert await _offer(STEPS, turn_key="t9") == "sent"
     assert calls == [{"may_decline": True, "base_url": COMPOSER}]
     assert sent.frames[0][2]["engine"] == "model"
+
+
+def test_a_name_and_an_address_for_the_brain_cannot_slip_past(monkeypatch):
+    """Two spellings of one server, one a name and one an address (or two forms of one address), are refused without a
+    lookup: a literal address is compared by value, and a name on a brain port fails closed on EITHER side.
+
+    Negative control run: NC14 the old ``endpoint``/``_server_key`` (composer-side-only name rule, host compared as
+    written) -> the brain-by-name, mapped, numeric, default-port, this-machine and v6-spelling rows go red (allowed).
+    """
+    for name in ("GEMMA_SERVER_URL", "ZOE_BRAIN_BASE_URL", "ZOE_LLAMA_URL", "LLAMA_SERVER_URL", "ZOE_ROUTER_SIDECAR_URL"):
+        monkeypatch.delenv(name, raising=False)
+    refused = [
+        ("http://brain.example.test:8088/v1", "http://192.0.2.10:8088"),        # brain by name, composer by address
+        ("http://192.0.2.10:8088", "http://[::ffff:192.0.2.10]:8088/"),          # the v4-mapped v6 form
+        ("http://192.0.2.10:8088", "http://3221225994:8088"),                    # the same address as one number
+        ("http://brain.example.test/v1", "http://192.0.2.10:80"),                # a default port written out
+        ("http://192.0.2.10:8088", "http://BRAIN.example.test.:8088"),           # composer by name, case, trailing dot
+        ("http://brain.example.test:8088", "http://localhost:8088"),             # this machine vs an unresolved name
+        ("http://[2001:db8::a]:8088", "http://[2001:DB8:0:0::A]:8088"),          # two spellings of one v6 address
+    ]
+    for brain, composer in refused:
+        monkeypatch.setenv("GEMMA_SERVER_URL", brain)
+        _model(monkeypatch, composer)
+        assert pc.endpoint() == ("", "voice_brain"), (brain, composer)
+    allowed = [
+        ("http://192.0.2.10:8088", "http://192.0.2.20:8088"),                    # provably another machine
+        ("http://brain.example.test:8088", "http://192.0.2.10:9000"),            # not a brain port
+    ]
+    for brain, composer in allowed:
+        monkeypatch.setenv("GEMMA_SERVER_URL", brain)
+        _model(monkeypatch, composer)
+        assert pc.endpoint() == (composer, ""), (brain, composer)
 
 
 def test_the_old_brain_value_is_off(monkeypatch):

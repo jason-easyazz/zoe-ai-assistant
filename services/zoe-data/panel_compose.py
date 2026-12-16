@@ -87,6 +87,7 @@ def budget_s() -> float:
 _VOICE_SERVER_ENVS = ("GEMMA_SERVER_URL", "ZOE_BRAIN_BASE_URL", "ZOE_LLAMA_URL", "LLAMA_SERVER_URL",
                       "ZOE_ROUTER_SIDECAR_URL")
 _VOICE_SERVER_DEFAULTS = ("http://127.0.0.1:11434", "http://127.0.0.1:11436")
+_LOCAL = "<this machine>"                   # not a valid hostname, so no real name can collide with it
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "ip6-localhost", "ip6-loopback"})
 
 
@@ -129,7 +130,8 @@ def _is_local_host(host: str) -> bool:
 
 
 def _server_key(url: str) -> Optional[tuple[str, int]]:
-    """``(host, port)`` of a server URL, every local address folded into ``"loopback"``; ``None`` when unreadable."""
+    """``(host, port)`` of a server URL, every local address folded into ``_LOCAL`` and a literal address written in its
+    one canonical form; ``None`` when unreadable."""
     from urllib.parse import urlsplit
 
     raw = (url or "").strip()
@@ -144,8 +146,20 @@ def _server_key(url: str) -> Optional[tuple[str, int]]:
     if not host:
         return None
     if _is_local_host(host):
-        host = "loopback"
-    return host, port
+        return _LOCAL, port
+    ip = _literal_ip(host)
+    # One spelling per address (``0xc0.0.2.1``, ``::ffff:192.0.2.1`` and ``192.0.2.1`` are one server), so a literal
+    # address is compared by value, never by how it was written.
+    return (str(ip) if ip is not None else host), port
+
+
+def _provably_distinct(a: str, b: str) -> bool:
+    """True only when two normalised hosts are known, without a lookup, to be different machines: both are literal
+    addresses (or this machine) and they differ. A name might be either, so it is never provably distinct."""
+    def known(h: str) -> bool:
+        return h == _LOCAL or _literal_ip(h) is not None
+
+    return a != b and known(a) and known(b)
 
 
 def voice_servers() -> set[tuple[str, int]]:
@@ -168,9 +182,9 @@ def endpoint() -> tuple[str, str]:
     if key is None or key in voice_servers():
         return "", "voice_brain"
     host, port = key
-    if _literal_ip(host) is None and host != "loopback" and port in {p for _h, p in voice_servers()}:
-        # A name is not resolved here (a lookup would block the loop), so it cannot be told apart from the brain's
-        # own host: on the brain's port it is refused rather than allowed.
+    # A name is not resolved here (a lookup would block the loop). So on a voice server's port, the composer is allowed
+    # only when it is provably another machine; a name on EITHER side (the composer's or the brain's) fails closed.
+    if any(vp == port and not _provably_distinct(host, vh) for vh, vp in voice_servers()):
         return "", "voice_brain"
     return url, ""
 
