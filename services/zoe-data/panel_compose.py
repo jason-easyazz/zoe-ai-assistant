@@ -91,21 +91,35 @@ _LOCAL = "<this machine>"                   # not a valid hostname, so no real n
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "ip6-localhost", "ip6-loopback"})
 
 
-def _owns_address(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
-    """True when ``ip`` is one of this machine's own addresses, read from the interface table (``psutil.net_if_addrs``):
-    no socket is opened and nothing touches the network. If the table cannot be read the answer is True, which folds the
-    address into "this machine" and so can only make ``endpoint`` refuse more, never less."""
+def _own_addresses() -> set:
+    """This machine's own addresses, read from the kernel's tables (``/proc/net/fib_trie`` LOCAL host routes for v4,
+    ``/proc/net/if_inet6`` for v6): stdlib file reads only, no socket opened and nothing on the network."""
+    own: set = set()
+    with open("/proc/net/fib_trie", encoding="ascii") as fh:
+        last = ""
+        for line in fh:
+            part = line.strip()
+            if part.startswith("|-- "):
+                last = part[4:]
+            elif part == "/32 host LOCAL" and last:
+                own.add(ipaddress.IPv4Address(last))
     try:
-        import psutil
+        with open("/proc/net/if_inet6", encoding="ascii") as fh:
+            for line in fh:
+                hexaddr = (line.split() or [""])[0]
+                if len(hexaddr) == 32:
+                    own.add(ipaddress.IPv6Address(int(hexaddr, 16)))
+    except FileNotFoundError:
+        pass                                    # a kernel without IPv6
+    return own
 
-        for addrs in psutil.net_if_addrs().values():
-            for a in addrs:
-                try:
-                    if ipaddress.ip_address(str(a.address).split("%", 1)[0]) == ip:
-                        return True
-                except ValueError:
-                    continue                    # a link-layer (MAC) entry
-        return False
+
+def _owns_address(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
+    """True when ``ip`` is one of this machine's own addresses (:func:`_own_addresses`). If the tables cannot be read the
+    answer is True, which folds the address into "this machine" and so can only make ``endpoint`` refuse more, never
+    less."""
+    try:
+        return ip in _own_addresses()
     except Exception:  # noqa: BLE001 - unreadable: fail toward refusing the composer
         return True
 
