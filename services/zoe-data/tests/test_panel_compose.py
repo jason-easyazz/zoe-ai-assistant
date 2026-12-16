@@ -26,6 +26,7 @@ Negative controls run (each change made, the named test seen red, then restored)
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 
 import pytest
@@ -400,6 +401,42 @@ def test_a_name_and_an_address_for_the_brain_cannot_slip_past(monkeypatch):
         monkeypatch.setenv("GEMMA_SERVER_URL", brain)
         _model(monkeypatch, composer)
         assert pc.endpoint() == (composer, ""), (brain, composer)
+
+
+def test_own_addresses_are_read_once_and_a_failed_read_is_retried(monkeypatch):
+    """The kernel tables are read at most once per TTL (the voice stream's ``offer`` and the compose both call
+    ``endpoint``); a read that fails refuses the composer (fail closed) and is NOT cached, so the next call reads again.
+
+    Negative controls run: ``_own_addresses`` without the cache -> the read count goes red; caching the failure as an
+    empty set -> the retry row goes red.
+    """
+    for name in ("GEMMA_SERVER_URL", "ZOE_BRAIN_BASE_URL", "ZOE_LLAMA_URL", "LLAMA_SERVER_URL", "ZOE_ROUTER_SIDECAR_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GEMMA_SERVER_URL", "http://192.0.2.10:8088")
+    composer = "http://192.0.2.20:8088"
+    _model(monkeypatch, composer)
+    reads, fail, clock = [], [False], [1000.0]
+
+    def read():
+        reads.append(1)
+        if fail[0]:
+            raise OSError("table unreadable")
+        return {ipaddress.IPv4Address("198.51.100.7")}
+
+    monkeypatch.setattr(pc, "_read_own_addresses", read)
+    monkeypatch.setattr(pc.time, "monotonic", lambda: clock[0])
+
+    assert pc.endpoint() == (composer, "") and pc.endpoint() == (composer, "")
+    assert len(reads) == 1, "two endpoint() calls, one read of the tables"
+    clock[0] += pc._OWN_TTL_S + 1
+    assert pc.endpoint() == (composer, "") and len(reads) == 2, "read again once the TTL has passed"
+
+    pc.reset()
+    fail[0] = True
+    assert pc.endpoint() == ("", "voice_brain"), "unreadable tables fail closed"
+    n = len(reads)
+    fail[0] = False
+    assert pc.endpoint() == (composer, "") and len(reads) > n, "the failure was not cached: the next call read again"
 
 
 def test_the_old_brain_value_is_off(monkeypatch):

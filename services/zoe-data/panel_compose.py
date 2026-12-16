@@ -38,6 +38,7 @@ import logging
 import ipaddress
 import re
 import socket
+import time
 from typing import Any, Optional
 
 from card_contract import CardContractError
@@ -91,7 +92,23 @@ _LOCAL = "<this machine>"                   # not a valid hostname, so no real n
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "ip6-localhost", "ip6-loopback"})
 
 
-def _own_addresses() -> set:
+_OWN_TTL_S = 60.0
+_own_cache: list = [0.0, None]                 # [monotonic expiry, frozenset of own addresses]; a failed read is never stored
+
+
+def _own_addresses() -> frozenset:
+    """This machine's own addresses, read at most once per ``_OWN_TTL_S`` (monotonic clock): the voice stream's ``offer``
+    and the compose both ask, and between reads each answer is a set lookup. A read that raises is not cached, so the next
+    call tries again (and the caller fails closed meanwhile)."""
+    now = time.monotonic()
+    if _own_cache[1] is not None and now < _own_cache[0]:
+        return _own_cache[1]
+    own = frozenset(_read_own_addresses())
+    _own_cache[0], _own_cache[1] = now + _OWN_TTL_S, own
+    return own
+
+
+def _read_own_addresses() -> set:
     """This machine's own addresses, read from the kernel's tables (``/proc/net/fib_trie`` LOCAL host routes for v4,
     ``/proc/net/if_inet6`` for v6): stdlib file reads only, no socket opened and nothing on the network."""
     own: set = set()
@@ -217,6 +234,7 @@ def reset() -> None:
     _latest.clear()
     _tasks.clear()
     STATS.clear()
+    _own_cache[0], _own_cache[1] = 0.0, None
 
 
 def _count(outcome: str) -> None:
