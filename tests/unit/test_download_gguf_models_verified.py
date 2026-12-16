@@ -682,9 +682,44 @@ def test_failed_removal_of_old_marker_fails_the_download(env):
     r = env.run()
     assert r.returncode != 0
     assert "could not remove the old marker" in r.stderr
+    assert "did not match its checksum so I left it untouched" in r.stderr   # the existing file's fate is still said, in the same sentence
     _one_sentence(r)
     assert fetches(env) == []                                        # failed before anything was fetched
     assert (env.models / BRAIN).read_bytes() == b"x" * len(BRAIN_BYTES)
+
+
+def test_failed_removal_of_old_marker_with_no_existing_file_is_one_plain_sentence(env):
+    """No file in place: the marker sentence stands alone and does not claim a file failed its checksum."""
+    env.models.mkdir()
+    (env.models / f"{BRAIN}.ready").write_text("stale\n")
+    _tool(env, "rm", '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *.ready) exit 1;; esac; done\nexec /bin/rm "$@"\n')
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not remove the old marker" in r.stderr and "did not match" not in r.stderr
+    _one_sentence(r)
+
+
+def test_missing_python3_is_one_plain_sentence_without_shell_noise(env, tmp_path):
+    """PATH with no python3: exactly one sentence on stderr, non-zero, nothing fetched, no bash "command not found".
+    Control: remove the `command -v python3` line from lock_pin and bash's own error precedes a different sentence."""
+    import shutil
+    safe = tmp_path / "nopy"; safe.mkdir()
+    for t in ("bash", "env", "awk", "tail", "tr", "stat", "du", "cut", "find", "head", "rm", "mkdir", "dirname", "cat", "sed",
+              "grep", "rmdir", "date", "sort", "tput", "sleep", "touch", "ls", "basename", "readlink", "uname", "cp", "chmod",
+              "tee", "mktemp"):
+        w = shutil.which(t, path=os.environ["PATH"])
+        if w and not (safe / t).exists():
+            (safe / t).symlink_to(w)
+    bindir = env.env["PATH"].split(":")[0]
+    env.env["PATH"] = f"{bindir}:{safe}"
+    assert shutil.which("python3", path=env.env["PATH"]) is None
+    r = env.run()
+    assert r.returncode != 0
+    assert "python3" in r.stderr and "not installed" in r.stderr
+    assert "command not found" not in r.stderr
+    _one_sentence(r)
+    assert fetches(env) == []
+    assert not env.models.exists() or not list(env.models.glob("*.ready"))
 
 
 def test_models_dir_without_a_value_is_a_plain_failure(env):

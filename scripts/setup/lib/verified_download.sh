@@ -3,8 +3,9 @@
 # Source it (needs common.sh for ok/warn/err). Pins come from the ONE manifest, models.lock (repo root), by file name.
 # Every failure is a single plain sentence on stderr and a non-zero return; an existing good file is never deleted.
 
-# lock_pin <lock> <file-name>  -> prints "<sha256|UNSET> <bytes|->" ; return 2 = lock missing/unreadable, 3 = no entry, 4 = bad pin
+# lock_pin <lock> <file-name>  -> prints "<sha256|UNSET> <bytes|->" ; return 2 = lock missing/unreadable, 3 = no entry, 4 = bad pin, 5 = python3 missing
 lock_pin() {
+  command -v python3 >/dev/null 2>&1 || return 5   # a missing python3 is the caller's one sentence, never bash's "command not found"
   python3 -I - "$1" "$2" <<'PY'
 import json, re, sys
 try:
@@ -60,6 +61,7 @@ verified_download() {
   case "$rc" in
     0) ;;
     2) err "I cannot read the model checksum list ($lock), so I will not install $name without proof it is the right file."; return 1 ;;
+    5) err "I need python3 to read the model checksum list and it is not installed, so I will not install $name without proof it is the right file."; return 1 ;;
     3) err "The model checksum list has no entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
     *) err "The model checksum list has a damaged entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
   esac
@@ -95,7 +97,11 @@ verified_download() {
 
   # A stale marker must never outlive a replacement: if it cannot be removed, the download fails before anything is fetched.
   if [[ -e "$ready" || -L "$ready" ]] && ! rm -f -- "$ready" 2>/dev/null; then
-    err "I could not remove the old marker file ($ready) for $name, so remove it yourself and run this again."
+    if (( replaced )); then
+      err "The file already there for $name did not match its checksum so I left it untouched, and I could not remove the old marker file ($ready), so remove it yourself and run this again."
+    else
+      err "I could not remove the old marker file ($ready) for $name, so remove it yourself and run this again."
+    fi
     return 1
   fi
   if [[ -n "$bytes" ]]; then
