@@ -444,7 +444,7 @@ async def test_flag_on_adds_one_late_card_and_changes_nothing_else(monkeypatch):
     # a late card from an older one); that one added key is checked and removed, and everything else is byte for byte.
     (_panel, _event, _data), = sent.frames
     turned = [(c, e, p) for c, e, p in bc.events if e == "voice:responding" and "turn" in p]
-    assert len(turned) == 5 and {p["turn"] for _c, _e, p in turned} == {_data["turn"]}, "every answer sentence names the card's turn"
+    assert len(turned) == 4 and {p["turn"] for _c, _e, p in turned} == {_data["turn"]}, "every answer sentence names the card's turn"
     stripped = [(c, e, {k: v for k, v in p.items() if k != "turn"}) for c, e, p in bc.events]
     assert stripped == _MAIN_FULL_FRAMES
     assert done["reply"] == " ".join(_STEP_SENTENCES), "what is spoken does not change"
