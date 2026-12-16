@@ -56,6 +56,9 @@ with its own README/RUNBOOK and is self-contained.
   stdlib process that records every real list add beside the live path in its OWN store under `~/.zoe/os-shadow/`; never authoritative, owner
   opt-in, never auto-installed or auto-enabled, and inert until `ZOE_OS_LIST_SHADOW=shadow` is also set for zoe-data. zoe-data reaches it ONLY over
   its Unix socket (`services/zoe-data/os_shadow.py`, no import from `labs/`); contract `docs/knowledge/zoe-os-list-shadow.md`).
+  `speed-loop/` -> `labs/speed-loop/speed-loop.{service,timer}` (the guarded response-speed lab window; user-unit templates kept under the
+  lab, never installed by any script, owner opt-in and never auto-enabled; the timer only proposes weekday windows mirrored from `windows.json`,
+  and the service runs `run_window.sh` once per window under the declared limits in `labs/speed-loop/AGENTS.md`).
   No other lab may ship a unit without amending this contract.)
 - ⚠ **`labs/flue-zoe-brain-2x/` AND `labs/flue-zoe-telegram-2x/` ARE AUTO-DEPLOYED.** They
   are the two labs where "it's only a lab directory" is false. `.github/workflows/deploy.yml`
