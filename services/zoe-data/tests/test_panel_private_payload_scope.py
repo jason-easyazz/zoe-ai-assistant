@@ -119,7 +119,7 @@ def _announce_rig(monkeypatch, *, tier, at_panel):
     async def tier_of(user_id, within_s=None, panel_id=None):
         return tier, at_panel
 
-    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload):
+    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload, exact=False):
         queued.append((panel_id, payload["message"]))
         return {"action_id": "a1"}
 
@@ -196,7 +196,7 @@ async def test_announce_checks_the_target_panels_own_session(monkeypatch):
     async def actor(_db, _name, args, _ctx):
         return {"user_id": "casey", "role": "member", "explicit": True, "source": "test"}
 
-    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload):
+    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload, exact=False):
         queued.append((panel_id, payload["message"]))
         return {"action_id": "a1"}
 
@@ -209,6 +209,54 @@ async def test_announce_checks_the_target_panels_own_session(monkeypatch):
     _presence_rows(monkeypatch, [{"panel_id": PANEL_B, "user_id": "casey"}])
     res = await mcp_server._execute_tool(None, "panel_announce", {"message": "your results are in", "panel_id": PANEL_A})
     assert res["ok"] is False and res["error"] == "not_announced" and queued == []
+
+
+@pytest.mark.asyncio
+async def test_an_announce_for_one_panel_is_never_redirected_to_another(monkeypatch):
+    """Addressed to panel A with no session there: nothing is queued anywhere and the caller is told, even though panel B
+    (another member's) is in the foreground. CONTROL: with a session on A, the same call queues on A only.
+    Control run: with ``exact=True`` dropped from the announce's enqueue, the line was queued on panel B for "robin"."""
+    import ui_orchestrator
+
+    sessions = {PANEL_B: "robin"}
+    queued = []
+
+    class _Cur:
+        def __init__(self, row):
+            self.row = row
+
+        async def fetchone(self):
+            return self.row
+
+    class _Db:
+        async def execute(self, sql, params=()):
+            if "WHERE panel_id = ?" in sql:
+                uid = sessions.get(params[0])
+                return _Cur({"user_id": uid} if uid else None)
+            if "is_foreground = 1" in sql:
+                return _Cur({"user_id": "robin", "panel_id": PANEL_B})
+            return _Cur(None)
+
+    async def actor(_db, _name, args, _ctx):
+        return {"user_id": "casey", "role": "member", "explicit": True, "source": "test"}
+
+    async def away(user_id, within_s=None, panel_id=None):
+        return presence.TIER_BOUND_GUEST, None
+
+    async def enqueue_ui_action(_db, *, user_id, action_type, payload, requested_by, panel_id, **_kw):
+        queued.append((panel_id, user_id, payload["message"]))
+        return {"action_id": "a1"}
+
+    monkeypatch.setattr(mcp_server, "_resolve_mcp_actor", actor)
+    monkeypatch.setattr(presence, "panel_presence_tier", away)
+    monkeypatch.setattr(ui_orchestrator, "enqueue_ui_action", enqueue_ui_action)
+    args = {"message": "your results are in", "guest_safe_message": "Dinner is ready", "panel_id": PANEL_A}
+    res = await mcp_server._execute_tool(_Db(), "panel_announce", dict(args))
+    assert res["ok"] is False and res["error"] == "panel_unavailable" and queued == []
+    sessions[PANEL_A] = "casey"
+    res = await mcp_server._execute_tool(_Db(), "panel_announce", dict(args))
+    assert res["ok"] is True and queued == [(PANEL_A, "casey", "Dinner is ready")]
+
 
 class _PollDb:
     """Just enough of the DB for ``GET /actions/pending``: the panel's session owner and the queued rows."""
@@ -244,7 +292,7 @@ async def _queued_announce(monkeypatch, *, guest_safe=None):
     async def actor(_db, _name, args, _ctx):
         return {"user_id": "casey", "role": "member", "explicit": True, "source": "test"}
 
-    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload):
+    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload, exact=False):
         rows.append({"id": "act-1", "panel_id": panel_id, "chat_session_id": None, "action_type": action_type,
                      "payload": json.dumps(payload), "status": "queued", "requires_confirmation": 0,
                      "confirmation_token": None, "retry_count": 0, "max_retries": 3, "created_at": "t", "updated_at": "t"})

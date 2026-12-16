@@ -1168,8 +1168,11 @@ _LIST_TYPE_ALIASES = {
 }
 
 
-async def _resolve_panel_owner(db, panel_id, fallback_user_id: str):
-    """Map panel_id to the user_id bound in ui_panel_sessions so /api/ui/actions/pending matches the kiosk."""
+async def _resolve_panel_owner(db, panel_id, fallback_user_id: str, *, exact: bool = False):
+    """Map panel_id to the user_id bound in ui_panel_sessions so /api/ui/actions/pending matches the kiosk.
+
+    ``exact=True``: a NAMED panel resolves to itself or to ``None`` (no session there), never to another foreground
+    panel, so a delivery addressed to one screen can not land on a different screen or person."""
     if panel_id and str(panel_id) != "all":
         cur = await db.execute(
             "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY updated_at DESC LIMIT 1",
@@ -1178,6 +1181,8 @@ async def _resolve_panel_owner(db, panel_id, fallback_user_id: str):
         row = await cur.fetchone()
         if row:
             return row["user_id"], str(panel_id)
+        if exact:
+            return None
     cur2 = await db.execute(
         """SELECT user_id, panel_id FROM ui_panel_sessions
            WHERE is_foreground = 1 ORDER BY updated_at DESC LIMIT 1"""
@@ -1205,8 +1210,11 @@ async def _announce_text_for(user_id: str, panel_id, message: str, guest_safe_me
     return presence.message_for_tier(tier, message, guest_safe_message or None)
 
 
-async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_type: str, payload: dict):
-    """Queue a touch-panel action in ui_actions (and WS push) for the touch-ui-executor poll loop."""
+async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_type: str, payload: dict,
+                              exact: bool = False):
+    """Queue a touch-panel action in ui_actions (and WS push) for the touch-ui-executor poll loop.
+
+    ``exact=True``: a named panel with no session queues nothing and returns ``None`` (see ``_resolve_panel_owner``)."""
     from ui_orchestrator import enqueue_ui_action
 
     if panel_id == "all":
@@ -1235,7 +1243,10 @@ async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_typ
                 panel_id=r["panel_id"],
             )
         return last
-    uid, pid = await _resolve_panel_owner(db, panel_id, user_id_fallback)
+    resolved = await _resolve_panel_owner(db, panel_id, user_id_fallback, exact=exact)
+    if resolved is None:
+        return None
+    uid, pid = resolved
     return await enqueue_ui_action(
         db,
         user_id=uid,
@@ -2898,10 +2909,15 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                 panel_id=panel_id,
                 action_type="panel_announce",
                 payload=_announce_payload,
+                exact=True,       # addressed to one panel: that panel or nobody, never another foreground screen
             )
         except BaseException:
             message_door.sent(asked, False)
             raise
+        if msg is None:
+            message_door.sent(asked, False)
+            return {"ok": False, "action": "panel_announce", "panel_id": panel_id, "error": "panel_unavailable",
+                    "reason": "that panel is not connected; nothing was announced anywhere else"}
         message_door.sent(asked, True)
         return {"ok": True, "action": "panel_announce", "panel_id": panel_id, "message": message, "queued": msg}
 
