@@ -70,11 +70,45 @@ def start_worker() -> None:
             atexit.register(_stop_worker)
 
 
+# -- the ONE register of instruments that log through this module (a new instrument adds itself here) --------------------------------
+# module -> the flag it sits behind, or None when it is always on. ``tests`` pins this against every ``perf_summary.emit`` /
+# ``Summary(`` call site in the service source, so an instrument that is not listed fails CI. The worker thread starts at app start-up
+# only when ``any_instrument_on()``; with every entry flag-gated and every flag off, the service starts with no extra thread.
+INSTRUMENTS: dict = {
+    "db_pool.py": None,                 # SQL_ADAPT_MEMO_SUMMARY: every SQL call
+    "memory_service.py": None,          # MEMORY_SEARCH_EMBED_SUMMARY: every memory search
+    "palace_embed.py": None,            # PALACE_EMBED_SUMMARY: every palace embed
+    "alarm_ring_lateness.py": None,     # ALARM_RING_SEEN: every alarm read/change
+    "value_correction.py": None,        # FORGET_CORRECTION_HELD: every forget
+}
+
+
+def any_instrument_on() -> bool:
+    """True when at least one registered instrument can emit: an always-on one (flag None) or one whose flag is on."""
+    try:
+        from typed_env import env_bool
+
+        return any(flag is None or env_bool(flag, False) for flag in INSTRUMENTS.values())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def start_worker_if_needed() -> bool:
+    """App start-up hook: start the writer thread only when an instrument can emit. True when it was started."""
+    if not any_instrument_on():
+        return False
+    start_worker()
+    return True
+
+
 def emit(log: logging.Logger, msg: str, *args) -> None:
-    """Write one log line: queued for the background thread when a loop is running in this thread (never blocks), inline otherwise."""
+    """Write one log line: queued for the background thread when a loop is running in this thread (never blocks), inline otherwise.
+    An off-loop emit also starts the worker when lines are already waiting for it (a flag turned on after start-up)."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
+        if _worker is None and not _q.empty():
+            start_worker()   # off the loop: safe to take the lock and start the thread; the waiting lines are written by it
         log.info(msg, *args)
         return
     _q.put_nowait((log, msg, args))

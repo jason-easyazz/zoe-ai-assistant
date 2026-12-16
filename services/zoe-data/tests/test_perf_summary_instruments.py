@@ -411,3 +411,66 @@ def test_emit_on_the_loop_never_takes_a_lock_or_starts_a_thread():
     assert not seen                             # the line waits in the queue (no worker yet)
     ps.flush()                                  # off the loop: starts the worker, which writes it
     assert seen == ["NOLOCK 1"]
+
+
+def _fresh_worker_state():
+    ps.flush()
+    ps._stop_worker()
+    ps._worker = None
+
+
+def test_startup_hook_starts_no_thread_with_every_instrument_flag_off(monkeypatch):
+    """With only flag-gated instruments registered and their flags off, the start-up hook starts nothing. Control: calling
+    start_worker() unconditionally (the old lifespan line) starts a thread."""
+    _fresh_worker_state()
+    monkeypatch.setattr(ps, "INSTRUMENTS", {"a.py": "ZOE_TEST_PERF_FLAG_A", "b.py": "ZOE_TEST_PERF_FLAG_B"})
+    monkeypatch.delenv("ZOE_TEST_PERF_FLAG_A", raising=False)
+    monkeypatch.delenv("ZOE_TEST_PERF_FLAG_B", raising=False)
+    assert ps.start_worker_if_needed() is False and ps._worker is None
+    ps.start_worker()                                   # control: the unconditional call does start one
+    assert ps._worker is not None and ps._worker.is_alive()
+    _fresh_worker_state()
+    monkeypatch.setenv("ZOE_TEST_PERF_FLAG_B", "1")
+    assert ps.start_worker_if_needed() is True and ps._worker.is_alive()
+    _fresh_worker_state()
+
+
+def test_always_on_instrument_starts_the_worker(monkeypatch):
+    _fresh_worker_state()
+    monkeypatch.setattr(ps, "INSTRUMENTS", {"a.py": None})
+    assert ps.start_worker_if_needed() is True and ps._worker.is_alive()
+    _fresh_worker_state()
+
+
+def test_off_loop_emit_starts_the_worker_for_lines_queued_on_the_loop():
+    """A flag turned on later: lines queued on the loop with no worker are written once any off-loop emit happens."""
+    import asyncio
+
+    _fresh_worker_state()
+    seen = []
+    lg = logging.getLogger("perf_summary_late_start_test")
+    lg.handlers[:] = [type("H", (logging.Handler,), {"emit": lambda self, r: seen.append(r.getMessage())})()]
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+
+    async def on_loop():
+        ps.emit(lg, "QUEUED %d", 1)
+
+    asyncio.run(on_loop())
+    assert ps._worker is None and not seen
+    ps.emit(lg, "OFFLOOP %d", 2)                        # off the loop: starts the worker, writes inline
+    assert ps._worker is not None and ps._worker.is_alive()
+    ps.flush()
+    assert sorted(seen) == ["OFFLOOP 2", "QUEUED 1"]
+    _fresh_worker_state()
+
+
+def test_instrument_register_covers_every_call_site():
+    """Every service module that calls perf_summary.emit or builds a perf_summary.Summary is a key of INSTRUMENTS, and no key is stale."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    pat = re.compile(r"perf_summary\.(?:emit|Summary)\(")
+    users = {p.name for p in root.glob("*.py") if p.name != "perf_summary.py" and pat.search(p.read_text(encoding="utf-8"))}
+    assert users == set(ps.INSTRUMENTS), (users ^ set(ps.INSTRUMENTS))

@@ -1121,7 +1121,7 @@ async def lifespan(app: FastAPI):
     try:  # the instrument-log writer thread starts HERE, before serving, so no emit() on the event loop ever starts a thread or waits on a lock
         import perf_summary
 
-        perf_summary.start_worker()
+        perf_summary.start_worker_if_needed()   # only when an instrument can emit (perf_summary.INSTRUMENTS)
     except Exception:  # noqa: BLE001 - never raises into lifespan; an off-loop emit/flush starts it later
         logger.warning("perf_summary log worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
