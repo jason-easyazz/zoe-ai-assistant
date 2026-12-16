@@ -271,6 +271,10 @@ async def test_a_known_person_still_gets_their_birthday(db, store, monkeypatch, 
     ("Sam", "Sam Jones", "", "Sam met Tomas Jones", False),                     # the words are there, the name is not
     ("Sam", "Sam Jones", "coworker", "Sam Jones is here. my nephew Sam likes trains", False),   # a conflict outranks the full name
     ("Sam", "Sam", "", "Sam likes trains", False),                              # one word is never a "full name" (the idle relinker)
+    ("Sam", "Sam Jones", "nephew", "Alex's nephew Sam loves trains", False),    # somebody else's nephew is not the member's
+    ("Sam", "Sam Jones", "nephew", "Alex's nephew Sam loves trains. my nephew Sam likes cake", True),   # the member's own role still counts
+    ("Sam", "Sam Jones", "", "Jones is visiting. Sam's birthday is 3 June", False),   # a full name cannot be built across a full stop
+    ("Sam", "Sam Jones", "", "Hi Sam. Jones is here", False),
 ])
 def test_the_supporting_context_rule(handle, stored, role, text, ok):
     """The rule itself, pure: the role on file said about this name, or the full stored name in the same words; never

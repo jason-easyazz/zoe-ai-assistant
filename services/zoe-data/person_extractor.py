@@ -392,6 +392,8 @@ def _stated_roles(name: str, text: str) -> set:
         return set()
     import people_roles as _pr
 
+    # a role somebody ELSE holds ("Alex's nephew Sam") is not the role Sam has to the member: blank the role word
+    text = re.sub(rf"\b\w+['’]s\s+({_pr._ROLE_ALT})s?\b", "someone", text, flags=re.IGNORECASE)
     text = re.sub(r"['’]s\b", "", text)     # "my nephew Sam's birthday": the possessive is not part of the name
     found = {m.group(1).lower() for m in _pr._ROLE_RE.finditer(text)}
     return {r for r in found if _pr.role_assignment_supported(name, r, text)}
@@ -429,8 +431,12 @@ def name_context_supports(handle: str, person_name: str, role_on_file: str, text
     if stated and (role_on_file or "").strip():
         return _roles_agree(stated, role_on_file)
     full = _pg.fold_name(person_name)
-    said = _pg.fold_name(re.sub(r"['’]s\b", "", f"{handle} . {text or ''}"))
-    return len(full.split()) >= 2 and f" {full} " in f" {said} "
+    if len(full.split()) < 2:
+        return False
+    # the member's own words ONLY (never the extracted handle glued on), one sentence/clause at a time so a name cannot
+    # be assembled across punctuation ("Jones is visiting. Sam's birthday ...")
+    clauses = re.split(r"[.!?;,\n]+", re.sub(r"['’]s\b", "", text or ""))
+    return any(f" {full} " in f" {_pg.fold_name(c)} " for c in clauses)
 
 
 def _held_extra(res, name: str, **extra) -> dict:
