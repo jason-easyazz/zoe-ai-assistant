@@ -537,3 +537,36 @@ def test_flag_off_chat_turn_awaits_nothing_for_settled_on(monkeypatch):
     gated = "(await _settled_on(message_for_processing, user) if _settled_on_enabled() else None)"
     assert src.count(gated) == 2
     assert src.count("await _settled_on(") == 2          # no ungated call left
+
+
+# ---- real panel transcripts (invented content): "on Friday", no comma, digit with a full stop ------------------------------------
+
+_PANEL_A = "Remind me to call Sam on Friday at three"
+_PANEL_B = "No four."
+_PANEL_C = "Remind me to call Sam on Friday at 3."
+
+
+@pytest.mark.parametrize("said", [_PANEL_A, _PANEL_C])
+def test_panel_transcript_create_stores_friday_three_pm(pick, said):
+    name, reply = Panel().say(said)
+    assert name == "reminder_create" and reply.startswith("Reminder set"), reply
+    rows = _active(pick)
+    assert [(r["title"], r["due_date"], r["due_time"]) for r in rows] == [("call Sam", _friday(), "15:00")], rows
+
+
+def test_panel_transcript_no_four_without_a_comma_edits_the_same_reminder(pick):
+    panel = Panel()
+    panel.say(_PANEL_A)
+    (made,) = _active(pick)
+    name, _ = panel.say(_PANEL_B)
+    assert name == "reminder_correct"
+    assert _exactly_one_friday_four(pick)["id"] == made["id"]
+
+
+def test_panel_transcript_no_four_flag_off_edits_nothing(pick, monkeypatch):
+    panel = Panel()
+    panel.say(_PANEL_A)
+    monkeypatch.setenv("ZOE_REMINDER_CORRECTION", "0")
+    before = _active(pick)
+    name, _ = panel.say(_PANEL_B)
+    assert name != "reminder_correct" and _active(pick) == before
