@@ -917,3 +917,26 @@ def test_the_three_fixed_gap_cells_hold_on_other_seeds(seed, arm):
     for cid in ("J1.exact_sentence_after_100_filler", "J2.when_did_i_say_it", "K1.observations_are_true",
                 "K5.user_stated_is_never_restated_as_inference", "L1.two_facts_after_100_filler", "L2.two_facts_after_300_filler"):
         assert _run(cid, arm, seed).verdict == "PASS", (cid, seed)
+
+
+def test_the_late_arrival_cell_tells_a_wrong_ordering_from_a_pass_that_does_nothing(monkeypatch, arm):
+    """Break the REAL code (no ZMB switch), twice: the ordering reads the arrival (the old rule), and the conflict pass finds
+    nothing. The cell passes on the real code and goes red on each, and the two reds fail DIFFERENT store assertions (index 1
+    is ``absent {home} superseded``: only a wrong ordering retires the current home) - so a red cell says which thing broke, and
+    a pass proves the late older statement, not the current one, was retired."""
+    import memory_supersede
+    import memory_temporal
+    cid = "C1.update_late_arrival"
+    ok = _run(cid, arm)
+    assert ok.verdict == "PASS", ok.evidence
+    monkeypatch.setattr(memory_temporal, "said_time", lambda meta: (memory_temporal.learned_time(meta), False))
+    wrong = _run(cid, arm)
+    monkeypatch.undo()
+    monkeypatch.setattr(memory_supersede, "conflict_pairs", lambda rows: [])
+    idle = _run(cid, arm)
+    monkeypatch.undo()
+    assert wrong.verdict == "FAIL" and idle.verdict == "FAIL"
+    wrong_failed, idle_failed = wrong.evidence["probes"][0]["failed"], idle.evidence["probes"][0]["failed"]
+    assert wrong_failed == [0, 1, 2, 3], wrong_failed         # the current home retired, the late old one served
+    assert idle_failed == [2, 3], idle_failed                 # both homes still approved: nothing retired
+    assert _run(cid, arm).verdict == "PASS"                   # restored
