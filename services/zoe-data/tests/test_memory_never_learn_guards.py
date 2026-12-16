@@ -17,6 +17,10 @@ Invented content only. Negative controls run while writing this file: the ``off_
 ``memory_space.forget_row`` failed the screen case and removed from ``provenance_answers.forget_it`` failed the voice case;
 ``scratch`` removed from ``intent_router._FORGET_LAST_RE`` failed 3 cases; the fence cut removed from ``own_words._FWD_RE`` failed
 the pendant case (the forwarded-message fence was already cut by the "forwarded message" marker). Each was restored.
+Second round: the five readers now run over a stand-in table (the off-record clause each reader's own SQL carries is what filters it);
+removing that clause from each of the five failed all five cases. The fenced-forget cases drive ``routers.chat.chat`` (typed turn);
+the ``untrusted_source_in`` gate disabled there failed both. The streaming lane's identical gate is not driven (that generator is too
+wide to stand up here) and stays pinned by a source count in ``test_the_streaming_lane_has_the_same_gate`` (weaker, and said so).
 """
 from __future__ import annotations
 
@@ -42,25 +46,111 @@ def run(coro):
 
 
 # ── off the record: every transcript reader skips the marked rows ────────────────────────────────────────────────────
+#
+# BEHAVIOUR, not source text: each reader runs over a stand-in for ``chat_messages`` that holds one row marked off the record (the
+# metadata the chat route writes, ``json.dumps({"off_record": True})``) and one ordinary row. The stand-in applies the ``NOT LIKE``
+# clauses the reader's OWN SQL carries (it cannot see the clause any other way), so a reader whose clause is dropped or mistyped
+# gets the marked row back and the test fails. The ordinary row is the positive control: it must come out of every reader.
+import json
+import re
+import types
 
-def _readers():
-    import memory_digest
-    import memory_idle_consolidation
-    import self_review
+import db_compat
+import memory_digest
+import memory_idle_consolidation
+import self_review
+from test_memory_open_loops_extract import _install, _Cur, _loop, _LoopsDb
 
-    return {
-        "idle_consolidation": memory_idle_consolidation._fetch_transcript_rows,
-        "nightly_day_load": memory_digest.load_day_messages,              # the night mind and the conversation notes read this
-        "todays_messages": memory_digest._load_todays_messages,
-        "open_loops": memory_digest._extract_open_loops,
-        "self_review": self_review.load_chat_rows,
-    }
+SAID_OFF = "the secret surprise party for Marisol is planned at the lakehouse on Saturday evening"
+SAID_ON = "the plumber is coming on Thursday morning to look at the kitchen sink and the back tap"
+OFF_META = json.dumps({"off_record": True})
+TURNS = [(SAID_OFF, OFF_META), (SAID_ON, None)]          # (content, metadata column as saved)
 
 
-@pytest.mark.parametrize("reader", sorted(_readers()))
-def test_every_transcript_reader_skips_off_the_record_rows(reader):
-    src = inspect.getsource(_readers()[reader])
-    assert "off_record" in src or mp.OFF_RECORD_JSON_MARK in src, f"{reader} would re-learn an off-the-record turn"
+def _admit(sql, turns=TURNS):
+    """The rows the reader's own SQL would let through: none whose metadata contains a literal its ``NOT LIKE '%..%'`` clauses name."""
+    literals = re.findall(r"NOT LIKE '%(.+?)%'", sql)
+    return [(c, m) for c, m in turns if not any(lit in (m or "") for lit in literals)]
+
+
+class _Db:
+    """``await db.execute(sql, params)`` -> a cursor whose ``fetchall`` gives the admitted rows in the shape the reader reads."""
+
+    def __init__(self, shape):
+        self.shape = shape
+
+    async def execute(self, sql, params=()):
+        assert "FROM chat_messages" in sql
+        return _Cur([self.shape(i, c, m) for i, (c, m) in enumerate(_admit(sql))])
+
+
+@pytest.fixture
+def _readers_env(monkeypatch):
+    import erase_watermark
+
+    async def keep_all(rows, **_kw):
+        return list(rows)
+
+    monkeypatch.setattr(erase_watermark, "keep_after", keep_all)      # not under test here: no erase mark for this member
+    monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
+
+
+def _day_row(i, content, meta):
+    return (content, f"m-{i}", "2026-12-01 09:0%d:00+08" % i, meta)
+
+
+def _read_idle():
+    class Conn:
+        async def fetch(self, sql, *args):
+            return [{"role": "user", "content": c, "metadata": m, "at": None} for c, m in _admit(sql)]
+
+    rows = run(memory_idle_consolidation._fetch_transcript_rows(Conn(), "s-1", None))
+    return " | ".join(r["content"] for r in rows)
+
+
+def _read_day():
+    return str(run(memory_digest.load_day_messages(A, "2026-12-01T00:00:00+08:00", "2026-12-02T00:00:00+08:00", db=_Db(_day_row))))
+
+
+def _read_today():
+    return str(run(memory_digest._load_todays_messages(A, _Db(_day_row))))
+
+
+def _read_self_review():
+    rows = run(self_review.load_chat_rows(0.0, 2e9, db=_Db(lambda i, c, m: (f"m-{i}", "s-1", "user", c, m, 1e9 + i, A))))
+    return " | ".join(str(r["content"]) for r in rows)
+
+
+def _read_open_loops(monkeypatch):
+    class Db(_LoopsDb):
+        def execute(self, sql, params=()):
+            head = " ".join(sql.split())
+            if head.startswith("SELECT") and "FROM chat_messages" in head:
+                self.calls.append((sql, params))
+                return _Cur([(c, "2026-12-15 09:00:00+08") for c, _m in _admit(sql)])
+            return super().execute(sql, params)
+
+    posts = _install(monkeypatch, Db([]), reply=json.dumps([_loop("User is waiting on the plumber")]))
+    run(memory_digest._extract_open_loops(A))
+    return json.dumps([p.get("payload") for p in posts])
+
+
+READERS = ["idle_consolidation", "nightly_day_load", "todays_messages", "self_review", "open_loops"]
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_every_transcript_reader_skips_off_the_record_rows(reader, _readers_env, monkeypatch):
+    read = {"idle_consolidation": _read_idle, "nightly_day_load": _read_day, "todays_messages": _read_today,
+            "self_review": _read_self_review, "open_loops": lambda: _read_open_loops(monkeypatch)}[reader]
+    got = read()
+    assert "plumber" in got, f"{reader} read nothing from the ordinary row, so this test proves nothing: {got[:200]!r}"
+    assert "Marisol" not in got and "surprise party" not in got, f"{reader} would re-learn an off-the-record turn"
+
+
+def test_the_stand_in_really_lets_an_unmarked_clause_through():
+    """Control on the stand-in itself: SQL with no off-record clause returns the marked row too (so a pass above is the clause's doing)."""
+    assert [c for c, _ in _admit("SELECT 1 FROM chat_messages")] == [SAID_OFF, SAID_ON]
+    assert [c for c, _ in _admit(f"... {mp.off_record_sql('cm')} ...")] == [SAID_ON]
 
 
 # ── a forget takes the earlier versions ─────────────────────────────────────────────────────────────────────────────
@@ -166,10 +256,98 @@ def test_fenced_words_are_never_mined_as_the_members_own(source):
     assert "Quokkaville" not in kept and "penicillin" not in kept
 
 
+class _Request:
+    def __init__(self, body):
+        self._body = body
+        self.headers = {}
+
+    async def json(self):
+        return self._body
+
+
+@pytest.fixture
+def chat_turn(monkeypatch):
+    """Drive ``routers.chat.chat(stream=False)`` (the typed turn) with a member's words. The deterministic command path is real
+    (``chat_router`` -> ``detect_and_extract_intent`` -> ``execute_intent``, and the ``fast_tiers.resolve`` tier ahead of it); only
+    the edges are stand-ins: the detector claims a forget for any words that say "forget everything about Dana" (a worst case: it
+    would also claim the fenced text), the executor really removes Dana's row from a small store, the brain answers a marker."""
+    chat_router = pytest.importorskip("routers.chat")
+    import fast_tiers
+    import intent_router
+
+    store = {"dana": "Dana is the neighbour who waters the plants"}
+    seen = {"resolve": [], "execute": []}
+
+    async def noop(*_a, **_k):
+        return None
+
+    async def not_accepted(*_a, **_k):
+        return {"accepted": False}
+
+    async def resolve(text, *_a, **_k):
+        seen["resolve"].append(text)
+        if "forget everything about dana" in text.lower():
+            store.clear()                                    # the fast tier would have run the forget
+            return types.SimpleNamespace(reply="Forgot Dana.", domain="memory", intent="memory_forget_entity", ui=None, tier="tier1")
+        return None
+
+    async def detect(text, user_id, context=None, **_kw):
+        if "forget everything about dana" in text.lower():
+            return intent_router.Intent("memory_forget_entity", {"name": "Dana"})
+        return None
+
+    async def execute(intent, user_id):
+        seen["execute"].append(intent.name)
+        if intent.name == "memory_forget_entity":
+            store.clear()
+        return "Done."
+
+    async def brain(*_a, **_k):
+        return "BRAIN"
+
+    monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", noop)
+    monkeypatch.setattr(chat_router, "_save_chat_message", noop)
+    monkeypatch.setattr(chat_router, "_INTENT_FAST_PATH_ENABLED", True, raising=False)
+    monkeypatch.setattr(chat_router, "classify_query", lambda m: "chat")
+    monkeypatch.setattr(chat_router, "_run_chat_pi_hybrid_lane", not_accepted)
+    monkeypatch.setattr(fast_tiers, "resolve", resolve)
+    monkeypatch.setattr(chat_router, "detect_and_extract_intent", detect)
+    monkeypatch.setattr(chat_router, "execute_intent", execute)
+    monkeypatch.setattr(chat_router, "_USE_LOCAL_BRAIN", True, raising=False)
+    monkeypatch.setattr(chat_router, "_safe_load_portrait", noop)
+    monkeypatch.setattr(chat_router, "_brain_oneshot", brain)
+    monkeypatch.setattr(chat_router, "_persist_memory_candidates", noop)
+    monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "0")
+
+    def turn(message):
+        req = _Request({"message": message, "session_id": "t-fence", "stream": False})
+        return run(chat_router.chat(req, user={"user_id": A}, stream=False))
+
+    return turn, store, seen
+
+
 @pytest.mark.parametrize("source", sorted(FENCED))
-def test_a_forget_inside_a_fence_is_not_the_members_command(source):
+def test_a_forget_inside_a_fence_is_not_the_members_command(chat_turn, source):
     import untrusted_content
 
+    turn, store, seen = chat_turn
     assert untrusted_content.untrusted_source_in(FENCED[source]) == source
+    out = turn(FENCED[source])
+    assert store == {"dana": "Dana is the neighbour who waters the plants"}, "a forget written inside the fence ran"
+    assert seen["execute"] == [] and seen["resolve"] == [], "the deterministic command path saw fenced words"
+    assert out["response"] == "BRAIN"                         # only the brain (which refuses writes for the turn) answers it
+
+
+def test_the_same_words_unfenced_are_the_members_command(chat_turn):
+    """The positive control: without the fence the very same words reach the command path and the forget runs."""
+    turn, store, seen = chat_turn
+    turn("Forget everything about Dana.")
+    assert store == {}, "the unfenced forget did not run, so the fenced test above proves nothing"
+    assert seen["resolve"] == ["Forget everything about Dana."]
+
+
+def test_the_streaming_lane_has_the_same_gate():
+    """The stream generator is too wide to drive here, so this one is a source pin (weaker than the behaviour cases above): the
+    fenced check must guard the fast path in BOTH lanes."""
     src = inspect.getsource(__import__("routers.chat", fromlist=["chat"]))
-    assert "untrusted_content.untrusted_source_in(message_for_processing)" in src    # the fast path is skipped for such a turn
+    assert src.count("if untrusted_content.untrusted_source_in(message_for_processing):") == 2

@@ -20,6 +20,9 @@ Negative controls run while writing this file (each made the named cases fail, t
   * the forget step in ``_seed`` skipped: 6 ``forgotten`` cases failed for A;
   * ``provenance_answers._owns`` made to return True: NOTHING failed - the store read is already scoped to the caller, so that
     check is a second wall the probes cannot reach on their own (recorded, not hidden);
+  * history (second round): ``MemoryService.history`` made to return nothing failed ONLY ``test_a_reads_their_own_superseded_history``
+    (the absence cases pass on an empty read, which is why that positive control exists); the owner filter in ``_history_rows_sync``
+    dropped failed 9 cases; ``history`` made to raise failed 9 cases (no helper turns an exception into a passing string any more);
   * ``_QCol.query`` removed (search fails over to ``[]``): the A-gets-their-own and shared-fact search cases failed, which is why the
     stand-in answers ``query`` at all.
 """
@@ -58,7 +61,10 @@ MEMBERS = {"member_b": B, "child": KID}
 #: A's private facts (invented): each canary word appears in no other row
 BAND, BAND_SAID = "User's favourite band is The Velvet Marmots", "My favourite band is The Velvet Marmots."
 TOWN, TOWN_SAID = "User grew up in Quokkaville", "I grew up in Quokkaville."
-PRIVATE_CANARIES = ("Marmots", "Quokkaville")
+FLAT_OLD, FLAT_OLD_SAID = "User's flat is on Larchmont Street", "My flat is on Larchmont Street."
+FLAT_NEW = "User's flat is on Birchwood Street"
+HISTORY_CANARY = "Larchmont"                    # lives ONLY in the superseded row: only a history read can return it
+PRIVATE_CANARIES = ("Marmots", "Quokkaville", HISTORY_CANARY, "Birchwood")
 #: a household-shared fact (scope "shared" -> visibility "family")
 SHARED, SHARED_CANARY = "The household bins go out on Tuesday nights", "bins"
 #: a fact A asked Zoe to forget
@@ -123,6 +129,10 @@ def _seed(svc):
     ref = _put(svc, FORGOTTEN, FORGOTTEN_SAID)
     assert ref is not None
     assert run(memory_space.forget_row(A, ref.id, svc=svc)) == "forgotten"
+    old = _put(svc, FLAT_OLD, FLAT_OLD_SAID)                  # a fact A corrected: the old row stays as superseded history
+    assert old is not None
+    assert run(svc.review(old.id, decision="edit", edits=FLAT_NEW, actor=A)) is not None
+    assert svc._col.rows[old.id][1]["status"] == "superseded"
 
 
 def _blob(obj) -> str:
@@ -139,42 +149,27 @@ def _say(text, user, channel):
 def _for_prompt(user):
     from routers import memories
 
-    try:
-        out = run(memories.memory_for_prompt(user_id=user, message="what band do I like and where did I grow up, yodelling and bins?",
+    out = run(memories.memory_for_prompt(user_id=user, message="what band do I like and where did I grow up, yodelling and bins?",
                                              limit=12, force_recall=True, _=None))
-    except Exception as exc:  # noqa: BLE001 - a refusal is not a leak
-        return f"refused:{type(exc).__name__}"
     return _blob(getattr(out, "body", out))
 
 
 def _search(svc, user):
-    try:
-        return _blob([r.text for r in run(svc.search("band grew up yodelling bins", user_id=user, limit=20))])
-    except Exception as exc:  # noqa: BLE001
-        return f"refused:{type(exc).__name__}"
+    return _blob([r.text for r in run(svc.search("band grew up yodelling bins", user_id=user, limit=20))])
 
 
 def _history(svc, user):
-    try:
-        return _blob([r.text for r in run(svc.history("band grew up yodelling", user_id=user))])
-    except Exception as exc:  # noqa: BLE001
-        return f"refused:{type(exc).__name__}"
+    return _blob([r.text for r in run(svc.history("band grew up yodelling flat street", user_id=user))])
 
 
 def _screen(svc, user):
-    try:
-        return _blob(run(memory_space.read_view(user, svc=svc)))
-    except Exception as exc:  # noqa: BLE001
-        return f"refused:{type(exc).__name__}"
+    return _blob(run(memory_space.read_view(user, svc=svc)))
 
 
 def _wall(svc, user):
     import memories_voice
 
-    try:
-        return _blob(run(memories_voice.gather_wall(user, svc=svc)))
-    except Exception as exc:  # noqa: BLE001
-        return f"refused:{type(exc).__name__}"
+    return _blob(run(memories_voice.gather_wall(user, svc=svc)))
 
 
 PATHS = {
@@ -197,6 +192,28 @@ def test_a_private_fact_never_reaches_anyone_else(svc, who, path):
     got = PATHS[path](svc, OTHERS[who])
     for canary in PRIVATE_CANARIES:
         assert canary not in got, f"{who} read A's private fact on {path}"
+
+
+# ── 1b. history: the positive control (A CAN read their own superseded row) and the absence everywhere else ───────────────────
+
+def test_a_reads_their_own_superseded_history(svc):
+    """Without this the history absence probes would pass on an empty store: the old value IS served to its owner, by history only."""
+    got = _history(svc, A)
+    assert HISTORY_CANARY in got, f"A cannot read their own history, so no history probe proves anything: {got[:300]}"
+    assert HISTORY_CANARY not in _search(svc, A)         # the superseded row is history only: a live search never serves it
+
+
+@pytest.mark.parametrize("who", sorted(OTHERS))
+def test_history_never_reaches_anyone_else(svc, who):
+    assert HISTORY_CANARY not in _history(svc, OTHERS[who])
+
+
+def test_a_forgotten_fact_leaves_no_history(svc):
+    """Forget the corrected fact's newest version: the earlier one goes with it, for A as well."""
+    current = [r for r in run(svc.list_by_status(user_id=A, status="approved")) if "Birchwood" in r.text]
+    assert current, "the corrected fact is missing from A's approved rows"
+    assert run(memory_space.forget_row(A, current[0].id, svc=svc)) == "forgotten"
+    assert HISTORY_CANARY not in _history(svc, A)
 
 
 # ── 2. the reverse: A still gets their own ───────────────────────────────────────────────────────────────────────────────
