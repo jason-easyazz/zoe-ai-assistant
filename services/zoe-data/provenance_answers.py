@@ -574,13 +574,23 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
     member shared, so it is looked up ONLY in the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - a row id that
     is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
-    memory", never "it's gone")."""
+    memory", never "it's gone"). The scan of the listing runs in a worker thread (a member can hold thousands of rows), and the
+    listing plus the scan share ONE read budget."""
     if not row_id or not user_id:
         return None
     lister = getattr(svc, "list_all_rows_strict", None)
     if lister is None:
         raise RuntimeError("this memory store cannot list a member's rows, so the row could not be checked")
-    for r in await asyncio.wait_for(lister(user_id=user_id, include_expired=True), READ_BUDGET_S):
+
+    async def look() -> Optional[Any]:
+        rows = await lister(user_id=user_id, include_expired=True)
+        return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
+    return await asyncio.wait_for(look(), READ_BUDGET_S)
+
+
+def _pick_own_row(rows: list, row_id: str, user_id: str) -> Optional[Any]:
+    """:func:`_own_row`'s scan (run off the event loop)."""
+    for r in rows:
         if r.id == row_id and _owns(r.metadata or {}, user_id):
             return r
     return None
@@ -1097,6 +1107,8 @@ class Evidence:
     sensitive: str = ""
     pasted: bool = False
     batch: bool = False
+    #: the asker's own row this evidence was read from (``fix`` reuses it rather than listing the member's rows again). Never said.
+    row: Any = field(default=None, repr=False, compare=False)
 
 
 async def evidence_for_row(user_id: str, row_id: str, *, svc: Any = None) -> Evidence:
@@ -1108,7 +1120,7 @@ async def evidence_for_row(user_id: str, row_id: str, *, svc: Any = None) -> Evi
 
     svc = svc or _svc_default()
     ref = await _own_row(user_id, row_id, svc)
-    ev = Evidence(row_id=row_id)
+    ev = Evidence(row_id=row_id, row=ref)
     if ref is None:
         ev.refusal = NOT_FOUND_REPLY
         return ev
@@ -1348,7 +1360,7 @@ async def fix(user_id: str, session_id: str, utterance: str, value: str, exp: "m
         if not new:
             mp.mark_explained(user_id, exp.row_id, text=exp.text, quote=exp.quote, awaiting_fix=True, now=now)
             return FIX_NEEDS_SENTENCE
-        old_ref = await _own_row(user_id, exp.row_id, svc)
+        old_ref = ev.row if ev.row is not None else await _own_row(user_id, exp.row_id, svc)   # one listing per fix turn
         twins = await twins_of(user_id, old_ref, svc=svc, strict=strict_twins) if old_ref is not None else []
         await _speculation_barrier()
         res = await correction_apply.apply_row_correction(user_id, exp.row_id, new, utterance=utterance, session_id=session_id,

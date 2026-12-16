@@ -1394,7 +1394,7 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     ``TWIN_INLINE_WORK``: every store / index / transcript / night / shadow call, in order, equals the sequence DERIVED FROM
     ``origin/main``'s code (``git show origin/main:services/zoe-data/provenance_answers.py``, ``forget_it`` + ``twins_of`` +
     ``_plan_forget`` + ``_erase_words``) except the row read, which is now the owner's own listing (``list_all_rows_strict``,
-    never a bare ``svc.get`` by id); ``twins_of``'s ONE bounded listing ``list_by_status(status="approved",
+    never a bare ``svc.get`` by id) scanned in a worker thread (``_pick_own_row``); ``twins_of``'s ONE bounded listing ``list_by_status(status="approved",
     limit=SCAN_LIMIT, strict=True)`` scanned ON the loop (no ``asyncio.to_thread``); ``_plan_forget`` = ``plan_erase(rows=[row,
     twin])`` -> ``words_plan(texts, [turn], night=True)``; ``review(row)`` then ``review(twin)`` (reject, ``forget_explained``);
     no ``erase_rows`` (physical erase off); ``_erase_words`` (``_main_words_steps``); the rows plan's ``ok()``.
@@ -1406,6 +1406,7 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     assert reply.startswith("Done - I forgot"), reply
     expected_before = [
         ("svc.list_all_rows_strict", (("include_expired", True), ("user_id", UID))),   # the owner's rows, not a bare read by id
+        ("asyncio.to_thread", "_pick_own_row"),                                          # ... scanned off the loop
         ("svc.list_by_status", (("limit", pa.SCAN_LIMIT), ("status", "approved"), ("strict", True), ("user_id", UID))),
         ("os_shadow.plan_erase", "rows", ("demo-sp-ref", "demo-sp-twin")),
         ("exact_words.words_plan", tuple(dict.fromkeys((SPOKEN_QUOTE, SPOKEN_TEXT))), "list", (SPOKEN_TURN,), True),
@@ -1415,7 +1416,8 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     assert calls[:len(expected_before)] == expected_before, calls
     head, pairs, tail = _main_words_steps(SPOKEN_TURN, SPOKEN_QUOTE, SPOKEN_TEXT)
     assert _split_words_steps(calls, len(expected_before)) == (head, pairs, [*tail, ("plan.ok", "rows")]), calls
-    assert not any(c[0] in ("asyncio.to_thread", "exact_words.finish_parked", "night_mind.erase_ids") for c in calls), calls
+    later = calls[len(expected_before):]          # the own-row scan's hand-off is pinned above; nothing else goes to a thread
+    assert not any(c[0] in ("asyncio.to_thread", "exact_words.finish_parked", "night_mind.erase_ids") for c in later), calls
 
 
 def test_the_spoken_forget_it_of_a_quoted_turn_makes_exactly_mains_calls(monkeypatch):

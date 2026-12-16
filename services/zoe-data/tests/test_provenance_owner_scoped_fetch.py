@@ -106,3 +106,29 @@ def test_forget_it_never_loads_another_members_row(svc, loaded):  # noqa: F811
     assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_GONE_REPLY
     assert other.id not in loaded, loaded
     assert svc._col.rows[other.id][1]["status"] == "approved"            # untouched
+
+
+def test_the_own_row_scan_runs_off_the_event_loop():
+    """A member can hold thousands of rows: after the awaited listing, the scan for the id runs in a worker thread, not on the loop."""
+    import threading
+
+    loop_thread = threading.get_ident()           # asyncio.run drives the loop on this thread
+    touched: list = []
+
+    class Row:
+        def __init__(self, rid):
+            self._id, self.metadata = rid, {"user_id": UID, "status": "approved"}
+
+        @property
+        def id(self):
+            touched.append(threading.get_ident())
+            return self._id
+
+    rows = [Row(f"demo-scan-{i:04d}") for i in range(200)]
+
+    class Store:
+        async def list_all_rows_strict(self, *, user_id, include_expired=False):
+            return list(rows)
+
+    assert run(pa._own_row(UID, "demo-scan-0199", Store())) is rows[-1]
+    assert touched and loop_thread not in touched, "the scan ran on the event loop thread"
