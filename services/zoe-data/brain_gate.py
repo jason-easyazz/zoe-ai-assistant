@@ -105,6 +105,7 @@ CALLERS: dict[str, Caller] = {
     "zoe_agent._context_enhance": _fg("legacy agent loop: context for the turn in flight"),
     "zoe_agent._llm_call": _fg("legacy agent loop: the turn's own model round"),
     "zoe_agent.run_zoe_agent_streaming": _fg("legacy agent loop: the turn's streamed answer"),
+    "plan_loop_planner.brain_planner": _fg("the plan loop's one planner call for a multi-part ask in flight (declares turn:plan_loop); flag-dark, not wired"),
     "nlu_extractor._call_with_tool": _fg("slot extraction for the command just spoken"),
     "intent_classifier_llm.classify_intent_with_context": _fg("intent classification of the chat message in flight"),
     # -- background, already behind brain_slot_guard.run_background -----------------------------------------------

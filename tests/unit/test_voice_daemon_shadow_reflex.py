@@ -399,3 +399,22 @@ def test_the_speaker_job_takes_no_ready_stamp_when_the_reflex_is_off(daemon, mon
     job.wait(5.0)
     assert job.claim[0] == "member_a"
     assert (job.done_at is not None) is stamped
+
+
+def test_a_verdict_ready_before_the_close_is_available_not_late(daemon, monkeypatch):
+    """A speculative wake can be scored before the committed close: its ready time is then negative relative to the close.
+    That is "available at once" (0 ms), decided exactly like a verdict that landed on time. Control: the on-time verdict."""
+    clock = FS._Clock(100.0)
+    FS._stream_turn_setup(daemon, monkeypatch, clock)
+    _close(daemon)
+    on_time = daemon._FirstSound(speculative=False, win="wake")
+    on_time.speaker_job = types.SimpleNamespace(claim=_claim(daemon, 0.40), done_at=100.05)
+    on_time.shadow_reflex()
+    early = daemon._FirstSound(speculative=False, win="wake")
+    early.speaker_job = types.SimpleNamespace(claim=_claim(daemon, 0.40), done_at=99.0)   # ready before the close
+    early.shadow_reflex()
+    assert early.rel_ms(early.spk_at) < 0
+    assert daemon._reflex_verdict_ms(early) == 0
+    assert (early.spk, early.skip) == (on_time.spk, on_time.skip) == (True, "no_bank")
+    none = daemon._FirstSound(speculative=False, win="wake")
+    assert daemon._reflex_verdict_ms(none) is None                                       # no verdict: still unknown
