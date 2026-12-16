@@ -92,6 +92,8 @@ def _drain() -> None:
                     item[1]._observe(item[2], item[3])
                 elif kind == "tick":                     # an elapsed interval seen on the loop: the locked close-out runs here
                     item[1]._close(item[2], run_after=False)
+                elif kind == "call":                     # an instrument's own counting work, handed off the loop (run_off_loop)
+                    item[1]()
                 else:
                     _, log, msg, args = item
                     log.info(msg, *args)
@@ -158,6 +160,20 @@ def emit(log: logging.Logger, msg: str, *args) -> None:
         log.info(msg, *args)
         return
     _put_from_loop(("log", log, msg, args))
+
+
+def run_off_loop(fn: Callable[[], None]) -> None:
+    """Run an instrument's work (counting, matching, then its ``emit``) off the event loop: queued for the worker thread when a
+    loop is running in this thread (``put_nowait`` only), called inline otherwise. ``fn`` must not need the loop and must never
+    raise into anything (its errors are swallowed)."""
+    if _on_loop():
+        _put_from_loop(("call", fn))
+        return
+    _start_if_waiting()
+    try:
+        fn()
+    except Exception:  # noqa: BLE001 - an instrument never breaks anything
+        pass
 
 
 def flush() -> None:

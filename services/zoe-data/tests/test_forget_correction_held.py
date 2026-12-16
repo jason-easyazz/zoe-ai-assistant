@@ -344,3 +344,35 @@ def test_the_line_is_written_off_the_event_loop_through_perf_summary():
     finally:
         release.set()
         lg.removeHandler(handler)
+
+
+def test_the_matching_runs_off_the_event_loop_on_the_state_at_the_forget(monkeypatch, caplog):
+    """Review of #2521: the matching (joining the forgotten text, the subject regex searches, the forget's own pattern) is work
+    proportional to what was forgotten, so on a running loop it must run in the perf-summary thread, never the loop's. It still
+    counts the entries live at the forget's completion: a clear made after the call does not change the line."""
+    import threading
+
+    import perf_summary
+    caplog.set_level(logging.INFO, logger="value_correction")
+    threads = []
+    real_subject_re = vc._subject_re
+
+    def watched_subject_re(*a, **k):
+        threads.append(threading.get_ident())
+        return real_subject_re(*a, **k)
+
+    def watched_pattern(_t):
+        threads.append(threading.get_ident())
+        return False
+
+    monkeypatch.setattr(vc, "_subject_re", watched_subject_re)
+
+    async def on_loop():
+        vc.log_held_after_forget("topic", A, pattern=watched_pattern, texts=["wren is 4 not 3"])
+        vc.reset_state()                                          # after the call: the line reflects the state AT the forget
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(on_loop())
+    assert loop_thread not in threads                             # not one match on the loop thread
+    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]
+    assert threads and loop_thread not in threads                 # the matching did run, in the worker
