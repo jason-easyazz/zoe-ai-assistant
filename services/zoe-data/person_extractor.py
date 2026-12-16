@@ -370,7 +370,9 @@ async def _attach_hold_basis(res, user_id: str, db, context_text: str = "") -> s
     An EXACT name is that person and attaches at once.
 
     ``context_text`` is the member's own words the fact was read from - never a model's paraphrase."""
-    if res is None or not getattr(res, "person_id", None) or not strict_attach_enabled():
+    if not strict_attach_enabled():
+        return ""
+    if res is None or not getattr(res, "person_id", None):
         return ""
     if res.tier == "prefix":
         return HOLD_PREFIX
@@ -817,10 +819,10 @@ async def _reconcile_same_kind_entity_row(
     Returns the surviving mem_id when the candidate was handled here (skip or
     supersede), or None to fall through to the text reconcile + plain ingest.
     """
+    strict = strict_attach_enabled()      # the ONE flag read; off = main's behaviour with no new lookup or computation
     slug = f"slug:{person_name.lower().replace(' ', '_')}"
     entity_ids = [e for e in (entity_id, slug) if e]
-    strict = strict_attach_enabled()
-    known = _is_person_id(entity_id)
+    known = _is_person_id(entity_id) if strict else False
     if strict and known:
         # a KNOWN person's own rows only: the slug holds whoever was ever called that name before they were a contact
         entity_ids = [entity_id]
@@ -1034,7 +1036,7 @@ async def _ingest_to_mempalace(
                     str(meta.get("entity_type") or "") in ("person", "person_pending")
                     and str(meta.get("entity_id") or "") in {e for e in (entity_id, slug) if e}
                 )
-                if acceptable and str(meta.get("entity_id") or "") == slug and strict_attach_enabled():
+                if acceptable and strict_attach_enabled() and str(meta.get("entity_id") or "") == slug:
                     # strict attach: a slug row belongs to whoever was called that name - never folded into a known
                     # person, and replaced for an unknown one only when the words show it is the same person
                     acceptable = (not _is_person_id(entity_id)) and (
@@ -1475,6 +1477,7 @@ async def _write_relationship(
     silently - it is kept as a pending candidate; ``evidence`` (``people_graph.Evidence``: turn id, quote span, speaker
     rank) is stored on the edge. ``context_text``: the words the edge was read from, for the strict-attach rule
     (``_attach_hold_basis``, ``ZOE_PEOPLE_STRICT_ATTACH``); unread with the flag off."""
+    strict = strict_attach_enabled()      # the ONE flag read; off = main's behaviour before any attachment check
     import people_graph as _pg
     from routers.people import _WORK_GROUPS
 
@@ -1492,7 +1495,7 @@ async def _write_relationship(
             await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                     basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name})
             return
-    for res, name in zip(resolved, (name_a, name_b)):
+    for res, name in zip(resolved, (name_a, name_b)) if strict else ():
         if await _held_edge(res, name, user_id, name_a, name_b, rel_type, rel_group, db, origin, authority, context_text):
             return
     # Neither name is a person yet and one name stands inside the other ("Sarah Smith is Sarah's sister"): they may be ONE
@@ -1514,7 +1517,7 @@ async def _write_relationship(
         await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                 basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name_b})
         return
-    if res_b is not resolved[1] and await _held_edge(res_b, name_b, user_id, name_a, name_b, rel_type, rel_group, db, origin,
+    if strict and res_b is not resolved[1] and await _held_edge(res_b, name_b, user_id, name_a, name_b, rel_type, rel_group, db, origin,
                                                      authority, context_text):
         return
     pid_b = res_b.person_id or (await _mint_stub(db, user_id, name_b, inferred_ctx) if pid_a else None)
@@ -1752,7 +1755,7 @@ async def apply_person_fact(
             await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis="ambiguous_name",
                                     extra={"ambiguous_name": name, "fact_type": pattern_type})
             return False
-        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "")
+        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "") if strict_attach_enabled() else ""
         if _basis:
             # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
             logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
@@ -1963,6 +1966,7 @@ async def process_text(
             uuid_cache[name] = res_cache[name].person_id if res_cache[name] is not None else None
 
         # Process each task
+        _strict_attach = strict_attach_enabled() if tasks else False      # ONE flag read per pass; off = no attachment check
         for name, fact_text, pattern_type in tasks:
             # QA review F2/F4: the pattern branches capture raw regex groups, and
             # with IGNORECASE that minted junk person entities — literally "her"
@@ -1985,7 +1989,7 @@ async def process_text(
                 await _hold_fact_belief(user_id, name, fact_text, origin=source, basis="ambiguous_name",
                                         extra={"ambiguous_name": name, "fact_type": pattern_type})
                 continue
-            _basis = await _attach_hold_basis(res, user_id, _db, text)
+            _basis = await _attach_hold_basis(res, user_id, _db, text) if _strict_attach else ""
             if _basis:
                 # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
                 logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
