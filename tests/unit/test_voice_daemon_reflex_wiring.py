@@ -93,6 +93,7 @@ def _fresh(daemon, monkeypatch, tmp_path):
     monkeypatch.setattr(daemon, "_REFLEX_STATE", {})
     monkeypatch.setattr(daemon, "_REFLEX_CUR", None)
     monkeypatch.setattr(daemon, "_REFLEX_DONE_VOICE", None)
+    daemon._reflex_worker_start()                              # production starts it once at daemon start (_reflex_init)
     daemon._turn_close.clear()
     daemon._TALK.begin()
     daemon._TALK.armed = False
@@ -192,12 +193,18 @@ def _turn(daemon, monkeypatch, caplog, *, mode, bank=None, hold=False, talk=True
             return
         controllers.append(ctl)
         if not talk:
+            # The worker picks the turn up asynchronously: give a decision the mic CAN make (a patched peek) the chance to
+            # land before the scripted clock moves, as a real-time poll would; with no mic window it never does.
+            for _ in range(20):
+                if ctl._decided:
+                    break
+                threading.Event().wait(0.01)
             clock.t += 0.4              # real time passes with no mic window: the decision deadline is reached
         if before == "join":
-            ctl._thread.join(timeout=3)
+            ctl._job.join(timeout=3)
         elif before == "playing":
             for _ in range(300):
-                if ctl.started_at is not None or not ctl._thread.is_alive():
+                if ctl.started_at is not None or not ctl._job.is_alive():
                     break
                 threading.Event().wait(0.01)
 
@@ -212,8 +219,8 @@ def _turn(daemon, monkeypatch, caplog, *, mode, bank=None, hold=False, talk=True
     with caplog.at_level(logging.INFO, logger=daemon.log.name):
         ok = daemon._do_single_turn_stream(FS._FakePA(), b"RIFFwav", wake_turn=wake)
         for ctl in controllers:                 # test teardown only; the turn itself must never join
-            ctl._thread.join(timeout=3)
-            assert not ctl._thread.is_alive()
+            ctl._job.join(timeout=3)
+            assert not ctl._job.is_alive()
     (line,) = FS._msgs(caplog, "FIRST_SOUND")
     dec = FS._msgs(caplog, "REFLEX_DECISION")
     caplog.clear()
@@ -581,7 +588,7 @@ def test_turn_end_never_waits_for_a_slow_reflex(daemon, monkeypatch, caplog, ban
 
             def joining(self):
                 real_end(self)
-                self._thread.join(timeout=0.25)
+                self._job.join(timeout=0.25)
 
             m.setattr(daemon._ReflexTurn, "_run", slow)
             m.setattr(daemon, "_stream_turn", stream)
@@ -593,20 +600,20 @@ def test_turn_end_never_waits_for_a_slow_reflex(daemon, monkeypatch, caplog, ban
                     assert daemon._do_single_turn_stream(FS._FakePA(), b"RIFFsynthetic", wake_turn=True)
                     elapsed = time.perf_counter() - start
                     ctl = controllers[0]
-                    assert ctl._thread.daemon and ctl._over.is_set() and ctl._thread.is_alive()
+                    assert daemon._REFLEX_WORKER.daemon and ctl._over.is_set() and ctl._job.is_alive()
                     (line,) = FS._msgs(caplog, "FIRST_SOUND")
                     assert "reflex_pending=1" in line and _f(line, "reflex_cut") == "-1"
                     assert elapsed >= 0.2 if join_back else elapsed < 0.05
                     release.set()
-                    ctl._thread.join(timeout=1)   # cleanup is outside the measured turn
-                    assert not ctl._thread.is_alive()
+                    ctl._job.join(timeout=1)   # cleanup is outside the measured turn
+                    assert not ctl._job.is_alive()
                     assert len(FS._msgs(caplog, "FIRST_SOUND")) == 1
                     (decision,) = FS._msgs(caplog, "REFLEX_DECISION")
                     assert "skip=late" in decision
             finally:
                 release.set()
                 for ctl in controllers:
-                    ctl._thread.join(timeout=1)
+                    ctl._job.join(timeout=1)
                 caplog.clear()
 
 
@@ -630,11 +637,11 @@ def test_turn_end_cuts_a_playing_take_without_a_reply(daemon, monkeypatch, bank)
         ctl.end()
         assert time.perf_counter() - start < 0.05
         assert p.terminated.wait(0.1)       # worker observes end, kills and reaps; no natural completion
-        ctl._thread.join(timeout=1)
-        assert not ctl._thread.is_alive() and p.poll() == 0 and ctl.cut
+        ctl._job.join(timeout=1)
+        assert not ctl._job.is_alive() and p.poll() == 0 and ctl.cut
     finally:
         ctl.end()
-        ctl._thread.join(timeout=1)
+        ctl._job.join(timeout=1)
 
 
 # ── never over a person still making sound ───────────────────────────────────────────────────────────────────────────────────
@@ -785,9 +792,14 @@ def _order_turn(daemon, monkeypatch, bank, *, attach_raises):
     events: list = []
     real_begin = daemon._reflex_begin
 
+    controllers: list = []
+
     def begin(fs):
         events.append(("begin", fs.post_at is not None))      # the POST clock was already stamped when the window opened
-        return real_begin(fs)
+        out = real_begin(fs)
+        if fs.reflex is not None:
+            controllers.append(fs.reflex)
+        return out
 
     def attach(payload, wav, speculation):
         events.append(("payload", None))
@@ -807,9 +819,8 @@ def _order_turn(daemon, monkeypatch, bank, *, attach_raises):
         daemon._do_single_turn_stream(FS._FakePA(), b"RIFFwav", wake_turn=True)
     except Exception as exc:  # noqa: BLE001
         raised = exc
-    for t in threading.enumerate():
-        if t.name == "reflex-turn":
-            t.join(timeout=3)
+    for ctl in controllers:
+        ctl._job.join(timeout=3)
     return events, raised
 
 
@@ -817,6 +828,34 @@ def test_the_reflex_opens_after_the_payload_and_at_the_post(daemon, monkeypatch,
     events, raised = _order_turn(daemon, monkeypatch, bank, attach_raises=False)
     assert raised is None
     assert [e[0] for e in events] == ["payload", "begin", "post"] and events[1][1] is True
+
+
+def test_shadow_starts_no_thread_before_the_real_post(daemon, monkeypatch, bank):
+    """The real reply's POST never waits on a reflex thread start: the turn only hands its controller to the worker that
+    is already running. Spy: every reflex-named Thread.start is recorded in the same event order as the POST."""
+    events_box: list = []
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name.startswith("reflex"):
+            events_box.append(("thread_start", self.name))
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    events, raised = _order_turn(daemon, monkeypatch, bank, attach_raises=False)
+    assert raised is None and [e[0] for e in events] == ["payload", "begin", "post"]
+    assert events_box == []                                     # no reflex thread was started by the turn at all
+    assert daemon._REFLEX_WORKER is not None and daemon._REFLEX_WORKER.is_alive()
+
+
+def test_no_live_worker_means_no_reflex_and_no_thread_start(daemon, monkeypatch, bank):
+    monkeypatch.setattr(daemon, "REFLEX_MODE", "shadow")
+    monkeypatch.setattr(daemon, "_REFLEX_WORKER", None)
+    monkeypatch.setattr(threading.Thread, "start", lambda self: pytest.fail("thread started on a turn"))
+    SH._close(daemon, hour=12)
+    fs = daemon._FirstSound(speculative=False, win="wake")
+    daemon._reflex_begin(fs)
+    assert fs.reflex is None and daemon._REFLEX_CUR is None
 
 
 def test_a_turn_dropped_before_the_post_never_starts_a_reflex(daemon, monkeypatch, bank):
