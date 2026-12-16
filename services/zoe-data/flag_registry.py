@@ -1118,6 +1118,7 @@ _ENTRIES = (
     _f('ZOE_VOICE_SESSION', 'bool', False, doc='docs/knowledge/voice-verified-session.md'),
     _f('ZOE_VOICE_SESSION_BRIDGE', 'bool', False, doc='docs/knowledge/voice-session-bridge.md'),
     _f('ZOE_VOICE_SESSION_BRIDGE_TTL_S', 'int', 7200, doc='docs/knowledge/voice-session-bridge.md'),
+    _f('ZOE_VOICE_SESSION_PER_SPEAKER', 'bool', False, doc='docs/knowledge/voice-speaker-sessions.md', note='flag-dark: off = one panel voice conversation per PANEL (main, byte for byte); on = one per speaker (member / named guest / shared unknown slot), chosen once the speaker is final. Replay-gate (A, A, B, A) before turning on'),
     _f('ZOE_VOICE_SESSION_SCREENS', 'bool', False, doc='docs/knowledge/voice-unlocks-screens.md',
        note='flag-dark: a verified adult voice lets the tapped screens read that member\'s own rows (GET allowlist, this panel only)'),
     _f('ZOE_VOICE_SESSION_TTL_S', 'int', 120, doc='docs/knowledge/voice-verified-session.md'),

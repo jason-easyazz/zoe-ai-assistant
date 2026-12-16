@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .events import Event, Kind, Visibility
+from .door import READ_ONLY, settle
 from .provenance import subject_of
 from .spine import KERNEL, Spine, Refused
 
@@ -352,10 +353,17 @@ class Dispatcher:
             " VALUES (?,?,?,?,?,?,?,?)", (self.spine._clock(), skill, action, person, grant_id, accept,
                                           json.dumps(list(caused_by)), undoes)).lastrowid
 
-    def _close_intent(self, intent: int, receipt: Event) -> Event:
-        """The receipt and the closing of its intent are one transaction."""
-        return self.spine._kernel_append(receipt, lambda seq: self.spine._db.execute(
-            "UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, intent)))
+    def _close_intent(self, intent: int, receipt: Event, state: str | None = None, fence: str | None = None) -> Event:
+        """The receipt and the closing of its intent are one transaction. ``state``: the end, in that same transaction, of
+        the confirmation row (if any) whose action this intent was (``door.settle``); ``fence``: a target its uncertain end
+        fences even with no row (``Door.fence_of``)."""
+        def close(seq: int) -> None:
+            self.spine._db.execute("UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, intent))
+            if state is not None:
+                settle(self.spine._db, intent, state, self.spine._clock)
+            if fence is not None:
+                self.spine._db.execute("INSERT INTO uncertain_targets (target, ts) VALUES (?, ?) ON CONFLICT (target) DO UPDATE SET ts = excluded.ts", (fence, self.spine._clock()))
+        return self.spine._kernel_append(receipt, close)
 
     def _accept_used(self, seq: int) -> bool:
         return self.spine._db.execute(
@@ -367,21 +375,27 @@ class Dispatcher:
                 "verified": False, "outcome": "uncertain",
                 "error": "the kernel stopped between sending the write and storing the receipt"}
 
-    def recover(self) -> list[Event]:
+    def recover(self, fence_of: Callable | None = None) -> list[Event]:
         """Called once when the kernel starts. Every intent left open gets an ``uncertain``
-        receipt and an audit finding. Nothing is re-run and no driver is called."""
+        receipt and an audit finding. Nothing is re-run and no driver is called. ``fence_of(action, receipt payload)``
+        (``Door.fence_of``): the target an open door write's uncertain end fences, from its own receipt."""
         out: list[Event] = []
         with self.spine._lock:
             rows = self.spine._db.execute(
                 "SELECT id, skill, action, person, grant_id, caused_by, undoes FROM intents"
                 " WHERE receipt_seq IS NULL ORDER BY id").fetchall()
             for intent, skill, action, person, grant_id, caused_by, undoes in rows:
-                causes = tuple(c for c in json.loads(caused_by) if self.spine._get(c))
+                got = [(c, self.spine._get(c)) for c in json.loads(caused_by)]      # one read per cause, as main
+                causes = tuple(c for c, e in got if e)
+                first = next((e for _, e in got if e), None)
+                record = first is not None and "started_by" in first.payload       # a record ask: settle and fence it
                 payload = self._uncertain(action, skill, grant_id) | {"reversible": False}
                 if undoes is not None:          # an undo in flight: just as uncertain, and spent
                     payload["undoes"] = undoes
-                ev = self._close_intent(intent, Event(
-                    Kind.ACTION_RECEIPT, KERNEL, subject=person, caused_by=causes, payload=payload))
+                ev = self._close_intent(intent, Event(      # a confirmation left ``executing`` ends ``uncertain`` here too
+                    Kind.ACTION_RECEIPT, KERNEL, subject=person, caused_by=causes, payload=payload),
+                    ("did_not_run" if action in READ_ONLY else "uncertain") if record else None,
+                    fence_of(action, first.payload) if record and fence_of and action not in READ_ONLY else None)
                 self.spine._kernel_append(Event(
                     Kind.AUDIT_FINDING, KERNEL, subject=person, caused_by=(ev.seq,),
                     visibility=Visibility.KERNEL,
