@@ -450,6 +450,22 @@ def test_off_does_no_reflex_work_on_the_first_audio_path(daemon, monkeypatch, ca
     assert gated == 7                                              # every call site was checked (none renamed away)
 
 
+def test_off_never_touches_the_turns_reflex_controller(daemon, monkeypatch, caplog, bank):
+    """REFLEX_MODE off: a whole turn never assigns or reads ``fs.reflex`` (no per-turn attribute write in ``_FirstSound``,
+    no field building / pending check in ``line()``) and never starts a controller. A spy property raises on any touch."""
+    def _touched(*_a):
+        raise AssertionError("fs.reflex touched with REFLEX_MODE off")
+
+    monkeypatch.setattr(daemon._FirstSound, "reflex", property(_touched, _touched), raising=False)
+    monkeypatch.setattr(daemon, "_reflex_begin", lambda fs: pytest.fail("controller started with REFLEX_MODE off"))
+    monkeypatch.setattr(daemon, "_reflex_note_voice", lambda v: pytest.fail("voice hook ran with REFLEX_MODE off"))
+    ok, line, writes, players, _, _, dec = _turn(daemon, monkeypatch, caplog, mode="off", bank=bank)
+    assert ok and len(writes) == 3 and players == [] and dec == []
+    assert FS.FIRST_SOUND_RE.match(line), line                     # the pre-reflex line shape
+    assert (_f(line, "reflex"), _f(line, "skip"), _f(line, "gap_ms")) == ("none", "-", "-1")
+    assert " spk=" not in line and "reflex_pending" not in line
+
+
 def test_a_reply_during_the_take_cuts_the_reflex_and_is_never_delayed(daemon, monkeypatch, caplog, bank):
     ok, line, writes, players, first, _, _ = _turn(daemon, monkeypatch, caplog, mode="on", bank=bank, hold=True,
                                                    before="playing")

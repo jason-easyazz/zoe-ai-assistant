@@ -4593,6 +4593,10 @@ _TALK = _PostCloseTalk()
 class _FirstSound:
     """One streamed turn's first-sound record. Holds numbers only."""
 
+    # The real-time reflex controller (REFLEX_MODE shadow / on), else None. A CLASS default, set on the instance only by
+    # ``_reflex_begin``: with REFLEX_MODE off a turn never assigns it.
+    reflex: "_ReflexTurn | None" = None
+
     def __init__(self, *, speculative: bool, win: str = "barge"):
         self.win = win if win in _FS_WINS else "barge"
         self._speculative = speculative
@@ -4620,7 +4624,6 @@ class _FirstSound:
         self.spk_user: "str | None" = None   # the claimed member id: used ONLY to match REFLEX_SILENT_MEMBERS, never logged
         self.skip = "-"                       # the SHADOW reflex decision's skip (never acted on)
         self.speaker_job = None               # SPEAKER_ID_ASYNC: the turn's scorer, read at the turn's end (shadow only)
-        self.reflex: "_ReflexTurn | None" = None   # the real-time reflex controller (REFLEX_MODE shadow / on), else None
 
     def speaker(self, claim: object, at: "float | None") -> None:
         """The turn's speaker claim came back at ``at`` (None = the claim was not scored on this turn)."""
@@ -4737,23 +4740,32 @@ class _FirstSound:
             c = self._close
         rule = c["rule"] if c is not None and c.get("rule") in _CLOSE_RULES + ("cap", "other") else "none"
         kind = self.kind if self.kind in _SERVER_KINDS + ("unknown", "none") else "unknown"
-        skip = self.skip if _reflex is not None and self.skip in _reflex.LOG_SKIPS else "-"
-        spk_ms = self.rel_ms(self.spk_at) if self.spk is not None else -1
-        rf = self.reflex.fields(self) if self.reflex is not None else ("none", -1, -1, 0, -1)   # kind, at, dur, cut, gap
-        return ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=%s skip=%s reflex_at_ms=%d reflex_dur_ms=%d "
-                "reflex_cut=%d reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=%d still_talking=%d "
-                "talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s quiet_ms=%d fall=%s "
-                "muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d") % (
-            rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), rf[0], skip, rf[1], rf[2], rf[3],
-            self.rel_ms(self.first_at), kind, rf[4], int(talk[1]), int(talk[0]), self.writes, self.underrun_max,
-            self.underrun_sum, int(talk[2]),
+        if REFLEX_MODE == "off":
+            # The ONE mode read. Off: the pre-reflex line with its fixed reflex fields; no reflex field is built, formatted or
+            # checked (no skip / speaker / controller / pending read) and no speaker pair is appended.
+            head = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1 reflex_cut=0 "
+                    "reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 ") % (
+                rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), self.rel_ms(self.first_at), kind)
+            tail = ""
+        else:
+            skip = self.skip if _reflex is not None and self.skip in _reflex.LOG_SKIPS else "-"
+            spk_ms = self.rel_ms(self.spk_at) if self.spk is not None else -1
+            ctl = self.reflex
+            rf = ctl.fields(self) if ctl is not None else ("none", -1, -1, 0, -1)   # kind, at, dur, cut, gap
+            head = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=%s skip=%s reflex_at_ms=%d reflex_dur_ms=%d "
+                    "reflex_cut=%d reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=%d ") % (
+                rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), rf[0], skip, rf[1], rf[2], rf[3],
+                self.rel_ms(self.first_at), kind, rf[4])
+            tail = " spk=%d spk_ms=%d" % (1 if self.spk is True else 0 if self.spk is False else -1,
+                                          spk_ms if spk_ms >= 0 else -1) + (
+                " reflex_pending=1" if ctl is not None and ctl.pending else "")
+        return head + ("still_talking=%d talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s "
+                       "quiet_ms=%d fall=%s muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d") % (
+            int(talk[1]), int(talk[0]), self.writes, self.underrun_max, self.underrun_sum, int(talk[2]),
             self.win, int(c.get("quiet_ms", -1)) if c is not None else -1,
             c["fall"] if c is not None and c.get("fall") in ("clean", "hesitating") else "none",
             self._muted(c), self.rel_ms(self.first_end), self._media(c),
-            int(c.get("media_age_ms", -1)) if c is not None else -1) + (
-            "" if REFLEX_MODE == "off" else  # off: the line is byte-equal to the pre-reflex line (no speaker pair)
-            " spk=%d spk_ms=%d" % (1 if self.spk is True else 0 if self.spk is False else -1, spk_ms if spk_ms >= 0 else -1)) + (
-            " reflex_pending=1" if self.reflex is not None and self.reflex.pending else "")
+            int(c.get("media_age_ms", -1)) if c is not None else -1) + tail
 
     def ab_line(self, talk: "tuple[int, int, int]") -> str:
         """The patient-tail A/B row (VAD_TAIL_AB), or "" when the recording behind this turn had no arm.
