@@ -1749,6 +1749,26 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
     turn's end, off the path to the first sound. `-1` when no recording is known.
   - `media=<1|0|-1> media_age_ms=<n|-1>` (appended last, 2026-11-14): the media watch's snapshot at the close (see
     below). `-1 -1` while `MEDIA_WATCH_ENABLED` is off (the default).
+  - `spk=<1|0|-1> spk_ms=<n|-1>` (appended after the media pair, ONLY with `REFLEX_MODE` shadow / on; with the default
+    `off` the line is byte-equal to the line before the reflex existed): this turn's speaker claim judged by the model's OWN
+    accept at the stricter window bar (ResNet34 FAR 0.1 %: 0.309 for 2 s or less, 0.351 longer; an env override can
+    only raise it): `1` a member cleared it and no named guest is closer, `0` scored and not accepted (under the bar, a
+    scored no-match, a closer guest), `-1` not scored on this turn (speaker shadow mode, no claim, encoder missing, an
+    unknown model, a claim carried in from a speculative stream). `spk_ms` = close -> the verdict ready (the inline
+    score before the POST; with `SPEAKER_ID_ASYNC` the moment the background scorer finished, read at the turn's end,
+    and a scorer still running then is `-1`), `-1` with `spk=-1` or a carried claim. No id, no score.
+  - `skip=` is the SHADOW reflex decision, made ONLY when the panel's `REFLEX_MODE` is `shadow` (or `on`); with the
+    default `off` nothing reflex-related runs (no decide(), no pre-roll RMS) and the line says `skip=-`. In shadow it is
+    `zoe_voice_reflex.decide()` over this turn's real close-time inputs (committed close, rule, speech length, mute,
+    another player, `media`, pre-roll level, hour, idle time, the speaker as `guest` + `speaker_accept` +
+    `verdict_ms`: a member's claim under the bar is `low_confidence`, a scored no-match or a closer named guest is
+    `guest`, a member listed in `REFLEX_SILENT_MEMBERS` is `guest`), with the master switch forced on inside that one
+    call. It runs at the turn's
+    end, after the stream; it creates no player, loads no bank and changes nothing. With no bank, a turn every guard
+    clears reads `skip=no_bank` - that is "would have played". Unknown inputs map to the silent side (unknown speech
+    -> `short`, unknown mute -> `muted`, unknown pre-roll -> `noisy`, unknown idle -> `idle_greeting`). `-` when
+    `zoe_voice_reflex.py` is not deployed. OPEN: the pre-roll holds the wake word, so expect `noisy` to dominate
+    ([voice-reflex-noise-input.md](voice-reflex-noise-input.md)).
 - **Media watch** (`_MediaWatch`, flag `MEDIA_WATCH_ENABLED` in `.env.voice`, default off, LOG-ONLY): is anything that
   is not the daemon playing into the panel's PulseAudio server (AirPlay, the kiosk browser)? The reflex's `media`
   input. A `media-watch` thread re-reads `pactl list sink-inputs` (C locale) on a `pactl subscribe` sink-input event
@@ -1770,6 +1790,9 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
   `python3 scripts/setup/panel_care.py deploy` (keeps a backup set in `~/.zoe-voice/.panel-care-backups/<ts>/`, restarts `zoe-voice`, verifies, reverts itself on a failed check). No `.env.voice`
   change: there is no flag. Read the lines with `ssh zoe-pi "grep -E 'PCM_WRITE|FIRST_SOUND' /home/pi/.zoe-voice/voice.log"`.
   **Rollback:** a failed deploy reverts itself; by hand, follow "Roll back by hand" in `docs/knowledge/panel-care.md` (copy the files from the backup set under `.panel-care-backups/<ts>/`, then `systemctl --user restart zoe-voice`). Nothing server-side changes.
+- The speaker fields and the shadow decision are pinned by `tests/unit/test_voice_daemon_shadow_reflex.py` (far01 vs
+  far1, each real input moving the skip, no player or bank touched, identical playback with the shadow on, off or
+  raising).
 - Pinned by `tests/unit/test_voice_daemon_first_sound_log.py`. It covers field order, sentinels, underrun
   arithmetic, close carry on wake and follow-up, talk counting, no text, the two existing lines byte-identical, and
   identical playback, POSTs and barge decisions with the instrument stubbed out or raising.

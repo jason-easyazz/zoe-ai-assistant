@@ -108,6 +108,33 @@ def warm_write_claim_guard() -> bool:
         return False
 
 
+def schedule_honest_fallback_warm(spawn) -> bool:
+    """Start-up: with ``ZOE_TURN_HONEST_FALLBACK`` ON, import ``honest_fallback`` (and its phrase table) off the loop via
+    ``spawn(fn)``, so the first brain turn's guard pays no cold import on the event loop. OFF: one flag read and nothing is
+    imported or scheduled (the flag-off path never loads the module). True when scheduled. Never raises."""
+    try:
+        from typed_env import flag
+
+        if not flag("ZOE_TURN_HONEST_FALLBACK"):
+            return False
+        spawn(warm_honest_fallback)
+        return True
+    except Exception:  # noqa: BLE001 - a warm-up must never break start-up
+        return False
+
+
+def warm_honest_fallback() -> bool:
+    """Blocking (run it in a thread): import ``honest_fallback`` and read its fallback sentinel phrase. Never raises."""
+    try:
+        import honest_fallback
+
+        honest_fallback._unreachable_text()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.info("honest fallback warm-up skipped (%s)", type(exc).__name__)
+        return False
+
+
 def warm_safety_patterns() -> bool:
     """Blocking (run it in a thread): build medical_safety's lazy detector regexes. True when done; False (never an exception)
     otherwise, and the first turn simply pays today's lazy cost. Pure: the detectors only read the line they are given."""
