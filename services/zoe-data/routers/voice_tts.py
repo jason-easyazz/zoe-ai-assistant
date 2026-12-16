@@ -5557,7 +5557,7 @@ async def voice_command(
                     else:      # no confirmation came back: never claimed as set (nothing was written - see the executor)
                         from reminder_service import SPOKEN as _rem_spoken
                         reply_text = _rem_spoken["create_not_saved"]
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=bool(_rem_reply))   # a WRITE only when one happened
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # durable as on main, whatever the executor answered
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
