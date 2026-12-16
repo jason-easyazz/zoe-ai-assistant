@@ -350,7 +350,7 @@ async def _cascade(user_id: str, name: str, rx, res: CascadeResult, db) -> Casca
     await _clear(user_id, rx, mutes, res, db=db, name=name, shadow_done=True)
     try:    # instrument (counts only, read-only): corrections naming them the in-process memory still holds (0 since #2487)
         import value_correction
-        value_correction.log_held_after_forget("name", user_id, pattern=rx)
+        await value_correction.alog_held_after_forget("name", user_id, pattern=rx)   # matching in a thread, awaited
     except Exception:  # noqa: BLE001
         pass
     if res.failed:

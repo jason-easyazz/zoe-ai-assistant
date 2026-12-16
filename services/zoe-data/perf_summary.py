@@ -78,30 +78,34 @@ def _start_if_waiting() -> None:
 def _drain() -> None:
     while True:
         item = _q.get()
+        if item is None:
+            return
         try:
-            if item is None:
-                return
-            if isinstance(item, threading.Event):   # a flush() marker: everything queued before it has been written
-                item.set()
-                continue
-            item, cls = item
-            token = _tc_var.set(cls) if _tc_var is not None else None   # the queuing caller's traffic class, for this item only
-            try:
-                kind = item[0]
-                if kind == "obs":                        # an observation made on the loop: applied here, under the summary lock
-                    item[1]._observe(item[2], item[3])
-                elif kind == "tick":                     # an elapsed interval seen on the loop: the locked close-out runs here
-                    item[1]._close(item[2], run_after=False)
-                elif kind == "call":                     # an instrument's own counting work, handed off the loop (run_off_loop)
-                    item[1]()
-                else:
-                    _, log, msg, args = item
-                    log.info(msg, *args)
-            finally:
-                if token is not None:
-                    _tc_var.reset(token)
+            _handle(item)
         except Exception:  # noqa: BLE001 - an instrument never breaks anything
             pass
+        item = None   # hold nothing while idle: a queued item (a log line's args) must not outlive its write
+
+
+def _handle(item) -> None:
+    """One queued item. A function of its own so every reference it unpacks dies when it returns."""
+    if isinstance(item, threading.Event):   # a flush() marker: everything queued before it has been written
+        item.set()
+        return
+    item, cls = item
+    token = _tc_var.set(cls) if _tc_var is not None else None   # the queuing caller's traffic class, for this item only
+    try:
+        kind = item[0]
+        if kind == "obs":                        # an observation made on the loop: applied here, under the summary lock
+            item[1]._observe(item[2], item[3])
+        elif kind == "tick":                     # an elapsed interval seen on the loop: the locked close-out runs here
+            item[1]._close(item[2], run_after=False)
+        else:
+            _, log, msg, args = item
+            log.info(msg, *args)
+    finally:
+        if token is not None:
+            _tc_var.reset(token)
 
 
 def _stop_worker() -> None:
@@ -160,20 +164,6 @@ def emit(log: logging.Logger, msg: str, *args) -> None:
         log.info(msg, *args)
         return
     _put_from_loop(("log", log, msg, args))
-
-
-def run_off_loop(fn: Callable[[], None]) -> None:
-    """Run an instrument's work (counting, matching, then its ``emit``) off the event loop: queued for the worker thread when a
-    loop is running in this thread (``put_nowait`` only), called inline otherwise. ``fn`` must not need the loop and must never
-    raise into anything (its errors are swallowed)."""
-    if _on_loop():
-        _put_from_loop(("call", fn))
-        return
-    _start_if_waiting()
-    try:
-        fn()
-    except Exception:  # noqa: BLE001 - an instrument never breaks anything
-        pass
 
 
 def flush() -> None:

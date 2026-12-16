@@ -346,13 +346,13 @@ def test_the_line_is_written_off_the_event_loop_through_perf_summary():
         lg.removeHandler(handler)
 
 
-def test_the_matching_runs_off_the_event_loop_on_the_state_at_the_forget(monkeypatch, caplog):
+
+def test_the_matching_runs_off_the_event_loop_awaited_by_the_forget(monkeypatch, caplog):
     """Review of #2521: the matching (joining the forgotten text, the subject regex searches, the forget's own pattern) is work
-    proportional to what was forgotten, so on a running loop it must run in the perf-summary thread, never the loop's. It still
-    counts the entries live at the forget's completion: a clear made after the call does not change the line."""
+    proportional to what was forgotten, so a forget on the loop runs it in a thread, never the loop's, and AWAITS it: the line
+    is written by the time the forget's await returns, with nothing left queued."""
     import threading
 
-    import perf_summary
     caplog.set_level(logging.INFO, logger="value_correction")
     threads = []
     real_subject_re = vc._subject_re
@@ -368,11 +368,44 @@ def test_the_matching_runs_off_the_event_loop_on_the_state_at_the_forget(monkeyp
     monkeypatch.setattr(vc, "_subject_re", watched_subject_re)
 
     async def on_loop():
-        vc.log_held_after_forget("topic", A, pattern=watched_pattern, texts=["wren is 4 not 3"])
-        vc.reset_state()                                          # after the call: the line reflects the state AT the forget
-        return threading.get_ident()
+        await vc.alog_held_after_forget("topic", A, pattern=watched_pattern, texts=["wren is 4 not 3"])
+        written = [r.getMessage() for r in caplog.records if r.getMessage().startswith("FORGET_CORRECTION_HELD")]
+        return threading.get_ident(), written
 
-    loop_thread = asyncio.run(on_loop())
-    assert loop_thread not in threads                             # not one match on the loop thread
-    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]
-    assert threads and loop_thread not in threads                 # the matching did run, in the worker
+    loop_thread, written = asyncio.run(on_loop())
+    assert written == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]      # done before the forget's await returned
+    assert threads and loop_thread not in threads                             # the matching ran, and not on the loop thread
+
+
+def test_nothing_holds_the_forgotten_words_after_the_forget_returns():
+    """Review of #2521 (privacy): forgotten means forever, so the instrument must not keep the forget's words or matcher alive in
+    process once the forget is done (no queued closure, no worker reference). A weakref to the matcher that carries them is dead
+    as soon as the caller drops it."""
+    import gc
+    import weakref
+
+    import perf_summary
+    perf_summary.flush()
+    perf_summary._stop_worker()
+    perf_summary._worker = None                                   # no worker: anything queued would stay queued
+
+    class Matcher:
+        def __init__(self):
+            self.words = "the forgotten wren words"
+
+        def __call__(self, t):
+            return "wren" in t.lower()
+
+    async def forget(awaited):
+        m = Matcher()
+        ref = weakref.ref(m)
+        if awaited:   # the forget paths' call
+            await vc.alog_held_after_forget("topic", A, pattern=m, texts=[m.words])
+        else:         # the synchronous call made on the loop must not queue them either
+            vc.log_held_after_forget("topic", A, pattern=m, texts=[m.words])
+        return ref
+
+    for awaited in (True, False):
+        ref = asyncio.run(forget(awaited))
+        gc.collect()
+        assert ref() is None, awaited

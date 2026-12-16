@@ -995,26 +995,12 @@ def held_after_forget(user_id, *, pattern=None, texts=None) -> "tuple[int, int]"
     """(live entries of the member that the forget names, all live entries of the member). ``pattern``: a callable or anything
     with ``.search`` over the entry's subject + values; ``texts``: words the forget retracted, which name the entry's subject (the
     correction's own matchers, lazy or exact). Neither = the member erase, every live entry. (-1, -1) when it cannot count."""
-    return _count_held(_live_entries(user_id), pattern=pattern, texts=texts)
-
-
-def _live_entries(user_id) -> "Optional[list]":
-    """The member's live entries now (a shallow copy, no matching): the cheap part, taken at the forget's completion. None = cannot read."""
     import time
 
     try:
         uid = str(user_id or "").strip().lower()
         now = time.time()
-        return [c for t, c in list(_REMEMBERED.get(uid) or ()) if now - t <= REMEMBER_S] if uid else []
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _count_held(live, *, pattern=None, texts=None) -> "tuple[int, int]":
-    """The matching (work proportional to the forgotten text): off the event loop when called from ``log_held_after_forget``."""
-    try:
-        if live is None:
-            return -1, -1
+        live = [c for t, c in list(_REMEMBERED.get(uid) or ()) if now - t <= REMEMBER_S] if uid else []
         if pattern is None and texts is None:
             return len(live), len(live)
         test = getattr(pattern, "search", pattern)
@@ -1030,20 +1016,25 @@ def _count_held(live, *, pattern=None, texts=None) -> "tuple[int, int]":
 
 
 def log_held_after_forget(path: str, user_id, *, pattern=None, texts=None) -> None:
-    """One ``FORGET_CORRECTION_HELD path=<enum> held=<n> live=<n>`` INFO line at a forget's completion. Never raises.
-    The member's live entries are read HERE (the state at the forget's completion, a short list copy); joining the forgotten text
-    and the subject regex searches (proportional to what was forgotten) run in the perf-summary thread when a loop is running."""
+    """One ``FORGET_CORRECTION_HELD path=<enum> held=<n> live=<n>`` INFO line at a forget's completion. Never raises."""
     try:
-        entries = _live_entries(user_id)
-        code = path if path in FORGET_HELD_PATHS else "other"
-        import perf_summary  # the one off-loop mechanism: a forget runs on the event loop and must not block it on matching or a log write
+        held, live = held_after_forget(user_id, pattern=pattern, texts=texts)
+        import perf_summary  # the one off-loop log mechanism: a forget runs on the event loop and must not block it on a log write
 
-        def count_and_log() -> None:
-            held, live = _count_held(entries, pattern=pattern, texts=texts)
-            perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", code, held, live)
-
-        perf_summary.run_off_loop(count_and_log)
+        perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", path if path in FORGET_HELD_PATHS else "other", held, live)
     except Exception:  # noqa: BLE001
+        pass
+
+
+async def alog_held_after_forget(path: str, user_id, *, pattern=None, texts=None) -> None:
+    """``log_held_after_forget`` for a forget running on the event loop. The matching (joining the forgotten text, the subject
+    regex searches, the forget's own pattern) is work proportional to what was forgotten, so it runs in a thread, AWAITED by the
+    forget: nothing is queued, and the forgotten text is released when the forget returns. Never raises."""
+    try:
+        import asyncio
+
+        await asyncio.to_thread(log_held_after_forget, path, user_id, pattern=pattern, texts=texts)
+    except Exception:  # noqa: BLE001 - an instrument never breaks a forget
         pass
 
 

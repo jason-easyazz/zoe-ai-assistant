@@ -609,3 +609,44 @@ def test_a_line_queued_on_the_loop_keeps_the_callers_traffic_class(monkeypatch):
     lg.info("DIRECT")                                 # control: this thread has no class bound, so no suffix
     assert seen == ["DIRECT"]
     _fresh_worker_state()
+
+
+def test_the_idle_worker_holds_no_item():
+    """Review of #2521 (privacy): once a queued line is written, the worker keeps no reference to it (its args) while it waits
+    for the next item. A weakref to an argument is dead shortly after the write, with nothing else queued."""
+    import asyncio
+    import gc
+    import time as _time
+    import weakref
+
+    _fresh_worker_state()
+    ps.start_worker()
+    wrote = threading.Event()
+
+    class H(logging.Handler):
+        def emit(self, record):
+            record.getMessage()
+            wrote.set()
+
+    lg = logging.getLogger("perf_summary_idle_test")
+    lg.handlers[:] = [H()]
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+
+    class Arg:
+        def __str__(self):
+            return "arg"
+
+    async def on_loop():
+        a = Arg()
+        ps.emit(lg, "IDLE %s", a)
+        return weakref.ref(a)
+
+    ref = asyncio.run(on_loop())
+    assert wrote.wait(5)
+    deadline = _time.monotonic() + 2.0
+    while ref() is not None and _time.monotonic() < deadline:   # the worker finishes the item and blocks on the next get
+        gc.collect()
+        _time.sleep(0.02)
+    assert ref() is None
+    _fresh_worker_state()
