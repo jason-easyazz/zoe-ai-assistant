@@ -1506,13 +1506,17 @@ def test_a_take_that_arrives_altered_is_refused_and_nothing_reaches_the_bank(bw,
     root = _bank(bw.tmp)
     real_run = pc.Panel.run
 
-    def corrupting(self, cmd, stdin=None, timeout=None):            # the second take arrives altered in transit
-        if stdin is not None and "mm_02.wav" in cmd:
-            stdin = stdin[:-1] + bytes([stdin[-1] ^ 1])
+    sent = []
+
+    def corrupting(self, cmd, stdin=None, timeout=None):            # the second staged file arrives altered in transit
+        if stdin is not None:
+            sent.append(cmd)
+            if len(sent) == 2:
+                stdin = stdin[:-1] + bytes([stdin[-1] ^ 1])
         return real_run(self, cmd, stdin=stdin, timeout=timeout)
     monkeypatch.setattr(pc.Panel, "run", corrupting)
     assert bw.run("reflex-bank", str(root)) == 4
-    assert _panel_bank(bw) == [] and "Nothing was changed" in capsys.readouterr().out
+    assert len(sent) == 2 and _panel_bank(bw) == [] and "Nothing was changed" in capsys.readouterr().out
     assert not (bw.home / ".zoe-voice" / pc.LOCK).exists()                     # the staging (inside the lock dir) is gone too
     monkeypatch.setattr(pc.Panel, "run", real_run)                  # control: the same tree, an honest transfer, lands
     assert bw.run("reflex-bank", str(root)) == 0 and any(p.endswith("manifest.json") for p in _panel_bank(bw))
