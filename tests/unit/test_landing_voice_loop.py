@@ -187,7 +187,7 @@ def test_one_slow_pr_cannot_stall_the_others(rig):
     subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
                    env=env, capture_output=True, text=True, timeout=60)
     assert pf.read_text().startswith("8 "), "8 (answered) is promoted despite 7 hanging"
-    assert wf.read_text().split()[0] == "7", "7 stays waiting (rotated to the end)"
+    assert wf.read_text().split()[0] == "7", "7 stays waiting (its ordering is pinned by the next test)"
 
 
 def test_a_front_requeue_left_over_is_read_first_by_the_next_batch(tmp_path):
@@ -434,6 +434,22 @@ def test_autoland_appends_only_under_the_pending_lock(rig):
         os.killpg(holder.pid, signal.SIGKILL); holder.wait()
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
     assert pending.read_text().startswith("7 "), "control: lock free -> queued"
+
+
+def test_a_pr_whose_call_timed_out_goes_behind_unreached_ones(rig):
+    """review round 14: a PR whose own call timed out is rotated BEHIND the PRs the budget did not reach (so it cannot stay first
+    and stall them every scan). 7 hangs (ignores SIGTERM: 2 s + 1 s kill grace); with a 6 s budget, 9 is never reached."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n9 /w/9 b9 pr9\n")
+    shim = rig.tmp / "hung-seven-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" view 7 "*) trap "" TERM; sleep 20;; esac\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="6", LANDING_WAITING_CALL_S="2")
+    env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert [ln.split()[0] for ln in wf.read_text().splitlines()] == ["9", "7"], "9 (unreached) first, 7 (timed out) behind"
 
 
 def test_a_scan_that_raced_a_waiting_change_is_thrown_away(rig):
