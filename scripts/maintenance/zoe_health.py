@@ -512,6 +512,24 @@ def _incident_told(i: list) -> bool:
     return len(i) < 3 or bool(i[2])
 
 
+# A NEW outage's record while the old recovery is held (``s["later"]``): since/fails = the outage still going (since None = none);
+# dur = the total length of the ones that began AND ended; back = when the last of those ended.
+_LATER0 = {"since": None, "fails": 0, "dur": 0.0, "back": None}
+
+
+def _fold_later(s: dict) -> None:
+    """The parked recovery never landed (it left the outbox undelivered): the outages seen since are the same story as the old
+    one, which was never closed, so they merge back into it (``s`` is edited in place)."""
+    L = s.pop("later", None)
+    if not L:
+        return
+    if L.get("since") is not None:
+        s.pop("back_at", None)                     # still out: one longer outage
+        s["fails"] = s.get("fails", 0) + int(L.get("fails") or 0)
+    elif L.get("back") is not None:
+        s["back_at"] = L["back"]                   # it came back again, at this time
+
+
 def _mark_told(incidents: list, since: Optional[float], told: bool = True) -> None:
     for i in incidents:
         if i[0] == since:
@@ -535,6 +553,27 @@ def plan(checks: list[Check], state: dict, now: Optional[float] = None) -> tuple
         s.setdefault("fails", 0)
         s.setdefault("alerted", False)
         incidents = [list(i) for i in s.get("incidents", []) if i[1] is None or now - i[1] <= FLAP_WINDOW_S]   # kept until 6 h after the RECOVERY
+        parked_up = (((state.get(QUEUED_KEY) or {}).get("after") or {}).get(c.name) or {}).get("kind") == "up"
+        if s.get("later") and not parked_up:
+            _fold_later(s)             # the parked recovery left the outbox without landing: it all counts as one longer outage
+        if parked_up and not c.skipped and s.get("back_at") is not None:
+            # this check's RECOVERY is already composed and parked in the outbox, so the old outage is spoken for. What happens
+            # now is a NEW outage's own record (``later``), kept apart so the landing recovery closes only the old one
+            L = dict(s.get("later") or _LATER0)
+            if c.ok:
+                if L["since"] is not None:
+                    if L["fails"] >= FAILS_TO_ALERT:     # a real outage that began and ended while the recovery was held
+                        L["dur"] += now - L["since"]
+                        L["back"] = now
+                    L["since"], L["fails"] = None, 0     # (one failed probe is a blip, not an outage)
+            else:
+                if L["since"] is None:
+                    L["since"], L["fails"] = now, 0
+                L["fails"] += 1
+            s["later"] = L
+            s["incidents"] = incidents
+            new[c.name] = s
+            continue
         if c.skipped:
             # planned downtime is not an outage: a drop never told starts afresh after the window. NOT an owed one: a real
             # outage whose alert failed to send keeps its start and incident, so its recovery still says how long it was out
@@ -721,12 +760,28 @@ def _apply_told(s: dict, told: dict, parked_ts: float) -> dict:
         # that is a NEWER observation, kept as one failure of a fresh streak whose start the next failing check sets.
         s.update(alerted=False, owed=False, since=None, fails=0 if back is not None else min(1, s.get("fails", 0)))
         s.pop("back_at", None)
+        _promote_later(s)
     elif kind == "steady":
         s.update(flap=False, flap_n=0)
         s["incidents"] = [i for i in s["incidents"] if i[0] > parked_ts]
     if kind in ("down", "flap"):
         _mark_told(s["incidents"], told.get("since"))
     return s
+
+
+def _promote_later(s: dict) -> None:
+    """The old outage is closed; what ``later`` recorded while its recovery was held is its OWN story and is kept: an outage
+    still going carries on from its own start (told once it is two failures old); one that began AND ended is owed ONE
+    recovery line whose length is the total time it was out (said late, so it runs to when it came back)."""
+    L = s.pop("later", None)
+    if not L:
+        return
+    if L.get("since") is not None:
+        s.update(since=L["since"], fails=int(L.get("fails") or 0), alerted=False, owed=False)
+    elif L.get("back") is not None:
+        began = L["back"] - float(L.get("dur") or 0.0)
+        s.update(since=began, fails=0, alerted=False, owed=True, back_at=L["back"])
+        s["incidents"] = s["incidents"] + [[began, L["back"], False]]
 
 
 def resolve_queued(state: dict, outbox: Optional[Callable[[], Optional[dict]]] = None) -> tuple[dict, bool]:
@@ -783,7 +838,9 @@ def send_run(items: list[dict], before: dict, after: dict, deliver: Optional[Cal
 
     THE TIME BUDGET: once ``clock()`` passes ``deadline`` no further message is STARTED (the first always is, so slow
     probes can never starve alerting); the rest wait for the next run like the overflow. And after every delivered
-    message ``checkpoint`` gets the state as it stands, so a run killed by systemd mid-send never re-sends what went out."""
+    message ``checkpoint`` gets the state as it stands, so a run killed by systemd mid-send never re-sends what went out. It also
+    gets the state BEFORE each message is handed over, with that message parked (``QUEUED_KEY``), so a kill inside deliver() can
+    never leave a message in the outbox that no saved state knows about."""
     deliver = deliver or _deliver_one
     msgs, overflow = pack(items)
     sent: list[str] = []
@@ -796,6 +853,12 @@ def send_run(items: list[dict], before: dict, after: dict, deliver: Optional[Cal
             halted = True
             unsent += its
             continue
+        if checkpoint is not None:
+            # PARK BEFORE SENDING: a run killed inside deliver() may already have stored this text in the outbox. Saved first, the
+            # next run finds the park (digest + the state its checks reach) and holds / confirms it exactly like a queued
+            # message; a park whose text never reached the outbox is dropped there and its checks are said again.
+            ahead = [it for _t, m in msgs[k + 1:] for it in m]
+            checkpoint(_settle(before, after, overflow + its + ahead, its, text_digest(text), now))
         outcome = deliver(text)
         if outcome in ("delivered", "uncertain"):
             sent.append(text)

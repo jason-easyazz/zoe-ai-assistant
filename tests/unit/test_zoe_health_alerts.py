@@ -535,7 +535,7 @@ class FakeOutbox:
         self.entry = None              # left the outbox WITHOUT being delivered: no delivered record
 
 
-def _cycle(checks, state, now, outcomes, box, stored=True):
+def _cycle(checks, state, now, outcomes, box, stored=True, checkpoint=None):
     """One alerting pass with scripted outcomes; returns (state, texts delivered by this pass, attempted texts, held)."""
     tried: list[str] = []
     it = iter(outcomes)
@@ -544,7 +544,7 @@ def _cycle(checks, state, now, outcomes, box, stored=True):
     def deliver(text):
         tried.append(text)
         return box.raise_(text, next(it), stored)
-    st, sent, _ok, held = health.run_cycle(checks, state, now, deliver=deliver, outbox=box.status)
+    st, sent, _ok, held = health.run_cycle(checks, state, now, deliver=deliver, outbox=box.status, checkpoint=checkpoint)
     return st, sent, tried, held
 
 
@@ -1005,9 +1005,12 @@ def test_a_slow_sender_stops_within_the_budget_and_saves_what_went_out(monkeypat
     told = {n for _t, m in msgs[:2] for it in m for n in it["names"]}
     assert {c.name for c in checks if state[c.name]["alerted"]} == told
     first = {n for it in msgs[0][1] for n in it["names"]}
-    assert len(saved) == 2 and {c.name for c in checks if saved[0][c.name]["alerted"]} == first, \
+    # every send is bracketed by a save: the park BEFORE it (the message handed to the outbox is known), the told state AFTER it
+    assert len(saved) == 4 and health.QUEUED_KEY in saved[0] and health.QUEUED_KEY in saved[2]
+    assert health.QUEUED_KEY not in saved[1] and health.QUEUED_KEY not in saved[3]
+    assert {c.name for c in checks if saved[1][c.name]["alerted"]} == first, \
         "killed after the first send, the saved state already has it told"
-    assert {c.name for c in checks if saved[1][c.name]["alerted"]} == told
+    assert {c.name for c in checks if saved[3][c.name]["alerted"]} == told
     nxt, _ = health.plan(checks, state, now=NOW + 600)
     assert {n for it in nxt for n in it["names"]} == {c.name for c in checks} - told
     # the first message always goes, even if the probes alone used up the budget
@@ -1178,3 +1181,136 @@ def test_a_recovery_that_lands_late_closes_its_outage_so_one_new_failure_is_not_
     assert len(sent) == 1 and st[name]["since"] == NOW + 1200
     assert "20 minutes" not in sent[0] and "25 minutes" not in sent[0]
     assert len(box.received) == 3 and box.overwrites == 0                       # down, recovered, down again
+
+
+def _two_outages_setup():
+    name = _every_check_failing()[0].name
+    down, up = C(name, False, "x", code="failing"), C(name, True, "x")
+    box = FakeOutbox()
+    st, _s, _t, _h = _cycle([down], {}, NOW, [], box)
+    st, sent, _t, _h = _cycle([down], st, NOW + 300, ["delivered"], box)          # outage 1: alerted
+    st, sent, tried, _h = _cycle([up], st, NOW + 600, ["queued"], box)            # its recovery is only queued
+    assert sent == [] and len(tried) == 1
+    return name, down, up, box, st
+
+
+def test_a_second_outage_that_began_and_ended_while_the_recovery_was_held_is_still_told_once():
+    """Review blocker (a): the second outage used to be merged into the old one and cleared when the old recovery landed, so
+    the owner was never told. Now it keeps its own record and is told once, with its own length (15 minutes, not the first
+    outage's 10). Control: with NO second outage the sequence ends silent after the recovery."""
+    name, down, up, box, st = _two_outages_setup()
+    for t, chk in ((900, down), (1200, down), (1800, up)):                        # the whole second outage, while held
+        st, sent, tried, held = _cycle([chk], st, NOW + t, [], box)
+        assert held and tried == [] and sent == []
+    box.retry_delivers(NOW + 1900)                                                # the first recovery lands
+    st, sent, tried, held = _cycle([up], st, NOW + 2100, ["delivered"] * 3, box)
+    assert not held and len(sent) == 1 and "15 minutes" in sent[0] and "10 minutes" not in sent[0], sent
+    assert len(box.received) == 3 and box.overwrites == 0                         # down, recovered, back again - each once
+    assert "10 minutes" in box.received[1]
+    s = st[name]
+    assert not s["alerted"] and not s.get("owed") and s["fails"] == 0 and "later" not in s
+    st, sent, tried, _h = _cycle([up], st, NOW + 2400, [], box)
+    assert sent == [] and tried == [] and len(box.received) == 3, "nothing is said twice"
+    # control: no second outage
+    name, down, up, box, st = _two_outages_setup()
+    for t in (900, 1200):
+        st, _s, _t, held = _cycle([up], st, NOW + t, [], box)
+        assert held
+    box.retry_delivers(NOW + 1900)
+    st, sent, tried, held = _cycle([up], st, NOW + 2100, [], box)
+    assert not held and sent == [] and tried == [] and len(box.received) == 2
+
+
+def test_a_second_outage_still_going_when_the_old_recovery_lands_is_told_from_its_own_start():
+    name, down, up, box, st = _two_outages_setup()
+    for t in (900, 1200, 1500):
+        st, _s, _t, held = _cycle([down], st, NOW + t, [], box)
+        assert held
+    box.retry_delivers(NOW + 1600)
+    st, sent, tried, held = _cycle([down], st, NOW + 1800, ["delivered"], box)
+    assert not held and len(sent) == 1 and "15 minutes" in sent[0], sent       # from ITS start (+900), not the first outage's
+    assert st[name]["alerted"] and st[name]["since"] == NOW + 900
+    assert len(box.received) == 3 and box.overwrites == 0
+
+
+def test_a_blip_while_the_recovery_is_held_is_not_an_outage():
+    name, down, up, box, st = _two_outages_setup()
+    for t, chk in ((900, down), (1200, up)):
+        st, _s, _t, held = _cycle([chk], st, NOW + t, [], box)
+        assert held
+    box.retry_delivers(NOW + 1900)
+    st, sent, tried, held = _cycle([up], st, NOW + 2100, [], box)
+    assert sent == [] and tried == [] and len(box.received) == 2
+
+
+def test_a_recovery_that_gives_up_folds_the_later_outages_back_into_the_old_one():
+    name, down, up, box, st = _two_outages_setup()
+    for t, chk in ((900, down), (1200, down), (1500, up)):
+        st, _s, _t, held = _cycle([chk], st, NOW + t, [], box)
+    box.gives_up()                                                             # the outbox dropped it, undelivered
+    st, sent, tried, held = _cycle([up], st, NOW + 1800, ["delivered"], box)
+    assert not held and len(sent) == 1 and "It was out for 25 minutes" in sent[0], sent   # one outage, told once, from its start
+    assert len(box.received) == 2 and "later" not in st[name]
+
+
+class _Killed(BaseException):
+    """The run is killed inside deliver(): nothing after the call runs."""
+
+
+def test_a_run_killed_inside_deliver_leaves_a_parked_message_the_next_run_recognises():
+    """Review blocker (b): the state is saved with the message PARKED before it is handed to the outbox. Kill the run after the
+    outbox stored the text: the next run (from the SAVED state) holds, then confirms the delivery, the recovery follows, nothing
+    is lost or said twice. Control: without the pre-save the next run overwrites the stored entry."""
+    def run(presave):
+        name = _every_check_failing()[0].name
+        down, up = C(name, False, "x", code="failing"), C(name, True, "x")
+        box = FakeOutbox()
+        st, _s, _t, _h = _cycle([down], {}, NOW, [], box)
+        st, _s, _t, _h = _cycle([down], st, NOW + 300, ["delivered"], box)
+        disk = [st]                                                            # what is on disk: the last saved state
+        box.now = NOW + 600
+
+        def deliver(text):
+            box.raise_(text, "queued")                                         # the outbox stores it ...
+            raise _Killed()                                                    # ... and the run dies before deliver() returns
+        saves = disk.append if presave else (lambda _s: None)
+        with pytest.raises(_Killed):
+            health.run_cycle([up], st, NOW + 600, deliver=deliver, outbox=box.status, checkpoint=saves)
+        st = disk[-1]
+        assert box.entry is not None and "recover" not in "".join(box.received)
+        return name, up, box, st, presave
+
+    name, up, box, st, _p = run(True)
+    assert health.QUEUED_KEY in st and st[name]["alerted"]                     # parked; still pending in the state
+    st, sent, tried, held = _cycle([up], st, NOW + 900, [], box)
+    assert held and tried == [] and box.overwrites == 0                        # recognised: held, never overwritten
+    box.retry_delivers(NOW + 1000)
+    st, sent, tried, held = _cycle([up], st, NOW + 1200, [], box)
+    assert not held and sent == [] and tried == []
+    assert not st[name]["alerted"] and st[name]["since"] is None and health.QUEUED_KEY not in st   # outage closed
+    assert len(box.received) == 2 and box.overwrites == 0                      # the recovery follows, once
+
+    name, up, box, st, _p = run(False)                                         # control: no pre-save
+    assert health.QUEUED_KEY not in st
+    st, sent, tried, held = _cycle([up], st, NOW + 900, ["delivered"], box)
+    assert not held and box.overwrites == 1, "without the pre-save the stored entry is overwritten"
+
+
+def test_a_park_whose_message_never_reached_the_outbox_is_said_again():
+    """Killed before the outbox stored anything: the pre-saved park is neither pending nor delivered, so it is dropped and the
+    check's news is said again."""
+    name = _every_check_failing()[0].name
+    down = C(name, False, "x", code="failing")
+    box = FakeOutbox()
+    st, _s, _t, _h = _cycle([down], {}, NOW, [], box)
+    disk = [st]
+
+    def deliver(text):
+        raise _Killed()
+    box.now = NOW + 300
+    with pytest.raises(_Killed):
+        health.run_cycle([down], st, NOW + 300, deliver=deliver, outbox=box.status, checkpoint=disk.append)
+    st = disk[-1]
+    assert health.QUEUED_KEY in st and not st[name]["alerted"]
+    st, sent, tried, held = _cycle([down], st, NOW + 600, ["delivered"], box)
+    assert not held and len(sent) == 1 and st[name]["alerted"] and len(box.received) == 1
