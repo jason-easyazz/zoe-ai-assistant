@@ -89,11 +89,12 @@ landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > 
 # to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND; the GitHub checks run WITHOUT the lock, which is held
 # only for the snapshot and the final file update (so the batch build never waits on GitHub). Bounded: at most once every
 # LANDING_WAITING_EVERY_S (300 s), and only when the voice loop starts a cycle (between batches, when no other lane is busy) - so a
-# long batch or chain delays it; the GitHub calls together never run past LANDING_WAITING_BUDGET_S (30 s: each call gets only the
-# time left), plus at most two 10 s lock waits. PRs the budget did not reach go FIRST next time. (Internal shell variables, not
-# ZOE_ flags - like LANDING_BATCH_MAX.)
+# long batch or chain delays it. Each GitHub call gets LANDING_WAITING_CALL_S (10 s) and starts only if that much of
+# LANDING_WAITING_BUDGET_S (60 s) is left, so the calls never run past the budget (plus at most two 10 s lock waits). PRs the budget
+# did not reach go FIRST next time; a PR whose call failed or timed out goes to the END, so one slow PR cannot stall the rest.
+# (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
 landing_promote_waiting(){
-  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n rc left promote="" gone="" checked=""
+  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n call=${LANDING_WAITING_CALL_S:-10} promote="" gone="" checked=""
   [ -s "$wf" ] || return 0
   exec 7>"$wf.scan"; flock -n 7 || return 0                       # one scan at a time
   now=$(date +%s)
@@ -105,13 +106,14 @@ landing_promote_waiting(){
   gen0=$(cat "$snap.gen"); rm -f "$snap.gen"
   while read -r pr rest; do
     [ -z "$pr" ] && continue
-    left=$(( ${LANDING_WAITING_BUDGET_S:-30} - ($(date +%s) - now) )); [ "$left" -ge 1 ] || break
-    st=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || continue
+    # a GitHub call starts only with its FULL allowance left, so the budget never cuts one short (it stops the scan instead,
+    # and that PR keeps its place at the front); a call that fails or times out on its own allowance rotates the PR to the end
+    # (so one slow PR cannot stall the rest) and the scan goes on
+    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge "$call" ] || break
+    st=$(timeout -k 1 "$call" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { checked="$checked $pr"; continue; }
     case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) checked="$checked $pr"; continue;; esac
-    left=$(( ${LANDING_WAITING_BUDGET_S:-30} - ($(date +%s) - now) )); [ "$left" -ge 1 ] || break
-    n=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null); rc=$?
-    # only once both checks ran: a PR whose thread check was cut short (timeout) keeps its place at the FRONT
-    case $rc in 0) ;; 124|137) break;; *) n=unreadable;; esac
+    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge "$call" ] || break
+    n=$(timeout -k 1 "$call" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
     checked="$checked $pr"
     [ "$n" = 0 ] && promote="$promote $pr"
   done < "$snap"
