@@ -92,6 +92,11 @@ def note_forget(user_id: Optional[str]) -> None:
         _save()
     except Exception:  # noqa: BLE001
         pass
+    try:    # ZOE_VOICE_SESSION_PER_SPEAKER: the member's panel conversation slots go too (a new session id, an empty context)
+        import voice_speaker_sessions
+        voice_speaker_sessions.drop_member(user_id)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def sidecar_session(user_id: Optional[str], session_id: str) -> str:
