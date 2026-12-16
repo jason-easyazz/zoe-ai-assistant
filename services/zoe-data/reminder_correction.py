@@ -29,22 +29,15 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-FLAG = "ZOE_REMINDER_CORRECTION"
 JUST_NOW_S = 120          # the restart fallback: "just set" = created in the last two minutes (the just-set note's own window)
 SETTLED_WINDOW_H = 12     # "what did we settle on": a reminder created or changed in the last 12 hours (the same day's talk)
 
 _HOUR_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
                "eleven": 11, "twelve": 12}
-_MINUTE_WORDS = {"fifteen": 15, "thirty": 30, "forty five": 45, "forty-five": 45, "fortyfive": 45}
+_MINUTE_WORDS = {"fifteen": 15, "thirty": 30, "forty five": 45, "fortyfive": 45}
 _CLOCK_RE = re.compile(
     r"(?P<h>\d{1,2}|" + "|".join(_HOUR_WORDS) + r")(?::(?P<m>\d{2})|\s+(?P<mw>fifteen|thirty|forty[- ]?five))?"
     r"\s*(?P<s>am|pm|o'?\s?clock)?")
-
-
-def enabled() -> bool:
-    from typed_env import flag
-
-    return bool(flag(FLAG))
 
 
 def clock(words: str, anchor: Optional[str] = None) -> Optional[str]:
@@ -90,7 +83,6 @@ def create_slots(raw: str, today: Optional[date] = None) -> Optional[dict]:
     title = m.group("title").strip(" ,.-")
     if not hhmm or not title or re.search(rf"\b(?:{ir._CORRECTION_DAY})$", title, re.I):
         return None                                   # "next Friday" / "this Friday": a day this parser does not read
-
     if today is None:
         from proactive.triggers.reminder_scan import zoe_now
 
