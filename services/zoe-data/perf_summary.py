@@ -31,11 +31,11 @@ MS_BUCKETS = (5, 10, 20, 50, 100, 200, 500)     # upper edges, ms; the last buck
 LEN_BUCKETS = (1, 2, 4, 8, 16, 32)              # upper edges, texts per batch; the last bucket is "gt32"
 
 
-# The summary line is written by the log handlers (file I/O, rotation). Called from the event loop (the SQL path runs there) that
-# would block every request for the write, so with a loop running in this thread the line is only QUEUED (``put_nowait`` on a
-# SimpleQueue: no lock a caller can wait on, no thread started) and one background thread writes it; with no loop (a worker
-# thread, a script, a test) it is written right here, as before. The thread is started by ``start_worker()`` from a non-loop
-# context: app startup (``main.lifespan``) or the first off-loop emit/flush. A line queued before it exists simply waits.
+# The summary line is written by the log handlers (file I/O, rotation), and NO caller ever waits on them: not the event loop (the SQL
+# path runs there), and not an off-loop caller either (a memory-search or palace-embed thread, a forget's awaited matching thread).
+# Every line is QUEUED (``put_nowait`` on a SimpleQueue: no lock a caller can wait on) as a format string plus codes and counts, and
+# one background thread writes it. The thread is started by ``start_worker()`` from a non-loop context: app startup
+# (``main.lifespan``) or the first off-loop emit/observe/flush. A line queued on the loop before it exists simply waits.
 # Importing this module starts nothing. The queue is drained at interpreter exit. With no worker yet, the backlog is capped
 # (``_MAX_BACKLOG``, checked with ``qsize()``: no lock) so a loop that never sees the worker start cannot grow memory per call.
 _q: "queue.SimpleQueue" = queue.SimpleQueue()
@@ -62,8 +62,8 @@ def _on_loop() -> bool:
         return False
 
 
-def _put_from_loop(item) -> None:
-    """The ONLY thing the event loop does with the queue: a lock-free ``put_nowait`` (dropped past the cap while no worker exists)."""
+def _put(item) -> None:
+    """The ONLY thing a caller does with the queue: a lock-free ``put_nowait`` (dropped past the cap while no worker exists)."""
     if _worker is None and _q.qsize() >= _MAX_BACKLOG:
         return
     _q.put_nowait((item, _tc_var.get() if _tc_var is not None else None))
@@ -157,13 +157,17 @@ def start_worker_if_needed() -> bool:
 
 
 def emit(log: logging.Logger, msg: str, *args) -> None:
-    """Write one log line: queued for the background thread when a loop is running in this thread (never blocks), inline otherwise.
-    An off-loop emit also starts the worker when lines are already waiting for it (a flag turned on after start-up)."""
-    if not _on_loop():
-        _start_if_waiting()   # off the loop: safe to take the lock and start the thread; the waiting lines are written by it
+    """Queue one log line for the background thread; the caller never runs a handler. ``args`` are codes and counts only (never a
+    person's words). Off the loop it also starts the worker if none is running. The worker itself (a close-out it runs) writes inline."""
+    if threading.current_thread() is _worker:
         log.info(msg, *args)
         return
-    _put_from_loop(("log", log, msg, args))
+    if _worker is None and not _on_loop():
+        try:
+            start_worker()   # off the loop: safe to take the lock and start the thread
+        except Exception:  # noqa: BLE001 - the line waits in the queue (capped) for a later start
+            pass
+    _put(("log", log, msg, args))
 
 
 def flush() -> None:
@@ -208,7 +212,7 @@ class Summary:
         takes no lock: the observation is queued and applied by the worker thread."""
         try:
             if _on_loop():
-                _put_from_loop(("obs", self, values, inc))
+                _put(("obs", self, values, inc))
             else:
                 _start_if_waiting()
                 self._observe(values, inc)
@@ -237,7 +241,7 @@ class Summary:
                 if self._tick_queued:
                     return False
                 self._tick_queued = True
-                _put_from_loop(("tick", self, now))
+                _put(("tick", self, now))
                 self._run_after()
                 return True
             return self._close(now)

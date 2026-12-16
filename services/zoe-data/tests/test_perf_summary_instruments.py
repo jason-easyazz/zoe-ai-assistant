@@ -44,6 +44,7 @@ class Clock:
 
 
 def _lines(caplog, name):
+    ps.flush()                                              # every line is written by the perf-summary thread
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith(f"{name}_SUMMARY")]
 
 
@@ -118,11 +119,15 @@ def test_the_line_is_written_off_the_event_loop_and_still_emitted():
     assert entered.is_set() and len(seen) == 1 and seen[0][0].startswith("OFFLOOP_SUMMARY ")
     assert seen[0][1] != loop_thread       # emitted from the background thread
 
-    release.set()                          # control: no loop running = written inline, in this thread, before tick returns
-    seen.clear()
+    seen.clear()                           # off the loop too (a memory-search / palace-embed thread): queued, never inline
+    release.clear()
+    entered.clear()
     clk.t += 11
-    assert s.tick() is True
-    assert len(seen) == 1 and seen[0][1] == threading.get_ident()
+    assert s.tick() is True                # returned although the handler would block
+    assert not seen
+    release.set()
+    ps.flush()
+    assert len(seen) == 1 and seen[0][1] != threading.get_ident()
 
 
 def test_a_raising_after_hook_still_writes_the_line(caplog):
@@ -649,4 +654,40 @@ def test_the_idle_worker_holds_no_item():
         gc.collect()
         _time.sleep(0.02)
     assert ref() is None
+    _fresh_worker_state()
+
+
+def test_no_caller_ever_runs_a_handler_on_or_off_the_loop():
+    """Review of #2521: the off-loop close-out (memory-search / palace-embed threads) and a plain off-loop emit must not write
+    through the handlers in the caller's thread either: every write happens in the perf-summary thread. The handler raises
+    anywhere else (and records it, since the instrument swallows the raise)."""
+    _fresh_worker_state()
+    wrong, seen = [], []
+
+    class WorkerOnly(logging.Handler):
+        def emit(self, record):
+            if threading.current_thread().name != "perf-summary-log":
+                wrong.append(threading.current_thread().name)
+                raise RuntimeError("a caller ran a log handler")
+            seen.append(record.getMessage())
+
+    lg = logging.getLogger("perf_summary_workeronly_test")
+    lg.handlers[:] = [WorkerOnly()]
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    clk = Clock()
+    s = ps.Summary("WONLY", ("n",), every_s=10, clock=clk, log=lg, after=lambda: ps.emit(lg, "AFTER %d", 1))
+
+    def search_thread():
+        s.add(n=2)
+        clk.t += 11
+        assert s.tick() is True
+        ps.emit(lg, "PLAIN %d", 3)
+
+    t = threading.Thread(target=search_thread, name="memory-search-like")
+    t.start()
+    t.join()
+    ps.flush()
+    assert wrong == []
+    assert sorted(seen) == ["AFTER 1", "PLAIN 3", "WONLY_SUMMARY s=11 n=2"]
     _fresh_worker_state()

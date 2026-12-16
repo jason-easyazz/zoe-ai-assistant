@@ -349,8 +349,8 @@ def test_the_line_is_written_off_the_event_loop_through_perf_summary():
 
 def test_the_matching_runs_off_the_event_loop_awaited_by_the_forget(monkeypatch, caplog):
     """Review of #2521: the matching (joining the forgotten text, the subject regex searches, the forget's own pattern) is work
-    proportional to what was forgotten, so a forget on the loop runs it in a thread, never the loop's, and AWAITS it: the line
-    is written by the time the forget's await returns, with nothing left queued."""
+    proportional to what was forgotten, so a forget on the loop runs it in a thread, never the loop's, and AWAITS it (the counts
+    are final when the await returns; only they are queued for the line)."""
     import threading
 
     caplog.set_level(logging.INFO, logger="value_correction")
@@ -369,11 +369,11 @@ def test_the_matching_runs_off_the_event_loop_awaited_by_the_forget(monkeypatch,
 
     async def on_loop():
         await vc.alog_held_after_forget("topic", A, pattern=watched_pattern, texts=["wren is 4 not 3"])
-        written = [r.getMessage() for r in caplog.records if r.getMessage().startswith("FORGET_CORRECTION_HELD")]
-        return threading.get_ident(), written
+        vc.reset_state()                                          # after the await: the counts were already taken
+        return threading.get_ident()
 
-    loop_thread, written = asyncio.run(on_loop())
-    assert written == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]      # done before the forget's await returned
+    loop_thread = asyncio.run(on_loop())
+    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]
     assert threads and loop_thread not in threads                             # the matching ran, and not on the loop thread
 
 
@@ -409,3 +409,36 @@ def test_nothing_holds_the_forgotten_words_after_the_forget_returns():
         ref = asyncio.run(forget(awaited))
         gc.collect()
         assert ref() is None, awaited
+    perf_summary.flush()                                          # write this test's queued counts-only lines before the next test
+
+
+def test_the_awaited_thread_only_matches_and_the_log_write_is_queued(monkeypatch):
+    """Review of #2521: the thread the forget awaits does ONLY the matching; the log write goes to the perf-summary thread, so a
+    slow or failing handler (or a busy pool) never stalls a forget. The handler raises on any other thread (recorded, since
+    the instrument swallows it)."""
+    import threading
+
+    import perf_summary
+    wrong, seen = [], []
+
+    class WorkerOnly(logging.Handler):
+        def emit(self, record):
+            if threading.current_thread().name != "perf-summary-log":
+                wrong.append(threading.current_thread().name)
+                raise RuntimeError("the forget ran a log handler")
+            seen.append(record.getMessage())
+
+    perf_summary.flush()                                          # nothing earlier left in the queue
+    h = WorkerOnly()
+    lg = logging.getLogger("value_correction")
+    lg.addHandler(h)
+    old_level = lg.level
+    lg.setLevel(logging.INFO)
+    try:
+        run(vc.alog_held_after_forget("last", A, texts=["wren is 4 not 3"]))
+        perf_summary.flush()
+    finally:
+        lg.removeHandler(h)
+        lg.setLevel(old_level)
+    assert wrong == []
+    assert seen == ["FORGET_CORRECTION_HELD path=last held=1 live=3"]
