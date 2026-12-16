@@ -147,6 +147,7 @@ async def compose_card(user_message: str, answer_text: str, *, user_id: str = ""
             "json_schema": {"name": "zoe_card", "schema": llm_schema(allow_none=may_decline)},
         },
     }
+    panel_path = bool(may_decline or base_url)  # the panel composer (panel_compose); desktop chat passes neither
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT_S) as client:
             url = (f"{normalize_gemma_base(base_url)}/v1/chat/completions" if base_url
@@ -161,11 +162,16 @@ async def compose_card(user_message: str, answer_text: str, *, user_id: str = ""
         tree = validate_component_tree(parsed)
     except (httpx.HTTPError, KeyError, IndexError, ValueError, CardContractError) as exc:
         # ValueError covers json.JSONDecodeError; composition is best-effort by design.
-        # Class only: a validator or JSON error can quote the model's output, which carries the household's words.
-        logger.info("compose_card skipped (non-fatal): %s", type(exc).__name__)
+        if panel_path:  # class only: a validator or JSON error can quote the model's output (a member's words)
+            logger.info("compose_card skipped (non-fatal): %s", type(exc).__name__)
+        else:
+            logger.info("compose_card skipped (non-fatal): %s: %s", type(exc).__name__, str(exc)[:160])
         return None
     except Exception as exc:  # noqa: BLE001 — absolutely never break the turn
-        logger.warning("compose_card unexpected failure (non-fatal): %s", type(exc).__name__)
+        if panel_path:
+            logger.warning("compose_card unexpected failure (non-fatal): %s", type(exc).__name__)
+        else:
+            logger.warning("compose_card unexpected failure (non-fatal): %s", exc)
         return None
     if layout_family:  # only set when user_id present and layout memory enabled
         try:

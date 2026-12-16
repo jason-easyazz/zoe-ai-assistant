@@ -468,17 +468,18 @@ async def test_flag_off_sends_exactly_todays_frames(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_flag_on_adds_one_late_card_and_changes_nothing_else(monkeypatch):
+async def test_flag_on_adds_one_late_card_and_names_the_turn_on_answer_frames(monkeypatch):
     monkeypatch.setenv(pc.ENV, "local")
     bc, sent, done = await _streamed_turn(monkeypatch)
     assert bc.names() == _MAIN_FRAMES, "the turn's own frames are untouched; the card is a separate, later frame"
-    # their channels and payloads are untouched too, except that each voice:responding now NAMES its turn (so the page can drop
-    # a late card from an older one); that one added key is checked and removed, and everything else is byte for byte.
+    # Byte for byte against main with ONE stated addition (docs/knowledge/panel-composed-cards.md section 4): each answer
+    # sentence's voice:responding names its turn, the same key the card carries, so the page can drop a late card from an
+    # older turn. The spoken filler (processing_ack) is not an answer sentence and is unchanged. Nothing is stripped.
     (_panel, _event, _data), = sent.frames
-    turned = [(c, e, p) for c, e, p in bc.events if e == "voice:responding" and "turn" in p]
-    assert len(turned) == 4 and {p["turn"] for _c, _e, p in turned} == {_data["turn"]}, "every answer sentence names the card's turn"
-    stripped = [(c, e, {k: v for k, v in p.items() if k != "turn"}) for c, e, p in bc.events]
-    assert stripped == _MAIN_FULL_FRAMES
+    key = _data["turn"]
+    expected = [(c, e, ({**p, "turn": key} if e == "voice:responding" and not p.get("processing_ack") else p))
+                for c, e, p in _MAIN_FULL_FRAMES]
+    assert bc.events == expected
     assert done["reply"] == " ".join(_STEP_SENTENCES), "what is spoken does not change"
     (panel, event, data), = sent.frames
     assert (panel, event, data["engine"]) == (PANEL, "panel_card", "local")

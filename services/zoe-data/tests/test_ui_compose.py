@@ -154,47 +154,80 @@ async def test_maybe_compose_event_respects_stream_budget(monkeypatch):
     assert ev is None and (time.monotonic() - t0) < 0.6  # bounded, not 1.0s
 
 
-@pytest.mark.asyncio
-async def test_a_validation_error_never_puts_the_models_words_in_the_log(monkeypatch, caplog):
-    """The validator quotes what it rejected, and that is the household's words coming back from the model: the log
-    gets the error class only. Negative control run: logging ``str(exc)`` again -> the marker assertion goes red."""
-    import logging
+class _QuotingClient:
+    """An httpx.AsyncClient stand-in whose model answers with a tree the (patched) validator rejects."""
 
-    marker = "ZZ_WOMBLE_SECRET_WORDS"
     content = json.dumps({"component": "Stack", "children": []})
 
+    def __init__(self, *_a, **_k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_a):
+        return False
+
+    async def post(self, *_a, **_k):
+        class _R:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"choices": [{"message": {"content": _QuotingClient.content}}]}
+
+        return _R()
+
+
+_MARKER = "ZZ_WOMBLE_SECRET_WORDS"
+
+
+def _quoting_compose(monkeypatch):
     def quoting_validator(_tree):
         # A validator (or a parser) that quotes what it rejected, as third-party ones do.
-        raise ui_compose.CardContractError(f"rejected {marker}")
+        raise ui_compose.CardContractError(f"rejected {_MARKER}")
 
     monkeypatch.setattr(ui_compose, "validate_component_tree", quoting_validator)
-    with pytest.raises(ui_compose.CardContractError) as raised:
-        quoting_validator({})
-    assert marker in str(raised.value), "precondition: the error message does carry the words"
+    monkeypatch.setattr(ui_compose.httpx, "AsyncClient", _QuotingClient)
 
-    class _R:
-        def raise_for_status(self):
-            return None
 
-        def json(self):
-            return {"choices": [{"message": {"content": content}}]}
+@pytest.mark.asyncio
+async def test_a_validation_error_never_puts_the_models_words_in_the_log(monkeypatch, caplog):
+    """Panel path (``panel_compose``: ``may_decline`` / ``base_url``): the validator quotes what it rejected, and that is
+    the household's words coming back from the model, so the log gets the error class only. Negative control run:
+    logging ``str(exc)`` on the panel path again -> the marker assertion goes red."""
+    import logging
 
-    class _C:
-        def __init__(self, *_a, **_k):
-            pass
+    _quoting_compose(monkeypatch)
+    for kw in ({"may_decline": True}, {"base_url": "http://127.0.0.1:9"}):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=ui_compose.logger.name):
+            assert await compose_card("q", "a", **kw) is None
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert _MARKER not in text, kw
+        assert "CardContractError" in text, "control: the class name is what is logged"
 
-        async def __aenter__(self):
-            return self
 
-        async def __aexit__(self, *_a):
-            return False
+@pytest.mark.asyncio
+async def test_the_desktop_failure_log_is_unchanged_from_main(monkeypatch, caplog):
+    """Desktop chat (``ZOE_COMPOSE_UI``; neither ``may_decline`` nor ``base_url``) is a live path this PR must not change:
+    its skip line keeps main's exact form, class AND message. Negative control run: the class-only form on every path
+    -> this goes red."""
+    import logging
 
-        async def post(self, *_a, **_k):
-            return _R()
-
-    monkeypatch.setattr(ui_compose.httpx, "AsyncClient", _C)
+    _quoting_compose(monkeypatch)
     with caplog.at_level(logging.DEBUG, logger=ui_compose.logger.name):
         assert await compose_card("q", "a") is None
-    text = "\n".join(r.getMessage() for r in caplog.records)
-    assert marker not in text
-    assert "CardContractError" in text, "control: the class name is what is logged"
+    msgs = [r.getMessage() for r in caplog.records]
+    assert f"compose_card skipped (non-fatal): CardContractError: rejected {_MARKER}" in msgs, msgs
+
+    caplog.clear()
+
+    def odd(_tree):
+        raise RuntimeError(f"odd {_MARKER}")
+
+    monkeypatch.setattr(ui_compose, "validate_component_tree", odd)
+    with caplog.at_level(logging.DEBUG, logger=ui_compose.logger.name):
+        assert await compose_card("q", "a") is None
+    msgs = [(r.levelname, r.getMessage()) for r in caplog.records]
+    assert ("WARNING", f"compose_card unexpected failure (non-fatal): odd {_MARKER}") in msgs, msgs
