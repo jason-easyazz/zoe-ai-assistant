@@ -28,9 +28,12 @@ LEN_BUCKETS = (1, 2, 4, 8, 16, 32)              # upper edges, texts per batch; 
 
 
 # The summary line is written by the log handlers (file I/O, rotation). Called from the event loop (the SQL path runs there) that
-# would block every request for the write, so with a loop running in this thread the write goes to one background thread; with no
-# loop (a worker thread, a script, a test) it is written right here, as before. The queue is drained at interpreter exit.
-_q: "queue.Queue" = queue.Queue()
+# would block every request for the write, so with a loop running in this thread the line is only QUEUED (``put_nowait`` on a
+# SimpleQueue: no lock a caller can wait on, no thread started) and one background thread writes it; with no loop (a worker
+# thread, a script, a test) it is written right here, as before. The thread is started by ``start_worker()`` from a non-loop
+# context: app startup (``main.lifespan``) or the first off-loop emit/flush. A line queued before it exists simply waits.
+# Importing this module starts nothing. The queue is drained at interpreter exit.
+_q: "queue.SimpleQueue" = queue.SimpleQueue()
 _worker: Optional[threading.Thread] = None
 _worker_lock = threading.Lock()
 
@@ -41,12 +44,13 @@ def _drain() -> None:
         try:
             if item is None:
                 return
+            if isinstance(item, threading.Event):   # a flush() marker: everything queued before it has been written
+                item.set()
+                continue
             log, msg, args = item
             log.info(msg, *args)
         except Exception:  # noqa: BLE001 - an instrument never breaks anything
             pass
-        finally:
-            _q.task_done()
 
 
 def _stop_worker() -> None:
@@ -56,25 +60,32 @@ def _stop_worker() -> None:
         w.join(timeout=2.0)
 
 
-def emit(log: logging.Logger, msg: str, *args) -> None:
-    """Write one log line: off the event loop when one is running in this thread, inline otherwise."""
+def start_worker() -> None:
+    """Start the log-writing thread if it is not running. Call it from a non-loop context only (it takes a lock and starts a thread)."""
     global _worker
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        log.info(msg, *args)
-        return
     with _worker_lock:
         if _worker is None or not _worker.is_alive():
             _worker = threading.Thread(target=_drain, name="perf-summary-log", daemon=True)
             _worker.start()
             atexit.register(_stop_worker)
-    _q.put((log, msg, args))
+
+
+def emit(log: logging.Logger, msg: str, *args) -> None:
+    """Write one log line: queued for the background thread when a loop is running in this thread (never blocks), inline otherwise."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        log.info(msg, *args)
+        return
+    _q.put_nowait((log, msg, args))
 
 
 def flush() -> None:
-    """Wait until every queued line has been written (tests, shutdown)."""
-    _q.join()
+    """Wait until every queued line has been written (tests, shutdown). Starts the worker if needed; not for the event loop."""
+    start_worker()
+    done = threading.Event()
+    _q.put(done)
+    done.wait(10.0)
 
 
 def bucket_names(prefix: str, edges: tuple) -> list:

@@ -340,3 +340,74 @@ def test_search_embed_summary_agrees_with_the_embedder_and_changes_no_result(mon
     f = dict(kv.split("=") for kv in line.split()[1:])
     assert f["searches"] == "1" and int(f["embeds"]) == truth == (2 if old_path else 1)   # the instrument equals the ground truth
     assert f["reused"] == ("0" if old_path else "1")
+
+
+def test_emit_on_the_loop_never_takes_a_lock_or_starts_a_thread():
+    """The FIRST emit() on a running loop must not wait: the worker lock is held by another thread and Thread.start is slow, yet
+    emit returns at once and a ticker on the loop keeps ticking. The line waits in the queue until the worker starts."""
+    import asyncio
+    import threading
+    import time as _time
+
+    ps.flush()
+    ps._stop_worker()                           # drained and stopped
+    ps._worker = None                           # the state before any worker exists
+    started = []
+    real_start = threading.Thread.start
+
+    def slow_start(self):
+        _time.sleep(1.0)
+        started.append(self.name)
+        return real_start(self)
+
+    lg = logging.getLogger("perf_summary_nolock_test")
+    lg.handlers[:] = []
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    seen = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    lg.addHandler(H())
+    holder_has_lock, release_lock = threading.Event(), threading.Event()
+
+    def hold():
+        with ps._worker_lock:
+            holder_has_lock.set()
+            release_lock.wait(1.5)   # old code blocks here until this lapses
+
+    t = threading.Thread(target=hold)
+    t.start()
+    holder_has_lock.wait(5)
+    threading.Thread.start = slow_start
+    try:
+        async def on_loop():
+            ticks = []
+
+            async def ticker():
+                while True:
+                    ticks.append(1)
+                    await asyncio.sleep(0.01)
+
+            tk = asyncio.create_task(ticker())
+            await asyncio.sleep(0.05)
+            t0 = _time.monotonic()
+            ps.emit(lg, "NOLOCK %d", 1)
+            took = _time.monotonic() - t0
+            n0 = len(ticks)
+            await asyncio.sleep(0.1)
+            tk.cancel()
+            return took, len(ticks) - n0
+
+        took, ticked = asyncio.run(on_loop())
+    finally:
+        threading.Thread.start = real_start
+        release_lock.set()
+        t.join()
+    assert took < 0.2                           # old code: blocked on the held lock, then on the slow Thread.start
+    assert ticked >= 3 and not started          # the loop kept ticking and no thread was started on it
+    assert not seen                             # the line waits in the queue (no worker yet)
+    ps.flush()                                  # off the loop: starts the worker, which writes it
+    assert seen == ["NOLOCK 1"]
