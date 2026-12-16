@@ -254,6 +254,8 @@ def _append_shadow_line(path: str, line: str, epoch: Optional[int] = None) -> bo
             if epoch is not None and local_text_logs.erase_epoch() != epoch:
                 shadow_logger.debug("shadow append dropped: an erase ran while it was computing")
                 return False
+            if local_text_logs.owner_tag_on():      # ZOE_TEXT_LOG_OWNER_TAG: the line carries whose words it holds (the turn's context)
+                line = local_text_logs.with_owner(line)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with _shadow_file_lock(path) as got:
             if not got:

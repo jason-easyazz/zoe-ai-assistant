@@ -4085,6 +4085,9 @@ async def voice_command(
 
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
+        import local_text_logs as _ltl_owner
+
+        _ltl_owner.note_owner(identified_user_id)      # ZOE_TEXT_LOG_OWNER_TAG (default off: one flag read): this turn's log lines are theirs
     elif (_clip_guest := _named_guests.current()) is not None:
         _voice_clips.record("guest", _clip_guest.person_id)
     elif _speaker_verified is False:

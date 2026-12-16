@@ -20,9 +20,11 @@ What reaches them:
   * ENTITY      ``erase_entity(rx)`` - a record whose text names a forgotten entity is DROPPED whole (the hash of a sentence that
                 named them goes too). Wired as the cascade step ``text_logs`` (``memory_forget_cascade``), so a failure is
                 recorded and retried from the ledger alone.
-  * MEMBER      ``erase_all_text()`` - the logs carry no user id (by design: a hash cannot be attributed), so a member erase
-                (``MemoryService.delete_user``) clears the TEXT layer of every record household-wide. Hash-only rows stay: they
-                hold no words.
+  * MEMBER      ``erase_all_text(user_id)`` (``MemoryService.delete_user``). With ``ZOE_TEXT_LOG_OWNER_TAG`` off (default) the
+                lines carry no user id, so the erase clears the TEXT layer of every record household-wide (hash-only rows hold no
+                words and stay). With it ``on`` (owner direction 2026-12-16, "tag everything") every NEW line carries an ``owner``
+                field (``owner_of``: the member id, ``@guest`` or ``@unknown``) and the erase DROPS that member's lines whole and
+                clears untagged (older) lines as before; other members', guest and unknown lines stay.
 
 A pass over the router log holds ``locked(log)``: the in-process append lock and an exclusive ``flock`` on ``<log>.lock``, the same
 two locks ``semantic_router._append_shadow_line`` takes (same order) around rotate + append. The writer never WAITS for them (it
@@ -239,13 +241,16 @@ def locked(log: TextLog):
             fh.close()
 
 
-def append_line(log: TextLog, line: Optional[str], epoch: Optional[int] = None, *, max_bytes: int = 0) -> bool:
+def append_line(log: TextLog, line: Optional[str], epoch: Optional[int] = None, *, max_bytes: int = 0, owner: Any = None) -> bool:
     """Append one JSON line to ``log`` under the SAME locks a rewrite pass holds (in-process lock + ``flock`` on ``<log>.lock``), so
     an append can never land in an inode a sweep/erase is about to replace. Never WAITS (it runs on a live voice turn): if a pass
     holds the lock the observation is skipped and False returned. I/O errors raise to the caller (which swallows them).
     ``max_bytes``: rotate to ``.1`` under the same locks before appending; None as the line rotates only.
     ``epoch``: the ``erase_epoch()`` captured BEFORE the observation was computed; inside the lock the line is refused if an erase is
-    in progress or the epoch moved (same rule as ``semantic_router._append_shadow_line``): it may carry words an erase just removed."""
+    in progress or the epoch moved (same rule as ``semantic_router._append_shadow_line``): it may carry words an erase just removed.
+    ``owner``: the speaker the write site knows (``owner_of``); with ``ZOE_TEXT_LOG_OWNER_TAG`` on the line gains its ``owner`` field."""
+    if line is not None and owner_tag_on():
+        line = with_owner(line, owner)
     tlock = _append_lock(log)
     if not tlock.acquire(blocking=False):
         return False
@@ -384,13 +389,19 @@ def _record(line: str) -> Optional[dict[str, Any]]:
 
 
 def _strip_or_drop(log: TextLog, line: str, *, older_than: Optional[float] = None, match: Any = None,
-                   everything: bool = False) -> Optional[str]:
+                   everything: bool = False, owner: Optional[str] = None) -> Optional[str]:
     """One line through the log's expiry rule when the line is selected (by age, by name match, or unconditionally).
     A malformed (non-JSON, or JSON that is not an object) row is always DROPPED: forget must fail closed, and such a row could be a
-    torn append or a hand-edit that still carries a word nothing here could match."""
+    torn append or a hand-edit that still carries a word nothing here could match.
+    ``owner`` (a member erase with owner tags on): a line tagged ``owner`` is DROPPED whole, a line tagged anyone else is kept; a
+    line with no usable tag (written before tagging) takes the ``everything`` rule."""
     rec = _record(line)
     if rec is None:
         return None                                   # FAIL CLOSED: a row that cannot be parsed cannot be judged, and may hold words
+    if owner is not None:
+        tag = rec.get(OWNER_FIELD)
+        if isinstance(tag, str) and tag:
+            return None if tag == owner else line
     text = rec.get(log.text_field)
     if not isinstance(text, str) or not text:
         # a text-less record (router hash-only row) is not selected by name; an age/all rule may still DROP a text-less miss row
@@ -791,17 +802,102 @@ def erase_entity(rx: Any) -> int:
         _bump_epoch(-1)
 
 
-def erase_all_text() -> int:
-    """Member erase: the logs cannot be attributed to one member, so clear the text layer of every record. RAISES on failure."""
+def erase_all_text(user_id: Optional[str] = None) -> int:
+    """Member erase. ``ZOE_TEXT_LOG_OWNER_TAG`` off (or no member id): the logs cannot be attributed to one member, so clear the text
+    layer of every record. On: drop ``user_id``'s tagged lines whole and clear untagged lines as before; other members', guest and
+    unknown lines stay (``_strip_or_drop``). The recall trace and the capture corpus stay household-wide. RAISES on failure."""
     import recall_gate_trace
 
+    owner = _member_tag(user_id)
     _bump_epoch(+1)
     try:
         # ... and the owner's opt-in recall-gate trace (owner words + row text) the same household-wide way, inside the same interval
         extra = erase_capture(everything=True) if extra_reach_on() else 0
-        return sum(_apply(log, everything=True) for log in active_logs()) + recall_gate_trace.erase_all() + extra
+        return (sum(_apply(log, everything=True, owner=owner) if owner is not None else _apply(log, everything=True)
+                    for log in active_logs()) + recall_gate_trace.erase_all() + extra)
     finally:
         _bump_epoch(-1)
+
+
+# ── owner tags (``ZOE_TEXT_LOG_OWNER_TAG``, off | on, default off) ─────────────────────────────────────────────────────────────
+OWNER_FIELD = "owner"
+GUEST_TAG = "@guest"             # a named guest, or a guest principal (``guest`` / ``voice-guest`` / ``guest-<id>``)
+UNKNOWN_TAG = "@unknown"         # nobody identified: no principal, a device / shared household principal, an internal caller
+_GUEST_IDS = frozenset({"guest", "voice-guest"})
+_NOBODY_IDS = frozenset({"", "unknown", "anonymous", "voice-daemon", "family-admin", "__household__", "household", "panel", "system"})
+#: the member this turn's words belong to, once a turn's entry point has identified the speaker (``note_owner``); read by the
+#: writers through ``owner_of``. A ContextVar: a task or ``to_thread`` the turn spawns copies it, another panel's turn never sees it.
+_TURN_OWNER: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("local_text_logs_turn_owner", default=None)
+
+
+def owner_tag_on() -> bool:
+    """``ZOE_TEXT_LOG_OWNER_TAG`` (off | on, default off): new lines carry ``owner`` and a member erase removes only that member's."""
+    return str(_flag("ZOE_TEXT_LOG_OWNER_TAG")).lower() == "on"
+
+
+def _classify(user_id: Any) -> str:
+    """A principal as an owner tag: a member id, ``GUEST_TAG`` or ``UNKNOWN_TAG`` (never blank; a fixed tag is never a member id)."""
+    u = str(user_id or "").strip()
+    low = u.lower()
+    if low in _GUEST_IDS or low.startswith("guest-"):
+        return GUEST_TAG
+    if low in _NOBODY_IDS or u.startswith("@") or low.startswith("internal-"):
+        return UNKNOWN_TAG
+    return u
+
+
+def note_owner(user_id: Optional[str]) -> None:
+    """A turn's entry point has identified who is speaking (a voice turn knows it only after STT and the speaker check): the rest of
+    the turn's lines carry them. Flag off: one flag read, nothing set. Never raises."""
+    try:
+        if user_id and owner_tag_on():
+            _TURN_OWNER.set(str(user_id))
+    except Exception:  # noqa: BLE001 - tagging must never break a turn
+        pass
+
+
+def owner_of(user_id: Any = None) -> str:
+    """The owner tag of a line written now. A NAMED GUEST bound to this turn wins (``named_guests.current``: the voice matched a
+    guest, whatever session the panel holds). Then ``user_id`` when the write site has one that names somebody; else the turn's
+    noted speaker (``note_owner``); else whoever the request or turn acts for (``kernel_door.acting``); else ``UNKNOWN_TAG``.
+    Modules are only looked up if already loaded (this module stays stdlib-only for the hourly job)."""
+    ng = sys.modules.get("named_guests")
+    try:
+        if ng is not None and ng.current() is not None:
+            return GUEST_TAG
+    except Exception:  # noqa: BLE001
+        pass
+    tag = _classify(user_id)
+    if tag != UNKNOWN_TAG:
+        return tag
+    held = _TURN_OWNER.get()
+    if held:
+        return _classify(held)
+    kd = sys.modules.get("kernel_door")
+    try:
+        act = kd.acting() if kd is not None else None
+    except Exception:  # noqa: BLE001
+        act = None
+    return _classify(act[0]) if act else UNKNOWN_TAG
+
+
+def with_owner(line: str, user_id: Any = None) -> str:
+    """``line`` (one JSON object) with an ``owner`` field ADDED at the end; every existing byte before the closing brace is kept, so
+    every reader parses it as before. A line that is not a JSON object, or already has the field, is returned unchanged."""
+    body = line.rstrip("\n").rstrip()
+    rec = _record(body)
+    if rec is None or OWNER_FIELD in rec or not body.endswith("}"):
+        return line
+    field = json.dumps(OWNER_FIELD) + ": " + json.dumps(owner_of(user_id))
+    return body[:-1] + (", " if rec else "") + field + "}"
+
+
+def _member_tag(user_id: Optional[str]) -> Optional[str]:
+    """The tag a member erase for ``user_id`` removes, or None (flag off, or the id names no member: then the erase is main's)."""
+    if user_id is None or not owner_tag_on():
+        return None
+    tag = _classify(user_id)
+    return None if tag in (GUEST_TAG, UNKNOWN_TAG) else tag
 
 
 def count_malformed(log: TextLog) -> int:
