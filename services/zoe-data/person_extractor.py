@@ -254,6 +254,27 @@ def pattern_label(fact_type: str) -> str:
     return re.sub(r"[^a-z_]", "", (fact_type or "").lower())[:20] or "fact"
 
 
+#: Fact kinds the code itself defines; anything else a model supplies is logged as "other" (a model-supplied kind can carry
+#: a household member's words, so the raw string never reaches a log line).
+_LOGGABLE_KINDS = frozenset({"preference", "meeting", "gift_idea", "gift_given", "bucket", "bucket_list", "birthday", "work", "age", "name"})
+
+
+def log_kind(value) -> str:
+    """The bounded, allowlisted label a log line may carry for a model-supplied fact or relationship kind: the value when the
+    code defines it, else the fixed token ``other``. Never the raw string. Pure."""
+    v = str(value or "").strip().lower()
+    if v in _LOGGABLE_KINDS or v in {t for t, _g in _ROLE_TO_TYPE.values()}:
+        return v
+    try:
+        from routers.people import RELATIONSHIP_TYPES
+
+        if any(k == v for entries in RELATIONSHIP_TYPES.values() for k, _a, _b in entries):
+            return v
+    except Exception:
+        pass
+    return "other"
+
+
 # ── Month name → int ──────────────────────────────────────────────────────────
 _MONTHS = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -819,7 +840,7 @@ async def _reconcile_same_kind_entity_row(
     for r in matches:
         if _normalized_fact_value(r.text, person_name) == cand_value:
             logger.info(
-                "person_extractor: entity dedup-skip kept=%s kind=%s", r.id, pattern_type
+                "person_extractor: entity dedup-skip kept=%s kind=%s", r.id, log_kind(pattern_type)
             )
             return r.id
     # A row whose value the candidate does not carry is never replaced (QA round 10: "Tobin: next month", filed as a birthday,
@@ -828,7 +849,7 @@ async def _reconcile_same_kind_entity_row(
 
     kept = [r for r in matches if not drops_value(r.text, text)]
     if len(kept) != len(matches):
-        logger.info("PERSON_SUPERSEDE_REFUSED reason=drops_value kind=%s rows=%d", pattern_type, len(matches) - len(kept))
+        logger.info("PERSON_SUPERSEDE_REFUSED reason=drops_value kind=%s rows=%d", log_kind(pattern_type), len(matches) - len(kept))
     if not kept:
         return None
     matches = kept
@@ -837,7 +858,7 @@ async def _reconcile_same_kind_entity_row(
         # unless the words show it is the same one - only those rows may be replaced
         same = [r for r in matches if _same_unknown_person(r, person_name, source_excerpt)]
         if len(same) != len(matches):
-            logger.info("PERSON_SUPERSEDE_REFUSED reason=unknown_same_name kind=%s rows=%d", pattern_type, len(matches) - len(same))
+            logger.info("PERSON_SUPERSEDE_REFUSED reason=unknown_same_name kind=%s rows=%d", log_kind(pattern_type), len(matches) - len(same))
         if not same:
             return None
         matches = same
@@ -871,7 +892,7 @@ async def _reconcile_same_kind_entity_row(
         return None  # supersede failed — fall through to the normal path
     logger.info(
         "person_extractor: entity-superseded %s (kind=%s) with %s",
-        target.id, pattern_type, new_ref.id,
+        target.id, log_kind(pattern_type), new_ref.id,
     )
     try:
         if entity_id and not entity_id.startswith("slug:"):
@@ -1117,7 +1138,7 @@ async def _write_activity(
         logger.warning(
             "person_extractor: _write_activity failed for person=%s user=%s "
             "type=%s — activity NOT stored: %s",
-            person_id, user_id, activity_type, exc)
+            person_id, user_id, log_kind(activity_type), type(exc).__name__)
 
 
 async def _write_date(
@@ -1142,7 +1163,7 @@ async def _write_date(
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_date failed for person=%s user=%s "
-            "label=%r — date NOT stored: %s", person_id, user_id, label, exc)
+            "— date NOT stored: %s", person_id, user_id, type(exc).__name__)
 
 
 async def _write_gift(
@@ -1166,7 +1187,7 @@ async def _write_gift(
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_gift failed for person=%s user=%s "
-            "— gift idea NOT stored: %s", person_id, user_id, exc)
+            "— gift idea NOT stored: %s", person_id, user_id, type(exc).__name__)
 
 
 async def _write_bucket(
@@ -1190,7 +1211,7 @@ async def _write_bucket(
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_bucket failed for person=%s user=%s "
-            "— bucket-list item NOT stored: %s", person_id, user_id, exc)
+            "— bucket-list item NOT stored: %s", person_id, user_id, type(exc).__name__)
 
 
 async def _current_edge_for_pair(db, user_id: str, pid_a: str, pid_b: str):
@@ -1425,7 +1446,7 @@ async def _held_edge(res, name: str, user_id: str, name_a: str, name_b: str, rel
     basis = await _attach_hold_basis(res, user_id, db, context_text)
     if not basis:
         return False
-    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - edge %r held", user_id, res.tier, basis, rel_type)
+    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - edge %s held", user_id, res.tier, basis, log_kind(rel_type))
     await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority, basis=basis,
                             extra=_held_extra(res, name, edge_rel_group=rel_group))
     return True
@@ -1470,8 +1491,8 @@ async def _write_relationship(
     resolved = [await _resolve_person(n, user_id, db) for n in (name_a, name_b)]
     for res, name in zip(resolved, (name_a, name_b)):
         if res.ambiguous:        # before any stub is minted: a held belief must not leave a half-made person behind
-            logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %r held, not guessed",
-                        user_id, res.tier, len(res.matches), rel_type)
+            logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %s held, not guessed",
+                        user_id, res.tier, len(res.matches), log_kind(rel_type))
             await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                     basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name})
             return
@@ -1483,7 +1504,7 @@ async def _write_relationship(
     # Ask, don't guess: nothing is minted, the belief is held as a pending candidate.
     if any(r.status == "none" for r in resolved) and _names_overlap(name_a, name_b):
         if _name_key(name_a) != _name_key(name_b):          # "Sam is Sam's ..." is just a self-edge: dropped below
-            logger.info("PERSON_SAME_NAME_PAIR user=%s - edge %r held, one person or two is not guessed", user_id, rel_type)
+            logger.info("PERSON_SAME_NAME_PAIR user=%s - edge %s held, one person or two is not guessed", user_id, log_kind(rel_type))
             await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                     basis="same_name_pair", extra={"edge_rel_group": rel_group})
         return
@@ -1492,8 +1513,8 @@ async def _write_relationship(
     pid_a = resolved[0].person_id or await _mint_stub(db, user_id, name_a, inferred_ctx)
     res_b = resolved[1] if resolved[0].person_id else await _resolve_person(name_b, user_id, db)
     if res_b.ambiguous:
-        logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %r held, not guessed",
-                    user_id, res_b.tier, len(res_b.matches), rel_type)
+        logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %s held, not guessed",
+                    user_id, res_b.tier, len(res_b.matches), log_kind(rel_type))
         await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                 basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name_b})
         return
@@ -1504,8 +1525,8 @@ async def _write_relationship(
     pids = []
     for pid, name in ((pid_a, name_a), (pid_b, name_b)):
         if not pid:
-            logger.warning("person_extractor: _write_relationship could not resolve %s for user=%s - edge %r NOT stored",
-                           _utag(name), user_id, rel_type)
+            logger.warning("person_extractor: _write_relationship could not resolve %s for user=%s - edge %s NOT stored",
+                           _utag(name), user_id, log_kind(rel_type))
             return
         pids.append(pid)
     pid_a, pid_b = pids
@@ -1535,7 +1556,7 @@ async def _write_relationship(
             expect = str(existing_id)
         change = await _pg.replace_current_edge(db, user_id, pid_a, pid_b, spec, expect_old_id=expect)
         if change.status == "stale":
-            logger.info("person_extractor: edge %r for user=%s changed under the writer - not applied", rel_type, user_id)
+            logger.info("person_extractor: edge %s for user=%s changed under the writer - not applied", log_kind(rel_type), user_id)
             return
         if change.status not in ("inserted", "superseded"):
             return
@@ -1552,12 +1573,12 @@ async def _write_relationship(
                     (inferred_ctx, pid, user_id),
                 )
         await db.commit()
-        logger.debug("_write_relationship: %s -[%s]- %s", _utag(name_a), rel_type, _utag(name_b))
+        logger.debug("_write_relationship: %s -[%s]- %s", _utag(name_a), log_kind(rel_type), _utag(name_b))
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_relationship failed for user=%s "
             "%s -[%s]- %s — edge NOT stored: %s",
-            user_id, _utag(name_a), rel_type, _utag(name_b), type(exc).__name__)
+            user_id, _utag(name_a), log_kind(rel_type), _utag(name_b), type(exc).__name__)
 
 
 async def _post_write_hooks(
@@ -1581,7 +1602,7 @@ async def _post_write_hooks(
         logger.warning(
             "person_extractor: _post_write_hooks contact update failed for "
             "person=%s user=%s — last_contacted_at/notification_count stale: %s",
-            person_id, user_id, exc)
+            person_id, user_id, type(exc).__name__)
 
     try:
         from person_health import recalc_and_save
@@ -1654,7 +1675,7 @@ async def apply_person_fact(
     # household contact that stayed in every recall packet. The regex path has always been gated by ``_looks_like_person_name``;
     # this is the same gate at the one entry the model reaches (QA round 4, open since round 1).
     if not _looks_like_person_name(name) or not _plausible_name_shape(name):
-        logger.info("person_extractor: skipped non-name from the model (%s)", pattern_label(fact_type))
+        logger.info("person_extractor: skipped non-name from the model (%s)", log_kind(fact_type))
         _count_guard_drop("non_name")
         return False
     if await _opted_out(user_id, source, origin):
@@ -1731,14 +1752,14 @@ async def apply_person_fact(
         if res is not None and res.ambiguous:
             # two people answer to this name: held as a pending candidate, never stored as an approved slug-keyed fact
             logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - %s for %s held, not guessed",
-                        user_id, res.tier, len(res.matches), pattern_type, _utag(name))
+                        user_id, res.tier, len(res.matches), log_kind(pattern_type), _utag(name))
             await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis="ambiguous_name",
                                     extra={"ambiguous_name": name, "fact_type": pattern_type})
             return False
         _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "")
         if _basis:
             # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
-            logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, pattern_type)
+            logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
             await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis=_basis,
                                     extra=_held_extra(res, name, fact_type=pattern_type))
             return False
@@ -1953,7 +1974,7 @@ async def process_text(
             # at the consumption point covers every branch; the pronoun/possessive
             # shapes are handled by memory_extractor's coreference path instead.
             if not _looks_like_person_name(name):
-                logger.debug("person_extractor: skipping non-name %s (%s)", _utag(name), pattern_type)
+                logger.debug("person_extractor: skipping non-name %s (%s)", _utag(name), log_kind(pattern_type))
                 _count_guard_drop("non_name")
                 continue
             person_uuid = uuid_cache.get(name)
@@ -1964,14 +1985,14 @@ async def process_text(
             res = res_cache.get(name)
             if res is not None and res.ambiguous:
                 logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - %s for %s held, not guessed",
-                            user_id, res.tier, len(res.matches), pattern_type, _utag(name))
+                            user_id, res.tier, len(res.matches), log_kind(pattern_type), _utag(name))
                 await _hold_fact_belief(user_id, name, fact_text, origin=source, basis="ambiguous_name",
                                         extra={"ambiguous_name": name, "fact_type": pattern_type})
                 continue
             _basis = await _attach_hold_basis(res, user_id, _db, text)
             if _basis:
                 # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
-                logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, pattern_type)
+                logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
                 await _hold_fact_belief(user_id, name, fact_text, origin=source, basis=_basis,
                                         extra=_held_extra(res, name, fact_type=pattern_type))
                 continue
