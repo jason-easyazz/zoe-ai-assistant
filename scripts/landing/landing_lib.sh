@@ -111,14 +111,17 @@ landing_promote_waiting(){
     # and that PR keeps its place at the front); a call that fails or times out on its own allowance rotates the PR to the end
     # (so one slow PR cannot stall the rest) and the scan goes on
     [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge $(( call + 2 )) ] || break
-    st=$(timeout -k 1 "$call" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { checked="$checked $pr"; continue; }
+    # output goes to a file, not a $( ) pipe: a killed call's leftover child could hold the pipe open and stall the scan
+    timeout -k 1 "$call" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' >"$snap.out" 2>/dev/null </dev/null \
+      || { checked="$checked $pr"; continue; }
+    st=$(cat "$snap.out")
     case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) checked="$checked $pr"; continue;; esac
     [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge $(( call + 2 )) ] || break
-    n=$(timeout -k 1 "$call" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
+    if timeout -k 1 "$call" bash "$LANDING_DIR/threads.sh" --count "$pr" >"$snap.out" 2>/dev/null </dev/null; then n=$(cat "$snap.out"); else n=unreadable; fi
     checked="$checked $pr"
     [ "$n" = 0 ] && promote="$promote $pr"
   done < "$snap"
-  rm -f "$snap"
+  rm -f "$snap" "$snap.out"
   # apply only if nobody changed the waiting file since the snapshot (an explicit re-queue may have run the PR and put a FRESH rc 6
   # entry back, whose threads this scan never saw). On a change the whole result is dropped and the next cycle scans again.
   ( flock -w 10 8 || exit 1

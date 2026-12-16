@@ -147,7 +147,8 @@ def test_the_scan_budget_bounds_the_whole_scan_even_when_a_call_hangs(rig):
     wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
     wf.write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n")
     shim = rig.tmp / "slow-bin"; shim.mkdir()
-    (shim / "gh").write_text("#!/bin/bash\ntrap '' TERM\nsleep 20\n"); (shim / "gh").chmod(0o755)   # ignores SIGTERM: kill grace used
+    # ignores SIGTERM (kill grace used) and leaves a child outside the kill that holds stdout open (as threads.sh's gh can)
+    (shim / "gh").write_text("#!/bin/bash\ntrap '' TERM\nsetsid sleep 20 &\nsleep 20\n"); (shim / "gh").chmod(0o755)
     env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="5", LANDING_WAITING_CALL_S="2")
     env["PATH"] = f"{shim}:{env['PATH']}"
     t0 = time.monotonic()
@@ -443,7 +444,7 @@ def test_a_pr_whose_call_timed_out_goes_behind_unreached_ones(rig):
     wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
     wf.write_text("7 /w/7 b7 pr7\n9 /w/9 b9 pr9\n")
     shim = rig.tmp / "hung-seven-bin"; shim.mkdir()
-    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" view 7 "*) trap "" TERM; sleep 20;; esac\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" view 7 "*) trap "" TERM; setsid sleep 20 & sleep 20;; esac\nexec "{rig.bin}/gh" "$@"\n')
     (shim / "gh").chmod(0o755)
     env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="6", LANDING_WAITING_CALL_S="2")
     env["PATH"] = f"{shim}:{env['PATH']}"
