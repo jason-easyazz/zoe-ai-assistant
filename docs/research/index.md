@@ -110,6 +110,7 @@ This index gives every record one status.
 | [what-gets-us-closer-2026-10-07.md](what-gets-us-closer-2026-10-07.md) | 2026-10-08 | absorbed 2026-10-18 | folded into best-ideas register; retire by 2026-11-17 |
 | [zoe-abilities-connectors-2026-10.md](zoe-abilities-connectors-2026-10.md) | 2026-10-16 | open | research done; code exists since (connected_accounts.py, ZOE_CALENDAR_FEED default off; docs/knowledge/connected-accounts.md) |
 | [zoe-action-agent-2026-10.md](zoe-action-agent-2026-10.md) | 2026-10-12 | open | research only; owner answers pending |
+| [music-current-state-2026-12-17.md](music-current-state-2026-12-17.md) | 2026-12-17 | open | code audit of music on main for map issue 3013 (answers 3014); the open cap is 25, so one record must be absorbed before this merges |
 | [zoe-context-audit-2026-09-29.md](zoe-context-audit-2026-09-29.md) | 2026-09-29 | absorbed 2026-10-18 | audit PRs merged; retire by 2026-11-17 |
 | [zoe-memory-bench-design-2026-10-05.md](zoe-memory-bench-design-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | bench built (zmb); retire by 2026-11-17 |
 
