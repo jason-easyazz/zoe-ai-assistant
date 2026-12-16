@@ -223,6 +223,29 @@ def test_earlier_versions_never_cross_to_another_member(svc):
     assert run(pa.earlier_versions(A, run(svc.get(third.id)), svc=svc)) == []
 
 
+def test_earlier_versions_never_fetch_another_members_row(svc, monkeypatch):
+    """OWNERSHIP BEFORE ANY READ: a chain link naming another member's row must not load that row into this request at all (an
+    ownership check AFTER an unscoped ``svc.get`` has already read the other member's words). The spy records every bare-id fetch."""
+    first, second, third = _chain(svc)
+    other = run(svc.ingest("User lives in Broome", user_id="member-b", source="chat_regex", source_excerpt="I live in Broome.",
+                           confidence=0.9, session_id="s1"))
+    svc._col.rows[other.id][1]["status"] = "superseded"            # shaped exactly like an earlier version of A's fact
+    svc._col.rows[first.id][1]["supersedes_id"] = other.id         # A's oldest version links on into B's row
+    ref = run(svc.get(third.id))
+    fetched = []
+    real_get = svc.get
+
+    async def spy(mem_id, *a, **kw):
+        fetched.append(mem_id)
+        return await real_get(mem_id, *a, **kw)
+
+    monkeypatch.setattr(svc, "get", spy)
+    got = run(pa.earlier_versions(A, ref, svc=svc))
+    assert {r.id for r in got} == {first.id, second.id}             # the control: A's own versions ARE found
+    assert other.id not in fetched                                  # B's row is never read by id ...
+    assert all("Broome" not in r.text for r in got)                 # ... and never contributes content
+
+
 # ── "scratch that" retracts the previous turn ───────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("said", ["scratch that", "no wait, scratch that", "Scratch that.", "forget that"])

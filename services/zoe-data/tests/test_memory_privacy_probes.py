@@ -23,9 +23,11 @@ Negative controls run while writing this file (each made the named cases fail, t
   * history (second round): ``MemoryService.history`` made to return nothing failed ONLY ``test_a_reads_their_own_superseded_history``
     (the absence cases pass on an empty read, which is why that positive control exists); the owner filter in ``_history_rows_sync``
     dropped failed 9 cases; ``history`` made to raise failed 9 cases (no helper turns an exception into a passing string any more);
-  * forgotten-fact probes (third round): every absence is paired with a "before" half that proves the same read returns the fact
-    (own read, history, and with the isolation switched off for other identities). The forget step stubbed to do nothing: 21 cases
-    failed (6 ``forgotten`` absence cases, 4 owner before/after, 10 wall-down others, the in-file control);
+  * forgotten-fact probes (fourth round): section 4 is ONLY before/after pairs (16: A on 6 reads, the spoken summaries included;
+    5 other identities x 2 reads with the wall down); the absence-only cases that could not fail were removed (listed in
+    section 4). ``memory_space.forget_row`` made to return "forgotten" without changing anything: all 16 pairs failed on their
+    "after" read (plus ``test_a_forgotten_fact_leaves_no_history``); ``_isolation_off`` made a no-op: the 10 other-identity pairs
+    failed on their "before" half (the wall, not the forget, hid it) and so did their 10 in-file controls;
   * ``_QCol.query`` removed (search fails over to ``[]``): the A-gets-their-own and shared-fact search cases failed, which is why the
     stand-in answers ``query`` at all.
 """
@@ -259,26 +261,45 @@ def test_a_shared_fact_never_reaches_a_guest(svc, who, path):
 
 
 # ── 4. a forgotten fact reaches nobody, its owner included ──────────────────────────────────────────────────────────────
-# A probe that asserts an ABSENCE proves nothing unless the same read could have returned the fact. So every forgotten-fact
-# probe has a "before" half on the same read: the fact is retrievable, then the forget runs, then it is gone.
+# A probe that asserts an ABSENCE proves nothing unless the same read could have returned the fact. So EVERY forgotten-fact case is
+# a before/after pair on ONE store and ONE read: the fact is read back first (the "before" half fails loudly when it is not), the
+# forget runs, and only the forget stands between that read and the fact afterwards.
+#
+# Owner: A's own reads, wall intact. Other identities: the per-member wall is taken down first (``_isolation_off``) - with it up,
+# their absence proves the WALL, not the forget (section 1 covers the wall), and a broken forget could never fail it.
+#
+# Reads left out, because no "before" half exists for them (an absence there could not fail, so it is not claimed):
+#   * ``history`` for anyone: it serves superseded rows only and the yodelling fact is a live row - a forgotten CORRECTED fact
+#     is ``test_a_forgotten_fact_leaves_no_history``;
+#   * ``say_week``: ``ZOE_MEMORIES_VOICE`` is off here, so that shape answers nothing for anyone;
+#   * another identity's ``say_voice`` / ``say_chat`` / ``screen`` / ``wall``: those read the asker's own rows even with the
+#     store's owner filter stripped, so A's fact never reaches them before the forget either.
 
-@pytest.mark.parametrize("path", sorted(PATHS))
-@pytest.mark.parametrize("who", sorted(OTHERS) + ["a"])
-def test_a_forgotten_fact_reaches_nobody(svc, who, path):
+#: the reads on which A, before the forget, gets the yodelling fact back - the spoken summaries included ("what do you know about
+#: me?" lists it, so the summary is a real probe of the forget)
+A_SEES_IT_ON = ["for_prompt", "say_chat", "say_voice", "screen", "search", "wall"]
+#: the reads another identity could use to reach A's fact once the wall is down
+OTHERS_SEE_IT_ON = ["search", "for_prompt"]
+
+FORGET_CASES = ([("a", p) for p in A_SEES_IT_ON]
+                + [(who, p) for who in sorted(OTHERS) for p in OTHERS_SEE_IT_ON])
+
+
+def _before_after(svc, monkeypatch, who, path):
+    """``(before, after)``: is the yodelling fact in ``who``'s read on ``path`` before and after A forgets it."""
     user = A if who == "a" else OTHERS[who]
-    assert FORGOTTEN_CANARY not in PATHS[path](svc, user)
+    if who != "a":
+        _isolation_off(svc, monkeypatch)
+    before = FORGOTTEN_CANARY in PATHS[path](svc, user)
+    _forget(svc)
+    return before, FORGOTTEN_CANARY in PATHS[path](svc, user)
 
 
-#: the reads on which A, before the forget, gets the yodelling fact back (the others serve a bounded summary that the fact
-#: is not in, so there is nothing for a forget to remove from them: their absence cases are covered by the cases above only)
-A_SEES_IT_ON = ["for_prompt", "search", "screen", "wall"]
-
-
-@pytest.mark.parametrize("path", A_SEES_IT_ON)
-def test_the_forget_is_what_removes_the_fact_from_its_owner(svc_unforgotten, path):
-    assert FORGOTTEN_CANARY in PATHS[path](svc_unforgotten, A), f"A cannot read the fact on {path} before the forget"
-    _forget(svc_unforgotten)
-    assert FORGOTTEN_CANARY not in PATHS[path](svc_unforgotten, A)
+@pytest.mark.parametrize("who,path", FORGET_CASES)
+def test_a_forgotten_fact_reaches_nobody(svc_unforgotten, monkeypatch, who, path):
+    before, after = _before_after(svc_unforgotten, monkeypatch, who, path)
+    assert before, f"{who} cannot read the fact on {path} before the forget: this case would prove nothing"
+    assert not after, f"{who} still reads the forgotten fact on {path}"
 
 
 _SCOPE_KEYS = ("user_id", "wing", "visibility")
@@ -315,32 +336,17 @@ def _isolation_off(svc, monkeypatch):
     monkeypatch.setattr(user_filters, "is_unidentified", lambda _uid: False)
 
 
-#: the reads another identity could use to reach A's fact once the wall is down
-OTHERS_SEE_IT_ON = ["search", "for_prompt"]
+@pytest.mark.parametrize("who,path", FORGET_CASES)
+def test_a_forget_that_does_nothing_fails_every_case(monkeypatch, who, path):
+    """The negative control, in the file: a forget that REPORTS success ("forgotten") but changes nothing gets past ``_forget``,
+    so each case above can only be caught by its own "after" read - and each one is: the fact is still there."""
+    store = _build(monkeypatch, forget=False)
 
+    async def claims_done(*_a, **_k):
+        return "forgotten"
 
-@pytest.mark.parametrize("path", OTHERS_SEE_IT_ON)
-@pytest.mark.parametrize("who", sorted(OTHERS))
-def test_with_the_wall_down_only_the_forget_hides_the_fact_from_others(svc_unforgotten, monkeypatch, who, path):
-    _isolation_off(svc_unforgotten, monkeypatch)
-    assert FORGOTTEN_CANARY in PATHS[path](svc_unforgotten, OTHERS[who]), (
-        f"with the isolation off and nothing forgotten, {who} should read the fact on {path}: this setup proves nothing")
-    _forget(svc_unforgotten)
-    assert FORGOTTEN_CANARY not in PATHS[path](svc_unforgotten, OTHERS[who])
-
-
-def test_forget_stubbed_out_makes_the_forgotten_probes_fail(svc_unforgotten, monkeypatch):
-    """The negative control, in the file: with the forget a no-op the fact stays readable, so the absence assertions above
-    (and the 'before and after' pair) really do depend on the forget."""
-    monkeypatch.setattr(memory_space, "forget_row", lambda *_a, **_k: _noop())
-    with pytest.raises(AssertionError):
-        _forget(svc_unforgotten)
-    for path in A_SEES_IT_ON:
-        assert FORGOTTEN_CANARY in PATHS[path](svc_unforgotten, A), path
-
-
-async def _noop():
-    return "noop"
+    monkeypatch.setattr(memory_space, "forget_row", claims_done)
+    assert _before_after(store, monkeypatch, who, path) == (True, True)
 
 
 # ── 5. "what do you remember about <A's name>" asked by another member: the brain's, never A's rows ───────────────────────

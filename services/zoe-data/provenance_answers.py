@@ -1479,14 +1479,26 @@ async def earlier_versions(user_id: str, ref: Any, *, svc: Any = None) -> list:
     """The row's EARLIER versions: the ``superseded`` rows it replaced, following ``supersedes_id`` back (owned rows only). A forget
     takes them too - they are served as "Before that ..." history, so forgetting only the newest version left the older value
     answerable (the reference memory writer: forget removes the note and its whole superseded chain). RAISES on a store failure:
-    a forget must not report done with an older version still readable."""
+    a forget must not report done with an older version still readable.
+
+    OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): a ``supersedes_id`` link is stored data and may name another member's
+    row, so the chain is followed ONLY through the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - no row is
+    ever fetched by a bare id here, and a link to an id that is not the owner's ends the walk without loading anything. No link =
+    no listing (most forgets pay nothing)."""
     svc = svc or _svc_default()
     out, seen = [], {str(getattr(ref, "id", "") or "")}
     prev = str((getattr(ref, "metadata", None) or {}).get("supersedes_id") or "")
+    if not prev:
+        return out
+    lister = getattr(svc, "list_all_rows_strict", None)
+    if lister is None:
+        raise RuntimeError("this memory store cannot list a member's rows, so the earlier versions could not be checked")
+    own = {r.id: r for r in await asyncio.wait_for(lister(user_id=user_id, include_expired=True), READ_BUDGET_S)
+           if _owns(r.metadata or {}, user_id)}
     while prev and prev not in seen and len(out) < EARLIER_VERSIONS_MAX:
         seen.add(prev)
-        old = await asyncio.wait_for(svc.get(prev), READ_BUDGET_S)
-        if old is None or not _owns(old.metadata or {}, user_id):
+        old = own.get(prev)
+        if old is None:                     # not the owner's id (or no such row): never read, never followed
             break
         if str((old.metadata or {}).get("status") or "").lower() == "superseded":
             out.append(old)

@@ -47,11 +47,13 @@ are kept. Pinned by `tests/test_memory_secret_refusals.py`.
 
 `tests/test_memory_never_learn_guards.py`: Zoe has no per-member memory switch; "off the record" is the equivalent and every
 transcript reader skips the marked rows. A row forget (screen, voice "forget it", guardian) also takes the row's superseded earlier
-versions (`provenance_answers.earlier_versions`). "scratch that" is a retraction. A fenced forwarded message or pendant transcript
+versions (`provenance_answers.earlier_versions`), followed only through the owner's own scoped listing - a link naming another
+member's row is never read. "scratch that" is a retraction. A fenced forwarded message or pendant transcript
 is never mined as the member's own words.
 
 ## Privacy probes
 
 `tests/test_memory_privacy_probes.py`: a private fact for member A asked for by member B, a child, a named guest, an unknown voice
 and the guest sentinel, on the spoken and chat summaries, the recall packet, search, history, the memories screen and the card;
-the reverse, a household-shared fact, and a forgotten fact.
+the reverse, a household-shared fact, and a forgotten fact - every forgotten-fact case a before/after pair on one read (other
+identities with the per-member wall taken down, so only the forget can hide it).
