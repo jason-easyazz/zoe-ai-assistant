@@ -525,6 +525,20 @@ def test_off_never_touches_the_turns_reflex_controller(daemon, monkeypatch, capl
     assert " spk=" not in line and "reflex_pending" not in line
 
 
+def test_off_never_touches_the_turns_safety_class(daemon, monkeypatch, caplog, bank):
+    """REFLEX_MODE off: a whole turn never assigns or reads ``fs.safety`` (no per-turn attribute write in ``_FirstSound``)
+    and never calls the safety hooks. A spy property raises on any touch."""
+    def _touched(*_a):
+        raise AssertionError("fs.safety touched with REFLEX_MODE off")
+
+    monkeypatch.setattr(daemon._FirstSound, "safety", property(_touched, _touched), raising=False)
+    monkeypatch.setattr(daemon, "_reflex_note_safety", lambda fs, v: pytest.fail("safety hook ran with REFLEX_MODE off"))
+    monkeypatch.setattr(daemon, "_reflex_safety_line", lambda fs: pytest.fail("safety line built with REFLEX_MODE off"))
+    ok, line, writes, players, _, _, dec = _turn(daemon, monkeypatch, caplog, mode="off", bank=bank)
+    assert ok and len(writes) == 3 and players == [] and dec == []
+    assert FS.FIRST_SOUND_RE.match(line), line
+
+
 def test_a_reply_during_the_take_cuts_the_reflex_and_is_never_delayed(daemon, monkeypatch, caplog, bank):
     ok, line, writes, players, first, _, _ = _turn(daemon, monkeypatch, caplog, mode="on", bank=bank, hold=True,
                                                    before="playing")

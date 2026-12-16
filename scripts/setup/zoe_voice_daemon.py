@@ -4596,6 +4596,9 @@ class _FirstSound:
     # The real-time reflex controller (REFLEX_MODE shadow / on), else None. A CLASS default, set on the instance only by
     # ``_reflex_begin``: with REFLEX_MODE off a turn never assigns it.
     reflex: "_ReflexTurn | None" = None
+    # The server's done-frame ``safety`` class (_REFLEX_SAFETY_CLASSES); None = not stated. Also a CLASS default, set on the
+    # instance only by ``_reflex_note_safety`` (REFLEX_MODE shadow / on): an off turn never assigns it.
+    safety: "str | None" = None
 
     def __init__(self, *, speculative: bool, win: str = "barge"):
         self.win = win if win in _FS_WINS else "barge"
@@ -4624,7 +4627,6 @@ class _FirstSound:
         self.spk_user: "str | None" = None   # the claimed member id: used ONLY to match REFLEX_SILENT_MEMBERS, never logged
         self.skip = "-"                       # the SHADOW reflex decision's skip (never acted on)
         self.speaker_job = None               # SPEAKER_ID_ASYNC: the turn's scorer, read at the turn's end (shadow only)
-        self.safety: "str | None" = None     # the server's done-frame ``safety`` class (_REFLEX_SAFETY_CLASSES); None = not stated
 
     def speaker(self, claim: object, at: "float | None") -> None:
         """The turn's speaker claim came back at ``at`` (None = the claim was not scored on this turn)."""
