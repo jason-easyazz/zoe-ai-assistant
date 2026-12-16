@@ -13,6 +13,17 @@ points ``HOME`` at a temporary directory is not affected) or under the checkout 
 not allowlisted; an autouse fixture in the lane's conftest (``fixture_body``) fails the test that was running. Deterministic (no clock, no sampling) and cheap (one tuple lookup per audited event; measured ~4% on the
 zoe-data lane with a far chattier recording hook).
 
+Relative paths: an ``open`` audit event carries the name as given and NOT the ``dir_fd`` it was opened against, so
+``os.open("tg-1.wav", flags, dir_fd=fd)`` (code that pins each directory component, as the Telegram capture and the lab
+lock do) cannot be told from a write into the current directory. A relative open-for-write is therefore not reported at
+once: the hook records it as PENDING with its cwd-resolved path and what that path was at the moment the hook first saw the
+event (absent, or its mtime and size; the audit event fires before the open, so this is the state the open found). When the
+per-test check runs (``take``), a pending path is reported only if, then, a file exists at the cwd-resolved path under a
+guarded root AND it did not exist at the event or its mtime/size changed since. A ``dir_fd`` write lands elsewhere and
+leaves nothing there, so it drops out; a real relative write into the checkout or the home leaves its file and is caught.
+Absolute paths (and every non-``open`` event) are judged exactly as before. Known limit: a relative-path file that is
+created AND deleted inside the same test under a guarded root is not reported (an absolute one is).
+
 Limits, stated so nobody trusts it for more than it does: it does not see a write made by a CHILD process (a script a
 test runs), and an audit hook cannot be removed, so it stays for the life of the pytest process (it only records).
 
@@ -88,6 +99,9 @@ class _State:
         self.temp_roots = _temp_roots()
         self.extra_allowed: list[str] = []              # absolute prefixes a lane adds (see ``allow``)
         self.violations: list[tuple[str, str, str]] = []   # (event, path, thread name)
+        # relative open-for-write events awaiting their check (see the module docstring): cwd-resolved path ->
+        # (thread name, None if the path was absent when first seen else (mtime_ns, size))
+        self.pending: dict[str, tuple[str, tuple[int, int] | None]] = {}
         self.checked = 0
         self.lock = threading.Lock()
         self.enabled = True                             # the mechanism tests switch recording off for a negative control
@@ -151,6 +165,34 @@ def _record(state: _State, event: str, path, dir_fd=None) -> None:
         state.violations.append((event, resolved, threading.current_thread().name))
 
 
+def _record_relative(state: _State, path) -> None:
+    """A relative open-for-write: remember it with the path's state now (the open has not happened yet) - judged in ``take``."""
+    resolved = _resolve(path)
+    if resolved is None or not classify(resolved, state):
+        return
+    try:
+        st = os.stat(resolved)
+        before = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        before = None
+    with state.lock:
+        state.pending.setdefault(resolved, (threading.current_thread().name, before))      # the FIRST sighting is the baseline
+
+
+def _settle(state: _State) -> None:
+    """Judge the pending relative opens: a violation only if the cwd-resolved file exists now and is new or changed."""
+    with state.lock:
+        pending, state.pending = state.pending, {}
+    for resolved, (thread, before) in pending.items():
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            continue                                     # nothing at the cwd-resolved path: a dir_fd write landed elsewhere
+        if before is None or (st.st_mtime_ns, st.st_size) != before:
+            with state.lock:
+                state.violations.append(("open for writing", resolved, thread))
+
+
 def _hook(event: str, args) -> None:
     if event != "open" and event not in _WRITES:
         return
@@ -163,7 +205,10 @@ def _hook(event: str, args) -> None:
             writes = (isinstance(mode, str) and any(c in mode for c in "wax+")) or (
                 isinstance(flags, int) and bool(flags & _WRITE_FLAGS))
             if writes:
-                _record(state, "open for writing", path)
+                if isinstance(path, (str, bytes, os.PathLike)) and not os.path.isabs(os.fsdecode(path)):
+                    _record_relative(state, path)
+                else:
+                    _record(state, "open for writing", path)
             return
         for path_i, fd_i in _WRITES[event]:
             if path_i < len(args):
@@ -200,6 +245,7 @@ def take() -> list[tuple[str, str, str]]:
     state = _state()
     if state is None:
         return []
+    _settle(state)
     with state.lock:
         new = state.violations[state.checked:]
         state.checked = len(state.violations)

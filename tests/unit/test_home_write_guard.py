@@ -167,3 +167,106 @@ def test_a_temp_dir_inside_the_home_is_exempt_but_a_home_inside_the_temp_dir_is_
     assert any(str(fake_home).startswith(t + os.sep) for t in state.temp_roots)        # the fake home IS under the temp dir ...
     (fake_home / "state.json").write_text("{}")
     assert [os.path.basename(p) for _e, p, _t in guard.take()] == ["state.json"]       # ... and is guarded all the same
+
+
+# ── relative paths: a ``dir_fd`` write is not a write into the current directory ────────────────────────────────────────
+def _dirfd_bare_write(directory: Path, name: str) -> None:
+    """What the Telegram capture and the lab lock do: a bare name opened relative to a pinned directory descriptor."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with open(name, "xb", opener=lambda n, flags: os.open(n, flags, 0o600, dir_fd=fd)) as fh:
+            fh.write(b"x")
+        os.close(os.open(name + ".lock", os.O_RDWR | os.O_CREAT, 0o600, dir_fd=fd))
+    finally:
+        os.close(fd)
+
+
+def test_a_dir_fd_bare_name_write_elsewhere_is_not_a_write_into_the_cwd(fake_home, tmp_path, monkeypatch):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(fake_home)                         # the cwd is a guarded root; the write lands in ``elsewhere``
+    _dirfd_bare_write(elsewhere, "tg-1.wav")
+    assert (elsewhere / "tg-1.wav").exists() and not (fake_home / "tg-1.wav").exists()
+    assert guard.take() == []
+
+
+def test_control_the_same_bare_name_without_a_dir_fd_is_reported_and_named(fake_home, monkeypatch):
+    monkeypatch.chdir(fake_home)
+    with open("tg-1.wav", "wb") as fh:
+        fh.write(b"x")
+    got = guard.take()
+    assert got == [("open for writing", str(fake_home / "tg-1.wav"), got[0][2])], got
+
+
+def test_a_plain_relative_write_into_the_guarded_root_is_reported_and_named(fake_home, monkeypatch):
+    monkeypatch.chdir(fake_home)
+    Path("leak.json").write_text("{}")
+    assert [(e, p) for e, p, _t in guard.take()] == [("open for writing", str(fake_home / "leak.json"))]
+
+
+def test_control_a_relative_write_outside_every_guarded_root_is_not_reported(fake_home, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    Path("fine.json").write_text("{}")
+    assert guard.take() == []
+
+
+def test_an_absolute_write_is_reported_whatever_the_cwd(fake_home, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (fake_home / "abs.json").write_text("{}")
+    assert [(e, p) for e, p, _t in guard.take()] == [("open for writing", str(fake_home / "abs.json"))]
+
+
+def test_control_an_absolute_write_through_a_dir_fd_target_is_still_reported_when_absolute(fake_home, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.close(os.open(str(fake_home / "abs2"), os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))   # absolute: dir_fd is ignored
+    finally:
+        os.close(fd)
+    assert [p for _e, p, _t in guard.take()] == [str(fake_home / "abs2")]
+
+
+def test_an_existing_file_modified_through_a_relative_path_is_reported(fake_home, monkeypatch):
+    (fake_home / "state.json").write_text("{}")
+    guard.take()
+    monkeypatch.chdir(fake_home)
+    with open("state.json", "a") as fh:
+        fh.write("more")
+    assert [(e, p) for e, p, _t in guard.take()] == [("open for writing", str(fake_home / "state.json"))]
+
+
+def test_control_an_existing_file_opened_for_write_but_left_unchanged_is_not_reported(fake_home, monkeypatch):
+    (fake_home / "state.json").write_text("{}")
+    guard.take()
+    monkeypatch.chdir(fake_home)
+    with open("state.json", "a"):
+        pass                                             # same mtime and size: nothing was written
+    assert guard.take() == []
+
+
+def test_a_dir_fd_write_cannot_hide_behind_a_file_that_already_exists_in_the_cwd(fake_home, tmp_path, monkeypatch):
+    (fake_home / "tg-1.wav").write_text("old")
+    guard.take()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(fake_home)
+    _dirfd_bare_write(elsewhere, "tg-1.wav")             # same bare name, other directory: the cwd's file is untouched
+    assert guard.take() == []
+
+
+def test_known_limit_a_relative_file_created_and_deleted_in_one_test_is_not_reported(fake_home, monkeypatch):
+    monkeypatch.chdir(fake_home)
+    Path("gone.json").write_text("{}")
+    os.remove("gone.json")                               # the os.remove IS still an event, but the open is judged by what is left
+    assert [e for e, _p, _t in guard.take()] == ["os.remove"]
+    (fake_home / "gone2.json").write_text("{}")          # control: the absolute spelling of the same write IS reported
+    os.remove(fake_home / "gone2.json")
+    assert "open for writing" in {e for e, _p, _t in guard.take()}
+
+
+def test_the_pending_state_is_judged_once_per_check(fake_home, monkeypatch):
+    monkeypatch.chdir(fake_home)
+    Path("once.json").write_text("{}")
+    assert len(guard.take()) == 1 and guard.take() == []
