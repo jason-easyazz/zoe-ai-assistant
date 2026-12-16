@@ -127,6 +127,9 @@ class _State:
         self.exact_allowed = _exact_allowed()           # single real paths (not prefixes) the run itself writes
         self.extra_allowed: list[str] = []              # absolute prefixes a lane adds (see ``allow``)
         self.violations: list[tuple[str, str, str]] = []   # (event, path, thread name)
+        # violations made BEFORE an unenforced test started (import/collection, a leftover thread): carried to the next enforced
+        # test instead of being consumed by the unenforced one (see ``fixture_body``)
+        self.held: list[tuple[str, str, str]] = []
         # relative open-for-write events awaiting their check (see the module docstring): cwd-resolved path ->
         # (thread name, None if the path was absent when first seen else (mtime_ns, size))
         self.pending: dict[str, tuple[str, tuple[int, int] | None]] = {}
@@ -152,10 +155,14 @@ def classify(path: str, state: _State) -> bool:
     if path == home or path in state.exact_allowed:     # touching the directory entry itself (mkdir -p ~) is not a leak
         return False
     # A temp root exempts only what is INSIDE the guarded root it sits in (a CI runner's temp is under its home). A guarded
-    # root that itself sits under the system temp dir (a scratch checkout in /tmp) is not exempted by that.
-    for root in (home, checkout):
-        if root and any(temp != root and _under(temp, root) and _under(path, temp) for temp in state.temp_roots):
-            return False
+    # root that itself sits under the system temp dir (a scratch checkout in /tmp) is not exempted by that. The checkout is
+    # judged FIRST and only by its own rule: a path in the checkout is exempt only under a temp root that sits inside the
+    # checkout (``TMPDIR`` pointed into the clone), never because a temp root under the home CONTAINS the checkout (a clone
+    # made inside ``RUNNER_TEMP``). In CI the checkout is ``$HOME/work/<repo>/<repo>`` beside ``RUNNER_TEMP``, and pytest's
+    # tmp dirs are under the system temp dir, so neither case changes what CI exempts today.
+    root = checkout if checkout is not None else home
+    if any(temp != root and _under(temp, root) and _under(path, temp) for temp in state.temp_roots):
+        return False
     if any(path.startswith(prefix) for prefix in state.extra_allowed):
         return False
     if any(p in ALLOWED_PARTS for p in path.split(os.sep)) or path.endswith(".pyc"):
@@ -350,11 +357,19 @@ def fixture_body(enforce: bool = True):
     collection, or by a thread an earlier test left running) fails the first enforced test after it, and says so."""
     import pytest
 
+    state = _state()
     before = take()
+    if state is not None and not enforce:
+        with state.lock:
+            state.held.extend(before)                  # not this test's writes: kept for the next enforced test
+        before = []
+    elif state is not None:
+        with state.lock:
+            before, state.held = state.held + before, []
     if before and enforce:
         pytest.fail(describe(before, "BEFORE this test started (at import/collection, or from a thread an earlier test "
                                      "left running)"), pytrace=False)
     yield
-    during = take()
+    during = take()                                  # an unenforced test's own writes are recorded, then dropped by design
     if during and enforce:
         pytest.fail(describe(during, "during this test"), pytrace=False)

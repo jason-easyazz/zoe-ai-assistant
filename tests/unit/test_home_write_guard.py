@@ -28,6 +28,7 @@ def fake_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     guard.take()                                      # start from a clean slate
+    monkeypatch.setattr(state, "held", [], raising=False)   # what a test here carries over never reaches the lane fixture
     monkeypatch.setattr(state, "homes", state.homes + (os.path.realpath(home),))     # roots are stored real, as install does
     yield home
     guard.take()                                      # what this test wrote on purpose is not the lane fixture's business
@@ -400,3 +401,49 @@ def test_the_shard_ledger_exempts_only_its_own_file_not_its_directory(fake_home,
     assert not guard.classify(os.path.join(real, "ci"), state)                         # its mkdir -p of the directory
     assert guard.classify(os.path.join(real, "ci", "other.json"), state)               # a neighbour is still guarded
     assert guard.classify(os.path.join(real, "ci", "deeper", "x"), state)
+
+
+# ── the checkout is judged by its own rule, before any temp root under the home ────────────────────────────────────────
+def test_a_checkout_inside_a_temp_root_under_the_home_is_still_guarded(fake_home, monkeypatch):
+    """A clone made inside RUNNER_TEMP (itself under the home): the temp root exempts the runner's own files, not the clone."""
+    state = guard._state()
+    runner_temp = fake_home / "work" / "_temp"
+    checkout = runner_temp / "clone"
+    inner_tmp = checkout / ".tmp-inside"                            # TMPDIR pointed INTO the clone: still a throwaway place
+    inner_tmp.mkdir(parents=True)
+    guard.take()
+    monkeypatch.setattr(state, "temp_roots", (*state.temp_roots, os.path.realpath(runner_temp), os.path.realpath(inner_tmp)))
+    monkeypatch.setattr(state, "checkouts", [*state.checkouts, os.path.realpath(checkout)])
+    (runner_temp / "ledger.json").write_text("{}")                  # the runner's temp, outside the clone: exempt
+    (inner_tmp / "scratch.txt").write_text("x")                     # a temp root inside the clone: exempt
+    (checkout / "music_prefs.json").write_text("{}")                # the clone itself: a leak
+    assert [p for _e, p, _t in guard.take()] == [str(checkout / "music_prefs.json")]
+
+
+# ── a write made before an UNENFORCED test is not consumed by it ───────────────────────────────────────────────────────
+def _run_fixture(enforce: bool):
+    """Drive the lane fixture body by hand: set-up, the test, tear-down. Returns the failure message, or None."""
+    gen = guard.fixture_body(enforce=enforce)
+    try:
+        next(gen)
+        next(gen, None)
+    except pytest.fail.Exception as exc:
+        return str(exc)
+    return None
+
+
+def test_a_collection_time_write_survives_an_unenforced_test_and_fails_the_next_enforced_one(fake_home):
+    (fake_home / "at_collection.json").write_text("{}")            # as if written at import/collection
+    assert _run_fixture(enforce=False) is None                      # an unmarked test runs first: not its business ...
+    assert _run_fixture(enforce=False) is None                      # ... nor the next one's
+    msg = _run_fixture(enforce=True)                                # ... the first enforced test reports it
+    assert msg and "at_collection.json" in msg and "BEFORE this test started" in msg, msg
+    assert _run_fixture(enforce=True) is None                       # reported once
+
+
+def test_control_an_unenforced_tests_own_write_is_still_not_enforced(fake_home):
+    gen = guard.fixture_body(enforce=False)
+    next(gen)
+    (fake_home / "device_only.json").write_text("{}")               # the unmarked test's own write
+    next(gen, None)
+    assert _run_fixture(enforce=True) is None
