@@ -106,10 +106,11 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     assert log.count("voice-loop #8 draft or unresolved review thread(s) - dropped") == 1
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10", "7"]
     assert (rig.home / "voice-waiting.txt").read_text().split()[0] == "8", "8 waits (threads still open), not lost"
-    (rig.home / "voice-pending.txt").write_text("8 /w/8 b8 pr8\n")   # autoland re-added it while it waits
+    (rig.home / "voice-pending.txt").write_text("8 /w/8 b8 pr8\n")   # an explicit re-queue (relpr) while it waits: it runs now
     r = cycle()
-    assert "#8" not in r.stdout + r.stderr and not (rig.home / "queue-voice-batch.txt").read_text().strip(), "a waiting PR is not run"
-    assert (rig.home / "voice-pending.txt").read_text() == "", "and does not stay in voice-pending to stall the lane"
+    assert (rig.home / "queue-voice-batch.txt").read_text().split()[0] == "8", "an explicit re-queue is not held back"
+    assert (rig.home / "voice-waiting.txt").read_text().split()[0] == "8", "threads still open: rc 6 puts it back in waiting"
+    assert (rig.home / "voice-pending.txt").read_text() == "", "and it does not stay in voice-pending"
     st = json.loads(rig.state_file.read_text()); st["threads"]["8"] = {"total": 1, "unresolved": []}; rig.set_state(st)
     r = cycle()                                       # third cycle: 8's threads answered -> re-queued (in line under ZOE_LANDING_ONCE)
     assert r.returncode == 0, r.stdout + r.stderr

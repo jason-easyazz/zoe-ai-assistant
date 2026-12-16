@@ -16,14 +16,14 @@ while true; do
   # background: never delays this batch (ZOE_LANDING_ONCE - tests - runs it in line so a single cycle is deterministic)
   if [ -n "${ZOE_LANDING_ONCE:-}" ]; then landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-promoted.txt"
   else landing_promote_waiting "$P/voice-waiting.txt" "$P/voice-promoted.txt" & fi
-  # the batch, under the waiting lock (held only for these file moves): pending + PRs the promoter re-queued, minus any PR still
-  # waiting on review threads (autoland may have re-added it); the promoted file is emptied here, so a promotion is never lost
+  # the batch, under the waiting lock (held only for these file moves): pending + PRs the promoter re-queued. A PR in the batch leaves
+  # voice-waiting.txt: autoland skips waiting PRs, so a pending line for one is an explicit re-queue (relpr checks the threads first) -
+  # it runs now, and if its threads are still open the lander's rc 6 puts it back in waiting. The pending file is not rewritten here.
   ( flock -w 60 8 || true
-    w=$(awk 'NF{printf "%s%s",(n++?"|":""),$1}' "$P/voice-waiting.txt" 2>/dev/null)
-    cat "$P/voice-pending.txt" "$P/voice-promoted.txt" 2>/dev/null | grep -E '^[0-9]+ ' | awk '!seen[$1]++' \
-      | { if [ -n "$w" ]; then grep -vE "^($w) "; else cat; fi; } > "$P/queue-voice-batch.txt"
+    cat "$P/voice-pending.txt" "$P/voice-promoted.txt" 2>/dev/null | grep -E '^[0-9]+ ' | awk '!seen[$1]++' > "$P/queue-voice-batch.txt"
     : > "$P/voice-promoted.txt"
-    [ -s "$P/queue-voice-batch.txt" ] || : > "$P/voice-pending.txt"   # only waiting PRs were left: clear them, nothing stalls
+    b=$(awk 'NF{printf "%s%s",(n++?"|":""),$1}' "$P/queue-voice-batch.txt")
+    if [ -n "$b" ] && [ -s "$P/voice-waiting.txt" ]; then grep -vE "^($b) " "$P/voice-waiting.txt" > "$P/voice-waiting.txt.new"; mv -f "$P/voice-waiting.txt.new" "$P/voice-waiting.txt"; fi
   ) 8>"$P/voice-waiting.txt.lock"
   [ -s "$P/queue-voice-batch.txt" ] || { [ -n "${ZOE_LANDING_ONCE:-}" ] && exit 0; sleep 300; continue; }
   : > "$P/voice-pending.txt"; : > "$P/queue-voice-front.txt"; bash "$LANDING_DIR/land_queue.sh" "$P/queue-voice-batch.txt"
