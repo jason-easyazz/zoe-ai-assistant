@@ -894,7 +894,9 @@ def test_a_correction_that_makes_it_a_health_event_makes_it_private(world, monke
     assert _row(world, event_id=rid)["visibility"] == "personal"      # never widened
 
     out2 = _add(world, panel="panel-two")
-    rid2 = [r for r in world.con.execute("SELECT id FROM events WHERE id <> ?", (rid,)).fetchall()][0][0]
+    # The card's own row: by title and not the first one. The seeded rows are in the table too and, with no ORDER BY, an
+    # id-ordered scan hands back whichever id sorts first, so a uuid starting with "f" sorts after the seed ids ("ev-...").
+    rid2 = world.con.execute("SELECT id FROM events WHERE title = ? AND id <> ?", ("Zorbleton night", rid)).fetchone()[0]
     assert asyncio.run(core.revise(out2.card_id, world.ANN, {"title": "Physio"})).status == "ok"
     assert _row(world, event_id=rid2)["visibility"] == "personal"
 
