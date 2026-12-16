@@ -94,3 +94,18 @@ outage plus a recovery.
 `zoe_crash_loop_watch.py` sends four messages: zoe-data or another unit looping, and each one recovered. They use the
 same plain words, with the unit name, restart count and state in brackets at the end. They keep the red or green mark
 at the start, because `_hand_off` and the stored `pending` alert key on it.
+
+## Known limits (three outages inside one held message)
+
+Each of these needs three outages of the same check while one recovery message is still held, or a third outage
+starting on the very run the held message lands. One- and two-outage sequences are covered by tests and lose nothing.
+
+1. If a second outage finished while the message was held and another is still failing when it lands, the finished one
+   is not told separately; the still-going one is told from its own start.
+2. A new failure on the run in which the held recovery lands can replace an owed recovery line for an outage that
+   finished during the hold.
+3. Several outages that finish during one hold are told as one line with their summed length, not one line each.
+4. A held run cannot tell whether the entry in the outbox is its own (the outbox reports codes, not digests). It holds,
+   and the digest check when the entry leaves decides.
+
+Closing these needs a second owed record per check, which is a change to the state file's shape and not a patch.
