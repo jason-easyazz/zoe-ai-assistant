@@ -359,8 +359,9 @@ def guarded_urlopen(url: str, *, timeout: float, headers: dict | None = None, ma
     class _GuardedRedirect(HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, hdrs, newurl):
             assert_public_url(newurl)  # cheap pre-check; pinned connect is authoritative
-            # ``redirect_dict`` holds the hops already followed for this request chain.
-            if max_redirects is not None and len(getattr(req, "redirect_dict", ())) >= max_redirects:
+            # ``redirect_dict`` maps each URL of the chain to how often it was visited: the hops already followed are
+            # the SUM of those counts (its length is the number of DISTINCT urls, which a loop over a few urls never grows).
+            if max_redirects is not None and sum(getattr(req, "redirect_dict", {}).values()) >= max_redirects:
                 from urllib.error import HTTPError
 
                 raise HTTPError(newurl, code, f"redirect cap ({max_redirects}) exceeded", hdrs, fp)

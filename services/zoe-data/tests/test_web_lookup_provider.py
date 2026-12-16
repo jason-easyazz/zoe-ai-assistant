@@ -137,7 +137,19 @@ def test_the_caps_reach_both_fetchers_and_other_callers_are_unchanged(monkeypatc
 
 
 class _Hops(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):  # /hop/3 -> /hop/2 -> /hop/1 -> /hop/0 (200)
+    def do_GET(self):  # /hop/3 -> /hop/2 -> /hop/1 -> /hop/0 (200); /ping <-> /pong loops (200 after 5 requests)
+        if self.path in ("/ping", "/pong"):
+            self.server.hits = getattr(self.server, "hits", 0) + 1
+            if self.server.hits <= 5:
+                self.send_response(302)
+                self.send_header("Location", "/pong" if self.path == "/ping" else "/ping")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         n = int(self.path.rsplit("/", 1)[1])
         if n > 0:
             self.send_response(302)
@@ -187,6 +199,14 @@ def test_redirects_are_limited(hop_server):
         agent_safety.guarded_urlopen(url % (hop_server, 1), timeout=2, max_redirects=0)
     with agent_safety.guarded_urlopen(url % (hop_server, 6), timeout=2) as resp:  # uncapped callers: as before
         assert resp.read() == b"arrived"
+
+
+def test_a_redirect_loop_over_a_few_urls_stops_at_the_hop_cap(hop_server):
+    """/ping <-> /pong revisits two urls: the cap counts HOPS, not distinct urls. Control: ``len(redirect_dict)`` back in
+    place -> the loop is followed past 3 hops (the server is hit 6 times, 200)."""
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        agent_safety.guarded_urlopen("http://start.example.org:%d/ping" % hop_server, timeout=2, max_redirects=3)
+    assert "redirect cap (3)" in str(exc.value)
 
 
 def test_a_redirect_to_a_private_address_is_still_refused(hop_server, monkeypatch):
