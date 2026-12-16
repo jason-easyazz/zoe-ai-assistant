@@ -1030,14 +1030,18 @@ async def alog_held_after_forget(path: str, user_id, *, pattern=None, texts=None
     """``log_held_after_forget`` for a forget running on the event loop. The matching (joining the forgotten text, the subject
     regex searches, the forget's own pattern) is work proportional to what was forgotten, so it runs in a thread, AWAITED by the
     forget, and returns counts: only those are queued for the log line, and the forgotten text is released when the forget returns.
-    No handler runs in the forget or its thread. Never raises."""
+    No handler runs in the forget or its thread. With no live correction for the member (the usual case) there is nothing to match:
+    the counts are taken inline and the forget makes no executor hop. Never raises."""
     try:
         import asyncio
 
         import perf_summary
 
-        # the thread does ONLY the matching (CPU, bounded by what was forgotten) and returns counts; the log write is queued below
-        held, live = await asyncio.to_thread(held_after_forget, user_id, pattern=pattern, texts=texts)
+        live, _ = held_after_forget(user_id)          # count only (a short list read, no matching)
+        if live <= 0 or (pattern is None and texts is None):
+            held, live = held_after_forget(user_id) if live > 0 else (live, live)
+        else:   # the thread does ONLY the matching (CPU, bounded by what was forgotten) and returns counts; the log write is queued
+            held, live = await asyncio.to_thread(held_after_forget, user_id, pattern=pattern, texts=texts)
         perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", path if path in FORGET_HELD_PATHS else "other", held, live)
     except Exception:  # noqa: BLE001 - an instrument never breaks a forget
         pass

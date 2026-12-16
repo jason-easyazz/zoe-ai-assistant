@@ -442,3 +442,16 @@ def test_the_awaited_thread_only_matches_and_the_log_write_is_queued(monkeypatch
         lg.setLevel(old_level)
     assert wrong == []
     assert seen == ["FORGET_CORRECTION_HELD path=last held=1 live=3"]
+
+
+def test_with_no_live_correction_the_forget_makes_no_executor_hop(monkeypatch, caplog):
+    """A forget whose member holds no live correction (the usual case) has nothing to match: no ``asyncio.to_thread`` hop
+    (tests/test_os_shadow_forget.py pins the same for a forget with no shadow state), and the line still says held=0 live=0."""
+    caplog.set_level(logging.INFO, logger="value_correction")
+    hops = []
+    real = asyncio.to_thread
+    monkeypatch.setattr(asyncio, "to_thread", lambda *a, **k: hops.append(1) or real(*a, **k))
+    vc.reset_state()
+    run(vc.alog_held_after_forget("last", A, texts=["wren is 4 not 3"]))
+    assert hops == []
+    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=last held=0 live=0"]
