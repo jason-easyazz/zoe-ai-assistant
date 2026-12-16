@@ -92,15 +92,22 @@ _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "ip6-lo
 
 
 def _owns_address(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
-    """True when ``ip`` is one of this machine's own addresses. A datagram bind only succeeds for a local address and
-    sends nothing, so this is a syscall, not a lookup: it never blocks on the network."""
-    family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+    """True when ``ip`` is one of this machine's own addresses, read from the interface table (``psutil.net_if_addrs``):
+    no socket is opened and nothing touches the network. If the table cannot be read the answer is True, which folds the
+    address into "this machine" and so can only make ``endpoint`` refuse more, never less."""
     try:
-        with socket.socket(family, socket.SOCK_DGRAM) as sock:
-            sock.bind((str(ip), 0))
-        return True
-    except OSError:
+        import psutil
+
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                try:
+                    if ipaddress.ip_address(str(a.address).split("%", 1)[0]) == ip:
+                        return True
+                except ValueError:
+                    continue                    # a link-layer (MAC) entry
         return False
+    except Exception:  # noqa: BLE001 - unreadable: fail toward refusing the composer
+        return True
 
 
 def _literal_ip(host: str) -> "ipaddress.IPv4Address | ipaddress.IPv6Address | None":
