@@ -55,7 +55,7 @@ while true; do
   # (first line wins). The rewrite holds voice-pending's lock, which autoland's append also takes, so no append is lost.
   if [ -s "$P/queue-voice-front.txt" ]; then
     # lock not had: the front file is LEFT in place; the next batch build reads it first (never an unlocked write to pending)
-    ( flock -w 60 9 || exit 1
+    ( flock -w "${LANDING_PENDING_LOCK_S:-60}" 9 || exit 1
       cat "$P/queue-voice-front.txt" "$P/voice-pending.txt" > "$P/voice-pending.txt.new" && mv -f "$P/voice-pending.txt.new" "$P/voice-pending.txt" \
         && : > "$P/queue-voice-front.txt"
     ) 9>"$P/voice-pending.txt.lock"

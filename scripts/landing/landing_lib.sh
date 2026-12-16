@@ -89,7 +89,7 @@ landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > 
 # to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND; the GitHub checks run WITHOUT the lock, which is held
 # only for the snapshot and the final file update (so the batch build never waits on GitHub). Bounded: at most once every
 # LANDING_WAITING_EVERY_S (300 s), and only when the voice loop starts a cycle (between batches, when no other lane is busy) - so a
-# long batch or chain delays it. Each GitHub call gets LANDING_WAITING_CALL_S (10 s) and starts only if that much of
+# long batch or chain delays it. Each GitHub call gets LANDING_WAITING_CALL_S (10 s) and starts only if that much + 2 s of
 # LANDING_WAITING_BUDGET_S (60 s) is left, so the calls never run past the budget (plus at most two 10 s lock waits). PRs the budget
 # did not reach go FIRST next time; a PR whose call failed or timed out goes to the END, so one slow PR cannot stall the rest.
 # (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
@@ -106,13 +106,14 @@ landing_promote_waiting(){
   gen0=$(cat "$snap.gen"); rm -f "$snap.gen"
   while read -r pr rest; do
     [ -z "$pr" ] && continue
-    # a GitHub call starts only with its FULL allowance left, so the budget never cuts one short (it stops the scan instead,
+    # a GitHub call starts only with its FULL allowance + 2 s left (1 s kill grace of `timeout -k 1`, 1 s for whole-second
+    # clock reads), so it always ends inside the budget and the budget never cuts one short (it stops the scan instead,
     # and that PR keeps its place at the front); a call that fails or times out on its own allowance rotates the PR to the end
     # (so one slow PR cannot stall the rest) and the scan goes on
-    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge "$call" ] || break
+    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge $(( call + 2 )) ] || break
     st=$(timeout -k 1 "$call" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || { checked="$checked $pr"; continue; }
     case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) checked="$checked $pr"; continue;; esac
-    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge "$call" ] || break
+    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge $(( call + 2 )) ] || break
     n=$(timeout -k 1 "$call" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
     checked="$checked $pr"
     [ "$n" = 0 ] && promote="$promote $pr"
