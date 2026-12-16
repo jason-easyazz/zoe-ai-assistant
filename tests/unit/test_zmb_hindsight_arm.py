@@ -594,7 +594,7 @@ def test_cells_needing_a_capability_the_arm_lacks_skip_with_the_reason():
 def test_the_s10x_quote_retirement_cells_are_zoes_own_and_skip_on_every_hindsight_arm_with_the_reason():
     """S10x measures ``memory_retire`` over Zoe's own store: a Hindsight arm has no such layer, so each cell is a declared SKIP (never a pass) and
     the bake-off's H cell lists leave it out (it cannot move an arm-vs-Z0 comparison)."""
-    s10x = [c for c in CELLS.values() if c.tier == "store" and cellmod.z0_only(c)]
+    s10x = [c for c in CELLS.values() if c.tier == "store" and "quote_retire" in cellmod.required_capabilities(c)]
     assert len(s10x) >= 14 and all(c.axis == "retirement" for c in s10x)
     for variant in ("H0", "H1", "H2"):
         arm, _f = mk(variant)
@@ -685,7 +685,8 @@ def test_the_graph_is_per_cell_a_reset_starts_an_empty_one():
 
 # ── the nightly conflict pass (temporal C cells, capability ``conflict_pass``): Zoe's own, over the arm's exported rows ──────────
 
-CONFLICT_CELLS = sorted(c.id for c in CELLS.values() if c.tier == "store" and "conflict_pass" in cellmod.required_capabilities(c))
+CONFLICT_CELLS = sorted(c.id for c in CELLS.values() if c.tier == "store" and "conflict_pass" in cellmod.required_capabilities(c)
+                       and not cellmod.z0_only(c))        # C1.update_late_arrival (said_at) is Z0-only: the H arms hold one time per row
 
 
 def test_the_conflict_pass_cells_each_go_red_without_their_feature():

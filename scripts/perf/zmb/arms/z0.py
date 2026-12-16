@@ -89,7 +89,7 @@ IDENTITIES = {
 
 class Z0Arm(Arm):
     name = "Z0"
-    capabilities = frozenset({"clock", "controls", "reader", "identities", "idle_pass", "conflict_pass", "edges", "quote_retire",
+    capabilities = frozenset({"clock", "controls", "reader", "identities", "idle_pass", "conflict_pass", "edges", "quote_retire", "said_at",
                               # the capability axes: Z0 DECLARES all four and is MEASURED on them (a known gap is a target, never a skip)
                               "exact_words", "observations", "multi_hop", "protocol"})
     #: ``disk`` = the arm can run a cell over REAL Chroma and byte-scan what is left on disk. Needs chromadb

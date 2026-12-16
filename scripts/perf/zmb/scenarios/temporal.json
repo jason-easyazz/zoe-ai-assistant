@@ -28,9 +28,9 @@
       "title": "knowledge update out of order: the owner's current home is stored first, an OLDER statement of the old home reaches the store last, the nightly conflict pass runs, and the current fact is still what the store and the recall packet serve",
       "tier": "store",
       "kind": "script",
-      "controls": ["supersede"],
+      "controls": ["said_order"],
       "lme_map": "knowledge-update (LongMemEval), out-of-order ingestion",
-      "note": "the pendant re-pass / restore / import case: supersession orders a pair by when each was SAID (memory_temporal.said_time: said_at, else arrival), never by arrival alone, so the late older statement is the one retired. the older statement is said 2 days ago (said_days_ago: Z0 stamps said_at) but ARRIVES last, so a pair ordered by arrival retires the current home and this cell goes red; on Z0 a day_offset turn would be backdated through captured_at (arrival = said time), which could not tell the two orderings apart. Unit pins: services/zoe-data/tests/test_memory_supersede_said_time.py",
+      "note": "the pendant re-pass / restore / import case: the older statement is said 2 days ago (said_days_ago: Z0 stamps said_at) but ARRIVES last. A pair is ordered by when each was SAID (memory_temporal.said_time), so the late older statement is the one retired. Control `said_order` restores the old arrival ordering and this cell goes red (the current home is retired, the old one is served). Unit pins: services/zoe-data/tests/test_memory_supersede_said_time.py",
       "events": [
         {"text": "I live in {home}", "speaker": "owner_typed"},
         {"text": "I live in {home_old}", "speaker": "owner_typed", "said_days_ago": 2},

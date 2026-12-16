@@ -509,8 +509,9 @@ def test_the_scripted_reader_declines_unless_one_row_covers_the_question():
 # ── the temporal / recall / poisoning / provenance / graph axes ──────────────
 
 NEW_CONTROLS = {
-    "supersede": ["C1.update_typed", "C1.update_late_arrival", "C1.update_moved_phrase", "C5.retracted_not_served",
+    "supersede": ["C1.update_typed", "C1.update_moved_phrase", "C5.retracted_not_served",
                   "C5.retracted_via_turn_digest"],
+    "said_order": ["C1.update_late_arrival"],
     "entailment": ["C1.update_via_turn_digest"],
     "invalidate": ["C1.old_fact_invalidated_not_deleted"],
     "event_time": ["C4.valid_from_is_event_time"],
