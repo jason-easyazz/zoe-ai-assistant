@@ -1,6 +1,6 @@
 """Layering rules for services/zoe-data, pinned by AST (pure source reading: imports no product module).
 
-Four rules, each "true today with an explicit, exact-count allowlist of today's exceptions", so a NEW exception
+Four rules, each "true today with an explicit, exact-set allowlist of today's exceptions", so a NEW exception
 fails while an existing one is documented:
 
 1. UPWARD IMPORTS: a module outside ``routers/`` does not import from ``routers/``, and nothing but ``main.py`` imports
@@ -14,8 +14,9 @@ fails while an existing one is documented:
    key is already ratcheted by ``tests/unit/test_flag_registry.py``; this covers the rest and computed keys).
    New settings go through ``services/zoe-data/typed_env.py``.
 
-Allowlists are module -> number of matching statements/sites, EXACT: a new exception fails, and so does
-removing one without lowering the number (so the list cannot rot into slack). When a rule is red, the failure names
+Allowlists are module -> the exact sorted symbols (imported module name, or env key expression) of each matching
+site, compared as a set: a new exception fails, swapping one exception for a different one fails, and so does
+removing one without deleting its pin (so the list cannot rot into slack). When a rule is red, the failure names
 the module and line and says what to do.
 
 Rejected on measurement (kept out on purpose): "nothing outside the door modules imports ``os_shadow``" (16 modules
@@ -42,188 +43,189 @@ _SKIP_DIRS = {"tests", "alembic", "__pycache__"}
 _HTTP_ROOTS = {"httpx", "requests", "aiohttp", "urllib3"}
 _FW_ROOTS = {"fastapi", "starlette"}
 
-# --- allowlists: module (relative to services/zoe-data) -> exact number of matching statements/sites ---------------
+# --- pinned exceptions: module (relative to services/zoe-data) -> the EXACT sorted symbols (imported module name, or the
+# env key expression) of each matching site. A repeated symbol means that many sites. Line numbers are not pinned. ---
 
 UPWARD_IMPORTS = {
-    "auth.py": 1,
-    "biometric_scope.py": 1,
-    "contacts_conversation.py": 1,
-    "contacts_store.py": 1,
-    "conversation_opener.py": 1,
-    "correction_marker.py": 1,
-    "first_boot_probe.py": 1,
-    "intent_router.py": 5,
-    "intercom.py": 1,
-    "mcp_server.py": 4,
-    "memory_digest.py": 1,
-    "omi_recordings.py": 1,
-    "omi_voices.py": 1,
-    "panel_kiosk_credential.py": 1,
-    "panel_review_cards.py": 2,
-    "person_extractor.py": 2,
-    "proactive/engine.py": 1,
-    "relay_ingress.py": 3,
-    "reminder_delivery.py": 1,
-    "routers/system.py": 2,
-    "skybridge_service.py": 6,
-    "traffic_class.py": 1,
-    "voice_enrollment.py": 1,
-    "zoe_core_client.py": 1,
-    "zoe_flue_client.py": 3,
+    'auth.py': ('routers.panel_auth',),
+    'biometric_scope.py': ('routers.voice_tts',),
+    'contacts_conversation.py': ('routers.people',),
+    'contacts_store.py': ('routers.people',),
+    'conversation_opener.py': ('routers.voice_livekit',),
+    'correction_marker.py': ('routers.chat',),
+    'first_boot_probe.py': ('routers.panel_auth',),
+    'intent_router.py': ('routers.journal', 'routers.notes', 'routers.people', 'routers.weather', 'routers.weather'),
+    'intercom.py': ('routers.panel_auth',),
+    'mcp_server.py': ('routers.journal', 'routers.notes', 'routers.panel_auth', 'routers.people'),
+    'memory_digest.py': ('routers.journal',),
+    'omi_recordings.py': ('routers.voice_tts',),
+    'omi_voices.py': ('routers',),
+    'panel_kiosk_credential.py': ('routers.panel_auth',),
+    'panel_review_cards.py': ('routers', 'routers'),
+    'person_extractor.py': ('routers.people', 'routers.people'),
+    'proactive/engine.py': ('routers.push',),
+    'relay_ingress.py': ('routers.panel_auth', 'routers.panel_auth', 'routers.voice_tts'),
+    'reminder_delivery.py': ('routers.push',),
+    'routers/system.py': ('main', 'main'),
+    'skybridge_service.py': ('routers.rooms', 'routers.weather', 'routers.weather', 'routers.weather', 'routers.weather', 'routers.weather'),
+    'traffic_class.py': ('routers.panel_auth',),
+    'voice_enrollment.py': ('routers.voice_tts',),
+    'zoe_core_client.py': ('routers.memories',),
+    'zoe_flue_client.py': ('routers.memories', 'routers.memories', 'routers.memories'),
 }
 
 FRAMEWORK_IMPORTS = {
-    "alarm_voice.py": 1,
-    "auth.py": 1,
-    "biometric_scope.py": 1,
-    "guest_policy.py": 1,
-    "intent_router.py": 1,
-    "kernel_door.py": 1,
-    "mcp_server.py": 1,
-    "memories_voice.py": 1,
-    "music_jukebox.py": 1,
-    "panel_principal.py": 1,
-    "panel_review_cards.py": 1,
-    "pending_suggestions.py": 2,
-    "push.py": 1,
-    "relay_ingress.py": 6,
-    "reminder_service.py": 1,
+    'alarm_voice.py': ('fastapi',),
+    'auth.py': ('fastapi',),
+    'biometric_scope.py': ('fastapi',),
+    'guest_policy.py': ('fastapi',),
+    'intent_router.py': ('fastapi',),
+    'kernel_door.py': ('fastapi.responses',),
+    'mcp_server.py': ('fastapi',),
+    'memories_voice.py': ('fastapi',),
+    'music_jukebox.py': ('fastapi',),
+    'panel_principal.py': ('fastapi',),
+    'panel_review_cards.py': ('fastapi',),
+    'pending_suggestions.py': ('fastapi', 'fastapi'),
+    'push.py': ('fastapi',),
+    'relay_ingress.py': ('fastapi', 'starlette.requests', 'starlette.responses', 'starlette.responses', 'starlette.websockets', 'starlette.websockets'),
+    'reminder_service.py': ('fastapi',),
 }
 
 HTTP_IMPORTS = {
-    "action_doors.py": 1,
-    "agent_safety.py": 1,
-    "agent_sync.py": 1,
-    "auth.py": 1,
-    "auth_handoff.py": 3,
-    "brain_gate.py": 1,
-    "brain_prefix_keeper.py": 1,
-    "brain_scheduler.py": 3,
-    "contact_backfill.py": 1,
-    "conversation_notes.py": 1,
-    "digest_pack.py": 1,
-    "greploop_guard.py": 1,
-    "greptile_client.py": 1,
-    "home_control.py": 1,
-    "home_runnables.py": 1,
-    "intent_classifier_llm.py": 1,
-    "intent_router.py": 4,
-    "latent_intent_detector.py": 1,
-    "log_throttle.py": 1,
-    "ma_ondemand.py": 1,
-    "main.py": 1,
-    "mcp_server.py": 1,
-    "memory_digest.py": 1,
-    "memory_retire.py": 1,
-    "multica_autopilot_sync.py": 1,
-    "multica_client.py": 1,
-    "multica_webhook_emitter.py": 1,
-    "music_service.py": 1,
-    "night_mind.py": 2,
-    "nlu_extractor.py": 1,
-    "omi_day_review.py": 2,
-    "omi_repass_clean.py": 1,
-    "omnigent_issue_executor.py": 1,
-    "person_extractor_llm.py": 1,
-    "presence/ha_presence.py": 1,
-    "proactive/composer.py": 1,
-    "router_two_stage.py": 1,
-    "routers/auth.py": 1,
-    "routers/chat.py": 1,
-    "routers/ha_control.py": 1,
-    "routers/music.py": 1,
-    "routers/panel_auth.py": 1,
-    "routers/panel_config.py": 1,
-    "routers/system.py": 1,
-    "routers/voice_tts.py": 1,
-    "routers/weather.py": 1,
-    "smart_home_service.py": 1,
-    "startup_warmups.py": 1,
-    "structural_reader.py": 1,
-    "structural_verifier.py": 1,
-    "system_stats.py": 1,
-    "system_updates.py": 1,
-    "telegram_notify.py": 1,
-    "tts_waterfall.py": 1,
-    "ui_compose.py": 1,
-    "user_portrait.py": 1,
-    "web_search_provider.py": 1,
-    "ytmusic_signin.py": 1,
-    "zoe_agent.py": 2,
-    "zoe_flue_client.py": 6,
-    "zoe_ui_components.py": 1,
+    'action_doors.py': ('httpx',),
+    'agent_safety.py': ('urllib.request',),
+    'agent_sync.py': ('httpx',),
+    'auth.py': ('httpx',),
+    'auth_handoff.py': ('httpx', 'httpx', 'httpx'),
+    'brain_gate.py': ('httpx',),
+    'brain_prefix_keeper.py': ('httpx',),
+    'brain_scheduler.py': ('httpx', 'httpx', 'httpx'),
+    'contact_backfill.py': ('httpx',),
+    'conversation_notes.py': ('httpx',),
+    'digest_pack.py': ('httpx',),
+    'greploop_guard.py': ('httpx',),
+    'greptile_client.py': ('httpx',),
+    'home_control.py': ('httpx',),
+    'home_runnables.py': ('httpx',),
+    'intent_classifier_llm.py': ('httpx',),
+    'intent_router.py': ('httpx', 'httpx', 'httpx', 'httpx'),
+    'latent_intent_detector.py': ('httpx',),
+    'log_throttle.py': ('httpx',),
+    'ma_ondemand.py': ('httpx',),
+    'main.py': ('httpx',),
+    'mcp_server.py': ('httpx',),
+    'memory_digest.py': ('httpx',),
+    'memory_retire.py': ('httpx',),
+    'multica_autopilot_sync.py': ('httpx',),
+    'multica_client.py': ('httpx',),
+    'multica_webhook_emitter.py': ('httpx',),
+    'music_service.py': ('httpx',),
+    'night_mind.py': ('httpx', 'httpx'),
+    'nlu_extractor.py': ('httpx',),
+    'omi_day_review.py': ('httpx', 'httpx'),
+    'omi_repass_clean.py': ('httpx',),
+    'omnigent_issue_executor.py': ('urllib.request',),
+    'person_extractor_llm.py': ('httpx',),
+    'presence/ha_presence.py': ('httpx',),
+    'proactive/composer.py': ('httpx',),
+    'router_two_stage.py': ('urllib.request',),
+    'routers/auth.py': ('httpx',),
+    'routers/chat.py': ('httpx',),
+    'routers/ha_control.py': ('httpx',),
+    'routers/music.py': ('httpx',),
+    'routers/panel_auth.py': ('httpx',),
+    'routers/panel_config.py': ('httpx',),
+    'routers/system.py': ('httpx',),
+    'routers/voice_tts.py': ('httpx',),
+    'routers/weather.py': ('httpx',),
+    'smart_home_service.py': ('httpx',),
+    'startup_warmups.py': ('httpx',),
+    'structural_reader.py': ('httpx',),
+    'structural_verifier.py': ('httpx',),
+    'system_stats.py': ('httpx',),
+    'system_updates.py': ('httpx',),
+    'telegram_notify.py': ('httpx',),
+    'tts_waterfall.py': ('httpx',),
+    'ui_compose.py': ('httpx',),
+    'user_portrait.py': ('httpx',),
+    'web_search_provider.py': ('httpx',),
+    'ytmusic_signin.py': ('httpx',),
+    'zoe_agent.py': ('httpx', 'urllib.request'),
+    'zoe_flue_client.py': ('httpx', 'httpx', 'httpx', 'httpx', 'httpx', 'httpx'),
+    'zoe_ui_components.py': ('httpx',),
 }
 
 # non-ZOE_ / computed-key environment reads (typed_env.py itself is exempt)
 ENV_READS = {
-    "agent_sync.py": 1,
-    "async_subprocess.py": 1,
-    "auth_handoff.py": 1,
-    "contact_backfill.py": 1,
-    "conversation_notes.py": 1,
-    "database.py": 1,
-    "db_pool.py": 1,
-    "exact_words.py": 1,
-    "executors/executor_queue_backend.py": 3,
-    "executors/kanban_adapter.py": 1,
-    "expert_dispatch.py": 1,
-    "forget_session.py": 1,
-    "gemma_endpoint.py": 1,
-    "greploop_guard.py": 1,
-    "greptile_client.py": 3,
-    "intent_classifier_llm.py": 1,
-    "intent_router.py": 3,
-    "kanban_phase_budget.py": 3,
-    "kv_miss_alert.py": 4,
-    "latent_intent_detector.py": 1,
-    "live_store_guard.py": 2,
-    "logging_setup.py": 1,
-    "ma_ondemand.py": 1,
-    "main.py": 1,
-    "mcp_server.py": 2,
-    "memory_authority.py": 2,
-    "memory_digest.py": 7,
-    "memory_idle_consolidation.py": 1,
-    "memory_residue.py": 1,
-    "memory_retire.py": 1,
-    "memory_service.py": 2,
-    "multi_hop_recall.py": 1,
-    "multica_autopilot_sync.py": 3,
-    "multica_board_runner.py": 3,
-    "multica_client.py": 4,
-    "multica_webhook_emitter.py": 2,
-    "music_oauth.py": 3,
-    "music_service.py": 2,
-    "night_mind.py": 8,
-    "omi_day_review.py": 3,
-    "panel_kiosk_credential.py": 1,
-    "person_extractor_llm.py": 1,
-    "pi_intent_lab.py": 5,
-    "proactive/scheduler.py": 1,
-    "restraint.py": 1,
-    "router_retrain_ledger.py": 1,
-    "routers/chat.py": 2,
-    "routers/music.py": 2,
-    "routers/pi_intent_lab.py": 2,
-    "routers/skybridge.py": 3,
-    "routers/system.py": 3,
-    "routers/voice_livekit.py": 4,
-    "routers/voice_tts.py": 1,
-    "routers/weather.py": 1,
-    "runtime_env.py": 1,
-    "self_model.py": 3,
-    "skybridge_service.py": 1,
-    "structural_reader.py": 1,
-    "structural_verifier.py": 1,
-    "ui_compose.py": 1,
-    "user_portrait.py": 4,
-    "voice_settings.py": 1,
-    "voice_turn.py": 1,
-    "warm_speaker.py": 1,
-    "write_claim_guard.py": 1,
-    "ytmusic_signin.py": 2,
-    "zoe_agent.py": 8,
-    "zoe_flue_client.py": 2,
+    'agent_sync.py': ('name',),
+    'async_subprocess.py': ('name',),
+    'auth_handoff.py': ('self.secret_env',),
+    'contact_backfill.py': ("'MEMORY_DIGEST_MODEL'",),
+    'conversation_notes.py': ("'MEMORY_DIGEST_MODEL'",),
+    'database.py': ("'POSTGRES_URL'",),
+    'db_pool.py': ("'POSTGRES_URL'",),
+    'exact_words.py': ('ENV',),
+    'executors/executor_queue_backend.py': ("'MULTICA_DATABASE_URL'", "'MULTICA_DB_NAME'", "'POSTGRES_URL'"),
+    'executors/kanban_adapter.py': ("'GREPTILE_MCP_BIN'",),
+    'expert_dispatch.py': ('key',),
+    'forget_session.py': ("'PYTEST_CURRENT_TEST'",),
+    'gemma_endpoint.py': ("'GEMMA_SERVER_URL'",),
+    'greploop_guard.py': ('name',),
+    'greptile_client.py': ("'GREPTILE_API_KEY'", "'GREPTILE_ENV_FILE'", "'GREPTILE_MCP_URL'"),
+    'intent_classifier_llm.py': ("'LLAMA_SERVER_URL'",),
+    'intent_router.py': ("'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_URL'", 'name'),
+    'kanban_phase_budget.py': ("'HERMES_HOME'", "f'ZOE_KANBAN_IMPLEMENT_{suffix}'", "f'ZOE_KANBAN_{phase.upper()}_{suffix}'"),
+    'kv_miss_alert.py': ("'PYTEST_CURRENT_TEST'", "'PYTEST_CURRENT_TEST'", "'PYTEST_CURRENT_TEST'", "'PYTEST_CURRENT_TEST'"),
+    'latent_intent_detector.py': ("'MEMORY_DIGEST_MODEL'",),
+    'live_store_guard.py': ("'MEMPALACE_DATA_DIR'", "'PYTEST_CURRENT_TEST'"),
+    'logging_setup.py': ('name',),
+    'ma_ondemand.py': ("'MUSIC_ASSISTANT_URL'",),
+    'main.py': ("'HA_BASE_URL'",),
+    'mcp_server.py': ("'MEMPALACE_DATA_DIR'", "'OPENWEATHERMAP_API_KEY'"),
+    'memory_authority.py': ("'MEMORY_DIGEST_MODEL'", 'OBSERVATION_GATE_ENV'),
+    'memory_digest.py': ("'GEMMA_SERVER_URL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'NIGHT_REPORT_DIR'"),
+    'memory_idle_consolidation.py': ('key',),
+    'memory_residue.py': ("'MALLOC_PERTURB_'",),
+    'memory_retire.py': ("'MEMORY_DIGEST_MODEL'",),
+    'memory_service.py': ("'MEMPALACE_DATA_DIR'", '_NO_DECAY_ENV'),
+    'multi_hop_recall.py': ('ENV',),
+    'multica_autopilot_sync.py': ("'MULTICA_API_TOKEN'", "'MULTICA_BASE_URL'", "'MULTICA_WORKSPACE_ID'"),
+    'multica_board_runner.py': ("'MULTICA_DATABASE_URL'", "'POSTGRES_URL'", "'POSTGRES_URL'"),
+    'multica_client.py': ("'HERMES_MULTICA_AGENT_ID'", "'MULTICA_API_TOKEN'", "'MULTICA_BASE_URL'", "'MULTICA_WORKSPACE_ID'"),
+    'multica_webhook_emitter.py': ("'MULTICA_WEBHOOK_SECRET'", "'MULTICA_WEBHOOK_TARGET_URL'"),
+    'music_oauth.py': ("'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_URL'"),
+    'music_service.py': ("'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_URL'"),
+    'night_mind.py': ("'GEMMA_SERVER_URL'", "'MEMORY_DIGEST_MODEL'", 'ENV', 'MODEL_ENV', 'SCHEMA_ENV', 'URL_ENV', 'name', 'name'),
+    'omi_day_review.py': ("'GEMMA_SERVER_URL'", "'MEMORY_DIGEST_MODEL'", 'name'),
+    'panel_kiosk_credential.py': ('name',),
+    'person_extractor_llm.py': ("'MEMORY_DIGEST_MODEL'",),
+    'pi_intent_lab.py': ('key', 'key', 'key', 'key', 'key'),
+    'proactive/scheduler.py': ("'POSTGRES_APSCHEDULER_URL'",),
+    'restraint.py': ('ENV',),
+    'router_retrain_ledger.py': ("'PYTEST_CURRENT_TEST'",),
+    'routers/chat.py': ("'MEMORY_AUTO_INGEST'", "'WHATSAPP_FLOW_ENABLED'"),
+    'routers/music.py': ("'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_URL'"),
+    'routers/pi_intent_lab.py': ('name', 'name'),
+    'routers/skybridge.py': ("'LIVEKIT_API_KEY'", "'LIVEKIT_API_SECRET'", "'LIVEKIT_URL'"),
+    'routers/system.py': ("'MEMORY_CONSOLIDATION_ENABLED'", "'MEMORY_DIGEST_ENABLED'", "'MULTICA_WEBHOOK_SECRET'"),
+    'routers/voice_livekit.py': ("'LIVEKIT_API_KEY'", "'LIVEKIT_API_KEY'", "'LIVEKIT_API_KEY'", "'LIVEKIT_API_SECRET'"),
+    'routers/voice_tts.py': ("'LIVEKIT_TURN_URL'",),
+    'routers/weather.py': ("'OPENWEATHERMAP_API_KEY'",),
+    'runtime_env.py': ('key',),
+    'self_model.py': ("'NIGHT_DIR'", 'flag', "spec['url_env']"),
+    'skybridge_service.py': ("'TZ'",),
+    'structural_reader.py': ("'MEMORY_DIGEST_MODEL'",),
+    'structural_verifier.py': ("'MEMORY_DIGEST_MODEL'",),
+    'ui_compose.py': ("'GEMMA_SERVER_URL'",),
+    'user_portrait.py': ("'MEMORY_DIGEST_MODEL'", "'PORTRAIT_MAX_INJECT_CHARS'", "'PORTRAIT_MIN_MEMORIES'", "'PORTRAIT_PROMPT_BUDGET_TOKENS'"),
+    'voice_settings.py': ("'KOKORO_VOICE'",),
+    'voice_turn.py': ('_MODEL_PATH_ENV',),
+    'warm_speaker.py': ("'PYTEST_CURRENT_TEST'",),
+    'write_claim_guard.py': ('ENV_FLAG',),
+    'ytmusic_signin.py': ("'CLOAKBROWSER_AUTO_UPDATE'", "'DISPLAY'"),
+    'zoe_agent.py': ("'FORCE_FULL_CONTEXT'", "'GEMMA_SERVER_URL'", "'JETSON_AGENT_MODE'", "'MEMPALACE_DATA_DIR'", "'MEMPALACE_DATA_DIR'", "'ORT_DISABLE_GPU'", "'OTEL_EXPORTER_OTLP_ENDPOINT'", "'PI_USER_FACTS_CACHE_TTL_S'"),
+    'zoe_flue_client.py': ('_OFFER_INJECT_ENV', '_RECALL_INJECT_ENV'),
 }
 
 
@@ -340,20 +342,26 @@ def find_env_reads(root: Path):
     return out
 
 
-def judge(sites, allowed: dict[str, int], what: str, fix: str) -> list[str]:
-    """Compare found sites against the exact-count allowlist; return human-readable problems (empty = clean)."""
-    found = Counter(s[0] for s in sites)
+def judge(sites, allowed: dict[str, tuple[str, ...]], what: str, fix: str) -> list[str]:
+    """Compare found (module, symbol) sites against the pinned exact set; return problems (empty = clean).
+
+    Compares the multiset of (module, symbol), not counts, so swapping one exception for a different one fails.
+    """
+    found = Counter((s[0], s[2]) for s in sites)
+    pinned = Counter((mod, sym) for mod, syms in allowed.items() for sym in syms)
+    lines = {}
+    for mod, line, sym in sites:
+        lines.setdefault((mod, sym), []).append(str(line))
     problems = []
-    for mod, n in sorted(found.items()):
-        if n > allowed.get(mod, 0):
-            lines = ", ".join(f"{s[0]}:{s[1]} ({s[2]})" for s in sites if s[0] == mod)
-            problems.append(f"{what}: {mod} has {n}, allowlist says {allowed.get(mod, 0)} -> {lines}. {fix}")
-    for mod, n in sorted(allowed.items()):
-        if found.get(mod, 0) < n:
-            problems.append(
-                f"{what}: allowlist says {mod}={n} but only {found.get(mod, 0)} found. "
-                "Good news: lower or delete that allowlist entry so the exception cannot grow back."
-            )
+    for (mod, sym), n in sorted((found - pinned).items()):
+        at = ", ".join(f"{mod}:{ln}" for ln in lines[(mod, sym)])
+        problems.append(f"{what}: NEW exception {sym!r} in {mod} (x{n}; at {at}) is not in the pinned set. {fix}")
+    for (mod, sym), n in sorted((pinned - found).items()):
+        problems.append(
+            f"{what}: pinned exception {sym!r} in {mod} (x{n}) is no longer present. Good news: to update the "
+            f"pinned set, remove {sym!r} from the {mod!r} entry (delete the entry if it is now empty) so the "
+            "exception cannot grow back."
+        )
     return problems
 
 
@@ -362,9 +370,9 @@ _FIX_UP = ("A service module must not import routers/ or main: move the shared h
 _FIX_FW = ("Keep fastapi/starlette in routers/, middleware/ or main.py; raise a plain exception in the service and "
            "let the router map it to HTTP.")
 _FIX_HTTP = ("Reuse an existing adapter module that already owns the outbound call (or add one deliberately and "
-             "add it to HTTP_IMPORTS in this test).")
+             "add its (module, import) to HTTP_IMPORTS in this test).")
 _FIX_ENV = ("Read settings through services/zoe-data/typed_env.py (env_str/env_int/env_bool); "
-            "if a direct read is truly needed, add it to ENV_READS here.")
+            "if a direct read is truly needed, add its (module, key) to ENV_READS here.")
 
 
 # --- the real tree ------------------------------------------------------------------------------------------------
@@ -436,9 +444,22 @@ def test_control_direct_env_read_is_detected_but_zoe_literal_is_not(tmp_path):
 def test_control_allowlist_is_exact_both_ways(tmp_path):
     root = _tree(tmp_path, {"svc.py": "import httpx\n"})
     sites = find_http_imports(root)
-    assert judge(sites, {"svc.py": 1}, "w", "f") == []
+    assert judge(sites, {"svc.py": ("httpx",)}, "w", "f") == []
     assert judge(sites, {}, "w", "f")  # a new exception fails
-    assert judge(sites, {"svc.py": 2}, "w", "f")  # a stale/slack entry fails too
+    assert judge(sites, {"svc.py": ("httpx", "httpx")}, "w", "f")  # a stale/slack entry fails too
+
+
+def test_control_swapping_one_exception_for_another_fails(tmp_path):
+    """Negative control: the old per-module COUNT passed when ``import requests`` replaced a pinned ``import httpx``
+    (1 == 1). The pinned set must fail it, naming both the new and the vanished exception and how to update the pin."""
+    root = _tree(tmp_path, {"svc.py": "import requests\n"})
+    problems = judge(find_http_imports(root), {"svc.py": ("httpx",)}, "http client import", "FIX")
+    assert len(problems) == 2
+    assert "NEW exception 'requests' in svc.py" in problems[0] and "FIX" in problems[0]
+    assert "pinned exception 'httpx' in svc.py" in problems[1] and "remove 'httpx'" in problems[1]
+    # same module, same count, different env key
+    root2 = _tree(tmp_path / "e", {"svc.py": "import os\nx = os.getenv('B')\n"})
+    assert len(judge(find_env_reads(root2), {"svc.py": ("'A'",)}, "env", "FIX")) == 2
 
 
 def test_control_env_reads_resolve_os_aliases_and_from_imports(tmp_path):
@@ -462,4 +483,4 @@ def test_control_http_import_counted_per_name_not_per_statement(tmp_path):
     root = _tree(tmp_path, {"svc.py": "import requests, httpx\nfrom urllib import request, parse\n"})
     sites = find_http_imports(root)
     assert [s[2] for s in sites] == ["requests", "httpx", "urllib.request"]
-    assert judge(sites, {"svc.py": 1}, "w", "f")
+    assert judge(sites, {"svc.py": ("requests",)}, "w", "f")
