@@ -1,5 +1,7 @@
 """scripts/landing - the voice loop's per-cycle decisions (stacked on test_landing_lander_rules.py)."""
 import json
+import signal
+import os
 import shutil
 import subprocess
 import time
@@ -291,6 +293,46 @@ def test_autoland_leaves_a_waiting_voice_pr_to_the_voice_loop(rig):
     (rig.home / "voice-waiting.txt").write_text("")
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
     assert pending.read_text().startswith("7 "), "control: not waiting -> queued as on main"
+
+
+def test_autoland_skips_a_pr_of_a_running_voice_batch(rig):
+    """between the pending truncate and the PR's rc 6 move to waiting, autoland must not re-append it (review round 8):
+    while the voice loop holds the batch lock, a batch PR is skipped; once released, it is queued as on main."""
+    prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
+    pending = rig.home / "voice-pending.txt"
+    (rig.home / "queue-voice-batch.txt").write_text("7 /w/7 b7 pr7\n")
+    holder = subprocess.Popen(["flock", str(rig.home / "voice-batch.lock"), "sleep", "30"], start_new_session=True)
+    try:
+        import time
+        for _ in range(50):
+            if subprocess.run(["flock", "-n", str(rig.home / "voice-batch.lock"), "true"]).returncode: break
+            time.sleep(0.1)
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert not pending.exists() or pending.read_text() == "", "batch running: autoland leaves it to the voice loop"
+    finally:
+        os.killpg(holder.pid, signal.SIGKILL); holder.wait()   # the sleep child holds the lock too
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert pending.read_text().startswith("7 "), "control: batch lock free -> queued as on main"
+
+
+def test_a_scan_that_raced_a_waiting_change_is_thrown_away(rig):
+    """the promoter decides outside the lock; if the waiting file changed meanwhile (an explicit re-queue ran the PR and put a
+    FRESH rc 6 entry back), its stale result must not be applied, and the next cycle scans again (review round 8)."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n")
+    # a gh wrapper first on PATH bumps the generation during the scan, as a concurrent landing_waiting_add would
+    shim = rig.tmp / "racing-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\n. "{LANDING}/landing_lib.sh"; landing_waiting_bump "{wf}"\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="300"); env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert wf.read_text().startswith("7 ") and (not pf.exists() or pf.read_text() == ""), "stale scan: nothing promoted"
+    assert (wf.parent / "voice-waiting.txt.checked").read_text().strip() == "0", "the stamp is reset so the next cycle re-scans"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=rig.env(LANDING_WAITING_EVERY_S="300"), capture_output=True, text=True, timeout=60)
+    assert pf.read_text().startswith("7 ") and wf.read_text() == "", "control: an undisturbed scan promotes"
 
 
 def test_waiting_checks_are_rate_limited(rig):

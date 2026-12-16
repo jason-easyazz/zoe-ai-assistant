@@ -19,13 +19,16 @@ while true; do
   # the batch, under the waiting lock (held only for these file moves): pending + PRs the promoter re-queued. A PR in the batch leaves
   # voice-waiting.txt: autoland skips waiting PRs, so a pending line for one is an explicit re-queue (relpr checks the threads first) -
   # it runs now, and if its threads are still open the lander's rc 6 puts it back in waiting. The pending file is not rewritten here.
-  ( flock -w 60 8 || true
+  # the batch lock is held from the batch build until every batch PR has its next place (pending, waiting, parked or dropped):
+  # autoland skips a PR of a running batch, so it cannot re-append one between the pending truncate and its rc 6 move to waiting.
+  exec 6>"$P/voice-batch.lock"; flock 6
+  ( flock -w 60 8 || exit 1
     cat "$P/voice-pending.txt" "$P/voice-promoted.txt" 2>/dev/null | grep -E '^[0-9]+ ' | awk '!seen[$1]++' > "$P/queue-voice-batch.txt"
     : > "$P/voice-promoted.txt"
     b=$(awk 'NF{printf "%s%s",(n++?"|":""),$1}' "$P/queue-voice-batch.txt")
-    if [ -n "$b" ] && [ -s "$P/voice-waiting.txt" ]; then grep -vE "^($b) " "$P/voice-waiting.txt" > "$P/voice-waiting.txt.new"; mv -f "$P/voice-waiting.txt.new" "$P/voice-waiting.txt"; fi
-  ) 8>"$P/voice-waiting.txt.lock"
-  [ -s "$P/queue-voice-batch.txt" ] || { [ -n "${ZOE_LANDING_ONCE:-}" ] && exit 0; sleep 300; continue; }
+    if [ -n "$b" ] && [ -s "$P/voice-waiting.txt" ]; then grep -vE "^($b) " "$P/voice-waiting.txt" > "$P/voice-waiting.txt.new"; mv -f "$P/voice-waiting.txt.new" "$P/voice-waiting.txt"; landing_waiting_bump "$P/voice-waiting.txt"; fi
+  ) 8>"$P/voice-waiting.txt.lock" || { flock -u 6; continue; }   # lock not had in 60 s: skip this cycle rather than race the promoter
+  [ -s "$P/queue-voice-batch.txt" ] || { flock -u 6; [ -n "${ZOE_LANDING_ONCE:-}" ] && exit 0; sleep 300; continue; }
   : > "$P/voice-pending.txt"; : > "$P/queue-voice-front.txt"; bash "$LANDING_DIR/land_queue.sh" "$P/queue-voice-batch.txt"
   while read -r pr rest; do [ -z "$pr" ] && continue; case "$(gh pr view "$pr" --json state --jq .state 2>/dev/null)" in MERGED|CLOSED) continue;; esac
     if [ "$(gh pr view "$pr" --json mergeable --jq .mergeable 2>/dev/null)" = CONFLICTING ]; then echo "$pr $rest" >> "$P/needs-hand-merge.txt"; echo "[$(date '+%F %T')] voice-loop #$pr PARKED: conflicting, needs a hand merge (needs-hand-merge.txt) - not retried" >> "$LANDING_LOG"; continue; fi
@@ -41,6 +44,7 @@ while true; do
       *) echo "$pr $rest" >> "$P/voice-pending.txt";;
     esac
   done < "$P/queue-voice-batch.txt"
+  flock -u 6   # every batch PR now has its next place
   # the front re-queues go ahead of everything (in batch order); lines autoland appended meanwhile follow. The batch dedupes on the PR number
   # (first line wins). An append racing this rewrite can be lost; autoland re-adds any open voice PR missing from the file on its next pass.
   if [ -s "$P/queue-voice-front.txt" ]; then

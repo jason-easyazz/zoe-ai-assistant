@@ -27,6 +27,8 @@ while [ "$(date +%s)" -lt "$STOP_AT" ]; do
       # a PR the voice loop dropped on rc 6 (draft / open review threads) waits in voice-waiting.txt; the voice loop re-queues it
       # once answered, so autoland must not put it straight back (that was the 2026-12-15 spin). Anything else: queued as on main.
       grep -qE "^$pr " "$P/voice-waiting.txt" 2>/dev/null && continue
+      # nor while its voice batch is running: the voice loop gives every batch PR its next place before releasing the batch lock
+      grep -qE "^$pr " "$P/queue-voice-batch.txt" 2>/dev/null && ! ( flock -n 6 ) 6>"$P/voice-batch.lock" && continue
       grep -qE "^$pr " "$P/voice-pending.txt" 2>/dev/null || { echo "$pr $LANDING_WORKTREES/land-$pr $br pr$pr" >> "$P/voice-pending.txt"; log "#$pr voice-path -> queued for the voice loop"; }
       continue
     fi

@@ -77,9 +77,11 @@ PY
 #   something else, so it must not wait behind every newer PR (it is still re-probed: the evidence binds to the exact head/tree).
 #   Every other rc keeps today's behaviour: back in the queue.
 # landing_waiting_add <waiting-file> <line>: append under the waiting file's lock (the promoter rewrites that file).
+# Every writer of the waiting file bumps "$1.gen" under the lock, so a promoter scan that raced a change can tell and throw its result away.
 landing_waiting_add(){
-  ( flock -w 60 8 || true; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1" ) 8>"$1.lock"
+  ( flock -w 60 8 || exit 1; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1"; landing_waiting_bump "$1" ) 8>"$1.lock"
 }
+landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > "$1.gen"; }
 
 # landing_promote_waiting <waiting-file> <promoted-file>: every PR in the waiting file that is out of draft with ZERO unresolved threads
 # moves to the promoted file (one log line); the voice loop folds that file into its next batch. Merged/closed PRs are dropped;
@@ -95,6 +97,10 @@ landing_promote_waiting(){
   now=$(date +%s)
   [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${LANDING_WAITING_EVERY_S:-300}" ] || { exec 7>&-; return 0; }
   echo "$now" > "$stamp"
+  local snap gen0; snap=$(mktemp) || { exec 7>&-; return 0; }
+  # snapshot the file and its generation together, under the lock
+  ( flock -w 60 8 || exit 1; cat "$wf" > "$snap"; cat "$wf.gen" 2>/dev/null || echo 0 ) 8>"$wf.lock" > "$snap.gen" || { rm -f "$snap" "$snap.gen"; exec 7>&-; return 0; }
+  gen0=$(cat "$snap.gen"); rm -f "$snap.gen"
   while read -r pr rest; do
     [ -z "$pr" ] && continue
     [ $(( $(date +%s) - now )) -ge "${LANDING_WAITING_BUDGET_S:-30}" ] && break
@@ -103,13 +109,17 @@ landing_promote_waiting(){
     case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) continue;; esac
     n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
     [ "$n" = 0 ] && promote="$promote $pr"
-  done < <(cat "$wf")
-  ( flock -w 60 8 || true
+  done < "$snap"
+  rm -f "$snap"
+  # apply only if nobody changed the waiting file since the snapshot (an explicit re-queue may have run the PR and put a FRESH rc 6
+  # entry back, whose threads this scan never saw). On a change the whole result is dropped and the next cycle scans again.
+  ( flock -w 60 8 || exit 1
+    [ "$(cat "$wf.gen" 2>/dev/null || echo 0)" = "$gen0" ] || { echo 0 > "$stamp"; exit 1; }
     awk -v promote="$promote" -v gone="$gone" -v checked="$checked" -v mf="$mf" '
       BEGIN{ split(promote,a," "); for(k in a) P[a[k]]=1; split(gone,b," "); for(k in b) G[b[k]]=1; split(checked,c," "); for(k in c) C[c[k]]=1 }
       NF{ if ($1 in P) print >> mf; else if ($1 in G) next; else if ($1 in C) late[++m]=$0; else print }
-      END{ for(i=1;i<=m;i++) print late[i] }' "$wf" > "$wf.new" && mv -f "$wf.new" "$wf"
-  ) 8>"$wf.lock"
+      END{ for(i=1;i<=m;i++) print late[i] }' "$wf" > "$wf.new" && mv -f "$wf.new" "$wf" && landing_waiting_bump "$wf"
+  ) 8>"$wf.lock" || { exec 7>&-; return 0; }
   for pr in $promote; do echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"; done
   exec 7>&-
 }
