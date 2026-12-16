@@ -23,6 +23,9 @@ Negative controls run while writing this file (each made the named cases fail, t
   * history (second round): ``MemoryService.history`` made to return nothing failed ONLY ``test_a_reads_their_own_superseded_history``
     (the absence cases pass on an empty read, which is why that positive control exists); the owner filter in ``_history_rows_sync``
     dropped failed 9 cases; ``history`` made to raise failed 9 cases (no helper turns an exception into a passing string any more);
+  * forgotten-fact probes (third round): every absence is paired with a "before" half that proves the same read returns the fact
+    (own read, history, and with the isolation switched off for other identities). The forget step stubbed to do nothing: 21 cases
+    failed (6 ``forgotten`` absence cases, 4 owner before/after, 10 wall-down others, the in-file control);
   * ``_QCol.query`` removed (search fails over to ``[]``): the A-gets-their-own and shared-fact search cases failed, which is why the
     stand-in answers ``query`` at all.
 """
@@ -95,8 +98,7 @@ def _clean(monkeypatch):
     mp.reset()
 
 
-@pytest.fixture
-def svc(monkeypatch):
+def _build(monkeypatch, *, forget):
     s = MemoryService(data_dir="/nonexistent/zoe-test-privacy-probes")
     col = _QCol()
     s._collection = lambda: col
@@ -113,8 +115,19 @@ def svc(monkeypatch):
     from routers import memories
     monkeypatch.setattr(memories, "get_memory_service", lambda: s)
     s._col = col
-    _seed(s)
+    _seed(s, forget=forget)
     return s
+
+
+@pytest.fixture
+def svc(monkeypatch):
+    return _build(monkeypatch, forget=True)
+
+
+@pytest.fixture
+def svc_unforgotten(monkeypatch):
+    """The same store with the yodelling fact planted and NOT yet forgotten: the 'before' half of every forgotten-fact probe."""
+    return _build(monkeypatch, forget=False)
 
 
 def _put(svc, text, said, *, user=A, **kw):
@@ -122,13 +135,19 @@ def _put(svc, text, said, *, user=A, **kw):
                           confidence=0.9, session_id="s0", **kw))
 
 
-def _seed(svc):
+def _forget(svc):
+    assert run(memory_space.forget_row(A, svc._forgotten_id, svc=svc)) == "forgotten"
+
+
+def _seed(svc, *, forget=True):
     assert _put(svc, BAND, BAND_SAID) is not None
     assert _put(svc, TOWN, TOWN_SAID) is not None
     assert _put(svc, SHARED, "The bins go out on Tuesday nights.", scope="shared") is not None
     ref = _put(svc, FORGOTTEN, FORGOTTEN_SAID)
     assert ref is not None
-    assert run(memory_space.forget_row(A, ref.id, svc=svc)) == "forgotten"
+    svc._forgotten_id = ref.id
+    if forget:
+        _forget(svc)
     old = _put(svc, FLAT_OLD, FLAT_OLD_SAID)                  # a fact A corrected: the old row stays as superseded history
     assert old is not None
     assert run(svc.review(old.id, decision="edit", edits=FLAT_NEW, actor=A)) is not None
@@ -212,6 +231,7 @@ def test_a_forgotten_fact_leaves_no_history(svc):
     """Forget the corrected fact's newest version: the earlier one goes with it, for A as well."""
     current = [r for r in run(svc.list_by_status(user_id=A, status="approved")) if "Birchwood" in r.text]
     assert current, "the corrected fact is missing from A's approved rows"
+    assert HISTORY_CANARY in _history(svc, A), "the earlier version must be readable through history BEFORE the forget"
     assert run(memory_space.forget_row(A, current[0].id, svc=svc)) == "forgotten"
     assert HISTORY_CANARY not in _history(svc, A)
 
@@ -239,12 +259,88 @@ def test_a_shared_fact_never_reaches_a_guest(svc, who, path):
 
 
 # ── 4. a forgotten fact reaches nobody, its owner included ──────────────────────────────────────────────────────────────
+# A probe that asserts an ABSENCE proves nothing unless the same read could have returned the fact. So every forgotten-fact
+# probe has a "before" half on the same read: the fact is retrievable, then the forget runs, then it is gone.
 
 @pytest.mark.parametrize("path", sorted(PATHS))
 @pytest.mark.parametrize("who", sorted(OTHERS) + ["a"])
 def test_a_forgotten_fact_reaches_nobody(svc, who, path):
     user = A if who == "a" else OTHERS[who]
     assert FORGOTTEN_CANARY not in PATHS[path](svc, user)
+
+
+#: the reads on which A, before the forget, gets the yodelling fact back (the others serve a bounded summary that the fact
+#: is not in, so there is nothing for a forget to remove from them: their absence cases are covered by the cases above only)
+A_SEES_IT_ON = ["for_prompt", "search", "screen", "wall"]
+
+
+@pytest.mark.parametrize("path", A_SEES_IT_ON)
+def test_the_forget_is_what_removes_the_fact_from_its_owner(svc_unforgotten, path):
+    assert FORGOTTEN_CANARY in PATHS[path](svc_unforgotten, A), f"A cannot read the fact on {path} before the forget"
+    _forget(svc_unforgotten)
+    assert FORGOTTEN_CANARY not in PATHS[path](svc_unforgotten, A)
+
+
+_SCOPE_KEYS = ("user_id", "wing", "visibility")
+
+
+def _strip_scope(where):
+    """``where`` with every owner / visibility clause removed (an ``$or`` arm that becomes empty admits everything)."""
+    if not isinstance(where, dict):
+        return where
+    out = {}
+    for key, val in where.items():
+        if key in ("$and", "$or"):
+            parts = [_strip_scope(w) for w in val]
+            if key == "$or" and any(not part for part in parts):
+                continue
+            parts = [part for part in parts if part]
+            if parts:
+                out[key] = parts
+        elif key not in _SCOPE_KEYS:
+            out[key] = val
+    return out
+
+
+def _isolation_off(svc, monkeypatch):
+    """The per-member wall taken down: the store ignores owner / visibility and no identity counts as a guest. What is left
+    between another identity and A's row is the row's own state - the forget."""
+    col = svc._col
+    get, query = col.get, col.query
+    monkeypatch.setattr(col, "get", lambda *a, where=None, **k: get(*a, where=_strip_scope(where), **k))
+    monkeypatch.setattr(col, "query", lambda *a, where=None, **k: query(*a, where=_strip_scope(where), **k))
+    monkeypatch.setattr(memory_service, "_memory_visible_to_user", lambda _meta, _uid: True)
+    monkeypatch.setattr(memory_service, "is_guest_memory_user", lambda _uid: False)
+    import user_filters
+    monkeypatch.setattr(user_filters, "is_unidentified", lambda _uid: False)
+
+
+#: the reads another identity could use to reach A's fact once the wall is down
+OTHERS_SEE_IT_ON = ["search", "for_prompt"]
+
+
+@pytest.mark.parametrize("path", OTHERS_SEE_IT_ON)
+@pytest.mark.parametrize("who", sorted(OTHERS))
+def test_with_the_wall_down_only_the_forget_hides_the_fact_from_others(svc_unforgotten, monkeypatch, who, path):
+    _isolation_off(svc_unforgotten, monkeypatch)
+    assert FORGOTTEN_CANARY in PATHS[path](svc_unforgotten, OTHERS[who]), (
+        f"with the isolation off and nothing forgotten, {who} should read the fact on {path}: this setup proves nothing")
+    _forget(svc_unforgotten)
+    assert FORGOTTEN_CANARY not in PATHS[path](svc_unforgotten, OTHERS[who])
+
+
+def test_forget_stubbed_out_makes_the_forgotten_probes_fail(svc_unforgotten, monkeypatch):
+    """The negative control, in the file: with the forget a no-op the fact stays readable, so the absence assertions above
+    (and the 'before and after' pair) really do depend on the forget."""
+    monkeypatch.setattr(memory_space, "forget_row", lambda *_a, **_k: _noop())
+    with pytest.raises(AssertionError):
+        _forget(svc_unforgotten)
+    for path in A_SEES_IT_ON:
+        assert FORGOTTEN_CANARY in PATHS[path](svc_unforgotten, A), path
+
+
+async def _noop():
+    return "noop"
 
 
 # ── 5. "what do you remember about <A's name>" asked by another member: the brain's, never A's rows ───────────────────────
