@@ -156,6 +156,8 @@ def test_the_scan_budget_bounds_the_whole_scan_even_when_a_call_hangs(rig):
                    env=env, capture_output=True, text=True, timeout=60)
     assert time.monotonic() - t0 < 5.5, "the scan ends inside the 5 s budget, kill grace included (a call starts only with call + 2 s left)"
     assert wf.read_text().split()[0] in ("7", "8") and (not pf.exists() or pf.read_text() == ""), "nothing promoted, nothing lost"
+    assert subprocess.run(["flock", "-n", f"{wf}.scan", "true"]).returncode == 0, \
+        "review round 15: the leftover child does not hold the scan lock, so the next scan is not stalled"
 
 
 def test_a_pr_whose_thread_check_the_budget_cut_short_keeps_its_place(rig):
@@ -400,6 +402,7 @@ def test_autoland_skips_a_pr_of_a_running_voice_batch(rig):
     prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
     pending = rig.home / "voice-pending.txt"
     (rig.home / "queue-voice-batch.txt").write_text("7 /w/7 b7 pr7\n")
+    live = rig.home / "queue-voice-batch.live"
     holder = subprocess.Popen(["flock", str(rig.home / "voice-batch.lock"), "sleep", "30"], start_new_session=True)
     try:
         import time
@@ -407,7 +410,11 @@ def test_autoland_skips_a_pr_of_a_running_voice_batch(rig):
             if subprocess.run(["flock", "-n", str(rig.home / "voice-batch.lock"), "true"]).returncode: break
             time.sleep(0.1)
         run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
-        assert not pending.exists() or pending.read_text() == "", "batch running: autoland leaves it to the voice loop"
+        assert pending.read_text().startswith("7 "), "review round 15: lock held but no live marker = a build in progress; the file is the OLD batch"
+        pending.write_text("")
+        live.write_text("")
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert pending.read_text() == "", "batch running: autoland leaves it to the voice loop"
         (rig.home / "queue-voice-batch.txt").write_text("99 /w/99 b99 pr99\n")   # a batch of OTHER PRs (review round 10)
         run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
         assert pending.read_text().startswith("7 "), "not in the running batch: queued as on main, not delayed"

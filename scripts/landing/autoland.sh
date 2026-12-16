@@ -34,7 +34,8 @@ while [ "$(date +%s)" -lt "$STOP_AT" ]; do
       # batch file read here is never a stale one from before a build (if the build is waiting on this lock, an append here is
       # simply read into that batch).
       ( flock -w 10 9 || exit 0
-        if ! flock -n 6; then grep -qE "^$pr " "$P/queue-voice-batch.txt" 2>/dev/null && exit 0; fi
+        # lock held AND the live marker: the batch file is the running batch (during a build it is the previous one - not used)
+        if ! flock -n 6 && [ -e "$P/queue-voice-batch.live" ]; then grep -qE "^$pr " "$P/queue-voice-batch.txt" 2>/dev/null && exit 0; fi
         grep -qE "^$pr " "$P/voice-waiting.txt" 2>/dev/null && exit 0
         grep -qE "^$pr " "$P/voice-pending.txt" 2>/dev/null || { echo "$pr $LANDING_WORKTREES/land-$pr $br pr$pr" >> "$P/voice-pending.txt"; log "#$pr voice-path -> queued for the voice loop"; }
       ) 6>"$P/voice-batch.lock" 9>"$P/voice-pending.txt.lock"
