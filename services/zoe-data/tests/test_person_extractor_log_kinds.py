@@ -8,7 +8,7 @@ pytestmark = pytest.mark.ci_safe
 
 import person_extractor as pe
 
-MARKER = "zz-invented-marker-words-9"
+MARKER = "zzinventedmarkerwords"   # letters only: it would survive any stripping of hyphens or digits
 
 
 @pytest.mark.parametrize("raw,want", [("birthday", "birthday"), ("Preference", "preference"), ("spouse", "spouse"),
@@ -43,5 +43,7 @@ async def test_held_edge_log_never_carries_the_raw_kind(monkeypatch, caplog):
 @pytest.mark.asyncio
 async def test_non_name_skip_log_never_carries_the_raw_fact_type(caplog):
     with caplog.at_level(logging.DEBUG, logger=pe.logger.name):
-        await pe.apply_person_fact("He", MARKER, "likes tea", user_id="u1", source="t")
+        written = await pe.apply_person_fact("He", MARKER, "likes tea", user_id="u1", source="t")
+    assert written is False
+    assert "skipped non-name from the model (other)" in caplog.text    # the skip line was emitted: the code path ran
     assert MARKER not in caplog.text

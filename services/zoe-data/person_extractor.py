@@ -250,10 +250,6 @@ def _plausible_name_shape(name: str) -> bool:
     return not any(w.lower() in _NOT_IN_A_NAME for w in words)
 
 
-def pattern_label(fact_type: str) -> str:
-    return re.sub(r"[^a-z_]", "", (fact_type or "").lower())[:20] or "fact"
-
-
 #: Fact kinds the code itself defines; anything else a model supplies is logged as "other" (a model-supplied kind can carry
 #: a household member's words, so the raw string never reaches a log line).
 _LOGGABLE_KINDS = frozenset({"preference", "meeting", "gift_idea", "gift_given", "bucket", "bucket_list", "birthday", "work", "age", "name"})
