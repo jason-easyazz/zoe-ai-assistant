@@ -3142,10 +3142,31 @@ _REMINDER_CREATE_TIMES_RE = re.compile(
     rf"(?P<title>.+?)(?<!\bnext)(?<!\bthis)(?<!\blast)(?<!\bevery)(?<!\bcoming)[\s,]+(?:(?:on\s+)?(?P<day>{_CORRECTION_DAY})[\s,]+)?at\s+"
     rf"(?P<times>{_CORRECTION_TIME}(?:[\s,.]+{_CORRECTION_CUE}(?:[\s,.]+{_CORRECTION_CUE})*[\s,.]+(?:at\s+)?{_CORRECTION_TIME})*)"
     rf"(?:[\s,]+(?:on\s+)?(?P<day2>{_CORRECTION_DAY}))?[\s.!]*$", re.I)
+# "What did we settle on?" from a signed-in member (ZOE_REMINDER_CORRECTION, reminder_correction.settled_reply): answered from
+# THEIR reminder store, never from a transcript. The shape is matched first, so any other message reads no flag.
+_SETTLED_ON_RE = re.compile(
+    r"^(?:(?:so|ok|okay|hey|zoe|um|and)[\s,]+)*(?:what\s+(?:did|have)\s+we\s+(?:settled?|decided?|agreed?)(?:\s+on)?"
+    r"|what\s+time\s+did\s+we\s+(?:say|settle\s+on|decide(?:\s+on)?|agree(?:\s+on)?))(?:\s+again)?[\s?.!]*$", re.I)
 _JUST_SET_WINDOW_S = 120.0
 _JUST_SET_MAX = 256                    # members
 _JUST_SET_PER_MEMBER = 8               # conversations one member can have a just-set reminder in at once
 _JUST_SET_KEY = os.urandom(32)
+
+
+async def settled_on_reply(text: str, user: dict) -> Optional[str]:
+    """The answer to "what did we settle on?" (``_SETTLED_ON_RE``) from the member's own reminder store, or None: any other
+    message (no flag read), the flag off, a guest or panel account, nothing recent, or the store failing. Never raises."""
+    if not _SETTLED_ON_RE.match(str(text or "").strip()):
+        return None
+    try:
+        if not flag("ZOE_REMINDER_CORRECTION"):
+            return None
+        import reminder_correction
+
+        return await reminder_correction.settled_reply(user)
+    except Exception as exc:  # noqa: BLE001 - main's turn instead
+        logger.warning("settled_on failed: %s", _exc_tag(exc))
+        return None
 
 
 def _exc_tag(exc: BaseException) -> str:
@@ -3225,6 +3246,11 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     # a new create of this request is being attempted: "that" is no longer what the last attempt at it made
     conversation = str(getattr(intent, "conversation", "") or "")
     _forget_reminder_just_set(user_id, str(slots.get("title") or ""), conversation)
+    if conversation and flag("ZOE_REMINDER_CORRECTION"):
+        # A create is being attempted HERE: until it files its reminder's id below, this conversation's note holds NO id, so a
+        # correction ("No, four") after a create that was refused, failed or whose outcome is unknown asks and writes nothing,
+        # never edits another recent reminder of the member (reminder_correction.execute).
+        _note_reminder_just_set(user_id, "", "", conversation)
     if slots.get("unsupported_recurrence"):
         return (
             f"I can't repeat a reminder {slots['unsupported_recurrence']} yet, so I haven't set it. "

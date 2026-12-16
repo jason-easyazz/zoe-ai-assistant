@@ -281,6 +281,56 @@ def test_a_failed_create_is_never_spoken_as_set(pick, monkeypatch):
     assert reply == svc.SPOKEN["create_unsure"] and "set" not in reply.split("saved")[0] and _active(pick) == []
 
 
+@pytest.mark.parametrize("failure", ["raises", "refused"])
+def test_a_correction_after_a_failed_second_create_asks_and_never_edits_the_first(pick, monkeypatch, failure):
+    """Review (Codex, #3006): set A, then a second create that fails or is refused, then "No, four": the failed create dropped the
+    conversation's note, so the store fallback found A (made seconds ago) and moved it. The create just before the correction made
+    nothing: one question, nothing written, A untouched."""
+    panel = Panel()
+    panel.say("Remind me to call Sam Friday at three.")
+    (made,) = _active(pick)
+
+    async def fail(*_a, **_k):
+        if failure == "refused":
+            raise svc.ReminderRefused("not_owner")
+        raise RuntimeError("the store is down")
+    monkeypatch.setattr(svc, "create_reminder_record", fail)
+    name, _ = panel.say("Remind me to feed the cat Friday at nine.")
+    assert name == "reminder_create"
+    name, reply = panel.say("No, four.")
+    assert name == "reminder_correct" and reply == svc.SPOKEN["correct_which"]
+    assert _active(pick) == [made] and len(_unfired(pick)) == 1                 # A still Friday 15:00, its one job kept
+
+
+@pytest.mark.parametrize("said", ["Remind me to call Sam on December 20 at 15:00",
+                                  "Remind me to call Sam on December 20 at three, no, four",
+                                  "Remind me to call Sam on the third of December at three, no, four",
+                                  "Remind me to call Sam on the 3rd at three, no, four",
+                                  "Remind me to call Sam next week at three, no, four"])
+def test_an_explicit_date_is_never_defaulted_to_today(said):
+    """Review (Codex, #3006): a date this parser does not read ("on December 20") was left in the title and the reminder set for
+    TODAY. Such words are not this parser's: None, and main's parsers read the date."""
+    import reminder_correction as rc
+    from datetime import date
+
+    assert rc.create_slots(said, today=date(2026, 12, 16)) is None
+
+
+def test_settled_question_is_recognised_in_the_intent_router_and_reads_no_flag_otherwise(pick, monkeypatch):
+    """Review (Codex, #3006): the sentence shape lives in ``intent_router`` (no NLU in a router); chat only presents the answer."""
+    import typed_env
+    from routers import chat
+
+    assert not hasattr(chat, "_SETTLED_ON_RE")
+    Panel().say("Remind me to call Sam Friday at three.")
+    assert asyncio.run(ir.settled_on_reply("What did we settle on?", {"user_id": A, "role": "admin"})).endswith("at 3 pm.")
+    reads = []
+    real = typed_env.flag
+    monkeypatch.setattr(ir, "flag", lambda name, *a, **k: reads.append(name) or real(name, *a, **k))
+    assert asyncio.run(ir.settled_on_reply("what did we have for dinner", {"user_id": A, "role": "admin"})) is None
+    assert reads == []
+
+
 def test_the_voice_fallback_for_no_answer_says_not_saved():
     src = (ir.__file__.rsplit("/", 1)[0] + "/routers/voice_tts.py")
     text = open(src, encoding="utf-8").read()

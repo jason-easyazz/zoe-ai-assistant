@@ -1,7 +1,8 @@
 """A spoken correction edits the reminder just set; a signed-in member can ask what was settled (``ZOE_REMINDER_CORRECTION``).
 
 Owner milestone "She can pick up where we left off" (issue #2979). Default OFF: nothing here is imported or run with the flag
-off (``intent_router`` and ``routers/chat.py`` match a narrow sentence shape first, then read the flag once).
+off (``intent_router`` matches a narrow sentence shape first, then reads the flag once; ``routers/chat.py`` only presents
+``intent_router.settled_on_reply``).
 
   * **Correction after the save** ("No, four" / "make it 4 pm" / "actually 4:30"): the reminder THIS conversation just set (the
     ``intent_router`` just-set note, 120 s, in memory) is EDITED through ``reminder_service.update_reminder_record``, the one edit
@@ -11,6 +12,8 @@ off (``intent_router`` and ``routers/chat.py`` match a narrow sentence shape fir
   * **No note** (a restart dropped it, or the context moved on): the member's own newest reminder created in the last
     ``JUST_NOW_S`` seconds, read from the store. None, or two or more: one short question, nothing written. A conversation whose
     last create made nothing (refused, failed, cancelled) is asked too: the store is not searched past what this conversation did.
+  * **A create that made nothing** (refused, failed, outcome unknown): the create executor leaves this conversation's note with NO
+    id (flag on), so the next correction asks; the store fallback is never reached.
   * **Correction before the save** ("... Friday at three, no, four"): ``create_slots`` reads the LAST time; one create.
   * **A bare hour** ("at three", "four"): with a stored time, 1-11 keeps that time's half of the day (the event card's rule,
     ``panel_event_card._bare_hour_keeps_afternoon``); on a create, the calendar's appointment rule
@@ -35,6 +38,13 @@ SETTLED_WINDOW_H = 12     # "what did we settle on": a reminder created or chang
 _HOUR_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
                "eleven": 11, "twelve": 12}
 _MINUTE_WORDS = {"fifteen": 15, "thirty": 30, "forty five": 45, "fortyfive": 45}
+# A date the create-time parser does not read (it reads only weekday / today / tomorrow): a month, an ordinal day, a holiday.
+# ``intent_router._TITLE_SAYS_WHEN_RE`` already refuses any digit, day, part of day and day modifier.
+_TITLE_NAMES_A_DATE_RE = re.compile(
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|"
+    r"sept?|oct|nov|dec|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|"
+    r"fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|thirtieth|christmas|easter|birthday|"
+    r"anniversary|new\s+year'?s?)\b", re.I)
 _CLOCK_RE = re.compile(
     r"(?P<h>\d{1,2}|" + "|".join(_HOUR_WORDS) + r")(?::(?P<m>\d{2})|\s+(?P<mw>fifteen|thirty|forty[- ]?five))?"
     r"\s*(?P<s>am|pm|o'?\s?clock)?")
@@ -69,7 +79,8 @@ def clock(words: str, anchor: Optional[str] = None) -> Optional[str]:
 
 def create_slots(raw: str, today: Optional[date] = None) -> Optional[dict]:
     """``{"title", "date", "time"}`` for "remind me to <title> [on] <day> at <time>[, no, <time>...]" when the words carry a
-    correction or a bare hour (anything else stays with main's parsers: None). The LAST time said wins: one create."""
+    correction or a bare hour (anything else stays with main's parsers: None). The LAST time said wins: one create. A title that
+    says more about WHEN (a month, an ordinal, a number, "next week") is main's too: an explicit date is never read as today."""
     import intent_router as ir
 
     m = ir._REMINDER_CREATE_TIMES_RE.match(" ".join(str(raw or "").split()))
@@ -81,8 +92,9 @@ def create_slots(raw: str, today: Optional[date] = None) -> Optional[dict]:
         return None                                   # one explicit time: main's parsers, as before
     hhmm = clock(last)
     title = m.group("title").strip(" ,.-")
-    if not hhmm or not title or re.search(rf"\b(?:{ir._CORRECTION_DAY})$", title, re.I):
-        return None                                   # "next Friday" / "this Friday": a day this parser does not read
+    if not hhmm or not title or ir._TITLE_SAYS_WHEN_RE.search(title) or _TITLE_NAMES_A_DATE_RE.search(title):
+        return None                                   # the title says more about WHEN ("on December 20", "on the third", "next
+                                                      # Friday", a number): a day this parser does not read, never today
     if today is None:
         from proactive.triggers.reminder_scan import zoe_now
 

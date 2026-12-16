@@ -31,6 +31,7 @@ import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
 from intent_router import in_conversation as _in_conversation
+from intent_router import settled_on_reply as _settled_on_reply
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -1648,30 +1649,15 @@ async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: st
         await db.commit()
 
 
-# "What did we settle on?" from a signed-in member (ZOE_REMINDER_CORRECTION, reminder_correction.settled_reply): answered from
-# THEIR reminder store, never from a transcript. The shape is matched first, so any other message reads no flag.
-_SETTLED_ON_RE = re.compile(
-    r"^(?:(?:so|ok|okay|hey|zoe|um|and)[\s,]+)*(?:what\s+(?:did|have)\s+we\s+(?:settled?|decided?|agreed?)(?:\s+on)?"
-    r"|what\s+time\s+did\s+we\s+(?:say|settle\s+on|decide(?:\s+on)?|agree(?:\s+on)?))(?:\s+again)?[\s?.!]*$", re.I)
-
-
 async def _settled_on(message: str, user: dict):
-    """The fast-tier result for "what did we settle on?" (an object with ``reply``), or None: any other message, the flag off,
-    a guest or panel account, nothing recent, or the store failing. Never raises."""
-    if not _SETTLED_ON_RE.match(str(message or "").strip()):
+    """The fast-tier result for "what did we settle on?" (an object with ``reply``), or None. Recognition and the answer are
+    ``intent_router.settled_on_reply``'s (ZOE_REMINDER_CORRECTION); this only presents it. Never raises."""
+    reply = await _settled_on_reply(message, user)
+    if not reply:
         return None
-    try:
-        from typed_env import flag
-        if not flag("ZOE_REMINDER_CORRECTION"):
-            return None
-        import reminder_correction
-        from types import SimpleNamespace
+    from types import SimpleNamespace
 
-        reply = await reminder_correction.settled_reply(user)
-        return SimpleNamespace(reply=reply, tier="settled", ui=None) if reply else None
-    except Exception as exc:  # noqa: BLE001 - main's turn instead
-        logger.warning("settled_on failed: %s", type(exc).__name__)
-        return None
+    return SimpleNamespace(reply=reply, tier="settled", ui=None)
 
 
 def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
