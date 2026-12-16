@@ -41,11 +41,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SETUP_REL = "scripts/setup"
 # What the panel runs from this repo: the daemon, every sibling module it imports (a partial
-# deploy silently disables announce polling / enrolment), the flag-dark ResNet34 embedder and
-# its public artifacts + fetch helper, the hand-run enrolment flow, and the pip manifest.
-SHIPPED_FILES = ("zoe_voice_daemon.py", "zoe_voice_announce.py", "zoe_voice_enroll_mode.py",
-                 "zoe_enroll_flow.py", "zoe_speaker_resnet34.py", "zoe_speaker_resnet34_artifacts.json",
-                 "fetch_speaker_models.sh", "pi-requirements.txt")
+# deploy silently disables announce polling / enrolment / the reflex shadow), the flag-dark ResNet34
+# embedder and its public artifacts + fetch helper, the hand-run enrolment flow, and the pip manifest.
+SHIPPED_FILES = ("zoe_voice_daemon.py", "zoe_voice_announce.py", "zoe_voice_reflex.py",
+                 "zoe_voice_enroll_mode.py", "zoe_enroll_flow.py", "zoe_speaker_resnet34.py",
+                 "zoe_speaker_resnet34_artifacts.json", "fetch_speaker_models.sh", "pi-requirements.txt")
 DAEMON = "zoe_voice_daemon.py"
 REQUIREMENTS = "pi-requirements.txt"
 BUILD_FILE = "BUILD.json"
