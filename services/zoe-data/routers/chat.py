@@ -1651,6 +1651,16 @@ async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: st
         await db.commit()
 
 
+def _settled_on_enabled() -> bool:
+    """ZOE_REMINDER_CORRECTION, read inline before any await: with it off a chat turn pays this one read and nothing else."""
+    try:
+        from typed_env import flag as _flag
+
+        return bool(_flag("ZOE_REMINDER_CORRECTION"))
+    except Exception:  # noqa: BLE001 - main's turn
+        return False
+
+
 async def _settled_on(message: str, user: dict):
     """The fast-tier result for "what did we settle on?" (an object with ``reply``), or None. Recognition and the answer are
     ``intent_router.settled_on_reply``'s (ZOE_REMINDER_CORRECTION); this only presents it. Never raises."""
@@ -1851,7 +1861,7 @@ async def chat_stream_generator(
             # only confident matches short-circuit; otherwise None → hybrid unchanged.
             try:
                 import fast_tiers as _fast_path
-                _fp_res = await _settled_on(message_for_processing, user) or await _fast_path.resolve(
+                _fp_res = (await _settled_on(message_for_processing, user) if _settled_on_enabled() else None) or await _fast_path.resolve(
                     message_for_processing, user_id, session_id,
                     channel=channel,
                 )
@@ -2735,7 +2745,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 _fp_res = None
                 try:
                     import fast_tiers as _fast_path
-                    _fp_res = await _settled_on(message_for_processing, user) or await _fast_path.resolve(
+                    _fp_res = (await _settled_on(message_for_processing, user) if _settled_on_enabled() else None) or await _fast_path.resolve(
                         message_for_processing, user_id, session_id,
                         channel=req_channel,
                     )

@@ -520,3 +520,18 @@ def test_voice_command_end_to_end_flag_off_no_four_is_not_an_edit(pick, monkeypa
     before = _active(pick)
     second = asyncio.run(rig.voice("No, four."))
     assert second.stage != "voice:reminder_correct" and _active(pick) == before
+
+
+def test_flag_off_chat_turn_awaits_nothing_for_settled_on(monkeypatch):
+    """Flag off: the chat fast-tier line reads the flag once and never awaits the settled-on path (both call sites)."""
+    import inspect
+    from routers import chat
+
+    monkeypatch.delenv("ZOE_REMINDER_CORRECTION", raising=False)
+    assert chat._settled_on_enabled() is False
+    monkeypatch.setenv("ZOE_REMINDER_CORRECTION", "1")
+    assert chat._settled_on_enabled() is True
+    src = inspect.getsource(chat)
+    gated = "(await _settled_on(message_for_processing, user) if _settled_on_enabled() else None)"
+    assert src.count(gated) == 2
+    assert src.count("await _settled_on(") == 2          # no ungated call left
