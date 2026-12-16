@@ -4,10 +4,13 @@ bank sha, and the shared trim rule equals the daemon's own on synthetic PCM.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
+import logging
 import math
+import os
 import random
 import re
 import struct
@@ -220,25 +223,67 @@ def test_the_trim_constants_are_pinned_to_the_daemon_source():
     assert (RX.TRIM_KEEP_TAIL_MS, RX.TRIM_LEAD_GUARD_MS, RX.TRIM_PEAK_FRACTION, RX.TRIM_FLOOR) == (130, 20, 0.02, 96)
 
 
-@pytest.fixture(scope="module")
-def daemon():
-    pytest.importorskip("numpy")
-    pytest.importorskip("requests")
+@contextlib.contextmanager
+def _isolated_daemon_import(log_path):
+    """Import the panel daemon with ZOE_VOICE_LOG (read at import time) pointed at ``log_path``; on exit restore the
+    root logger's handlers/level, the env var and the pyaudio stub so nothing leaks into later tests."""
     fake = types.ModuleType("pyaudio")
     fake.paInt16 = 8
     fake.PyAudio = object
     saved = sys.modules.get("pyaudio")
+    root = logging.getLogger()
+    handlers_before = list(root.handlers)
+    level_before = root.level
+    prev_log_env = os.environ.get("ZOE_VOICE_LOG")
+    os.environ["ZOE_VOICE_LOG"] = str(log_path)
     sys.modules["pyaudio"] = fake
     try:
         spec = importlib.util.spec_from_file_location("zoe_voice_daemon_trim_under_test", _DAEMON)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        yield mod
     finally:
         if saved is None:
             sys.modules.pop("pyaudio", None)
         else:
             sys.modules["pyaudio"] = saved
-    return mod
+        if prev_log_env is None:
+            os.environ.pop("ZOE_VOICE_LOG", None)
+        else:
+            os.environ["ZOE_VOICE_LOG"] = prev_log_env
+        for h in list(root.handlers):
+            if h not in handlers_before:
+                root.removeHandler(h)
+                h.close()
+        root.setLevel(level_before)
+
+
+@pytest.fixture(scope="module")
+def daemon(tmp_path_factory):
+    pytest.importorskip("numpy")
+    pytest.importorskip("requests")
+    with _isolated_daemon_import(tmp_path_factory.mktemp("voice_log") / "voice.log") as mod:
+        yield mod
+
+
+def test_the_daemon_import_writes_only_to_tmp_and_leaks_no_handler(tmp_path):
+    pytest.importorskip("numpy")
+    pytest.importorskip("requests")
+    root = logging.getLogger()
+    before = list(root.handlers)
+    level = root.level
+    env_before = os.environ.get("ZOE_VOICE_LOG")
+    log_path = tmp_path / "voice.log"
+    with _isolated_daemon_import(log_path):
+        added = [h for h in root.handlers if h not in before]
+        files = [Path(h.baseFilename) for h in added if isinstance(h, logging.FileHandler)]
+        assert files == [log_path]                      # the daemon's own file handler went to tmp, nowhere else
+        assert os.environ["ZOE_VOICE_LOG"] == str(log_path)
+    assert root.handlers == before                      # no handler leaks
+    assert root.level == level
+    assert os.environ.get("ZOE_VOICE_LOG") == env_before
+    assert log_path.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["voice.log"]
 
 
 def _cases():
