@@ -121,6 +121,41 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     assert (rig.home / "queue-voice-batch.txt").read_text().split()[0] == "8", "answered: 8 is back in this cycle's batch"
 
 
+def test_an_rc6_pr_whose_waiting_lock_times_out_goes_back_in_the_queue(tmp_path):
+    """review round 9: if voice-waiting.txt's lock cannot be had, the rc 6 PR must still get a next place (pending), not vanish."""
+    rig = Rig(tmp_path)
+    (rig.home / "voice-day-ok").write_text(DAY + "\n")
+    shutil.copytree(LANDING, tmp_path / "landing-copy")
+    # the stub lander grabs the waiting lock in the background (after the batch build) and exits 6
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text(
+        '( flock "$ZOE_LANDING_HOME/voice-waiting.txt.lock" sleep 4 >/dev/null 2>&1 & ); sleep 0.5; exit 6\n')
+    rig.set_state({"prs": {"8": {"headRefOid": "8" * 40}}, "threads": {"8": {"total": 1, "unresolved": [0]}}})
+    (rig.home / "voice-pending.txt").write_text("8 /w/8 b8 pr8\n")
+    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON,
+                  LANDING_WAITING_EVERY_S="999999", LANDING_WAITING_LOCK_S="1")
+    r = subprocess.run(["bash", str(tmp_path / "landing-copy" / "after_voice_more.sh")], env=env, cwd=rig.repo,
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (rig.home / "voice-pending.txt").read_text().split()[0] == "8", "lock timed out: back in the queue, not lost"
+    assert not (rig.home / "voice-waiting.txt").exists() or "8 " not in (rig.home / "voice-waiting.txt").read_text()
+    assert "rc 6 but voice-waiting.txt was locked - re-queued instead" in (rig.home / "logs" / "land_queue.log").read_text()
+
+
+def test_the_scan_budget_bounds_the_whole_scan_even_when_a_call_hangs(rig):
+    """review round 9: each GitHub call gets only the budget time left, so a hanging call cannot stretch the scan past it."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n")
+    shim = rig.tmp / "slow-bin"; shim.mkdir()
+    (shim / "gh").write_text("#!/bin/bash\nsleep 20\n"); (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="3"); env["PATH"] = f"{shim}:{env['PATH']}"
+    t0 = time.monotonic()
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert time.monotonic() - t0 < 7, "the scan stops at the 3 s budget (+ the 1 s kill grace), not 15 s per call"
+    assert wf.read_text().split()[0] in ("7", "8") and (not pf.exists() or pf.read_text() == ""), "nothing promoted, nothing lost"
+
+
 def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     """after_voice_more.sh for real (one cycle, the REAL land_queue.sh): a PR on the hold list is skipped by the queue
     (rc 10) and must leave voice-pending.txt EMPTY with one log line - re-queueing it looped every cycle and a

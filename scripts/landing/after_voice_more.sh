@@ -38,8 +38,11 @@ while true; do
       retry-once) echo "[$(date '+%F %T')] voice-loop #$pr speed-only probe fail - ONE automatic re-queue" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/voice-pending.txt";;
       requeue-front) echo "[$(date '+%F %T')] voice-loop #$pr probe passed but not merged - re-queued at the FRONT" >> "$LANDING_LOG"; echo "$pr $rest" >> "$P/queue-voice-front.txt";;
       drop) :;;
-      drop-waiting) landing_waiting_add "$P/voice-waiting.txt" "$pr $rest"
-        echo "[$(date '+%F %T')] voice-loop #$pr draft or unresolved review thread(s) - dropped from the voice queue to voice-waiting.txt (re-queued once answered)" >> "$LANDING_LOG";;
+      drop-waiting) if landing_waiting_add "$P/voice-waiting.txt" "$pr $rest"; then
+          echo "[$(date '+%F %T')] voice-loop #$pr draft or unresolved review thread(s) - dropped from the voice queue to voice-waiting.txt (re-queued once answered)" >> "$LANDING_LOG"
+        else   # waiting lock not had: it must still have a next place - back in the queue (one more lander run beats a stranded PR)
+          echo "$pr $rest" >> "$P/voice-pending.txt"; echo "[$(date '+%F %T')] voice-loop #$pr rc 6 but voice-waiting.txt was locked - re-queued instead" >> "$LANDING_LOG"
+        fi;;
       drop-held) echo "[$(date '+%F %T')] voice-loop #$pr on a hold list - dropped from the voice queue (autoland re-queues it once released)" >> "$LANDING_LOG";;
       *) echo "$pr $rest" >> "$P/voice-pending.txt";;
     esac

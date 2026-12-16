@@ -79,7 +79,7 @@ PY
 # landing_waiting_add <waiting-file> <line>: append under the waiting file's lock (the promoter rewrites that file).
 # Every writer of the waiting file bumps "$1.gen" under the lock, so a promoter scan that raced a change can tell and throw its result away.
 landing_waiting_add(){
-  ( flock -w 60 8 || exit 1; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1"; landing_waiting_bump "$1" ) 8>"$1.lock"
+  ( flock -w "${LANDING_WAITING_LOCK_S:-60}" 8 || exit 1; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1"; landing_waiting_bump "$1" ) 8>"$1.lock"
 }
 landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > "$1.gen"; }
 
@@ -87,11 +87,13 @@ landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > 
 # moves to the promoted file (one log line); the voice loop folds that file into its next batch. Merged/closed PRs are dropped;
 # anything else (draft, open or unreadable threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it runs)
 # to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND; the GitHub checks run WITHOUT the lock, which is held
-# only for the final file update (so the batch build never waits on GitHub). Bounded: at most once every LANDING_WAITING_EVERY_S
-# (300 s), each gh call capped at 15 s, the whole scan at LANDING_WAITING_BUDGET_S (30 s); PRs the budget did not reach go FIRST
-# next time. (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
+# only for the snapshot and the final file update (so the batch build never waits on GitHub). Bounded: at most once every
+# LANDING_WAITING_EVERY_S (300 s), and only when the voice loop starts a cycle (between batches, when no other lane is busy) - so a
+# long batch or chain delays it; the GitHub calls together never run past LANDING_WAITING_BUDGET_S (30 s: each call gets only the
+# time left), plus at most two 10 s lock waits. PRs the budget did not reach go FIRST next time. (Internal shell variables, not
+# ZOE_ flags - like LANDING_BATCH_MAX.)
 landing_promote_waiting(){
-  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n promote="" gone="" checked=""
+  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n left promote="" gone="" checked=""
   [ -s "$wf" ] || return 0
   exec 7>"$wf.scan"; flock -n 7 || return 0                       # one scan at a time
   now=$(date +%s)
@@ -99,21 +101,22 @@ landing_promote_waiting(){
   echo "$now" > "$stamp"
   local snap gen0; snap=$(mktemp) || { exec 7>&-; return 0; }
   # snapshot the file and its generation together, under the lock
-  ( flock -w 60 8 || exit 1; cat "$wf" > "$snap"; cat "$wf.gen" 2>/dev/null || echo 0 ) 8>"$wf.lock" > "$snap.gen" || { rm -f "$snap" "$snap.gen"; exec 7>&-; return 0; }
+  ( flock -w 10 8 || exit 1; cat "$wf" > "$snap"; cat "$wf.gen" 2>/dev/null || echo 0 ) 8>"$wf.lock" > "$snap.gen" || { rm -f "$snap" "$snap.gen"; exec 7>&-; return 0; }
   gen0=$(cat "$snap.gen"); rm -f "$snap.gen"
   while read -r pr rest; do
     [ -z "$pr" ] && continue
-    [ $(( $(date +%s) - now )) -ge "${LANDING_WAITING_BUDGET_S:-30}" ] && break
+    left=$(( ${LANDING_WAITING_BUDGET_S:-30} - ($(date +%s) - now) )); [ "$left" -ge 1 ] || break
     checked="$checked $pr"
-    st=$(timeout 15 gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || continue
+    st=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' 2>/dev/null) || continue
     case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) continue;; esac
-    n=$(timeout 15 bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
+    left=$(( ${LANDING_WAITING_BUDGET_S:-30} - ($(date +%s) - now) )); [ "$left" -ge 1 ] || break
+    n=$(timeout -k 1 "$(( left < 15 ? left : 15 ))" bash "$LANDING_DIR/threads.sh" --count "$pr" 2>/dev/null) || n=unreadable
     [ "$n" = 0 ] && promote="$promote $pr"
   done < "$snap"
   rm -f "$snap"
   # apply only if nobody changed the waiting file since the snapshot (an explicit re-queue may have run the PR and put a FRESH rc 6
   # entry back, whose threads this scan never saw). On a change the whole result is dropped and the next cycle scans again.
-  ( flock -w 60 8 || exit 1
+  ( flock -w 10 8 || exit 1
     [ "$(cat "$wf.gen" 2>/dev/null || echo 0)" = "$gen0" ] || { echo 0 > "$stamp"; exit 1; }
     awk -v promote="$promote" -v gone="$gone" -v checked="$checked" -v mf="$mf" '
       BEGIN{ split(promote,a," "); for(k in a) P[a[k]]=1; split(gone,b," "); for(k in b) G[b[k]]=1; split(checked,c," "); for(k in c) C[c[k]]=1 }
