@@ -170,24 +170,32 @@ def _load_home_write_guard():
     """tools/ci/home_write_guard.py, loaded by path (one module however many lanes' conftests load it)."""
     import importlib.util
     name = "zoe_home_write_guard"
+    src = os.path.join(PROJECT_ROOT, "tools", "ci", "home_write_guard.py")
     if name not in sys.modules:
-        spec = importlib.util.spec_from_file_location(name, os.path.join(PROJECT_ROOT, "tools", "ci", "home_write_guard.py"))
+        if not os.path.isfile(src):
+            return None          # a copy of this conftest outside the repo (the isolation tests copy it into a bare tree): no guard
+        spec = importlib.util.spec_from_file_location(name, src)
         sys.modules[name] = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(sys.modules[name])
     return sys.modules[name]
 
 
 _home_write_guard = _load_home_write_guard()
-_home_write_guard.install(checkout=PROJECT_ROOT)
+if _home_write_guard is not None:
+    _home_write_guard.install(checkout=PROJECT_ROOT)
 # test_sys_modules_stub_guard.py builds two throwaway suites INSIDE tests/unit on purpose (they must run under this lane's
 # conftest.py) and removes them: the one deliberate writer into the checkout.
-_home_write_guard.allow(os.path.join(PROJECT_ROOT, "tests", "unit", "stubguard_"))
+if _home_write_guard is not None:
+    _home_write_guard.allow(os.path.join(PROJECT_ROOT, "tests", "unit", "stubguard_"))
 
 
 @pytest.fixture(autouse=True)
 def _no_writes_under_the_real_home_or_the_checkout(request):
     """A ``ci_safe`` test that writes under the real home directory or into the checkout fails, naming the path
     (tools/ci/home_write_guard.py). Unmarked tests are not enforced: they run only on the device, where their writes were never measured."""
+    if _home_write_guard is None:
+        yield
+        return
     yield from _home_write_guard.fixture_body(enforce=request.node.get_closest_marker("ci_safe") is not None)
 
 

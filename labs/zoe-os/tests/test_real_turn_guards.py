@@ -13,6 +13,10 @@ import real_turn as rt
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     from types import SimpleNamespace
+    # take_lock / lab_directory open a bare file name relative to a directory descriptor; the home-write guard sees only that bare
+    # name and resolves it against the working directory (the checkout), and a labs test is not under its fixture, so the
+    # "write" surfaced as an error on the first tests/unit test. Run from a temp directory so the bare name resolves under tmp_path.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rt, "STATE_DIR", tmp_path, raising=False)
     monkeypatch.setattr(rt, "PRIVATE_TOOLS_DIR", tmp_path / "private", raising=False)
     monkeypatch.setattr(rt, "cache_state", lambda *_: {})

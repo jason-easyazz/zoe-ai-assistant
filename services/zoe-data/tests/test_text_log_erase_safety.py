@@ -13,6 +13,16 @@ import pytest
 
 import local_text_logs as ltl
 
+
+@pytest.fixture(autouse=True)
+def _cwd_is_a_temp_dir(tmp_path, monkeypatch):
+    """The capture pair is written through a directory descriptor (``local_text_logs.write_capture_pair`` opens a bare
+    ``tg-<stamp>-<pid>.wav`` relative to it), and the home-write guard sees only that bare name and resolves it against the
+    working directory - the checkout. Run from a temp directory so the name resolves under tmp_path, as the real write does."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
 pytestmark = pytest.mark.ci_safe
 SVC = Path(__file__).resolve().parents[1]
 

@@ -44,6 +44,16 @@ def _fake_ffmpeg(calls, *, rc=0, output=None, write_seconds=2.0):
     return run
 
 
+@pytest.fixture(autouse=True)
+def _cwd_is_a_temp_dir(tmp_path, monkeypatch):
+    """The capture pair is written through a directory descriptor (``local_text_logs.write_capture_pair`` opens a bare
+    ``tg-<stamp>-<pid>.wav`` relative to it), and the home-write guard sees only that bare name and resolves it against the
+    working directory - the checkout. Run from a temp directory so the name resolves under tmp_path, as the real write does."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+
 @pytest.fixture
 def client(monkeypatch, tmp_path):
     monkeypatch.setenv("ZOE_TELEGRAM_MEDIA", "1")
