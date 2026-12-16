@@ -28,7 +28,7 @@ def fake_home(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     guard.take()                                      # start from a clean slate
-    monkeypatch.setattr(state, "homes", state.homes + (str(home),))
+    monkeypatch.setattr(state, "homes", state.homes + (os.path.realpath(home),))     # roots are stored real, as install does
     yield home
     guard.take()                                      # what this test wrote on purpose is not the lane fixture's business
 
@@ -102,7 +102,7 @@ def test_a_write_into_the_checkout_is_refused_wherever_the_checkout_sits(tmp_pat
     checkout = tmp_path / "checkout"
     (checkout / "services" / "zoe-data" / "data").mkdir(parents=True)
     guard.take()
-    monkeypatch.setattr(state, "checkouts", [*state.checkouts, str(checkout)])
+    monkeypatch.setattr(state, "checkouts", [*state.checkouts, os.path.realpath(checkout)])
     (checkout / "services" / "zoe-data" / "data" / "music_prefs.json").write_text("{}")
     (checkout / ".pytest_cache").mkdir()                               # pytest's own cache is not a leak
     (checkout / ".git").mkdir()                                        # nor is git's own directory: the affected-tests selector
@@ -307,3 +307,96 @@ def test_control_a_dir_fd_write_into_a_guarded_root_is_not_seen_when_recording_i
     monkeypatch.setattr(guard._state(), "enabled", False)
     _dirfd_bare_write(fake_home, "tg-4.wav")
     assert guard.take() == []
+
+
+# ── sqlite ``file:`` URIs name a file on disk too ───────────────────────────────────────────────────────────────────────
+def test_an_on_disk_sqlite_uri_database_is_recorded_in_every_spelling(fake_home, monkeypatch):
+    sqlite3.connect(f"file:{fake_home}/a.db?mode=rwc", uri=True).close()
+    sqlite3.connect(f"file://{fake_home}/b.db", uri=True).close()
+    sqlite3.connect(f"file://localhost{fake_home}/c%20d.db?cache=shared", uri=True).close()   # percent-decoded
+    monkeypatch.chdir(fake_home)
+    sqlite3.connect("file:rel.db", uri=True).close()                              # relative: the cwd
+    got = guard.take()
+    assert [(e, os.path.basename(p)) for e, p, _t in got] == [
+        ("sqlite3.connect", "a.db"), ("sqlite3.connect", "b.db"), ("sqlite3.connect", "c d.db"), ("sqlite3.connect", "rel.db")]
+    assert all(os.path.dirname(p) == str(fake_home) for _e, p, _t in got)
+
+
+def test_control_in_memory_and_read_only_sqlite_uris_are_not_recorded(fake_home):
+    sqlite3.connect(fake_home / "existing.db").close()
+    guard.take()
+    sqlite3.connect(f"file:{fake_home}/existing.db?mode=ro", uri=True).close()       # a read
+    sqlite3.connect("file::memory:?cache=shared", uri=True).close()
+    sqlite3.connect(f"file:{fake_home}/mem1?mode=memory&cache=shared", uri=True).close()
+    sqlite3.connect(":memory:").close()
+    assert guard.take() == []
+    assert not (fake_home / "mem1").exists()
+
+
+# ── symlinks: the target and the roots are compared in the same (real) form ────────────────────────────────────────────
+def test_a_write_through_a_symlink_into_a_guarded_root_is_recorded_at_its_real_path(fake_home, tmp_path, monkeypatch):
+    door = tmp_path / "door"
+    door.symlink_to(fake_home, target_is_directory=True)            # outside every root, pointing into the home
+    guard.take()
+    (door / "abs.json").write_text("{}")
+    (door / "sub").mkdir()
+    sqlite3.connect(door / "via.db").close()
+    monkeypatch.chdir(tmp_path)
+    Path("door/rel.json").write_text("{}")                          # relative, through the same link
+    got = guard.take()
+    assert sorted((e, p) for e, p, _t in got) == sorted([
+        ("open for writing", str(fake_home / "abs.json")), ("os.mkdir", str(fake_home / "sub")),
+        ("sqlite3.connect", str(fake_home / "via.db")), ("open for writing", str(fake_home / "rel.json"))]), got
+
+
+def test_a_write_through_a_symlinked_spelling_of_the_root_itself_is_recorded(tmp_path, monkeypatch):
+    """The root is registered by its real path; a write that names it through a symlink (``$HOME`` on a symlinked mount)
+    is the same place."""
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    alias = tmp_path / "alias-home"
+    alias.symlink_to(real_home, target_is_directory=True)
+    state = guard._state()
+    guard.take()
+    monkeypatch.setattr(state, "homes", state.homes + (os.path.realpath(real_home),))
+    (alias / "state.json").write_text("{}")
+    assert [(e, p) for e, p, _t in guard.take()] == [("open for writing", str(real_home / "state.json"))]
+
+
+def test_control_a_symlink_itself_is_judged_where_it_sits_not_where_it_points(fake_home, tmp_path):
+    """remove/rename/symlink act on the link, so a link IN the home that points outside is still a write in the home, and a
+    write through a link in the home that points OUTSIDE lands outside and is not recorded."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, fake_home / "out")
+    (fake_home / "out" / "fine.json").write_text("{}")             # lands in ``outside``
+    os.remove(fake_home / "out")
+    got = guard.take()
+    assert [(e, p) for e, p, _t in got] == [("os.symlink", str(fake_home / "out")), ("os.remove", str(fake_home / "out"))], got
+
+
+def test_an_allow_prefix_given_through_a_symlink_matches_the_real_path(fake_home, tmp_path, monkeypatch):
+    state = guard._state()
+    (fake_home / "ok").mkdir()
+    link = tmp_path / "link-home"
+    link.symlink_to(fake_home, target_is_directory=True)
+    guard.take()
+    monkeypatch.setattr(state, "extra_allowed", list(state.extra_allowed))
+    guard.allow(str(link / "ok" / "allowed_"))
+    (fake_home / "ok" / "allowed_1.json").write_text("{}")
+    (fake_home / "ok" / "other.json").write_text("{}")
+    assert [os.path.basename(p) for _e, p, _t in guard.take()] == ["other.json"]
+
+
+# ── the shard ledger is one file, not a directory ──────────────────────────────────────────────────────────────────────
+def test_the_shard_ledger_exempts_only_its_own_file_not_its_directory(fake_home, monkeypatch):
+    ledger = fake_home / "ci" / "ledger.json"
+    monkeypatch.setenv("PYTEST_SHARD_LEDGER", str(ledger))
+    state = guard._State()                                          # built fresh: it reads the env (writes nothing)
+    state.homes = (os.path.realpath(fake_home),)
+    real = os.path.realpath(fake_home)
+    assert not guard.classify(os.path.join(real, "ci", "ledger.json"), state)
+    assert not guard.classify(os.path.join(real, "ci", "ledger.json.tmp"), state)     # the writer's atomic twin
+    assert not guard.classify(os.path.join(real, "ci"), state)                         # its mkdir -p of the directory
+    assert guard.classify(os.path.join(real, "ci", "other.json"), state)               # a neighbour is still guarded
+    assert guard.classify(os.path.join(real, "ci", "deeper", "x"), state)
