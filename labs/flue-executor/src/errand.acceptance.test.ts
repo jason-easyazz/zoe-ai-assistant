@@ -67,6 +67,11 @@ function ticketFor(opts: {
   return { ticket, requester, line: shown.line, hash: shown.hash };
 }
 
+/** The ticket's owner, as the lane reads it at start: this ticket by its id, nothing else. */
+function live(ticket: ErrandTicket): (id: string) => ErrandTicket | undefined {
+  return (id) => (id === ticket.id ? ticket : undefined);
+}
+
 interface Ran {
   pool: FakePool;
   taskId: string;
@@ -88,7 +93,7 @@ async function runOnExecutor(
   const lane = createErrandLane({
     worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, now: FIXED_NOW,
     observe: (_id, event) => seen.push(event),
-    liveTicket: (id) => (id === ticket.id ? ticket : undefined),
+    liveTicket: live(ticket),
   });
   lane.register();
   const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
@@ -200,7 +205,7 @@ test('No ends the errand and nothing is sent', async () => {
   const cfg = labConfig();
   const worker = new ScriptedWorker(researcher());
   const web = new FakeWeb();
-  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT });
+  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(ticket) });
   lane.register();
   const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
   assert.equal(queued.ok, false);
@@ -402,9 +407,10 @@ test('the lane refuses to start a worker in a scratch directory that sits inside
   writeFileSync(join(fakeCheckout, '.git', 'HEAD'), 'ref: refs/heads/main\n');
   const pool = new FakePool();
   const cfg = labConfig();
-  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: fakeCheckout });
+  const checkoutTicket = ticketFor().ticket;
+  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: fakeCheckout, liveTicket: live(checkoutTicket) });
   lane.register();
-  const queued = await enqueueErrand(pool.pg, cfg, ticketFor().ticket, HOUSEHOLD);
+  const queued = await enqueueErrand(pool.pg, cfg, checkoutTicket, HOUSEHOLD);
   assert.ok(queued.ok);
   await tick(pool.pg, cfg, { trackedPids: new Set() });
   await lane.settled(queued.taskId);
@@ -607,7 +613,7 @@ test('killing the worker mid-run gives a card that says interrupted, and the err
   const cfg = labConfig();
 
   // Executor process one: starts the run.
-  const first = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT });
+  const first = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(ticket) });
   first.register();
   const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
   assert.ok(queued.ok);
@@ -624,7 +630,7 @@ test('killing the worker mid-run gives a card that says interrupted, and the err
   assert.equal(sentBeforeKill, 1);
 
   // Executor process two: a fresh start finds the orphaned row.
-  const second = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT });
+  const second = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(ticket) });
   second.register();
   const afterRestart = await tick(pool.pg, cfg, { trackedPids: new Set() });
   assert.deepEqual(afterRestart, { reaped: 1, claimed: null });
@@ -878,7 +884,7 @@ test('a no after a yes withdraws it: the hash is cleared and a row that still ca
   const cfg = labConfig();
   const worker = new ScriptedWorker(researcher());
   const web = new FakeWeb();
-  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT });
+  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(worked.ticket) });
   lane.register();
   const forced = pool.seed({ priority: -10, max_attempts: 1, context: { kind: 'errand', lane: 'errand:cloud', max_runtime: '20m', errand: stale } });
   await tick(pool.pg, cfg, { trackedPids: new Set() });
@@ -924,4 +930,43 @@ test('a no said AFTER the errand is queued and BEFORE its worker starts means it
   const late = decide(ok.ticket, HOUSEHOLD, ok.requester, 'no', ok.hash);
   assert.equal(late.ok, false);
   assert.equal(ok.ticket.state, 'running');
+});
+
+test('a queued errand starts only on a live ticket that still carries its yes; otherwise it is withdrawn, with no words stored', async () => {
+  // Control run: the lane's old start check (liveTicket optional, falling back to the row's snapshot; the live yes not
+  // compared) -> all three cases below started a worker and this test failed. The last control below still completes.
+  const cases: { name: string; lookup: (t: ErrandTicket) => unknown }[] = [
+    { name: 'no way to read the live ticket', lookup: () => undefined },
+    { name: 'the owner no longer holds the ticket', lookup: () => () => undefined },
+    {
+      name: 'the live ticket lost its yes but still reads running',
+      lookup: (t) => (id: string) => (id === t.id ? { ...t, approvedHash: null, approvedLine: null } : undefined),
+    },
+  ];
+  for (const c of cases) {
+    const { ticket } = ticketFor();
+    const pool = new FakePool();
+    const cfg = labConfig();
+    const worker = new ScriptedWorker(researcher());
+    const web = new FakeWeb();
+    const deps = { worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT } as Record<string, unknown>;
+    const fn = c.lookup(ticket);
+    if (fn !== undefined) deps.liveTicket = fn;
+    const lane = createErrandLane(deps as unknown as Parameters<typeof createErrandLane>[0]);
+    lane.register();
+    const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
+    assert.ok(queued.ok, c.name);
+    await tick(pool.pg, cfg, { trackedPids: new Set() });
+    await lane.settled(queued.taskId);
+    const row = pool.row(queued.taskId);
+    assert.equal(row.status, 'failed', c.name);
+    assert.match(row.failure_reason ?? '', /^withdrawn: .*nothing was sent$/, c.name);
+    assert.doesNotMatch(row.failure_reason ?? '', new RegExp(ticket.goal.slice(0, 12)), 'no words are stored');
+    assert.equal(worker.runs, 0, c.name);
+    assert.deepEqual(web.seen, [], c.name);
+    assert.equal(ticket.workerStarted, false, c.name);
+  }
+  // Control: the live ticket with its yes intact -> it runs.
+  const ran = await runOnExecutor(ticketFor().ticket, new ScriptedWorker(researcher()), new FakeWeb());
+  assert.equal(ran.pool.row(ran.taskId).status, 'completed');
 });

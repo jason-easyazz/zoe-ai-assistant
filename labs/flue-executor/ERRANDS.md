@@ -62,7 +62,10 @@ unknown voice no, each with a reason.
   ticked facts. No function in `manifest.ts` takes model output. The approval
   sentence is a function of the manifest alone, and the hash of that manifest
   is what the yes freezes. It is checked again at enqueue and again by the
-  lane before a worker starts.
+  lane before a worker starts, against the LIVE ticket (`liveTicket`, a
+  required lane dependency), not the row's snapshot: no live ticket, or one
+  that no longer carries the same yes, means the errand never starts and its
+  row is failed as "withdrawn" (fixed words; no words of the request stored).
 - **Tools by name.** The worker has one door, `tools.call(name, args)`. A name
   that is not on the profile's list is refused. There is nothing else to hold.
 - **Page text is data.** Pages are handed over inside a data envelope. A page
@@ -89,6 +92,7 @@ to fail, the code was restored.
 | Requester resolved in trusted code | "the requester is resolved by trusted code" | the resolved-requester check removed from `createErrand` |
 | Before anything runs, the adult sees the "what will leave the box" line | "before anything runs the adult sees the plain ... line" | none of its own (a statement of the exact sentence); it also failed when the scrubber was switched off |
 | No ends it, and nothing left | "No ends the errand and nothing is sent" | `approvalStillHolds` made to always say yes |
+| A queued errand starts only on a live ticket that still carries its yes | "a queued errand starts only on a live ticket that still carries its yes" | the old start check (live ticket optional, falling back to the snapshot; the live yes not compared) |
 | The hash is frozen at the yes; a changed manifest needs a new yes | "the manifest hash is frozen at the yes" | the hash comparison removed from `decide`; `approvalStillHolds` made to always say yes |
 | A forgotten item can never be on a manifest | "a forgotten fact can never be on a manifest" | the forgotten check removed from `buildManifest` |
 | A planted household fact that was not ticked never appears in anything sent | "a planted household fact that was not ticked never appears" | the scrubber made a no-op and the leak check made blind |

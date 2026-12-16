@@ -127,9 +127,9 @@ export interface ErrandLaneDeps {
   household: Household;
   scratchRoot?: string;
   now?: () => Date;
-  /** The live ticket for an errand id, as the ticket's owner holds it right now. The row carries only a snapshot taken at
-   * enqueue, so a "no" said after that is seen here, not there. */
-  liveTicket?: (errandId: string) => ErrandTicket | undefined;
+  /** The live ticket for an errand id, as the ticket's owner holds it right now. REQUIRED: the row carries only a
+   * snapshot taken at enqueue, so a "no" said after that is seen here, not there. No live ticket = no start. */
+  liveTicket: (errandId: string) => ErrandTicket | undefined;
   /** Tests only: sees each outbound event's full text as it happens. The journal on disk never holds the text. */
   observe?: (taskId: string, event: OutboundEvent) => void;
 }
@@ -176,13 +176,23 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
         return;
       }
       // An approval hash alone is not a go: a yes that was later withdrawn must not start. The LIVE ticket decides, not
-      // the snapshot on the row; the snapshot is checked too, for a row that was forced onto the queue.
-      const live = deps.liveTicket?.(ticket.id) ?? ticket;
+      // the snapshot on the row; the snapshot is checked too, for a row that was forced onto the queue. Fail closed: no
+      // way to read the live ticket, no live ticket, or one that no longer carries the SAME yes = withdrawn, never the
+      // snapshot. The reasons are fixed words and a state name: nothing the requester said is stored.
+      const live = typeof deps.liveTicket === 'function' ? deps.liveTicket(ticket.id) : undefined;
+      if (!live) {
+        await refuse('withdrawn: there is no live ticket for this errand, so its yes cannot be confirmed; nothing was sent');
+        return;
+      }
       for (const seen of [ticket, live]) {
         if (seen.state !== 'awaiting_approval' && seen.state !== 'running') {
-          await refuse(`the errand is "${seen.state}", not waiting on an adult's yes; nothing was sent`);
+          await refuse(`withdrawn: the errand is "${seen.state}", not waiting on an adult's yes; nothing was sent`);
           return;
         }
+      }
+      if (live.approvedHash !== ticket.approvedHash || !approvalStillHolds(live, deps.household)) {
+        await refuse('withdrawn: the live ticket no longer carries the yes this row was queued with; nothing was sent');
+        return;
       }
       live.workerStarted = true;   // no await since the check above: after this a "no" can no longer cancel it
       const scratch = mkdtempSync(join(deps.scratchRoot ?? tmpdir(), 'zoe-errand-'));
