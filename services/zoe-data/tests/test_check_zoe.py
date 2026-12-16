@@ -270,6 +270,32 @@ def test_night_jobs_real_night_not_hidden_by_newer_rehearsals(monkeypatch, tmp_p
     assert cz._night_key(now) == "missing"
 
 
+@pytest.mark.parametrize("flag", ["0", "1"])
+def test_the_panel_config_says_check_zoe_only_when_the_flag_is_on(monkeypatch, flag):
+    """The kiosk learns the flag from the panel config it already loads: key present only when ZOE_CHECK_PAGE is on, else the
+    payload is exactly as before (so the page makes no /api/check-zoe request). Control: drop the flag test in get_panel_config
+    and the off case carries the key."""
+    from routers import panel_config as pc
+
+    async def none(*_a, **_k):
+        return None
+
+    async def index():
+        return {}
+
+    monkeypatch.setattr(pc, "_load_panel_row", none)
+    monkeypatch.setattr(pc, "_load_room", none)
+    monkeypatch.setattr(pc, "_entity_index", index)
+    monkeypatch.setattr(pc, "_global_default_player", lambda: None)
+    monkeypatch.setenv("ZOE_CHECK_PAGE", flag)
+    out = run(pc.get_panel_config("panel-1", db=None, caller={}))
+    monkeypatch.setenv("ZOE_CHECK_PAGE", "0")
+    base = run(pc.get_panel_config("panel-1", db=None, caller={}))
+    if flag == "1":
+        assert out.pop("check_zoe") is True
+    assert "check_zoe" not in out and out == base
+
+
 def test_disk(monkeypatch):
     du = types.SimpleNamespace
     monkeypatch.setattr(cz.shutil, "disk_usage", lambda p: du(total=100 * 1024 ** 3, used=50 * 1024 ** 3, free=50 * 1024 ** 3))

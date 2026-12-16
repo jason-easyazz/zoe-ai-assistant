@@ -1947,6 +1947,7 @@
   // request is made: the kiosk is as it was. Once on, the two modules load (the screen and the voice-session card) and the tile
   // joins the launcher; the launcher's click handler already opens any data-id screen.
   var _routinesOn=false;
+  var _czOn=false;   // the server's own word (panel config `check_zoe`) that /api/check-zoe exists; off: the page makes no request at all
   function routinesOn(){
     if(_routinesOn)return;_routinesOn=true;
     ['/js/touch-routines-space.js?v=rtn-5','/js/touch-routine-card.js?v=rt-3','/js/household-permissions.js?v=1'].forEach(function(u){
@@ -1976,6 +1977,7 @@
     apiGet('/api/panels/'+encodeURIComponent(_panelDevId())+'/config').then(function(d){
       if(!d||!Array.isArray(d.pinned)){unknown();return;}
       _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;
+      _czOn=d.check_zoe===true;if(_czOn&&_cur==='settings')wireSetCheckZoe();   // ZOE_CHECK_PAGE: from THIS live answer only, never the cache
       if(d.routines===true)routinesOn();   // ZOE_ROUTINES on: the server says so in the config it already sends; off: no key, nothing runs
       cb&&cb();
     }).catch(unknown);
@@ -4883,11 +4885,12 @@
   }
   // CHECKZOE-BEGIN - the Settings entry and the stage. zfetch directly (not apiGet): a 403 here only means "not for this caller",
   // never an expired session, so it must not raise the who+PIN card.
-  function czRequest(path){return zfetch(path,{headers:{'X-Session-ID':sid()},credentials:'include',signal:reqSig(12000)})
+  // Plain fetch, not zfetch: zfetch feeds the global "Can't reach Zoe" indicator, and an optional page's failure must not flip it.
+  function czRequest(path){return fetch(path,{headers:{'X-Session-ID':sid()},credentials:'include',signal:reqSig(12000)})
     .then(function(r){return r.json().then(function(j){return {status:r.status,json:j};},function(){return {status:r.status,json:null};});});}
   function czMod(){return (typeof window!=='undefined'&&window.ZoeCheckZoe)||null;}
   function wireSetCheckZoe(){
-    var row=document.getElementById('setCheckZoe'),CZ=czMod();if(!row||!CZ)return;
+    var row=document.getElementById('setCheckZoe'),CZ=czMod();if(!_czOn||!row||!CZ)return;
     czRequest(CZ.PATH).then(function(res){
       if(_cur!=='settings')return;var r2=document.getElementById('setCheckZoe');if(!r2)return;
       if(res.status!==200||!res.json){r2.style.display='none';return;}
