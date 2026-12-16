@@ -527,6 +527,29 @@ async def test_flag_off_brain_turns_never_import_the_module(lane, db, monkeypatc
     oneshot = len(seen) - streamed
     assert (streamed > 0, oneshot > 0) == (flag_on, flag_on), (streamed, oneshot)
 
+
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_startup_warms_the_module_only_when_the_flag_is_on(monkeypatch, flag_on):
+    """Flag ON: start-up has ``honest_fallback`` loaded (off the loop) before any turn's guard runs, so the first turn pays no
+    cold import. CONTROL (flag off): nothing is scheduled and the module is still never imported. main.py wires it.
+    Control Cwarm (``schedule_honest_fallback_warm`` returning False unconditionally): the flag-on case fails."""
+    import pathlib
+    import sys
+
+    import startup_warmups
+
+    if flag_on:
+        monkeypatch.setenv("ZOE_TURN_HONEST_FALLBACK", "1")
+    else:
+        monkeypatch.delenv("ZOE_TURN_HONEST_FALLBACK", raising=False)
+    monkeypatch.delitem(sys.modules, "honest_fallback")           # a fresh process: not loaded yet (restored after)
+    spawned = []
+    assert startup_warmups.schedule_honest_fallback_warm(lambda fn: spawned.append(fn) or fn()) is flag_on
+    assert len(spawned) == int(flag_on)
+    assert ("honest_fallback" in sys.modules) is flag_on
+    main_src = (pathlib.Path(startup_warmups.__file__).parent / "main.py").read_text(encoding="utf-8")
+    assert "startup_warmups.schedule_honest_fallback_warm(" in main_src
+
 def test_replay_isolation_is_never_wrapped():
     """The replay harness is never touched: its stream object comes back as is (the claim guard's exemption, kept)."""
     async def inner():
