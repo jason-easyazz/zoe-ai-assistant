@@ -56,6 +56,9 @@ with its own README/RUNBOOK and is self-contained.
   stdlib process that records every real list add beside the live path in its OWN store under `~/.zoe/os-shadow/`; never authoritative, owner
   opt-in, never auto-installed or auto-enabled, and inert until `ZOE_OS_LIST_SHADOW=shadow` is also set for zoe-data. zoe-data reaches it ONLY over
   its Unix socket (`services/zoe-data/os_shadow.py`, no import from `labs/`); contract `docs/knowledge/zoe-os-list-shadow.md`).
+  `speed-loop/` -> `labs/speed-loop/speed-loop.{service,timer}` (the guarded response-speed lab window; user-unit templates kept under the
+  lab, never installed by any script, owner opt-in and never auto-enabled; the timer only proposes weekday windows mirrored from `windows.json`,
+  and the service runs `run_window.sh` once per window under the declared limits in `labs/speed-loop/AGENTS.md`).
   No other lab may ship a unit without amending this contract.)
 - ⚠ **`labs/flue-zoe-brain-2x/` AND `labs/flue-zoe-telegram-2x/` ARE AUTO-DEPLOYED.** They
   are the two labs where "it's only a lab directory" is false. `.github/workflows/deploy.yml`
@@ -611,3 +614,6 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `shadow_daemon.py` is the one long-running entry point: the kernel + the lab list, reminder and alarm drivers (plus its own `list.remove` over the list rows) for zoe-data's SHADOW of list add / list remove / reminder create / alarm create (`docs/knowledge/zoe-os-list-shadow.md`, `docs/knowledge/zoe-os-integration.md`),
   started only by the owner-installed `zoe-os-shadow-kernel.service` (see Forbidden); `services/zoe-data/tests/test_os_shadow_contract.py` runs the zoe-data client against it
   and is skipped with a named reason when this lab is absent.
+- [speed-loop/AGENTS.md](speed-loop/AGENTS.md) — unwired single-knob response-speed
+  search with a numeric ledger, declared windows, safe surface loader, fake backend
+  and refusing replay stub. Local net: `test_speed_loop.py` (no ci_safe marker).
