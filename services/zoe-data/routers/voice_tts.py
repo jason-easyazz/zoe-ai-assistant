@@ -4098,7 +4098,7 @@ async def voice_command(
     if _text_log_tags:
         import local_text_logs as _ltl_owner
 
-        _ltl_owner.open_turn(caller)
+        _ltl_owner.open_turn(caller, identified_user_id)   # after the voice / named-guest match: the tag if never resolved
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
     elif (_clip_guest := _named_guests.current()) is not None:

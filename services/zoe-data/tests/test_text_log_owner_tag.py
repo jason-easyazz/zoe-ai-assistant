@@ -519,3 +519,36 @@ async def test_a_member_transcription_never_identified_is_tagged_with_that_membe
     assert [r["owner"] for r in rows(logs["stt"])] == [BOB]
     ltl.erase_all_text(BOB)
     assert rows(logs["stt"]) == []
+
+
+@pytest.mark.parametrize("match", ["named-guest", "member"])
+async def test_a_mid_turn_match_tags_a_never_identified_turn_not_the_signed_in_member(logs, monkeypatch, match):
+    """``/turn_stream`` opens the hold at STT under a signed-in member (ANN); ``voice_command`` then matches the voice - a named
+    guest, or another member (BOB) - and calls ``open_turn`` again, and the turn fails before ``turn_identified``. The held line
+    carries that latest match, not ANN: ANN's erase keeps it (and, for BOB, his own erase removes it). Negative control: refresh the
+    reused hold only while its tag is cannot-tell (the previous ``open_turn``) -> the line is ANN's and her erase removes it."""
+    import asyncio
+
+    state = {"guest": None}
+    monkeypatch.setattr(named_guests, "current", lambda: state["guest"])
+    caller = {"source": "session", "user_id": ANN, "role": "member"}
+
+    async def turn():
+        ltl.append_line(ltl.VOICE_STT, stt("said by someone else"), hold=True, principal=caller)
+        if match == "named-guest":
+            state["guest"] = object()                                          # voice_command binds the matched guest
+            ltl.open_turn(caller, None)
+        else:
+            ltl.open_turn(caller, BOB)                                         # the voice matched BOB
+        state["guest"] = None
+        raise RuntimeError("the turn fails before its speaker is final")
+    with pytest.raises(RuntimeError):
+        await asyncio.create_task(turn())
+    await asyncio.sleep(0)                                                     # the done callback runs on the next loop pass
+    want = ltl.NAMED_GUEST_TAG if match == "named-guest" else BOB
+    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("said by someone else", want)]
+    ltl.erase_all_text(ANN)                                                    # the signed-in member's erase keeps it
+    assert [r["owner"] for r in rows(logs["stt"])] == [want]
+    if match == "member":
+        ltl.erase_all_text(BOB)
+        assert rows(logs["stt"]) == []
