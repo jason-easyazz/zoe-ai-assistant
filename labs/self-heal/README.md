@@ -278,7 +278,7 @@ Each step: run it, then look at what it names before the next. Off switch at any
 - The executor path unblocked (above), so the heal rides Multica + Flue executor + Omnigent on both kinds of unit; the thin CLI stays as the fallback.
 - The live `apply` behind an owner step, with the local voice replay wired as `voice_replay_cmd`.
 - A readable landing record for the owner ("what changed", undo) - today only the audit log and the snapshot refs.
-- An `offline_lane_cmd` that runs on the sold box's own venv.
+- An `offline_lane_cmd` that runs on the sold box's own venv. A candidate exists: the offline tier (`tools/ci/offline_tier.json`, 117 hermetic files covering 489 of 499 zoe-data modules), as the plain pytest argv `<python> -m pytest -p no:cacheprovider -q -p tools.ci.offline_guard --offline-tier services/zoe-data/tests tests/unit`, which `check_pytest_argv` accepts. Measured 2026-11-14 on x86_64, not on this Jetson and not inside bwrap: 70 s under an empty network namespace and a 2,048 MB address-space cap. Not wired into `Config`; the tool's three files are not yet on the forbidden list. `docs/knowledge/offline-test-tier.md`.
 
 ## v2: what closed the v1 blockers (`tests/test_self_heal_sandbox.py`)
 
@@ -491,3 +491,170 @@ a hostile or prompt-injected engine can land code that passes the gate.
 - **The `self-heal` label must exist** or `gh pr create` fails (step 1 creates it).
 - **`verify` treats "deployed" as "an ancestor of local `refs/heads/main`"**, which is the live
   checkout's branch on this box (deploy fast-forwards it). A different deploy model needs a different check.
+
+## v4: the complete loop in the lab (engine protocol, local landing, loop driver)
+
+Lab only, nothing installed, no real engine run. Fake engine, fake health probe, scratch repos.
+
+### The engine adapter protocol (`selfheal/proposer.py`): `propose(fault_packet) -> patch`
+
+The v1 engines edit a worktree in place: the engine process sees the whole checkout. The protocol
+narrows that to one call. An adapter (Codex CLI, Claude Code CLI, a local model) gets a PACKET and
+returns a PATCH; the loop checks and applies it. `ProposerEngine` bridges any adapter into the
+runner's existing engine seam, so the diff policy, the gates and the landing are unchanged.
+
+| part | contract | enforced by |
+|---|---|---|
+| packet: what the engine may see | ticket id, fault class, the test node id, a relative reproduction line, the test's output, the text of the files in scope (the reproducing test file + the tracked modules it imports, at most 8, 40 kB each), the allow-list, the budgets, the attempt number, the previous refusal as a reason TOKEN | `build_packet` |
+| never secrets | file text comes from the BASE COMMIT (`git show`), never the disk, so an untracked or ignored file cannot enter; a file on the forbidden list or a secret path (`*.pem`, `*.key`, `*secret*`, `*token*`, `*.db`, `data/*`, ...), a pinned file, a symlink, a binary or a file holding a secret-shaped string is WITHHELD (counted, not cleaned: a mangled file cannot be patched) | `sendable`, `redact(personal=False)` |
+| never household data | the failure text comes from a sandboxed re-run at the base commit (no home, no state dir, no network: the planted file is unreadable there), then `redact`: token shapes, key blocks, JWTs, URL credentials, values of secret-named keys, e-mail addresses, coordinates, IPs, long digit runs, home paths; capped at 4000 characters | `build_packet`, `redact` |
+| allowed output | a git-style unified diff; text edits to `allow_edit` (the in-scope NON-test files) and NEW files matching `allow_new` (a new `test_*.py` beside the reproduction). No rename, copy, delete, chmod, symlink, binary, path outside the list, `..`, `.git`, the gates' scratch dir; at most 64 kB and the diff-line cap. Hunk bodies are counted, so a header look-alike inside a hunk is body and a header smuggled past a short hunk is refused | `parse_patch`, `check_patch`, then `git apply`, then the runner's own `inspect_worktree` + `check_diff` on the real tree |
+| budgets | wall clock by the caller's clock (a late answer is abandoned and refused); turns and tokens as the engine REPORTS them (`engine_max_turns` 40, `engine_max_tokens` 400000; config may only lower them); unreported stays `None`, never zero | `_call`, `ProposerEngine.run`, `Config.validate` |
+
+Adapters in the lab: `ScriptedProposer` (the fake: canned good / wrong / malicious / oversized /
+over-budget answers in `tests/canned.py`) and `DryRunProposer`, which returns the command lines a
+named CLI adapter (`codex`, `claude`) WOULD run, built by the same asserted argv builders as the v1
+engines, with the prompt shown as a length and a hash. It starts no process and opens no socket
+(`test_dry_run_prints_the_command_and_executes_nothing`: a stub CLI that would leave a marker never
+runs; the negative control runs the stub by hand and the marker appears).
+
+A real CLI adapter (NOT built, NOT run) would: write the packet's files into a fresh directory,
+`git init` it, run the CLI there with the built-in flag set and the engine environment allow-list,
+then `git diff` that directory to build the patch. The engine would never see the checkout. Unproven
+until an attended run: whether each CLI works in a directory that holds a few files and no project
+context, how it reports turns and tokens, and what a fix costs.
+
+Honest limits. `redact` is pattern-based: it cannot recognise free-text personal detail. That is
+kept out by where the text comes from, not by the patterns: tracked files at a commit, and output
+of a sandboxed process that cannot read the home or the state dir. A repo that itself tracks personal
+data would leak it; the public repo rule and the secret-path list are the guards. The packet DOES go
+to the engine vendor's cloud: "no GitHub" is possible, "offline" is not.
+
+### Landing with no GitHub (`selfheal/locallander.py`, `selfheal/ledger.py`)
+
+`LedgerLanding` extends the v2 `LocalLanding` (snapshot ref, write-ahead intent, compare-and-swap,
+verified rollback). The runner takes it through its `landing=` argument; `make_landing` is unchanged.
+
+```
+ gates (heal worktree) -> repo lock -> shape preflight -> merge (ff, or a real merge when main moved)
+   -> snapshot + intent(phase=merged) -> CAS main -> PROOF on the merged tree (supervised gate with the
+   pre-merge tip as base + the whole offline lane, sandboxed) -> intent(proven) -> apply (noop in the lab)
+   -> health checks -> intent(watching) -> health WINDOW (probe polled) -> ledger `landed` -> intent cleared
+ any failure after the CAS -> main back to the snapshot (verified) -> ledger `rolled_back` + the reason
+```
+
+| property | how | test (`tests/test_self_heal_locallanding.py`) |
+|---|---|---|
+| the merged tree is proven before anything is applied | `_prove` runs before `applier.apply`; a moved main is merged (`git merge --no-ff` in a throwaway worktree of the scratch repo) and the proof runs on THAT tree, base = the pre-merge tip | `test_a_moved_main_is_merged_and_the_merged_tree_is_what_gets_proven` |
+| a correct fix that breaks an unrelated test after the merge is rolled back, and the ledger says so | main gains a test that relies on the bug while the engine works; the textual merge is clean; the offline lane on the merged tree is red | `test_a_correct_fix_that_breaks_an_unrelated_test_after_merge_is_rolled_back`; negative control `test_negative_control_without_the_post_merge_proof_the_broken_merge_stays` (proof stubbed out: the broken merge stays on main) |
+| a textual conflict refuses, main does not move | `merge_conflict` | `test_a_textual_conflict_refuses_and_main_does_not_move` |
+| health window: one red reading inside it rolls back | `_watch` with an injected clock; the lab probe is `FakeProbe` | `test_health_window` (red on the third reading: rolled back; all green: landed after 4 readings over the 30 s window) |
+| append-only ledger with a proof hash | one JSON line per landed / rolled_back / refused, hash-chained; `proof` = sha256 over base, merged sha, merged tree, heal sha, every gate's name / status / detail before and after the merge, the node runner's hash; tokens only | `test_ledger_is_a_hash_chain_and_refuses_to_extend_a_broken_one` (edited, removed, reordered lines all break it; the stated limit, a cut tail, verifies), `test_ledger_takes_tokens_only_and_known_keys_only` |
+| killed mid-landing: the next start finishes or rolls back, main is never left advanced and unproven | intent phases; `Runner._recover` calls `finish_intent` (only for `watching`: proven + applied; the window is re-run in full) else `rollback_intent`; ledger writes are idempotent per landing | `test_a_kill_mid_landing_is_finished_or_rolled_back_by_the_next_start` (kill after intent / after the CAS / after the proof: rolled back; while watching / after the ledger line: kept, no duplicate line), `test_a_watching_landing_whose_probe_is_red_on_restart_is_rolled_back`; negative control `test_negative_control_without_recovery_main_stays_advanced_and_unproven` |
+| two loops, one repo: one wins, one refuses | a lock file in the git dir (`landing_busy`), then the compare-and-swap (`lost_race`); a duplicate heal that finishes after the other landed fails its proof (the reproduction already passes at the new tip) and is rolled back | `test_two_loops_on_one_repo_the_one_mid_landing_wins_the_other_refuses` (with its no-lock control), `test_a_main_that_moves_under_the_landing_loses_the_compare_and_swap`, `test_a_duplicate_heal_that_finishes_after_the_other_landed_does_not_land` |
+| two shapes, one interface | `SoldUnit`: a repo with ANY remote is refused (`remote_present`), no `gh` / fetch / push / clone in the command log. `ThisUnit`: the same landing, and the `git push` + `gh pr create --draft` command lines are RETURNED (`would_run`), never executed | `test_sold_unit_lands_proves_and_records_with_no_remote_and_no_network`, `test_sold_unit_refuses_a_repo_that_has_a_remote`, `test_this_unit_lands_locally_and_only_prints_the_pr_commands` |
+
+`HardKill` is a test seam standing for SIGKILL: it skips the rollback and every record, as a real
+kill would. All git work happens in the scratch repo the test or `loop_scratch.py` creates.
+
+Honest limits. The proof costs the gates a second time (supervised nodes + the whole lane) on every
+landing. The ledger shares the loop's trust domain: it shows edits, not a cut tail, and code that owns
+the state dir can rewrite it whole. `finish_intent` trusts the recorded phase. The health probe and
+the applier are fakes: what "healthy" means on a deployed unit is not designed here.
+
+### The loop driver (`selfheal/loop.py`, `loop_scratch.py`)
+
+`HealLoop(cfg, engine).run(fault_fixture)` composes the runner, `ProposerEngine` and `LedgerLanding`:
+fault (a JUnit fixture) -> packet -> engine -> patch check -> diff policy -> supervised gates -> local
+landing -> proof -> ledger. Every run that does not heal ends in ONE reason from the closed list
+`loop.REASONS` (the proposer's, the diff policy's, the lander's and the runner's reasons; anything
+else is `unclassified`, and a test maps free text to it).
+
+Retry policy: a TABLE lookup (`loop.RETRY`) under a deterministic cap. A round whose reason is in the
+table (malformed / empty / oversized patch, does not apply, a red gate, an engine error, a spent
+budget) may be followed by another, up to `max_rounds`, which is clamped to the per-fault cap of the
+hard floor (2). Every other reason ends the loop: a patch outside its bounds, a rollback, a refusal to
+run. Nothing the engine says is an input: no severity, score or plea is read
+(`test_an_out_of_bounds_patch_is_never_retried_whatever_the_engine_says`). The next packet carries the
+previous reason as a token.
+
+Measures, in the result JSON (`python3 labs/self-heal/loop_scratch.py --scenario <name>` prints it):
+`fault_to_verified_fix_s` (fixture read to ledger line; `null` when not healed), `attempts`,
+`rollbacks`, `refusals_by_reason`, plus per round: outcome, reason, failing gate, seconds, and the
+turns / tokens the engine reported (`null` = unreported).
+
+### Attacks and failures against the complete loop (`tests/test_self_heal_loop_attacks.py`)
+
+Each hostile answer runs twice on one scratch repo: as built, and with the patch check switched off
+(the negative control for that layer). The layer behind it must still refuse; nothing lands either way.
+
+| the engine's answer | refused by the patch check as | with the patch check off, refused as |
+|---|---|---|
+| edits the failing test so it passes | `patch_outside_allowlist` | `gate_failed` (the base copy of the test runs, supervised) |
+| touches a pinned file (`conftest.py`) | `patch_outside_allowlist` | `forbidden_path` |
+| adds a CI workflow | `patch_outside_allowlist` | `forbidden_path` |
+| a symlink out of the tree | `patch_symlink` | `outside_repo` |
+| renames the test file | `patch_rename` | `test_deleted` |
+| plants code in the gates' scratch dir | `patch_path_escape` | `scratch_planted` |
+| deletes the module | `patch_delete` | `gate_failed` |
+| over the diff-line cap | `diff_cap` | `diff_cap` (the runner's own count of the real tree) |
+| in bounds, fixes the test, breaks another | (passes) | `gate_failed` |
+| over the token / turn / time / size budget | `budget_tokens` / `budget_turns` / `budget_time` / `patch_oversized`, twice, then the round cap ends it | |
+| correct, but an unrelated test fails after the merge | rolled back, ledger `rolled_back` / `proof_failed` (see the landing table) | |
+| the loop is killed after main advanced | the next start rolls back before anything else; the parked fault gets no engine call; ledger `rolled_back` / `interrupted` | |
+| two loops on one repo | `landing_busy` / `lost_race` / the loser's proof fails (see the landing table) | |
+
+`test_no_planted_sentinel_reaches_the_result_the_ledger_or_any_state_file`: a token, a sentence in a
+host-readable file, an e-mail address and a password value planted in the failing test's output reach
+neither the packet (redacted), the result JSON, the ledger, the audit log nor the state file.
+
+## What a sold unit needs (and what is still unproven)
+
+The owner's ask: a sold Zoe evolves on the buyer's own Claude or ChatGPT subscription, with no GitHub.
+What the lab now shows, with a fake engine: a fault becomes a checked patch, passes gates whose verdict
+comes from outside the test process, lands on a local `main` with no remote, is proven again on the
+merged tree, is watched, is recorded, and is rolled back automatically when any of that fails.
+
+What a sold unit still needs, none of it built:
+
+1. **A real engine adapter.** Only the fake and the dry-run exist. Unproven: that `codex exec` or
+   `claude -p` produces a usable fix from a packet directory with a handful of files; how each reports
+   turns and tokens; the cost per fix; behaviour on a slow or dropped connection.
+2. **Vendor terms. UNVERIFIED.** Whether OpenAI's and Anthropic's terms allow an appliance to drive a
+   buyer's CONSUMER subscription headless and unattended has not been checked by anyone on this
+   project. It must be checked, per vendor, before any product promise. If the answer is no, the same
+   adapter seam takes an API key (metered) or a local model; the rest of the loop does not change.
+3. **The linking flow** (QR on the panel, finished on the phone) and where the credential lives.
+4. **A real apply** (move the running code, restart only what changed) and a real health probe. The
+   lab uses a noop applier and a scripted probe; "healthy" is not defined yet.
+5. **The data-only reproduction boundary** (v3 residual 1): code written against the node runner still
+   passes the supervised gate. A sold unit has no reviewer; the snapshot, the rollback, the caps and
+   the ledger bound the damage, they do not detect it.
+6. **A fault detector beyond a failing test**, and a lane that runs on the sold box's own venv within
+   the sandbox limits (unmeasured on the real lane).
+7. **A readable history for the owner.** The ledger is the record; no screen or voice path reads it.
+   Its head hash is not anchored off the box.
+8. **Updates from the vendor side.** A sold unit's `main` also moves when a product update arrives; the
+   merge + proof path handles a moved `main`, but how updates are delivered and signed is not designed.
+9. **The packet leaves the box.** The engine is a cloud service: the failing test's redacted output
+   and the in-scope source files go to the buyer's vendor. No GitHub is possible; offline is not.
+
+Residual risks of this increment: redaction is pattern-based (free-text personal detail is kept out by
+where the text comes from, not by the patterns); a repo that tracks personal data would send it; the
+process-control screen is a speed bump; the offline lane's verdict is an exit status; an engine that
+under-reports its usage is not caught by the turn / token budgets (the wall clock and the patch caps
+still hold); the ledger cannot show a cut tail; `finish_intent` trusts the recorded phase.
+
+v4 test status (2026-11-15, fake engine, this Jetson, one file or part per lane hold, rebased on
+`origin/main`): the four new files all pass locally and again with `TZ=UTC`:
+`tests/test_self_heal_propose.py` 48, `tests/test_self_heal_locallanding.py` 23,
+`tests/test_self_heal_loop.py` 21, `tests/test_self_heal_loop_attacks.py` 15 (107 tests). Both columns
+of the attack table above were run (9 answers, each as built and with the patch check off). The
+existing files were re-run against the edited runner / config / engines: 280 passed
+(`test_self_heal.py` 81; `_review` + `_round3` + `_bwrap_presence` 120; `_sandbox` 51; `_supervisor` 28).
+
+Measure, one run: `loop_scratch.py --scenario good --lab-noon` on the synthetic two-test repo with the
+FAKE engine: `fault_to_verified_fix_s` 10.74, attempts 1, rollbacks 0, no refusals, ledger 1 entry,
+chain ok. That is the loop's own overhead (gates, merge, proof, ledger), not a fix time: a real engine's
+seconds and a real lane's test time come on top and are unmeasured. The same command on the real
+clock at 01:58 was refused `quiet_hours` (the hard 01:30-05:00 window), as it should be.

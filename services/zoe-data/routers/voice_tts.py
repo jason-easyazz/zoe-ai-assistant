@@ -32,12 +32,16 @@ from log_redaction import utterance_tag as _utt_tag
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from user_filters import is_unidentified as _is_unidentified
 import voice_first_sound as _first_sound
+import voice_speaker_sessions as _speaker_sessions
 import first_text_trace as _first_text_trace
 import voice_reply_shape as _reply_shape
 import voice_speculation as _speculation
 import voice_phrases as _vp
+import panel_event_card as _pec
+import panel_item_card as _pic
 import voice_stt_stream as _stt_stream
 import voice_utterance_shape as _utterance_shape
+import voice_turn_timing as _voice_turn_timing
 from moonshine_vad_state import reset_silero_state, transcriber_lib
 import speaker_adaptation
 import speaker_models
@@ -840,6 +844,7 @@ def _log_voice_timing(
     brain_ttft_s: Optional[float],
     llm_first_token_s: Optional[float],
     packet_state: str = "eager",
+    suffix: str = "",
 ) -> None:
     """One ``VOICE TIMING`` INFO line per voice brain turn (ms; -1 = no token).
 
@@ -850,7 +855,9 @@ def _log_voice_timing(
     on a failover hop (``lazy`` — then it is inside ``brain_ttft_ms``), started
     on a hop but cancelled / timed out (``interrupted`` — ``memory_packet_ms``
     is the time it consumed), or never (``skipped`` — the Flue lane; the
-    ``memory_packet_ms`` fields are then 0).
+    ``memory_packet_ms`` fields are then 0). ``suffix``: the trailing turn fields
+    (``voice_turn_timing.voice_timing_suffix``: class, sid hash, first audio, slot);
+    empty keeps the line exactly as before.
     """
     def _ms(v: Optional[float]) -> int:
         return int(round(v * 1000)) if v is not None else -1
@@ -858,12 +865,12 @@ def _log_voice_timing(
     try:
         logger.info(
             "VOICE TIMING turn=%s session=%s path=%s pre_brain_ms=%d memory_packet_ms=%d "
-            "(history=%d memory=%d domain=%d) brain_ttft_ms=%d llm_first_token_ms=%d packet=%s",
+            "(history=%d memory=%d domain=%d) brain_ttft_ms=%d llm_first_token_ms=%d packet=%s%s",
             turn, session_id, path, _ms(pre_brain_s),
             _ms(ctx_timings.get("memory_packet", 0.0)), _ms(ctx_timings.get("history", 0.0)),
             _ms(ctx_timings.get("memory", 0.0)), _ms(ctx_timings.get("domain", 0.0)),
             _ms(brain_ttft_s), _ms(llm_first_token_s),
-            packet_state,
+            packet_state, suffix,
         )
     except Exception:  # instrumentation must never fail a turn
         pass
@@ -1504,12 +1511,47 @@ async def _broadcast_weather_ui(
         )
 
 
+async def _queue_scoped_write_ui(panel_id: str, prefix: str, delivery_key: str, nav_action: dict, card_action: dict) -> None:
+    """The durable per-panel queue, for a scoped WRITE only (a reminder or event just made): its navigation and confirmation
+    card wait for the panel's next poll when no push subscriber is connected. A read-out never comes here."""
+    try:
+        from database import get_db as _get_db
+        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
+        async for _db in _get_db():
+            _panel_user_id = "family-admin"
+            try:
+                _cur = await _db.execute(
+                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
+                    (panel_id,),
+                )
+                _row = await _cur.fetchone()
+                if _row and _row["user_id"]:
+                    _panel_user_id = str(_row["user_id"])
+            except Exception:
+                pass
+            for _kind, _action in (("nav", nav_action), ("card", card_action)):
+                await _enqueue_ui_action(
+                    _db,
+                    user_id=_panel_user_id,
+                    panel_id=panel_id,
+                    action_type=_action["action_type"],
+                    payload=_action["payload"],
+                    requested_by="voice",
+                    idempotency_key=f"{prefix}_{_kind}_{panel_id}_{delivery_key}",
+                )
+            break
+    except Exception as exc:
+        logger.debug("%s ui enqueue failed (non-fatal): %s", prefix, exc)
+
+
 async def _broadcast_calendar_ui(
     panel_id: str,
     summary: str = "Opening your calendar...",
     turn_key: Optional[str] = None,
+    durable: bool = False,
 ) -> None:
-    """Mirror calendar intents on voice path with durable delivery."""
+    """Mirror calendar intents on the voice path. A scoped read-out goes to this panel's own channel only, never the durable
+    queue; ``durable=True`` (a WRITE: an event just made) also queues it for the panel's poll, as before."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1544,42 +1586,8 @@ async def _broadcast_calendar_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice calendar ui broadcast failed (non-fatal): %s", exc)
-    try:
-        from database import get_db as _get_db
-        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
-        async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="panel_navigate",
-                payload=nav_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_calendar_nav_{panel_id}_{delivery_key}",
-            )
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="show_card",
-                payload=card_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_calendar_card_{panel_id}_{delivery_key}",
-            )
-            break
-    except Exception as exc:
-        logger.debug("voice calendar ui enqueue failed (non-fatal): %s", exc)
+    if durable:
+        await _queue_scoped_write_ui(panel_id, "voice_calendar", delivery_key, nav_action, card_action)
 
 
 # A pushed voice navigate is written `success` + this note the moment it is BROADCAST (delivery, not execution). The
@@ -1957,7 +1965,10 @@ async def _broadcast_reminder_ui(
     panel_id: str,
     summary: str,
     turn_key: Optional[str] = None,
+    durable: bool = False,
 ) -> None:
+    """Like the calendar one: a scoped read-out goes to this panel's own channel only; ``durable=True`` (a reminder just made
+    or cancelled) also queues it for the panel's poll."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1992,42 +2003,8 @@ async def _broadcast_reminder_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice reminder ui broadcast failed (non-fatal): %s", exc)
-    try:
-        from database import get_db as _get_db
-        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
-        async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="panel_navigate",
-                payload=nav_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_reminder_nav_{panel_id}_{delivery_key}",
-            )
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="show_card",
-                payload=card_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_reminder_card_{panel_id}_{delivery_key}",
-            )
-            break
-    except Exception as exc:
-        logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
+    if durable:
+        await _queue_scoped_write_ui(panel_id, "voice_reminder", delivery_key, nav_action, card_action)
 
 
 def _screens_nav_param(domain: str) -> str:
@@ -2890,6 +2867,7 @@ def _log_voice_stt_sample(
     stt_seconds: float | None = None,
     error: str | None = None,
     epoch: int | None = None,
+    caller: dict | None = None,
 ) -> None:
     try:
         import local_text_logs
@@ -2915,7 +2893,10 @@ def _log_voice_stt_sample(
         if error:
             record["error"] = error[:500]
         local_text_logs.append_line(local_text_logs.VOICE_STT, json.dumps(record, ensure_ascii=False), epoch,
-                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000))
+                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000),
+                                    hold=True,      # ZOE_TEXT_LOG_OWNER_TAG on: waits for the turn's speaker; off: written now
+                                    principal=caller)   # on: the tag if the speaker is never resolved
+
     except Exception as exc:
         logger.debug("voice STT audit log failed: %s", exc)
 
@@ -3417,6 +3398,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3452,6 +3434,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3467,6 +3450,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3482,6 +3466,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3789,6 +3774,14 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
+        import voice_session as _vs_strict
+
+        if speaker_verified is False and _vs_strict.pin_window_strict():
+            # ZOE_PIN_WINDOW_STRICT: a refused voice files nothing about other people (the person passes take no verdict)
+            async def _no_person_pass(*_a, **_k):
+                return None
+
+            _person_extract = _person_extract_llm = _no_person_pass
         _mx_results = await asyncio.gather(
             _mi(user_text, reply, user_id=user_id, session_id=session_id,
                 source="voice_regex", auto_approve=True, **_verdict_kw),
@@ -4016,6 +4009,10 @@ async def voice_command(
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
     panel_id = _lane_panel_id(payload, caller, "command")
+    if _pec.enabled():      # the just-added card hears every turn on its panel: any turn that is not a follow-up ends listening
+        _pic.note_turn(panel_id, window_turn=(payload or {}).get("window") in ("followup", "conversation"),
+                       at=(payload or {}).get("_t_turn_start"),
+                       utt=str((payload or {}).get("utt_id") or "") if isinstance((payload or {}).get("utt_id"), str) else "")
     # Only a member's OWN session is not the panel; every in-process caller keeps the panel lookups it always had.
     _panel_caller = (caller or {}).get("source") != "session"
     identified_user_id: Optional[str] = None
@@ -4072,6 +4069,14 @@ async def voice_command(
     # A turn with no verdict at all (the gate off) stays unlabelled = a legacy clip, exactly as before.
     import voice_clips as _voice_clips
 
+    # ZOE_TEXT_LOG_OWNER_TAG (default off: this one read, nothing else): the turn's text-log lines carry whose words they are.
+    # The speaker is final only further down (a fresh PIN member, a panel binding, a named guest), so every line written before
+    # then (the router lines just below) is held until ``turn_identified`` tags it with them.
+    _text_log_tags = env_str("ZOE_TEXT_LOG_OWNER_TAG", "off").strip().lower() == "on"
+    if _text_log_tags:
+        import local_text_logs as _ltl_owner
+
+        _ltl_owner.open_turn(caller, identified_user_id)   # after the voice / named-guest match: the tag if never resolved
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
     elif (_clip_guest := _named_guests.current()) is not None:
@@ -4177,7 +4182,13 @@ async def voice_command(
     # Session continuity: reuse the same session for follow-up commands within 5 min.
     # Caller can override with an explicit session_id (e.g. for HA bridge routing).
     explicit_session = str((payload or {}).get("session_id", "")).strip()
-    session_id = explicit_session if explicit_session else _get_or_create_voice_session(panel_id)
+    # ZOE_VOICE_SESSION_PER_SPEAKER (default OFF = the line in the else, as it always was): the conversation is the SPEAKER's, so
+    # it is chosen further down, once this turn's speaker is final. Nothing between here and there reads ``session_id``.
+    _per_speaker = _speaker_sessions.takes_turn(_VOICE_SESSIONS, panel_id, explicit_session, (caller or {}).get("source"))
+    if _per_speaker:
+        session_id = ""
+    else:
+        session_id = explicit_session if explicit_session else _get_or_create_voice_session(panel_id)
 
     # PRIVACY (2026-10-13, default on): a voice turn's member identity never outlives its source. It comes ONLY from
     #   * THIS turn's identification (`identified_user_id`: an accepted voice claim, the daemon's VID, a PIN replay),
@@ -4310,10 +4321,32 @@ async def voice_command(
             )
             effective_user = _panel_bound_user
 
+    # ZOE_PIN_WINDOW_STRICT (default OFF = ``_pin_borrowed`` is False and nothing here or below changes): a voice the gate did
+    # not verify has a member only through the panel's PIN sign-in. REFUSED (False) = an unidentified voice for this turn;
+    # no verdict keeps the member, and both meet the step-up check below.
+    _pin_borrowed = _voice_session.pin_window_borrowed(
+        caller_source=(caller or {}).get("source"), own_identity=_turn_own_identity(caller, identified_user_id),
+        pin_user=_recent_real_user, verdict=_speaker_verified)
+    if _pin_borrowed and _speaker_verified is False:
+        _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+
     if _named_guests.current() is not None:
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    if _text_log_tags:
+        import local_text_logs as _ltl_owner
+
+        # the speaker is final: the identity this turn's own writes are attributed to (a fresh PIN member included); the lines
+        # held since the turn opened (the STT line, the router lines) are written now, tagged with them
+        _ltl_owner.turn_identified(effective_user)
+    # ZOE_VOICE_SESSION_PER_SPEAKER: the speaker is final here, so the turn is keyed ONCE (it never migrates) and this is the
+    # one place a committed utterance touches a conversation's idle clock - its own speaker's, nobody else's.
+    _slot_key: Optional[str] = None
+    if _per_speaker:
+        _slot_key = _speaker_sessions.speaker_key(scope_user=_scope_identity_user, guest=_named_guests.current(),
+                                                  verdict=_speaker_verified, attributed_user=effective_user)
+        session_id = await _speaker_sessions.session_for_turn(_VOICE_SESSIONS, panel_id, _slot_key, spawn=_spawn_bg)
     # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
     # verified THIS turn and a named guest's match. Who may open the house or use an adults-only device is decided from it.
     import home_opening as _home_opening
@@ -4379,16 +4412,17 @@ async def voice_command(
         return {"ok": True, "panel_id": panel_id, "reply": _lock_reply, "audio_base64": _lock_b64,
                 "content_type": _lock_ct, "intent": "voice_session_lock"}
 
-    if _vs_decision is not None and _vs_decision.by_session:
+    if (_vs_decision is not None and _vs_decision.by_session) or _pin_borrowed:
         # STEP-UP: a member known only by VOICE still needs the PIN for payments, security / admin / settings,
         # biometrics, forgetting a person and anything for another member (voice_session_policy.json + the lexicon).
+        # ZOE_PIN_WINDOW_STRICT: so does an unverified voice inside a member's PIN window (``_pin_borrowed``).
         # A check that cannot run fails CLOSED (asks for the PIN).
         try:
             from intent_router import detect_intent as _detect_su
             from skybridge_service import classify_skybridge_intent as _sky_su
 
             _su_intent = _detect_su(text, log_miss=False)
-            _su_sky = _sky_su(text, (_VOICE_SESSIONS.get(panel_id) or {}).get("skybridge_context") or None)
+            _su_sky = _sky_su(text, _speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None)
             _su_reason = _voice_session.step_up_reason(
                 text,
                 intent_name=_su_intent.name if _su_intent else None,
@@ -4449,6 +4483,29 @@ async def voice_command(
         await _cf_top.handle(text, effective_user, session_id, speaker_verified=_speaker_verified)
     except Exception as _cf_exc:
         logger.debug("voice/command feedback record failed (non-fatal): %s", _cf_exc)
+
+    # ── The just-added item card (ZOE_PANEL_EVENT_CARD; off = this one flag read, nothing else): while the requester's card is
+    # open, a follow-up turn's edit, "no" / "cancel" / "undo" or "yes" acts on the SAVED item by id; a new wake word closes it.
+    if _pec.enabled():
+        _lc_card = text.lower().strip().rstrip(".!?")
+        _card_dismiss = _pec.is_dismiss(text)      # "close the window": the card goes, the saved event stays
+        _card_retry = (payload or {}).get("utt_id")      # the daemon retrying the utterance that MADE the card: falls through to the add, which answers from its first save
+        _card_said = None if (isinstance(_card_retry, str) and _pic.made_by(panel_id, _card_retry)) else await _pic.spoken(
+            panel_id, effective_user, text,
+            window_turn=(payload or {}).get("window") in ("followup", "conversation"),
+            cancel=not _card_dismiss and (_is_form_cancel_command(_lc_card) or _pec.is_extra_cancel(text) or _pec.is_undo(text)),
+            confirm=_card_dismiss or ("?" not in text and (_is_form_confirm_command(_lc_card) or _pec.is_extra_confirm(text))))
+        if _card_said is not None:
+            _card_reply = _card_said.line
+            _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+            if _card_said.mark and _pic.forgot_since(_card_said.mark) and _card_reply != _pic.OK_LINE:
+                _card_reply = _pic.OK_LINE      # a forget landed while the line was made: none of the item's words
+                _card_audio = await synthesize({"text": _card_reply}, caller=caller)
+            return {
+                "ok": True, "panel_id": panel_id, "reply": _card_reply,
+                "audio_base64": base64.b64encode(_card_audio.body).decode("ascii"),
+                "content_type": _card_audio.media_type,
+            }
 
     # ── Active action-form panel: route voice to field-filling ─────────────
     # When the touch panel has an action form open (calendar_event or shopping_list),
@@ -4678,7 +4735,9 @@ async def voice_command(
                     result = await execute_intent(confirmed_intent, _uid)
                     reply_text = result or _vp.say("done", _vp_key)
                     if confirmed_intent.name in {"calendar_create", "calendar_show", "daily_briefing"}:
-                        await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                        # a confirmed create is a WRITE: its card also waits in the queue for a panel with no push subscriber
+                        await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key,
+                                                     durable=confirmed_intent.name == "calendar_create")
                 except Exception as exc:
                     logger.error("Confirmed intent execution failed: %s", exc)
                     reply_text = _vp.say("action_failed", _vp_key)
@@ -4742,13 +4801,16 @@ async def voice_command(
             reply_text = await _notification_tail.append_to_reply(reply_text, text, effective_user, session_id,
                                                                   replay=_suppress_ui_broadcast(panel_id))
         _ui = (_xresult.ui or {}).get("kind")
+        # a WRITE (an event / reminder just made, cancelled or changed) keeps its card in the panel's queue, as the quick
+        # create / cancel sites do; a read-out stays panel-direct only
+        _ui_write = str(getattr(_xresult, "intent", "") or "").rsplit("_", 1)[-1] in ("create", "cancel", "update", "delete")
         try:
             if _ui == "weather":
                 await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key)
             elif _ui == "calendar":
-                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write)
             elif _ui == "reminder":
-                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key)
+                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write)
         except Exception:
             pass
         _xaudio_b64: Optional[str] = None
@@ -4805,7 +4867,7 @@ async def voice_command(
         _snap_mode = _stt_snap.mode()
         if _snap_mode != "off" and not _stt_snap.expert_may_claim(_router_decision):
             _snap = _stt_snap.decide(
-                text, context=(_VOICE_SESSIONS.get(panel_id) or {}).get("skybridge_context") or None).snap
+                text, context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None).snap
             if _snap is not None:
                 _snap_guest = effective_user in _GUEST_SENTINEL_USERS or _speaker_verified is False
                 if _snap_mode == "on" and _speculation.bound_gate() is not None:
@@ -4861,7 +4923,7 @@ async def voice_command(
 
         if _dc.at_the_panel(caller) and _dc.enabled() and panel_id not in _PENDING_CONFIRMATIONS:
             _dc_ask = _dc.decide(text, router_decision=_router_decision, panel_key=panel_id,
-                                 context=(_VOICE_SESSIONS.get(panel_id) or {}).get("skybridge_context") or None)
+                                 context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None)
             if _dc_ask is not None:
                 _dc_guest = effective_user in _GUEST_SENTINEL_USERS or _speaker_verified is False
                 from panel_principal import home_control_refused as _dc_refused
@@ -4997,7 +5059,7 @@ async def voice_command(
         from skybridge_service import resolve_skybridge_request
 
         _voice_entry = _VOICE_SESSIONS.get(panel_id, {})
-        _skybridge_context = _voice_entry.get("skybridge_context") or {}
+        _skybridge_context = _speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or {}
         _skybridge_user = _scope_identity_user or "guest"
         _sky_t0 = time.monotonic()
         # No db= here: voice_command runs as a detached task on the turn_stream
@@ -5065,30 +5127,37 @@ async def voice_command(
                     _wf_note.note(effective_user, session_id, text)
             except Exception:  # noqa: BLE001 - the note never breaks a turn
                 pass
-            _VOICE_SESSIONS.setdefault(panel_id, {})["skybridge_context"] = (
-                _skybridge_result.get("skybridge_context") or {}
-            )
+            _speaker_sessions.set_sky_context(_VOICE_SESSIONS, panel_id, _slot_key,
+                                              _skybridge_result.get("skybridge_context") or {})
             _skybridge_reply = str(_skybridge_result.get("spoken_summary") or "Showing that in Skybridge.")
             _bcast_t0 = time.monotonic()
             # An AUTHORISED calendar / list read (a fresh PIN sign-in, the member's voice session, a named speaker) shows
             # its real rows on THIS panel (a private voice_card on the panel's own channel) - flag or no flag: "if I ask
             # what is on my calendar I want to see the results as well as hear them" (owner, 2026-10-13/14). The events
             # are spoken by the Skybridge answer itself. Delivered = no page-reloading navigate (it would wipe the card);
-            # not delivered (no live socket) = today's Skybridge broadcast. A guest has no real user here: no card.
-            _vs_card_sent = 0
+            # not delivered (no live socket) = nothing shown for a member's read. A guest has no real user here: no card.
+            _vs_card_sent, _vs_scoped_read = 0, False
             if _real_user_or_none(_skybridge_user):
+                # classify FIRST, apart from the card setup: a read that cannot be classified, or whose card cannot be
+                # prepared, fails CLOSED - its card is dropped, never handed to the durable queue below
+                _vs_kind_known = False
                 try:
-                    import voice_cards as _voice_cards
-
                     _sky_rd = _skybridge_result.get("intent") or {}
-                    _sky_kind = _voice_session.private_read_kind(
-                        skybridge=(_sky_rd.get("domain"), _sky_rd.get("action")))
-                    if _sky_kind:
+                    _vs_scoped_read = bool(_voice_session.private_read_kind(
+                        skybridge=(_sky_rd.get("domain"), _sky_rd.get("action"))))
+                    _vs_kind_known = True
+                except Exception:  # noqa: BLE001 - unclassifiable: no card, no queue
+                    _vs_scoped_read = True
+                if _vs_scoped_read and _vs_kind_known:
+                    try:
+                        import voice_cards as _voice_cards
+
                         _vs_card_sent = await _voice_cards.push(
                             _voice_cards.from_skybridge(panel_id, str(_skybridge_user), _skybridge_result))
-                except Exception as _vs_card_exc:
-                    logger.debug("voice/command private card failed (falls back to Skybridge UI): %s", _vs_card_exc)
-            if not _vs_card_sent:
+                    except Exception as _vs_card_exc:
+                        logger.debug("voice/command private card failed (dropped, not queued): %s", type(_vs_card_exc).__name__)
+            # a member's scoped read is shown panel-direct or not at all: its rows never wait in the durable queue
+            if not _vs_card_sent and not _vs_scoped_read:
                 await _broadcast_skybridge_ui(
                     panel_id,
                     _skybridge_result,
@@ -5127,7 +5196,7 @@ async def voice_command(
             }
         # ZOE_CALENDAR_REASK_CARRY (default off = {} as before): keep the calendar-read memo across this unclaimed turn
         from skybridge_service import unclaimed_turn_context as _sky_unclaimed_ctx
-        _VOICE_SESSIONS.setdefault(panel_id, {})["skybridge_context"] = _sky_unclaimed_ctx(_skybridge_context)
+        _speaker_sessions.set_sky_context(_VOICE_SESSIONS, panel_id, _slot_key, _sky_unclaimed_ctx(_skybridge_context))
     except Exception as _skybridge_exc:
         # Surfaced at warning (was debug): when this fires the turn falls through to
         # the legacy intent path, which is the silent bounce-to-domain-page behavior.
@@ -5170,11 +5239,15 @@ async def voice_command(
         from intent_router import detect_and_extract_intent as _detect_async
         from conversation_context import ConversationContext as _CC
         _t_scope_start = time.monotonic()
-        _voice_entry = _VOICE_SESSIONS.get(panel_id, {})
-        _ctx = _voice_entry.get("context") or _CC()
-        _voice_entry["context"] = _ctx
-        if panel_id not in _VOICE_SESSIONS:
-            _VOICE_SESSIONS[panel_id] = _voice_entry
+        if _slot_key is not None:
+            # per-speaker: this speaker's own "it / that", plus the panel's household just-now item for the resolver only
+            _ctx = _speaker_sessions.turn_context(_VOICE_SESSIONS, panel_id, _slot_key)
+        else:
+            _voice_entry = _VOICE_SESSIONS.get(panel_id, {})
+            _ctx = _voice_entry.get("context") or _CC()
+            _voice_entry["context"] = _ctx
+            if panel_id not in _VOICE_SESSIONS:
+                _VOICE_SESSIONS[panel_id] = _voice_entry
         _quick_intent = await _detect_async(text, effective_user, context=_ctx)
         if _quick_intent:
             _ctx.activate(_quick_intent.name, getattr(_quick_intent, "slots", {}), text)
@@ -5429,16 +5502,49 @@ async def voice_command(
                         str(_cal_form_data["title"] or ""), str(_parsed_date), str(_parsed_time or ""),
                         _form_live,
                     )
-                    if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
-                        await _broadcast_action_form_panel(
-                            panel_id=panel_id,
-                            panel_type="calendar_event",
-                            data=_cal_form_data,
-                            title="New Calendar Event",
-                            turn_key=_turn_key,
-                            owner_user_id=effective_user,
-                        )
-                    _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                    if _form_live and _pec.enabled():
+                        # The just-added card: saved NOW for the requester, "Added: ...", and the card shows it while Zoe keeps
+                        # listening (the daemon's follow-up window); a typed turn's card closes after a few seconds.
+                        _card_mark = _pic.seen(effective_user)      # before the first await
+                        # the daemon's one id per utterance: its retry of a failed stream is the SAME save, never a second event
+                        _card_utt = (payload or {}).get("utt_id")
+                        _card_key = (f"utt:{panel_id}:{effective_user}:{_card_utt}"
+                                     if isinstance(_card_utt, str) and _card_utt else _turn_key)
+                        _added = await _pic.add(
+                            _pec.KIND, panel_id, effective_user,
+                            {"slots": slots, "date": str(_parsed_date), "time": str(_parsed_time or ""),
+                             "date_said": bool(_date_raw and _parse_date(_date_raw)), "time_said": bool(_parsed_time)},
+                            turn_key=_card_key, listening=_t_turn_start is not None,
+                            utt=_card_utt if isinstance(_card_utt, str) else "")
+                        reply_text = _added.line
+                        _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                        if _added.forgotten or _pic.forgot_since(_card_mark):
+                            # a forget overtook the save or the line: none of the item's words are said or shown
+                            if not _added.forgotten:
+                                reply_text = _pic.OK_LINE
+                                _cal_audio = await synthesize({"text": reply_text}, caller=caller)
+                            # ... and the turn is not stored when the forget is about it: a member erase, or an entity forget
+                            # naming the event's title or the turn's words (an entity forget moves no erase generation, so the
+                            # memory passes' gate would not catch it, and the chat save has none). An unrelated forget keeps it.
+                            if await _pic.forget_touches(_card_mark, (text, _cal_form_data.get("title"))):
+                                return {
+                                    "ok": True, "panel_id": panel_id, "reply": reply_text,
+                                    "audio_base64": base64.b64encode(_cal_audio.body).decode("ascii"),
+                                    "content_type": _cal_audio.media_type,
+                                }
+                        elif _added.card_id:
+                            _pic.shown(_added.card_id, spoken_s=_pic.audio_seconds(_cal_audio.body, reply_text))
+                    else:
+                        if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
+                            await _broadcast_action_form_panel(
+                                panel_id=panel_id,
+                                panel_type="calendar_event",
+                                data=_cal_form_data,
+                                title="New Calendar Event",
+                                turn_key=_turn_key,
+                                owner_user_id=effective_user,
+                            )
+                        _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
                     return {
@@ -5468,7 +5574,7 @@ async def voice_command(
                     from intent_router import execute_intent as _exec_rem
                     _rem_reply = await _exec_rem(_quick_intent, effective_user)
                     reply_text = _rem_reply or "I set that reminder."
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key)
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # a WRITE
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
@@ -5860,6 +5966,8 @@ async def voice_command(
                 # the brain, including ones that errored or were disconnected.
                 _v_packet: Optional[_VoicePacket] = None
                 _t_brain_dispatch: Optional[float] = None
+                _v_slot: Optional[dict] = None   # what held the brain slot at dispatch (voice_turn_timing)
+                _t_first_tts: Optional[float] = None   # synthesis time of the first audible sentence
                 _filler_emitted = False  # at most one tool-turn filler per turn
                 _prefetched = None  # the brain stream when a tool ack started it early (ZOE_FIRST_SOUND_TOOL_ACK)
                 # The processing-ack path yields audio bytes directly (without going
@@ -5979,7 +6087,7 @@ async def voice_command(
 
                 try:
                     async def _emit_sentence(sentence: str, *, record: bool = True):
-                        nonlocal chunk_index, _t_first_audio, _spoken_sentences, _spoken_capped
+                        nonlocal chunk_index, _t_first_audio, _t_first_tts, _spoken_sentences, _spoken_capped
                         s = sentence.strip()
                         if not s:
                             return
@@ -6006,11 +6114,14 @@ async def voice_command(
 
                         # Prefer kokoro-sidecar (natural GPU voice); fall back to the
                         # /synthesize path (Kokoro-only by default) if it's down.
+                        _t_synth0 = time.monotonic()
                         wav_bytes = await _synthesize_kokoro_sidecar(s)
                         _tts_provider = "kokoro-sidecar"
                         if wav_bytes:
+                            _t_synth_s = time.monotonic() - _t_synth0
                             await _pace_delivery()
                             if _t_first_audio is None:
+                                _t_first_tts = _t_synth_s
                                 _first_text_trace.mark(_ft_trace, "audio")
                                 _t_first_audio = time.monotonic() - t_chat_start
                                 try:
@@ -6030,8 +6141,10 @@ async def voice_command(
 
                         # Sidecar down — fall back to the full synth waterfall.
                         audio_resp = await synthesize({"text": s}, caller=caller)
+                        _t_synth_s = time.monotonic() - _t_synth0
                         await _pace_delivery()
                         if _t_first_audio is None:
+                            _t_first_tts = _t_synth_s
                             _t_first_audio = time.monotonic() - t_chat_start
                             try:
                                 from voice_metrics import voice_stage_seconds
@@ -6086,6 +6199,7 @@ async def voice_command(
                     ) = await _voice_brain_kwargs(session_id, effective_user, text, _router_decision)
                     _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
                     _t_brain_dispatch = time.monotonic()
+                    _v_slot = _voice_turn_timing.slot_snapshot()
                     _ft_trace = _first_text_trace.begin()
                     _brain_stream = brain_streaming(
                         text, session_id, user_id=effective_user,
@@ -6212,6 +6326,17 @@ async def voice_command(
                             ),
                             llm_first_token_s=_t_first_token,
                             packet_state=_v_packet.state(),
+                            suffix=_voice_turn_timing.voice_timing_suffix(
+                                session_id=session_id, snap=_v_slot,
+                                first_audio_s=(
+                                    t_chat_start - _t_cmd_start + _t_first_audio
+                                    if _t_first_audio is not None else None
+                                ),
+                                first_tts_s=_t_first_tts,
+                                first_token_at=(
+                                    t_chat_start + _t_first_token if _t_first_token is not None else None
+                                ),
+                            ),
                         )
                     # Persist whatever the user actually HEARD — the streaming
                     # lane never reaches voice_command's tail save, and a
@@ -6244,6 +6369,7 @@ async def voice_command(
         ) = await _voice_brain_kwargs(session_id, effective_user, text, _router_decision)
         _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
         _t_brain_dispatch_nc = time.monotonic()
+        _v_slot_nc = _voice_turn_timing.slot_snapshot()
 
         _hearing_kwargs_nc = _hearing_note_kwargs(text, payload, caller)
 
@@ -6300,6 +6426,10 @@ async def voice_command(
             ),
             llm_first_token_s=_t_first_token,
             packet_state=_v_packet_nc.state(),
+            suffix=_voice_turn_timing.voice_timing_suffix(
+                session_id=session_id, snap=_v_slot_nc, first_audio_s=None, first_tts_s=None,
+                first_token_at=t_chat_start + _t_first_token if _t_first_token is not None else None,
+            ),
         )
 
         # ── Fix 3: If an action form is still open, try to extract field-fill
@@ -6399,8 +6529,23 @@ async def voice_command(
     degraded_reason: Optional[str] = None
     if not reply_text:
         degraded_reason = "llm_timeout" if _llm_timed_out else "llm_empty"
-        reply_text = _FALLBACK_PHRASE
-        audio_b64, content_type = await _make_fallback_audio()
+        # ZOE_TURN_HONEST_FALLBACK (default off): a write that landed this turn is said, never "try again". The flag is read
+        # FIRST: off, this is main's fallback exactly (no import, no replay check, no await beyond main's own).
+        from typed_env import flag as _flag
+
+        _honest_line = None
+        if _flag("ZOE_TURN_HONEST_FALLBACK"):
+            import honest_fallback as _honest_fb
+
+            _honest_line = await _honest_fb.voice_line(
+                effective_user, session_id, _t_brain_dispatch_nc,
+                replay=_suppress_ui_broadcast(panel_id) or bool(_v_brain_kwargs_nc.get("replay_isolation")),
+            )
+        if _honest_line:
+            reply_text = _honest_line           # synthesized by _run_tts below like any reply
+        else:
+            reply_text = _FALLBACK_PHRASE
+            audio_b64, content_type = await _make_fallback_audio()
         logger.warning("voice/command degraded fallback reason=%s panel=%s", degraded_reason, panel_id)
 
     # Fire broadcasts and TTS concurrently — TTS is the slow path (~1-2s).
@@ -6643,6 +6788,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
         t_stt = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="turn",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -6674,6 +6820,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     transcript = transcript.strip()
     _log_voice_stt_sample(
         epoch=stt_epoch,
+        caller=caller,
         route="turn",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -6854,6 +7001,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     transcript = (transcript or "").strip()
     _log_voice_stt_sample(
         epoch=stt_epoch,
+        caller=caller,
         route="turn_stream",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -6886,6 +7034,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             _speculation.close_gate(_spec_gate)
             _speculation.record_outcome("empty_transcript")
             _gate_for_frames = _spec_gate
+            _voice_turn_timing.log_exit_timing("speculative_empty", path="turn_stream", stages={
+                "upload": t_upload, "stt": t_stt}, total_s=time.monotonic() - t_turn_start)
 
             async def _empty_cancelled():
                 yield _speculation.ack_frame(_gate_for_frames)
@@ -6895,6 +7045,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             )
         async def _empty():
             yield (_json.dumps({"transcript": "", "done": True, "reply": ""}) + "\n").encode()
+        _voice_turn_timing.log_exit_timing("empty_transcript", path="turn_stream", stages={
+            "upload": t_upload, "stt": t_stt}, total_s=time.monotonic() - t_turn_start)
         return StreamingResponse(
             _gated(_empty()), media_type="application/x-zoe-audio-stream", headers={"Cache-Control": "no-cache"}
         )
@@ -6923,6 +7075,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             _speculation.close_gate(_spec_gate)
             _speculation.record_outcome("window_gate")
             _gate_for_window = _spec_gate
+            _voice_turn_timing.log_exit_timing("speculative_window", path="turn_stream", stages={
+                "upload": t_upload, "stt": t_stt}, total_s=time.monotonic() - t_turn_start)
 
             async def _window_cancelled():
                 yield _speculation.ack_frame(_gate_for_window)
@@ -6932,6 +7086,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             )
 
     _gate = None
+    _t_gate0 = time.monotonic()
     # A no-wake-word window turn must carry its OWN matching voice: one the speaker gate RAN on and did not confirm is
     # not for Zoe (a television, another person) - dropped here, before any brain / memory / identity work, which ends the
     # panel's follow-up chain. Never a speculative turn. A None verdict (gate off / shadow) is today's behaviour, but an
@@ -6953,6 +7108,10 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             voice_turn_count.labels(outcome=_gate_kind, path="turn_stream").inc()
         except Exception:
             pass
+
+        _voice_turn_timing.log_exit_timing(_gate_kind, path="turn_stream", stages={
+            "upload": t_upload, "stt": t_stt, "gate": time.monotonic() - _t_gate0},
+            total_s=time.monotonic() - t_turn_start)
 
         async def _gated_done():
             yield (_json.dumps(_gate) + "\n").encode()
@@ -6994,6 +7153,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         _mc = None
     if _mc is not None and _mc.action == "clarify" and not _mc.shadow:
         _mc_audio = None
+        _t_mc_tts0 = time.monotonic()
         try:
             _mc_audio = await _synthesize_kokoro_sidecar(_mc.reply)
         except Exception as _mc_tts_exc:
@@ -7009,6 +7169,9 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
                 await broadcast_conversation_turn(panel_id, _mc.reply, {})
             except Exception:
                 pass
+            _voice_turn_timing.log_exit_timing("mishear_clarify", path="turn_stream", stages={
+                "upload": t_upload, "stt": t_stt, "tts": time.monotonic() - _t_mc_tts0},
+                total_s=time.monotonic() - t_turn_start)
             return _canned_turn_response(transcript, _mc.reply, _mc_audio, panel_id, {}, None)
         # No audio, no clarification: a silent turn is worse than answering. The memory of "just clarified" goes with it.
         _mishear.forget(panel_id)
@@ -7058,10 +7221,12 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             panel_id, "OPENED" if _fast_flags.get("conversation_mode") else "ENDED", _utt_tag(transcript),
         )
         _ack_audio = None
+        _t_ack_tts0 = time.monotonic()
         try:
             _ack_audio = await _synthesize_kokoro_sidecar(_fast_ack)
         except Exception as _tts_exc:
             logger.warning("voice/turn_stream conversation ack TTS failed: %s", _tts_exc)
+        _t_ack_tts = time.monotonic() - _t_ack_tts0
 
         # Panel text for the ack + the conversation flags (voice:responding/done),
         # as every voice_command turn already emits. A speculative turn's push
@@ -7081,6 +7246,9 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             voice_turn_count.labels(outcome="ok", path="turn_stream").inc()
         except Exception:
             pass
+        _voice_turn_timing.log_exit_timing(
+            "conversation_open" if _fast_flags.get("conversation_mode") else "conversation_end", path="turn_stream",
+            stages={"upload": t_upload, "stt": t_stt, "tts": _t_ack_tts}, total_s=time.monotonic() - t_turn_start)
         return _canned_turn_response(transcript, _fast_ack, _ack_audio, panel_id, _fast_flags, _spec_gate)
 
     # The turn's spacer state, shared with voice_command (which fills in the router's domain and may speak the tool ack): the
@@ -7577,12 +7745,17 @@ async def _prewarm_brain_for_panel(panel_id: str) -> None:
         if flue_lane:
             import zoe_flue_client
             kv_task = asyncio.ensure_future(zoe_flue_client.warm_kv_prefix(likely))
-        session_id = _get_or_create_voice_session(panel_id)
+        # ZOE_VOICE_SESSION_PER_SPEAKER: a wake is not an utterance, so it only PEEKS (the session is settled below, once the
+        # member is known); off = the panel session, created / extended here as it always was.
+        _per_speaker_warm = _speaker_sessions.enabled()
+        session_id = "" if _per_speaker_warm else _get_or_create_voice_session(panel_id)
         member = member or _real_user_or_none(
             (_VOICE_SESSIONS.get(panel_id) or {}).get("bound_user_id")
         ) or ""
         if not member:
             member = await _resolve_fresh_panel_member(panel_id) or ""
+        if _per_speaker_warm:
+            session_id = _speaker_sessions.warm_session(_VOICE_SESSIONS, panel_id, member)
         jobs: dict[str, Any] = {}
         if kv_task is not None:
             jobs["kv"] = kv_task
@@ -7678,6 +7851,8 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
         ack_variant = {"audio_path": ""}
 
     logger.info("voice/wake panel=%s", panel_id)
+    if _pec.enabled():      # a listening window opened on this panel: its just-added card stays revisable a little longer
+        _pic.note_wake(panel_id)
 
     # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
     # timestamp nothing reads).

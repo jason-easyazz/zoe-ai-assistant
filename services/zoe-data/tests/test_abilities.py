@@ -27,6 +27,9 @@ DYNAMIC_INTENT_SITES = {
     "services/zoe-data/pi_intent_lab.py::_safe_fulfill_pi_intent#1",
     "services/zoe-data/pi_intent_lab.py::_safe_fulfill_router_intent#1",
     "services/zoe-data/pi_intent_lab.py::_start_speculative_safe_fulfillment#1",
+    # the plan loop (flag-dark, unwired) runs a step by its registry tool name through execute_intent, exactly as
+    # routers/system.py::intent_dispatch does: the names are the 16 plan_loop_planner.TOOL_ARGS tools, each an intent_router name
+    "services/zoe-data/plan_loop_planner.py::intent_executor.execute#1",
     "services/zoe-data/routers/chat.py::_run_chat_pi_hybrid_lane#1",
     "services/zoe-data/routers/system.py::intent_dispatch#1",
     "services/zoe-data/routers/voice_tts.py::_voice_domain_context#1",

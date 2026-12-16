@@ -1806,7 +1806,7 @@ def detect_intent(
             # traffic_class (P-2): the weekly review drops the harness's misses
             _ltl.append_line(_ltl.INTENT_MISSES, _json.dumps({"text": _clean, "ts": __import__("time").time(),
                                                               "traffic_class": traffic_class.current()}),
-                            epoch=_miss_epoch)
+                            epoch=_miss_epoch, owner=user_id)
         except Exception:
             pass  # Never let logging break intent routing
         try:

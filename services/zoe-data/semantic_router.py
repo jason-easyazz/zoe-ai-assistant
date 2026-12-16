@@ -232,21 +232,31 @@ def _shadow_file_lock(path: str):
         fh.close()
 
 
-def _append_shadow_line(path: str, line: str, epoch: Optional[int] = None) -> bool:
+def _append_shadow_line(path: str, line: str, epoch: Optional[int] = None, *, tagged: bool = False) -> bool:
     """Rotate-if-needed then append one JSON line, under the shadow write lock (in-process) and the file lock (cross-process).
     Never waits on retention: returns ``False`` (and counts the skip) when either lock is held, ``True`` once the line is written.
     ``epoch``: the ``local_text_logs.erase_epoch()`` captured BEFORE the observation was computed; if an erase ran since, the line
-    may carry forgotten words and is dropped (checked inside the lock, so an erase cannot finish between check and write)."""
+    may carry forgotten words and is dropped (checked inside the lock, so an erase cannot finish between check and write).
+    ``ZOE_TEXT_LOG_OWNER_TAG`` on: the line carries whose words it holds - the voice turn's FINAL speaker: ``route`` runs before
+    ``voice_command`` resolves it, so the line is held until ``turn_identified`` (``local_text_logs.submit_line``) and comes back
+    here ``tagged``."""
     global shadow_append_skipped
+    try:
+        import local_text_logs
+    except Exception:  # noqa: BLE001 - unreadable guard: fall back to the epoch-less, untagged behaviour
+        local_text_logs = None
+    if not tagged and local_text_logs is not None:
+        try:
+            _tags_on = local_text_logs.owner_tag_on()
+        except Exception:  # noqa: BLE001
+            _tags_on = False
+        if _tags_on:
+            return local_text_logs.submit_line(line, lambda t: _append_shadow_line(path, t, epoch, tagged=True))
     if not _shadow_write_lock.acquire(timeout=_SHADOW_APPEND_WAIT_S):
         shadow_append_skipped += 1
         shadow_logger.debug("shadow append skipped: write lock busy (retention pass)")
         return False
     try:
-        try:
-            import local_text_logs
-        except Exception:  # noqa: BLE001 - unreadable guard: fall back to the epoch-less behaviour
-            local_text_logs = None
         if local_text_logs is not None:
             if local_text_logs.erase_in_progress():
                 shadow_logger.debug("shadow append dropped: an erase is in progress")
