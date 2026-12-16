@@ -332,6 +332,63 @@ async def test_a_pin_challenge_to_an_alias_reaches_the_joined_panel_and_a_scoped
     assert await bc.broadcast_to_panel("panel_invented_alias", "ui_action", {"x": 1}, transient=True) == 0
 
 
+@pytest.mark.asyncio
+async def test_the_queue_time_frame_carries_no_member_id_but_the_stored_row_does(monkeypatch):
+    """The immediate push at queue time: the panel's frame has neither ``scope_member`` nor ``guest_safe_message``. CONTROL:
+    the stored queued row keeps both, so the delivery re-check can still run. Control Cstrip (the frame = the full message):
+    the first assertion fails."""
+    import ui_orchestrator
+
+    stored = []
+
+    class _Db:
+        async def execute(self, sql, params=()):
+            if sql.lstrip().startswith("INSERT INTO ui_actions"):
+                stored.append(json.loads(params[6]))
+
+            class _C:
+                async def fetchone(self_inner):
+                    return None
+
+            return _C()
+
+        async def commit(self):
+            return None
+
+    bc = push.PushBroadcaster()
+    panel, desk = _WS(), _WS()
+    await bc.connect_panel(panel, PANEL_A)
+    await bc.connect(desk, "all", user_id="member-1")
+    monkeypatch.setattr(ui_orchestrator, "broadcaster", bc)
+    payload = {"message": "your results are in", "scope_member": "member-1", "guest_safe_message": "Dinner is ready"}
+    await ui_orchestrator.enqueue_ui_action(_Db(), user_id="member-1", action_type="panel_announce", payload=payload,
+                                            requested_by="test", panel_id=PANEL_A)
+    frames = panel.got()
+    assert len(frames) == 1 and frames[0]["data"]["payload"] == {"message": "your results are in"}
+    assert "member-1" not in json.dumps(frames[0]["data"]["payload"])
+    assert stored == [payload] and desk.got() == []                                       # control: the row keeps them
+
+
+@pytest.mark.asyncio
+async def test_a_handoff_card_to_an_aliased_panel_reaches_the_joined_socket_only(monkeypatch):
+    """``auth_handoff._notify_panel`` (a secret-free status view, no member id or words) is transient like the PIN prompt: sent to
+    an alias it still reaches the socket that connected as that alias. CONTROL: no other panel and no desktop gets it.
+    Control Chandoff (``transient`` dropped from ``_notify_panel``): the first assertion fails."""
+    import auth_handoff
+
+    bc = push.PushBroadcaster()
+    joined, other, desk = _WS(), _WS(), _WS()
+    await bc.connect_panel(joined, PANEL_A, alias="panel_invented_alias")
+    await bc.connect_panel(other, PANEL_B)
+    await bc.connect(desk, "all", user_id="member-1")
+    monkeypatch.setattr(push, "broadcaster", bc)
+    view = {"id": "h1", "kind": "music", "provider": "invented", "status": "done", "detail": "", "reason": "",
+            "expires_at": 0.0, "expires_in": 0}
+    await auth_handoff._notify_panel("panel_invented_alias", view, wake=False)
+    got = joined.got()
+    assert [(f["channel"], f["data"]["action"]["action_type"]) for f in got] == [(f"panel_{PANEL_A}", "handoff_update")]
+    assert other.got() == [] and desk.got() == []
+
 def test_the_pin_challenge_is_the_transient_push():
     import inspect
 
