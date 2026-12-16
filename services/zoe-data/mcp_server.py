@@ -2877,7 +2877,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         panel_id = args.get("panel_id") or "all"
         # The spoken brief's rule (proactive.presence): the full text only where the acting member's own fresh session
         # is; any other screen gets only the caller's household-safe line, or nothing.
-        message = await _announce_text_for(user_id, panel_id, message, str(args.get("guest_safe_message") or "").strip())
+        full_message, guest_safe = message, str(args.get("guest_safe_message") or "").strip()
+        message = await _announce_text_for(user_id, panel_id, message, guest_safe)
+        _announce_payload = {"message": message}
+        if message == full_message and message != guest_safe:
+            # the member's own text: scoped to them, so the panel poll re-checks they are still there at DELIVERY
+            # (routers/ui_actions._scoped_announce_ok) - gone, it falls back to the household-safe line or nothing
+            _announce_payload.update(scope_member=user_id, **({"guest_safe_message": guest_safe} if guest_safe else {}))
         if not message:
             return {"ok": False, "action": "panel_announce", "panel_id": panel_id, "error": "not_announced",
                     "reason": "the member is not signed in at that panel; pass guest_safe_message for a household-safe line"}
@@ -2891,7 +2897,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                 user_id_fallback=user_id,
                 panel_id=panel_id,
                 action_type="panel_announce",
-                payload={"message": message},
+                payload=_announce_payload,
             )
         except BaseException:
             message_door.sent(asked, False)
