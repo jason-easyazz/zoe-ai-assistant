@@ -483,6 +483,11 @@ def test_router_failures_are_exactly_one_plain_line(env, tmp_path, case):
     line = _plain_one_line(r)
     if case == "pip_fails":
         assert "details are in" in line
+    if case == "router_mkdir_fails":
+        # only the ROUTER folder fails: the brain and drafter went in first, and the sentence is the router mkdir's own.
+        # Control: drop the `|| die` on `mkdir -p "$ROUTER_DIR"` and set -e ends the run with mkdir's own text instead.
+        assert (models / BRAIN).exists() and (models / MTP).exists()
+        assert "could not create the folder" in line and "mkdir:" not in r.stderr + r.stdout
 
 
 def _router_env(env, tmp_path, mode):
@@ -642,6 +647,9 @@ def test_every_failure_message_is_one_sentence_on_one_line(env, tmp_path, case):
     r = subprocess.run(["bash", str(SCRIPT), *args], env=env.env, capture_output=True, text=True, timeout=60)
     assert r.returncode != 0, (case, r.stdout)
     _one_sentence(r)
+    if case == "router_mkdir":
+        assert (tmp_path / "m2" / BRAIN).exists() and (tmp_path / "m2" / MTP).exists()     # the brain path succeeded
+        assert "could not create the folder" in _plain_one_line(r) and "mkdir:" not in r.stderr + r.stdout
 
 
 def _router_entry(missing):
@@ -968,3 +976,36 @@ def test_unwritable_tmpdir_is_one_sentence_not_a_bash_redirect_error(env, tmp_pa
     assert r.returncode != 0
     assert "No such file" not in r.stderr
     assert "temporary file" in _one_sentence(r)
+
+
+FAKE_HF_TWO = FAKE_HF.replace("  ok) echo x > \"$d/router.gguf\" ;;", "  ok) echo x > \"$d/router.gguf\"; echo y > \"$d/second.gguf\" ;;")
+
+
+def test_router_move_failure_is_one_plain_sentence_and_installs_nothing(env, tmp_path):
+    """The mv of ONE staged router file fails noisily while another staged file would move: non-zero, one plain sentence, none of
+    mv's own text, and nothing from this run left at the final path. Control: an unchecked/unsuppressed mv leaked its stderr and
+    the run exited 0 on the file that did move."""
+    rd = _router_env(env, tmp_path, "ok")
+    (Path(env.env["PATH"].split(":")[0]) / "hf").write_text(FAKE_HF_TWO)
+    _tool(env, "mv", '#!/usr/bin/env bash\ncase "$*" in *second.gguf*) echo "mv: noisy tool error" >&2; exit 1;; esac\nexec /bin/mv "$@"\n')
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert "noisy tool error" not in r.stdout + r.stderr
+    assert "could not move" in _one_sentence(r)
+    assert not list(rd.glob("*.gguf")) and not list(rd.glob(".part.*"))
+
+
+def test_router_staging_cleanup_is_quiet_and_never_fatal(env, tmp_path):
+    """rm of the staging folder fails noisily: the run still succeeds, prints none of rm's text, and keeps the real exit status
+    (0 here; a real failure keeps its own non-zero). Control: an unchecked `rm -rf` under set -e ended the run mid-way with rm's text."""
+    rd = _router_env(env, tmp_path, "ok")
+    _tool(env, "rm", '#!/usr/bin/env bash\ncase "$*" in */.part.*) echo "rm: noisy tool error" >&2; exit 1;; esac\nexec /bin/rm "$@"\n')
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    assert "noisy tool error" not in r.stdout + r.stderr
+    assert (rd / "router.gguf").stat().st_size > 0
+    env.env["FAKE_HF_MODE"] = "partial"          # a real failure under the same broken rm keeps its non-zero status and sentence
+    (rd / "router.gguf").unlink()
+    r2 = _run_router(env)
+    assert r2.returncode != 0 and "noisy tool error" not in r2.stdout + r2.stderr
+    _one_sentence(r2)

@@ -148,20 +148,29 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     # leaves nothing at the final path.
     ROUTER_STAGE="$(mktemp -d "${ROUTER_DIR}/.part.XXXXXX" 2>/dev/null)" \
       || die "I could not make a download folder inside $ROUTER_DIR, so the router decoder was not downloaded."
+    # Best effort and silent: a cleanup that cannot run must neither print a tool's own text nor end the run early (set -e),
+    # and the trap keeps the real exit status.
+    _router_stage_clean() { rm -rf -- "$ROUTER_STAGE" 2>/dev/null || true; }
+    trap _router_stage_clean EXIT
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_STAGE" >/dev/null 2>&1 \
-      || { rm -rf -- "$ROUTER_STAGE"; die "The router decoder download failed part way, so I removed what it left and you can run this again or skip --with-router."; }
-    ROUTER_WHY=none; router_good=0; router_pinned_any=0
+      || { _router_stage_clean; die "The router decoder download failed part way, so I removed what it left and you can run this again or skip --with-router."; }
+    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=()
     for f in "$ROUTER_STAGE"/*.gguf; do
       [[ -e "$f" ]] || continue
       rc=0; router_file_ok "$f" || rc=$?
       if (( rc == 0 )); then
-        if mv -f -- "$f" "$ROUTER_DIR/"; then router_good=1; (( ROUTER_PINNED )) && router_pinned_any=1; fi
+        if mv -f -- "$f" "$ROUTER_DIR/" >/dev/null 2>&1; then router_good=1; router_moved+=("$ROUTER_DIR/$(basename "$f")")
+        else router_mv_failed=1; fi
       else
-        why="$ROUTER_WHY"
-        router_why_last="$why"
+        router_why_last="$ROUTER_WHY"
       fi
     done
-    rm -rf -- "$ROUTER_STAGE"
+    _router_stage_clean
+    if (( router_mv_failed )); then
+      # one file could not be put in place: leave nothing from this run at the final path and fail
+      for f in "${router_moved[@]+"${router_moved[@]}"}"; do rm -f -- "$f" 2>/dev/null || true; done
+      die "I could not move the downloaded router decoder into $ROUTER_DIR, so I did not install it and you can run this again."
+    fi
     if (( ! router_good )); then
       case "${router_why_last:-$ROUTER_WHY}" in
         none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
