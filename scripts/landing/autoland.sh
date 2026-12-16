@@ -30,8 +30,11 @@ while [ "$(date +%s)" -lt "$STOP_AT" ]; do
       # for the next autoland pass; any other voice PR is queued as on main (only a batch PR can be moved to waiting by this batch).
       # The waiting check and the append hold voice-pending's lock, which the loop also takes to read+empty and to rewrite pending,
       # so an append is never lost; lock not had in 10 s: left for the next pass.
-      ( if ! flock -n 6; then grep -qE "^$pr " "$P/queue-voice-batch.txt" 2>/dev/null && exit 0; fi
-        flock -w 10 9 || exit 0
+      # Order: voice-pending's lock FIRST. The loop writes queue-voice-batch.txt and empties pending under that same lock, so the
+      # batch file read here is never a stale one from before a build (if the build is waiting on this lock, an append here is
+      # simply read into that batch).
+      ( flock -w 10 9 || exit 0
+        if ! flock -n 6; then grep -qE "^$pr " "$P/queue-voice-batch.txt" 2>/dev/null && exit 0; fi
         grep -qE "^$pr " "$P/voice-waiting.txt" 2>/dev/null && exit 0
         grep -qE "^$pr " "$P/voice-pending.txt" 2>/dev/null || { echo "$pr $LANDING_WORKTREES/land-$pr $br pr$pr" >> "$P/voice-pending.txt"; log "#$pr voice-path -> queued for the voice loop"; }
       ) 6>"$P/voice-batch.lock" 9>"$P/voice-pending.txt.lock"

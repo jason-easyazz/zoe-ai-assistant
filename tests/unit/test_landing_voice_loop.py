@@ -190,6 +190,25 @@ def test_one_slow_pr_cannot_stall_the_others(rig):
     assert wf.read_text().split()[0] == "7", "7 stays waiting (rotated to the end)"
 
 
+def test_a_front_requeue_left_over_is_read_first_by_the_next_batch(tmp_path):
+    """review round 12: if the front rewrite cannot get voice-pending's lock it leaves queue-voice-front.txt in place (no unlocked
+    write to pending); the next batch build reads that file FIRST and empties it."""
+    rig = Rig(tmp_path)
+    (rig.home / "voice-day-ok").write_text(DAY + "\n")
+    shutil.copytree(LANDING, tmp_path / "landing-copy")
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text("exit 0\n")
+    rig.set_state({"prs": {"5": {"headRefOid": "5" * 40}, "6": {"headRefOid": "6" * 40}}})
+    (rig.home / "queue-voice-front.txt").write_text("5 /w/5 b5 pr5\n")
+    (rig.home / "voice-pending.txt").write_text("6 /w/6 b6 pr6\n")
+    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON,
+                  LANDING_WAITING_EVERY_S="999999")
+    r = subprocess.run(["bash", str(tmp_path / "landing-copy" / "after_voice_more.sh")], env=env, cwd=rig.repo,
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [ln.split()[0] for ln in (rig.home / "queue-voice-batch.txt").read_text().splitlines()] == ["5", "6"]
+    assert (rig.home / "queue-voice-front.txt").read_text() == "", "read into the batch, then emptied"
+
+
 def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     """after_voice_more.sh for real (one cycle, the REAL land_queue.sh): a PR on the hold list is skipped by the queue
     (rc 10) and must leave voice-pending.txt EMPTY with one log line - re-queueing it looped every cycle and a
