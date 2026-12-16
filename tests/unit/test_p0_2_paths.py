@@ -383,3 +383,61 @@ def test_revert_of_an_exec_item_swapped_for_a_symlink_is_refused(tmp_path):
     r = tool("revert", str(man), *common)
     assert r.returncode != 0
     assert victim.stat().st_mode & 0o777 == 0o600, "revert changed the link target"
+
+
+def _load_tool():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("zoe_p0_2_paths_under_test", str(TOOL))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_write_all_finishes_a_short_write_and_refuses_no_progress(tmp_path, monkeypatch):
+    mod = _load_tool()
+    real = os.write
+    data = bytes(range(256)) * 10
+    target = tmp_path / "out.bin"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT, 0o600)
+    monkeypatch.setattr(mod.os, "write", lambda f, b: real(f, bytes(b)[:7]))  # stubbed: 7 bytes per call
+    try:
+        mod.write_all(fd, data)
+    finally:
+        os.close(fd)
+    assert target.read_bytes() == data
+    monkeypatch.setattr(mod.os, "write", lambda f, b: 0)  # no progress: must fail, not spin
+    fd = os.open(tmp_path / "zero.bin", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        with pytest.raises(OSError):
+            mod.write_all(fd, b"abc")
+    finally:
+        os.close(fd)
+
+
+def test_an_exec_item_cut_short_by_a_size_limit_is_never_published(tmp_path):
+    """RLIMIT_FSIZE makes os.write return short and then fail: the original script must stay untouched and no
+    truncated replacement may be renamed over it."""
+    import resource
+    import signal
+    root = tmp_path / "root"
+    f = root / "opt/run.sh"
+    f.parent.mkdir(parents=True)
+    body = "#" * 8200 + "\n"
+    f.write_text(body)
+    os.chmod(f, 0o775)
+    os.chmod(root, 0o755)
+    man = tmp_path / "e.manifest"
+    man.write_text(f"exec run /opt/run.sh /opt/run.sh {ME} {MYGID} 0755\n")
+    common = ["--root", str(root), "--service-user", "nobody", "--state", str(tmp_path / "s.json")]
+
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+    cut = subprocess.run([sys.executable, "-I", str(TOOL), "apply", str(man), *common, "--container-stopped"],
+                         capture_output=True, text=True, preexec_fn=small_files)
+    assert cut.returncode != 0, cut.stdout
+    assert f.read_text() == body and f.stat().st_mode & 0o777 == 0o775
+    assert not any(p.name.startswith(".run.sh") for p in f.parent.iterdir())

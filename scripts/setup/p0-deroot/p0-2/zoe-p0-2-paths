@@ -31,6 +31,7 @@ inspect reads lines produced WITHOUT environment or labels (they can hold secret
 and fails a container (running OR stopped) that is privileged or binds a source the service user could rename.
 Exit codes: 0 all PASS, 1 a FAIL, 2 usage.
 """
+import errno
 import grp
 import json
 import os
@@ -201,6 +202,17 @@ def copy_tree_pinned(src_fd, dst):
     os.chmod(dst, stat.S_IMODE(os.fstat(src_fd).st_mode) & ~0o022)
 
 
+def write_all(fd, data):
+    """os.write may accept fewer bytes than asked (full disk, file-size limit): loop until the whole buffer is written,
+    and treat a zero-byte write as a failure, so a truncated copy is never published."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(errno.EIO, "short write: no progress writing the copy")
+        view = view[n:]
+
+
 def apply_item(it, root, state):
     old, new = under(root, it["old"]), under(root, it["new"])
     uid, gid = uid_of(it["owner"]), gid_of(it["group"])
@@ -228,7 +240,7 @@ def apply_item(it, root, state):
             out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=pfd)
             try:
                 while chunk := os.read(fd, 1 << 20):
-                    os.write(out, chunk)
+                    write_all(out, chunk)
                 os.fchown(out, uid, gid)
                 os.fchmod(out, it["mode"])
                 os.fsync(out)
