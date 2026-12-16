@@ -32,21 +32,22 @@ _vd_size() { stat -c %s "$1" 2>/dev/null; }
 _vd_hash() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 # A failed or empty hash/size/free-space result means UNKNOWN, never "different": only a tool that ran and returned a value that
 # differs from the pin is a mismatch. Callers keep the file and stop with this one sentence.
-_vd_unknown() { err "I could not check $1 because a checking tool failed, so I left it untouched and you can run this again once the tools work."; }
-# _vd_rm <file> <what>: remove a leftover; if it is still there afterwards say so in one sentence and return 1.
+# $2 (optional) rides before the full stop: what is true of an earlier file that was left alone.
+_vd_unknown() { err "I could not check $1 because a checking tool failed, so I left it untouched and you can run this again once the tools work${2:-}."; }
+# _vd_rm <file> <what> [suffix]: remove a leftover; if it is still there afterwards say so in one sentence and return 1.
 _vd_rm() {
   rm -f -- "$1" 2>/dev/null || true   # set -e must not end the run before the sentence below
   if [[ -e "$1" || -L "$1" ]]; then
-    err "I could not remove $2 ($1), so remove it yourself and run this again."
+    err "I could not remove $2 ($1), so remove it yourself and run this again${3:-}."
     return 1
   fi
 }
 _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
-# _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
+# _vd_mark_ready <ready> <sha> <final> <name> [suffix]: write the marker; a failed write is a loud failure, never a silent success.
 _vd_mark_ready() {
   printf '%s  %s\n' "$2" "$(_vd_size "$3")" 2>/dev/null > "$1" || {
-    err "$4 is in place and verified but I could not write its marker file ($1), so remove whatever is at that path and run this again."
+    err "$4 is in place and verified but I could not write its marker file ($1), so remove whatever is at that path and run this again${5:-}."
     return 1
   }
 }
@@ -108,11 +109,11 @@ verified_download() {
     got=0
     if [[ -f "$part" ]]; then
       got="$(_vd_size "$part")"
-      [[ -n "$got" ]] || { _vd_unknown "$name.part"; return 1; }
+      [[ -n "$got" ]] || { _vd_unknown "$name.part" "$rn"; return 1; }
     fi
-    if (( got > bytes )); then _vd_rm "$part" "$name.part" || return 1; got=0; fi
+    if (( got > bytes )); then _vd_rm "$part" "$name.part" "$rn" || return 1; got=0; fi
     need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
-    [[ -n "$have" ]] || { _vd_unknown "the free space in $dir"; return 1; }
+    [[ -n "$have" ]] || { _vd_unknown "the free space in $dir" "$rn"; return 1; }
     if (( have < need )); then
       err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir, so free up space and run this again$rn."
       return 1
@@ -122,7 +123,7 @@ verified_download() {
   local psz=""
   if [[ -f "$part" ]]; then
     psz="$(_vd_size "$part")"
-    [[ -n "$psz" ]] || { _vd_unknown "$name.part"; return 1; }
+    [[ -n "$psz" ]] || { _vd_unknown "$name.part" "$rn"; return 1; }
   fi
   if [[ -z "$bytes" || ! -f "$part" || "$psz" != "$bytes" ]]; then
     # Silent always: progress output on a terminal would print ahead of the one-sentence failure message.
@@ -134,7 +135,7 @@ verified_download() {
         phs=""; [[ -n "$got" ]] && (( got == bytes )) && phs="$(_vd_hash "$part")"
         # Discard only on a real answer: a tool that failed (empty size or hash) leaves the file for a later, checkable run.
         if [[ -n "$got" ]] && { (( got > bytes )) || { (( got == bytes )) && [[ -n "$phs" && "$phs" != "$sha" ]]; }; }; then
-          _vd_rm "$part" "$name.part" || return 1
+          _vd_rm "$part" "$name.part" "$rn" || return 1
           err "The download of $name stopped and left a damaged partial file, so I discarded it and you can run this again$rn."
           return 1
         fi
@@ -147,15 +148,17 @@ verified_download() {
   if [[ -n "$sha" ]]; then
     local qsz qhs
     qsz="$(_vd_size "$part")"; qhs="$(_vd_hash "$part")"
-    if [[ -z "$qsz" || -z "$qhs" ]]; then _vd_unknown "$name.part"; return 1; fi
+    if [[ -z "$qsz" || -z "$qhs" ]]; then _vd_unknown "$name.part" "$rn"; return 1; fi
     if [[ -n "$bytes" && "$qsz" != "$bytes" ]] || [[ "$qhs" != "$sha" ]]; then
-      _vd_rm "$part" "$name.part" || return 1
+      _vd_rm "$part" "$name.part" "$rn" || return 1
       err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy, so run this again and if it repeats check the network$rn."
       return 1
     fi
   fi
   mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir$rn."; return 1; }
-  if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1; fi
+  # the file already there was replaced by now (mv succeeded): the marker sentence says that instead of "untouched"
+  local rp=""; (( replaced )) && rp=", and it replaced the copy that did not match its checksum"
+  if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" "$rp" || return 1; fi
   ok "$name downloaded and verified$( (( replaced )) && printf " (replaced a copy that did not match its checksum)")"
   return 0
 }

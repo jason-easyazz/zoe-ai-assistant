@@ -362,6 +362,7 @@ mkdir -p "$d"
 case "$FAKE_HF_MODE" in
   ok) echo x > "$d/router.gguf" ;;
   partial) echo part > "$d/router.gguf"; exit 1 ;;
+  ok_pinned) echo x > "$d/router.gguf"; printf right > "$d/pinned.gguf" ;;
   partial_pinned) echo part > "$d/router.gguf"; printf right > "$d/pinned.gguf"; exit 1 ;;
   partial_wrong_pinned) printf wrong > "$d/pinned.gguf"; exit 1 ;;
   empty) : > "$d/router.gguf" ;;
@@ -790,22 +791,24 @@ def test_router_good_file_is_accepted_beside_an_incomplete_one(env, tmp_path, mi
 
 
 @pytest.mark.parametrize("entry", ["incomplete_sha", "incomplete_size", "damaged"])
-def test_router_failed_cli_leaves_a_file_with_an_incomplete_or_damaged_lock_entry_alone(env, tmp_path, entry):
-    """A failed fetch must not delete a file whose models.lock entry is incomplete or damaged (the entry is the problem, not
-    the file): it stays untouched, while an unlisted partial from the same run still goes. Control: restoring the old
-    discard (keep only a verified pin) deletes pinned.gguf and this fails."""
+def test_router_download_never_installs_a_file_whose_lock_entry_is_incomplete_or_damaged(env, tmp_path, entry):
+    """The CLI SUCCEEDS and stages two files: one whose models.lock entry is incomplete or damaged, one the lock does not list.
+    The lock check runs on both: the unlisted one is installed (the router is unpinned by design), the one with the bad entry is
+    NOT installed (the entry is the problem, so it is refused, never size-filled or accepted) and no staging folder is left.
+    Control: make router_file_ok accept an incomplete or damaged entry and pinned.gguf lands at the final path."""
     bindir = _sandbox(env, tmp_path)
     (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
-    env.env["FAKE_HF_MODE"] = "partial_pinned"
+    env.env["FAKE_HF_MODE"] = "ok_pinned"
     ent = {"incomplete_sha": _router_entry("sha"), "incomplete_size": _router_entry("size"),
            "damaged": dict(_router_entry("sha"), sha256="nothex")}[entry]
     _edit_lock(env, lambda d: d["models"].append(ent))
     r = _run_router(env)
     rd = tmp_path / "models/functiongemma-270m"
-    assert r.returncode != 0
-    assert not (rd / "pinned.gguf").exists()        # staged only, never installed
-    assert not (rd / "router.gguf").exists()
-    assert not list(rd.glob("*.ready"))
+    assert any(c.startswith("hf download") for c in calls(env))     # the CLI ran: the lock check had real files to judge
+    assert r.returncode == 0, r.stderr
+    assert (rd / "router.gguf").exists()
+    assert not (rd / "pinned.gguf").exists()
+    assert not list(rd.glob("*.ready")) and not list(rd.glob(".part.*"))
 
 
 def test_router_failed_cli_discards_a_file_that_fails_its_complete_lock_entry(env, tmp_path):
@@ -1009,3 +1012,33 @@ def test_router_staging_cleanup_is_quiet_and_never_fatal(env, tmp_path):
     r2 = _run_router(env)
     assert r2.returncode != 0 and "noisy tool error" not in r2.stdout + r2.stderr
     _one_sentence(r2)
+
+
+def test_a_part_whose_size_cannot_be_read_says_the_mismatched_file_was_left_untouched(env):
+    """Before anything lands, every failure about a file that did not match its checksum says that file was left untouched.
+    Control: drop `$rn` from the unknown-size sentence and this fails."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))          # present but wrong
+    (env.models / f"{BRAIN}.part").write_bytes(b"some")
+    _flaky(env, "stat", "fail", ".part")
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not check" in r.stderr and "did not match its checksum so I left it untouched" in r.stderr
+    _one_sentence(r)
+    assert (env.models / BRAIN).read_bytes() == b"x" * len(BRAIN_BYTES)
+
+
+def test_a_failed_marker_write_after_a_replacement_says_the_copy_was_replaced_not_untouched(env):
+    """After the move the old copy is gone: the sentence must say it was replaced, never that it was left untouched. The move
+    is followed by a folder appearing on the marker path, so the marker write (not the earlier marker removal) is what fails.
+    Control: drop the replaced note from the marker sentence and this fails."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))
+    _tool(env, "mv", '#!/usr/bin/env bash\n/bin/mv "$@" || exit 1\nfor a in "$@"; do last="$a"; done\n'
+                     'case "$last" in *.gguf) /bin/mkdir -p "$last.ready";; esac\n')
+    r = env.run()
+    assert r.returncode != 0
+    line = _one_sentence(r)
+    assert "could not write its marker" in line and "replaced the copy that did not match its checksum" in line
+    assert "untouched" not in line
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
