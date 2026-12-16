@@ -118,29 +118,6 @@ router_prune() {
   return 1
 }
 
-# router_discard_unproven <before-list>: after a failed fetch, clean up only what THIS run's fetch left. <before-list> is the
-# newline-separated .gguf names present before the fetch; those are never touched. Of the rest: a file the lock pins
-# completely stays if it matches and goes if it fails; a file the lock does not list at all goes (an unproven partial);
-# a file whose lock entry is incomplete or damaged stays untouched (the entry is the problem, not the file).
-router_discard_unproven() {
-  local before="$1" f name pin prc
-  for f in "$ROUTER_DIR"/*.gguf; do
-    [[ -e "$f" ]] || continue
-    name="$(basename "$f")"
-    if printf '%s\n' "$before" | grep -qxF -- "$name"; then continue; fi
-    prc=0; pin="$(lock_pin "$LOCK" "$name" 2>/dev/null)" || prc=$?
-    case "$prc" in
-      3) _router_rm "$f"; continue ;;   # not pinned: nothing proves a failed fetch's file is whole
-      0) ;;
-      *) continue ;;                           # lock unreadable or entry damaged: leave the file alone
-    esac
-    if [[ "${pin%% *}" == "UNSET" || "${pin##* }" == "-" ]]; then continue; fi   # incomplete entry: leave it alone
-    ROUTER_PINNED=0
-    router_file_ok "$f" && prc=0 || prc=$?
-    if (( prc == 1 )); then _router_rm "$f"; fi   # only a real mismatch (the tools answered and it differs) discards
-  done
-}
-
 if [[ "$WITH_ROUTER" == "1" ]]; then
   step "FunctionGemma-270M router decoder → ${ROUTER_DIR}"
   if router_prune; then
@@ -166,14 +143,31 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     HF="hf"; have_cmd hf || HF="huggingface-cli"
     have_cmd "$HF" || die "The Hugging Face tool is still not available after installing it, so the router download cannot run."
     mkdir -p "$ROUTER_DIR" 2>/dev/null || die "I could not create the folder $ROUTER_DIR, so the router decoder was not downloaded."
-    router_before="$(cd "$ROUTER_DIR" 2>/dev/null && compgen -G '*.gguf' || true)"
-    "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_DIR" >/dev/null 2>&1 \
-      || { router_discard_unproven "$router_before"; die "The router decoder download failed part way, so I removed any file it left that was not proven good and you can run this again or skip --with-router."; }
-    if ! router_prune; then
-      case "$ROUTER_WHY" in
+    # Download into a staging folder beside the final one and move a file into place only after its lock check passes (the same
+    # .part-then-move rule as verified_download): a failed fetch, an empty file, a mismatch or an incomplete/damaged lock entry
+    # leaves nothing at the final path.
+    ROUTER_STAGE="$(mktemp -d "${ROUTER_DIR}/.part.XXXXXX" 2>/dev/null)" \
+      || die "I could not make a download folder inside $ROUTER_DIR, so the router decoder was not downloaded."
+    "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_STAGE" >/dev/null 2>&1 \
+      || { rm -rf -- "$ROUTER_STAGE"; die "The router decoder download failed part way, so I removed what it left and you can run this again or skip --with-router."; }
+    ROUTER_WHY=none; router_good=0; router_pinned_any=0
+    for f in "$ROUTER_STAGE"/*.gguf; do
+      [[ -e "$f" ]] || continue
+      rc=0; router_file_ok "$f" || rc=$?
+      if (( rc == 0 )); then
+        if mv -f -- "$f" "$ROUTER_DIR/"; then router_good=1; (( ROUTER_PINNED )) && router_pinned_any=1; fi
+      else
+        why="$ROUTER_WHY"
+        router_why_last="$why"
+      fi
+    done
+    rm -rf -- "$ROUTER_STAGE"
+    if (( ! router_good )); then
+      case "${router_why_last:-$ROUTER_WHY}" in
         none) die "The router decoder download produced no model file and it is built on the box, so skip --with-router." ;;
         incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for the router file, so I will not accept it without proof it is the right file." ;;
-        unknown) die "I could not check the router file because a checking tool failed, so I left it untouched and will not accept it until it is checked." ;;
+        damaged) die "The model checksum list has a damaged entry for the router file, so I will not accept it without proof it is the right file." ;;
+        unknown) die "I could not check the router file because a checking tool failed, so I did not install it and you can run this again." ;;
         unusable) die "A router file is marked unusable because it could not be removed, so remove it yourself from the router folder and run this again." ;;
         empty) die "The router decoder download left an empty model file, so I removed it and you can run this again or skip --with-router." ;;
         *) die "The router decoder file does not match its pinned checksum, so I removed it and you can run this again." ;;
