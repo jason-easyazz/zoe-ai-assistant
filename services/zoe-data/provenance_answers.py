@@ -1484,17 +1484,30 @@ async def earlier_versions(user_id: str, ref: Any, *, svc: Any = None) -> list:
     OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): a ``supersedes_id`` link is stored data and may name another member's
     row, so the chain is followed ONLY through the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - no row is
     ever fetched by a bare id here, and a link to an id that is not the owner's ends the walk without loading anything. No link =
-    no listing (most forgets pay nothing)."""
+    no listing (most forgets pay nothing).
+
+    OFF THE LOOP, INSIDE THE BUDGET: the listing is the member's WHOLE store, so the per-row index and the walk over it run in ONE
+    worker thread (:func:`_earlier_chain`, pure CPU over rows already read - like ``memory_space._index_rows`` and the twin scan),
+    and the listing plus that thread share ONE :data:`READ_BUDGET_S` deadline (a timeout RAISES: the forget does not start)."""
     svc = svc or _svc_default()
-    out, seen = [], {str(getattr(ref, "id", "") or "")}
     prev = str((getattr(ref, "metadata", None) or {}).get("supersedes_id") or "")
     if not prev:
-        return out
+        return []
     lister = getattr(svc, "list_all_rows_strict", None)
     if lister is None:
         raise RuntimeError("this memory store cannot list a member's rows, so the earlier versions could not be checked")
-    own = {r.id: r for r in await asyncio.wait_for(lister(user_id=user_id, include_expired=True), READ_BUDGET_S)
-           if _owns(r.metadata or {}, user_id)}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + READ_BUDGET_S
+    rows = await asyncio.wait_for(lister(user_id=user_id, include_expired=True), READ_BUDGET_S)
+    walk = asyncio.to_thread(_earlier_chain, user_id, rows, str(getattr(ref, "id", "") or ""), prev)
+    return await asyncio.wait_for(walk, max(0.0, deadline - loop.time()))
+
+
+def _earlier_chain(user_id: str, rows: list, ref_id: str, prev: str) -> list:
+    """:func:`earlier_versions`' CPU half over the rows already read: index the owner's rows by id, then follow ``supersedes_id``
+    back through that index only. Pure (row metadata only), so it runs in a worker thread."""
+    own = {r.id: r for r in rows if _owns(r.metadata or {}, user_id)}
+    out, seen = [], {ref_id}
     while prev and prev not in seen and len(out) < EARLIER_VERSIONS_MAX:
         seen.add(prev)
         old = own.get(prev)

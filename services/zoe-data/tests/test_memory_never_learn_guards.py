@@ -246,6 +246,28 @@ def test_earlier_versions_never_fetch_another_members_row(svc, monkeypatch):
     assert all("Broome" not in r.text for r in got)                 # ... and never contributes content
 
 
+def test_earlier_versions_index_the_store_off_the_event_loop(svc, monkeypatch):
+    """The listing is the member's WHOLE store: the per-row ownership index (and the walk over it) runs in a worker thread, never
+    on the event loop thread (asyncio.run drives the loop on this test's thread)."""
+    import threading
+
+    first, second, third = _chain(svc)
+    ref = run(svc.get(third.id))
+    loop_thread = threading.get_ident()
+    seen_on = []
+    real_owns = pa._owns
+
+    def spy(meta, uid):
+        seen_on.append(threading.get_ident())
+        return real_owns(meta, uid)
+
+    monkeypatch.setattr(pa, "_owns", spy)
+    got = run(pa.earlier_versions(A, ref, svc=svc))
+    assert {r.id for r in got} == {first.id, second.id}             # the control: the chain is still found
+    assert seen_on, "the index never ran: this case would prove nothing"
+    assert loop_thread not in seen_on                               # not one row indexed on the loop
+
+
 # ── "scratch that" retracts the previous turn ───────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("said", ["scratch that", "no wait, scratch that", "Scratch that.", "forget that"])
