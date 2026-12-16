@@ -146,7 +146,7 @@ export function registerTelegramHandlers(): void {
         { forwarded: ctx.message.forward_origin !== undefined },
       );
     } catch (err) {
-      console.error(`Zoe brain/reply error: ${describeError(err)}`);
+      console.error(`Zoe resolve/reply error: ${describeError(err)}`);
     }
   });
 

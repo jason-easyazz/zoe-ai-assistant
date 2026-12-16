@@ -439,3 +439,55 @@ def test_each_kernel_decides_from_its_own_roster_when_two_are_built_in_one_proce
     finally:
         k1.close()
         k2.close()
+
+
+def test_a_role_changed_in_the_file_ends_that_members_open_confirmations_and_changing_it_back_revives_none(built):
+    """Through the daemon's own roster re-read (no hand call): a child made a guest and then a child again cannot use a yes
+    asked before the change. Negative control: the ``withdraw_pending`` loop removed from ``apply_roster`` -> the yes after
+    the change back is accepted."""
+    from zoe_os import confirmations as C
+
+    daemon, k, srv, state = built
+    plug, h = "switch.demo_plug_0001", "0" * 64
+    common = {"surface": "panel-hall", "args_hash": h, "started_by": "member_spoken", "target": plug}
+    with k.spine._lock:
+        kid = k.confirmations.ask("brain", "home", "plug.on.household", KID, utterance="u1", question="q1", turn="t1", **common)
+        mine = k.confirmations.ask("brain", "home", "plug.on.household", OWNER, utterance="u2", question="q2", turn="t2", **common)
+    for role in ("guest", "child"):
+        write(state, [{"id": OWNER, "role": "adult"}, {"id": KID, "role": role, "guardians": [OWNER]}])
+        with k.spine._lock:
+            srv.sync_roster()
+    with pytest.raises(Refused) as exc:
+        k.confirmations.answer("brain", "yes", "a1", KID, surface="panel-hall", question="q1", confirmation=kid["confirmation"])
+    assert str(exc.value) == C.ACCESS_CHANGED
+    assert k.confirmations.state("brain", mine["confirmation"])["state"] == "asked"       # an unchanged member's question stands
+
+
+def test_a_member_known_only_by_a_confirmation_stays_forgettable_after_roster_removal(built):
+    """Wholly forgotten, then asked a fresh question (the only record of them now is a ``confirmations`` row), then taken off
+    the file: they stay a person the kernel knows, and their forget erases those rows. Another member's rows are untouched.
+
+    Negative control: the ``confirmations`` clause removed from ``recorded_people`` -> the removal drops them from the kernel's
+    people, the forget is refused "only a person can ask to forget", and their row stays in the database."""
+    daemon, k, srv, state = built
+    plug, h = "switch.demo_plug_0002", "1" * 64
+    common = {"surface": "panel-hall", "args_hash": h, "started_by": "member_spoken", "target": plug}
+    assert k.spine.forget(KID, actor=KID)
+    srv.forgot(KID)
+    with k.spine._lock:
+        k.confirmations.ask("brain", "home", "plug.on.household", KID, utterance="u1", question="q1", turn="t1", **common)
+        k.confirmations.ask("brain", "home", "plug.on.household", OWNER, utterance="u2", question="q2", turn="t2", **common)
+    write(state, [{"id": OWNER, "role": "adult"}])                           # KID taken off the file
+    assert _ask(srv, OWNER)["ask"]
+    assert KID in k.grants.people and KID in known(state)
+
+    def rows(person: str) -> int:
+        return k.spine._db.execute("SELECT COUNT(*) FROM confirmations WHERE person = ? OR owner = ?",
+                                   (person, person)).fetchone()[0]
+
+    assert rows(KID) == 1
+    assert k.spine.forget(KID, actor=KID)
+    srv.forgot(KID)
+    assert rows(KID) == 0
+    assert rows(OWNER) == 1                                                  # control: another member's question survives
+    assert KID not in k.grants.people and known(state) == [OWNER]
