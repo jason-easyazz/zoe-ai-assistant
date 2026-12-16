@@ -90,6 +90,9 @@ def test_the_repos_own_command_phrases_are_untouched():
         "add floss and set a reminder",
         "add floss to the shopping list and remind me about the dentist",
         "add milk to the shopping list and how do i use the gas stove",
+        "add milk to the shopping list and tell me how to use the gas stove",
+        "add floss to the shopping list and delete the shopping list",
+        "add floss to the shopping list, set a reminder for the dentist on friday and tell me what is on friday",
         "add milk to the shopping list and remind me about the dentist",
         "remind me at 5 about mum and remind me at 6 about the cat",   # test_reminder_request_id_wiring: two reminders, two ids
     }

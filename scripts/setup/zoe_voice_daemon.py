@@ -4831,6 +4831,17 @@ def _rms_dbfs(frames: "list | None", n: int) -> "float | None":
         return None
 
 
+def _reflex_verdict_ms(fs: "_FirstSound") -> "int | None":
+    """When the speaker verdict was ready, relative to the close. Ready BEFORE the close (a speculative wake scored early)
+    is available at once: 0, never "late". None only when there is no verdict, no ready time or no close to measure from."""
+    if fs.spk is None or fs.spk_at is None:
+        return None
+    rel = fs.rel_ms(fs.spk_at)          # takes the committed close first when a speculative turn has not yet
+    if fs._close is None:
+        return None
+    return max(0, rel)
+
+
 def _shadow_reflex_skip(fs: "_FirstSound") -> str:
     """What the reflex WOULD have decided for this turn: decide() over the real close-time inputs, with the master switch
     forced on IN THIS CALL ONLY so every other guard is evaluated. Returns a skip reason (or "-"). It plays nothing, loads no
@@ -4862,7 +4873,7 @@ def _shadow_reflex_skip(fs: "_FirstSound") -> str:
             committed=c.get("committed") is True, media_active=c.get("media"),
             guest=_reflex_guest(fs),
             speaker_accept=fs.spk, speaker_model=_rn34.MODEL_ID if (fs.spk is not None and _rn34 is not None) else None,
-            verdict_ms=(lambda v: v if v >= 0 else None)(fs.rel_ms(fs.spk_at)) if fs.spk is not None else None)
+            verdict_ms=_reflex_verdict_ms(fs))
         d = _reflex.decide(ctx, None, s=dataclasses.replace(_reflex.settings(), enabled=True))
         return d.skip if d.skip in _reflex.SKIPS else "-"
     except Exception:  # noqa: BLE001  # the instrument never costs the line
