@@ -15,11 +15,13 @@ zoe-data lane with a far chattier recording hook).
 
 Relative paths: an ``open`` audit event carries the name as given and NOT the ``dir_fd`` it was opened against, so
 ``os.open("tg-1.wav", flags, dir_fd=fd)`` (code that pins each directory component, as the Telegram capture and the lab
-lock do) cannot be told from a write into the current directory. A relative open-for-write is therefore not reported at
-once: the hook records it as PENDING with its cwd-resolved path and what that path was at the moment the hook first saw the
+lock do) cannot be told from a write into the current directory, nor the cwd from the directory the descriptor points at. A
+relative open-for-write is therefore not reported at once: the hook records it as PENDING under every place it could land (the
+cwd-resolved path, and the name joined to each directory this process holds a descriptor on, read from ``/proc/self/fd``, so a
+``dir_fd`` INTO a guarded root is caught even when the cwd is outside it) with what each path was at the moment the hook first saw the
 event (absent, or its mtime and size; the audit event fires before the open, so this is the state the open found). When the
-per-test check runs (``take``), a pending path is reported only if, then, a file exists at the cwd-resolved path under a
-guarded root AND it did not exist at the event or its mtime/size changed since. A ``dir_fd`` write lands elsewhere and
+per-test check runs (``take``), a pending path is reported only if, then, a file exists at it under a
+guarded root AND it did not exist at the event or its mtime/size changed since. A write that lands elsewhere
 leaves nothing there, so it drops out; a real relative write into the checkout or the home leaves its file and is caught.
 Absolute paths (and every non-``open`` event) are judged exactly as before. Known limit: a relative-path file that is
 created AND deleted inside the same test under a guarded root is not reported (an absolute one is).
@@ -33,6 +35,7 @@ from __future__ import annotations
 
 import os
 import pwd
+import stat
 import sys
 import tempfile
 import threading
@@ -165,18 +168,40 @@ def _record(state: _State, event: str, path, dir_fd=None) -> None:
         state.violations.append((event, resolved, threading.current_thread().name))
 
 
-def _record_relative(state: _State, path) -> None:
-    """A relative open-for-write: remember it with the path's state now (the open has not happened yet) - judged in ``take``."""
-    resolved = _resolve(path)
-    if resolved is None or not classify(resolved, state):
-        return
+def _dir_fd_bases() -> list[str]:
+    """The real directories this process holds open descriptors on. The ``open`` audit event does not name the ``dir_fd`` a
+    relative open used, so every held directory is a candidate base for it (judged later by what appears there)."""
+    bases = []
     try:
-        st = os.stat(resolved)
-        before = (st.st_mtime_ns, st.st_size)
+        fds = os.listdir("/proc/self/fd")
     except OSError:
-        before = None
-    with state.lock:
-        state.pending.setdefault(resolved, (threading.current_thread().name, before))      # the FIRST sighting is the baseline
+        return bases
+    for name in fds:
+        link = f"/proc/self/fd/{name}"
+        try:
+            if not stat.S_ISDIR(os.stat(link).st_mode):
+                continue
+            bases.append(os.readlink(link))
+        except OSError:                                  # the descriptor closed under us, or no /proc: nothing to add
+            continue
+    return bases
+
+
+def _record_relative(state: _State, path) -> None:
+    """A relative open-for-write: remember each place it could land (the cwd, and every directory descriptor held open, since
+    it may be ``dir_fd``-relative) with that path's state now (the open has not happened yet) - judged in ``take``."""
+    rel = os.fsdecode(path)
+    candidates = [_resolve(path)] + [os.path.abspath(os.path.join(base, rel)) for base in _dir_fd_bases()]
+    for resolved in dict.fromkeys(c for c in candidates if c is not None):
+        if not classify(resolved, state):
+            continue
+        try:
+            st = os.stat(resolved)
+            before = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            before = None
+        with state.lock:
+            state.pending.setdefault(resolved, (threading.current_thread().name, before))      # the FIRST sighting is the baseline
 
 
 def _settle(state: _State) -> None:

@@ -270,3 +270,40 @@ def test_the_pending_state_is_judged_once_per_check(fake_home, monkeypatch):
     monkeypatch.chdir(fake_home)
     Path("once.json").write_text("{}")
     assert len(guard.take()) == 1 and guard.take() == []
+
+
+def test_a_dir_fd_bare_name_write_into_a_guarded_root_is_reported_when_the_cwd_is_outside(fake_home, tmp_path, monkeypatch):
+    """The untested direction: the descriptor points INTO the guarded root, the cwd is outside it. The cwd-resolved path is
+    unguarded, so only the descriptor's directory can reveal the leak."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    _dirfd_bare_write(fake_home, "tg-2.wav")
+    assert (fake_home / "tg-2.wav").exists() and not (outside / "tg-2.wav").exists()
+    got = guard.take()
+    assert [(e, p) for e, p, _t in got] == [("open for writing", str(fake_home / "tg-2.wav")),
+                                            ("open for writing", str(fake_home / "tg-2.wav.lock"))], got
+
+
+def test_control_a_dir_fd_write_outside_with_an_unrelated_guarded_descriptor_held_is_not_a_false_alarm(fake_home, tmp_path, monkeypatch):
+    """dir_fd outside, cwd inside, and a second descriptor on a guarded directory is open: the guarded directories hold
+    nothing new, so nothing is reported (a same-named OLD file there is not a write either)."""
+    (fake_home / "tg-3.wav").write_text("old")
+    guard.take()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(fake_home)
+    held = os.open(fake_home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        _dirfd_bare_write(elsewhere, "tg-3.wav")
+    finally:
+        os.close(held)
+    assert (elsewhere / "tg-3.wav").exists()
+    assert guard.take() == []
+
+
+def test_control_a_dir_fd_write_into_a_guarded_root_is_not_seen_when_recording_is_off(fake_home, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(guard._state(), "enabled", False)
+    _dirfd_bare_write(fake_home, "tg-4.wav")
+    assert guard.take() == []
