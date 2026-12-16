@@ -345,7 +345,7 @@ def _sandbox(env, tmp_path):
     safe = tmp_path / "safe"; safe.mkdir()
     for t in ("bash", "env", "python3", "awk", "tail", "tr", "stat", "du", "cut", "find", "head", "rm", "mkdir", "dirname",
               "cat", "sed", "grep", "rmdir", "date", "sort", "tput", "sleep", "touch", "ls", "basename", "readlink", "uname",
-              "cp", "chmod", "tee"):
+              "cp", "chmod", "tee", "mktemp"):
         w = shutil.which(t, path=os.environ["PATH"])
         if w and not (safe / t).exists():
             (safe / t).symlink_to(w)
@@ -874,3 +874,56 @@ def test_part_is_kept_when_its_check_cannot_run(env, tool):
     assert r.returncode != 0
     assert (env.models / f"{BRAIN}.part").read_bytes() == BRAIN_BYTES
     assert "could not check" in _one_sentence(r)
+
+
+_RM_STUB = '#!/usr/bin/env bash\ncase "$*" in *{match}*) exit 1;; esac\nexec /bin/rm "$@"\n'
+
+
+def test_router_file_that_cannot_be_removed_is_not_taken_for_a_good_one_next_run(env, tmp_path):
+    """A failed fetch leaves an unlisted partial and rm cannot remove it: one sentence, non-zero, and the leftover is emptied so
+    the NEXT run cannot accept it as an unpinned good model (even with rm still broken); once rm works the run recovers.
+    Control: ignoring rm's result left the partial in place and the next run said 'already present' (exit 0)."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "partial"
+    _tool(env, "rm", _RM_STUB.format(match=".gguf"))
+    rd = tmp_path / "models/functiongemma-270m"
+    r = _run_router(env)
+    assert r.returncode != 0 and "could not remove" in _one_sentence(r)
+    assert (rd / "router.gguf").exists() and (rd / "router.gguf").stat().st_size == 0
+    env.env["FAKE_HF_MODE"] = "ok"
+    r2 = _run_router(env)
+    assert r2.returncode != 0 and "already present" not in r2.stdout
+    _one_sentence(r2)
+    _tool(env, "rm", '#!/usr/bin/env bash\nexec /bin/rm "$@"\n')
+    assert _run_router(env).returncode == 0
+    assert (rd / "router.gguf").stat().st_size > 0
+
+
+def test_pinned_mismatch_router_file_that_cannot_be_removed_fails_in_one_sentence(env, tmp_path):
+    rd = _router_with_pinned_file(env, tmp_path, b"wrong")
+    _tool(env, "rm", _RM_STUB.format(match=".gguf"))
+    r = _run_router(env)
+    assert r.returncode != 0 and "could not remove" in _one_sentence(r)
+    assert (rd / "pinned.gguf").exists()
+    assert not any(c.startswith("hf download") for c in calls(env))
+
+
+def test_part_that_cannot_be_removed_fails_in_one_sentence(env):
+    _failing_curl(env, BRAIN_BYTES + b"extra")          # an oversized .part must go; rm cannot remove it
+    _tool(env, "rm", _RM_STUB.format(match=".part"))
+    r = env.run()
+    assert r.returncode != 0 and "could not remove" in _one_sentence(r)
+    assert (env.models / f"{BRAIN}.part").exists()
+
+
+def test_unwritable_tmpdir_is_one_sentence_not_a_bash_redirect_error(env, tmp_path):
+    """mktemp's result is checked first. Control: the old fallback redirected pip's log into the missing folder and bash
+    printed its own 'No such file or directory' line ahead of the sentence."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "pip3").write_text("#!/usr/bin/env bash\nexit 0\n"); (bindir / "pip3").chmod(0o755)
+    env.env["TMPDIR"] = str(tmp_path / "no" / "such" / "dir")
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert "No such file" not in r.stderr
+    assert "temporary file" in _one_sentence(r)

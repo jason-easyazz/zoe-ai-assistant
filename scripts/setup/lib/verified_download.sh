@@ -32,6 +32,14 @@ _vd_hash() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 # A failed or empty hash/size/free-space result means UNKNOWN, never "different": only a tool that ran and returned a value that
 # differs from the pin is a mismatch. Callers keep the file and stop with this one sentence.
 _vd_unknown() { err "I could not check $1 because a checking tool failed, so I left it untouched and you can run this again once the tools work."; }
+# _vd_rm <file> <what>: remove a leftover; if it is still there afterwards say so in one sentence and return 1.
+_vd_rm() {
+  rm -f -- "$1" 2>/dev/null || true   # set -e must not end the run before the sentence below
+  if [[ -e "$1" || -L "$1" ]]; then
+    err "I could not remove $2 ($1), so remove it yourself and run this again."
+    return 1
+  fi
+}
 _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
 # _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
@@ -96,7 +104,7 @@ verified_download() {
       got="$(_vd_size "$part")"
       [[ -n "$got" ]] || { _vd_unknown "$name.part"; return 1; }
     fi
-    (( got > bytes )) && { rm -f "$part" 2>/dev/null; got=0; }
+    if (( got > bytes )); then _vd_rm "$part" "$name.part" || return 1; got=0; fi
     need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
     [[ -n "$have" ]] || { _vd_unknown "the free space in $dir"; return 1; }
     if (( have < need )); then
@@ -120,7 +128,7 @@ verified_download() {
         phs=""; [[ -n "$got" ]] && (( got == bytes )) && phs="$(_vd_hash "$part")"
         # Discard only on a real answer: a tool that failed (empty size or hash) leaves the file for a later, checkable run.
         if [[ -n "$got" ]] && { (( got > bytes )) || { (( got == bytes )) && [[ -n "$phs" && "$phs" != "$sha" ]]; }; }; then
-          rm -f "$part" 2>/dev/null
+          _vd_rm "$part" "$name.part" || return 1
           err "The download of $name stopped and left a damaged partial file, so I discarded it and you can run this again$rn."
           return 1
         fi
@@ -135,7 +143,7 @@ verified_download() {
     qsz="$(_vd_size "$part")"; qhs="$(_vd_hash "$part")"
     if [[ -z "$qsz" || -z "$qhs" ]]; then _vd_unknown "$name.part"; return 1; fi
     if [[ -n "$bytes" && "$qsz" != "$bytes" ]] || [[ "$qhs" != "$sha" ]]; then
-      rm -f "$part" 2>/dev/null
+      _vd_rm "$part" "$name.part" || return 1
       err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy, so run this again and if it repeats check the network$rn."
       return 1
     fi

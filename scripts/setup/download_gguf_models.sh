@@ -56,6 +56,15 @@ verified_download "$MODELS_DIR" "$MTP_FILE" "${BASE_URL}/${MTP_FILE}" "$LOCK" ||
 # (bad sha or size) is refused (return 2, ROUTER_WHY=incomplete|damaged), never treated as unpinned and never filled in from
 # the file. Sets ROUTER_WHY (empty|mismatch|incomplete|damaged) on failure and ROUTER_PINNED=1 when the lock verified it.
 ROUTER_WHY=""; ROUTER_PINNED=0
+# _router_rm <file>: remove a bad router file or stop. If it cannot be removed, empty it first so a later run cannot take the
+# leftover for a good unpinned model (an empty file is always refused), then die with one sentence.
+_router_rm() {
+  rm -f -- "$1" 2>/dev/null || true   # set -e must not end the run before the sentence below
+  if [[ -e "$1" || -L "$1" ]]; then
+    : > "$1" 2>/dev/null || true
+    die "I could not remove the bad router file $(basename "$1"), so remove it yourself from the router folder and run this again."
+  fi
+}
 router_file_ok() {
   local f="$1" pin want prc=0
   ROUTER_PINNED=0
@@ -88,7 +97,7 @@ router_prune() {
     router_file_ok "$f" && rc=0 || rc=$?
     if (( rc == 0 )); then good=1; goodpinned=$ROUTER_PINNED
     elif (( rc == 2 || rc == 3 )); then ROUTER_BLOCKED="$f"; why="$ROUTER_WHY"
-    else rm -f "$f" 2>/dev/null; fi
+    else _router_rm "$f"; fi
   done
   ROUTER_PINNED=$goodpinned
   if (( good )); then return 0; fi
@@ -108,14 +117,14 @@ router_discard_unproven() {
     if printf '%s\n' "$before" | grep -qxF -- "$name"; then continue; fi
     prc=0; pin="$(lock_pin "$LOCK" "$name" 2>/dev/null)" || prc=$?
     case "$prc" in
-      3) rm -f "$f" 2>/dev/null; continue ;;   # not pinned: nothing proves a failed fetch's file is whole
+      3) _router_rm "$f"; continue ;;   # not pinned: nothing proves a failed fetch's file is whole
       0) ;;
       *) continue ;;                           # lock unreadable or entry damaged: leave the file alone
     esac
     if [[ "${pin%% *}" == "UNSET" || "${pin##* }" == "-" ]]; then continue; fi   # incomplete entry: leave it alone
     ROUTER_PINNED=0
     router_file_ok "$f" && prc=0 || prc=$?
-    if (( prc == 1 )); then rm -f "$f" 2>/dev/null; fi   # only a real mismatch (the tools answered and it differs) discards
+    if (( prc == 1 )); then _router_rm "$f"; fi   # only a real mismatch (the tools answered and it differs) discards
   done
 }
 
@@ -135,7 +144,8 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     # Prefer the modern `hf` CLI; fall back to the (deprecated) huggingface-cli; install it if neither is present.
     if ! have_cmd hf && ! have_cmd huggingface-cli; then
       log "Installing huggingface_hub CLI…"
-      piplog="$(mktemp "${TMPDIR:-/tmp}/zoe-hf-install.XXXXXX" 2>/dev/null)" || piplog="${TMPDIR:-/tmp}/zoe-hf-install.log"
+      piplog="$(mktemp "${TMPDIR:-/tmp}/zoe-hf-install.XXXXXX" 2>/dev/null)" \
+        || die "I could not make a temporary file in ${TMPDIR:-/tmp} for the Hugging Face tool install log, so point TMPDIR at a folder you can write to and run this again."
       pip3 install -U "huggingface_hub[cli]" >"$piplog" 2>&1 \
         || die "I could not install the Hugging Face tool the router download needs (details are in $piplog), so run pip3 install -U 'huggingface_hub[cli]' yourself and try again."
     fi
