@@ -14,14 +14,20 @@ The epoch is DURABLE (a small private JSON file, written atomically): a zoe-data
 old history again - that history is exactly what was forgotten. A member's epoch is never evicted; the file holds one short number per
 member who has ever forgotten something. Stdlib only; never raises (a write that fails leaves the in-memory epoch, which still holds
 until the next restart).
+
+From an async forget handler use ``await rotate(user_id)``: the epoch is in memory at once and the file is written by ONE dedicated writer
+thread (never on the event loop), awaited, so the forget is durable before it is spoken as done. The writer is handed only the path -
+it writes the whole epoch map, so nothing the member said is ever queued.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
@@ -31,15 +37,16 @@ _REAL_PATH = Path.home() / ".zoe" / "forget_session_epochs.json"
 _PATH = _REAL_PATH
 
 
-def _real_store_in_a_test() -> bool:
+def _real_store_in_a_test(path: "Optional[Path]" = None) -> bool:
     """A test run must never read or write the household's real epoch file (2026-11-14: test runs that reached a real forget
     path wrote five entries into it, one for a real member id, and a later test changed result depending on run order).
     True while pytest is running a test and ``_PATH`` still points at the real file; the test conftest points it at a
     temporary file, so this only fires for a test collected without that conftest."""
-    return bool(os.environ.get("PYTEST_CURRENT_TEST")) and Path(_PATH) == _REAL_PATH
+    return bool(os.environ.get("PYTEST_CURRENT_TEST")) and Path(_PATH if path is None else path) == _REAL_PATH
 # user id -> epoch (ms) of that member's latest forget that changed something; loaded once, written through
 _EPOCH: "dict[str, int]" = {}
 _LOADED = False
+_WRITER: "Optional[ThreadPoolExecutor]" = None      # the ONE writer thread of the async path (created on first use; ordered writes)
 
 
 def _load() -> None:
@@ -61,18 +68,19 @@ def _load() -> None:
         logger.warning("forget_session: epochs unreadable (%s)", type(exc).__name__)
 
 
-def _save() -> None:
-    if _real_store_in_a_test():
+def _save(path: "Optional[Path]" = None) -> None:
+    path = Path(_PATH if path is None else path)
+    if _real_store_in_a_test(path):
         logger.warning("forget_session: refusing to write the real epoch file from a test run")
         return
     try:
-        _PATH.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(_PATH.parent), prefix=".forget_session.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".forget_session.")
         try:
             with os.fdopen(fd, "w") as fh:
-                json.dump(_EPOCH, fh)
+                json.dump(dict(_EPOCH), fh)
             os.chmod(tmp, 0o600)
-            os.replace(tmp, _PATH)
+            os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -80,23 +88,55 @@ def _save() -> None:
         logger.warning("forget_session: epochs not saved (%s) - the alias holds until restart", type(exc).__name__)
 
 
-def note_forget(user_id: Optional[str]) -> None:
-    """A forget changed this member's stored memory: their brain sessions restart on the next turn. Never raises."""
-    try:
-        uid = (user_id or "").strip()
-        if not uid:
-            return
-        _load()
-        epoch = int(time.time() * 1000)
-        _EPOCH[uid] = max(epoch, _EPOCH.get(uid, 0) + 1)       # strictly increasing: two forgets in one millisecond still rotate
-        _save()
-    except Exception:  # noqa: BLE001
-        pass
+def _mark(uid: str) -> None:
+    epoch = int(time.time() * 1000)
+    _EPOCH[uid] = max(epoch, _EPOCH.get(uid, 0) + 1)       # strictly increasing: two forgets in one millisecond still rotate
+
+
+def _drop_slots(user_id: Optional[str]) -> None:
     try:    # ZOE_VOICE_SESSION_PER_SPEAKER: the member's panel conversation slots go too (a new session id, an empty context)
         import voice_speaker_sessions
         voice_speaker_sessions.drop_member(user_id)
     except Exception:  # noqa: BLE001
         pass
+
+
+def note_forget(user_id: Optional[str]) -> None:
+    """A forget changed this member's stored memory: their brain sessions restart on the next turn. Never raises. SYNCHRONOUS (reads
+    and writes the file on the calling thread): from async code use ``rotate``."""
+    try:
+        uid = (user_id or "").strip()
+        if not uid:
+            return
+        _load()
+        _mark(uid)
+        _save()
+    except Exception:  # noqa: BLE001
+        pass
+    _drop_slots(user_id)
+
+
+def _persist(path: Path) -> None:
+    """On the writer thread: merge the file's epochs (``_load`` keeps the newer of each), then write the whole map."""
+    _load()
+    _save(path)
+
+
+async def rotate(user_id: Optional[str]) -> None:
+    """``note_forget`` for an async forget handler: the epoch is set in memory now (the next turn's ``sidecar_session`` sees it at
+    once), and the file read + write run on the one writer thread, awaited - nothing on the event loop, nothing dropped, durable
+    before the caller says "done". Never raises (a failed write leaves the in-memory epoch, exactly as ``note_forget``)."""
+    global _WRITER
+    try:
+        uid = (user_id or "").strip()
+        if uid:
+            _mark(uid)
+            if _WRITER is None:
+                _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forget-session")
+            await asyncio.wrap_future(_WRITER.submit(_persist, Path(_PATH)))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget_session: epoch not persisted (%s) - the alias holds until restart", type(exc).__name__)
+    _drop_slots(user_id)
 
 
 def sidecar_session(user_id: Optional[str], session_id: str) -> str:

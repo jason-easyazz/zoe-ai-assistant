@@ -3002,7 +3002,7 @@ class MemoryService:
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "delete_user")
         try:    # the brain's own session history of this member's conversations is not reused either (forget_session; never raises)
             import forget_session
-            forget_session.note_forget(user_id)
+            await forget_session.rotate(user_id)          # the file is written on its writer thread, never on the event loop
         except Exception:  # noqa: BLE001
             pass
         # The durable erase WATERMARK before anything is erased (erase_watermark: memory_forgotten, no text): every transcript miner,

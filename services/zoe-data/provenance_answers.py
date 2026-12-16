@@ -1471,15 +1471,16 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         return []
 
 
-def _rotate_session(user_id: str) -> None:
+async def _rotate_session(user_id: str) -> None:
     """A row forget is running: the brain's own session history still holds the words, so the member's next brain turn starts a
     fresh sidecar session (``forget_session``). In the two shared steps every row forget goes through (``_plan_forget`` before the
     first reject, ``_erase_words``), so "forget it", the Memories page, a guardian's forget and the parked replay all rotate it -
-    not only the intents that remembered to. Never raises."""
+    not only the intents that remembered to. The epoch file is written on forget_session's writer thread, never on the event loop.
+    Never raises."""
     try:
         import forget_session
 
-        forget_session.note_forget(user_id)
+        await forget_session.rotate(user_id)
     except Exception:  # noqa: BLE001
         pass
 
@@ -1492,7 +1493,7 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import exact_words
     import os_shadow
 
-    _rotate_session(user_id)
+    await _rotate_session(user_id)
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
     # PARK FIRST (os_shadow.plan_erase): the index turn goes by id below, and with it the only lead to the saved transcript turn - so
     # every id this erase will touch is durable before its first step; cleared when all have confirmed, else finished by the replay
@@ -1560,7 +1561,7 @@ async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra:
     import exact_words
     import os_shadow
 
-    _rotate_session(user_id)
+    await _rotate_session(user_id)
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
     # no ``turn_ids`` (the spoken "forget it"): main's turn list, exactly
     turns = [t for t in dict.fromkeys((exp.turn_id, *turn_ids)) if t] if turn_ids else ([exp.turn_id] if exp.turn_id else ())
