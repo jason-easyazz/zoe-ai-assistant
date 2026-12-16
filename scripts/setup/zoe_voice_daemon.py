@@ -4898,6 +4898,17 @@ def _reflex_ctx(fs: "_FirstSound", *, talking: "bool | None", verdict_ms: "float
         verdict_ms=verdict_ms)
 
 
+def _reflex_verdict_ms(fs: "_FirstSound") -> "int | None":
+    """When the speaker verdict was ready, relative to the close. Ready BEFORE the close (a speculative wake scored early)
+    is available at once: 0, never "late". None only when there is no verdict, no ready time or no close to measure from."""
+    if fs.spk is None or fs.spk_at is None:
+        return None
+    rel = fs.rel_ms(fs.spk_at)          # takes the committed close first when a speculative turn has not yet
+    if fs._close is None:
+        return None
+    return max(0, rel)
+
+
 def _shadow_reflex_skip(fs: "_FirstSound") -> str:
     """The POST-HOC shadow (REFLEX_MODE shadow / on, on a turn the real-time controller did not take): what decide() WOULD
     have said on the real close-time inputs, the master switch forced on IN THIS CALL ONLY. Plays nothing, loads no bank (no bank = ``no_bank`` once every other guard passes, i.e.
@@ -4909,8 +4920,7 @@ def _shadow_reflex_skip(fs: "_FirstSound") -> str:
         import dataclasses
         if fs._close is None:
             return "not_committed"
-        ctx = _reflex_ctx(fs, talking=False,
-                          verdict_ms=(lambda v: v if v >= 0 else None)(fs.rel_ms(fs.spk_at)) if fs.spk is not None else None)
+        ctx = _reflex_ctx(fs, talking=False, verdict_ms=_reflex_verdict_ms(fs))
         d = _reflex.decide(ctx, None, s=dataclasses.replace(_reflex.settings(), enabled=True))
         return d.skip if d.skip in _reflex.SKIPS else "-"
     except Exception:  # noqa: BLE001  # the instrument never costs the line
