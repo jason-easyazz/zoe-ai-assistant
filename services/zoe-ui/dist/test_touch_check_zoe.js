@@ -152,8 +152,8 @@ function boot() {
   ok(home.includes("if(a==='checkzoe')show('zoecheck');"), 'tapping the row opens the stage');
   const block = home.slice(home.indexOf('// CHECKZOE-BEGIN'), home.indexOf('// CHECKZOE-END'));
   ok(block.length > 100, 'CHECKZOE block present');
-  ok(/[^a-z]fetch\(path,/.test(block) && !/zfetch\(/.test(block) && !/apiGet\(/.test(block), 'requests use plain fetch: never zfetch (it flips the global "Can\'t reach Zoe" indicator) and never apiGet (a 403 must not raise the PIN card)');
-  ok(/signal:reqSig\(\d+\)/.test(block), 'every request carries a deadline');
+  ok(/zfetch\(path,[^\n]*quiet:true/.test(block) && !/[^a-z]fetch\(/.test(block) && !/apiGet\(/.test(block), 'requests go through zfetch with quiet:true (a failure must not flip the global "Can\'t reach Zoe" indicator) and never apiGet (a 403 must not raise the PIN card)');
+  ok(/function zfetch\(url,opts,ms\)\{opts=opts\|\|\{\};var quiet=!!opts\.quiet;/.test(home) && /if\(!quiet\)zoeReach\(false\)/.test(home), 'zfetch honours quiet: it keeps the deadline and skips the offline line');
   ok(/res\.status!==200/.test(block), 'anything but 200 hides the row');
   ok(!/href=|location\.|window\.open/.test(block) && !/\.html/.test(block), 'no link to any page from the block (desktop is desktop, touch is touch)');
 
@@ -168,7 +168,7 @@ function boot() {
       sid: () => 's', reqSig: () => null,
       zoeReach: (v) => calls.reach.push(v),
       fetch: (u) => { calls.fetch.push(u); return Promise.reject(new Error('network down')); },
-      zfetch: (u) => { calls.zfetch.push(u); ctx.zoeReach(false); return Promise.reject(new Error('network down')); },
+      zfetch: (u, o) => { calls.zfetch.push(u); if (!(o && o.quiet)) ctx.zoeReach(false); return Promise.reject(new Error('network down')); },
       document: { getElementById: (id) => (id === 'setCheckZoe' ? row : null) },
       window: { ZoeCheckZoe: { PATH: '/api/check-zoe', summary: () => 'fine' } },
     };
@@ -184,21 +184,21 @@ function boot() {
     on.ctx._czOn = true;
     on.ctx.wireSetCheckZoe();
     await settle();
-    eq(on.calls.fetch.length, 1, 'flag on: the request is made');
-    eq(on.calls.fetch[0], '/api/check-zoe', 'to the one route');
+    eq(on.calls.zfetch.length, 1, 'flag on: the request is made');
+    eq(on.calls.zfetch[0], '/api/check-zoe', 'to the one route');
     eq(on.calls.reach.length, 0, 'a failure does not touch the global reachability indicator');
     eq(on.row.style.display, 'none', 'and the row stays hidden');
     // control: the same block with zfetch in czRequest DOES flip the indicator, so the assertion above can fail
-    const bad = runBlock(block.replace('return fetch(path,', 'return zfetch(path,'));
+    const bad = runBlock(block.replace(',quiet:true', ''));
     bad.ctx._czOn = true;
     bad.ctx.wireSetCheckZoe();
     await settle();
-    ok(bad.calls.reach.length > 0, 'control: zfetch would have flipped the indicator');
+    ok(bad.calls.reach.length > 0, 'control: without quiet, zfetch would have flipped the indicator');
     // control: with the gate removed the flag-off page DOES request
     const ungated = runBlock(block.replace('if(!_czOn||!row||!CZ)return;', 'if(!row||!CZ)return;'));
     ungated.ctx.wireSetCheckZoe();
     await settle();
-    ok(ungated.calls.fetch.length === 1, 'control: without the gate the off page would request');
+    ok(ungated.calls.zfetch.length === 1, 'control: without the gate the off page would request');
   }
 
   console.log(checks + ' checks passed');

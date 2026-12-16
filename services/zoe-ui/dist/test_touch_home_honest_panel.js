@@ -70,6 +70,9 @@ const run = (box, code) => vm.runInContext(code, box);
     check('online again: the line clears and a failed tap reads plainly', () => { assert(!b.pill.on); assert.strictEqual(b.toasts.pop(), 'That didn’t go through.'); });
     check('a refused read (401/403) reads as private, not broken', () => assert.strictEqual(run(b, "loadErr('day',new Error('auth'))"), 'Sign in to see your day.'));
     check('a plain failure reads as one sentence', () => assert.strictEqual(run(b, "loadErr('reminders',new Error('http 500'))"), 'Couldn’t load your reminders.'));
+    b.queue.push('net');
+    await run(b, "zfetch('/api/x',{quiet:true})").catch(() => {});
+    check('a quiet background read that fails does not light the offline line, and keeps its deadline', () => { assert(!b.pill.on); assert.deepStrictEqual(b.seen[b.seen.length - 1].opts.signal, { deadline: 12000 }); assert(!('quiet' in b.seen[b.seen.length - 1].opts)); });
     b.queue.push(500);
     let rejected = false;
     await run(b, "zfetch('/api/x',{}).then(zok)").catch(() => { rejected = true; });
@@ -247,7 +250,7 @@ const run = (box, code) => vm.runInContext(code, box);
       loadErr: (w) => 'Couldn’t load your ' + w + '.',
       apiGet(url) { box.urls.push(url); return PRIV.test(url) ? new Promise((res, rej) => { box.pending[url.replace(/\?.*$/, '')] = { res, rej }; }) : new Promise(() => {}); },
       apiJson: () => new Promise(() => {}), zfetch: () => new Promise(() => {}),
-      _tmMemo: {}, _lst: {}, _calEvents: {}, show(id) { box.shown.push(id); if (id === 'settings') vm.runInContext('wireSettings()', box); }, shown: [],
+      _czOn: false, _tmMemo: {}, _lst: {}, _calEvents: {}, show(id) { box.shown.push(id); if (id === 'settings') vm.runInContext('wireSettings()', box); }, shown: [],
       wirePanelSettings() {}, estClose() {}, toast() {}, panelVoice() {}, orbPress() {}, _panelDevId: () => 'p1', _savePrefs() {},
       setInterval: () => 1, clearInterval() {},
     };

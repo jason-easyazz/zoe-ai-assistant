@@ -2371,8 +2371,9 @@
   // Zoe and stays outside it. actFail() is the plain failure line for a tap that did not go through.
   var _zoeDown=false;
   function zoeReach(ok){if(ok!==_zoeDown)return;_zoeDown=!ok;var el=document.getElementById('zoeOff');if(el)el.classList.toggle('on',_zoeDown);}
-  function zfetch(url,opts,ms){opts=opts||{};if(!opts.signal)opts.signal=reqSig(ms||12000);
-    return fetch(url,opts).then(function(r){zoeReach(!(r.status===502||r.status===503||r.status===504));return r;},function(e){zoeReach(false);throw e;});}
+  // opts.quiet: an optional background read (e.g. the Check Zoe row) still gets the deadline but never moves the offline line.
+  function zfetch(url,opts,ms){opts=opts||{};var quiet=!!opts.quiet;delete opts.quiet;if(!opts.signal)opts.signal=reqSig(ms||12000);
+    return fetch(url,opts).then(function(r){if(!quiet)zoeReach(!(r.status===502||r.status===503||r.status===504));return r;},function(e){if(!quiet)zoeReach(false);throw e;});}
   function musicPost(body){return zfetch('/api/music/control',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify(body)}).then(zok);}
   function zok(r){if(!r||!r.ok)throw new Error('http '+(r&&r.status));return r;}
   function actFail(msg){toast((msg||'That didn’t go through')+(_zoeDown?' — Zoe can’t be reached right now.':'.'));}
@@ -4885,8 +4886,8 @@
   }
   // CHECKZOE-BEGIN - the Settings entry and the stage. zfetch directly (not apiGet): a 403 here only means "not for this caller",
   // never an expired session, so it must not raise the who+PIN card.
-  // Plain fetch, not zfetch: zfetch feeds the global "Can't reach Zoe" indicator, and an optional page's failure must not flip it.
-  function czRequest(path){return fetch(path,{headers:{'X-Session-ID':sid()},credentials:'include',signal:reqSig(12000)})
+  // quiet:true - an optional page's failure must not flip the global "Can't reach Zoe" indicator.
+  function czRequest(path){return zfetch(path,{headers:{'X-Session-ID':sid()},credentials:'include',quiet:true})
     .then(function(r){return r.json().then(function(j){return {status:r.status,json:j};},function(){return {status:r.status,json:null};});});}
   function czMod(){return (typeof window!=='undefined'&&window.ZoeCheckZoe)||null;}
   function wireSetCheckZoe(){
