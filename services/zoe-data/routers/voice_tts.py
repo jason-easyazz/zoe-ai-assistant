@@ -7548,10 +7548,6 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             command_payload["_router_text"] = _early_route_text
         except Exception as _er_exc:  # noqa: BLE001 - voice_command routes as always
             logger.debug("voice/turn_stream early route failed: %s", _er_exc)
-    if isinstance((payload or {}).get("utt_id"), str) and _flag_is_on("ZOE_VOICE_SAVE_HEARD"):
-        # the panel's per-turn id: keys the played report. Forwarded ONLY with the flag on: voice_command also derives its
-        # retry-stable reminder request id from utt_id, so forwarding it always would change flag-off behaviour.
-        command_payload["utt_id"] = payload["utt_id"][:64]
     if (payload or {}).get("identified_user_id"):
         command_payload["identified_user_id"] = payload["identified_user_id"]
     for _claim_key in ("voice_user_id", "voice_score"):
