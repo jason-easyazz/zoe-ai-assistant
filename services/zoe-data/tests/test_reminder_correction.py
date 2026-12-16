@@ -65,7 +65,14 @@ def pick(world, monkeypatch):   # noqa: F811
     for name in ("_match_same_person_reply", "_match_pending_offer_reply", "reminder_offer_reply_text"):
         monkeypatch.setattr(ir, name, _none)
     monkeypatch.setattr(ir, "ack_answers_offer", _false)
-    return world
+    import reminder_turn_id as rti
+    # The turn identity is a contextvar a test binds (the retry test): cleared before AND after every test, so one test failing
+    # half-way cannot leave its request id bound for the next (a leaked id made a later create a refused "replay").
+    rti._TURN_IDENTITY.set(None)
+    rti._TURN_PART.set(0)
+    yield world
+    rti._TURN_IDENTITY.set(None)
+    rti._TURN_PART.set(0)
 
 
 async def _none(*_a, **_k):
@@ -213,7 +220,6 @@ def test_a_retried_turn_after_a_lost_reply_neither_duplicates_nor_double_applies
         replies.append(panel.say("No, four.")[1])
     row = _exactly_one_friday_four(pick)
     assert replies[0] == replies[1] and row["schedule_generation"] == 1          # the retry wrote nothing
-    rti._TURN_IDENTITY.set(None)
 
 
 # ---- nothing written ---------------------------------------------------------------------------------------------------------
@@ -413,3 +419,54 @@ def test_flag_off_an_ordinary_turn_reads_no_flag(pick, monkeypatch):
     assert "ZOE_REMINDER_CORRECTION" not in reads
     Panel().say("No, four.")                                       # the shape: ONE read, then main's
     assert reads.count("ZOE_REMINDER_CORRECTION") == 1
+
+
+# ---- end to end through the REAL voice_command (the panel's spoken lane) ---------------------------------------------------------
+
+@pytest.mark.parametrize("flags", ["rig", "rig+card"])
+def test_voice_command_end_to_end_no_four_edits_the_reminder(pick, monkeypatch, flags):
+    """The real ``voice_command`` with the LIVE conversation flags the lane-parity rig carries (expert tiers, correction-apply,
+    hold-the-fact, router) - and, in the second case, the just-added event card on too: every stage before intent detection
+    (lock/step-up, the event card, an open form, a pending confirmation, the conversation tiers, the STT snap, the device
+    confirm, the Pi hybrid lane, Skybridge) lets "No, four." through, and the reminder correction edits the SAME row. The brain
+    is never reached. The rig's fake store serves the lane's own tables; reminders live on this file's real sqlite store."""
+    import database
+    import db_pool
+    from tests.lane_parity_rig import Rig
+
+    extra = {"ZOE_REMINDER_CORRECTION": "1", "ZOE_REMINDER_REQUEST_ID": "1"}
+    if flags == "rig+card":
+        extra["ZOE_PANEL_EVENT_CARD"] = "1"
+    rig = Rig(user=A).install(monkeypatch, flags=extra)
+
+    @contextlib.asynccontextmanager
+    async def _ctx(*_a, **_k):
+        yield pick.db
+    for mod in (database, db_pool):
+        monkeypatch.setattr(mod, "get_db_ctx", _ctx, raising=False)
+    first = asyncio.run(rig.voice("Remind me to call Sam Friday at three."))
+    (made,) = _active(pick)
+    assert made["due_time"] == "15:00" and first.reply.startswith("Reminder set"), first.row()
+    second = asyncio.run(rig.voice("No, four."))
+    row = _exactly_one_friday_four(pick)
+    assert row["id"] == made["id"] and second.reply.endswith("at 4 pm.") and second.stage == "voice:reminder_correct", second.row()
+    assert not second.brain_reached and not first.brain_reached
+
+
+def test_voice_command_end_to_end_flag_off_no_four_is_not_an_edit(pick, monkeypatch):
+    """Control: the same two turns with the flag off - "No, four." edits nothing (main's lane)."""
+    import database
+    import db_pool
+    from tests.lane_parity_rig import Rig
+
+    rig = Rig(user=A).install(monkeypatch, flags={"ZOE_REMINDER_CORRECTION": "0"})
+
+    @contextlib.asynccontextmanager
+    async def _ctx(*_a, **_k):
+        yield pick.db
+    for mod in (database, db_pool):
+        monkeypatch.setattr(mod, "get_db_ctx", _ctx, raising=False)
+    asyncio.run(rig.voice("Remind me to call Sam Friday at three."))
+    before = _active(pick)
+    second = asyncio.run(rig.voice("No, four."))
+    assert second.stage != "voice:reminder_correct" and _active(pick) == before
