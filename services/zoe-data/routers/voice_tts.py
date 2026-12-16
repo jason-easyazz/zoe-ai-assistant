@@ -1511,12 +1511,47 @@ async def _broadcast_weather_ui(
         )
 
 
+async def _queue_scoped_write_ui(panel_id: str, prefix: str, delivery_key: str, nav_action: dict, card_action: dict) -> None:
+    """The durable per-panel queue, for a scoped WRITE only (a reminder or event just made): its navigation and confirmation
+    card wait for the panel's next poll when no push subscriber is connected. A read-out never comes here."""
+    try:
+        from database import get_db as _get_db
+        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
+        async for _db in _get_db():
+            _panel_user_id = "family-admin"
+            try:
+                _cur = await _db.execute(
+                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
+                    (panel_id,),
+                )
+                _row = await _cur.fetchone()
+                if _row and _row["user_id"]:
+                    _panel_user_id = str(_row["user_id"])
+            except Exception:
+                pass
+            for _kind, _action in (("nav", nav_action), ("card", card_action)):
+                await _enqueue_ui_action(
+                    _db,
+                    user_id=_panel_user_id,
+                    panel_id=panel_id,
+                    action_type=_action["action_type"],
+                    payload=_action["payload"],
+                    requested_by="voice",
+                    idempotency_key=f"{prefix}_{_kind}_{panel_id}_{delivery_key}",
+                )
+            break
+    except Exception as exc:
+        logger.debug("%s ui enqueue failed (non-fatal): %s", prefix, exc)
+
+
 async def _broadcast_calendar_ui(
     panel_id: str,
     summary: str = "Opening your calendar...",
     turn_key: Optional[str] = None,
+    durable: bool = False,
 ) -> None:
-    """Mirror calendar intents on voice path with durable delivery."""
+    """Mirror calendar intents on the voice path. A scoped read-out goes to this panel's own channel only, never the durable
+    queue; ``durable=True`` (a WRITE: an event just made) also queues it for the panel's poll, as before."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1551,42 +1586,8 @@ async def _broadcast_calendar_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice calendar ui broadcast failed (non-fatal): %s", exc)
-    try:
-        from database import get_db as _get_db
-        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
-        async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="panel_navigate",
-                payload=nav_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_calendar_nav_{panel_id}_{delivery_key}",
-            )
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="show_card",
-                payload=card_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_calendar_card_{panel_id}_{delivery_key}",
-            )
-            break
-    except Exception as exc:
-        logger.debug("voice calendar ui enqueue failed (non-fatal): %s", exc)
+    if durable:
+        await _queue_scoped_write_ui(panel_id, "voice_calendar", delivery_key, nav_action, card_action)
 
 
 # A pushed voice navigate is written `success` + this note the moment it is BROADCAST (delivery, not execution). The
@@ -1964,7 +1965,10 @@ async def _broadcast_reminder_ui(
     panel_id: str,
     summary: str,
     turn_key: Optional[str] = None,
+    durable: bool = False,
 ) -> None:
+    """Like the calendar one: a scoped read-out goes to this panel's own channel only; ``durable=True`` (a reminder just made
+    or cancelled) also queues it for the panel's poll."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1999,42 +2003,8 @@ async def _broadcast_reminder_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice reminder ui broadcast failed (non-fatal): %s", exc)
-    try:
-        from database import get_db as _get_db
-        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
-        async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="panel_navigate",
-                payload=nav_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_reminder_nav_{panel_id}_{delivery_key}",
-            )
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="show_card",
-                payload=card_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_reminder_card_{panel_id}_{delivery_key}",
-            )
-            break
-    except Exception as exc:
-        logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
+    if durable:
+        await _queue_scoped_write_ui(panel_id, "voice_reminder", delivery_key, nav_action, card_action)
 
 
 def _screens_nav_param(domain: str) -> str:
@@ -3796,6 +3766,14 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
+        import voice_session as _vs_strict
+
+        if speaker_verified is False and _vs_strict.pin_window_strict():
+            # ZOE_PIN_WINDOW_STRICT: a refused voice files nothing about other people (the person passes take no verdict)
+            async def _no_person_pass(*_a, **_k):
+                return None
+
+            _person_extract = _person_extract_llm = _no_person_pass
         _mx_results = await asyncio.gather(
             _mi(user_text, reply, user_id=user_id, session_id=session_id,
                 source="voice_regex", auto_approve=True, **_verdict_kw),
@@ -4327,6 +4305,15 @@ async def voice_command(
             )
             effective_user = _panel_bound_user
 
+    # ZOE_PIN_WINDOW_STRICT (default OFF = ``_pin_borrowed`` is False and nothing here or below changes): a voice the gate did
+    # not verify has a member only through the panel's PIN sign-in. REFUSED (False) = an unidentified voice for this turn;
+    # no verdict keeps the member, and both meet the step-up check below.
+    _pin_borrowed = _voice_session.pin_window_borrowed(
+        caller_source=(caller or {}).get("source"), own_identity=_turn_own_identity(caller, identified_user_id),
+        pin_user=_recent_real_user, verdict=_speaker_verified)
+    if _pin_borrowed and _speaker_verified is False:
+        _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+
     if _named_guests.current() is not None:
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
@@ -4403,9 +4390,10 @@ async def voice_command(
         return {"ok": True, "panel_id": panel_id, "reply": _lock_reply, "audio_base64": _lock_b64,
                 "content_type": _lock_ct, "intent": "voice_session_lock"}
 
-    if _vs_decision is not None and _vs_decision.by_session:
+    if (_vs_decision is not None and _vs_decision.by_session) or _pin_borrowed:
         # STEP-UP: a member known only by VOICE still needs the PIN for payments, security / admin / settings,
         # biometrics, forgetting a person and anything for another member (voice_session_policy.json + the lexicon).
+        # ZOE_PIN_WINDOW_STRICT: so does an unverified voice inside a member's PIN window (``_pin_borrowed``).
         # A check that cannot run fails CLOSED (asks for the PIN).
         try:
             from intent_router import detect_intent as _detect_su
@@ -4725,7 +4713,9 @@ async def voice_command(
                     result = await execute_intent(confirmed_intent, _uid)
                     reply_text = result or _vp.say("done", _vp_key)
                     if confirmed_intent.name in {"calendar_create", "calendar_show", "daily_briefing"}:
-                        await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                        # a confirmed create is a WRITE: its card also waits in the queue for a panel with no push subscriber
+                        await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key,
+                                                     durable=confirmed_intent.name == "calendar_create")
                 except Exception as exc:
                     logger.error("Confirmed intent execution failed: %s", exc)
                     reply_text = _vp.say("action_failed", _vp_key)
@@ -4789,13 +4779,16 @@ async def voice_command(
             reply_text = await _notification_tail.append_to_reply(reply_text, text, effective_user, session_id,
                                                                   replay=_suppress_ui_broadcast(panel_id))
         _ui = (_xresult.ui or {}).get("kind")
+        # a WRITE (an event / reminder just made, cancelled or changed) keeps its card in the panel's queue, as the quick
+        # create / cancel sites do; a read-out stays panel-direct only
+        _ui_write = str(getattr(_xresult, "intent", "") or "").rsplit("_", 1)[-1] in ("create", "cancel", "update", "delete")
         try:
             if _ui == "weather":
                 await _broadcast_weather_ui(panel_id, reply_text, turn_key=_turn_key)
             elif _ui == "calendar":
-                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key)
+                await _broadcast_calendar_ui(panel_id, reply_text, turn_key=_turn_key, durable=_ui_write)
             elif _ui == "reminder":
-                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key)
+                await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=_ui_write)
         except Exception:
             pass
         _xaudio_b64: Optional[str] = None
@@ -5120,21 +5113,29 @@ async def voice_command(
             # its real rows on THIS panel (a private voice_card on the panel's own channel) - flag or no flag: "if I ask
             # what is on my calendar I want to see the results as well as hear them" (owner, 2026-10-13/14). The events
             # are spoken by the Skybridge answer itself. Delivered = no page-reloading navigate (it would wipe the card);
-            # not delivered (no live socket) = today's Skybridge broadcast. A guest has no real user here: no card.
-            _vs_card_sent = 0
+            # not delivered (no live socket) = nothing shown for a member's read. A guest has no real user here: no card.
+            _vs_card_sent, _vs_scoped_read = 0, False
             if _real_user_or_none(_skybridge_user):
+                # classify FIRST, apart from the card setup: a read that cannot be classified, or whose card cannot be
+                # prepared, fails CLOSED - its card is dropped, never handed to the durable queue below
+                _vs_kind_known = False
                 try:
-                    import voice_cards as _voice_cards
-
                     _sky_rd = _skybridge_result.get("intent") or {}
-                    _sky_kind = _voice_session.private_read_kind(
-                        skybridge=(_sky_rd.get("domain"), _sky_rd.get("action")))
-                    if _sky_kind:
+                    _vs_scoped_read = bool(_voice_session.private_read_kind(
+                        skybridge=(_sky_rd.get("domain"), _sky_rd.get("action"))))
+                    _vs_kind_known = True
+                except Exception:  # noqa: BLE001 - unclassifiable: no card, no queue
+                    _vs_scoped_read = True
+                if _vs_scoped_read and _vs_kind_known:
+                    try:
+                        import voice_cards as _voice_cards
+
                         _vs_card_sent = await _voice_cards.push(
                             _voice_cards.from_skybridge(panel_id, str(_skybridge_user), _skybridge_result))
-                except Exception as _vs_card_exc:
-                    logger.debug("voice/command private card failed (falls back to Skybridge UI): %s", _vs_card_exc)
-            if not _vs_card_sent:
+                    except Exception as _vs_card_exc:
+                        logger.debug("voice/command private card failed (dropped, not queued): %s", type(_vs_card_exc).__name__)
+            # a member's scoped read is shown panel-direct or not at all: its rows never wait in the durable queue
+            if not _vs_card_sent and not _vs_scoped_read:
                 await _broadcast_skybridge_ui(
                     panel_id,
                     _skybridge_result,
@@ -5551,7 +5552,7 @@ async def voice_command(
                     from intent_router import execute_intent as _exec_rem
                     _rem_reply = await _exec_rem(_quick_intent, effective_user)
                     reply_text = _rem_reply or "I set that reminder."
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key)
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # a WRITE
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
