@@ -647,3 +647,68 @@ def test_replay_isolation_is_never_wrapped():
 
     gen = inner()
     assert bd._claim_guarded(gen, "x", UID, {"replay_isolation": True}) is gen
+
+
+# ── the tables follow zoe-core's own tool layer ─────────────────────────────────────────────────────────────────────
+
+_CORE_ABILITIES = __import__("pathlib").Path(__file__).resolve().parents[2] / "zoe-core" / "abilities"
+#: zoe-core tools with the write permission that are deliberately NOT write-shaped here (playback, not a stored row)
+_CORE_NOT_WRITE_SHAPED = {"media"}
+
+
+def _core_entries():
+    import re
+
+    out = {}
+    for f in sorted(_CORE_ABILITIES.glob("*.ts")):
+        for block in re.split(r"\nconst \w+: CapabilityEntry = \{", f.read_text())[1:]:
+            name = re.search(r'\n\s+name:\s*"([^"]+)"', block)
+            perms = re.search(r"permissions:\s*\[([^\]]*)\]", block)
+            actions = re.search(r'action:\s*Type\.String\(\{\s*description:\s*"one of:\s*([^"]+)"', block)
+            if name and perms:
+                out[name.group(1)] = (
+                    "user-data:write" in perms.group(1),
+                    {a.strip() for a in actions.group(1).split("|")} if actions else None,
+                )
+    return out
+
+
+def test_the_write_tables_cover_every_zoe_core_write_tool():
+    """Every zoe-core tool that may write (permission ``user-data:write``) is recognised: a tool with no ``action`` by name,
+    a grouped one by name and by at least one write action the tool really has. Control: the
+    zoe-core names removed from the tables -> red. Drift: a NEW zoe-core write tool fails here until it is added (or listed
+    as not write-shaped, with a reason)."""
+    entries = _core_entries()
+    assert {"lists", "reminders", "timers", "calendar", "notes", "journal", "people"} <= set(entries)
+    for name, (writes, actions) in entries.items():
+        if not writes or name in _CORE_NOT_WRITE_SHAPED:
+            continue
+        if actions is None:
+            assert name in hf.WRITE_TOOLS, name
+        else:
+            assert name in hf._GROUPED_WRITE_ACTIONS, name
+            # at least one write action the tool really has (journal also keeps Flue's ``create``)
+            assert hf._GROUPED_WRITE_ACTIONS[name] & actions, name
+
+
+@pytest.mark.parametrize("name,args,verdict", [
+    ("lists", {"action": "add", "item": "x"}, True),
+    ("lists", {"action": "remove", "item": "x"}, True),
+    ("lists", {"action": "show"}, False),                    # a read stays a read
+    ("reminders", {"action": "create"}, True),
+    ("reminders", {"action": "list"}, False),
+    ("timers", {"minutes": 5}, True),
+    ("calendar", {"action": "create"}, True),
+    ("calendar", {"action": "show"}, False),
+    ("notes", {"action": "create"}, True),
+    ("notes", {"action": "search"}, False),
+    ("journal", {"action": "entry"}, True),
+    ("journal", {"action": "streak"}, False),
+    ("media", {"action": "play"}, None),                     # not a write-shaped tool: no mark at all
+])
+def test_zoe_core_tool_sentinels_are_marked(name, args, verdict):
+    mark = hf._tool_mark("__TOOL__:" + json.dumps({"phase": "start", "name": name, "args": args}))
+    if verdict is None:
+        assert mark is None
+    else:
+        assert mark == (name, verdict)

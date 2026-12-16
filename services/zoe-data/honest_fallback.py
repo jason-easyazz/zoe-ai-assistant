@@ -51,13 +51,21 @@ _MAX_NAME_CHARS = 60
 _MAX_TURNS = 64
 _TURN_MAX_AGE_S = 120.0
 
-#: brain tools that change something (labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts "writes"); names only, never arguments
+#: brain tools that change something (labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts "writes", and zoe-core's ``timers``,
+#: which always writes); names only, never arguments
 WRITE_TOOLS = frozenset({
     "shopping_list_add", "add_to_list", "list_remove", "set_timer", "add_reminder", "alarm", "add_calendar_event",
-    "create_note", "home", "remember_fact", "remember_emotional_moment", "memory_retire",
+    "create_note", "home", "remember_fact", "remember_emotional_moment", "memory_retire", "timers",
 })
-#: grouped tools whose ``action`` decides: a write only for these actions (no args seen = counted, the cautious side)
-_GROUPED_WRITE_ACTIONS = {"journal": frozenset({"create"}), "people": frozenset({"create"})}
+#: grouped tools whose ``action`` decides: a write only for these actions (no args seen = counted, the cautious side).
+#: Flue's ``journal`` / ``people`` plus zoe-core's grouped tools (``services/zoe-core/abilities/*.ts``; pinned to those
+#: files by ``tests/test_honest_fallback.py::test_the_write_tables_cover_every_zoe_core_write_tool``). ``media`` is left out
+#: on purpose: playback is not a stored row a repeat would duplicate.
+_GROUPED_WRITE_ACTIONS = {
+    "journal": frozenset({"create", "entry"}), "people": frozenset({"create"}),
+    "lists": frozenset({"add", "remove"}), "reminders": frozenset({"create"}),
+    "calendar": frozenset({"create"}), "notes": frozenset({"create"}),
+}
 
 
 def enabled() -> bool:
