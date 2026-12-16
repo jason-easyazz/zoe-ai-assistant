@@ -60,8 +60,9 @@ use the resulting directory descriptor for file operations, including deletes; a
   panel). A voice turn writes lines before its speaker is known (the STT line when the clip is transcribed, the router lines before
   `voice_command` resolves a fresh PIN member, a binding or a named guest), so every line it writes while the speaker is pending is HELD
   unchanged (same `ts`, fields and erase epoch; `local_text_logs.open_turn` / `submit_line`) and written once the turn resolves its
-  speaker, tagged with them; a turn that never gets that far writes them when its request ends, tagged `@unknown` (cannot-tell: never
-  a guess from the request's principal). A member erase (`erase_all_text(user_id)`) then:
+  speaker, tagged with them, on one writer thread off the event loop (in order). A turn that never gets that far writes them when its
+  request ends, tagged with the request's authenticated principal (a member's own transcription request is theirs), `@unknown` only
+  when there is none. A member erase (`erase_all_text(user_id)`) then:
   - **theirs goes:** every line tagged with that member is dropped whole (hash and features too);
   - **cannot-tell goes too:** every line that cannot say whose it is (untagged, `@unknown`, a generic `@guest`) gets main's household-wide
     rule - dropped from the intent-miss and STT logs, text stripped from the router log - because it may be that member's words;

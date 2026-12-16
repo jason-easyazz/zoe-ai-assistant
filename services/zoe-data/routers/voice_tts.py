@@ -2897,6 +2897,7 @@ def _log_voice_stt_sample(
     stt_seconds: float | None = None,
     error: str | None = None,
     epoch: int | None = None,
+    caller: dict | None = None,
 ) -> None:
     try:
         import local_text_logs
@@ -2923,7 +2924,8 @@ def _log_voice_stt_sample(
             record["error"] = error[:500]
         local_text_logs.append_line(local_text_logs.VOICE_STT, json.dumps(record, ensure_ascii=False), epoch,
                                     max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000),
-                                    hold=True)      # ZOE_TEXT_LOG_OWNER_TAG on: waits for the turn's speaker; off: written now
+                                    hold=True,      # ZOE_TEXT_LOG_OWNER_TAG on: waits for the turn's speaker; off: written now
+                                    principal=caller)   # on: the tag if the speaker is never resolved
 
     except Exception as exc:
         logger.debug("voice STT audit log failed: %s", exc)
@@ -3426,6 +3428,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3461,6 +3464,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3476,6 +3480,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3491,6 +3496,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -4092,7 +4098,7 @@ async def voice_command(
     if _text_log_tags:
         import local_text_logs as _ltl_owner
 
-        _ltl_owner.open_turn()
+        _ltl_owner.open_turn(caller)
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
     elif (_clip_guest := _named_guests.current()) is not None:
@@ -6766,6 +6772,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
         t_stt = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="turn",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -6797,6 +6804,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     transcript = transcript.strip()
     _log_voice_stt_sample(
         epoch=stt_epoch,
+        caller=caller,
         route="turn",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -6977,6 +6985,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     transcript = (transcript or "").strip()
     _log_voice_stt_sample(
         epoch=stt_epoch,
+        caller=caller,
         route="turn_stream",
         panel_id=panel_id,
         audio_bytes=len(raw),

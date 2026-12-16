@@ -64,6 +64,7 @@ def _guest_bound(monkeypatch):
 
 
 def rows(path: Path) -> list[dict]:
+    assert ltl.drain_held_writes()                     # a resolved voice turn's lines are appended on the held-line writer thread
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
 
 
@@ -327,6 +328,7 @@ async def test_a_held_stt_line_is_written_unchanged_once_the_speaker_is_identifi
     assert ltl.append_line(ltl.VOICE_STT, line, ltl.writer_epoch(), hold=True) is True
     assert rows(logs["stt"]) == []                                             # held: the speaker is not known yet
     ltl.turn_identified(ANN)
+    assert ltl.drain_held_writes()
     assert logs["stt"].read_text() == _tag(line, ANN) + "\n"                 # exactly as built, plus the tag
     ltl.append_line(ltl.INTENT_MISSES, miss("later in the turn"))             # the turn's later lines are theirs too
     assert rows(logs["miss"])[-1]["owner"] == ANN
@@ -334,10 +336,11 @@ async def test_a_held_stt_line_is_written_unchanged_once_the_speaker_is_identifi
     assert rows(logs["stt"]) == [] and rows(logs["miss"]) == []
 
 
-@pytest.mark.parametrize("principal", ["guest", BOB])
-async def test_a_held_stt_line_is_still_written_when_the_turn_never_identifies(logs, monkeypatch, principal):
-    """A line never attributed ends cannot-tell (``@unknown``), whatever principal the request carried at STT time - a member's id
-    there is a guess, not the speaker. Negative control: drop the task done-callback in ``open_turn`` -> the line is lost."""
+@pytest.mark.parametrize("principal,tag", [(None, ltl.UNKNOWN_TAG), ("guest", ltl.GUEST_TAG)])
+async def test_a_held_stt_line_is_still_written_when_the_turn_never_identifies(logs, monkeypatch, principal, tag):
+    """A line never attributed carries the request's principal; with nobody (or a generic guest) behind the request it is
+    cannot-tell, which every member's erase clears. Negative control: drop the task done-callback in ``open_turn`` -> the line is
+    lost."""
     import asyncio
 
     _acting(monkeypatch, principal)                                            # the request principal at STT time
@@ -346,7 +349,7 @@ async def test_a_held_stt_line_is_still_written_when_the_turn_never_identifies(l
         ltl.append_line(ltl.VOICE_STT, stt("never identified"), hold=True)
     await asyncio.create_task(transcribe_only())
     await asyncio.sleep(0)                                                     # the done callback runs on the next loop pass
-    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("never identified", ltl.UNKNOWN_TAG)]
+    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("never identified", tag)]
     logs["stt"].write_text(logs["stt"].read_text() + _tag(stt("bob's"), BOB) + "\n")
     ltl.erase_all_text(ANN)                                                    # cannot tell whose: a member erase clears it
     assert [r["transcript"] for r in rows(logs["stt"])] == ["bob's"]
@@ -422,7 +425,8 @@ async def test_a_pin_resolved_turn_tags_its_router_line_with_the_member_and_thei
 
 async def test_a_router_line_written_off_the_loop_waits_for_the_speaker(logs, monkeypatch):
     """``route`` runs in ``asyncio.to_thread`` (the copied context sees the turn's hold): its line is held with the STT line and
-    both are tagged with the resolved speaker; a turn that never resolves one leaves its router line ``@unknown``.
+    both are tagged with the resolved speaker; a turn that never resolves one leaves its router line with the request's principal
+    (``BOB``): his erase removes it, another member's does not.
     Negative control: tag in ``submit_line`` without consulting ``_HELD`` -> the router line is tagged with the principal."""
     import asyncio
 
@@ -441,6 +445,77 @@ async def test_a_router_line_written_off_the_loop_waits_for_the_speaker(logs, mo
     assert [r["owner"] for r in rows(logs["router"])] == [ANN] and [r["owner"] for r in rows(logs["stt"])] == [ANN]
     await asyncio.create_task(turn(False))
     await asyncio.sleep(0)
-    assert [r["owner"] for r in rows(logs["router"])] == [ANN, ltl.UNKNOWN_TAG]
-    ltl.erase_all_text(BOB)                                                     # the never-attributed line: every member's erase
-    assert [(r["owner"], "utt_text" in r) for r in rows(logs["router"])] == [(ANN, True), (ltl.UNKNOWN_TAG, False)]
+    assert [r["owner"] for r in rows(logs["router"])] == [ANN, BOB]
+    ltl.erase_all_text("u-cat")                                                 # another member's erase keeps both
+    assert [r["owner"] for r in rows(logs["router"])] == [ANN, BOB]
+    ltl.erase_all_text(BOB)                                                     # the principal's erase removes his
+    assert [r["owner"] for r in rows(logs["router"])] == [ANN]
+
+
+# ── a resolved turn's held lines are appended OFF the event loop, in order (review #3007) ─────────────────────────────────────────
+
+class _LoopGuardLock:
+    """A log write lock that fails if it is taken on the event-loop thread (a flush there could wait on a rewrite pass)."""
+
+    def __init__(self, loop_thread: int) -> None:
+        self._lock, self._loop, self.threads = threading.Lock(), loop_thread, []
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if threading.get_ident() == self._loop:
+            raise AssertionError("text-log write lock taken on the event loop thread")
+        self.threads.append(threading.get_ident())
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+async def test_a_resolved_turn_writes_its_held_lines_off_the_loop_in_order(logs, monkeypatch):
+    """``turn_identified`` runs on the loop: the held STT and router lines, and the turn's later lines written from the loop, are
+    appended on the held-line writer thread, never under a write lock taken on the loop, and land in the order they were written.
+    Negative control: write the batch inline in ``_write_off_loop`` -> the guard lock raises on the loop and the lines are lost."""
+    import asyncio
+
+    import semantic_router as sr
+
+    loop_thread = threading.get_ident()
+    stt_lock, router_lock = _LoopGuardLock(loop_thread), _LoopGuardLock(loop_thread)
+    monkeypatch.setattr(ltl, "_VOICE_STT_LOCK", stt_lock)
+    monkeypatch.setattr(sr, "_shadow_write_lock", router_lock)
+
+    async def turn():
+        ltl.append_line(ltl.VOICE_STT, stt("first"), hold=True)
+        await asyncio.to_thread(sr._append_shadow_line, str(logs["router"]), shadow("f" * 12, "first"))
+        ltl.turn_identified(ANN)                                               # on the loop thread
+        ltl.append_line(ltl.VOICE_STT, stt("second"))                          # the turn's later lines, also from the loop
+        sr._append_shadow_line(str(logs["router"]), shadow("g" * 12, "second"))
+    await asyncio.create_task(turn())
+    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("first", ANN), ("second", ANN)]
+    assert [(r["utt"][0], r["owner"]) for r in rows(logs["router"])] == [("f", ANN), ("g", ANN)]
+    assert stt_lock.threads and router_lock.threads and loop_thread not in stt_lock.threads + router_lock.threads
+
+
+# ── a transcription never attributed to a speaker is the authenticated member's (review #3007) ───────────────────────────────────
+
+async def test_a_member_transcription_never_identified_is_tagged_with_that_member(logs, monkeypatch):
+    """``/voice/transcribe`` authenticated as a member transcribes and ends: no speaker is ever resolved, so the STT line carries
+    the request's principal - that member's erase removes it, another member's does not. Negative control: drop
+    ``principal=caller`` in ``_log_voice_stt_sample`` -> the line is ``@unknown`` and the other member's erase clears it."""
+    import asyncio
+    import base64
+
+    from routers import voice_tts
+
+    async def fake_stt(wav_path, *a, **kw):
+        return "only transcribed"
+    monkeypatch.setattr(voice_tts, "_transcribe_audio", fake_stt)
+    caller = {"source": "session", "user_id": BOB, "role": "member", "via_relay": False}
+    payload = {"audio_base64": base64.b64encode(b"RIFF\x00\x00\x00\x00WAVE").decode(), "panel_id": "p-test"}
+    got = await asyncio.create_task(voice_tts.voice_transcribe(payload, caller=caller))
+    assert got["text"] == "only transcribed"
+    await asyncio.sleep(0)                                                     # the done callback runs on the next loop pass
+    assert [(r["transcript"], r["owner"]) for r in rows(logs["stt"])] == [("only transcribed", BOB)]
+    ltl.erase_all_text(ANN)
+    assert [r["owner"] for r in rows(logs["stt"])] == [BOB]
+    ltl.erase_all_text(BOB)
+    assert rows(logs["stt"]) == []

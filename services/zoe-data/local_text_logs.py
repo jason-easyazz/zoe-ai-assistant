@@ -26,7 +26,8 @@ What reaches them:
                 field (``owner_of``: the member id, ``@named-guest``, ``@guest`` or ``@unknown``) and the erase DROPS that member's lines
                 whole and clears every line that cannot tell whose it is (untagged, ``@unknown``, a generic ``@guest``) as before;
                 another member's and a named guest's lines stay. Every line a voice turn writes before its speaker is resolved (the
-                STT line, the router lines) waits for that speaker (``_Held``); one never attributed ends ``@unknown``.
+                STT line, the router lines) waits for that speaker (``_Held``) and is appended off the event loop; one never
+                attributed carries the request's authenticated principal, ``@unknown`` only when there is none.
 
 A pass over the router log holds ``locked(log)``: the in-process append lock and an exclusive ``flock`` on ``<log>.lock``, the same
 two locks ``semantic_router._append_shadow_line`` takes (same order) around rotate + append. The writer never WAITS for them (it
@@ -244,7 +245,7 @@ def locked(log: TextLog):
 
 
 def append_line(log: TextLog, line: Optional[str], epoch: Optional[int] = None, *, max_bytes: int = 0, owner: Any = None,
-                hold: bool = False) -> bool:
+                hold: bool = False, principal: Any = None) -> bool:
     """Append one JSON line to ``log`` under the SAME locks a rewrite pass holds (in-process lock + ``flock`` on ``<log>.lock``), so
     an append can never land in an inode a sweep/erase is about to replace. Never WAITS (it runs on a live voice turn): if a pass
     holds the lock the observation is skipped and False returned. I/O errors raise to the caller (which swallows them).
@@ -254,10 +255,11 @@ def append_line(log: TextLog, line: Optional[str], epoch: Optional[int] = None, 
     ``owner``: the speaker the write site knows (``owner_of``); with ``ZOE_TEXT_LOG_OWNER_TAG`` on the line gains its ``owner`` field.
     ``hold`` (the voice STT line, built before the speaker is known): with tags on it opens the turn's pending-speaker hold
     (``open_turn``). With tags on, ANY line written while a voice turn's speaker is still pending waits for ``turn_identified`` and
-    is tagged with that speaker (``submit_line``); off, the line is appended now exactly as without these arguments."""
+    is tagged with that speaker (``submit_line``); off, the line is appended now exactly as without these arguments.
+    ``principal`` (with ``hold``): the request's authenticated principal, the tag if the turn's speaker is never resolved."""
     if line is not None and owner_tag_on():
         if hold:
-            open_turn()
+            open_turn(principal)
         return submit_line(line, lambda tagged: _append_raw(log, tagged, epoch, max_bytes=max_bytes), owner)
     return _append_raw(log, line, epoch, max_bytes=max_bytes)
 
@@ -927,27 +929,88 @@ def _member_tag(user_id: Optional[str]) -> Optional[str]:
 # and ``voice_command`` before it routes) and every line written in its context while the speaker is pending - from the loop or a
 # ``to_thread`` worker, which copies the context - is held exactly as built (same ``ts``, fields, epoch) until ``turn_identified``
 # appends it tagged with the final speaker. A turn that never gets that far (empty transcript, an error, a request that only
-# transcribes) appends its held lines when the task that opened the hold ends, tagged ``UNKNOWN_TAG``: a line that cannot be
-# attributed is cannot-tell, which every member's erase removes. No await is added; each append is the writer's own (non-blocking,
-# epoch-checked, as always). Off: never reached.
+# transcribes) appends its held lines when the task that opened the hold ends, tagged with the request's AUTHENTICATED principal
+# (the ``principal`` handed to ``open_turn``, else whoever the request acts for), and ``UNKNOWN_TAG`` only when there is none: a
+# member's transcription request is that member's, so their erase removes it and another member's does not.
+# The flush runs ON the event loop (``turn_identified``, the task's done callback), and each append takes the log's write lock, which
+# a rewrite pass or a ``to_thread`` router write may hold. So a resolved hold never writes on the calling thread: its lines go, in
+# order, to ONE writer thread (``_held_writer``, a single-worker FIFO), and so does every later line of the same turn, so a line
+# never lands ahead of a line held before it. No await is added; each append is the writer's own (epoch-checked, as always).
+# Off: never reached (no thread, no import).
+_HELD_WRITER: Any = None
+_HELD_WRITER_INIT = threading.Lock()
+
+
+def _held_writer() -> Any:
+    """The single-worker executor held lines are appended on (created on first use: owner tags on only)."""
+    global _HELD_WRITER
+    if _HELD_WRITER is None:
+        with _HELD_WRITER_INIT:
+            if _HELD_WRITER is None:
+                from concurrent.futures import ThreadPoolExecutor    # stdlib; reached only with tags on
+
+                _HELD_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="text-log-held")
+    return _HELD_WRITER
+
+
+def _write_batch(batch: list[tuple[str, Callable[[str], bool]]]) -> None:
+    for text, write in batch:
+        try:
+            write(text)
+        except Exception as exc:  # noqa: BLE001 - an audit line must never break a turn (same as the direct write)
+            logger.debug("local_text_logs: held line not written (%s)", type(exc).__name__)
+
+
+def _write_off_loop(batch: list[tuple[str, Callable[[str], bool]]]) -> None:
+    """Queue ``batch`` (already tagged) on the held-line writer, behind everything queued before it. Never waits on a write lock."""
+    try:
+        _held_writer().submit(_write_batch, batch)
+    except RuntimeError:                              # interpreter shutting down: no thread to hand it to, write it here
+        _write_batch(batch)
+
+
+def drain_held_writes(timeout: float = 5.0) -> bool:
+    """Wait until every held line queued so far is written (tests; a shutdown). True when drained within ``timeout``."""
+    w = _HELD_WRITER
+    if w is None:
+        return True
+    try:
+        w.submit(lambda: None).result(timeout=timeout)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _principal_tag(principal: Any) -> str:
+    """The tag of a turn whose speaker is never resolved: the request's authenticated principal (a user id, or the voice endpoint's
+    auth ``caller`` dict), else whoever the request acts for (``owner_of``), else ``UNKNOWN_TAG``."""
+    if isinstance(principal, dict):
+        principal = principal.get("user_id")
+    try:
+        return owner_of(principal)
+    except Exception:  # noqa: BLE001
+        return UNKNOWN_TAG
+
+
 class _Held:
     __slots__ = ("lines", "tag", "done", "lock")
 
-    def __init__(self) -> None:
+    def __init__(self, tag: str = UNKNOWN_TAG) -> None:
         self.lines: list[tuple[str, Callable[[str], bool]]] = []
-        self.tag = UNKNOWN_TAG
+        self.tag = tag                                # the fallback until ``turn_identified``: the request's principal
         self.done = False
         self.lock = threading.Lock()                  # a ``to_thread`` router write may race the loop's flush
 
     def submit(self, line: str, write: Callable[[str], bool], owner: Any = None) -> bool:
-        """Hold ``line`` while the speaker is pending (True); once resolved, ``write`` it now with the turn's tag (or the site's own
-        ``owner`` when it names one)."""
+        """Hold ``line`` while the speaker is pending; once resolved, queue it on the held-line writer with the turn's tag (or the
+        site's own ``owner`` when it names one), behind the turn's held lines. True: held or queued."""
+        text = with_owner(line, owner) if owner is not None else None     # in the caller's context (named guest, turn owner)
         with self.lock:
             if not self.done:
                 self.lines.append((line, write))
                 return True
-            tag = self.tag
-        return write(with_owner(line, owner) if owner is not None else with_owner(line, tag=tag))
+            _write_off_loop([(text if text is not None else with_owner(line, tag=self.tag), write)])
+        return True
 
     def flush(self, tag: Optional[str] = None) -> None:
         with self.lock:
@@ -957,20 +1020,19 @@ class _Held:
             if tag:
                 self.tag = tag
             lines, self.lines = self.lines, []
-        for line, write in lines:
-            try:
-                write(with_owner(line, tag=self.tag))
-            except Exception as exc:  # noqa: BLE001 - an audit line must never break a turn (same as the direct write)
-                logger.debug("local_text_logs: held line not written (%s)", type(exc).__name__)
+            if lines:                                 # queued under the lock: a later line of the turn cannot overtake them
+                _write_off_loop([(with_owner(line, tag=self.tag), write) for line, write in lines])
 
 
 _HELD: "contextvars.ContextVar[Optional[_Held]]" = contextvars.ContextVar("local_text_logs_held_lines", default=None)
 
 
-def open_turn() -> None:
+def open_turn(principal: Any = None) -> None:
     """Owner tags ON (the caller checked): this voice turn's speaker is not known yet, so the lines its context writes from now on
-    are held for ``turn_identified`` (see ``_Held``). Reuses a hold still pending (``/turn_stream`` opens it at STT and hands its
-    context to ``voice_command``). Outside a running asyncio task there is no turn to wait for: nothing is opened. Never raises."""
+    are held for ``turn_identified`` (see ``_Held``). ``principal``: the request's authenticated principal (a user id, or the voice
+    endpoint's auth ``caller`` dict) - the tag if the speaker is never resolved. Reuses a hold still pending (``/turn_stream`` opens
+    it at STT and hands its context to ``voice_command``). Outside a running asyncio task there is no turn to wait for: nothing is
+    opened. Never raises."""
     import asyncio                                    # stdlib; reached only with tags on
 
     try:
@@ -979,9 +1041,13 @@ def open_turn() -> None:
         return
     try:
         held = _HELD.get()
-        if task is None or (held is not None and not held.done):
+        if task is None:
             return
-        held = _Held()
+        if held is not None and not held.done:
+            if principal is not None and held.tag in CANNOT_TELL_TAGS:
+                held.tag = _principal_tag(principal)
+            return
+        held = _Held(_principal_tag(principal))
         _HELD.set(held)
         task.add_done_callback(lambda _t, h=held: h.flush())
     except Exception:  # noqa: BLE001 - tagging must never break a turn
