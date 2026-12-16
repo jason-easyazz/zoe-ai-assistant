@@ -558,3 +558,54 @@ def test_lifespan_starts_the_worker_through_a_thread_not_on_the_loop():
     via_thread = [c for c in ast.walk(life) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
                   and c.func.attr == "to_thread" and c.args and named(c.args[0])]
     assert direct == [] and len(via_thread) == 1
+
+
+def test_a_line_queued_on_the_loop_keeps_the_callers_traffic_class(monkeypatch):
+    """Review of #2521 (Codex): the worker thread does not share the caller's ContextVars, so a line queued under a harness / ci
+    traffic class must still be written with that class (the app-log formatter's `` traffic=`` suffix), and a household line
+    stays unsuffixed. Control: the same formatter in this (unbound) thread adds no suffix."""
+    import asyncio
+
+    import traffic_class
+    from logging_setup import TrafficClassFormatter
+
+    monkeypatch.delenv("ZOE_TRAFFIC_CLASS", raising=False)
+    _fresh_worker_state()
+    seen = []
+
+    class H(logging.Handler):
+        def emit(self, record):
+            seen.append(self.format(record))
+
+    h = H()
+    h.setFormatter(TrafficClassFormatter("%(message)s"))
+    lg = logging.getLogger("perf_summary_traffic_test")
+    lg.handlers[:] = [h]
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    clk = Clock()
+    s = ps.Summary("TCSUM", ("n",), every_s=10, clock=clk, log=lg)
+
+    async def on_loop():
+        tok = traffic_class.bind("harness")
+        try:
+            ps.emit(lg, "TCLINE %d", 1)
+            s.add(n=1)
+            clk.t += 11
+            assert s.tick() is True
+        finally:
+            traffic_class.reset(tok)
+        tok = traffic_class.bind("ci")
+        try:
+            ps.emit(lg, "TCLINE %d", 2)
+        finally:
+            traffic_class.reset(tok)
+        ps.emit(lg, "TCLINE %d", 3)                   # household (no class bound)
+
+    asyncio.run(on_loop())
+    ps.flush()
+    assert seen == ["TCLINE 1 traffic=harness", "TCSUM_SUMMARY s=11 n=1 traffic=harness", "TCLINE 2 traffic=ci", "TCLINE 3"]
+    seen.clear()
+    lg.info("DIRECT")                                 # control: this thread has no class bound, so no suffix
+    assert seen == ["DIRECT"]
+    _fresh_worker_state()

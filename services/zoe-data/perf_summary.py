@@ -43,6 +43,16 @@ _worker: Optional[threading.Thread] = None
 _worker_lock = threading.Lock()
 _MAX_BACKLOG = 50_000
 
+# The caller's traffic class (``traffic_class``: household / harness / probe / ci) travels WITH each queued item: the app-log formatter
+# reads it from a ContextVar, which the worker thread does not share, so without this a harness line written by the worker would look
+# like household traffic. One ContextVar ``get`` on the loop (no lock, no copy of the whole context); the worker sets it around the item.
+try:
+    import traffic_class as _traffic_class
+
+    _tc_var = _traffic_class._current
+except Exception:  # noqa: BLE001 - no traffic class: lines are written as before
+    _tc_var = None
+
 
 def _on_loop() -> bool:
     try:
@@ -56,7 +66,7 @@ def _put_from_loop(item) -> None:
     """The ONLY thing the event loop does with the queue: a lock-free ``put_nowait`` (dropped past the cap while no worker exists)."""
     if _worker is None and _q.qsize() >= _MAX_BACKLOG:
         return
-    _q.put_nowait(item)
+    _q.put_nowait((item, _tc_var.get() if _tc_var is not None else None))
 
 
 def _start_if_waiting() -> None:
@@ -74,14 +84,20 @@ def _drain() -> None:
             if isinstance(item, threading.Event):   # a flush() marker: everything queued before it has been written
                 item.set()
                 continue
-            kind = item[0]
-            if kind == "obs":                        # an observation made on the loop: applied here, under the summary lock
-                item[1]._observe(item[2], item[3])
-            elif kind == "tick":                     # an elapsed interval seen on the loop: the locked close-out runs here
-                item[1]._close(item[2], run_after=False)
-            else:
-                _, log, msg, args = item
-                log.info(msg, *args)
+            item, cls = item
+            token = _tc_var.set(cls) if _tc_var is not None else None   # the queuing caller's traffic class, for this item only
+            try:
+                kind = item[0]
+                if kind == "obs":                        # an observation made on the loop: applied here, under the summary lock
+                    item[1]._observe(item[2], item[3])
+                elif kind == "tick":                     # an elapsed interval seen on the loop: the locked close-out runs here
+                    item[1]._close(item[2], run_after=False)
+                else:
+                    _, log, msg, args = item
+                    log.info(msg, *args)
+            finally:
+                if token is not None:
+                    _tc_var.reset(token)
         except Exception:  # noqa: BLE001 - an instrument never breaks anything
             pass
 
