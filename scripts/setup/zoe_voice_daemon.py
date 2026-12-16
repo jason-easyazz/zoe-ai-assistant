@@ -4736,15 +4736,19 @@ class _FirstSound:
         except Exception:
             return -1
 
-    def line(self, talk: "tuple[int, int, int]") -> str:
+    def line(self, talk: "tuple[int, int, int]", reflex_on: "bool | None" = None) -> str:
+        """The FIRST_SOUND row. ``reflex_on`` is the turn's ONE mode read (``_do_single_turn_stream``); None (a direct call)
+        reads the mode here instead."""
         c = self._close
         if c is None and self._speculative:
             self._take_close()
             c = self._close
         rule = c["rule"] if c is not None and c.get("rule") in _CLOSE_RULES + ("cap", "other") else "none"
         kind = self.kind if self.kind in _SERVER_KINDS + ("unknown", "none") else "unknown"
-        if REFLEX_MODE == "off":
-            # The ONE mode read. Off: the pre-reflex line with its fixed reflex fields; no reflex field is built, formatted or
+        if reflex_on is None:
+            reflex_on = REFLEX_MODE != "off"
+        if not reflex_on:
+            # Off: the pre-reflex line with its fixed reflex fields; no reflex field is built, formatted or
             # checked (no skip / speaker / controller / pending read) and no speaker pair is appended.
             head = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1 reflex_cut=0 "
                     "reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 ") % (
@@ -4946,7 +4950,7 @@ def _shadow_reflex_skip(fs: "_FirstSound") -> str:
 # every eligible turn, with the real bank, and LOGGED (``REFLEX_DECISION``), no sound;  on = it may play one take - but ONLY
 # when ``_REFLEX_ON_ALLOWED`` is True, and it is False: see below.
 # The env ``REFLEX_ENABLED`` the module reads is IGNORED here (modes force it per call), so there is no second switch.
-# Nothing here runs on the audio path, and the window opens only once the turn is committed to its POST (``_reflex_begin`` is the last step before it): the decision and the player live on ONE short thread per turn. The
+# Nothing here runs on the audio path, and the window opens only once the turn is committed to its POST (``_reflex_begin`` is the last step before it): the decision and the player run on ONE long-lived reflex worker (started at daemon start; a turn only enqueues to it). The
 # reply is never delayed: when its first audio arrives (``_reflex_note_reply`` in the first-chunk branch), a pending reflex is
 # dropped (skip ``reply_first``) and a playing one is CUT (terminate), never waited for. The reflex player is NOT registered
 # (``_register_tts_process``): a registered player would start the barge monitor's grace before the reply's onset.
@@ -5042,6 +5046,11 @@ def _reflex_init() -> None:
                     "zoe_voice_reflex.py is not deployed" if _reflex is None else "this is not a Pi panel")
         return
     try:
+        _reflex_worker_start()
+    except Exception as exc:  # noqa: BLE001  # no worker = no reflex; the daemon still starts
+        log.warning("REFLEX worker could not start (%s): the reflex stays silent", type(exc).__name__)
+        return
+    try:
         import dataclasses
         voice = _reflex_current_voice()
         res = _reflex.load_bank(voice or "", None, dataclasses.replace(_reflex.settings(), enabled=True))
@@ -5052,9 +5061,56 @@ def _reflex_init() -> None:
         log.warning("REFLEX_BANK load failed (%s): the reflex stays silent", type(exc).__name__)
 
 
+# ONE long-lived reflex worker, started once at daemon start (``_reflex_init``, mode shadow / on). A turn never starts a
+# thread before its POST: ``_reflex_begin`` only hands the turn's controller to this worker (``SimpleQueue.put``, which never
+# blocks), so a slow thread start can never delay the real reply. No worker running = no reflex for the turn.
+_REFLEX_QUEUE: "_queue_module.SimpleQueue" = _queue_module.SimpleQueue()
+_REFLEX_WORKER: "threading.Thread | None" = None
+
+
+def _reflex_worker_loop() -> None:
+    while not _shutdown.is_set():
+        ctl = _REFLEX_QUEUE.get()
+        if ctl is None:
+            return
+        try:
+            ctl._run()
+        except Exception:  # noqa: BLE001  # one turn's failure never stops the worker
+            pass
+        finally:
+            ctl._job.finish()
+
+
+def _reflex_worker_start() -> None:
+    """Start the reflex worker (idempotent). Called at daemon start, never on a turn."""
+    global _REFLEX_WORKER
+    if _REFLEX_WORKER is not None and _REFLEX_WORKER.is_alive():
+        return
+    t = threading.Thread(target=_reflex_worker_loop, daemon=True, name="reflex-turn")
+    t.start()
+    _REFLEX_WORKER = t
+
+
+class _ReflexJob:
+    """A controller's run on the shared worker: alive from hand-off until the worker finished it."""
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+
+    def finish(self) -> None:
+        self._done.set()
+
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
+    def join(self, timeout: "float | None" = None) -> None:
+        self._done.wait(timeout)
+
+
 class _ReflexTurn:
-    """One turn's reflex. Decides on its own thread (never on the audio path; started only once the POST is the next statement, so a turn dropped before it has no reflex), logs ONE
-    ``REFLEX_DECISION`` line, and in mode ``on`` plays at most one take. Numbers and fixed enums only."""
+    """One turn's reflex. Decides on the shared reflex worker (never on the audio path; handed over only once the POST is
+    the next statement, so a turn dropped before it has no reflex), logs ONE ``REFLEX_DECISION`` line, and in mode ``on``
+    plays at most one take. Numbers and fixed enums only."""
 
     def __init__(self, fs: "_FirstSound", mode: str, bank):
         self.fs, self.mode, self.bank = fs, mode, bank
@@ -5072,10 +5128,11 @@ class _ReflexTurn:
         self._reply = threading.Event()  # the reply's first audio arrived (set by the reply path: its ONLY reflex action)
         self._over = threading.Event()   # the turn ended
         self._stop = threading.Event()   # this take's feeder must write nothing more (cut, end of wait, or done)
-        self._thread = threading.Thread(target=self._run, daemon=True, name="reflex-turn")
+        self._job = _ReflexJob()         # the run on the shared worker (no per-turn thread)
 
     def start(self) -> None:
-        self._thread.start()
+        """Hand this turn to the already-running reflex worker: one non-blocking queue put, no thread start."""
+        _REFLEX_QUEUE.put(self)
 
     def note_reply(self) -> None:
         """The reply's first audio is about to be written. Sets ONE event and returns: no lock, no subprocess call, no wait.
@@ -5084,7 +5141,7 @@ class _ReflexTurn:
 
     def end(self) -> None:
         """Signal only. Unsettled FIRST_SOUND fields are unknown, marked by reflex_pending=1."""
-        self.pending = self._thread.is_alive()
+        self.pending = self._job.is_alive()
         self._over.set()
 
     def fields(self, fs: "_FirstSound") -> tuple:
@@ -5241,11 +5298,12 @@ class _ReflexTurn:
 
 
 def _reflex_begin(fs: "_FirstSound") -> None:
-    """Start this turn's reflex controller (REFLEX_MODE shadow / on). Never raises, never waits."""
+    """Hand this turn's reflex controller to the running reflex worker (REFLEX_MODE shadow / on). Never raises, never waits,
+    never starts a thread: with no live worker the turn simply has no reflex."""
     global _REFLEX_CUR
     try:
         if (REFLEX_MODE == "off" or _reflex is None or PANEL_PLATFORM == "mac" or fs._speculative
-                or fs._close is None):
+                or fs._close is None or _REFLEX_WORKER is None or not _REFLEX_WORKER.is_alive()):
             return
         ctl = _ReflexTurn(fs, _reflex_effective_mode(REFLEX_MODE), _REFLEX_BANK)
         fs.reflex = ctl
@@ -5300,8 +5358,6 @@ def _feed_pcm_chunk(aplay, wav_bytes: bytes, tag: object = None):
     if tag is None:
         tag = getattr(_fs_local, "chunk_tag", None)   # set by the streamed turn from the chunk header
     if aplay is None:
-        if REFLEX_MODE != "off":  # off: no reflex work on the first-audio path at all
-            _reflex_note_reply()  # the reply's first audio: ONE event set; the reflex thread cuts its own take
         # A player that cannot start raises (Popen: FileNotFoundError; Mac: OSError /
         # NotImplementedError). _do_single_turn_stream treats that as "nothing played"
         # and falls back to the blocking turn, instead of counting the reply as heard.
@@ -5468,13 +5524,16 @@ def _do_single_turn_stream(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: 
                           window if window in ("followup", "conversation") else "barge"))
     prev = getattr(_fs_local, "turn", None)
     _fs_local.turn = fs
+    # The turn's ONE read of REFLEX_MODE: every reflex branch below, in _stream_turn and in the FIRST_SOUND line, uses it.
+    reflex_on = REFLEX_MODE != "off"
     try:
         return _stream_turn(pa, wav, fs, prompt_on_empty=prompt_on_empty, conversation=conversation,
                             voice_claim=voice_claim, speculation=speculation, window=window,
-                            can_continue=can_continue, continued=continued, wake_turn=wake_turn)
+                            can_continue=can_continue, continued=continued, wake_turn=wake_turn,
+                            reflex_on=reflex_on)
     finally:
         _fs_local.turn = prev
-        if REFLEX_MODE != "off":
+        if reflex_on:
             try:
                 _reflex_end(fs)  # signal only: no turn-path wait for the daemon worker
             except Exception:  # noqa: BLE001
@@ -5495,7 +5554,7 @@ def _do_single_turn_stream(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: 
             if not _talk_box:
                 _talk_box.append(_TALK.take())   # take() consumes: FIRST_SOUND and TAIL_AB read the same window
             return _talk_box[0]
-        for make in (fs.pcm_line, lambda: fs.line(_talk()), lambda: fs.ab_line(_talk())):
+        for make in (fs.pcm_line, lambda: fs.line(_talk(), reflex_on), lambda: fs.ab_line(_talk())):
             try:
                 _row = make()
                 if _row:
@@ -5506,8 +5565,9 @@ def _do_single_turn_stream(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: 
 
 def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_on_empty: bool,
                  conversation: bool, voice_claim: object, speculation: "_SpeculativeTurn | None",
-                 window: str, can_continue: bool, continued: bool, wake_turn: bool) -> bool:
-    """The body of _do_single_turn_stream (which owns the first-sound record ``fs``)."""
+                 window: str, can_continue: bool, continued: bool, wake_turn: bool, reflex_on: bool = False) -> bool:
+    """The body of _do_single_turn_stream (which owns the first-sound record ``fs``). ``reflex_on`` is the turn's ONE read of
+    REFLEX_MODE (made by the caller); this body never reads the mode itself."""
     global _tts_process, _prev_reply_asked
     import time as _time
 
@@ -5542,7 +5602,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
                 log.info("Speaker claim: %s (%.3f)", voice_claim[0], voice_claim[1])
         except Exception:
             pass
-    if REFLEX_MODE != "off":
+    if reflex_on:
         try:  # reflex instrument: the at-close speaker verdict and when it was ready (a claim carried in has no time)
             if speaker_job is not None:
                 fs.speaker_job = speaker_job   # SPEAKER_ID_ASYNC: read at the turn's end (_FirstSound.shadow_reflex)
@@ -5597,8 +5657,9 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     t0 = _time.monotonic()
     fs.post_at = _fs_now()
     # The reflex window opens only here: the payload is built and the POST is the very next statement, so a turn dropped
-    # before this point (a raise while building it) never has a reflex. One thread start, off the path to the POST.
-    if REFLEX_MODE != "off":
+    # before this point (a raise while building it) never has a reflex. One queue put to the already-running worker: no
+    # thread start before the POST.
+    if reflex_on:
         _reflex_begin(fs)
     aplay = None
     ttfa = None
@@ -5628,6 +5689,8 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
                     continue
                 if not played_any:
                     _recording_active.clear()
+                    if reflex_on:
+                        _reflex_note_reply()  # the reply's first audio: ONE event set; the reflex worker cuts its own take
                 aplay = _feed_pcm_chunk(aplay, wav_bytes)
                 if ttfa is None:
                     ttfa = _time.monotonic() - t0
@@ -5659,7 +5722,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
             if "full_audio" in obj:
                 # Skybridge/confirmation path: voice_command returned one full
                 # audio blob (wav or mp3). Play it via the robust player.
-                if REFLEX_MODE != "off":
+                if reflex_on:
                     _reflex_note_reply()
                 if not played_any:
                     _recording_active.clear()
@@ -5672,7 +5735,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
                 reply = obj.get("reply", "") or reply
                 continue
             if obj.get("done"):
-                if REFLEX_MODE != "off":
+                if reflex_on:
                     _reflex_note_voice(obj.get("voice"))
                     _reflex_note_safety(fs, obj.get("safety"))
                 reply = obj.get("reply", "") or reply
