@@ -428,10 +428,14 @@ def test_real_speech_with_empty_stt_gets_a_spoken_repair_once(monkeypatch):
     monkeypatch.setattr(vt, "_EMPTY_REPAIR_LAST", {})
     _bank_hit(monkeypatch)
     seen: list = []
-    frames = _post(_app(monkeypatch, seen, text=""), empty_repair_ok=True)
+    rec = _Recorder()
+    frames = _post(_app(monkeypatch, seen, text="", recorder=rec), empty_repair_ok=True)
     heads = _audio_headers(frames)
     assert len(heads) == 1 and heads[0]["kind"] == "canned" and heads[0]["text"] in voice_spacer._section("en")["repair"]
     assert frames[0] == {"transcript": ""} and frames[-1]["reply"] == heads[0]["text"]
+    # the kiosk reads the turn from push events only: the repair shows its question and completes like any answered turn
+    assert [e for e, _d in rec.events] == ["voice:transcript", "voice:responding", "voice:done"], rec.events
+    assert rec.events[1][1] == {"panel_id": "hall-panel", "text": heads[0]["text"]}
     frames = _post(_app(monkeypatch, seen, text=""), empty_repair_ok=True)
     assert _audio_headers(frames) == [], "a second empty inside the cooldown chimes as today"
 
@@ -445,6 +449,38 @@ def test_no_repair_without_the_flag_or_the_panels_offer(monkeypatch, flag, offer
     seen: list = []
     frames = _post(_app(monkeypatch, seen, text=""), **({"empty_repair_ok": True} if offered else {}))
     assert frames == [{"transcript": "", "done": True, "reply": ""}]
+
+
+def test_the_heard_save_wait_counts_gaps_between_chunks(monkeypatch):
+    import routers.voice_tts as vt
+    # a one-second cached acknowledgement at t=0, then a three-second answer at t=6: playback ends at 9, not 4
+    end = vt._advance_play_end(None, 0.0, 1.0)
+    assert end == 1.0
+    assert vt._advance_play_end(end, 6.0, 3.0) == 9.0
+    assert vt._advance_play_end(9.0, 7.0, 2.0) == 11.0, "a chunk sent while audio is still queued plays after it"
+    monkeypatch.setenv("ZOE_VOICE_SAVE_HEARD", "1")
+    wait = vt._heard_save_wait_s({"utt_id": UTT}, time.monotonic() + 3.0, abnormal=False)
+    assert 3.1 < wait <= 3.3, wait
+    monkeypatch.delenv("ZOE_VOICE_SAVE_HEARD", raising=False)
+    assert vt._heard_save_wait_s({"utt_id": UTT}, time.monotonic() + 3.0, abnormal=False) is None
+
+
+@pytest.mark.parametrize("asked", [True, False])
+def test_turn_stream_forwards_the_previous_question_marker(monkeypatch, asked):
+    import routers.voice_tts as vt
+    got: list = []
+    real = vt._hearing_note_kwargs
+
+    def spy(text, payload, caller):
+        got.append(dict(payload or {}))
+        return real(text, payload, caller)
+    monkeypatch.setattr(vt, "_hearing_note_kwargs", spy)
+    seen: list = []
+    extra = {"window": "followup", **({"prev_reply_question": True} if asked else {})}
+    _post(_app(monkeypatch, seen, text="what do you think about tea"), **extra)
+    assert got, "the turn reached the brain dispatch"
+    assert got[-1].get("window") == "followup"
+    assert got[-1].get("prev_reply_question") is (True if asked else None), got[-1]
 
 
 # ── the hearing note on follow-ups ───────────────────────────────────────────────────────────────────────────────────────

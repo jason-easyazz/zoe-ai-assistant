@@ -3871,23 +3871,29 @@ def _flag_is_on(name: str) -> bool:
         return False
 
 
-def _heard_save_wait_s(payload: Optional[dict], audio_sent_s: float, t_first_send: Optional[float], *,
-                       abnormal: bool) -> Optional[float]:
+def _advance_play_end(play_end: Optional[float], now: float, seconds: float) -> float:
+    """ZOE_VOICE_SAVE_HEARD: the panel's estimated playback end after one more chunk of ``seconds`` leaves at ``now``. A chunk
+    sent after the queued audio ran out (a gap: a cached acknowledgement, then the answer seconds later) starts playing when it
+    arrives, not when the previous chunk ended - so the gap is never counted as audio already played."""
+    return max(play_end if play_end is not None else now, now) + max(0.0, seconds)
+
+
+def _heard_save_wait_s(payload: Optional[dict], play_end: Optional[float], *, abnormal: bool) -> Optional[float]:
     """ZOE_VOICE_SAVE_HEARD: how long the reply's save should wait for the panel's played report, or None to save at once as
-    before (flag off, no utt_id from the panel, nothing was sent). The wait is the audio the panel has not played yet (sent
-    seconds minus the time since the first chunk left, +0.3 s) - a reply that plays to its end with no barge sends no report,
+    before (flag off, no utt_id from the panel, nothing was sent). The wait is the audio the panel has not played yet (the
+    estimated playback end, gaps included - ``_advance_play_end`` - minus now, +0.3 s) - a reply that plays to its end with no barge sends no report,
     and its row lands as the playback ends, before the person can have spoken again; a barged turn waits at most
     ZOE_VOICE_SAVE_HEARD_WAIT_S (the panel posts its report the moment it stops). Never raises."""
     try:
         from typed_env import flag as _flag_sh
 
-        if not _flag_sh("ZOE_VOICE_SAVE_HEARD") or t_first_send is None:
+        if not _flag_sh("ZOE_VOICE_SAVE_HEARD") or play_end is None:
             return None
         import voice_turn_mailbox as _mailbox
 
         if not _mailbox.valid_utt((payload or {}).get("utt_id")):
             return None
-        remaining = max(0.0, audio_sent_s - (time.monotonic() - t_first_send))
+        remaining = max(0.0, play_end - time.monotonic())
         cap = float(_flag_sh("ZOE_VOICE_SAVE_HEARD_WAIT_S"))
         return min(remaining + 0.3, 30.0) if not abnormal else min(max(remaining + 0.3, 0.5), cap)
     except Exception:  # noqa: BLE001
@@ -6062,29 +6068,28 @@ async def voice_command(
                 _card_sent = False
                 _screen_finished = False
                 # ZOE_VOICE_SAVE_HEARD: which spoken part each audio chunk carried (chunk index -> index in full_reply_parts),
-                # the seconds of audio sent and when the first went out - so the history row can keep only what was PLAYED.
+                # and when the panel's playback should end (gaps between chunks included) - so the history row keeps only what was PLAYED.
                 _chunk_part: dict[int, int] = {}
-                _audio_sent_s = 0.0
-                _t_first_send: Optional[float] = None
+                _play_end: Optional[float] = None
 
                 _track_heard = _flag_is_on("ZOE_VOICE_SAVE_HEARD")   # the ONE flag read of this feature; off = _note_sent is a no-op
 
                 def _note_sent(_idx: int, _wav: bytes, _part: Optional[int]) -> None:
-                    nonlocal _audio_sent_s, _t_first_send
+                    nonlocal _play_end
                     if not _track_heard:
                         return
                     if _part is not None:
                         _chunk_part[_idx] = _part
-                    if _t_first_send is None:
-                        _t_first_send = time.monotonic()
+                    _secs = 0.0
                     try:
                         import io as _io
                         import wave as _wave
 
                         with _wave.open(_io.BytesIO(_wav), "rb") as _w:
-                            _audio_sent_s += _w.getnframes() / float(_w.getframerate() or 1)
+                            _secs = _w.getnframes() / float(_w.getframerate() or 1)
                     except Exception:  # noqa: BLE001 - an unreadable chunk only weakens the play-out estimate
                         pass
+                    _play_end = _advance_play_end(_play_end, time.monotonic(), _secs)
 
                 def _ui_allowed() -> bool:
                     """B1.1: while a speculative turn is undecided (or was dropped), nothing reaches the panel SCREEN either:
@@ -6511,7 +6516,7 @@ async def voice_command(
                     heard_reply = " ".join(
                         part.strip() for part in full_reply_parts if part.strip()
                     ).strip()
-                    _heard_wait = (_heard_save_wait_s(payload, _audio_sent_s, _t_first_send, abnormal=not _screen_finished)
+                    _heard_wait = (_heard_save_wait_s(payload, _play_end, abnormal=not _screen_finished)
                                    if _track_heard else None)
                     if heard_reply and _heard_wait is not None:
                         # ZOE_VOICE_SAVE_HEARD: the panel may still be playing (or was barged): save once its played report
@@ -7029,6 +7034,8 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+        if payload.get("prev_reply_question"):   # Zoe's last reply asked something (the follow-up hearing note's exemption)
+            command_payload["prev_reply_question"] = True
     if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
         command_payload["utt_id"] = payload["utt_id"]
 
@@ -7282,6 +7289,17 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         _repair = await _empty_transcript_repair(payload, panel_id) if (payload or {}).get("empty_repair_ok") else None
         if _repair is not None:
             _r_line, _r_audio = _repair
+            # The kiosk's text and its completion transition arrive only as push events, never from the audio stream: the
+            # repair turn broadcasts the answered-turn lifecycle like the other canned answers (an empty heard transcript).
+            try:
+                from push import broadcaster as _bc_rep
+
+                _rep_ch = _panel_channel(panel_id)
+                await _bc_rep.broadcast(_rep_ch, "voice:transcript", {"panel_id": panel_id, "text": ""})
+                await _bc_rep.broadcast(_rep_ch, "voice:responding", {"panel_id": panel_id, "text": _r_line[:200]})
+                await _bc_rep.broadcast(_rep_ch, "voice:done", {"panel_id": panel_id})
+            except Exception as _rep_exc:  # noqa: BLE001 - the UI push never breaks the turn
+                logger.debug("STT_EMPTY_REPAIR UI broadcast failed (non-fatal): %s", _rep_exc)
 
             async def _repaired():
                 yield (_json.dumps({"transcript": ""}) + "\n").encode()
@@ -7559,6 +7577,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+        if payload.get("prev_reply_question"):   # Zoe's last reply asked something (the follow-up hearing note's exemption)
+            command_payload["prev_reply_question"] = True
     if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
         command_payload["utt_id"] = payload["utt_id"]
 
