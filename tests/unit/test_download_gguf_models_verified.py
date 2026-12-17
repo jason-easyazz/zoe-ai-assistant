@@ -764,6 +764,70 @@ def test_missing_python3_is_one_plain_sentence_without_shell_noise(env, tmp_path
     assert not env.models.exists() or not list(env.models.glob("*.ready"))
 
 
+def _path_lacking(env, tmp_path, missing):
+    """A PATH holding every tool the script uses (the fake curl/df/mv/sha256sum first, real ones otherwise) except `missing`."""
+    import shutil
+    d = tmp_path / f"lacking-{missing}"; d.mkdir()
+    bindir = Path(env.env["PATH"].split(":")[0])
+    for t in ("bash", "env", "awk", "tail", "tr", "stat", "du", "cut", "find", "head", "rm", "mkdir", "dirname", "cat", "sed",
+              "grep", "rmdir", "date", "sort", "tput", "sleep", "touch", "ls", "basename", "readlink", "uname", "cp", "chmod",
+              "tee", "mktemp", "python3", "curl", "sha256sum", "df", "mv"):
+        if t == missing:
+            continue
+        src = bindir / t if (bindir / t).exists() else shutil.which(t, path=os.environ["PATH"])
+        if src:
+            (d / t).symlink_to(src)
+    env.env["PATH"] = str(d)
+    assert shutil.which(missing, path=env.env["PATH"]) is None
+    return d
+
+
+@pytest.mark.parametrize("tool", ["curl", "sha256sum", "stat", "df", "python3", "mv", "rm", "mkdir", "mktemp"])
+def test_a_missing_tool_is_one_sentence_naming_it_with_no_shell_noise(env, tmp_path, tool):
+    """PATH lacking one required tool: the one preflight stops the run before anything is touched, with exactly one sentence that
+    names the tool, non-zero, nothing fetched and no bash "command not found". Control: without the preflight a missing curl
+    printed bash's own "curl: command not found" before the script's sentence."""
+    _path_lacking(env, tmp_path, tool)
+    r = env.run()
+    assert r.returncode != 0
+    assert f"I need {tool} " in _one_sentence(r)
+    assert "command not found" not in r.stderr and r.stdout == ""
+    assert fetches(env) == [] and not env.models.exists()
+
+
+def test_router_without_any_way_to_get_the_cli_is_one_sentence(env, tmp_path):
+    """--with-router with no hf, no huggingface-cli and no pip3: one sentence from the preflight, before anything is fetched."""
+    _path_lacking(env, tmp_path, "pip3")
+    r = _run_router(env)
+    assert r.returncode != 0 and "I need hf (or huggingface-cli, or pip3 to install it)" in _one_sentence(r)
+    assert "command not found" not in r.stderr and fetches(env) == []
+
+
+@pytest.mark.parametrize("kind", ["brain", "drafter"])
+@pytest.mark.parametrize("ok", [True, False])
+def test_an_existing_empty_model_file_is_a_bad_file_named_on_success_or_failure(env, kind, ok):
+    """An EMPTY brain or drafter in place is treated exactly like a mismatched one: replaced only by a verified download, the
+    success line says it replaced an empty copy, and a failed download says the empty file was left untouched.
+    Control: the `-s` test skipped the empty file, so neither line mentioned it."""
+    name = BRAIN if kind == "brain" else MTP
+    env.models.mkdir()
+    if kind == "drafter":
+        (env.models / BRAIN).write_bytes(BRAIN_BYTES)        # the brain is fine, so the run reaches the drafter
+    (env.models / name).write_bytes(b"")
+    if not ok:
+        _failing_curl(env, b"x" * 40)
+    r = env.run()
+    if ok:
+        assert r.returncode == 0, r.stderr
+        assert f"{name} downloaded and verified (replaced an empty copy that did not match its checksum)" in r.stdout
+        assert (env.models / name).stat().st_size > 0
+    else:
+        assert r.returncode != 0
+        assert "the empty file already there did not match its checksum so I left it untouched" in r.stderr
+        _one_sentence(r)
+        assert (env.models / name).read_bytes() == b""
+
+
 def test_models_dir_without_a_value_is_a_plain_failure(env):
     """--models-dir as the last argument must hit the script's own sentence, not bash's unbound-variable error."""
     r = subprocess.run(["bash", str(SCRIPT), "--models-dir"], env=env.env, capture_output=True, text=True, timeout=60)

@@ -41,6 +41,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Preflight, once, before anything is touched: every external tool both scripts call must exist. A missing one is ONE plain
+# sentence naming it, never bash's own "command not found" printed mid-run. (The router download needs the hf CLI, or pip3 to get it.)
+_missing_tools=()
+for _t in curl sha256sum stat df python3 mv rm mkdir mktemp; do have_cmd "$_t" || _missing_tools+=("$_t"); done
+if [[ "$WITH_ROUTER" == "1" ]] && ! have_cmd hf && ! have_cmd huggingface-cli && ! have_cmd pip3; then
+  _missing_tools+=("hf (or huggingface-cli, or pip3 to install it)")
+fi
+if (( ${#_missing_tools[@]} )); then
+  die "I need ${_missing_tools[*]} to download and check the models and it is not installed, so install it and run this again."
+fi
+
 # Brain + drafter: verified download (pinned sha256 + size from models.lock, resume, free-space check, .ready marker).
 # shellcheck source=scripts/setup/lib/verified_download.sh
 source "${ROOT_DIR}/scripts/setup/lib/verified_download.sh"

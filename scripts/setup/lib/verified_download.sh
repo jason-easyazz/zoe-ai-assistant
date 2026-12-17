@@ -70,7 +70,7 @@ verified_download() {
   local dir="$1" name="$2" url="$3" lock="$4"
   local final="$dir/$name" part="$dir/$name.part" ready="$dir/$name.ready"
   local sha bytes got need have
-  local pin rc=0 replaced=0
+  local pin rc=0 replaced=0 bad_file=file bad_copy=copy bad_art=a
   pin="$(lock_pin "$lock" "$name")" || rc=$?
   case "$rc" in
     0) ;;
@@ -105,15 +105,19 @@ verified_download() {
     fi
     # Never a separate early line: the fact rides on the success line or on the one failure sentence.
     replaced=1
+  elif [[ -e "$final" || -L "$final" ]]; then
+    # An EMPTY file in place is a bad file exactly like a mismatched one: it is replaced only by a verified download, and the
+    # fact rides on the success line or the failure sentence the same way. (Nothing to hash, so nothing can match.)
+    replaced=1; bad_file="empty file"; bad_copy="empty copy"; bad_art=an
   fi
   local rn=""
-  (( replaced )) && rn=", and the file already there did not match its checksum so I left it untouched"
+  (( replaced )) && rn=", and the $bad_file already there did not match its checksum so I left it untouched"
 
   # A stale marker must never outlive a replacement: if it cannot be removed, the download fails before anything is fetched.
   local rmrc=0
   if [[ -e "$ready" || -L "$ready" ]] && { rm -f -- "$ready" 2>/dev/null || rmrc=$?; (( rmrc != 0 )) || [[ -e "$ready" || -L "$ready" ]]; }; then
     if (( replaced )); then
-      err "The file already there for $name did not match its checksum so I left it untouched, and I could not remove the old marker file ($ready), so remove it yourself and run this again."
+      err "The $bad_file already there for $name did not match its checksum so I left it untouched, and I could not remove the old marker file ($ready), so remove it yourself and run this again."
     else
       err "I could not remove the old marker file ($ready) for $name, so remove it yourself and run this again."
     fi
@@ -171,8 +175,8 @@ verified_download() {
   fi
   mv -f "$part" "$final" 2>/dev/null || { err "I could not move the finished $name into place in $dir$rn."; return 1; }
   # the file already there was replaced by now (mv succeeded): the marker sentence says that instead of "untouched"
-  local rp=""; (( replaced )) && rp=", and it replaced the copy that did not match its checksum"
+  local rp=""; (( replaced )) && rp=", and it replaced the $bad_copy that did not match its checksum"
   if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" "$rp" || return 1; fi
-  ok "$name downloaded and verified$( (( replaced )) && printf " (replaced a copy that did not match its checksum)")"
+  ok "$name downloaded and verified$( (( replaced )) && printf " (replaced %s %s that did not match its checksum)" "$bad_art" "$bad_copy")"
   return 0
 }
