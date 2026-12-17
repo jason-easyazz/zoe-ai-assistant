@@ -597,6 +597,47 @@ def test_a_member_not_erased_still_gets_the_heard_save(monkeypatch):
     assert ("save", "Kept.") in seen and ("passes", "Kept.") in seen, seen
 
 
+def test_a_long_queued_reply_waits_for_its_whole_playback(monkeypatch):
+    import routers.voice_tts as vt
+    monkeypatch.setenv("ZOE_VOICE_SAVE_HEARD", "1")
+    wait = vt._heard_save_wait_s({"utt_id": UTT}, time.monotonic() + 45.0, abnormal=False)
+    assert 45.0 < wait <= 45.3, f"a fixed cap would save the whole reply while 15 s of it is still queued: {wait}"
+
+
+def _heard_save_past_the_cap(monkeypatch, *, barge_at):
+    """A reply whose queued audio outlasts one mailbox wait (the slice) and the mailbox slot's TTL: what is stored, and when."""
+    vt, seen = _heard_save_harness(monkeypatch)
+    monkeypatch.setattr(vt, "_HEARD_WAIT_SLICE_S", 0.1, raising=False)
+    monkeypatch.setattr(mailbox, "_TTL_S", 0.2)
+    snapshots: dict = {}
+
+    async def go():
+        task = asyncio.ensure_future(vt._save_heard_reply(
+            panel_id="hall-panel", utt_id=UTT, wait_s=0.6, parts=["Short.", "Rest."], chunk_part={0: 0, 1: 1}, text="hi",
+            session_id="s1", user_id="cap-test-member", speaker_verified=True, interrupted=False))
+        await asyncio.sleep(0.3)                          # past the slice and the slot TTL, audio still queued
+        snapshots["after_cap"] = list(seen)
+        if barge_at is not None:
+            mailbox.played_reports.deliver("hall-panel", UTT, frozenset(barge_at))
+        await task
+        await asyncio.sleep(0.05)
+    asyncio.run(go())
+    return seen, snapshots["after_cap"]
+
+
+def test_past_the_cap_with_audio_queued_nothing_unheard_is_stored_and_the_full_reply_lands_at_the_end(monkeypatch):
+    seen, after_cap = _heard_save_past_the_cap(monkeypatch, barge_at=None)
+    assert after_cap == [], f"nothing unheard may be stored while audio is still queued: {after_cap}"
+    assert ("save", "Short. Rest.") in seen and ("passes", "Short. Rest.") in seen, seen
+
+
+def test_a_barge_after_the_cap_still_keeps_only_the_played_part(monkeypatch):
+    seen, after_cap = _heard_save_past_the_cap(monkeypatch, barge_at={0})
+    assert after_cap == [], after_cap
+    saves = [x[1] for x in seen if x[0] == "save"]
+    assert saves == ["Short."], f"a late barge must still shorten what is stored: {seen}"
+
+
 def test_ack_bank_turn_path_does_no_blocking_disk_io(monkeypatch):
     """get() (a disk hit), render() (write) and warm() (read + prune) touch the filesystem only off the event-loop thread."""
     import voice_settings

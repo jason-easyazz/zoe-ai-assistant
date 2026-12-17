@@ -3882,8 +3882,10 @@ def _heard_save_wait_s(payload: Optional[dict], play_end: Optional[float], *, ab
     """ZOE_VOICE_SAVE_HEARD: how long the reply's save should wait for the panel's played report, or None to save at once as
     before (flag off, no utt_id from the panel, nothing was sent). The wait is the audio the panel has not played yet (the
     estimated playback end, gaps included - ``_advance_play_end`` - minus now, +0.3 s) - a reply that plays to its end with no barge sends no report,
-    and its row lands as the playback ends, before the person can have spoken again; a barged turn waits at most
-    ZOE_VOICE_SAVE_HEARD_WAIT_S (the panel posts its report the moment it stops). Never raises."""
+    and its row lands as the playback ends, before the person can have spoken again. That wait has NO fixed cap: saving at a cap
+    while audio is still queued would store words not yet heard, and a later barge could no longer shorten them (the waiter
+    re-arms in slices, ``_HEARD_WAIT_SLICE_S``). A barged turn waits at most ZOE_VOICE_SAVE_HEARD_WAIT_S (the panel posts its
+    report the moment it stops). Never raises."""
     try:
         from typed_env import flag as _flag_sh
 
@@ -3895,7 +3897,7 @@ def _heard_save_wait_s(payload: Optional[dict], play_end: Optional[float], *, ab
             return None
         remaining = max(0.0, play_end - time.monotonic())
         cap = float(_flag_sh("ZOE_VOICE_SAVE_HEARD_WAIT_S"))
-        return min(remaining + 0.3, 30.0) if not abnormal else min(max(remaining + 0.3, 0.5), cap)
+        return remaining + 0.3 if not abnormal else min(max(remaining + 0.3, 0.5), cap)
     except Exception:  # noqa: BLE001
         return None
 
@@ -3907,6 +3909,11 @@ def heard_parts(parts: list[str], chunk_part: dict[int, int], played: Optional[f
         return [p for p in parts if p and p.strip()]
     keep = sorted({chunk_part[c] for c in played if c in chunk_part})
     return [parts[i] for i in keep if 0 <= i < len(parts) and parts[i].strip()]
+
+
+#: ZOE_VOICE_SAVE_HEARD: one wait on the played-report mailbox is at most this long (well inside its slot TTL); a longer playback
+#: re-arms the wait until the estimated playback end.
+_HEARD_WAIT_SLICE_S = 30.0
 
 
 async def _save_heard_reply(*, panel_id: str, utt_id: str, wait_s: float, parts: list[str], chunk_part: dict[int, int],
@@ -3921,7 +3928,17 @@ async def _save_heard_reply(*, panel_id: str, utt_id: str, wait_s: float, parts:
 
     if erase_gen is None:
         erase_gen = _erase_gate.generation(user_id)
-    played = await _mailbox.played_reports.wait_for(panel_id, utt_id, wait_s)
+    # Wait in slices so the mailbox slot is re-armed well inside its TTL (a slot older than that is aged out, and a report
+    # posted after it would land in a fresh slot nobody waits on): a long queued reply keeps waiting for the WHOLE playback,
+    # and a barge at any point - however late - still shortens what is saved. Nothing is saved until playback has ended or
+    # the panel reported, so no unheard word is ever stored as heard.
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    played = None
+    while True:
+        left = deadline - time.monotonic()
+        played = await _mailbox.played_reports.wait_for(panel_id, utt_id, max(0.0, min(left, _HEARD_WAIT_SLICE_S)))
+        if played is not None or left <= _HEARD_WAIT_SLICE_S or not _mailbox.valid_utt(utt_id):
+            break
     if _erase_gate.in_progress(user_id) or _erase_gate.generation(user_id) != erase_gen:
         logger.info("VOICE_HEARD panel=%s dropped=member_erased_during_wait", panel_id[:40])
         return
