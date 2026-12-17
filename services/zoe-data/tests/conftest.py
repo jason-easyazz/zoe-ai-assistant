@@ -168,7 +168,7 @@ def _no_writes_under_the_real_home_or_the_checkout(request):
     if _home_write_guard is None:
         yield
         return
-    yield from _home_write_guard.fixture_body(enforce=request.node.get_closest_marker("ci_safe") is not None)
+    yield from _home_write_guard.fixture_body(enforce=request.node.get_closest_marker("ci_safe") is not None, request=request)
 
 
 @pytest.fixture(autouse=True)

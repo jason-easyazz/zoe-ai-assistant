@@ -27,4 +27,4 @@ _home_write_guard.install(checkout=_REPO_ROOT)
 @pytest.fixture(autouse=True)
 def _no_writes_under_the_real_home_or_the_checkout(request):
     """A test that writes under the real home directory or into the checkout fails, naming the path (tools/ci/home_write_guard.py)."""
-    yield from _home_write_guard.fixture_body(enforce=True)
+    yield from _home_write_guard.fixture_body(enforce=True, request=request)

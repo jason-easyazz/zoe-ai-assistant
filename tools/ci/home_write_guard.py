@@ -135,6 +135,8 @@ class _State:
         self.pending: dict[str, tuple[str, tuple[int, int] | None]] = {}
         self.checked = 0
         self.lock = threading.Lock()
+        self.enforcing = False                          # the test now running is enforced (set by ``fixture_body``)
+        self.ever_enforced = False                      # at least one enforced test ran: the session-end drain applies
         self.enabled = True                             # the mechanism tests switch recording off for a negative control
 
 
@@ -352,12 +354,19 @@ def describe(violations, when: str) -> str:
     )
 
 
-def fixture_body(enforce: bool = True):
+def fixture_body(enforce: bool = True, request=None):
     """The body of each lane's autouse fixture (``yield from`` it). A write made before the test started (at import or
-    collection, or by a thread an earlier test left running) fails the first enforced test after it, and says so."""
+    collection, or by a thread an earlier test left running) fails the first enforced test after it, and says so. Pass
+    ``request`` so the guard also checks after the WHOLE teardown (see ``_Drain``): a finalizer that runs after this fixture
+    (an earlier-initialised autouse fixture, or one with module/session scope) is caught too."""
     import pytest
 
     state = _state()
+    if state is not None:
+        state.enforcing = bool(enforce)
+        state.ever_enforced = state.ever_enforced or bool(enforce)
+    if request is not None:
+        _register_drain(request.config)
     before = take()
     if state is not None and not enforce:
         with state.lock:
@@ -373,3 +382,40 @@ def fixture_body(enforce: bool = True):
     during = take()                                  # an unenforced test's own writes are recorded, then dropped by design
     if during and enforce:
         pytest.fail(describe(during, "during this test"), pytrace=False)
+
+
+def _drain_plugin():
+    """The pytest plugin object (built lazily: this module imports pytest only inside a running pytest).
+
+    Writes made after ``fixture_body``'s own final ``take()``: finalizers of fixtures set up before it (an autouse fixture
+    initialised earlier) and of module/session-scoped fixtures run AFTER it. The teardown wrapper checks again once the whole
+    teardown has run and fails THAT test (an ERROR at teardown of the test whose teardown ran them); the session-end drain
+    catches anything written after the last test's teardown and turns a passing run red."""
+    import pytest
+
+    class _Drain:
+        @pytest.hookimpl(wrapper=True, tryfirst=True)
+        def pytest_runtest_teardown(self, item, nextitem):
+            try:
+                return (yield)
+            finally:
+                state = _state()
+                late = take() if state is not None else []
+                if late and state.enforcing:
+                    pytest.fail(describe(late, "AFTER the guard's own check, in a fixture finalizer that ran later"),
+                                pytrace=False)
+
+        def pytest_sessionfinish(self, session, exitstatus):
+            state = _state()
+            late = take() if state is not None else []
+            if late and state.ever_enforced:
+                sys.stderr.write("\n" + describe(late, "AFTER the last test (session-level finalizers)") + "\n")
+                if not session.exitstatus:
+                    session.exitstatus = 1
+
+    return _Drain()
+
+
+def _register_drain(config) -> None:
+    if not config.pluginmanager.has_plugin("zoe-home-write-guard-drain"):
+        config.pluginmanager.register(_drain_plugin(), "zoe-home-write-guard-drain")

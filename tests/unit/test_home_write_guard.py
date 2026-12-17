@@ -140,7 +140,7 @@ def pytester_like(tmp_path):
             f"spec = importlib.util.spec_from_file_location('g', {str(REPO / 'tools' / 'ci' / 'home_write_guard.py')!r})\n"
             "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g); g.install()\n"
             "@pytest.fixture(autouse=True)\n"
-            "def _guard():\n    yield from g.fixture_body()\n")
+            "def _guard(request):\n    yield from g.fixture_body(request=request)\n")
         (suite / "test_x.py").write_text(
             "import os, pathlib\n"
             "def test_clean(tmp_path):\n    (tmp_path / 'ok.txt').write_text('x')\n"
@@ -447,3 +447,55 @@ def test_control_an_unenforced_tests_own_write_is_still_not_enforced(fake_home):
     (fake_home / "device_only.json").write_text("{}")               # the unmarked test's own write
     next(gen, None)
     assert _run_fixture(enforce=True) is None
+
+
+def _child_suite(tmp_path, home, test_src, conftest_extra=""):
+    """Run a child pytest whose conftest installs the guard (with the drain registered through ``request``)."""
+    import subprocess
+    suite = tmp_path / "suite2"
+    suite.mkdir()
+    (suite / "conftest.py").write_text(
+        "import importlib.util, os, sys, pytest\n"
+        f"spec = importlib.util.spec_from_file_location('g', {str(REPO / 'tools' / 'ci' / 'home_write_guard.py')!r})\n"
+        "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g); g.install()\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def _guard(request):\n    yield from g.fixture_body(request=request)\n" + conftest_extra)
+    (suite / "test_x.py").write_text(test_src)
+    (tmp_path / "t2").mkdir()
+    env = {**os.environ, "HOME": str(home), "TMPDIR": str(tmp_path / "t2"), "PYTHONDONTWRITEBYTECODE": "1",
+           "PYTHONUSERBASE": __import__("site").getuserbase()}   # HOME is the fake home: keep the real user site (pytest may live there)
+    proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(suite), str(suite)],
+                          capture_output=True, text=True, env=env, cwd=suite, timeout=120)
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+_LATE_FIXTURE = (
+    "import os, pathlib, pytest\n"
+    "@pytest.fixture(scope='session', autouse=True)\n"
+    "def _earlier():\n"
+    "    yield\n"
+    "    pathlib.Path(os.path.expanduser('~'), 'late_teardown.json').write_text('{}')\n"
+    "def test_one():\n    pass\n"
+    "def test_two():\n    pass\n")
+
+
+def test_a_finalizer_that_runs_after_the_guard_is_caught_and_charged_to_the_last_test(fake_home, tmp_path):
+    rc, out = _child_suite(tmp_path, fake_home, _LATE_FIXTURE)
+    assert rc != 0, out
+    assert "late_teardown.json" in out and "ERROR at teardown of test_two" in out, out
+    assert "ERROR at teardown of test_one" not in out, out
+
+
+def test_control_a_finalizer_that_writes_only_under_tmp_path_passes(fake_home, tmp_path):
+    src = _LATE_FIXTURE.replace("pathlib.Path(os.path.expanduser('~'), 'late_teardown.json')",
+                                "pathlib.Path(os.environ['TMPDIR'], 'fine.json')")
+    rc, out = _child_suite(tmp_path, fake_home, src)
+    assert rc == 0, out
+
+
+def test_a_write_after_the_last_teardown_turns_a_passing_session_red(fake_home, tmp_path):
+    extra = ("\n@pytest.hookimpl(tryfirst=True)\n"
+             "def pytest_sessionfinish(session, exitstatus):\n"
+             "    open(os.path.join(os.path.expanduser('~'), 'at_finish.json'), 'w').write('{}')\n")
+    rc, out = _child_suite(tmp_path, fake_home, "def test_one():\n    pass\n", extra)
+    assert rc != 0 and "at_finish.json" in out, (rc, out)
