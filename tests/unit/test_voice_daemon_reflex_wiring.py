@@ -800,11 +800,28 @@ def test_the_bank_loader_fails_silent(daemon, monkeypatch, tmp_path, caplog):
     assert daemon._REFLEX_BANK is None
 
 
-def test_no_voice_means_no_bank_not_a_guess(daemon, monkeypatch):
+def test_no_voice_means_no_bank_not_a_guess(daemon, monkeypatch, tmp_path):
+    """A valid bank for a voice sits on disk, so a guessed voice WOULD load it; with no declared voice the loader must be
+    handed an empty voice and the bank stay None. A spy records what the loader was asked for."""
+    make_bank(tmp_path / "bank", voice="af_sky")
+    monkeypatch.setenv("REFLEX_DIR", str(tmp_path / "bank"))
     monkeypatch.setattr(daemon, "REFLEX_MODE", "on")
+    monkeypatch.setattr(daemon, "_REFLEX_DONE_VOICE", None)
+    monkeypatch.setattr(daemon, "_REFLEX_BANK", None)
+    asked: list = []
+    real = REFLEX.load_bank
+
+    def spy(voice, *a, **k):
+        asked.append(voice)
+        return real(voice, *a, **k)
+
+    monkeypatch.setattr(REFLEX, "load_bank", spy)
     monkeypatch.delenv("REFLEX_VOICE", raising=False)
     daemon._reflex_init()
-    assert daemon._REFLEX_BANK is None
+    assert asked == [""] and daemon._REFLEX_BANK is None
+    monkeypatch.setenv("REFLEX_VOICE", "af_sky")                        # POSITIVE CONTROL: declared voice loads the same bank
+    daemon._reflex_init()
+    assert asked == ["", "af_sky"] and daemon._REFLEX_BANK is not None
 
 
 # ── the noise input ─────────────────────────────────────────────────────────────────────────────────────────────────────────
