@@ -276,6 +276,7 @@ NOT_HOUSEHOLD: dict[str, str] = {
     "scripts/maintenance/mtp_draft_vocab_trim.py::*": "token ids",
     "scripts/maintenance/zoe_cheap_pr_agent.py::*": "edits a repo file",
     "services/zoe-data/self_model.py::<module>": "the self-model snapshot (capability facts from code; --snapshot only)",
+    "scripts/setup/render_reflex_bank.py::render": "WAVs of Zoe's own fixed reflex sounds (neutral hums from a built-in list); no household words",
     "scripts/setup/zoe_voice_daemon.py::*": "in-memory or temporary WAVs (chimes, warm-up; deleted); recorded speech goes to the server",
     "scripts/utilities/*::*": "legacy 2025 one-off utilities: their own logs and benchmark results",
 }
