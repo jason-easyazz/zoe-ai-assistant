@@ -1607,7 +1607,8 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             excerpt, turn_id = locate_turn(item, fact, chat_text)
             # ...and when that turn was SAID: tonight's read of a morning turn must not retire what the member said this
             # afternoon (``said_after_turn``), and the row it writes carries the turn's time (``said_at``)
-            turn_said = turn_said_at(chat_text, turn_id)
+            # a statement repeated after a correction is dated by its LATEST turn (flag on only; flag off is the first turn as before)
+            turn_said = turn_said_at(chat_text, locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else turn_id)
             said_meta = {"said_at": turn_said} if turn_said is not None else None
 
             # ── Contradiction check ──────────────────────────────────────
@@ -2220,14 +2221,17 @@ def fact_anchor(item: dict, user_text: str) -> str | None:
     return None
 
 
-def locate_turn(item: dict, fact: str, user_text: str) -> tuple[str | None, str | None]:
+def locate_turn(item: dict, fact: str, user_text: str, *, latest: bool = False) -> tuple[str | None, str | None]:
     """``(source_excerpt, user_turn_id)`` of the user turn a transcript-mined fact came from (ZMB A3).
 
     The excerpt is the user's own verbatim words: the model's ``quote`` when it is a verbatim span of one turn
     (``fact_anchor``), else the sentence that entails the fact (``memory_authority.supporting_span``). The id is
     the ``chat_messages`` id of the turn that holds it when the loader recorded it (``Transcript.turns``), else
     ``None`` and ``MemoryService.ingest`` stamps a content-addressed id of the excerpt. ``(None, None)`` when no
-    user turn holds the words: a fact no user sentence backs has no turn to point at."""
+    user turn holds the words: a fact no user sentence backs has no turn to point at.
+
+    When several turns hold the words the FIRST is the source turn; ``latest=True`` picks the LAST instead, which is the turn
+    to DATE the fact by (a statement repeated after a correction was said again, at the later time)."""
     anchor = fact_anchor(item, user_text)
     if anchor is None:
         return None, None
@@ -2237,7 +2241,8 @@ def locate_turn(item: dict, fact: str, user_text: str) -> tuple[str | None, str 
         return None, None
     squash = lambda t: re.sub(r"\s+", " ", str(t or "")).strip().lower()  # noqa: E731
     want = squash(span)
-    for message_id, content in getattr(user_text, "turns", ()) or ():
+    turns = getattr(user_text, "turns", ()) or ()
+    for message_id, content in (reversed(turns) if latest else turns):
         if want in squash(content):
             return span, (message_id or None)
     return span, None

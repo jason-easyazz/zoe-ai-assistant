@@ -369,7 +369,7 @@ def _later(cls, *, said=True, after_s=2 * 3600):
     return _DRow(LATER_ID, "User lives in Hobart.", meta)
 
 
-def _night(monkeypatch, tmp_path, svc, item, *, contradiction, reconcile=("add", None), flag=True):
+def _night(monkeypatch, tmp_path, svc, item, *, contradiction, reconcile=("add", None), flag=True, tx=None):
     import memory_quality
     import memory_reject_ledger as led
 
@@ -380,8 +380,8 @@ def _night(monkeypatch, tmp_path, svc, item, *, contradiction, reconcile=("add",
     if flag:
         monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
     _stub_world(monkeypatch, svc, [], "- User likes quiet mornings.")
-    tx = memory_digest.Transcript(f"{NIGHT_TURN}\n{FILLER}", turns=(("m-1", NIGHT_TURN), ("m-2", FILLER)),
-                                  times=(BASE.isoformat(), (BASE + dt.timedelta(minutes=1)).isoformat()))
+    tx = tx or memory_digest.Transcript(f"{NIGHT_TURN}\n{FILLER}", turns=(("m-1", NIGHT_TURN), ("m-2", FILLER)),
+                                        times=(BASE.isoformat(), (BASE + dt.timedelta(minutes=1)).isoformat()))
 
     async def extracted(_chat):
         return [dict(item)]
@@ -469,3 +469,15 @@ def test_nightly_flag_off_enriches_a_same_turn_live_row_as_main_did(monkeypatch,
     on = _NightSvc([_later(ma.USER_STATED_DERIVED, said=False, after_s=40)])
     assert _night(monkeypatch, tmp_path, on, USER_ITEM, contradiction=branch == "contradiction",
                   reconcile=("update", LATER_ID))["stale_said_earlier"] == 1
+
+
+def test_nightly_repeated_statement_is_dated_by_its_latest_turn(monkeypatch, tmp_path):
+    """Dunedin at 12:00, a stored Hobart row said at 14:00, then Dunedin said AGAIN at 16:00: the fact is dated by the 16:00 turn,
+    so the 14:00 row does not drop it and it reaches review. Control: dating by the first matching turn (12:00) dropped it as
+    stale, retaining the wrong current home."""
+    repeated = memory_digest.Transcript(
+        f"{NIGHT_TURN}\n{FILLER}\n{NIGHT_TURN}", turns=(("m-1", NIGHT_TURN), ("m-2", FILLER), ("m-3", NIGHT_TURN)),
+        times=(BASE.isoformat(), (BASE + dt.timedelta(hours=1)).isoformat(), (BASE + dt.timedelta(hours=4)).isoformat()))
+    svc = _NightSvc([_later(ma.USER_STATED_DERIVED, after_s=2 * 3600)])
+    _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=True, reconcile=("update", LATER_ID), tx=repeated)
+    assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [(LATER_ID, NIGHT_FACT)]
