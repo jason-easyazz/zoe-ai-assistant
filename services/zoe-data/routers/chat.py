@@ -266,21 +266,23 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
     For all other intents, the classic panel_navigate + panel_open_form flow runs.
     A show_card is always emitted so the dashboard overlay shows intent-specific info.
 
-    panel_id is embedded in action payloads so the executor can filter events
-    belonging to a different panel (multi-panel homes, web chat alongside touch).
+    Every frame goes to the turn's OWN panel channel (``push.panel_channel``); a turn with no usable
+    panel id reaches nobody. ``panel_id`` stays in the payloads for the executor's own check.
     """
     nav = _INTENT_PANEL_NAV.get(intent.name)
     if not nav:
         return
     page, form = nav
     try:
-        from push import broadcaster
+        from push import broadcaster, panel_channel
+
+        _channel = panel_channel(panel_id)
 
         # ── Action-form intents: show a full-screen interactive overlay ─────
         if intent.name in _ACTION_FORM_INTENTS:
             form_payload = _intent_action_form_payload(intent, panel_id=panel_id)
             if form_payload:
-                await broadcaster.broadcast("all", "ui_action", {
+                await broadcaster.broadcast(_channel, "ui_action", {
                     "action": {
                         "id": f"intent_action_form_{intent.name}",
                         "action_type": "panel_show_action_form",
@@ -294,7 +296,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
                     card_payload["card"] = card["card"]
                 if panel_id:
                     card_payload["panel_id"] = panel_id
-                await broadcaster.broadcast("all", "ui_action", {
+                await broadcaster.broadcast(_channel, "ui_action", {
                     "action": {
                         "id": f"intent_card_{intent.name}",
                         "action_type": "show_card",
@@ -308,7 +310,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
             nav_payload: dict = {"url": page, "label": f"Opening {page.split('/')[-1]}"}
             if panel_id:
                 nav_payload["panel_id"] = panel_id
-            await broadcaster.broadcast("all", "ui_action", {
+            await broadcaster.broadcast(_channel, "ui_action", {
                 "action": {
                     "id": f"intent_nav_{intent.name}",
                     "action_type": "panel_navigate",
@@ -320,7 +322,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
             form_payload_nav: dict = {"form": form, "prefill": intent.slots}
             if panel_id:
                 form_payload_nav["panel_id"] = panel_id
-            await broadcaster.broadcast("all", "ui_action", {
+            await broadcaster.broadcast(_channel, "ui_action", {
                 "action": {
                     "id": f"intent_form_{intent.name}",
                     "action_type": "panel_open_form",
@@ -333,7 +335,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
             card_payload_nav["card"] = card["card"]
         if panel_id:
             card_payload_nav["panel_id"] = panel_id
-        await broadcaster.broadcast("all", "ui_action", {
+        await broadcaster.broadcast(_channel, "ui_action", {
             "action": {
                 "id": f"intent_card_{intent.name}",
                 "action_type": "show_card",
@@ -775,9 +777,6 @@ async def _run_chat_pi_hybrid_lane(
     user_id: str,
     session_id: str,
     context: object | None = None,
-    request_text: str | None = None,
-    run_id: str | None = None,
-    record_run_state: bool = False,
     panel_id: str | None = None,
 ) -> dict:
     """Run the production Pi hybrid lane once and persist accepted chat output."""
@@ -831,28 +830,6 @@ async def _run_chat_pi_hybrid_lane(
             asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, response_text))
         if response_text:
             await _save_chat_message(session_id, "assistant", response_text, user_id=user_id)
-        if record_run_state:
-            active_run_id = run_id or new_run_ids()[0]
-            await _record_run_state(
-                active_run_id,
-                session_id,
-                user_id,
-                mode="chat",
-                status="completed",
-                request_text=request_text or message_for_processing,
-                response_text=response_text,
-                metadata={
-                    "pi_hybrid": {
-                        "accepted": True,
-                        "reason": decision.get("reason"),
-                        "intent": decision.get("intent"),
-                        "intent_group": decision.get("intent_group"),
-                        "agreement_kind": decision.get("agreement_kind"),
-                        "execution_scope": decision.get("execution_scope"),
-                        "action_form": bool(action_form),
-                    }
-                },
-            )
         return payload
     except Exception as exc:
         logger.debug("Pi hybrid production path failed open to Zoe route: %s", exc)
@@ -1620,34 +1597,6 @@ async def _resolve_approval(user_id: str, approval_id: str) -> dict | None:
     return None
 
 
-async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: str, status: str, request_text: str, response_text: str | None = None, metadata: dict | None = None):
-    # get_db_ctx, not `async for db in get_db()`: exiting the generator
-    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
-    async with get_db_ctx() as db:
-        await db.execute(
-            """INSERT INTO openclaw_run_state
-               (id, session_id, user_id, mode, status, request_text, response_text, metadata, finished_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? IN ('completed','error','cancelled') THEN NOW()::text ELSE NULL END)
-               ON CONFLICT(id) DO UPDATE SET
-                 status=excluded.status,
-                 response_text=COALESCE(excluded.response_text, openclaw_run_state.response_text),
-                 metadata=COALESCE(excluded.metadata, openclaw_run_state.metadata),
-                 finished_at=CASE WHEN excluded.status IN ('completed','error','cancelled') THEN NOW()::text ELSE openclaw_run_state.finished_at END""",
-            (
-                run_id,
-                session_id,
-                user_id,
-                mode,
-                status,
-                request_text,
-                response_text,
-                json.dumps(metadata) if metadata else None,
-                status,
-            ),
-        )
-        await db.commit()
-
-
 def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
     """Name this chat turn for a retry-stable reminder request id (reminder_turn_id); no client_msg_id = no id (main's create)."""
     try:
@@ -1713,7 +1662,6 @@ async def chat_stream_generator(
                 value={"sessionId": session_id, "messageId": assistant_message_id},
             )
         )
-        await _record_run_state(run_id, session_id, user_id, mode=run_mode, status="running", request_text=message)
 
         approval_token, message_for_processing = _extract_approval_token(message)
         if approval_token:
@@ -1726,7 +1674,6 @@ async def chat_stream_generator(
                         code="approval_invalid",
                     )
                 )
-                await _record_run_state(run_id, session_id, user_id, mode=run_mode, status="error", request_text=message)
                 return
             message_for_processing = approved.get("request_text") or message_for_processing
             yield emit(
@@ -1761,16 +1708,6 @@ async def chat_stream_generator(
                 yield emit(
                     RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id)
                 )
-                await _record_run_state(
-                    run_id,
-                    session_id,
-                    user_id,
-                    mode="chat",
-                    status="completed",
-                    request_text=message,
-                    response_text=followup,
-                    metadata={"task_class": task_class, "missing_constraints": missing},
-                )
                 await _save_chat_message(session_id, "assistant", followup, user_id=user_id, message_id=_claim_mid())
                 return
         if "what can you do right now" in lc or lc in {"/capabilities", "capabilities", "tools"}:
@@ -1790,7 +1727,6 @@ async def chat_stream_generator(
                 yield line
             yield emit(TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, message_id=assistant_message_id))
             yield emit(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id))
-            await _record_run_state(run_id, session_id, user_id, mode="chat", status="completed", request_text=message, response_text=capabilities_text)
             await _save_chat_message(session_id, "assistant", capabilities_text, user_id=user_id, message_id=_claim_mid())
             return
 
@@ -1865,18 +1801,12 @@ async def chat_stream_generator(
                                                                  calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask"))
                 asyncio.ensure_future(_save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id, message_id=_claim_mid()))
                 yield emit(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id))
-                # Close out the run row (opened status="running" at the top); every
-                # other early exit here records completed/error before returning.
-                await _record_run_state(run_id, session_id, user_id, mode=run_mode, status="completed", request_text=message, response_text=_fp_reply)
                 return
             _pi_hybrid = await _run_chat_pi_hybrid_lane(
                 message_for_processing,
                 user_id=user_id,
                 session_id=session_id,
                 context=_chat_ctx,
-                request_text=message,
-                run_id=run_id,
-                record_run_state=True,
                 panel_id=req_panel_id,
             )
             if _pi_hybrid.get("attempted"):
@@ -2455,15 +2385,6 @@ async def chat_stream_generator(
         yield emit(
             RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id)
         )
-        await _record_run_state(
-            run_id,
-            session_id,
-            user_id,
-            mode=run_mode,
-            status="completed",
-            request_text=message,
-            response_text=response_text,
-        )
     except Exception as e:
         logger.exception("Error in chat stream: %s", e)
         # P3-A: if the brain streamed tokens before failing, the user already saw
@@ -2485,7 +2406,6 @@ async def chat_stream_generator(
                 code="internal_error",
             )
         )
-        await _record_run_state(run_id, session_id, user_id, mode=run_mode, status="error", request_text=message, response_text=str(e))
     finally:
         await _persist_ag_ui_run(session_id, run_id, recorder.events)
 
@@ -2743,8 +2663,6 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                     user_id=user_id,
                     session_id=session_id,
                     context=_CHAT_CONTEXTS.get(session_id),
-                    request_text=message,
-                    record_run_state=True,
                     panel_id=req_panel_id,
                 )
                 if _pi_hybrid.get("accepted"):
@@ -3022,64 +2940,6 @@ async def pending_approvals(limit: int = 20, user: dict = Depends(get_current_us
             (user_id, limit),
         )
         return {"items": [dict(r) for r in rows], "count": len(rows)}
-
-
-@router.get("/runs/{session_id}/latest")
-async def latest_run(session_id: str, user: dict = Depends(get_current_user)):
-    user_id = user["user_id"]
-    # get_db_ctx, not `async for db in get_db()`: exiting the generator
-    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
-    async with get_db_ctx() as db:
-        rows = await db.execute_fetchall(
-            """SELECT id, status, request_text, response_text, metadata, started_at, finished_at
-               FROM openclaw_run_state
-               WHERE session_id = ? AND user_id = ?
-               ORDER BY started_at DESC LIMIT 1""",
-            (session_id, user_id),
-        )
-        if not rows:
-            return {"run": None}
-        row = dict(rows[0])
-        row["metadata"] = json.loads(row["metadata"] or "{}")
-        return {"run": row}
-
-
-@router.post("/runs/{session_id}/resume")
-async def resume_run(session_id: str, user: dict = Depends(get_current_user)):
-    user_id = user["user_id"]
-    # get_db_ctx, not `async for db in get_db()`: exiting the generator
-    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
-    async with get_db_ctx() as db:
-        rows = await db.execute_fetchall(
-            """SELECT request_text FROM openclaw_run_state
-               WHERE session_id = ? AND user_id = ?
-               ORDER BY started_at DESC LIMIT 1""",
-            (session_id, user_id),
-        )
-        if not rows:
-            return {"status": "error", "message": "No run to resume"}
-        req = dict(rows[0]).get("request_text")
-        return {"status": "ok", "resume_prompt": req}
-
-
-@router.post("/runs/{session_id}/cancel")
-async def cancel_latest_run(session_id: str, user: dict = Depends(get_current_user)):
-    user_id = user["user_id"]
-    # get_db_ctx, not `async for db in get_db()`: exiting the generator
-    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
-    async with get_db_ctx() as db:
-        await db.execute(
-            """UPDATE openclaw_run_state
-               SET status='cancelled', finished_at=NOW()::text
-               WHERE id = (
-                 SELECT id FROM openclaw_run_state
-                 WHERE session_id = ? AND user_id = ?
-                 ORDER BY started_at DESC LIMIT 1
-               )""",
-            (session_id, user_id),
-        )
-        await db.commit()
-        return {"status": "ok"}
 
 
 @router.post("/feedback/{interaction_id}")
