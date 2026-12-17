@@ -3171,10 +3171,10 @@ class MemoryService:
                 # too, WHATEVER ZOE_PREFIX_PREWARM_MEMBERS says (a file a flag-on run left is still theirs; the owner's forget rules,
                 # 2026-12-16): no flag read, no extra hop, nothing on the loop. No file = one failed open on the worker thread.
                 try:
-                    import warm_memo
-                    import warm_speaker
-
                     def _wake_memos() -> None:
+                        import warm_memo   # imported here, on the worker thread: nothing imports on the loop (flag off included)
+                        import warm_speaker
+
                         warm_memo.forget_user(user_id)   # never raises
                         warm_speaker.forget_user(user_id)
 

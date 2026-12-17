@@ -1255,6 +1255,32 @@ def test_flag_off_with_no_marker_a_member_delete_checks_once_then_reads_the_cach
     assert not [t for t in threads if "roster" in t or "tomb" in t], threads    # no hop of the roster's own
 
 
+def test_flag_off_member_delete_imports_warm_memo_off_the_loop_only(env, monkeypatch, tmp_path):
+    """Review (memory_service.py:3174): the warm-memo / warm-speaker imports ran on the event loop with the flag off. They now run
+    inside the existing worker-thread hop."""
+    import builtins
+
+    _rolled_back(env, monkeypatch, tmp_path)
+    (tmp_path / "prefix-roster-warmed").unlink()
+    k.reset()
+    real, seen = builtins.__import__, []
+
+    def spy(name, *a, **kw):
+        seen.append((name, threading.get_ident()))
+        return real(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", spy)
+    loop_ids = []
+
+    async def go():
+        loop_ids.append(threading.get_ident())
+        await _real_delete_user(tmp_path / "svc", monkeypatch)
+
+    asyncio.run(go())
+    hits = [(n, t) for n, t in seen if n in ("warm_memo", "warm_speaker")]
+    assert hits and all(t != loop_ids[0] for _n, t in hits), hits
+
+
 def test_member_delete_asks_forget_redact_once_and_adds_no_hop():
     import inspect
 
