@@ -94,18 +94,63 @@ _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", "::", "ip6-lo
 
 _OWN_TTL_S = 60.0
 _own_cache: list = [0.0, None]                 # [monotonic expiry, frozenset of own addresses]; a failed read is never stored
+_own_refresh: list = [None]                    # the one table read in flight (a task on the running loop), or None
+
+
+def _own_fresh() -> Optional[frozenset]:
+    own = _own_cache[1]
+    return own if own is not None and time.monotonic() < _own_cache[0] else None
 
 
 def _own_addresses() -> frozenset:
-    """This machine's own addresses, read at most once per ``_OWN_TTL_S`` (monotonic clock): the voice stream's ``offer``
-    and the compose both ask, and between reads each answer is a set lookup. A read that raises is not cached, so the next
-    call tries again (and the caller fails closed meanwhile)."""
-    now = time.monotonic()
-    if _own_cache[1] is not None and now < _own_cache[0]:
-        return _own_cache[1]
-    own = frozenset(_read_own_addresses())
-    _own_cache[0], _own_cache[1] = now + _OWN_TTL_S, own
-    return own
+    """This machine's own addresses from the cache. Never reads a file: the kernel tables are read OFF the event loop
+    (:func:`refresh_own_addresses`, a worker thread), at most once per ``_OWN_TTL_S`` (monotonic clock). When the cache
+    is empty or expired this starts that read in the background and raises ``LookupError``, so the caller fails closed
+    until the read lands. A read that raises is not cached, so the next miss tries again."""
+    own = _own_fresh()
+    if own is not None:
+        return own
+    _kick_own_refresh()
+    raise LookupError("own addresses not read yet")
+
+
+async def refresh_own_addresses() -> None:
+    """Read the kernel tables in a worker thread and cache the answer for ``_OWN_TTL_S``. Never raises; a failed read
+    leaves the cache as it was (empty or expired), so lookups keep failing closed and the next miss reads again."""
+    if _own_fresh() is not None:
+        return
+    try:
+        own = frozenset(await asyncio.to_thread(_read_own_addresses))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - unreadable: stay uncached, callers fail closed
+        logger.debug("panel compose: own addresses unreadable (fail closed): %s", type(exc).__name__)
+        return
+    _own_cache[0], _own_cache[1] = time.monotonic() + _OWN_TTL_S, own
+
+
+def _kick_own_refresh() -> Optional["asyncio.Task"]:
+    """Start (once) the background table read on the running loop; ``None`` when there is no loop or nothing to do."""
+    task = _own_refresh[0]
+    if task is not None and not task.done():
+        return task
+    if _own_fresh() is not None:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None                             # no loop: nothing can read off-loop here, so the lookup fails closed
+    task = loop.create_task(refresh_own_addresses())
+    _own_refresh[0] = task
+    return task
+
+
+async def ensure_own_addresses() -> None:
+    """Wait (off the loop) for a fresh table read when the cache is empty or expired. Shared with any read already in
+    flight; cancelling the caller does not cancel that read."""
+    task = _kick_own_refresh()
+    if task is not None:
+        await asyncio.shield(task)
 
 
 def _read_own_addresses() -> set:
@@ -132,8 +177,8 @@ def _read_own_addresses() -> set:
 
 
 def _owns_address(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
-    """True when ``ip`` is one of this machine's own addresses (:func:`_own_addresses`). If the tables cannot be read the
-    answer is True, which folds the address into "this machine" and so can only make ``endpoint`` refuse more, never
+    """True when ``ip`` is one of this machine's own addresses (:func:`_own_addresses`). If the tables cannot be read, or
+    have not been read yet, the answer is True, which folds the address into "this machine" and so can only make ``endpoint`` refuse more, never
     less."""
     try:
         return ip in _own_addresses()
@@ -235,6 +280,10 @@ def reset() -> None:
     _tasks.clear()
     STATS.clear()
     _own_cache[0], _own_cache[1] = 0.0, None
+    task = _own_refresh[0]
+    if task is not None and not task.done():
+        task.cancel()
+    _own_refresh[0] = None
 
 
 def _count(outcome: str) -> None:
@@ -530,6 +579,8 @@ def note_turn(panel_id: str, turn_key: str) -> None:
         if not enabled() or not panel_id:
             return
         _latest[panel_id] = str(turn_key)
+        if mode() == "model":
+            _kick_own_refresh()                 # warm the address cache off the loop before this turn's offer asks
         task = _tasks.pop(panel_id, None)
         if task is not None and not task.done():
             task.cancel()                       # model mode: closing the request frees the composer's slot
@@ -540,6 +591,7 @@ def note_turn(panel_id: str, turn_key: str) -> None:
 
 async def _compose(how: str, heard: str, reply: str) -> Optional[dict]:
     if how == "model":
+        await ensure_own_addresses()            # a fresh table read, off the loop, before the authoritative check
         url, why = endpoint()                   # checked again at the call itself: the voice brain is never asked
         if not url:
             raise PermissionError(why)

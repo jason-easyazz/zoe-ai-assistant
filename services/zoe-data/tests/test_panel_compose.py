@@ -28,6 +28,8 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import threading
+import time
 
 import pytest
 
@@ -58,6 +60,11 @@ COMPOSER = "http://127.0.0.1:18934"   # an invented composer server that is not 
 def _model(monkeypatch, url=COMPOSER):
     monkeypatch.setenv(pc.ENV, "model")
     monkeypatch.setenv(pc.ENV_URL, url)
+
+
+def _prime_own(addresses=()):
+    """Seed the own-address cache as a completed off-loop read would (this machine owns none of the test addresses)."""
+    pc._own_cache[0], pc._own_cache[1] = time.monotonic() + 600, frozenset(addresses)
 
 
 @pytest.fixture(autouse=True)
@@ -380,6 +387,7 @@ def test_a_name_and_an_address_for_the_brain_cannot_slip_past(monkeypatch):
     """
     for name in ("GEMMA_SERVER_URL", "ZOE_BRAIN_BASE_URL", "ZOE_LLAMA_URL", "LLAMA_SERVER_URL", "ZOE_ROUTER_SIDECAR_URL"):
         monkeypatch.delenv(name, raising=False)
+    _prime_own()
     refused = [
         ("http://brain.example.test:8088/v1", "http://192.0.2.10:8088"),        # brain by name, composer by address
         ("http://192.0.2.10:8088", "http://[::ffff:192.0.2.10]:8088/"),          # the v4-mapped v6 form
@@ -403,40 +411,85 @@ def test_a_name_and_an_address_for_the_brain_cannot_slip_past(monkeypatch):
         assert pc.endpoint() == (composer, ""), (brain, composer)
 
 
-def test_own_addresses_are_read_once_and_a_failed_read_is_retried(monkeypatch):
-    """The kernel tables are read at most once per TTL (the voice stream's ``offer`` and the compose both call
-    ``endpoint``); a read that fails refuses the composer (fail closed) and is NOT cached, so the next call reads again.
+@pytest.mark.asyncio
+async def test_own_addresses_are_read_off_the_loop_once_and_a_failed_read_is_retried(monkeypatch):
+    """The kernel tables are never read on the event loop: ``endpoint`` only consults the cache, and an empty or expired
+    cache fails closed while ONE read runs in a worker thread. A good read is used for ``_OWN_TTL_S``; a read that fails
+    keeps failing closed and is NOT cached, so the next miss reads again.
 
-    Negative controls run: ``_own_addresses`` without the cache -> the read count goes red; caching the failure as an
-    empty set -> the retry row goes red.
+    Negative controls run: ``_own_addresses`` reading the tables inline on a miss -> the "no read on the loop" and
+    worker-thread rows go red; without the cache -> the read count goes red; caching the failure as an empty set -> the
+    fail-closed-after-failure row goes red.
     """
     for name in ("GEMMA_SERVER_URL", "ZOE_BRAIN_BASE_URL", "ZOE_LLAMA_URL", "LLAMA_SERVER_URL", "ZOE_ROUTER_SIDECAR_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GEMMA_SERVER_URL", "http://192.0.2.10:8088")
     composer = "http://192.0.2.20:8088"
     _model(monkeypatch, composer)
-    reads, fail, clock = [], [False], [1000.0]
+    loop_thread = threading.get_ident()
+    reads: list[int] = []
+    fail = [False]
 
     def read():
-        reads.append(1)
+        reads.append(threading.get_ident())
         if fail[0]:
             raise OSError("table unreadable")
         return {ipaddress.IPv4Address("198.51.100.7")}
 
     monkeypatch.setattr(pc, "_read_own_addresses", read)
-    monkeypatch.setattr(pc.time, "monotonic", lambda: clock[0])
 
+    assert pc.endpoint() == ("", "voice_brain"), "nothing read yet: fail closed"
+    assert reads == [], "a cache miss never reads the tables on the event loop"
+    await pc.ensure_own_addresses()
+    assert len(reads) == 1 and reads[0] != loop_thread, "the read ran once, in a worker thread"
     assert pc.endpoint() == (composer, "") and pc.endpoint() == (composer, "")
-    assert len(reads) == 1, "two endpoint() calls, one read of the tables"
-    clock[0] += pc._OWN_TTL_S + 1
-    assert pc.endpoint() == (composer, "") and len(reads) == 2, "read again once the TTL has passed"
+    await pc.ensure_own_addresses()
+    assert len(reads) == 1, "two endpoint() calls and a fresh ensure, one read of the tables"
+
+    pc._own_cache[0] = 0.0                      # the TTL has passed
+    assert pc.endpoint() == ("", "voice_brain") and len(reads) == 1, "expired: fail closed, still no read on the loop"
+    await pc.ensure_own_addresses()
+    assert pc.endpoint() == (composer, "") and len(reads) == 2, "read again (off the loop) once the TTL has passed"
 
     pc.reset()
     fail[0] = True
-    assert pc.endpoint() == ("", "voice_brain"), "unreadable tables fail closed"
-    n = len(reads)
+    await pc.ensure_own_addresses()
+    assert len(reads) == 3 and pc.endpoint() == ("", "voice_brain"), "unreadable tables fail closed"
     fail[0] = False
-    assert pc.endpoint() == (composer, "") and len(reads) > n, "the failure was not cached: the next call read again"
+    await pc.ensure_own_addresses()
+    assert len(reads) == 4 and pc.endpoint() == (composer, ""), "the failure was not cached: the next miss read again"
+
+
+@pytest.mark.asyncio
+async def test_a_model_compose_reads_the_tables_off_the_loop_before_its_check(monkeypatch):
+    """``_compose`` (model mode) waits for a fresh off-loop read before its authoritative ``endpoint`` check, so a cold
+    cache does not refuse a composer that is provably another machine on a brain port.
+
+    Negative control run: ``_compose`` without ``ensure_own_addresses`` -> PermissionError (cold cache fails closed).
+    """
+    for name in ("GEMMA_SERVER_URL", "ZOE_BRAIN_BASE_URL", "ZOE_LLAMA_URL", "LLAMA_SERVER_URL", "ZOE_ROUTER_SIDECAR_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GEMMA_SERVER_URL", "http://192.0.2.10:8088")
+    composer = "http://192.0.2.20:8088"
+    _model(monkeypatch, composer)
+    loop_thread = threading.get_ident()
+    reads: list[int] = []
+
+    def read():
+        reads.append(threading.get_ident())
+        return {ipaddress.IPv4Address("198.51.100.7")}
+
+    calls: list[dict] = []
+
+    async def fake(heard, reply, **kw):
+        calls.append(kw)
+        return {"component": "compose", "props": {"tree": pc.compose_local(heard, reply)}}
+
+    monkeypatch.setattr(pc, "_read_own_addresses", read)
+    monkeypatch.setattr(ui_compose, "compose_card", fake)
+    assert await pc._compose("model", *STEPS)
+    assert calls == [{"may_decline": True, "base_url": composer}]
+    assert len(reads) == 1 and reads[0] != loop_thread
 
 
 def test_the_old_brain_value_is_off(monkeypatch):
