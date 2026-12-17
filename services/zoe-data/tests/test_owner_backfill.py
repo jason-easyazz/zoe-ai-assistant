@@ -30,6 +30,8 @@ def store(svc, tmp_path):  # noqa: F811 - the imported fixture
 
     def update(*, ids, metadatas=None, documents=None, **_kw):
         for i, m in zip(ids, metadatas or [None] * len(ids)):
+            if i not in col.rows:        # Chroma: an update of an id that no longer exists is skipped (update_record -> None)
+                continue
             doc, meta = col.rows[i]
             meta = dict(meta)
             for k, v in (m or {}).items():
@@ -91,6 +93,31 @@ def test_only_the_user_id_key_is_added_and_every_other_row_is_byte_identical(svc
     doc, meta = col.rows[target.id]
     assert doc == before[target.id][0]
     assert meta == {**before[target.id][1], "user_id": UID}
+
+
+def test_a_row_forgotten_or_rejected_between_the_scan_and_the_update_is_not_resurrected_or_reopened(svc, store):  # noqa: F811
+    """The race inside v2: its scan picks two wing-only rows; before its update one is ERASED and the other REJECTED by a
+    forget. The update must not bring the erased row back, and the rejected row keeps its status and words (the only key the
+    update may add is ``user_id`` = its own wing)."""
+    col, data = store
+    erased, rejected = _wing_only(svc), _wing_only(svc, text="User grows demo tomatoes")
+    rejected_before = (col.rows[rejected.id][0], dict(col.rows[rejected.id][1]))
+    real_get = col.get
+    raced = []
+
+    def get(**kw):
+        out = real_get(**kw)
+        if not raced and kw.get("ids") is None:                          # right after v2's first scan: the forget lands
+            raced.append(1)
+            del col.rows[erased.id]
+            col.rows[rejected.id][1]["status"] = "rejected"
+        return out
+    col.get = get
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 2
+    assert erased.id not in col.rows                                     # not resurrected
+    doc, meta = col.rows[rejected.id]
+    assert meta["status"] == "rejected" and doc == rejected_before[0]
+    assert meta == {**rejected_before[1], "status": "rejected", "user_id": UID}
 
 
 def test_the_ids_file_holds_ids_only_with_mode_0600_and_the_log_holds_a_count_only(svc, store, caplog):  # noqa: F811
@@ -188,10 +215,10 @@ def test_a_row_still_unmigrated_after_the_pass_writes_no_marker(svc, store):  # 
 
 # ── the start-up chain (``main._owner_backfill_chain``): v1's gate, then v2, whatever v1 said ──────────────────────────────
 
-def _chain(gate, backfill):
+def _chain(backfill):
     import main
 
-    return run(main._owner_backfill_chain(gate=gate, backfill=backfill))
+    return run(main._owner_backfill_chain(backfill=backfill))
 
 
 @pytest.fixture
@@ -202,55 +229,52 @@ def fresh_chain(monkeypatch):
     return main
 
 
-def test_v1_failing_does_not_block_v2(fresh_chain, svc, store):  # noqa: F811
+def _start(main, report, monkeypatch, flag="1"):
+    monkeypatch.setenv("ZOE_MEMORY_PROVENANCE_ANSWERS", flag)
+    started = []
+    assert main._start_owner_backfill(report, start=lambda: started.append(1)) is (flag != "0")
+    return started
+
+
+def test_v1_failing_or_false_does_not_block_v2(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    """v1 is awaited by the lifespan (as main); whatever it returned, v2 is registered and started, unforced."""
     col, data = store
     ref = _wing_only(svc)
-
-    async def v1_raises(report=None):
-        raise RuntimeError("v1 store hiccup")
-
-    async def v1_false(report=None):
-        return False
-    for gate in (v1_raises, v1_false):
-        calls = []
-        assert _chain(gate, lambda force=False: calls.append(force) or zoe_agent.backfill_owner_user_id(
-            data_dir=data, col=col, force=force)) is True
-        assert calls == [False]
-    assert col.rows[ref.id][1]["user_id"] == UID
+    assert _start(fresh_chain, {}, monkeypatch) == [1]                  # v1 raised or returned False: no "ran" in its report
+    calls = []
+    assert _chain(lambda force=False: calls.append(force) or zoe_agent.backfill_owner_user_id(
+        data_dir=data, col=col, force=force)) is True
+    assert calls == [False] and col.rows[ref.id][1]["user_id"] == UID
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")   # strict and available
 
 
-def test_a_later_v1_run_forces_a_v2_pass_despite_its_old_marker(fresh_chain, svc, store):  # noqa: F811
+def test_with_the_provenance_answers_off_start_up_starts_no_backfill(fresh_chain, monkeypatch):
+    import memory_service
+
+    assert _start(fresh_chain, {"ran": True}, monkeypatch, flag="0") == []
+    assert memory_service._OWNER_BACKFILL_RUNNER is fresh_chain._owner_backfill_chain   # registered for a later lookup
+
+
+def test_a_v1_that_ran_this_start_forces_a_v2_pass_despite_its_old_marker(fresh_chain, svc, store, monkeypatch):  # noqa: F811
     col, data = store
     assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0          # an earlier start: v2's marker exists
     assert os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
-    moved = _wing_only(svc, wing="zoe")                                             # a legacy row v1 has not re-tagged yet
-
-    async def v1_runs_now(report=None):
-        for _doc, meta in col.rows.values():                                       # v1: wing "zoe" -> the member, wing only
-            if meta.get("wing") == "zoe":
-                meta["wing"] = UID
-        report["ran"] = True
-        return True
+    moved = _wing_only(svc, wing="zoe")
+    for _doc, meta in col.rows.values():                                           # v1 (awaited) re-tags wing "zoe" -> member
+        if meta.get("wing") == "zoe":
+            meta["wing"] = UID
+    _start(fresh_chain, {"ran": True}, monkeypatch)
     forces = []
-    assert _chain(v1_runs_now, lambda force=False: forces.append(force) or zoe_agent.backfill_owner_user_id(
+    assert _chain(lambda force=False: forces.append(force) or zoe_agent.backfill_owner_user_id(
         data_dir=data, col=col, force=force)) is True
     assert forces == [True] and col.rows[moved.id][1]["user_id"] == UID
-    ev = run(pa.evidence_for_row(UID, moved.id, svc=svc))
-    assert not ev.refusal, ev
+    assert not run(pa.evidence_for_row(UID, moved.id, svc=svc)).refusal
 
 
-def test_a_failed_forced_pass_keeps_forcing_until_one_completes(fresh_chain, svc, store):  # noqa: F811
-    col, data = store
-
-    async def v1_runs_now(report=None):
-        report["ran"] = True
-        return True
-
-    async def v1_already(report=None):
-        return True
+def test_a_failed_forced_pass_keeps_forcing_until_one_completes(fresh_chain, monkeypatch):
+    _start(fresh_chain, {"ran": True}, monkeypatch)
     forces = []
-    assert _chain(v1_runs_now, lambda force=False: forces.append(force) or None) is False      # v2 failed
-    assert _chain(v1_already, lambda force=False: forces.append(force) or 0) is True           # the retry still forces
-    assert _chain(v1_already, lambda force=False: forces.append(force) or 0) is True           # then back to normal
+    assert _chain(lambda force=False: forces.append(force) or None) is False      # v2 failed
+    assert _chain(lambda force=False: forces.append(force) or 0) is True          # the retry still forces
+    assert _chain(lambda force=False: forces.append(force) or 0) is True          # then back to normal
     assert forces == [True, True, False]

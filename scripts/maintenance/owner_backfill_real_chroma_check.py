@@ -11,7 +11,7 @@ and deletes it at the end. It never opens the live store. Rows use invented ids.
 
 Asserts: only the wing-only row gains ``user_id``; its document, embedding and other keys are unchanged; the owned row and the
 ``"zoe"``-wing ownerless row are byte-identical; the ids file holds only that id, mode 0600; a second run (marker) and a forced
-pass are no-ops. Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
+pass are no-ops; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status. Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
 """
 from __future__ import annotations
 
@@ -91,6 +91,17 @@ def main() -> int:
         check("a forced pass finds no target",
               zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=True) == 0)
         check("store unchanged by the later runs", snap() == after)
+        # the race inside v2: a row erased between its scan and its update is skipped by the update, never re-created
+        from memory_service import MemoryService
+
+        col.delete(ids=["demo-shared"])
+        MemoryService.stamp_owner_on_wing_only_rows_sync(col, [("demo-shared", "demo-member")])
+        check("an update of an erased row does not bring it back", col.get(ids=["demo-shared"])["ids"] == [])
+        # ... and a row rejected meanwhile keeps its status and words (only user_id may be added)
+        col.update(ids=["demo-owned"], metadatas=[{"status": "rejected"}])
+        mid = snap()["demo-owned"]
+        MemoryService.stamp_owner_on_wing_only_rows_sync(col, [("demo-owned", "demo-member")])
+        check("a rejected row keeps its status and words", snap()["demo-owned"] == mid)
         print("ALL PASS" if all(results) else "SOME FAILED")
         return 0 if all(results) else 1
     finally:
