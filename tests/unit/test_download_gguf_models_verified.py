@@ -811,16 +811,22 @@ def test_router_download_never_installs_a_file_whose_lock_entry_is_incomplete_or
     assert not list(rd.glob("*.ready")) and not list(rd.glob(".part.*"))
 
 
-def test_router_failed_cli_discards_a_file_that_fails_its_complete_lock_entry(env, tmp_path):
-    """Negative control for the test above: with a COMPLETE entry the same failed fetch does discard the bad file."""
+def test_router_download_discards_a_file_that_fails_its_complete_lock_entry(env, tmp_path):
+    """Negative control for the test above: with a COMPLETE entry the same fetch, which SUCCEEDS, does discard the bad file.
+    The CLI must succeed so router_file_ok is what decides (a CLI that exits non-zero is cleaned up before the lock check runs).
+    Control: make router_file_ok accept a size/checksum mismatch (return 0 before the compare) and pinned.gguf lands installed."""
     bindir = _sandbox(env, tmp_path)
     (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
-    env.env["FAKE_HF_MODE"] = "partial_wrong_pinned"
+    env.env["FAKE_HF_MODE"] = "mismatch"      # exit 0, stages pinned.gguf holding b"wrong" against a pin for b"right"
     _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
                                                    "sha256": _sha(b"right"), "bytes": 5}))
     r = _run_router(env)
+    rd = tmp_path / "models/functiongemma-270m"
+    assert any(c.startswith("hf download") for c in calls(env))     # the CLI ran and succeeded: the lock check had a file to judge
     assert r.returncode != 0
-    assert not (tmp_path / "models/functiongemma-270m/pinned.gguf").exists()
+    assert "does not match its pinned checksum" in r.stderr
+    assert not (rd / "pinned.gguf").exists()
+    assert not list(rd.glob("*.gguf")) and not list(rd.glob(".part.*"))
 
 
 def _failing_curl(env, body: bytes):
