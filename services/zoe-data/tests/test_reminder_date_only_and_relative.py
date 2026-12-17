@@ -558,3 +558,49 @@ async def test_scheduling_path_never_logs_title_or_user(_scan_env, caplog):
     assert "rem-secret" in caplog.text
     assert "clinic" not in caplog.text and "test results" not in caplog.text
     assert "jason-private-user" not in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# The spoken create path reads the HOUSEHOLD date, never the box's own date
+# --------------------------------------------------------------------------- #
+# A host in another zone (CI runs in UTC, the household is ZOE_TIMEZONE) is a day behind or ahead of the household for hours every
+# day. The fast parser used to read "today" from the box's date while the store refuses a past day by the household's, so a plain
+# "Remind me to <thing>" was refused as "already passed" every evening UTC. The household clock is pinned a day AHEAD of and a day
+# BEHIND the real system date: the old code (``date.today()``, ``datetime.now()``) fails both.
+
+def _household_a_day_off_the_system(skew_days: int) -> datetime:
+    """A household clock whose DATE is the system's date plus ``skew_days`` (whatever zone this process runs in)."""
+    day = date.today() + timedelta(days=skew_days)
+    return datetime.now(scan._ZOE_TZ).replace(year=day.year, month=day.month, day=day.day)
+
+
+@pytest.mark.parametrize("skew_days", [1, -1], ids=["system_behind_household", "system_ahead_of_household"])
+def test_the_spoken_create_path_reads_the_household_date_not_the_systems(monkeypatch, skew_days):
+    import intent_router as ir
+
+    household = _household_a_day_off_the_system(skew_days)
+    monkeypatch.setattr(scan, "zoe_now", lambda now_utc=None: household)
+
+    slots = ir._extract_simple_reminder_slots("Remind me to call the plumber.")
+    assert slots["date"] == household.date().isoformat() != date.today().isoformat()
+    assert normalize_due_date(slots["date"]) == household.date().isoformat()      # the store takes it: not "already passed"
+
+    now = ir._relative_reminder_now()
+    assert now == household.replace(tzinfo=None, second=0, microsecond=0)
+    in_ten = ir._extract_relative_reminder_slots("remind me to stretch in 10 minutes")
+    assert in_ten["date"] == (now + timedelta(minutes=10)).date().isoformat()
+
+
+@pytest.mark.parametrize("skew_days", [1, -1], ids=["system_behind_household", "system_ahead_of_household"])
+def test_typed_chat_reads_the_parsers_default_day_as_unsaid(monkeypatch, skew_days):
+    """The typed turn asks "when?" when the only day is the parser's default: its "today" must be the same household date, or on a
+    host in another zone "remind me to call the plumber" would look like it named a day and be saved without asking."""
+    import intent_router as ir
+
+    chat = pytest.importorskip("routers.chat")
+    household = _household_a_day_off_the_system(skew_days)
+    monkeypatch.setattr(scan, "zoe_now", lambda now_utc=None: household)
+
+    slots = ir._extract_simple_reminder_slots("Remind me to call the plumber.")
+    assert chat._today_iso() == slots["date"] == household.date().isoformat()
+    assert chat._form_needs("reminder_create", slots, "Remind me to call the plumber.") == "when to remind you"
