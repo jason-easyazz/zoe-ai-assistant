@@ -84,7 +84,7 @@ FRAMEWORK_IMPORTS = {
     'guest_policy.py': ('fastapi',),
     'intent_router.py': ('fastapi',),
     'kernel_door.py': ('fastapi.responses',),
-    'mcp_server.py': ('fastapi',),
+    'mcp_server.py': ('fastapi', 'fastapi'),
     'memories_voice.py': ('fastapi',),
     'music_jukebox.py': ('fastapi',),
     'panel_principal.py': ('fastapi',),
@@ -92,6 +92,7 @@ FRAMEWORK_IMPORTS = {
     'pending_suggestions.py': ('fastapi', 'fastapi'),
     'push.py': ('fastapi',),
     'relay_ingress.py': ('fastapi', 'starlette.requests', 'starlette.responses', 'starlette.responses', 'starlette.websockets', 'starlette.websockets'),
+    'reminder_correction.py': ('fastapi',),
     'reminder_service.py': ('fastapi',),
 }
 
