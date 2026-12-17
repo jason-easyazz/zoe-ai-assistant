@@ -2056,11 +2056,27 @@ def _card_shaped(groups: list) -> bool:
     return lens in ([4, 6, 4], [4, 6, 5])
 
 
+#: the lengths of the cards in use (Amex 15; Visa, Mastercard, Discover, JCB 16) looked for at either END of one unbroken digit run
+_EMBEDDED_CARD_LENS = (15, 16)
+
+
+def _card_at_run_end(digits: str) -> bool:
+    """A card glued to other digits with no separator ("7" + a card, a card + its expiry "1227"): one unbroken run LONGER than a
+    card whose first or last 15 / 16 digits are a card number. Only the two ends are read, the way the grouped check reads a
+    number in front and an expiry behind: scanning every window of a long id would refuse most long ids (a random 20-digit run
+    holds a prefix-and-Luhn window about four times in ten; anchored to the ends, about one in five)."""
+    n = len(digits)
+    return any(_card_number(digits[:k]) or _card_number(digits[n - k:]) for k in _EMBEDDED_CARD_LENS if n > k)
+
+
 def _card_inside(text: str) -> bool:
-    """A card written in card-shaped groups INSIDE a longer run of digit groups (a number in front, an expiry behind)."""
+    """A card INSIDE a longer run of digits: in card-shaped groups among other groups (a number in front, an expiry behind), or
+    at either end of one unbroken run (:func:`_card_at_run_end`)."""
     for run in _DIGIT_RUN_RE.finditer(text):
         groups = re.findall(r"\d+", run.group(0))
         if len(groups) < 2:
+            if groups and _card_at_run_end(groups[0]):
+                return True
             continue
         for i in range(len(groups)):
             for j in range(i + 1, min(len(groups), i + 6) + 1):

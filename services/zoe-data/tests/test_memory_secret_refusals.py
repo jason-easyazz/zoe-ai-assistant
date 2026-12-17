@@ -44,6 +44,10 @@ REFUSED = {
     "expiry_joined": f"{CARD} 1227",
     "ref_prefix": f"Ref 7 {CARD}",
     "amex": "the amex is 3782 822463 10005",
+    # a card glued to other digits with no separator: the 13-19 digit match sees one longer number and never reads the card
+    "unbroken_digit_in_front": "card 74111111111111111 for the shop",
+    "unbroken_expiry_behind": "card 41111111111111111227",
+    "unbroken_amex_in_front": "the amex is 9378282246310005",
     "jwt": "token " + _JWT,
     "jwt_split": _JWT_NL,
     "url_credentials": "the dashboard is " + _URL_CRED,
