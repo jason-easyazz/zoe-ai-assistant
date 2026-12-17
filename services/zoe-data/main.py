@@ -1307,8 +1307,6 @@ async def lifespan(app: FastAPI):
 
             asyncio.create_task(asyncio.to_thread(_warm_memo.preload), name="warm_memo_preload")
             asyncio.create_task(asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state), name="prefix_tombstones_load")
-        else:   # flag off: ONE off-loop marker check, so a forget after a rollback still erases (a bool is all a forget reads)
-            asyncio.create_task(asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state), name="prefix_marker_check")
         if brain_prefix_keeper.enabled() or _roster_on:
             asyncio.create_task(brain_prefix_keeper.run_loop(), name="brain_prefix_keeper")
     except Exception as _pk_exc:

@@ -1129,12 +1129,14 @@ def test_control_the_old_flag_only_gate_skips_the_erase_with_a_marker_present(en
 
 
 def test_unknown_state_with_a_marker_on_disk_still_purges(env, monkeypatch, tmp_path):
-    """The boot window: start-up's check has not finished (state UNKNOWN). The forget checks the marker itself, once, off the loop, and
-    purges. Control: a two-valued bool (unknown read as false) would have skipped it."""
+    """The first flag-off forget after boot (state UNKNOWN): ONE marker check on a worker thread, which also loads the tombstones the
+    purge needs; the member is purged, the marker cleared, the state cached (False after the erase). Control: a two-valued bool
+    (unknown read as false) would have skipped it."""
     import forget_redact
 
     st = _rolled_back(env, monkeypatch, tmp_path)
-    k.reset()                                                                  # start-up's check not finished
+    k.reset()                                                                  # fresh process, nothing run at start-up
+    (tmp_path / "tomb.json").write_text('{"adult_b": null}')                   # a member forgotten by the earlier flag-on run
     assert k.roster_marked() is None and forget_redact.roster_marked() is None  # unknown, NOT false
     seen = _record_fs(monkeypatch, fail=False)
 
@@ -1147,10 +1149,12 @@ def test_unknown_state_with_a_marker_on_disk_still_purges(env, monkeypatch, tmp_
     loop_thread = asyncio.run(go())
     marker_calls = [(n, t) for n, t, p in seen if p.endswith("prefix-roster-warmed")]
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
+    assert "adult_b" in k._roster["tomb"]                                      # the lazy check loaded the saved tombstones too
     assert marker_calls and all(t != loop_thread for _n, t in marker_calls), marker_calls   # checked, and never on the loop
+    assert k.roster_marked() is False                                          # cached: the erase cleared the marker
 
 
-def test_unknown_state_without_a_marker_does_the_one_hop_and_no_purge(env, monkeypatch, tmp_path):
+def test_first_forget_without_a_marker_does_one_hop_and_caches_false_then_none_after(env, monkeypatch, tmp_path):
     import forget_redact
 
     st = _rolled_back(env, monkeypatch, tmp_path)
@@ -1161,13 +1165,18 @@ def test_unknown_state_without_a_marker_does_the_one_hop_and_no_purge(env, monke
     async def go():
         await forget_redact.on_forget("adult_a", "x")
         await _drain()
+        first = list(threads)
+        await forget_redact.on_forget("adult_a", "x")                          # the second forget: steady state
+        await _drain()
+        return first
 
-    asyncio.run(go())
-    assert threads == ["_marker_present_now"], threads
+    first = asyncio.run(go())
+    assert first == ["_marker_present_now"] and threads == first, threads     # one hop for the first forget, none for the second
+    assert k.roster_marked() is False
     assert ("erase",) not in st["calls"] and k._roster["tomb"] == {} and k._roster["purge"] is False
 
 
-def test_a_failed_startup_check_leaves_the_state_unknown_and_a_forget_still_purges(env, monkeypatch, tmp_path):
+def test_a_failed_marker_check_stays_unknown_and_the_forget_still_purges(env, monkeypatch, tmp_path):
     import forget_redact
 
     st = _rolled_back(env, monkeypatch, tmp_path)
@@ -1177,9 +1186,9 @@ def test_a_failed_startup_check_leaves_the_state_unknown_and_a_forget_still_purg
         raise OSError("unreadable")
 
     monkeypatch.setattr(k, "marker_present", boom)
-    k.load_tombs_if_state()                                                    # never raises; state stays unknown, not false
-    assert k.roster_marked() is None
-    asyncio.run(forget_redact.on_forget("adult_a", "x"))                       # the fallback check fails too: purge (never skip)
+    assert asyncio.run(forget_redact.roster_forget_due()) is True              # purge, never skip
+    assert k.roster_marked() is None                                           # and the state is still unknown, not false
+    asyncio.run(forget_redact.on_forget("adult_a", "x"))
     asyncio.run(_drain())
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
 
@@ -1233,15 +1242,16 @@ def test_unknown_state_with_a_marker_a_member_delete_still_erases_slot_0(env, mo
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
 
 
-def test_flag_off_with_no_marker_a_member_delete_leaves_the_roster_alone(env, monkeypatch, tmp_path):
+def test_flag_off_with_no_marker_a_member_delete_checks_once_then_reads_the_cache(env, monkeypatch, tmp_path):
     st = _rolled_back(env, monkeypatch, tmp_path)
     (tmp_path / "prefix-roster-warmed").unlink()
-    k.reset()
-    k.load_tombs_if_state()                                                    # start-up found no marker: known false
+    k.reset()                                                                  # fresh process: state unknown
     threads = _thread_spy(monkeypatch)
     asyncio.run(_real_delete_user(tmp_path / "svc", monkeypatch))
     assert ("erase",) not in st["calls"] and k._roster["tomb"] == {} and k._roster["purge"] is False
-    assert "_wake_memos" in threads and "roster_state_present" not in threads and "persist_tombs" not in threads
+    assert threads.count("_marker_present_now") == 1 and k.roster_marked() is False   # the first delete paid the one check
+    asyncio.run(_real_delete_user(tmp_path / "svc2", monkeypatch))
+    assert threads.count("_marker_present_now") == 1                            # the second reads only the cached value
     assert not [t for t in threads if "roster" in t or "tomb" in t], threads    # no hop of the roster's own
 
 
@@ -1263,7 +1273,7 @@ def test_start_up_reads_the_flag_once_and_loads_tombstones_off_the_loop_only_whe
     block = src[src.index("_roster_on = brain_prefix_keeper.roster_enabled()"):src.index('name="brain_prefix_keeper")')]
     gated = block[block.index("if _roster_on:"):block.index("if brain_prefix_keeper.enabled() or _roster_on:")]
     assert "asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state)" in gated   # flag on: loaded now; flag off: ONE marker check (else branch)
-    assert block.count("brain_prefix_keeper.load_tombs_if_state") == 2 and "prefix_marker_check" in block
+    assert block.count("brain_prefix_keeper.load_tombs_if_state") == 1 and "prefix_marker_check" not in block   # flag off schedules nothing
     assert block.count("roster_enabled()") == 1 and "has_prefix_state" not in block
     st, _clk = env                                              # flag on (the fixture): the load runs on a worker thread
     monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
@@ -1355,8 +1365,9 @@ def test_with_the_flag_off_start_up_schedules_no_roster_work(monkeypatch):
     exec(compile(code, "main-lifespan-excerpt", "exec"), ns)
     imports = _import_spy(monkeypatch)
     asyncio.run(ns["_boot"]())
-    # flag off: no warm_memo import, no preload; exactly ONE off-loop marker check (the in-process bool a forget reads)
-    assert tasks == ["load_tombs_if_state", "prefix_marker_check"] and "warm_memo" not in imports, (tasks, imports)
+    # flag off: start-up is main's: no task, no thread, no warm_memo import (the marker is checked lazily by the first forget)
+    assert tasks == [] and "warm_memo" not in imports, (tasks, imports)
+    assert "prefix_marker_check" not in block and block.count("load_tombs_if_state") == 1
 
 
 # -- Codex thread (roster backoff): a failed member warm or spill backs the roster off, not one 4.6k prefill per poll ----------------

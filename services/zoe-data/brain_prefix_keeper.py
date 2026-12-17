@@ -418,8 +418,22 @@ def marker_present() -> bool:
     return p is not None and p.exists()
 
 
+def check_marker_once() -> bool:
+    """The FIRST flag-off forget or member delete after boot (state unknown), on a worker thread: one marker stat, cached. Present = the
+    in-process state becomes True and the forgotten-member tombstones are loaded here, so the purge that follows is complete; absent =
+    known False (later forgets read only that). Raises on an unreadable marker: the caller purges anyway and the state stays unknown."""
+    global _marker_checked
+    present = marker_present()
+    if present:
+        _roster["marked"] = True
+    _marker_checked = True
+    if present:
+        _ensure_tombs()
+    return present
+
+
 def load_tombs_if_state() -> None:
-    """Start-up (on a worker thread, once, flag on OR off): one marker stat. If the marker is there, set the in-process ``marked`` state;
+    """Start-up (on a worker thread, once, roster flag ON only; flag off schedules nothing): one marker stat. If the marker is there, set the in-process ``marked`` state;
     if it is there or the roster flag is on, load the forgotten-member tombstones. A failed check leaves the state UNKNOWN (a forget
     then checks for itself), never false."""
     global _marker_checked

@@ -244,13 +244,13 @@ def roster_marked() -> "Optional[bool]":
 
 def _marker_present_now() -> bool:
     import brain_prefix_keeper
-    return brain_prefix_keeper.marker_present()
+    return brain_prefix_keeper.check_marker_once()
 
 
 async def roster_forget_due() -> bool:
     """Does a forget or member delete owe the brain prefix roster a purge? Flag on (the one flag read); else the in-process state: True =
-    yes, False = no (one read, nothing else); UNKNOWN (only the moment after boot, or a failed start-up check) = ONE marker check on a
-    worker thread, and an unreadable marker counts as present (a forget is never skipped)."""
+    yes, False = no (one read, nothing else); UNKNOWN (the first flag-off forget after boot, or a failed check) = ONE marker check on a
+    worker thread, cached (so only that forget pays it), and an unreadable marker counts as present (a forget is never skipped)."""
     if roster_on():
         return True
     m = roster_marked()
