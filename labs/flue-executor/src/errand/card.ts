@@ -22,7 +22,7 @@ export interface ResultCard {
   deliverTo: string | null;
   /** What was asked, in the requester's words (this never left the box as is). */
   asked: string;
-  outcome: 'done' | 'partial' | 'interrupted' | 'failed';
+  outcome: 'done' | 'partial' | 'interrupted' | 'stopped' | 'failed';
   /** Why a result is partial or interrupted, in plain words. */
   labels: string[];
   /** The answer first. */
@@ -142,20 +142,27 @@ export function buildCard(ticket: ErrandTicket, run: RunRecord, scrubber: Scrubb
   };
 }
 
-/** The card for a run that was killed part-way. Built by whoever finds the
- * orphaned row, from the journal the dead run left behind. */
+/** The card for a run that was killed part-way (`how` = 'interrupted'), or that the adult stopped (`how` = 'stopped').
+ * Built from the journal the run left behind. */
 export function buildInterruptedCard(
   ticket: ErrandTicket,
   journal: readonly JournalEntry[],
+  how: 'interrupted' | 'stopped' = 'interrupted',
 ): ResultCard {
+  const stopped = how === 'stopped';
   return {
     ...base(ticket),
-    outcome: 'interrupted',
-    labels: ['interrupted before it finished'],
-    answer: 'This errand was interrupted before it finished. I have not run it again.',
+    outcome: how,
+    labels: [stopped ? 'stopped by you before it finished' : 'interrupted before it finished'],
+    answer: stopped
+      ? 'You stopped this errand before it finished. I have not run it again.'
+      : 'This errand was interrupted before it finished. I have not run it again.',
     comparison: [],
     sources: [],
-    couldNotDo: [{ what: 'finish the errand', why: 'the worker was stopped part-way; nothing was repeated' }],
+    couldNotDo: [{
+      what: 'finish the errand',
+      why: stopped ? 'you stopped it part-way; nothing was repeated' : 'the worker was stopped part-way; nothing was repeated',
+    }],
     leftTheBox: {
       approvedLine: ticket.approvedLine ?? '',
       manifestHash: ticket.approvedHash ?? '',

@@ -27,7 +27,7 @@ import {
   FakePool, FakeWeb, ScriptedWorker, labConfig, researcher, type Script, type ScriptClaim,
 } from './errand/fakes.ts';
 import { runErrand, type OutboundEvent, type ToolReply } from './errand/harness.ts';
-import { createErrandLane, enqueueErrand, insideCheckout, readCard, resultPointerOf } from './errand/lane.ts';
+import { createErrandLane, enqueueErrand, insideCheckout, readCard, resultPointerOf, stopErrand } from './errand/lane.ts';
 import {
   approvalLine, buildManifest, decide, makeScrubber, presentForApproval,
 } from './errand/manifest.ts';
@@ -899,7 +899,7 @@ test('a no after a yes withdraws it: the hash is cleared and a row that still ca
   assert.equal(ran.pool.row(ran.taskId).status, 'completed');
 });
 
-test('a no said AFTER the errand is queued and BEFORE its worker starts means it never begins; once started it cannot be cancelled', async () => {
+test('a no said AFTER the errand is queued and BEFORE its worker starts means it never begins; once started, decide() no longer applies (stop does: see the stop tests)', async () => {
   // Controls run, each in a temp copy of the lab: (a) the lane reading the row's snapshot instead of the live ticket
   // -> the withdrawn run started and the first block failed; (b) decide() refusing a no on a queued errand -> the first
   // assertion failed; (c) the workerStarted flag never set -> the last block failed.
@@ -927,9 +927,112 @@ test('a no said AFTER the errand is queued and BEFORE its worker starts means it
   assert.equal(okRan.pool.row(okRan.taskId).status, 'completed');
   assert.equal(okWorker.runs, 1);
   assert.equal(ok.ticket.workerStarted, true);
+  // decide() is the answer to "may this leave the box?"; it does not apply once the worker has begun. Stopping does.
   const late = decide(ok.ticket, HOUSEHOLD, ok.requester, 'no', ok.hash);
   assert.equal(late.ok, false);
   assert.equal(ok.ticket.state, 'running');
+});
+
+// ---- stop: works at every stage; its only refusal is identity ----------------------------------------------------
+// Control run for each: the old behaviour (decide() refusing a no once the worker started, and no per-errand stop) ->
+// these fail: the running stop could not end the live run and the worker ran to its answer.
+
+test('stop works BEFORE the worker starts: queued, then stopped, the worker never begins and nothing is sent', async () => {
+  const made = ticketFor();
+  const worker = new ScriptedWorker(researcher());
+  const web = new FakeWeb();
+  const pool = new FakePool();
+  const cfg = labConfig();
+  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(made.ticket) });
+  lane.register();
+  const queued = await enqueueErrand(pool.pg, cfg, made.ticket, HOUSEHOLD);
+  assert.ok(queued.ok);
+  assert.deepEqual(stopErrand(made.ticket, made.requester, lane), { ok: true, stage: 'before_start', state: 'cancelled' });
+  await tick(pool.pg, cfg, { trackedPids: new Set() });
+  await lane.settled(queued.taskId);
+  assert.equal(pool.row(queued.taskId).status, 'failed');
+  assert.equal(worker.runs, 0);
+  assert.deepEqual(web.seen, []);
+  // And before it was ever queued (awaiting the adult's answer).
+  const waiting = ticketFor({ answer: 'none' });
+  assert.deepEqual(stopErrand(waiting.ticket, waiting.requester, lane), { ok: true, stage: 'before_start', state: 'cancelled' });
+});
+
+test('stop works WHILE the worker is running: the worker is told to stop, nothing more is sent, a stopped card is written', async () => {
+  const made = ticketFor();
+  let reached!: () => void;
+  const midRun = new Promise<void>((resolve) => { reached = resolve; });
+  let workerSawAbort = false;
+  const hangAfterOnePage: Script = async (_prompt, tools, signal) => {
+    await tools.call('web_fetch', { url: REVIEWS });
+    reached();
+    await new Promise((_resolve, reject) => signal.addEventListener('abort', () => { workerSawAbort = true; reject(new Error('told to stop')); }));
+    return 'never';
+  };
+  const worker = new ScriptedWorker(hangAfterOnePage);
+  const web = new FakeWeb();
+  const pool = new FakePool();
+  const cfg = labConfig();
+  const lane = createErrandLane({ worker, web, household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(made.ticket) });
+  lane.register();
+  const queued = await enqueueErrand(pool.pg, cfg, made.ticket, HOUSEHOLD);
+  assert.ok(queued.ok);
+  await tick(pool.pg, cfg, { trackedPids: new Set() });
+  await midRun;
+  assert.equal(made.ticket.workerStarted, true);
+  const sentBefore = web.seen.length;
+  assert.deepEqual(stopErrand(made.ticket, made.requester, lane), { ok: true, stage: 'running', state: 'cancelled' });
+  await lane.settled(queued.taskId);
+  assert.equal(workerSawAbort, true, 'the worker was told to stop');
+  assert.equal(made.ticket.state, 'cancelled');
+  assert.equal(made.ticket.approvedHash, null);
+  const row = pool.row(queued.taskId);
+  assert.equal(row.status, 'failed');
+  assert.match(row.failure_reason ?? '', /^stopped by the adult; nothing more was sent and it was not run again/);
+  const card = readCard(resultPointerOf(row)!);
+  assert.equal(card.outcome, 'stopped');
+  assert.equal(card.answer, 'You stopped this errand before it finished. I have not run it again.');
+  assert.equal(card.actions.stop.available, false);
+  assert.equal(web.seen.length, sentBefore, 'nothing more reached the web');
+  assert.equal(worker.runs, 1);
+  // Never run again.
+  for (let i = 0; i < 3; i++) assert.equal((await tick(pool.pg, cfg, { trackedPids: new Set() })).claimed, null);
+});
+
+test('stop works AFTER the errand finished: a harmless no-op that changes nothing and leaves the card as it was', async () => {
+  const made = ticketFor();
+  const worker = new ScriptedWorker(researcher());
+  const pool = new FakePool();
+  const cfg = labConfig();
+  const lane = createErrandLane({ worker, web: new FakeWeb(), household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT, liveTicket: live(made.ticket) });
+  lane.register();
+  const queued = await enqueueErrand(pool.pg, cfg, made.ticket, HOUSEHOLD);
+  assert.ok(queued.ok);
+  await tick(pool.pg, cfg, { trackedPids: new Set() });
+  await lane.settled(queued.taskId);
+  const row = pool.row(queued.taskId);
+  assert.equal(row.status, 'completed');
+  const pointer = resultPointerOf(row)!;
+  const before = JSON.stringify(readCard(pointer));
+  const stateBefore = made.ticket.state;
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(stopErrand(made.ticket, made.requester, lane), { ok: true, stage: 'finished', state: stateBefore });
+  }
+  assert.equal(made.ticket.state, stateBefore);
+  assert.equal(pool.row(queued.taskId).status, 'completed');
+  assert.equal(JSON.stringify(readCard(pointer)), before);
+});
+
+test('stop is refused only for the wrong person; a second stop is a no-op', () => {
+  const made = ticketFor();
+  const lane = createErrandLane({ worker: new ScriptedWorker(researcher()), web: new FakeWeb(), household: HOUSEHOLD, liveTicket: live(made.ticket) });
+  for (const who of [CHILD, GUEST, OTHER_ADULT, undefined]) {
+    const by = resolveRequester(HOUSEHOLD, { verifiedMemberId: who });
+    assert.equal(stopErrand(made.ticket, by, lane).ok, false, `expected refusal for ${who}`);
+  }
+  assert.equal(made.ticket.state, 'awaiting_approval');
+  assert.equal(stopErrand(made.ticket, made.requester, lane).ok, true);
+  assert.deepEqual(stopErrand(made.ticket, made.requester, lane), { ok: true, stage: 'before_start', state: 'cancelled' });
 });
 
 test('a queued errand starts only on a live ticket that still carries its yes; otherwise it is withdrawn, with no words stored', async () => {

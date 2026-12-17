@@ -29,9 +29,9 @@ import { ERRAND_PROFILE, registerRunner, type KindRunner } from '../profiles.ts'
 import { reportTransition, type TaskRow } from '../queue.ts';
 import { failOrRequeue } from '../spawn.ts';
 import { buildCard, buildInterruptedCard, type ResultCard } from './card.ts';
-import { RunKilled, journalEntry, runErrand, type ErrandWorker, type JournalEntry, type OutboundEvent } from './harness.ts';
+import { RunKilled, RunStopped, journalEntry, runErrand, type ErrandWorker, type JournalEntry, type OutboundEvent } from './harness.ts';
 import { approvalStillHolds, buildManifest, makeScrubber } from './manifest.ts';
-import { transition, type ErrandTicket, type Household } from './ticket.ts';
+import { isResolvedRequester, transition, type ErrandTicket, type Household, type Requester } from './ticket.ts';
 import type { ReadOnlyWeb } from './web.ts';
 
 /** Errands queue BEHIND engineering work in the one lane (engineering rows
@@ -143,6 +143,37 @@ export interface ErrandLane {
   /** Simulate the executor process dying mid-run: every in-flight run stops
    * where it is and reports NOTHING, exactly as a killed process would. */
   kill(): void;
+  /** Per-errand stop, at any stage. Ends this errand's live run (the worker is told to stop, nothing more is sent, a
+   * "stopped" card is written). Returns what it found: 'running' (a live run was ended), 'finished' (it had already
+   * reported), or 'not_running' (nothing of this errand's is live here). It never refuses and never throws. */
+  stop(errandId: string): 'running' | 'finished' | 'not_running';
+}
+
+export type StopResult =
+  | { ok: true; stage: 'before_start' | 'running' | 'finished'; state: ErrandTicket['state'] }
+  | { ok: false; reason: string };
+
+/**
+ * Stop one errand, whatever stage it is at. The ONLY refusal is identity (the person who asked stops it); there is no
+ * stage that refuses: not started (it never begins), running (the live run is ended), finished (a harmless no-op that
+ * says so). A second stop is also a no-op.
+ */
+export function stopErrand(ticket: ErrandTicket, by: Requester, lane: Pick<ErrandLane, 'stop'>): StopResult {
+  if (!isResolvedRequester(by) || by.memberId === null || by.memberId !== ticket.requester.memberId) {
+    return { ok: false, reason: 'Only the person who asked can stop this errand.' };
+  }
+  const seen = lane.stop(ticket.id);
+  if (seen === 'finished') return { ok: true, stage: 'finished', state: ticket.state };
+  if (ticket.state === 'done' || ticket.state === 'failed' || ticket.state === 'cancelled') {
+    return { ok: true, stage: ticket.workerStarted ? 'finished' : 'before_start', state: ticket.state };
+  }
+  const stage = seen === 'running' || ticket.workerStarted ? 'running' : 'before_start';
+  ticket.approvedHash = null;
+  ticket.approvedLine = null;
+  transition(ticket, 'cancelled', stage === 'running'
+    ? 'the adult stopped the errand while it was running; the worker was told to stop'
+    : 'the adult stopped the errand before it started; nothing was sent');
+  return { ok: true, stage, state: ticket.state };
 }
 
 export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
@@ -151,6 +182,9 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
   const owned = new Set<string>();
   const runs = new Map<string, Promise<void>>();
   const killSwitch = new AbortController();
+  // One stop switch per errand id, made before the first await after the start check, so a stop can never fall in a gap.
+  const stops = new Map<string, AbortController>();
+  const finished = new Set<string>();
 
   const runner: KindRunner = {
     async spawn(pool, cfg, task) {
@@ -194,16 +228,19 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
         await refuse('withdrawn: the live ticket no longer carries the yes this row was queued with; nothing was sent');
         return;
       }
-      live.workerStarted = true;   // no await since the check above: after this a "no" can no longer cancel it
+      live.workerStarted = true;   // no await since the check above: from here a stop ends the live run, not the queue row
+      const stopSwitch = new AbortController();
+      stops.set(ticket.id, stopSwitch);
       const scratch = mkdtempSync(join(deps.scratchRoot ?? tmpdir(), 'zoe-errand-'));
       if (insideCheckout(scratch)) {
+        stops.delete(ticket.id);
         await refuse(`scratch directory ${scratch} sits inside a git checkout; an errand worker never sees the repo`);
         return;
       }
       const startedOk = await reportTransition(pool, cfg.runtimeId, task, 'running',
         `errand worker started in scratch directory ${scratch}: no repo, no memory, read-only web on the approved sites`,
         { workerPid: process.pid, contextMerge: { scratch_dir: scratch } });
-      if (!startedOk) return;
+      if (!startedOk) { stops.delete(ticket.id); return; }
       owned.add(task.id);
       const running: TaskRow = { ...task, status: 'running', context: { ...ctx, scratch_dir: scratch } };
       const pointer = join(scratch, 'card.json');
@@ -225,6 +262,7 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
             scrubber,
             budgets,
             signal: killSwitch.signal,
+            stopSignal: stopSwitch.signal,
             now: deps.now,
             // Shape and digest only: an event's text carries the requester's own words and the scratch directory stays.
             journal: (event) => {
@@ -246,9 +284,17 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
           }
         } catch (err) {
           if (err instanceof RunKilled) return; // a killed process reports nothing
+          if (err instanceof RunStopped) {
+            writeFileSync(pointer, JSON.stringify(buildInterruptedCard(ticket, readJournal(scratch), 'stopped'), null, 2));
+            await reportTransition(pool, cfg.runtimeId, running, 'failed',
+              `stopped by the adult; nothing more was sent and it was not run again; card at ${pointer}`);
+            return;
+          }
           await failOrRequeue(pool, cfg, running, `errand harness stopped with an error: ${err}`);
         } finally {
           owned.delete(task.id);
+          stops.delete(ticket.id);
+          if (!killSwitch.signal.aborted) finished.add(ticket.id); // a killed process finished nothing
         }
       })());
     },
@@ -275,6 +321,11 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
     runner,
     register: () => registerRunner('errand', runner),
     settled: (taskId) => runs.get(taskId) ?? Promise.resolve(),
+    stop: (errandId) => {
+      const sw = stops.get(errandId);
+      if (sw) { sw.abort(); return 'running'; }
+      return finished.has(errandId) ? 'finished' : 'not_running';
+    },
     kill: () => {
       killSwitch.abort();
       owned.clear();

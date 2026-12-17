@@ -216,11 +216,12 @@ export function decide(
   answer: 'yes' | 'no' | 'change',
   shownHash: string,
 ): Decision {
-  // A "no" also works on an approved errand that is queued but whose worker has not begun; nothing else does.
+  // A "no" also works on an approved errand that is queued but whose worker has not begun. Stopping is a separate,
+  // always-available act (`stopErrand` in lane.ts): it never depends on the stage.
   const queuedNotStarted = ticket.state === 'running' && !ticket.workerStarted;
   if (ticket.state !== 'awaiting_approval' && !(answer === 'no' && queuedNotStarted)) {
     return { ok: false, reason: ticket.state === 'running' && answer === 'no'
-      ? 'This errand has already started, so it can no longer be cancelled here.'
+      ? 'This errand has already started; answering no no longer applies, but stopping it always works.'
       : 'This errand is not waiting for an answer.' };
   }
   if (!isResolvedRequester(by) || !ERRAND_PERMISSIONS[by.role].approve_disclosure) {

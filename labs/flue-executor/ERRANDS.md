@@ -82,6 +82,11 @@ unknown voice no, each with a reason.
 
 ## Acceptance list, test by test
 
+**Stop always works.** `stopErrand` (lane.ts) stops one errand at any stage: before it starts (it never begins), while it
+runs (the worker is told to stop, nothing more is sent, a "stopped" card is written, never run again) and after it
+finished (a no-op that says so). Its only refusal is identity: the person who asked stops it. `decide`'s "no" is the
+answer to "may this leave the box"; it is not the stop. Tests: the four `stop ...` tests in the acceptance file.
+
 All in `src/errand.acceptance.test.ts`, run by `npm run test:unit`. Each
 control was run for real: the named code was broken, the named test was seen
 to fail, the code was restored.
