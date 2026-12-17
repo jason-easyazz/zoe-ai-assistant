@@ -525,19 +525,52 @@ def test_voice_command_end_to_end_flag_off_no_four_is_not_an_edit(pick, monkeypa
     assert second.stage != "voice:reminder_correct" and _active(pick) == before
 
 
-def test_flag_off_chat_turn_awaits_nothing_for_settled_on(monkeypatch):
-    """Flag off: the chat fast-tier line reads the flag once and never awaits the settled-on path (both call sites)."""
+_SETTLED_GATE = "_is_settled_on_question(message_for_processing) and _settled_on_enabled()"
+
+
+def _run_settled_gate(chat, message, monkeypatch, gate=_SETTLED_GATE, flag_on=False):
+    """Evaluate the chat fast-tier gate exactly as written at the call sites, counting flag reads and import statements.
+    The flag read is a stub answering ``flag_on`` (typed_env's own internals are the one read, not the gate's cost)."""
+    import builtins
+
+    reads, imports = [], []
+    real_import = builtins.__import__
+    monkeypatch.setattr(chat, "_typed_flag", lambda name, *a, **k: reads.append(name) or flag_on)
+    builtins.__import__ = lambda name, *a, **k: imports.append(name) or real_import(name, *a, **k)
+    try:
+        got = eval(gate, vars(chat), {"message_for_processing": message})  # noqa: S307 - the call sites' own expression
+    finally:
+        builtins.__import__ = real_import                # plain restore: monkeypatch.setattr itself imports
+    return bool(got), reads, imports
+
+
+def test_flag_off_chat_turn_matches_the_shape_before_anything_else(monkeypatch):
+    """Review (Codex, #3006): a chat turn not shaped like "what did we settle on" pays nothing for this feature (no flag read,
+    no import, no await); a shaped turn with the flag off pays the one flag read. Both fast-tier call sites use the same gate."""
     import inspect
     from routers import chat
 
+    src = inspect.getsource(chat)
+    assert src.count(f"(await _settled_on(message_for_processing, user) if {_SETTLED_GATE} else None)") == 2
+    assert src.count("await _settled_on(") == 2          # no ungated call left
+
+    # The real read the stub below stands in for: off by default, on when set.
     monkeypatch.delenv("ZOE_REMINDER_CORRECTION", raising=False)
     assert chat._settled_on_enabled() is False
     monkeypatch.setenv("ZOE_REMINDER_CORRECTION", "1")
     assert chat._settled_on_enabled() is True
-    src = inspect.getsource(chat)
-    gated = "(await _settled_on(message_for_processing, user) if _settled_on_enabled() else None)"
-    assert src.count(gated) == 2
-    assert src.count("await _settled_on(") == 2          # no ungated call left
+
+    assert _run_settled_gate(chat, "what did we have for dinner", monkeypatch) == (False, [], [])
+    assert _run_settled_gate(chat, "What did we settle on?", monkeypatch) == (False, ["ZOE_REMINDER_CORRECTION"], [])
+    assert _run_settled_gate(chat, "what did we have for dinner", monkeypatch, flag_on=True) == (False, [], [])
+    assert _run_settled_gate(chat, "What did we settle on?", monkeypatch, flag_on=True)[0] is True
+
+    # Negative control: the old order (flag first) reads the flag on every turn, and this harness sees it.
+    flag_first = "_settled_on_enabled() and _is_settled_on_question(message_for_processing)"
+    assert _run_settled_gate(chat, "what did we have for dinner", monkeypatch, gate=flag_first)[1] == ["ZOE_REMINDER_CORRECTION"]
+
+    # Negative control for the import counter: a function-local import is seen.
+    assert _run_settled_gate(chat, "x", monkeypatch, gate="__import__('types') and False")[2] == ["types"]
 
 
 # ---- real panel transcripts (invented content): "on Friday", no comma, digit with a full stop ------------------------------------

@@ -32,6 +32,8 @@ import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
 from intent_router import in_conversation as _in_conversation
 from intent_router import settled_on_reply as _settled_on_reply
+from intent_router import is_settled_on_question as _is_settled_on_question
+from typed_env import flag as _typed_flag
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -1599,11 +1601,10 @@ async def _resolve_approval(user_id: str, approval_id: str) -> dict | None:
 
 
 def _settled_on_enabled() -> bool:
-    """ZOE_REMINDER_CORRECTION, read inline before any await: with it off a chat turn pays this one read and nothing else."""
+    """ZOE_REMINDER_CORRECTION, read only AFTER ``_is_settled_on_question`` matched at both fast-tier call sites: a turn of any
+    other shape never gets here, and a shaped turn with the flag off pays this one read and nothing else (no import, no await)."""
     try:
-        from typed_env import flag as _flag
-
-        return bool(_flag("ZOE_REMINDER_CORRECTION"))
+        return bool(_typed_flag("ZOE_REMINDER_CORRECTION"))
     except Exception:  # noqa: BLE001 - main's turn
         return False
 
@@ -1795,7 +1796,7 @@ async def chat_stream_generator(
             # only confident matches short-circuit; otherwise None → hybrid unchanged.
             try:
                 import fast_tiers as _fast_path
-                _fp_res = (await _settled_on(message_for_processing, user) if _settled_on_enabled() else None) or await _fast_path.resolve(
+                _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                     message_for_processing, user_id, session_id,
                     channel=channel,
                 )
@@ -2663,7 +2664,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 _fp_res = None
                 try:
                     import fast_tiers as _fast_path
-                    _fp_res = (await _settled_on(message_for_processing, user) if _settled_on_enabled() else None) or await _fast_path.resolve(
+                    _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                         message_for_processing, user_id, session_id,
                         channel=req_channel,
                     )

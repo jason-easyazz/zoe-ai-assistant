@@ -3153,10 +3153,16 @@ _JUST_SET_PER_MEMBER = 8               # conversations one member can have a jus
 _JUST_SET_KEY = os.urandom(32)
 
 
+def is_settled_on_question(text: str) -> bool:
+    """Whether ``text`` is shaped like "what did we settle on?" (``_SETTLED_ON_RE``). Pure: no flag, no import, no I/O, so a
+    caller matches it before anything else and any other message pays nothing more."""
+    return bool(_SETTLED_ON_RE.match(str(text or "").strip()))
+
+
 async def settled_on_reply(text: str, user: dict) -> Optional[str]:
     """The answer to "what did we settle on?" (``_SETTLED_ON_RE``) from the member's own reminder store, or None: any other
     message (no flag read), the flag off, a guest or panel account, nothing recent, or the store failing. Never raises."""
-    if not _SETTLED_ON_RE.match(str(text or "").strip()):
+    if not is_settled_on_question(text):
         return None
     try:
         if not flag("ZOE_REMINDER_CORRECTION"):
