@@ -302,51 +302,72 @@ def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
         await v._run_voice_memory_passes("I take my coffee black.", "Noted.", UID, "voice-panel-s1")
         await asyncio.sleep(0)
 
+    import typed_env
+
+    reads: list[str] = []
+    real_env_bool = typed_env.env_bool
+
+    def counting(name, *a, **k):
+        if name == "ZOE_MEMORY_IMPLICIT_SUPERSEDE":
+            reads.append(name)
+        return real_env_bool(name, *a, **k)
+
+    monkeypatch.setattr(typed_env, "env_bool", counting)
+
     for flag, expect in (("1", True), ("0", False)):
-        seen.clear()
+        seen.clear(); reads.clear()
         monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", flag)
-        # the turn arrived (its user message was saved) 30 s before the memory pass starts: that is the stamp, not "now"
         arrival = v._ArrivalRow("voice-panel-s1", "I take my coffee black.", UID)
-        arrival.arrived_at = time.time() - 30
-        v._USER_TURN_SAVED.set(arrival)
-        asyncio.run(go())
+        assert not hasattr(arrival, "arrived_at"), "the arrival row is exactly main's: no field, flag on or off"
+        t0 = time.time()
+        v._mark_voice_turn_at()                           # the turn's arrival: its ONE flag read
+        marked = v._VOICE_TURN_AT.get()
+        assert len(reads) == 1
+        if expect:
+            assert marked is not None and t0 <= marked <= time.time()
+        else:
+            assert marked is None                         # off: nothing recorded, no clock read kept
+        asyncio.run(go())                                 # the memory pass inherits the turn's answer: no second read
+        assert len(reads) == 1, reads
         assert len(seen) == 1, seen
         if expect:
-            assert seen[0]["turn_at"] == arrival.arrived_at
+            assert seen[0]["turn_at"] == marked           # = the moment the turn's user message was saved, not when the pass began
         else:
             assert "turn_at" not in seen[0]
-    v._USER_TURN_SAVED.set(None)
-    seen.clear()
+
+    # outside voice_command nothing marked the turn: the pass reads the flag once itself and stamps "now"
+    v._VOICE_TURN_AT.set(v._TURN_AT_UNSET)
+    seen.clear(); reads.clear()
     monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
     t0 = time.time()
-    asyncio.run(go())                                 # no arrival row in this context: falls back to the moment the pass runs
-    assert t0 <= seen[0]["turn_at"] <= time.time()
+    asyncio.run(go())
+    assert len(reads) == 1 and t0 <= seen[0]["turn_at"] <= time.time()
+    reads.clear(); seen.clear()
+    monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "0")
+    asyncio.run(go())
+    assert len(reads) == 1 and "turn_at" not in seen[0]
 
 
-@pytest.mark.parametrize("on,said_days_ago,retired", [
-    (True, 3, False),     # said BEFORE the row it would replace (an older turn's digest finishing late): refused
-    (True, 0, True),      # said after: retires as always
-    (False, 3, True),     # flag off: exactly main (no order check)
-])
-def test_review_edit_does_not_retire_a_row_said_later(monkeypatch, caplog, on, said_days_ago, retired):
-    """The live turn digest retires through ``review(edit)``: an edit carrying a ``said_at`` older than the row it would retire
-    writes nothing and retires nothing (flag on). Control: with the guard removed the first case retires the later row."""
-    _flag(monkeypatch, on)
+
+@pytest.mark.parametrize("old_class,retired", [(ma.MODEL_FROM_TRANSCRIPT, True), (ma.USER_STATED, False)])
+def test_review_edit_lets_a_higher_standing_earlier_statement_through(monkeypatch, old_class, retired):
+    """"Said later wins" sits below authority: an edit said BEFORE the row, written from the user's own words, still edits a row
+    that is only an inference (the nightly user statement over a later inference), but not a row of the same standing.
+    Control: dropping the authority exception refuses the first case."""
+    monkeypatch.setenv(ma.OBSERVATION_GATE_ENV, "off")
+    _flag(monkeypatch, True)
     svc, col = _svc(monkeypatch)
-    caplog.set_level("INFO")
-    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=said_days_ago)).timestamp()
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).timestamp()
 
     async def go():
         current = await _seed(svc, col, "User lives in Hobart.", days_ago=2, memory_type="fact")
+        col.rows[current][1].update(authority_class=old_class)
         new = await svc.review(current, decision="edit", actor="turn_digest", edits="User lives in Dunedin.",
-                               metadata={"said_at": said})
+                               anchor_text="I live in Dunedin.", metadata={"said_at": said})
         return current, new
 
     current, new = asyncio.run(go())
-    assert (col.rows[current][1]["status"] == "superseded") is retired
-    assert (new is not None) is retired
-    if on and not retired:
-        assert "SUPERSEDE_ORDER_REFUSED" in caplog.text and "op=review_edit" in caplog.text and "Dunedin" not in caplog.text
+    assert (col.rows[current][1]["status"] == "superseded") is retired and (new is not None) is retired
 
 
 def test_non_finite_times_are_junk_not_a_time():

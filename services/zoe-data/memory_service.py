@@ -3765,7 +3765,11 @@ class MemoryService:
             # Said-later-wins (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on; off is this one flag read): an edit made from a statement the
             # person said BEFORE the row it would retire (a late-finishing older turn digest) retires nothing and writes nothing.
             from typed_env import env_bool as _env_bool
-            if new_id != mem_id and _env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) and _temporal.said_before(new_meta, current.metadata):
+            # ...unless the edit's authority STRICTLY outranks the row: "said later wins" sits below authority (the nightly digest
+            # relies on that for a user statement over a later inference), so an earlier but higher-standing statement still edits.
+            if (new_id != mem_id and _env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False)
+                    and _temporal.said_before(new_meta, current.metadata)
+                    and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)):
                 logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=review_edit", user_id, mem_id)
                 return None
             # Write the NEW row FIRST, then mark the old one superseded — the same
