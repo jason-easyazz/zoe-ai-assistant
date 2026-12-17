@@ -305,14 +305,14 @@ def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
     import typed_env
 
     reads: list[str] = []
-    real_env_bool = typed_env.env_bool
+    real_flag = typed_env.flag
 
     def counting(name, *a, **k):
         if name == "ZOE_MEMORY_IMPLICIT_SUPERSEDE":
             reads.append(name)
-        return real_env_bool(name, *a, **k)
+        return real_flag(name, *a, **k)
 
-    monkeypatch.setattr(typed_env, "env_bool", counting)
+    monkeypatch.setattr(typed_env, "flag", counting)
 
     for flag, expect in (("1", True), ("0", False)):
         seen.clear(); reads.clear()
