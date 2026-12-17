@@ -3767,9 +3767,11 @@ class MemoryService:
             from typed_env import flag as _flag
             # ...unless the edit's authority STRICTLY outranks the row: "said later wins" sits below authority (the nightly digest
             # relies on that for a user statement over a later inference), so an earlier but higher-standing statement still edits.
-            if (new_id != mem_id and _flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+            # The order test is pure and runs first: an edit carrying no earlier said_at (every flag-off write) never reads the flag.
+            if (new_id != mem_id
                     and _temporal.said_before(new_meta, current.metadata)
-                    and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)):
+                    and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)
+                    and _flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")):
                 logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=review_edit", user_id, mem_id)
                 return None
             # Write the NEW row FIRST, then mark the old one superseded — the same

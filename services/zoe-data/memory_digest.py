@@ -681,13 +681,14 @@ def log_row(lane: str, user_id: str, ref, outcome: str) -> None:
         pass
 
 
-def _implicit_change_cue(user_message: str) -> str | None:
+def _implicit_change_cue(user_message: str, enabled: bool | None = None) -> str | None:
     """The utterance's change-of-state cue when ZOE_MEMORY_IMPLICIT_SUPERSEDE is on,
-    else None (memory_supersede; off = the turn digest is unchanged)."""
+    else None (memory_supersede; off = the turn digest is unchanged). ``enabled`` is the caller's already-read flag
+    (the turn digest reads it once); ``None`` = read it here."""
     try:
         import memory_supersede
 
-        return memory_supersede.utterance_cue(user_message) if memory_supersede.enabled() else None
+        return memory_supersede.utterance_cue(user_message) if (memory_supersede.enabled() if enabled is None else enabled) else None
     except Exception:
         return None
 
@@ -950,11 +951,12 @@ def _then_quote_retire(fn):
     (``user_erase_gate.scheduled_here``): the post-turn task's own snapshot, taken when the turn's work was queued, when it has one."""
     @functools.wraps(fn)
     async def wrapper(user_id, user_message, assistant_response="", *, session_id=None, source="turn_digest",
-                      speaker_verified=None, turn_at=None):
+                      speaker_verified=None, turn_at=None, implicit_on=None):
         with erase_gate.scheduled_here(user_id):
-            # ``turn_at`` only when the caller passed one: every other turn calls the digest exactly as before
+            # ``turn_at`` / ``implicit_on`` only when the caller passed one: every other turn calls the digest exactly as before
             result = await fn(user_id, user_message, assistant_response, session_id=session_id, source=source,
-                              speaker_verified=speaker_verified, **({"turn_at": turn_at} if turn_at is not None else {}))
+                              speaker_verified=speaker_verified, **({"turn_at": turn_at} if turn_at is not None else {}),
+                              **({"implicit_on": implicit_on} if implicit_on is not None else {}))
             return await _quote_retire_pass(result, user_id, user_message, source, speaker_verified)
     return wrapper
 
@@ -979,8 +981,12 @@ async def run_turn_digest(
     source: str = "turn_digest",
     speaker_verified: bool | None = None,
     turn_at: float | None = None,
+    implicit_on: bool | None = None,
 ) -> dict:
     """LLM fact extraction on a single conversation exchange.
+
+    ``implicit_on`` is the caller's already-read answer for ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (the voice lane reads the flag ONCE at
+    arrival and passes it down); ``None`` = the caller did not read it, so the digest reads it itself, once.
 
     Runs in the background after every chat/voice turn. Catches nuanced facts
     that regex patterns miss without waiting for the nightly batch digest.
@@ -992,7 +998,8 @@ async def run_turn_digest(
     # saved), else the moment the digest starts. Every row it writes carries it as ``said_at``, so the nightly re-read never
     # mistakes the row for a later statement. Off: nothing is stamped (the rows are exactly main's).
     import memory_supersede as _ms
-    turn_said_meta = ({"said_at": float(turn_at) if turn_at else time.time()} if _ms.enabled() else {})
+    implicit = _ms.enabled() if implicit_on is None else bool(implicit_on)       # the turn's one read when the caller made none
+    turn_said_meta = ({"said_at": float(turn_at) if turn_at else time.time()} if implicit else {})
 
     # Nobody identified (a guest / an unrecognised voice): nothing durable is filed, for anyone. The words cannot be attributed
     # to a member later without proof, and the shared guest bucket is not a person's memory (DISCARD; the model call is saved too).
@@ -1154,7 +1161,7 @@ async def run_turn_digest(
         turn_excerpt = " ".join(user_message.split())
         # Implicit supersede (gap #4, flag-dark ZOE_MEMORY_IMPLICIT_SUPERSEDE): None
         # unless the flag is on AND the user's own words carry a change-of-state cue.
-        change_cue = _implicit_change_cue(user_message)
+        change_cue = _implicit_change_cue(user_message, implicit)
         changed_refs: list = []
         fresh_candidates: list = []
         existing_rows = None  # approved rows, read once, only for a cue turn

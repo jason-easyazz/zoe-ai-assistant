@@ -3796,7 +3796,8 @@ async def _run_voice_memory_passes(
         _marked = _VOICE_TURN_AT.get()
         if _marked is _TURN_AT_UNSET:
             _marked = time.time() if _flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None
-        _turn_kw = {"turn_at": _marked} if _marked is not None else {}
+        # the turn's one answer goes down into the digest, which then reads the flag NOT at all (``implicit_on``)
+        _turn_kw = {"implicit_on": _marked is not None, **({"turn_at": _marked} if _marked is not None else {})}
         import voice_session as _vs_strict
 
         if speaker_verified is False and _vs_strict.pin_window_strict():

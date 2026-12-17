@@ -330,6 +330,7 @@ def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
         asyncio.run(go())                                 # the memory pass inherits the turn's answer: no second read
         assert len(reads) == 1, reads
         assert len(seen) == 1, seen
+        assert seen[0]["implicit_on"] is expect          # the turn's one answer goes down into the digest
         if expect:
             assert seen[0]["turn_at"] == marked           # = the moment the turn's user message was saved, not when the pass began
         else:
@@ -368,6 +369,76 @@ def test_review_edit_lets_a_higher_standing_earlier_statement_through(monkeypatc
 
     current, new = asyncio.run(go())
     assert (col.rows[current][1]["status"] == "superseded") is retired and (new is not None) is retired
+
+
+class _CountingEnviron(dict):
+    """os.environ that counts every access of one key, by any path (env_bool, typed_env.flag, os.environ.get, in, [...])."""
+
+    def __init__(self, base, key):
+        super().__init__(base)
+        self.key, self.reads = key, 0
+
+    def get(self, k, *a):
+        self.reads += k == self.key
+        return super().get(k, *a)
+
+    def __getitem__(self, k):
+        self.reads += k == self.key
+        return super().__getitem__(k)
+
+    def __contains__(self, k):
+        self.reads += k == self.key
+        return super().__contains__(k)
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_a_whole_voice_turn_reads_the_flag_once_through_the_real_digest(monkeypatch, flag_on):
+    """The UNSTUBBED path: arrival mark -> voice memory pass -> the real ``run_turn_digest`` (and the service under it). Every
+    read of ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` by ANY path is counted at os.environ: exactly one per turn, flag on or off.
+
+    Reads of the flag a voice turn can reach, by site (the rest are nightly or chat-only):
+      routers/voice_tts.py _mark_voice_turn_at ........ every turn (the one read)
+      routers/voice_tts.py _run_voice_memory_passes ... only when nothing marked the turn (outside voice_command)
+      memory_digest.run_turn_digest / _implicit_change_cue ... use the passed-down answer (``implicit_on``): no read
+      memory_service.review (edit order guard) ........ only after a pure order test says it would refuse (flag-off writes never)
+      memory_digest.run_memory_digest, memory_supersede nightly ... nightly only
+    Control: with ``implicit_on`` not passed down the digest reads again (2 reads, off or on)."""
+    import os
+    import types as _types
+
+    from test_memory_implicit_supersede import RACE_FACTS, SAY, _patch_llm
+    import memory_extractor
+    import person_extractor
+    import person_extractor_llm
+    import latent_intent_detector
+    import struggle_detector
+    from routers import voice_tts as v
+
+    _flag(monkeypatch, flag_on)
+    svc, col = _svc(monkeypatch)
+    _patch_llm(monkeypatch, RACE_FACTS)
+
+    async def quiet(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(memory_extractor, "extract_and_ingest", quiet)
+    monkeypatch.setattr(person_extractor, "process_text", quiet)
+    monkeypatch.setattr(person_extractor_llm, "process_text_llm", quiet)
+    monkeypatch.setattr(latent_intent_detector, "detect_and_store", quiet)
+    monkeypatch.setattr(struggle_detector, "observe", lambda *a, **k: False)
+    monkeypatch.setattr(v, "_spawn_bg", lambda coro: asyncio.get_event_loop().create_task(coro))
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+
+    async def turn():
+        v._mark_voice_turn_at()                                 # the arrival, as voice_command makes it
+        await v._run_voice_memory_passes(SAY, "Noted.", UID, "voice-panel-s1")
+        await asyncio.sleep(0)
+
+    asyncio.run(turn())
+    assert counting.reads == 1, counting.reads
+    stamped = [m for _d, m in col.rows.values() if "said_at" in m]
+    assert bool(stamped) is flag_on                             # the flag really took effect on the real digest
 
 
 def test_non_finite_times_are_junk_not_a_time():
