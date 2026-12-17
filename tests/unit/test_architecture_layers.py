@@ -8,9 +8,12 @@ fails while an existing one is documented:
    side effects) into the domain code and makes cycles likely.
 2. WEB FRAMEWORK: ``fastapi`` / ``starlette`` are imported only in ``routers/``, ``middleware/``, ``main.py`` and the
    named modules below (mostly auth/guard helpers that raise ``HTTPException``).
-3. OUTBOUND HTTP: ``httpx`` / ``requests`` / ``aiohttp`` / ``urllib3`` / ``urllib.request`` are imported only in
-   the named modules, so a new network egress point is a deliberate, reviewed addition.
-4. SETTINGS: direct ``os.environ`` / ``os.getenv`` reads whose key is NOT a literal ``ZOE_*`` name (a literal ``ZOE_*``
+3. OUTBOUND NETWORK: ``httpx`` / ``requests`` / ``aiohttp`` / ``urllib3`` / ``urllib.request`` / ``http.client`` /
+   ``websockets`` are imported (any ``import`` / ``from`` form, aliased or not), and ``socket.socket`` /
+   ``socket.create_connection`` are used, only in the named modules, so a new network egress point is a deliberate,
+   reviewed addition. It does NOT claim dynamic access (``importlib.import_module``, ``__import__``) or a bare
+   ``import urllib`` / ``import http`` followed by attribute access to the submodule.
+4. SETTINGS: direct ``os.environ`` / ``os.environb`` / ``os.getenv`` / ``os.getenvb`` reads whose key is NOT a literal ``ZOE_*`` name (a literal ``ZOE_*``
    key is already ratcheted by ``tests/unit/test_flag_registry.py``; this covers the rest and computed keys).
    New settings go through ``services/zoe-data/typed_env.py``.
 
@@ -40,7 +43,7 @@ pytestmark = pytest.mark.ci_safe
 
 _ROOT = Path(__file__).resolve().parents[2] / "services" / "zoe-data"
 _SKIP_DIRS = {"tests", "alembic", "__pycache__"}
-_HTTP_ROOTS = {"httpx", "requests", "aiohttp", "urllib3"}
+_HTTP_ROOTS = {"httpx", "requests", "aiohttp", "urllib3", "websockets"}
 _FW_ROOTS = {"fastapi", "starlette"}
 
 # --- pinned exceptions: module (relative to services/zoe-data) -> the EXACT sorted symbols (imported module name, or the
@@ -94,7 +97,7 @@ FRAMEWORK_IMPORTS = {
 
 HTTP_IMPORTS = {
     'action_doors.py': ('httpx',),
-    'agent_safety.py': ('urllib.request',),
+    'agent_safety.py': ('http.client', 'socket.create_connection', 'urllib.request'),
     'agent_sync.py': ('httpx',),
     'auth.py': ('httpx',),
     'auth_handoff.py': ('httpx', 'httpx', 'httpx'),
@@ -111,21 +114,25 @@ HTTP_IMPORTS = {
     'intent_classifier_llm.py': ('httpx',),
     'intent_router.py': ('httpx', 'httpx', 'httpx', 'httpx'),
     'latent_intent_detector.py': ('httpx',),
+    'livekit_aiortc.py': ('websockets',),
     'log_throttle.py': ('httpx',),
     'ma_ondemand.py': ('httpx',),
-    'main.py': ('httpx',),
-    'mcp_server.py': ('httpx',),
+    'main.py': ('httpx', 'socket.socket'),
+    'mcp_server.py': ('httpx', 'socket.create_connection'),
     'memory_digest.py': ('httpx',),
     'memory_retire.py': ('httpx',),
+    'middleware/host_origin.py': ('socket.socket',),
     'multica_autopilot_sync.py': ('httpx',),
     'multica_client.py': ('httpx',),
     'multica_webhook_emitter.py': ('httpx',),
+    'music_oauth.py': ('websockets', 'websockets'),
     'music_service.py': ('httpx',),
     'night_mind.py': ('httpx', 'httpx'),
     'nlu_extractor.py': ('httpx',),
     'omi_day_review.py': ('httpx', 'httpx'),
     'omi_repass_clean.py': ('httpx',),
     'omnigent_issue_executor.py': ('urllib.request',),
+    'os_shadow.py': ('socket.socket',),
     'person_extractor_llm.py': ('httpx',),
     'plan_loop_planner.py': ('httpx',),
     'presence/ha_presence.py': ('httpx',),
@@ -151,7 +158,7 @@ HTTP_IMPORTS = {
     'ui_compose.py': ('httpx',),
     'user_portrait.py': ('httpx',),
     'web_search_provider.py': ('httpx',),
-    'ytmusic_signin.py': ('httpx',),
+    'ytmusic_signin.py': ('httpx', 'socket.socket'),
     'zoe_agent.py': ('httpx', 'urllib.request'),
     'zoe_flue_client.py': ('httpx', 'httpx', 'httpx', 'httpx', 'httpx', 'httpx'),
     'zoe_ui_components.py': ('httpx',),
@@ -322,10 +329,50 @@ def find_framework_imports(root: Path):
     return _import_sites(root, m)
 
 
+def _is_http_module(name: str) -> bool:
+    return (name.split(".")[0] in _HTTP_ROOTS or name == "urllib.request" or name.startswith("urllib.request.")
+            or name == "http.client" or name.startswith("http.client."))
+
+
+_SOCKET_EGRESS = {"socket", "create_connection"}
+
+
+def _socket_sites(root: Path):
+    """Raw-socket egress: ``socket.socket`` / ``socket.create_connection``, one site per (module, symbol), at its first use.
+
+    Found as ``import socket [as s]`` then ``s.socket`` / ``s.create_connection``, as ``from socket import socket,
+    create_connection [as x]`` (the import is the site), and as ``from socket import *`` (symbol ``socket.*``).
+    A bare ``import socket`` that never opens one is not a site (``socket`` also does name lookups and option constants).
+    """
+    out = []
+    for rel, p in _py_files(root):
+        tree = _parse(p)
+        mod_names, first = set(), {}
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                mod_names |= {a.asname or "socket" for a in n.names if a.name == "socket"}
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "socket":
+                for a in n.names:
+                    sym = "socket.*" if a.name == "*" else f"socket.{a.name}"
+                    if a.name == "*" or a.name in _SOCKET_EGRESS:
+                        first[sym] = min(first.get(sym, n.lineno), n.lineno)
+        for n in ast.walk(tree):
+            if (isinstance(n, ast.Attribute) and n.attr in _SOCKET_EGRESS and isinstance(n.value, ast.Name)
+                    and n.value.id in mod_names):
+                sym = f"socket.{n.attr}"
+                first[sym] = min(first.get(sym, n.lineno), n.lineno)
+        out.extend((rel, line, sym) for sym, line in first.items())
+    return out
+
+
 def find_http_imports(root: Path):
-    def m(rel, name):
-        return name.split(".")[0] in _HTTP_ROOTS or name == "urllib.request" or name.startswith("urllib.request.")
-    return _import_sites(root, m)
+    """Outbound-network sites: HTTP client modules (httpx, requests, aiohttp, urllib3, urllib.request, http.client,
+    websockets; every ``import``/``from`` form, aliased or not) plus raw-socket egress (see ``_socket_sites``).
+    NOT covered, by design: dynamic access (``importlib.import_module``, ``__import__``) and a bare ``import urllib`` /
+    ``import http`` followed by attribute access to the submodule."""
+    sites = _import_sites(root, lambda rel, name: _is_http_module(name)) + _socket_sites(root)
+    sites.sort(key=lambda site: (site[0], site[1]))
+    return sites
 
 
 def _os_bindings(tree: ast.AST):
@@ -340,10 +387,13 @@ def _os_bindings(tree: ast.AST):
                     os_names.add("os")  # ``import os.path`` binds the name ``os``
         elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "os":
             for a in n.names:
-                if a.name == "environ":
-                    environ_names.add(a.asname or "environ")
-                elif a.name == "getenv":
-                    getenv_names.add(a.asname or "getenv")
+                if a.name in ("environ", "environb"):
+                    environ_names.add(a.asname or a.name)
+                elif a.name in ("getenv", "getenvb"):
+                    getenv_names.add(a.asname or a.name)
+                elif a.name == "*":  # ``from os import *`` binds all four under their own names
+                    environ_names |= {"environ", "environb"}
+                    getenv_names |= {"getenv", "getenvb"}
     return os_names, environ_names, getenv_names
 
 
@@ -364,7 +414,7 @@ def find_env_reads(root: Path):
 
         def is_environ(v):
             return ((isinstance(v, ast.Name) and v.id in environ_names)
-                    or (isinstance(v, ast.Attribute) and v.attr == "environ"
+                    or (isinstance(v, ast.Attribute) and v.attr in ("environ", "environb")
                         and isinstance(v.value, ast.Name) and v.value.id in os_names))
 
         parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
@@ -377,7 +427,7 @@ def find_env_reads(root: Path):
         for n in ast.walk(tree):
             if isinstance(n, ast.Call):  # os.getenv(k) / getenv(k)
                 f = n.func
-                if ((isinstance(f, ast.Attribute) and f.attr == "getenv" and isinstance(f.value, ast.Name)
+                if ((isinstance(f, ast.Attribute) and f.attr in ("getenv", "getenvb") and isinstance(f.value, ast.Name)
                      and f.value.id in os_names) or (isinstance(f, ast.Name) and f.id in getenv_names)):
                     add(n, n.args[0] if n.args else None)
             elif is_environ(n):  # EVERY use of the environ mapping itself, classified by how it is used
@@ -515,6 +565,96 @@ def test_control_relative_upward_imports_are_detected(tmp_path):
                    ("routers/r.py", 3, "main"), ("svc.py", 1, "routers.notes"), ("svc.py", 2, "main")]
     problems = judge(find_upward_imports(root), {}, "upward import", _FIX_UP)
     assert len(problems) == 6 and any("pkg/a.py:1" in p for p in problems)
+
+
+@pytest.mark.parametrize("src,symbols", [
+    ("import http.client\n", ["http.client"]),
+    ("import http.client as hc\n", ["http.client"]),
+    ("from http import client\n", ["http.client"]),
+    ("from http import client as hc\n", ["http.client"]),
+    ("from http.client import HTTPSConnection\n", ["http.client"]),
+    ("from http.client import *\n", ["http.client"]),
+    ("import urllib.request\n", ["urllib.request"]),
+    ("import urllib.request as ur\n", ["urllib.request"]),
+    ("from urllib import request\n", ["urllib.request"]),
+    ("from urllib.request import urlopen\n", ["urllib.request"]),
+    ("import urllib3\n", ["urllib3"]),
+    ("import urllib3 as u3\n", ["urllib3"]),
+    ("from urllib3 import PoolManager\n", ["urllib3"]),
+    ("import requests\n", ["requests"]),
+    ("import requests as r\n", ["requests"]),
+    ("from requests import get\n", ["requests"]),
+    ("from requests import *\n", ["requests"]),
+    ("import httpx\n", ["httpx"]),
+    ("import httpx as hx\n", ["httpx"]),
+    ("from httpx import AsyncClient\n", ["httpx"]),
+    ("from httpx import *\n", ["httpx"]),
+    ("import aiohttp\n", ["aiohttp"]),
+    ("import aiohttp.client as ac\n", ["aiohttp.client"]),
+    ("from aiohttp import ClientSession\n", ["aiohttp"]),
+    ("from aiohttp import *\n", ["aiohttp"]),
+    ("import websockets\n", ["websockets"]),
+    ("import websockets.client\n", ["websockets.client"]),
+    ("import websockets as ws\n", ["websockets"]),
+    ("from websockets import connect\n", ["websockets"]),
+    ("from websockets.client import connect\n", ["websockets.client"]),
+    ("from websockets import *\n", ["websockets"]),
+    ("import socket\nsocket.create_connection(('h', 1))\n", ["socket.create_connection"]),
+    ("import socket\ns = socket.socket()\n", ["socket.socket"]),
+    ("import socket as sk\nsk.create_connection(a)\nsk.socket()\n", ["socket.create_connection", "socket.socket"]),
+    ("from socket import create_connection\n", ["socket.create_connection"]),
+    ("from socket import socket\n", ["socket.socket"]),
+    ("from socket import socket as S, create_connection as cc\n", ["socket.create_connection", "socket.socket"]),
+    ("from socket import *\n", ["socket.*"]),
+])
+def test_control_every_named_outbound_form_is_detected(tmp_path, src, symbols):
+    """One synthetic source per form the ratchet claims: the scanner must flag exactly these symbols, and an empty pin fails."""
+    root = _tree(tmp_path, {"svc.py": src})
+    sites = find_http_imports(root)
+    assert sorted(s[2] for s in sites) == sorted(symbols)
+    assert judge(sites, {}, "outbound network", "FIX")
+
+
+def test_control_bare_socket_import_and_dynamic_access_are_not_claimed(tmp_path):
+    """The stated limits: a bare ``import socket`` (name lookups, constants) is not egress, and dynamic access is not covered."""
+    root = _tree(tmp_path, {"svc.py": "import socket\nsocket.gethostname()\nx = socket.AF_INET\n"
+                                       "import importlib\nm = importlib.import_module('httpx')\nn = __import__('requests')\n"})
+    assert find_http_imports(root) == []
+
+
+@pytest.mark.parametrize("src,symbols", [
+    ("import os\nos.getenv('DB')\n", ["'DB'"]),
+    ("import os\nos.getenvb(b'DB')\n", ["b'DB'"]),
+    ("import os as o\no.getenv('DB')\n", ["'DB'"]),
+    ("import os as o\no.getenvb(b'DB')\n", ["b'DB'"]),
+    ("import os as o\no.environ['DB']\n", ["'DB'"]),
+    ("import os as o\no.environb[b'DB']\n", ["b'DB'"]),
+    ("import os\nos.environ.get('DB')\n", ["'DB'"]),
+    ("import os\nos.environb.get(b'DB')\n", ["b'DB'"]),
+    ("import os\nos.environ['DB']\n", ["'DB'"]),
+    ("import os\nos.environb[b'DB']\n", ["b'DB'"]),
+    ("import os\nx = 'DB' in os.environ\n", ["'DB'"]),
+    ("import os\nx = b'DB' in os.environb\n", ["b'DB'"]),
+    ("import os\nx = os.environ.copy()\n", ["os.environ.copy (whole environment)"]),
+    ("import os\nx = os.environb.copy()\n", ["os.environb.copy (whole environment)"]),
+    ("from os import getenv\ngetenv('DB')\n", ["'DB'"]),
+    ("from os import getenvb as g\ng(b'DB')\n", ["b'DB'"]),
+    ("from os import environ\nenviron['DB']\n", ["'DB'"]),
+    ("from os import environb as e\ne[b'DB']\n", ["b'DB'"]),
+    ("from os import environ\nx = 'DB' in environ\n", ["'DB'"]),
+    ("from os import environ\nx = environ.copy()\n", ["environ.copy (whole environment)"]),
+    ("from os import *\ngetenv('DB')\n", ["'DB'"]),
+    ("from os import *\ngetenvb(b'DB')\n", ["b'DB'"]),
+    ("from os import *\nenviron['DB']\n", ["'DB'"]),
+    ("from os import *\nenvironb[b'DB']\n", ["b'DB'"]),
+])
+def test_control_every_named_env_form_is_detected(tmp_path, src, symbols):
+    """One synthetic source per form the ratchet claims (getenv, getenvb, environ, environb, .get, [...], ``in``, .copy(),
+    aliases and from-imports): flagged with its key, and an empty pin fails."""
+    root = _tree(tmp_path, {"svc.py": src})
+    sites = find_env_reads(root)
+    assert [s[2] for s in sites] == symbols
+    assert judge(sites, {}, "env", "FIX")
 
 
 def test_control_framework_import_is_detected(tmp_path):
