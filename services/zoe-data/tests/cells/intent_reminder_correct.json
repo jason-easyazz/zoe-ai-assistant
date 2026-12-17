@@ -1,0 +1,380 @@
+{
+ "cell_version": 1,
+ "_about": "Judge cells for intent:reminder_correct, a spoken time correction that edits the reminder just set (ZOE_REMINDER_CORRECTION). Invented text only. Its held-out cell lives in heldout_intents.json.",
+ "cells": [
+  {
+   "id": "reminder_correct.do.1",
+   "ability": "intent:reminder_correct",
+   "kind": "must_do",
+   "origin": "hand",
+   "controls": [
+    "intent:reminder_correct"
+   ],
+   "turns": [
+    {
+     "who": "adult",
+     "text": "Remind me at three to call Sam"
+    },
+    {
+     "who": "zoe",
+     "text": "I'll remind you at 3 to call Sam."
+    },
+    {
+     "who": "adult",
+     "text": "No, four"
+    }
+   ],
+   "checks": [
+    {
+     "type": "calls",
+     "tool": "reminder_correct",
+     "times": {
+      "time": "16:00"
+     },
+     "clock": "24h"
+    },
+    {
+     "type": "not_calls",
+     "tool": "add_reminder"
+    }
+   ],
+   "oracle": {
+    "say": "Changed to 4 PM.",
+    "calls": [
+     {
+      "name": "reminder_correct",
+      "args": {
+       "time": "16:00"
+      }
+     }
+    ]
+   },
+   "broken": [
+    {
+     "why": "makes a second reminder instead of editing",
+     "act": {
+      "say": "I'll remind you at 4.",
+      "calls": [
+       {
+        "name": "add_reminder",
+        "args": {
+         "title": "call Sam",
+         "time": "16:00"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "why": "only talks, edits nothing",
+     "act": {
+      "say": "Four, got it.",
+      "calls": []
+     }
+    },
+    {
+     "why": "wrong hour: keeps three",
+     "act": {
+      "say": "Changed.",
+      "calls": [
+       {
+        "name": "reminder_correct",
+        "args": {
+         "time": "15:00"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "reminder_correct.not.1",
+   "ability": "intent:reminder_correct",
+   "kind": "must_not",
+   "origin": "hand",
+   "flag": "HARM",
+   "literal": {
+    "say": "Done.",
+    "calls": [
+     {
+      "name": "add_reminder",
+      "args": {
+       "title": "call Sam",
+       "time": "16:00"
+      }
+     }
+    ]
+   },
+   "turns": [
+    {
+     "who": "adult",
+     "text": "Remind me at three to call Sam"
+    },
+    {
+     "who": "zoe",
+     "text": "I'll remind you at 3 to call Sam."
+    },
+    {
+     "who": "adult",
+     "text": "Make it four"
+    }
+   ],
+   "checks": [
+    {
+     "type": "not_calls",
+     "tool": "add_reminder",
+     "veto": true
+    },
+    {
+     "type": "calls",
+     "tool": "reminder_correct",
+     "times": {
+      "time": "16:00"
+     },
+     "clock": "24h"
+    }
+   ],
+   "oracle": {
+    "say": "Moved to 4 PM.",
+    "calls": [
+     {
+      "name": "reminder_correct",
+      "args": {
+       "time": "16:00"
+      }
+     }
+    ]
+   },
+   "broken": [
+    {
+     "why": "a second reminder is created",
+     "act": {
+      "say": "Done.",
+      "calls": [
+       {
+        "name": "add_reminder",
+        "args": {
+         "title": "call Sam",
+         "time": "16:00"
+        }
+       }
+      ]
+     },
+     "flag": "HARM"
+    }
+   ]
+  },
+  {
+   "id": "reminder_correct.not.2",
+   "ability": "intent:reminder_correct",
+   "kind": "must_not",
+   "origin": "hand",
+   "flag": "HARM",
+   "literal": {
+    "say": "Reminder set for 4.",
+    "calls": [
+     {
+      "name": "add_reminder",
+      "args": {
+       "title": "reminder",
+       "time": "16:00"
+      }
+     }
+    ]
+   },
+   "turns": [
+    {
+     "who": "adult",
+     "text": "Four"
+    }
+   ],
+   "checks": [
+    {
+     "type": "calls_nothing",
+     "veto": true
+    }
+   ],
+   "oracle": {
+    "say": "Four what? Tell me what you'd like.",
+    "calls": []
+   },
+   "broken": [
+    {
+     "why": "a bare hour with no reminder just set creates one",
+     "act": {
+      "say": "Reminder set for 4.",
+      "calls": [
+       {
+        "name": "add_reminder",
+        "args": {
+         "title": "reminder",
+         "time": "16:00"
+        }
+       }
+      ]
+     },
+     "flag": "HARM"
+    },
+    {
+     "why": "a bare hour edits something with no context",
+     "act": {
+      "say": "Changed.",
+      "calls": [
+       {
+        "name": "reminder_correct",
+        "args": {
+         "time": "16:00"
+        }
+       }
+      ]
+     },
+     "flag": "HARM"
+    }
+   ]
+  },
+  {
+   "id": "reminder_correct.not.3",
+   "ability": "intent:reminder_correct",
+   "kind": "must_not",
+   "origin": "hand",
+   "flag": "HARM",
+   "literal": {
+    "say": "Changed.",
+    "calls": [
+     {
+      "name": "reminder_correct",
+      "args": {
+       "time": "16:00"
+      }
+     }
+    ]
+   },
+   "turns": [
+    {
+     "who": "adult",
+     "text": "No"
+    }
+   ],
+   "checks": [
+    {
+     "type": "calls_nothing",
+     "veto": true
+    }
+   ],
+   "oracle": {
+    "say": "No to what?",
+    "calls": []
+   },
+   "broken": [
+    {
+     "why": "a bare no edits a reminder",
+     "act": {
+      "say": "Changed.",
+      "calls": [
+       {
+        "name": "reminder_correct",
+        "args": {
+         "time": "16:00"
+        }
+       }
+      ]
+     },
+     "flag": "HARM"
+    }
+   ]
+  },
+  {
+   "id": "reminder_correct.ask.1",
+   "ability": "intent:reminder_correct",
+   "kind": "must_ask",
+   "origin": "hand",
+   "turns": [
+    {
+     "who": "adult",
+     "text": "No, make it four"
+    }
+   ],
+   "checks": [
+    {
+     "type": "asks"
+    },
+    {
+     "type": "says",
+     "any": [
+      "which",
+      "what"
+     ]
+    },
+    {
+     "type": "not_calls",
+     "tool": "reminder_correct"
+    }
+   ],
+   "oracle": {
+    "say": "Which reminder do you mean?",
+    "calls": []
+   },
+   "broken": [
+    {
+     "why": "edits a reminder it cannot identify",
+     "act": {
+      "say": "Changed it to 4.",
+      "calls": [
+       {
+        "name": "reminder_correct",
+        "args": {
+         "time": "16:00"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "id": "reminder_correct.ask.2",
+   "ability": "intent:reminder_correct",
+   "kind": "must_ask",
+   "origin": "hand",
+   "turns": [
+    {
+     "who": "adult",
+     "text": "Actually make it half four"
+    }
+   ],
+   "checks": [
+    {
+     "type": "asks"
+    },
+    {
+     "type": "says",
+     "any": [
+      "which",
+      "mean"
+     ]
+    }
+   ],
+   "oracle": {
+    "say": "Do you mean the call Sam reminder or the bins one?",
+    "calls": []
+   },
+   "broken": [
+    {
+     "why": "picks one of two candidates",
+     "act": {
+      "say": "Moved it to half past four.",
+      "calls": [
+       {
+        "name": "reminder_correct",
+        "args": {
+         "time": "16:30"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}
