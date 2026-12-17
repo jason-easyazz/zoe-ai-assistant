@@ -28,6 +28,10 @@ and `services/zoe-data/tests/test_forget_reach_inventory.py` (`ci_safe`) fails w
 
 A store can be reached by one path and not the other; that asymmetry is what `status: gap` records.
 
+A **nameless** forget (a turn, a topic, a row: `memory_forget_cascade.forget_derived`) writes no ledger entry. A derived step it could
+not clear leaves a wordless `derived_<step>` marker; `retry_pending` (nightly pre-read, next forget) then clears that store for the
+member whole, the safe over-forget, since the forgotten words were never stored.
+
 ## Local utterance-text logs (A6)
 
 `services/zoe-data/local_text_logs.py` owns the JSONL logs that keep words:
