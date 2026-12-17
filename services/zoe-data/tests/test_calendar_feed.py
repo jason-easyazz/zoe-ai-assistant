@@ -820,6 +820,27 @@ def test_disconnect_leaves_zero_rows_and_zero_offers(db):
 
 
 @needs_ics
+def test_disconnect_removes_only_the_members_own_rows_and_detaches_anothers(db):
+    """Ben's event (and his own series: a parent and an override) sits in Ann's feed calendar. Ann's disconnect removes Ann's rows
+    and her calendar; Ben's rows are kept whole, only detached (``calendar_id`` cleared), their series link untouched. Control: the
+    pre-fix disconnect (every row in the calendar) deletes Ben's three rows, and this test fails on it."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    cal = db.one("SELECT id FROM calendars WHERE user_id = 'ann'")
+    ins = ("INSERT INTO events (id, user_id, title, start_date, calendar_id, series_id, visibility) "
+           "VALUES (?, 'ben', ?, '2026-12-14', ?, ?, 'family')")
+    db.conn.execute(ins, ("ben-parent", "Ben's swim lesson", cal, None))
+    db.conn.execute(ins, ("ben-override", "Ben's swim lesson (moved)", cal, "ben-parent"))
+    db.conn.execute(ins, ("ben-elsewhere", "Ben's swim lesson (pool B)", None, "ben-parent"))
+    db.conn.commit()
+    assert run(feed.disconnect_feed(a)) > 0
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0
+    assert db.one("SELECT COUNT(*) FROM calendars") == 0
+    assert set(db.rows("SELECT id, calendar_id, series_id FROM events WHERE user_id = 'ben'")) == {
+        ("ben-parent", None, None), ("ben-override", None, "ben-parent"), ("ben-elsewhere", None, "ben-parent")}
+
+
+@needs_ics
 def test_forget_me_after_a_sync_reaches_every_feed_row_and_offer(db):
     a = account()
     sync(a, Feed(ics(*THREE)))
@@ -928,9 +949,11 @@ def test_a_sync_fetcher_runs_off_the_loop_and_a_bad_return_is_a_bug(db):
     seen = []
 
     def blocking(req):
-        seen.append(req.account_id)
+        seen.append((req.account_id, threading.get_ident()))
         return feed.FetchResult("server_error")
-    assert sync(a, blocking).error_class == "provider" and seen == [a]
+    loop_thread = threading.get_ident()          # ``sync`` runs the loop on this thread (asyncio.run)
+    assert sync(a, blocking).error_class == "provider" and [s[0] for s in seen] == [a]
+    assert seen[0][1] != loop_thread, "the synchronous fetcher ran on the event-loop thread"
     with pytest.raises(TypeError):
         sync(a, lambda req: b"raw bytes are not a result")
 

@@ -873,7 +873,9 @@ async def forget_feed_event(user_id: str, event_id: str) -> bool:
 
 async def disconnect_feed(account_id: str) -> Optional[int]:
     """Disconnect a feed: the fence first (``connected_accounts.disconnect``: generation bumped, revoked, secrets removed), then the
-    account's calendars and every row in them. Rows removed, or None when there is no such account."""
+    account's calendars and the member's OWN rows in them. Another member's event in one of those calendars is kept and detached
+    (``calendar_id`` cleared, nothing else of it changed), as the member erase does. Rows removed, or None when there is no such
+    account."""
     acct = await _account(account_id)
     if acct is None:
         return None
@@ -887,9 +889,10 @@ async def disconnect_feed(account_id: str) -> Optional[int]:
                 cal_ids = [str(r[0]) for r in await cur.fetchall()]
                 n = 0
                 for cid in cal_ids:
-                    cur = await db.execute("SELECT id FROM events WHERE calendar_id = ?", (cid,))
+                    cur = await db.execute("SELECT id FROM events WHERE calendar_id = ? AND user_id = ?", (cid, uid))
                     n += await _delete_rows(db, uid, [str(r[0]) for r in await cur.fetchall()])
-                    cur = await db.execute("DELETE FROM calendars WHERE id = ?", (cid,))
+                    await db.execute("UPDATE events SET calendar_id = NULL WHERE calendar_id = ? AND user_id <> ?", (cid, uid))
+                    cur = await db.execute("DELETE FROM calendars WHERE id = ? AND user_id = ?", (cid, uid))
                     n += int(getattr(cur, "rowcount", 0) or 0)
     logger.info("CALENDAR_FEED disconnect account=%s rows=%d", account_id, n)
     return n
