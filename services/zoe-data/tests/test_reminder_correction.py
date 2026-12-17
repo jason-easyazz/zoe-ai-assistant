@@ -436,7 +436,8 @@ def test_the_mcp_edit_stays_owner_only(pick):
     ("four", "15:00", "16:00"), ("4", "15:00", "16:00"), ("4 p.m.", "09:00", "16:00"), ("four am", "15:00", "04:00"),
     ("ten", "09:00", "10:00"), ("four thirty", "15:00", "16:30"), ("4:30", "15:00", "16:30"), ("twelve", "15:00", "12:00"),
     ("three", None, "15:00"), ("six", None, "18:00"), ("seven", None, "07:00"), ("eleven", None, "11:00"), ("12", None, "12:00"),
-    ("16:00", None, "16:00"), ("four o'clock", "15:00", "16:00"), ("banana", None, None), ("25", None, None),
+    ("16:00", None, "16:00"), ("04:30", "15:00", "04:30"), ("04:30", None, "04:30"), ("08:00", "15:00", "08:00"),
+    ("4:30", None, "16:30"), ("four thirty", None, "16:30"), ("four o'clock", "15:00", "16:00"), ("banana", None, None), ("25", None, None),
 ])
 def test_clock(said, anchor, want):
     import reminder_correction as rc

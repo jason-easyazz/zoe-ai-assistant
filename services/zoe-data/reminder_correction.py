@@ -52,7 +52,8 @@ _CLOCK_RE = re.compile(
 
 def clock(words: str, anchor: Optional[str] = None) -> Optional[str]:
     """HH:MM for a spoken time ("four", "4", "4:30", "four thirty", "4 p.m.", "four o'clock"), else None. A bare hour 1-11 with a
-    stored ``anchor`` keeps the anchor's half of the day; with none, the calendar's appointment rule decides."""
+    stored ``anchor`` keeps the anchor's half of the day; with none, the calendar's appointment rule decides. A zero-padded
+    hour with minutes ("04:30", "08:00") or an hour above 12 is a 24-hour form and is read literally."""
     s = " ".join(str(words or "").lower().replace(".", "").split())
     m = _CLOCK_RE.fullmatch(s)
     if not m:
@@ -66,7 +67,8 @@ def clock(words: str, anchor: Optional[str] = None) -> Optional[str]:
         if not 1 <= h <= 12:
             return None
         h = h % 12 + (12 if suffix == "pm" else 0)
-    elif 1 <= h <= 12:
+    elif 1 <= h <= 12 and not (len(m.group("h")) == 2 and m.group("h")[0] == "0" and m.group("m")):
+        # a zero-padded hour with minutes ("04:30") is a 24-hour form: taken literally. "4:30" / "four thirty" stay bare hours.
         if anchor:
             from panel_event_card import _bare_hour_keeps_afternoon
 
