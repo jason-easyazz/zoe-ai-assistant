@@ -5151,8 +5151,10 @@ class _ReflexTurn:
             self.fs.take_speaker_job()   # SPEAKER_ID_ASYNC: a claim READY by now counts; one still scoring is unknown (silence)
             with _REFLEX_LOCK:
                 state = dict(_REFLEX_STATE)
-            d = _reflex.decide(_reflex_ctx(self.fs, talking=talking, verdict_ms=decided_ms, bank=self.bank, state=state),
-                               state, s=s)
+            # The speaker gate judges when the verdict was READY (stamped where it arrived: fs.spk_at), never when this
+            # worker got round to deciding: a verdict on time stays on time however late the mic or the scheduler made us.
+            d = _reflex.decide(_reflex_ctx(self.fs, talking=talking, verdict_ms=_reflex_verdict_ms(self.fs), bank=self.bank,
+                                           state=state), state, s=s)
             self.skip, self.take = d.skip, d.take
             self._log(decided_ms, obs, d.kind)
             if d.kind == "heard" and self.mode == "on" and _REFLEX_ON_ALLOWED:   # on is BLOCKED: see _REFLEX_ON_ALLOWED

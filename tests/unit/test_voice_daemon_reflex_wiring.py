@@ -613,6 +613,19 @@ def test_the_turn_ending_first_drops_the_decision(daemon, monkeypatch, bank):
     assert ctl.kind == "none" and ctl.skip == "late"
 
 
+@pytest.mark.parametrize("ready_s, decide_s, skip", [
+    (0.150, 0.300, "-"),        # the review's case: verdict 150 ms after the close, worker decides at 300 ms -> on time
+    (0.400, 0.500, "late"),     # control: a verdict genuinely past the deadline stays late
+])
+def test_the_speaker_gate_uses_the_verdict_time_not_the_decision_time(daemon, monkeypatch, bank, ready_s, decide_s, skip):
+    fs, ctl = _controller(daemon, monkeypatch, bank, mode="shadow")
+    t_close = daemon._turn_close["t"]
+    fs.speaker(SH._claim(daemon, 0.4), t_close + ready_s)           # stamped where the verdict arrived
+    monkeypatch.setattr(daemon, "_fs_now", lambda: t_close + decide_s)
+    ctl._run()
+    assert fs.spk is True and ctl.skip == skip, ctl.skip
+
+
 def test_turn_end_never_waits_for_a_slow_reflex(daemon, monkeypatch, caplog, bank):
     """Real turn-return budget <50 ms; putting the old 250 ms join back must exceed 200 ms."""
     for join_back in (False, True):
