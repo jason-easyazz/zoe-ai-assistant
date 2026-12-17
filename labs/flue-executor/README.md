@@ -70,6 +70,12 @@ shape). The last test is a behavioural negative control — it drives the real
 `spawnOmnigentWorker` with a hostile id over a stubbed fetch and goes red if the
 guard call is deleted from the call site, not merely if the helper is.
 
+The same unit lane runs the **errand lane's first slice**
+(`src/errand.acceptance.test.ts`): one household errand kind, "research a
+purchase", as a ticket type on this executor, proven offline against a fake web
+and a scripted worker. What it shows and what it does not:
+[`ERRANDS.md`](./ERRANDS.md).
+
 Credentials are read at runtime from `LAB_DATABASE_URL`, or derived from
 `POSTGRES_URL` in the live service env file (`ZOE_ENV_FILE`, default
 `/home/zoe/assistant/services/zoe-data/.env`). Nothing secret is committed.
