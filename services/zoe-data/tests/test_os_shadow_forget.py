@@ -1343,7 +1343,7 @@ async def test_a_caller_never_says_forgotten_while_the_kernel_cannot_confirm_and
 def _spy_on_the_loop(monkeypatch, under):
     """Record every executor hop and every look at the disk made from the calling (event-loop) thread: ``asyncio.to_thread``, the
     loop's ``run_in_executor``, the shadow's own probes, pathlib's stat / exists / is_dir / is_file / iterdir, and ``os.stat`` /
-    ``os.listdir`` / ``os.scandir`` / ``os.path.exists`` / ``isdir`` / ``lexists`` of anything at or below ``under``."""
+    ``os.listdir`` / ``os.scandir`` / ``os.replace`` / ``os.path.exists`` / ``isdir`` / ``lexists`` of anything at or below ``under``."""
     import asyncio
     import threading
 
@@ -1367,7 +1367,7 @@ def _spy_on_the_loop(monkeypatch, under):
     for name in ("stat", "exists", "is_dir", "is_file", "iterdir"):
         spy(Path, name)
     import os
-    for name in ("stat", "listdir", "scandir"):
+    for name in ("stat", "listdir", "scandir", "replace"):
         spy(os, name, only_paths=True)
     for name in ("exists", "isdir", "lexists"):
         spy(os.path, name, only_paths=True)
@@ -1385,8 +1385,8 @@ async def test_with_no_shadow_state_a_forget_makes_no_executor_hop_and_no_look_a
     getattr(os_shadow, "_state_probe", lambda: None)()               # start-up, off the turn
     st = callers
     await st.said()
-    import forget_session
-    monkeypatch.setattr(forget_session, "note_forget", lambda *_a: None)      # the session rotation's own small file is not the shadow's
+    # the session rotation runs for real (forget_session.rotate): its epoch file is read and written on its own writer thread,
+    # never on the loop, so the spy (which also watches os.replace) must see nothing from it either
     seen = _spy_on_the_loop(monkeypatch, tmp_path)
     if caller == "direct":
         assert [await os_shadow.forget_for_erase(MEMBER), await os_shadow.forget_user(MEMBER), await os_shadow.erase_entity(MEMBER, "Dana"),
