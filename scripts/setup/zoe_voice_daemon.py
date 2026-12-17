@@ -4551,9 +4551,9 @@ class _PostCloseTalk:
             return
         if self.first_cap is None:
             self.first_cap = captured_at
-        self.last_end = captured_at + _CHUNK_S
-        if prob >= VAD_ENDPOINT_THRESHOLD:
+        if prob >= VAD_ENDPOINT_THRESHOLD:     # the speech count first: a reader that sees the new last_end sees this chunk too
             self.chunks += 1
+        self.last_end = captured_at + _CHUNK_S
 
     def peek(self, now: float) -> "tuple[bool | None, int]":
         """(talking, observed_ms) RIGHT NOW, for the reflex: True = at least one speech chunk since the close (never talk
@@ -4563,7 +4563,8 @@ class _PostCloseTalk:
         t = _turn_close.get("t")
         if not (self.armed and self.opened) or self.stopped or t is None:
             return None, 0
-        first, last, chunks = self.first_cap, self.last_end, self.chunks
+        first, last = self.first_cap, self.last_end
+        chunks = self.chunks            # read AFTER last_end (``feed`` writes them in the opposite order)
         if first is None or last is None:
             return None, 0
         obs = max(0, int(round((last - max(first, t)) * 1000.0)))
@@ -4745,24 +4746,29 @@ class _FirstSound:
         if reflex_on is None:
             reflex_on = REFLEX_MODE != "off"
         if not reflex_on:
-            # Off: the pre-reflex line with its fixed reflex fields; no reflex field is built, formatted or
-            # checked (no skip / speaker / controller / pending read) and no speaker pair is appended.
-            head = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1 reflex_cut=0 "
-                    "reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 ") % (
-                rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), self.rel_ms(self.first_at), kind)
-            tail = ""
-        else:
-            skip = self.skip if _reflex is not None and self.skip in _reflex.LOG_SKIPS else "-"
-            spk_ms = self.rel_ms(self.spk_at) if self.spk is not None else -1
-            ctl = self.reflex
-            rf = ctl.fields(self) if ctl is not None else ("none", -1, -1, 0, -1)   # kind, at, dur, cut, gap
-            head = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=%s skip=%s reflex_at_ms=%d reflex_dur_ms=%d "
-                    "reflex_cut=%d reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=%d ") % (
-                rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), rf[0], skip, rf[1], rf[2], rf[3],
-                self.rel_ms(self.first_at), kind, rf[4])
-            tail = " spk=%d spk_ms=%d" % (1 if self.spk is True else 0 if self.spk is False else -1,
-                                          spk_ms if spk_ms >= 0 else -1) + (
-                " reflex_pending=1" if ctl is not None and ctl.pending else "")
+            # Off: main's pre-reflex line, ONE format operation, byte-equal, no speaker pair and no reflex field read.
+            skip = self.skip if _reflex is not None and self.skip in _reflex.SKIPS else "-"
+            return ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=%s reflex_at_ms=-1 reflex_dur_ms=-1 "
+                    "reflex_cut=0 reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 still_talking=%d "
+                    "talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s quiet_ms=%d fall=%s "
+                    "muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d") % (
+                rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), skip, self.rel_ms(self.first_at),
+                kind, int(talk[1]), int(talk[0]), self.writes, self.underrun_max, self.underrun_sum, int(talk[2]),
+                self.win, int(c.get("quiet_ms", -1)) if c is not None else -1,
+                c["fall"] if c is not None and c.get("fall") in ("clean", "hesitating") else "none",
+                self._muted(c), self.rel_ms(self.first_end), self._media(c),
+                int(c.get("media_age_ms", -1)) if c is not None else -1)
+        skip = self.skip if _reflex is not None and self.skip in _reflex.LOG_SKIPS else "-"
+        spk_ms = self.rel_ms(self.spk_at) if self.spk is not None else -1
+        ctl = self.reflex
+        rf = ctl.fields(self) if ctl is not None else ("none", -1, -1, 0, -1)   # kind, at, dur, cut, gap
+        head = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=%s skip=%s reflex_at_ms=%d reflex_dur_ms=%d "
+                "reflex_cut=%d reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=%d ") % (
+            rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), rf[0], skip, rf[1], rf[2], rf[3],
+            self.rel_ms(self.first_at), kind, rf[4])
+        tail = " spk=%d spk_ms=%d" % (1 if self.spk is True else 0 if self.spk is False else -1,
+                                      spk_ms if spk_ms >= 0 else -1) + (
+            " reflex_pending=1" if ctl is not None and ctl.pending else "")
         return head + ("still_talking=%d talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s "
                        "quiet_ms=%d fall=%s muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d") % (
             int(talk[1]), int(talk[0]), self.writes, self.underrun_max, self.underrun_sum, int(talk[2]),
@@ -4981,7 +4987,7 @@ _REFLEX_CUT_POLL_S = 0.01
 _REFLEX_CUT_BOUND_S = 0.05
 _REFLEX_BANK = None              # the loaded Bank (zoe_voice_reflex.Bank) or None
 _REFLEX_STATE: dict = {}         # {"recent": [<=2 take ids], "last_at": monotonic s}: in memory, reset by a restart
-_REFLEX_LOCK = threading.Lock()
+_REFLEX_LOCK: "threading.Lock | None" = None     # created with the worker (mode shadow / on); off creates nothing
 _REFLEX_CUR: "_ReflexTurn | None" = None
 _REFLEX_DONE_VOICE: "str | None" = None   # the household voice named by a done frame (additive key; absent on today's server)
 
@@ -5034,13 +5040,13 @@ def _reflex_init() -> None:
 # ONE long-lived reflex worker, started once at daemon start (``_reflex_init``, mode shadow / on). A turn never starts a
 # thread before its POST: ``_reflex_begin`` only hands the turn's controller to this worker (``SimpleQueue.put``, which never
 # blocks), so a slow thread start can never delay the real reply. No worker running = no reflex for the turn.
-_REFLEX_QUEUE: "_queue_module.SimpleQueue" = _queue_module.SimpleQueue()
+_REFLEX_QUEUE: "_queue_module.SimpleQueue | None" = None   # created with the worker, never at import
 _REFLEX_WORKER: "threading.Thread | None" = None
 
 
-def _reflex_worker_loop() -> None:
+def _reflex_worker_loop(q: "_queue_module.SimpleQueue") -> None:
     while not _shutdown.is_set():
-        ctl = _REFLEX_QUEUE.get()
+        ctl = q.get()
         if ctl is None:
             return
         try:
@@ -5053,10 +5059,14 @@ def _reflex_worker_loop() -> None:
 
 def _reflex_worker_start() -> None:
     """Start the reflex worker (idempotent). Called at daemon start, never on a turn."""
-    global _REFLEX_WORKER
+    global _REFLEX_WORKER, _REFLEX_LOCK, _REFLEX_QUEUE
     if _REFLEX_WORKER is not None and _REFLEX_WORKER.is_alive():
         return
-    t = threading.Thread(target=_reflex_worker_loop, daemon=True, name="reflex-turn")
+    if _REFLEX_LOCK is None:             # first use with the mode on: nothing is created at import or with the mode off
+        _REFLEX_LOCK = threading.Lock()
+    if _REFLEX_QUEUE is None:
+        _REFLEX_QUEUE = _queue_module.SimpleQueue()
+    t = threading.Thread(target=_reflex_worker_loop, args=(_REFLEX_QUEUE,), daemon=True, name="reflex-turn")
     t.start()
     _REFLEX_WORKER = t
 
@@ -5093,6 +5103,7 @@ class _ReflexTurn:
         self.cut = False
         self.started_at: "float | None" = None
         self._decided = False
+        self._logged = False             # a REFLEX_DECISION row was written for this turn
         self.pending = False            # FIRST_SOUND snapshot: worker had not finished at turn end
         self._reply = threading.Event()  # the reply's first audio arrived (set by the reply path: its ONLY reflex action)
         self._over = threading.Event()   # the turn ended
@@ -5161,11 +5172,18 @@ class _ReflexTurn:
                 self._play(d)
         except Exception as exc:  # noqa: BLE001  # a reflex failure never touches the turn
             self._decided = True
-            if self.skip == "-":
+            if not self._logged:         # context or decision failed before any row: account for the turn (skip=error)
+                self.skip = "error"
+                try:
+                    self._log((_fs_now() - self.t_close) * 1000.0, 0, "none")
+                except Exception:  # noqa: BLE001
+                    pass
+            elif self.skip == "-":
                 self.skip = "player_failed" if self.kind == "none" else self.skip
             log.debug("reflex: %s", type(exc).__name__)
 
     def _log(self, decided_ms: float, obs: int, kind: str) -> None:
+        self._logged = True
         c = self.fs._close or {}
         noise = _rms_floor_dbfs(c.get("frames"), int(c.get("skip", 0) or 0))
         log.info("REFLEX_DECISION mode=%s kind=%s skip=%s take=%s decided_ms=%d talk_obs_ms=%d noise_db=%d spk=%d media=%d "
