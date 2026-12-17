@@ -92,15 +92,17 @@ router_file_ok() {
   ROUTER_PINNED=0
   # A file marked unusable (it could not be removed or emptied) is never accepted and never counted as good.
   if [[ -e "$f.unusable" || -L "$f.unusable" ]]; then ROUTER_WHY=unusable; return 2; fi
-  [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }
+  # The lock entry is read BEFORE the size, so a file with an incomplete or damaged entry is kept and refused whatever its size:
+  # an empty one is not "bad", the entry is the problem, and nothing may be deleted or replaced over a lock problem.
   pin="$(lock_pin "$LOCK" "${f##*/}" 2>/dev/null)" || prc=$?
   case "$prc" in
-    3) return 0 ;;   # no entry: the router is normally unpinned (replaced by design)
+    3) [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }; return 0 ;;   # no entry: normally unpinned (replaced by design); empty is bad
     0) ;;
     *) ROUTER_WHY=damaged; return 2 ;;   # 2 = lock unreadable, 4 = damaged entry
   esac
   want="${pin##* }"
   if [[ "${pin%% *}" == "UNSET" || "$want" == "-" ]]; then ROUTER_WHY=incomplete; return 2; fi
+  [[ -s "$f" ]] || { ROUTER_WHY=empty; return 1; }
   local fhs fsz
   fhs="$(_vd_hash "$f")"; fsz="$(_vd_size "$f")"
   # A checking tool that failed (empty answer) is UNKNOWN, not a mismatch: 3 = keep the file, never accept it.

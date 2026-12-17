@@ -1273,3 +1273,101 @@ def test_rm_that_removes_the_staging_folder_but_exits_1_is_reported(env, tmp_pat
     _tool(env, "rm", _RM_REMOVES_THEN_FAILS.format(match=".part."))
     r = _run_router(env)
     assert r.returncode != 0 and "could not remove the download folder" in _one_sentence(r)
+
+
+# ── the whole table: every (existing-file state x pin state) for the router, and for the brain / drafter ─────────────────────
+# The rule each row pins, in the PR body's words: a file with an INCOMPLETE or damaged pin is kept untouched and refused (an empty
+# one too: the lock entry is read before the size); an unpinned router file is accepted as is unless empty; a fully pinned file that
+# is empty, partial or mismatched is replaced by a download that verifies, and says so; a good one is skipped.
+
+_FAKE_HF_PINNED = FAKE_HF.replace("  mismatch)", '  right_pinned) printf right > "$d/pinned.gguf" ;;\n  mismatch)')
+_STATES = {"empty": b"", "partial": b"ri", "mismatched": b"wrong", "good": b"right"}
+
+
+def _router_table_case(env, tmp_path, pin, state):
+    rd = _router_env(env, tmp_path, "ok" if pin == "none" else "right_pinned")
+    (Path(env.env["PATH"].split(":")[0]) / "hf").write_text(_FAKE_HF_PINNED)
+    name = "router.gguf" if pin == "none" else "pinned.gguf"
+    entries = {"full": {"sha256": _sha(b"right"), "bytes": 5}, "incomplete_sha": {"sha256": "UNSET", "bytes": 5},
+               "incomplete_size": {"sha256": _sha(b"right")}}
+    if pin != "none":
+        _edit_lock(env, lambda d: d["models"].append(dict({"role": "router", "path": f"models/functiongemma-270m/{name}"}, **entries[pin])))
+    if state != "absent":
+        (rd / name).write_bytes(_STATES[state])
+    r = _run_router(env)
+    return rd, name, r, any(c.startswith("hf download") for c in calls(env))
+
+
+@pytest.mark.parametrize("pin", ["none", "incomplete_sha", "incomplete_size", "full"])
+@pytest.mark.parametrize("state", ["absent", "empty", "partial", "mismatched", "good"])
+def test_router_table_every_file_state_against_every_pin_state(env, tmp_path, pin, state):
+    rd, name, r, fetched = _router_table_case(env, tmp_path, pin, state)
+    path = rd / name
+    if pin == "none":
+        assert r.returncode == 0, r.stderr
+        if state in ("absent", "empty"):
+            assert fetched and path.stat().st_size > 0                           # downloaded
+            if state == "empty":
+                assert "replaced a bad file (router.gguf)" in r.stdout            # and says so, naming it
+        else:
+            assert not fetched and path.read_bytes() == _STATES[state]            # unpinned: accepted as is, untouched
+            assert "not checksum-verified: router.gguf" in r.stdout
+    elif pin.startswith("incomplete"):
+        assert r.returncode != 0 and not list(rd.glob("*.ready"))
+        _one_sentence(r)
+        if state == "absent":
+            assert fetched and not path.exists()                                  # fetched, then refused at the lock check
+        else:
+            assert not fetched and path.read_bytes() == _STATES[state]            # kept untouched, refused, nothing fetched
+    else:
+        assert r.returncode == 0, r.stderr
+        if state == "good":
+            assert not fetched and path.read_bytes() == b"right" and "already present" in r.stdout
+        else:
+            assert fetched and path.read_bytes() == b"right"                      # downloaded and verified
+            if state != "absent":
+                assert "replaced a bad file (pinned.gguf)" in r.stdout
+
+
+_BRAIN_STATES = {"empty": b"", "partial": BRAIN_BYTES[:10], "mismatched": b"x" * len(BRAIN_BYTES), "good": BRAIN_BYTES}
+
+
+@pytest.mark.parametrize("pin", ["none", "incomplete_sha", "incomplete_size", "full"])
+@pytest.mark.parametrize("state", ["absent", "empty", "partial", "mismatched", "good"])
+def test_brain_table_every_file_state_against_every_pin_state(env, pin, state):
+    if pin == "none":
+        _edit_lock(env, lambda d: d["models"].__setitem__(slice(None), [m for m in d["models"] if not m["path"].endswith(BRAIN)]))
+    elif pin == "incomplete_sha":
+        env.write_lock(brain_sha="UNSET")
+    elif pin == "incomplete_size":
+        _edit_lock(env, lambda d: [m.pop("bytes") for m in d["models"] if m["path"].endswith(BRAIN)])
+    env.models.mkdir()
+    if state != "absent":
+        (env.models / BRAIN).write_bytes(_BRAIN_STATES[state])
+    r = env.run()
+    path = env.models / BRAIN
+    brain_fetched = any(c.startswith("curl ") and BRAIN in c for c in calls(env))
+    if pin == "none":
+        assert r.returncode != 0 and "has no entry for" in _one_sentence(r) and not brain_fetched
+        assert (not path.exists()) if state == "absent" else path.read_bytes() == _BRAIN_STATES[state]
+    elif pin.startswith("incomplete"):
+        assert not brain_fetched and not list(env.models.glob(f"{BRAIN}.ready"))
+        if state == "absent" or state == "empty":
+            assert r.returncode != 0 and "will not install it without proof" in _one_sentence(r)   # nothing to keep: refused
+            assert (not path.exists()) if state == "absent" else path.read_bytes() == b""
+        else:
+            assert r.returncode == 0, r.stderr                                    # a non-empty file is kept untouched, nothing fetched
+            assert path.read_bytes() == _BRAIN_STATES[state] and "kept the file already in place untouched" in r.stdout
+    else:
+        assert r.returncode == 0, r.stderr
+        assert path.read_bytes() == BRAIN_BYTES
+        if state == "good":
+            assert not brain_fetched and f"{BRAIN} already verified, skipping" in r.stdout
+        else:
+            assert brain_fetched
+            expect = {"absent": f"{BRAIN} downloaded and verified", "empty": "replaced an empty copy that did not match its checksum",
+                      "partial": "replaced a copy that did not match its checksum",
+                      "mismatched": "replaced a copy that did not match its checksum"}[state]
+            assert expect in r.stdout
+            if state == "absent":
+                assert "replaced" not in r.stdout.split(BRAIN, 1)[1].split("\n", 1)[0]
