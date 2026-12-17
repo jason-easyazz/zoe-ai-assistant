@@ -264,6 +264,31 @@ test('the manifest hash is frozen at the yes: a changed manifest needs a new yes
   assert.notEqual(again.hash, changed.hash);
 });
 
+test('change then a revised plan then a fresh yes: re-planning a planned ticket works, and the old yes cannot carry over', () => {
+  // Control run: the in-place re-plan reverted to an unconditional transition(planned) -> planErrand threw
+  // "no move from planned to planned" and this test failed.
+  const first = ticketFor({ answer: 'none' });
+  const { ticket, requester } = first;
+  assert.equal(decide(ticket, HOUSEHOLD, requester, 'change', first.hash).state, 'planned');
+  assert.equal(ticket.state, 'planned');
+  planErrand(ticket, { ...PLAN, pageCap: 3 }, { subscriptionLinked: true });
+  assert.equal(ticket.state, 'planned');
+  assert.equal(ticket.plan?.pageCap, 3);
+  assert.equal(ticket.manifestHash, null);
+  assert.match(ticket.reason, /plan attached/);
+  const shown = presentForApproval(ticket, HOUSEHOLD, ['fact-suburb']);
+  assert.notEqual(shown.hash, first.hash, 'the revised plan is a different manifest');
+  assert.equal(decide(ticket, HOUSEHOLD, requester, 'yes', first.hash).ok, false, 'a yes to the OLD showing does not count');
+  assert.equal(ticket.state, 'planned');
+  planErrand(ticket, { ...PLAN, pageCap: 3 }, { subscriptionLinked: true }); // after a stale yes too
+  const again = presentForApproval(ticket, HOUSEHOLD, ['fact-suburb']);
+  assert.equal(decide(ticket, HOUSEHOLD, requester, 'yes', again.hash).ok, true);
+  assert.equal(ticket.state, 'awaiting_approval');
+  // A re-plan is only for draft/planned: an approved-and-waiting ticket refuses without touching its plan.
+  assert.throws(() => planErrand(ticket, { ...PLAN, pageCap: 5 }, { subscriptionLinked: true }), /no move from/);
+  assert.equal(ticket.plan?.pageCap, 3);
+});
+
 test('only the adult who asked can say yes', () => {
   const { ticket, hash } = ticketFor({ answer: 'none' });
   for (const who of [CHILD, GUEST, OTHER_ADULT, undefined]) {

@@ -247,6 +247,11 @@ export function planErrand(
   plan: Omit<ApprovedPlan, 'spendCap' | 'verbs'> & { spendCap?: number; verbs?: readonly string[] },
   opts: { subscriptionLinked: boolean },
 ): void {
+  // Only a draft is planned for the first time; a "planned" ticket (sent back by a "change" or a stale yes) is
+  // re-planned in place. Any other state refuses BEFORE the plan is touched.
+  if (ticket.state !== 'draft' && ticket.state !== 'planned') {
+    throw new Error(`errand ${ticket.id}: no move from "${ticket.state}" to "planned"`);
+  }
   const verbs = plan.verbs ?? ['search', 'read'];
   if (verbs.some((v) => v !== 'search' && v !== 'read')) {
     throw new Error('This slice is read-only: the only verbs are search and read.');
@@ -276,7 +281,17 @@ export function planErrand(
     spendCap: 0 as const,
   });
   ticket.lane = opts.subscriptionLinked ? 'errand:cloud' : 'errand:night';
-  transition(ticket, 'planned', opts.subscriptionLinked
+  const reason = opts.subscriptionLinked
     ? 'plan attached: read-only, named sites, page cap, deadline, nothing to spend'
-    : 'plan attached; no subscription is linked, so this can only run on the night model');
+    : 'plan attached; no subscription is linked, so this can only run on the night model';
+  if (ticket.state === 'planned') {
+    // A new plan is a new manifest: nothing shown or approved before it may carry over.
+    ticket.manifestHash = null;
+    ticket.approvedHash = null;
+    ticket.approvedLine = null;
+    ticket.history.push({ from: 'planned', to: 'planned', reason });
+    ticket.reason = reason;
+    return;
+  }
+  transition(ticket, 'planned', reason);
 }
