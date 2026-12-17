@@ -948,7 +948,11 @@ def test_forget_held_row_counts_forgets_with_a_correction_still_held():
     m = sc.inst_forget_held(logs, SINCE, UNTIL)
     assert m["data"] == {"forgets": 4, "with_held": 2, "held": 3, "unknown": 1,
                          "by_path": {"topic": 1, "name": 1, "last": 1, "member": 1}}
-    assert m["value"].startswith("forgets with a correction still held 2 of 4")
+    assert m["value"].startswith("forgets with a correction still held 2 of 3 ")   # the uncounted forget is not in the denominator
+    assert "could not count 1" in m["value"]
+    only_unknown = _logset(parsed([L("06T10:00:00", "FORGET_CORRECTION_HELD path=topic held=-1 live=3")]),
+                           sc.parse_ts(L("01T00:00:00", "")))
+    assert sc.inst_forget_held(only_unknown, SINCE, UNTIL)["value"].startswith("forgets with a correction still held 0 of 0 (0 held")
     assert sc.inst_forget_held(_logset([], sc.parse_ts(L("01T00:00:00", ""))), SINCE, UNTIL)["status"] == "unmeasured"
     bad = _logset(parsed([L("06T10:00:00", "FORGET_CORRECTION_HELD path=name held=1 live=1 subject=Juno")]),
                   sc.parse_ts(L("01T00:00:00", "")))

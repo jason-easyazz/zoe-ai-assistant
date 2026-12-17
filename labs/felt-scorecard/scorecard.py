@@ -1210,7 +1210,7 @@ def inst_forget_held(logs: LogSet, since, until) -> dict:
             with_held += h > 0
     paths = ", ".join(f"{k} {v}" for k, v in sorted(by_path.items()))
     return metric(key, title,
-                  (f"forgets with a correction still held {frac(with_held, len(rows))} ({held} held in all); by path: "
+                  (f"forgets with a correction still held {frac(with_held, len(rows) - unknown)} ({held} held in all); by path: "
                    f"{paths}; could not count {unknown}"),
                   n=len(rows), window=w,
                   method=("zoe-data app log FORGET_CORRECTION_HELD path= held= live= at each forget's completion (topic, name, "

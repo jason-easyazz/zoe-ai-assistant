@@ -167,7 +167,12 @@ class _Svc:
 
 
 def _both_ways(monkeypatch, caplog, call):
-    """(result, memory, lines) with the instrument, then (result, memory) with it stubbed out: they must be equal."""
+    """(result, memory, lines) with the instrument, then (result, memory) with BOTH entries stubbed out (``log_held_after_forget``
+    and ``alog_held_after_forget``): they must be equal, and a spy on the shared inner read proves the second run is instrument-free.
+
+    Negative control run: ``alog_held_after_forget`` dropping the member's remembered corrections -> the memory comparison goes
+    red on the topic and name paths (the "forget that" path leaves the member nothing remembered, so that break changes nothing
+    there)."""
     caplog.set_level(logging.INFO, logger="value_correction")
     out = call()
     mem = _snapshot()
@@ -177,8 +182,18 @@ def _both_ways(monkeypatch, caplog, call):
     vc._remember(A, vc.Correction("the book club", "the 19th", "the 12th"))
     vc._remember(A, vc.Correction("Wren", "4", "3"))
     vc._remember(B, vc.Correction("Juno", "6", "5"))
-    monkeypatch.setattr(vc, "log_held_after_forget", lambda *a, **k: None)
+    stubbed, inner = [], []
+
+    async def alog_off(*a, **k):
+        stubbed.append(a[0] if a else None)
+        return None
+    real_live = vc._live
+    monkeypatch.setattr(vc, "log_held_after_forget", lambda *a, **k: stubbed.append(a[0] if a else None))
+    monkeypatch.setattr(vc, "alog_held_after_forget", alog_off)         # the async entry the topic/name/last paths call
+    monkeypatch.setattr(vc, "_live", lambda *a, **k: inner.append(1) or real_live(*a, **k))   # shared inner of both entries
     out2 = call()
+    assert len(stubbed) == 1, "the path reached the (stubbed) instrument entry exactly once"
+    assert inner == [], "the 'off' run made zero instrument calls"
     assert repr(out) == repr(out2) and _snapshot() == mem
     return out, lines
 

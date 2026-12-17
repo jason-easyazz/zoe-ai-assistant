@@ -106,6 +106,10 @@ def test_emit_notes_the_change_before_the_hooks_and_the_hooks_see_the_same(monke
 
 
 def test_over_http_the_panel_read_logs_and_the_response_is_unchanged(box, monkeypatch, caplog):
+    """Both runs read with a pending marker (the ring, then a planted one), so the comparison covers processing it.
+
+    Negative controls run: the real ``finish_read`` raising when it processes a marker -> red; the planted marker removed (the
+    old shape, the off run had no marker) -> the "off run took the planted marker" row goes red."""
     caplog.set_level(logging.INFO, logger="alarm_ring_lateness")
     c = box["client"]
     c.post("/api/alarms", json={"time": "07:00", "repeat": "daily", "label": "Wake"})
@@ -114,11 +118,16 @@ def test_over_http_the_panel_read_logs_and_the_response_is_unchanged(box, monkey
     c.get("/api/alarms/ringing")                                   # a member's read is not the panel's
     assert _lines(caplog) == []
     as_panel(box)
+    assert arl._pending is not None                                # the real run starts with a marker to process
     first = c.get("/api/alarms/ringing").json()
+    assert arl._pending is None, "the real run consumed the marker"
     (line,) = _lines(caplog)
     assert LINE_RE.match(line) and line.startswith("ALARM_RING_SEEN event=rang ")
-    monkeypatch.setattr(arl, "finish_read", lambda *a, **k: None)
+    arl.changed("rang", {"id": "planted"})                         # a fresh marker for the instrument-off run too
+    finished = []
+    monkeypatch.setattr(arl, "finish_read", lambda p, *a, **k: finished.append(p))
     assert c.get("/api/alarms/ringing").json() == first            # behaviour-neutral: the same ring state either way
+    assert len(finished) == 1 and finished[0] is not None, "the off run took the planted marker, so both runs had one"
 
 
 def test_deleting_an_idle_alarm_is_not_a_ring_set_change():
