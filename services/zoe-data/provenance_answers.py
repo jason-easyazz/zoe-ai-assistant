@@ -112,6 +112,8 @@ FIX_GONE_REPLY = "That note's already gone, so there's nothing to fix."
 FIX_TURN_REPLY = ("That was your own words from what you said, so there's no note of mine to correct. "
                   "Say forget it to drop it, or tell me the right thing and I'll keep that.")
 FORGET_GONE_REPLY = "There's nothing there to forget - it's already gone."
+#: "forget it" on a row id not found among the asker's own rows: nothing was erased, so it is never spoken as "gone"
+FORGET_NOT_FOUND_REPLY = "I couldn't find that note among yours, so I haven't forgotten anything."
 OFF_RECORD_ACKS = {
     "off_the_record": "Okay, off the record - I won't keep your next message.",
     "between_us": "Understood, this stays between us - I won't keep your next message.",
@@ -576,19 +578,47 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
     memory", never "it's gone"). The listing plus the scan share ONE read budget. A listing within :data:`TWIN_INLINE_WORK` rows is
     scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
-    of rows - is scanned in a worker thread."""
+    of rows - is scanned in a worker thread.
+
+    Ownership is :func:`_owns`'s (case and surrounding spaces ignored), but the store's listing matches its owner key EXACTLY. So
+    when the exact listing misses, the same scoped listing is asked again for each case / spacing variant of the asker's own key
+    (:func:`_owner_key_variants`, every one of which :func:`_owns` treats as the asker): still only rows filed under the asker's
+    key, never another member's, never a bare id."""
     if not row_id or not user_id:
         return None
     lister = getattr(svc, "list_all_rows_strict", None)
     if lister is None:
         raise RuntimeError("this memory store cannot list a member's rows, so the row could not be checked")
 
-    async def look() -> Optional[Any]:
-        rows = await lister(user_id=user_id, include_expired=True)
+    async def scan(key: str) -> Optional[Any]:
+        rows = await lister(user_id=key, include_expired=True)
         if len(rows) <= TWIN_INLINE_WORK:
             return _pick_own_row(rows, row_id, user_id)
         return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
+
+    async def look() -> Optional[Any]:
+        found = await scan(user_id)
+        for key in (() if found is not None else _owner_key_variants(user_id)):    # a miss only: the common hit pays nothing
+            found = await scan(key)
+            if found is not None:
+                break
+        return found
     return await asyncio.wait_for(look(), READ_BUDGET_S)
+
+
+def _owner_key_variants(user_id: str) -> list:
+    """The other spellings of the asker's OWN owner key a row may be filed under that :func:`_owns` still treats as theirs: the
+    key in lower / upper / capitalised / title case, each bare or with a surrounding space. Every one normalises to the asker's
+    key; the asker's exact key is not repeated."""
+    core = (user_id or "").strip()
+    forms = {core, core.lower(), core.upper(), core.capitalize(), core.title()}
+    want = core.lower()
+    out = []
+    for f in sorted(forms):
+        for k in (f, f" {f}", f"{f} ", f" {f} "):
+            if k != user_id and k.strip().lower() == want and k not in out:
+                out.append(k)
+    return out
 
 
 def _pick_own_row(rows: list, row_id: str, user_id: str) -> Optional[Any]:
@@ -1600,9 +1630,9 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
     try:
         svc = svc or _svc_default()
         ref = await _own_row(user_id, exp.row_id, svc)
-        if ref is None:
+        if ref is None:              # not found among the asker's rows: nothing was erased, so never "it's gone"
             mp.clear_explained(user_id)
-            return FORGET_GONE_REPLY
+            return FORGET_NOT_FOUND_REPLY
         if str((ref.metadata or {}).get("status") or "approved").lower() != "approved":
             # the row was rejected already - possibly by an earlier "forget it" whose word erase failed: finish that job (idempotent)
             try:

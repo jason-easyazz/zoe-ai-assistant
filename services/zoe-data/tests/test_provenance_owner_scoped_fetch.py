@@ -103,7 +103,7 @@ def test_finish_superseded_never_loads_or_corrects_another_members_row(svc, load
 def test_forget_it_never_loads_another_members_row(svc, loaded):  # noqa: F811
     other = _other_row(svc)
     loaded.clear()
-    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_GONE_REPLY
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
     assert other.id not in loaded, loaded
     assert svc._col.rows[other.id][1]["status"] == "approved"            # untouched
 
@@ -132,3 +132,60 @@ def test_the_own_row_scan_runs_off_the_event_loop():
 
     assert run(pa._own_row(UID, "demo-scan-0199", Store())) is rows[-1]
     assert touched and loop_thread not in touched, "the scan ran on the event loop thread"
+
+
+# ── the asker's own row filed under their key in another case / with spaces (``_owns`` ignores both) ──────────────────────
+
+ODD_KEY = " " + UID.upper() + " "          # the same member's key, differing in case and surrounding spaces
+
+
+def _odd_key_row(svc):  # noqa: F811
+    ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    meta = svc._col.rows[ref.id][1]
+    meta["user_id"] = ODD_KEY
+    if "wing" in meta:
+        meta["wing"] = ODD_KEY
+    assert pa._owns(meta, UID)                 # by the ownership rule it IS the asker's row
+    return ref
+
+
+def test_explain_finds_the_askers_row_filed_under_an_odd_case_key(svc):  # noqa: F811
+    ref = _odd_key_row(svc)
+    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
+    assert not ev.refusal and ev.wording == ROW_SISTER, ev
+
+
+def test_correct_finds_the_askers_row_filed_under_an_odd_case_key(svc, monkeypatch):  # noqa: F811
+    import correction_apply
+
+    monkeypatch.setenv("ZOE_CORRECTION_APPLY", "1")
+    ref = _odd_key_row(svc)
+    applied = []
+
+    async def apply(user_id, row_id, new, **_kw):
+        applied.append((row_id, new))
+        return SimpleNamespace(reply="Fixed.")
+    monkeypatch.setattr(correction_apply, "apply_row_correction", apply)
+    assert run(pa.fix(UID, "s1", "no, it's Tuesday", "Tuesday", _explained(ref.id), svc=svc)) == "Fixed."
+    assert applied == [(ref.id, ROW_SISTER.replace("Thursday", "Tuesday"))]
+
+
+def test_forget_finds_the_askers_row_filed_under_an_odd_case_key(svc):  # noqa: F811
+    """The forget REACHES the row (it asks the store to reject that id) and is never answered "not found" or "gone". Whether the
+    store's own write wall then accepts a row filed under an odd-case key is the store's rule, unchanged here."""
+    ref = _odd_key_row(svc)
+    asked = []
+    real_review = svc.review
+
+    async def review(rid, **kw):
+        asked.append(rid)
+        return await real_review(rid, **kw)
+    svc.review = review
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert ref.id in asked, (asked, reply)
+    assert reply != pa.FORGET_NOT_FOUND_REPLY and "gone" not in reply, reply
+
+
+def test_a_forget_that_finds_nothing_is_never_spoken_as_gone(svc):  # noqa: F811
+    reply = run(pa.forget_it(UID, _explained("demo-no-such-row"), svc=svc))
+    assert reply == pa.FORGET_NOT_FOUND_REPLY and "gone" not in reply
