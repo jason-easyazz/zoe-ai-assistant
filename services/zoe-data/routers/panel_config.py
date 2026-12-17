@@ -648,6 +648,10 @@ async def get_panel_config(
         # ZOE_ROUTINES on: the ONE signal the kiosk uses to load its routines pieces (js/touch-routines-space.js, the tile,
         # js/touch-routine-card.js). Off: the payload is exactly as before, and the kiosk loads and runs none of them.
         out["routines"] = True
+    if flag("ZOE_CHECK_PAGE"):
+        # ZOE_CHECK_PAGE on: the ONE signal the kiosk uses to look for the Settings > System > Check Zoe row. Off: no key, so the
+        # kiosk never asks /api/check-zoe at all.
+        out["check_zoe"] = True
     return out
 
 
