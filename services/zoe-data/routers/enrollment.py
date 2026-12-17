@@ -19,7 +19,7 @@ the server did not grant at that panel records nothing.
 ``POST /screen`` is the on-screen half of "Zoe, learn my voice": the person only HEARS each phrase, which is hard to remember, so the
 daemon also has the panel show it (``voice_enroll`` push frame -> ``js/touch-voice-enroll.js``). It is a TRANSIENT push, never queued or
 stored: the frame goes to the panel the DEVICE TOKEN belongs to (any ``panel_id`` in the body is ignored) and to no other, and not to the
-``all`` channel ``broadcast_to_panel`` falls back to. It carries the phrase text, the step counter and one short line - no member id, no name.
+``all`` channel. It carries the phrase text, the step counter and one short line - no member id, no name.
 """
 from __future__ import annotations
 

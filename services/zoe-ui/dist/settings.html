@@ -1676,8 +1676,10 @@ function confirmRoleChange(name, from, to) {
 async function loadUsers() {
   const tbody = document.getElementById('users-tbody');
   try {
-    const data = await apiCall('GET', '/api/admin/users');
-    const users = data.users || data || [];
+    // Inactive members stay listed: a delete whose erase failed leaves the sign-in switched off, and its row (with Delete) is the
+    // only way to finish. The sign-in service's own built-in account is never a member row.
+    const data = await apiCall('GET', '/api/admin/users?active_only=false');
+    const users = (data.users || data || []).filter(u => u.user_id !== 'system');
     usersById = {};
     for (const u of users) usersById[u.user_id] = u;
     if (!users.length) {
@@ -1778,14 +1780,39 @@ async function doResetPassword() {
 
 async function deleteUser(id) {
   const name = (usersById[id] || {}).username || 'this user';
-  if (!confirm(`Permanently delete user "${name}"?`)) return;
-  try {
-    await apiCall('DELETE', `/api/admin/users/${encodeURIComponent(id)}`);
-    toast('User deleted', 'success');
-    loadUsers();
-  } catch (e) {
-    toast(e.message, 'error');
+  // Never erase the signed-in admin themselves: the sign-in service refuses a self-delete, but only AFTER the erase would have run.
+  // Fail closed: if we cannot tell who is signed in, refuse. Uses the already-loaded user; asks "who am I" only when that is missing.
+  let meId = currentUser && currentUser.user_id;
+  if (!meId) {
+    try { const me = await apiCall('GET', '/api/auth/user'); meId = me && me.user_id; } catch (e) { meId = null; }
   }
+  if (!meId) { toast('Not deleted: could not tell who is signed in', 'error'); return; }
+  if (String(meId) === String(id)) { toast('You cannot delete your own account here', 'error'); return; }
+  if (!confirm(`Permanently delete user "${name}" and everything Zoe keeps about them?`)) return;
+  // Order: (1) switch the sign-in off and end their sessions, so a failed erase never leaves the member signed in;
+  // (2) the full erase of what Zoe keeps about them; (3) only after the erase succeeded, remove the sign-in for good.
+  // "Deleted" is said only after all three. Every step can be repeated: Delete can simply be tried again.
+  const signIn = `/api/admin/users/${encodeURIComponent(id)}`;
+  try {
+    await apiCall('DELETE', signIn);
+  } catch (e) {
+    toast(`Not deleted: ${e.message}`, 'error');
+    return;
+  }
+  try {
+    await apiCall('POST', `/api/memories/users/${encodeURIComponent(id)}/forget`);
+  } catch (e) {
+    toast(`Their sign-in is switched off, but their data was NOT erased: ${e.message}. Press Delete again to finish.`, 'error');
+    loadUsers();
+    return;
+  }
+  try {
+    await apiCall('DELETE', `${signIn}?permanent=true`);
+    toast('User deleted', 'success');
+  } catch (e) {
+    toast(`Their data was erased and the sign-in is switched off, but it could not be removed: ${e.message}`, 'error');
+  }
+  loadUsers();
 }
 
 /* ── Admin: System info ───────────────────────────────────── */

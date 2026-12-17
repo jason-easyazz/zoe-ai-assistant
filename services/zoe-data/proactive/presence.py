@@ -50,7 +50,7 @@ TIER_ABSENT = "absent"
 
 
 async def panel_presence_tier(
-    user_id: str, within_s: int | None = None,
+    user_id: str, within_s: int | None = None, panel_id: str | None = None,
 ) -> tuple[str, str | None]:
     """Return ``(tier, panel_id)`` for how plausibly ``user_id`` is at a panel.
 
@@ -70,6 +70,7 @@ async def panel_presence_tier(
     An ``owner`` row beats a ``bound_guest`` one; within a tier the freshest
     panel wins. ``within_s`` defaults to ``ZOE_PRESENCE_WINDOW_S`` (900 s); a
     non-positive value falls back the same way (Greptile, PR #1412).
+    ``panel_id`` given: only that panel's rows count (is the member at THIS panel, whatever is fresher elsewhere).
     """
     if within_s is None or within_s <= 0:
         within_s = _presence_window_s()
@@ -87,6 +88,8 @@ async def panel_presence_tier(
                 (user_id, user_id, int(within_s)),
             ) as cur:
                 rows = await cur.fetchall()
+        if panel_id is not None:
+            rows = [row for row in rows if str(row["panel_id"] or "") == str(panel_id)]
         for row in rows:
             if row["user_id"] == user_id:
                 return TIER_OWNER, row["panel_id"]
@@ -98,6 +101,18 @@ async def panel_presence_tier(
             "panel_presence(user=%s) failed; treating as absent: %s", user_id, exc
         )
         return TIER_ABSENT, None
+
+
+def message_for_tier(tier: str, message: str, guest_safe_message: str | None = None) -> str | None:
+    """THE content rule for text put on a panel unasked (spoken brief, announce tool): what may be said at ``tier``.
+
+    ``owner`` = the full ``message``; ``bound_guest`` = only the caller's non-sensitive ``guest_safe_message`` (None when
+    it has none); ``absent`` = None."""
+    if tier == TIER_OWNER:
+        return message
+    if tier == TIER_BOUND_GUEST:
+        return guest_safe_message or None
+    return None
 
 
 async def panel_presence(user_id: str, within_s: int | None = None) -> str | None:
