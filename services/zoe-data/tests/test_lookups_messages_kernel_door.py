@@ -44,6 +44,18 @@ ANN, STRANGER = "member-ann", "member-zzz"
 LINKED = "member-linked"          # the member whose phone the sign-in link goes to (an invented id)
 
 
+@pytest.fixture(autouse=True)
+def _household_names(monkeypatch):
+    """``POST /api/system/web-search`` reads household names for the scrubber (flag on only); no database here."""
+    from routers import system
+    from web_lookup_scrub import PrivateTerms
+
+    async def _none_private():
+        return PrivateTerms.of()
+
+    monkeypatch.setattr(system, "household_private_terms", _none_private)
+
+
 @pytest.fixture
 def door(monkeypatch):
     k = AreaKernel()

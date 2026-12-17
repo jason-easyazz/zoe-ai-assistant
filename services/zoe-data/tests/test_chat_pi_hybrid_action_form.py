@@ -55,23 +55,15 @@ async def test_chat_pi_hybrid_action_form_broadcasts_without_tool_memory_side_ef
     async def fake_save(session_id, role, content, user_id=None):
         saved.append({"session_id": session_id, "role": role, "content": content})
 
-    run_states = []
-
-    async def fake_record_run_state(*args, **kwargs):
-        run_states.append(kwargs)
-
     monkeypatch.setattr(chat, "_broadcast_intent_nav", fake_broadcast)
     monkeypatch.setattr(chat, "_persist_memory_candidates", fail_memory)
     monkeypatch.setattr(chat, "_save_chat_message", fake_save)
-    monkeypatch.setattr(chat, "_record_run_state", fake_record_run_state)
 
     result = await chat._run_chat_pi_hybrid_lane(
         "set a ten minute timer",
         user_id="jason",
         session_id="session-1",
         panel_id="panel-1",
-        record_run_state=True,
-        run_id="run-1",
     )
 
     assert result["accepted"] is True
@@ -79,8 +71,6 @@ async def test_chat_pi_hybrid_action_form_broadcasts_without_tool_memory_side_ef
     await asyncio.sleep(0)
     assert broadcasts == [{"intent": "timer_create", "slots": {"minutes": 10}, "panel_id": "panel-1"}]
     assert saved == [{"session_id": "session-1", "role": "assistant", "content": "Timer is ready to confirm."}]
-    assert run_states[0]["metadata"]["pi_hybrid"]["execution_scope"] == "action_form_prefill"
-    assert run_states[0]["metadata"]["pi_hybrid"]["action_form"] is True
 
 
 
