@@ -457,10 +457,11 @@ def _shielded(user_id: str, wanted: frozenset, key: "tuple[str, str]") -> bool:
     return bool(key[1]) and memory_forgotten.feed_item_hash(user_id, key[0], None) in wanted   # the whole series was forgotten
 
 
-async def _delete_rows(db, user_id: str, ids: list) -> int:
-    """Hard-delete the member's OWN rows among ``ids`` with their alarms, attendees and offers. Another member's row is never
-    read for a change and never written: an id that is not the member's is skipped, and a row of the member's that another
-    member's event names as its series master is KEPT (deleting it would cascade onto, or need a change to, their row)."""
+async def _delete_rows(db, user_id: str, ids: list, *, sever: bool = False) -> int:
+    """Hard-delete the member's OWN rows among ``ids`` with their alarms, attendees and offers. An id that is not the member's is
+    skipped. A row of the member's that another member's event names as its series master is KEPT (deleting it would cascade
+    onto, or need a change to, their row) - unless ``sever`` (the member's own forget, as the member erase does): that link is cut
+    on the other member's row (``series_id`` cleared, nothing else of it changed) and the member's row is deleted."""
     n = 0
     for i in range(0, len(ids), BATCH):
         chunk = [str(x) for x in ids[i:i + BATCH]]
@@ -469,6 +470,11 @@ async def _delete_rows(db, user_id: str, ids: list) -> int:
         own = {str(r[0]) for r in await cur.fetchall()}
         cur = await db.execute(f"SELECT DISTINCT series_id FROM events WHERE series_id IN ({ph}) AND user_id <> ?", (*chunk, user_id))
         linked = {str(r[0]) for r in await cur.fetchall()}
+        if sever and linked & own:
+            cut = sorted(linked & own)
+            await db.execute(f"UPDATE events SET series_id = NULL WHERE series_id IN ({', '.join('?' for _ in cut)}) "
+                             "AND user_id <> ?", (*cut, user_id))
+            linked = set()
         if linked & own:
             logger.warning("CALENDAR_FEED kept rows=%d: another member's event is linked to them", len(linked & own))
         chunk = [x for x in chunk if x in own and x not in linked]
@@ -859,7 +865,7 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
 
 async def forget_feed_event(user_id: str, event_id: str) -> bool:
     """'Forget that event' on a feed row: write the permanent shield FIRST, then hard-delete the row (a master takes its whole
-    series), its attendees, alarms and offers. False when it is not the member's feed event. Raises ``FeedForgetRefused`` (nothing
+    series), its attendees, alarms and offers. False when it is not the member's feed event, or a row of it is still there. Raises ``FeedForgetRefused`` (nothing
     deleted) when the shield cannot be made durable: forgotten means forever, so an unshielded delete would come back next sync."""
     if not memory_forgotten.configured():
         logger.error("CALENDAR_FEED forget refused: the forget ledger is not configured")
@@ -883,9 +889,12 @@ async def forget_feed_event(user_id: str, event_id: str) -> bool:
                     ids = [str(r[0]) for r in await cur.fetchall()]
                 else:
                     ids = [event_id]
-                n = await _delete_rows(db, user_id, ids)
-    logger.info("CALENDAR_FEED forget rows=%d", n)
-    return True
+                n = await _delete_rows(db, user_id, ids, sever=True)
+                ph = ", ".join("?" for _ in ids)
+                cur = await db.execute(f"SELECT COUNT(*) FROM events WHERE id IN ({ph}) AND user_id = ?", (*ids, user_id))
+                left = int((await cur.fetchone())[0] or 0)
+    logger.info("CALENDAR_FEED forget rows=%d left=%d", n, left)
+    return left == 0          # True only when the member's row (and its series) is really gone
 
 
 async def disconnect_feed(account_id: str) -> Optional[int]:

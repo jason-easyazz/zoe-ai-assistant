@@ -883,6 +883,42 @@ def test_another_members_child_of_a_gone_master_is_left_exactly_as_it_was(db):
 
 
 @needs_ics
+def test_forgetting_an_event_another_members_event_links_to_severs_the_link_and_deletes_it(db):
+    """Ann forgets her feed event that Ben's event names as its series master: as the member erase does, the link on Ben's row is
+    cut (series_id cleared, nothing else changed), Ann's row is deleted, and the call says True. Control: without ``sever`` the
+    row is kept and the call must say False (the next test pins that)."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    master = eid(db, "Market day")
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, series_id, visibility) "
+                    "VALUES ('ben-child', 'ben', 'Ben at the market', '2026-12-12', ?, 'family')", (master,))
+    db.conn.commit()
+    before = [list(r) for r in _ben_rows(db)]
+    assert run(feed.forget_feed_event("ann", master)) is True
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 0
+    cols = [r[1] for r in db.rows("PRAGMA table_info(events)")]
+    after = [list(r) for r in _ben_rows(db)]
+    i = cols.index("series_id")
+    assert after[0][i] is None
+    before[0][i] = None
+    assert after == before                                         # only the link went
+
+
+@needs_ics
+def test_a_forget_that_leaves_the_row_says_false(db, monkeypatch):
+    """If any path keeps the member's row, the forget is not reported done."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    target = eid(db, "Market day")
+
+    async def keeps_everything(db_, user_id, ids, **kw):
+        return 0
+    monkeypatch.setattr(feed, "_delete_rows", keeps_everything)
+    assert run(feed.forget_feed_event("ann", target)) is False
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (target,)) == 1
+
+
+@needs_ics
 def test_forget_me_after_a_sync_reaches_every_feed_row_and_offer(db):
     a = account()
     sync(a, Feed(ics(*THREE)))
