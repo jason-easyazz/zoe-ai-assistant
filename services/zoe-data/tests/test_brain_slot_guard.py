@@ -364,3 +364,23 @@ async def test_guard_off_run_background_is_one_plain_call(live_guard, monkeypatc
     calls = []
     assert await asyncio.wait_for(g.run_background("x", _hog(asyncio.Lock(), calls, hold_s=0)), 1) == "facts"
     assert len(calls) == 1
+
+
+def test_a_tracked_keeper_warm_that_spans_a_forget_fires_the_forget_hooks_when_it_ends(clock):
+    """Codex P2 (brain_slot_guard.py:198): the single-speaker fallback's keeper warm was never tracked, so a forget during it
+    could be refilled into slot 0 with no second erase."""
+    fired = []
+    g.FORGET_HOOKS.append(lambda: fired.append(1))
+    try:
+        token = g.turn_started(keeper=True, track=True)
+        g.note_forget()                                       # a forget's immediate erase completes while the warm runs
+        g.turn_finished(keeper=True, token=token)
+        assert fired == [1]
+        fired.clear()
+        token = g.turn_started(keeper=True, track=True)       # a warm that began after the forget: nothing to re-erase
+        g.turn_finished(keeper=True, token=token)
+        g.turn_finished(keeper=True, token=g.turn_started(keeper=True))   # untracked keeper warm (flag off): as main, no hook
+        assert fired == []
+    finally:
+        g.FORGET_HOOKS.pop()
+        g.reset()

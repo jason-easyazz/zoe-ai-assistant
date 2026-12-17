@@ -191,7 +191,12 @@ def turn_started(keeper: bool = False, track: "Optional[bool]" = None) -> int:
     _active += 1
     _starts += 1
     token = 0
-    if not keeper:
+    if keeper:
+        if track:   # a keeper warm (the single-speaker fallback) can refill slot 0 after a forget's erase too: tracked when the caller says so
+            _next_token += 1
+            token = _next_token
+            _open_turns[token] = _forget_epoch
+    else:
         if track if track is not None else roster_on():
             _next_token += 1
             token = _next_token
@@ -215,6 +220,8 @@ def turn_finished(keeper: bool = False, token: "Optional[int]" = None) -> None:
     _active = max(0, _active - 1)
     if keeper:
         _keeper_activity = _clock()   # keep the post-turn helpers off the prefix just loaded, without 'hot' for wakes
+        if token:   # tracked keeper warm: if a forget landed while it ran, it may have refilled slot 0 after the erase
+            _generation_ended(_open_turns.pop(token, 0))
     else:
         _household = max(0, _household - 1)
         _last_activity = _clock()

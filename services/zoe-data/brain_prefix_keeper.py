@@ -148,7 +148,7 @@ async def tick() -> str:
         roster = roster_enabled()   # the one roster flag read this tick; off = main's keeper (no tombstone load, no purge check)
         if roster:
             await asyncio.to_thread(_ensure_tombs)
-        if roster and _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
+        if _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock); a plain in-process read, so a pending erase survives the roster flag being turned off
             if not await _erase_pending():
                 return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
         if not enabled():
@@ -772,6 +772,10 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             r["members"] = [x for x in r["members"] if x != m]
             r["due"].discard(m)
             continue
+        try:   # the key the warm is about to submit, read BEFORE it: an envelope that changes during the warm then reads as changed (due again)
+            key0 = (await zoe_flue_client._kv_warm_outbound(m))[1]
+        except Exception:  # noqa: BLE001
+            key0 = None
         outcome = await zoe_flue_client.warm_kv_prefix(m, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
         if purged(m):   # forgotten while the warm ran: the slot holds their prompt. Erase it, record nothing, warm no one else this pass.
             r["purge"] = True   # the immediate erase may have cleared the flag BEFORE the warm ended: it is pending again until an erase that
@@ -790,10 +794,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             if not spilled:   # never saved to the host cache: the member stays pending, and no other warm overwrites the slot meanwhile
                 outcomes[-1] = "spill_failed"
                 break
-            try:
-                r["keys"][m] = (await zoe_flue_client._kv_warm_outbound(m))[1]
-            except Exception:  # noqa: BLE001
-                pass
+            if key0 is not None:
+                r["keys"][m] = key0
             r["warmed_at"][m] = _clock()
             r["sessions"][m] = (zoe_flue_client._LAST_TURN.get(m) or {}).get("session", "")   # their entry is in the host cache as of now
             r["due"].discard(m)
@@ -823,6 +825,9 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             r["pass_done"].clear()
         elif not final.startswith("skipped:"):
             r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
+            if not r["due_all"]:   # a member-only pass: keep the final occupant owed (members done), or nothing retries it after retry_at
+                r["due_all"] = "final_retry"
+                r["pass_done"].update(r["members"])
     logger.info("PREFIX_KEEPER roster reason=%s members=%d warmed=%d complete=%d outcomes=%s",
                 reason, len(todo), warmed, int(complete), ",".join(o.replace(" ", "_") for o in outcomes) or "-")
     return f"roster:{reason}"

@@ -1381,3 +1381,87 @@ def test_a_failed_member_warm_or_spill_backs_the_roster_off(env, monkeypatch, fa
     clk.t = k._roster["retry_at"] + 1                          # control: once the backoff is over, the owed pass runs again
     _tick()
     assert len(_warms(st)) > first
+
+
+# -- Codex P2 threads on #2812 (head ee00aca74) -------------------------------------------------------------------------------------
+
+def test_a_failed_final_warm_of_a_member_only_pass_is_retried_after_the_delay(env, monkeypatch):
+    """Thread brain_prefix_keeper.py:825: a member_changed pass whose final (guest) warm failed kept nothing pending, so the final
+    warm was never retried once retry_at expired."""
+    st, clk = env
+    _tick()                                                    # first pass: everything warmed
+    st["calls"].clear()
+    fail = {"on": True}
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        return "failed: boom" if member == "" and fail["on"] else "warmed"
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
+    st["keys"]["adult_b"] = "k-adult_b-newcard"
+    clk.t += k.ROSTER_CHECK_S + 1
+    assert _tick() == "roster:member_changed"
+    assert _warms(st) == ["adult_b", ""]                       # the member warmed, the final one failed
+    st["calls"].clear()
+    fail["on"] = False
+    clk.t += k.ROSTER_MEMBER_GAP_S + 1
+    _tick()
+    assert _warms(st) == [""]                                  # only the final occupant is retried: members are not re-warmed
+    assert k._roster["due_all"] == "" and not k._roster["pass_done"]
+    st["calls"].clear()
+    clk.t += k.ROSTER_MEMBER_GAP_S + 1
+    _tick()
+    assert _warms(st) == []                                    # control: once it succeeded, nothing is owed
+
+
+def test_a_warm_whose_envelope_changed_during_it_is_not_recorded_under_the_new_key(env, monkeypatch):
+    """Thread brain_prefix_keeper.py:794: the key recorded for a member is the one read before the warm, so a card that changed while
+    it ran leaves the member due again instead of looking up to date."""
+    st, clk = env
+    calls = {"n": 0}
+
+    async def _outbound(member):
+        calls["n"] += 1
+        return "msg", ("old-key" if not st.get("changed") else "new-key")
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        if member == "adult_a":
+            st["changed"] = True                               # the card changes while the warm runs
+        return "warmed"
+
+    monkeypatch.setattr(zfc, "_kv_warm_outbound", _outbound)
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
+    st["members"] = ["adult_a"]
+    _tick()
+    assert k._roster["keys"]["adult_a"] == "old-key"          # what the warm submitted, not the key read after it
+    st["calls"].clear()
+    clk.t += k.ROSTER_CHECK_S + 1
+    assert _tick() == "roster:member_changed" and _warms(st)[0] == "adult_a"   # the change is noticed and re-warmed
+
+
+def test_a_pending_slot_erase_is_retried_after_the_roster_flag_is_turned_off(env, monkeypatch):
+    """Thread brain_prefix_keeper.py:151: a forget's erase that failed four times was never retried once the flag went off."""
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    st["erase_ok"] = False
+    k.request_purge("adult_a")
+    asyncio.run(_drain())
+    assert k._roster["purge"] is True
+    monkeypatch.delenv(k.ROSTER_ENV)                           # rolled back
+    monkeypatch.setenv(k.ENV, "1")
+    st["erase_ok"] = True
+    st["calls"].clear()
+    clk.t += 30
+    _tick()
+    assert ("erase",) in st["calls"] and k._roster["purge"] is False
+
+
+def test_control_flag_off_with_nothing_pending_the_tick_makes_no_erase_call(env, monkeypatch):
+    st, clk = env
+    monkeypatch.delenv(k.ROSTER_ENV)
+    st["calls"].clear()
+    clk.t += 30
+    _tick()
+    assert ("erase",) not in st["calls"]
