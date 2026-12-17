@@ -31,6 +31,7 @@ future is an intention, not a validity, and is ignored.
 from __future__ import annotations
 
 import calendar
+import math as _math
 import datetime as _dt
 import re
 from dataclasses import dataclass
@@ -57,12 +58,13 @@ def num(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        return float(value) if _math.isfinite(value) else None     # NaN / inf are junk, not a time
     s = str(value).strip()
     if not s:
         return None
     try:
-        return float(s)
+        f = float(s)
+        return f if _math.isfinite(f) else None
     except ValueError:
         parsed = parse_iso_utc(s)
         return parsed.replace(tzinfo=_dt.timezone.utc).timestamp() if parsed else None

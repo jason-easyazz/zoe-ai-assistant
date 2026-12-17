@@ -305,13 +305,56 @@ def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
     for flag, expect in (("1", True), ("0", False)):
         seen.clear()
         monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", flag)
-        t0 = time.time()
+        # the turn arrived (its user message was saved) 30 s before the memory pass starts: that is the stamp, not "now"
+        arrival = v._ArrivalRow("voice-panel-s1", "I take my coffee black.", UID)
+        arrival.arrived_at = time.time() - 30
+        v._USER_TURN_SAVED.set(arrival)
         asyncio.run(go())
         assert len(seen) == 1, seen
         if expect:
-            assert t0 <= seen[0]["turn_at"] <= time.time()
+            assert seen[0]["turn_at"] == arrival.arrived_at
         else:
             assert "turn_at" not in seen[0]
+    v._USER_TURN_SAVED.set(None)
+    seen.clear()
+    monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+    t0 = time.time()
+    asyncio.run(go())                                 # no arrival row in this context: falls back to the moment the pass runs
+    assert t0 <= seen[0]["turn_at"] <= time.time()
+
+
+@pytest.mark.parametrize("on,said_days_ago,retired", [
+    (True, 3, False),     # said BEFORE the row it would replace (an older turn's digest finishing late): refused
+    (True, 0, True),      # said after: retires as always
+    (False, 3, True),     # flag off: exactly main (no order check)
+])
+def test_review_edit_does_not_retire_a_row_said_later(monkeypatch, caplog, on, said_days_ago, retired):
+    """The live turn digest retires through ``review(edit)``: an edit carrying a ``said_at`` older than the row it would retire
+    writes nothing and retires nothing (flag on). Control: with the guard removed the first case retires the later row."""
+    _flag(monkeypatch, on)
+    svc, col = _svc(monkeypatch)
+    caplog.set_level("INFO")
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=said_days_ago)).timestamp()
+
+    async def go():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2, memory_type="fact")
+        new = await svc.review(current, decision="edit", actor="turn_digest", edits="User lives in Dunedin.",
+                               metadata={"said_at": said})
+        return current, new
+
+    current, new = asyncio.run(go())
+    assert (col.rows[current][1]["status"] == "superseded") is retired
+    assert (new is not None) is retired
+    if on and not retired:
+        assert "SUPERSEDE_ORDER_REFUSED" in caplog.text and "op=review_edit" in caplog.text and "Dunedin" not in caplog.text
+
+
+def test_non_finite_times_are_junk_not_a_time():
+    """A NaN / inf ``said_at`` (number or text) is dropped like any junk value, so it never reaches ``fromtimestamp``.
+    Control: with the finite check removed ``num(float('nan'))`` returned nan."""
+    for junk in (float("nan"), float("inf"), "nan", "inf", "-inf"):
+        assert mt.num(junk) is None
+    assert mt.num(12.5) == 12.5 and mt.num("12.5") == 12.5
 
 
 def test_two_undated_facts_are_still_resolved():

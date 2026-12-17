@@ -3551,11 +3551,12 @@ class _ArrivalRow:
     The turn KEEPS this identity when its words are rewritten mid-turn (an STT snap acted on, or a confirmed "Did you mean ...?"):
     ``also_said`` records the rewritten words, so the reply's save still names this row instead of minting a second one."""
 
-    __slots__ = ("session_id", "text", "saved", "settled", "mid", "user_id", "speaker_verified", "counted", "aliases")
+    __slots__ = ("session_id", "text", "saved", "settled", "mid", "user_id", "speaker_verified", "counted", "aliases", "arrived_at")
 
     def __init__(self, session_id: str, text: str, user_id: Optional[str] = None,
                  speaker_verified: Optional[bool] = None) -> None:
         self.session_id, self.text, self.saved = session_id, text, False
+        self.arrived_at = time.time()                 # when the turn's words were saved (the moment the turn ARRIVED), for the digest's said_at
         self.settled = asyncio.Event()
         self.mid = uuid.uuid4().hex                   # the turn's ONE user-row id (in-memory mint, no I/O)
         self.user_id, self.speaker_verified = user_id, speaker_verified
@@ -3774,10 +3775,13 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
-        # ZOE_MEMORY_IMPLICIT_SUPERSEDE on: stamp the digest with when this turn was said (now, before any extraction), not when
-        # its extraction finishes, so the nightly re-read never sees this turn's own rows as a later statement. Off: one flag read.
+        # ZOE_MEMORY_IMPLICIT_SUPERSEDE on: stamp the digest with when this turn was said, so the nightly re-read never sees this
+        # turn's own rows as a later statement. Off: one flag read.
         from typed_env import env_bool as _env_bool
-        _turn_kw = {"turn_at": time.time()} if _env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else {}
+        # stamped with when the turn's user message was saved (its arrival row, inherited from voice_command through the background task's
+        # context), else now: never the moment this pass happens to start, which is later than the saved message
+        _turn_kw = ({"turn_at": getattr(_USER_TURN_SAVED.get(), "arrived_at", None) or time.time()}
+                    if _env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else {})
         import voice_session as _vs_strict
 
         if speaker_verified is False and _vs_strict.pin_window_strict():

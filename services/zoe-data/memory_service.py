@@ -3762,6 +3762,12 @@ class MemoryService:
             new_meta["reviewed_at"] = new_meta["added_at"]
             if note:
                 new_meta["review_note"] = note[:1024]
+            # Said-later-wins (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on; off is this one flag read): an edit made from a statement the
+            # person said BEFORE the row it would retire (a late-finishing older turn digest) retires nothing and writes nothing.
+            from typed_env import env_bool as _env_bool
+            if new_id != mem_id and _env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) and _temporal.said_before(new_meta, current.metadata):
+                logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=review_edit", user_id, mem_id)
+                return None
             # Write the NEW row FIRST, then mark the old one superseded — the same
             # safe order expert_dispatch._maybe_supersede uses. "superseded" is in
             # _BLOCKED_READ_STATUSES (instantly invisible on read); marking the old
