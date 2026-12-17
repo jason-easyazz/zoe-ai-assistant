@@ -121,9 +121,10 @@ router_prune() {
 if [[ "$WITH_ROUTER" == "1" ]]; then
   step "FunctionGemma-270M router decoder → ${ROUTER_DIR}"
   if router_prune; then
+    # A file that could not be verified is never waved through, even beside a good one: the run fails and says so.
+    [[ -z "$ROUTER_BLOCKED" ]] || die "I could not verify the router file ${ROUTER_BLOCKED##*/} (a checking tool failed, it is marked unusable, or its model checksum list entry is incomplete or damaged), so I left it untouched and did not accept it, and the run stops here: fix that and run this again."
     if (( ROUTER_PINNED )); then ok "router model already present — skipping"
     else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
-    [[ -z "$ROUTER_BLOCKED" ]] || warn "I left ${ROUTER_BLOCKED##*/} in the router folder alone and did not accept it, because I could not check it, it is marked unusable, or its model checksum list entry is incomplete or damaged."
   else
     case "$ROUTER_WHY" in
       incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file." ;;

@@ -772,22 +772,61 @@ def test_router_damaged_lock_entry_is_refused_not_treated_as_unpinned(env, tmp_p
 
 
 @pytest.mark.parametrize("missing", ["sha", "size"])
-def test_router_good_file_is_accepted_beside_an_incomplete_one(env, tmp_path, missing):
-    """Each router file is judged on its own: the good unpinned file is accepted even though another file's lock entry is
-    incomplete. The incomplete one is left alone, never accepted (no .ready marker) and the run says so in one sentence.
-    Control: the old scan stopped at the first incomplete file, so (alphabetical order: a-pinned before good) the good file
-    was never considered and the run refused."""
+def test_router_file_with_an_incomplete_entry_fails_the_run_even_beside_a_good_one(env, tmp_path, missing):
+    """A router file that cannot be verified is never waved through: the good file beside it is left alone, the unverified one is
+    untouched and never accepted (no .ready marker), nothing is fetched, and the run exits non-zero in one sentence that names
+    it. Control: the old run succeeded with only a warning (exit 0) because another file was good."""
     rd = _router_env(env, tmp_path, "mismatch")
     _edit_lock(env, lambda d: d["models"].append(dict(_router_entry(missing), path="models/functiongemma-270m/a-pinned.gguf")))
     (rd / "a-pinned.gguf").write_bytes(b"right")
     (rd / "good.gguf").write_bytes(b"working-router")
     r = _run_router(env)
-    assert r.returncode == 0, r.stderr
-    assert "did not accept it" in _one_sentence(r)
+    assert r.returncode != 0
+    assert "could not verify the router file a-pinned.gguf" in _one_sentence(r)
+    assert "already present" not in r.stdout
     assert (rd / "good.gguf").read_bytes() == b"working-router"
     assert (rd / "a-pinned.gguf").read_bytes() == b"right"
     assert not list(rd.glob("*.ready"))
     assert not any(c.startswith("hf download") for c in calls(env))
+
+
+@pytest.mark.parametrize("tool", ["sha256sum", "stat"])
+@pytest.mark.parametrize("mode", ["fail", "printfail"])
+def test_router_file_whose_check_fails_fails_the_run_even_beside_a_good_one(env, tmp_path, tool, mode):
+    """The pinned router file's stat/sha256sum fails (silently, or after printing the right answer) while an unpinned good file
+    sits beside it: non-zero, one sentence naming the unverified file, both files untouched. Control: exit 0 with a warning."""
+    rd = _router_with_pinned_file(env, tmp_path, b"right")
+    (rd / "good.gguf").write_bytes(b"working-router")
+    _flaky(env, tool, mode, "pinned.gguf")
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert "could not verify the router file pinned.gguf" in _one_sentence(r)
+    assert (rd / "pinned.gguf").read_bytes() == b"right" and (rd / "good.gguf").read_bytes() == b"working-router"
+    assert not any(c.startswith("hf download") for c in calls(env))
+
+
+def test_a_marker_that_rm_did_not_remove_fails_the_download(env):
+    """rm exits 0 but the old .ready marker is still there: the download fails before anything is fetched, in one sentence.
+    Control: with only rm's status checked the run carried on and fetched."""
+    env.models.mkdir()
+    (env.models / f"{BRAIN}.ready").write_text("stale\n")
+    _tool(env, "rm", '#!/usr/bin/env bash\ncase "$*" in *.ready*) exit 0;; esac\nexec /bin/rm "$@"\n')
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not remove the old marker" in _one_sentence(r)
+    assert fetches(env) == []
+
+
+def test_lock_reader_stderr_never_reaches_the_user(env):
+    """python3 (the lock reader) writes noise to stderr and fails: the only stderr is the one failure sentence. Control: the
+    reader's stderr was not suppressed, so its text came out before the sentence."""
+    env.models.mkdir()
+    _tool(env, "python3", '#!/usr/bin/env bash\necho "Traceback: noisy python error" >&2\nexit 1\n')
+    r = env.run()
+    assert r.returncode != 0
+    assert "noisy python error" not in r.stdout + r.stderr
+    _one_sentence(r)
+    assert fetches(env) == []
 
 
 @pytest.mark.parametrize("entry", ["incomplete_sha", "incomplete_size", "damaged"])

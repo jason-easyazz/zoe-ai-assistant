@@ -6,7 +6,7 @@
 # lock_pin <lock> <file-name>  -> prints "<sha256|UNSET> <bytes|->" ; return 2 = lock missing/unreadable, 3 = no entry, 4 = bad pin, 5 = python3 missing
 lock_pin() {
   command -v python3 >/dev/null 2>&1 || return 5   # a missing python3 is the caller's one sentence, never bash's "command not found"
-  python3 -I - "$1" "$2" <<'PY'
+  python3 -I - "$1" "$2" 2>/dev/null <<'PY'
 import json, re, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
@@ -108,7 +108,7 @@ verified_download() {
   (( replaced )) && rn=", and the file already there did not match its checksum so I left it untouched"
 
   # A stale marker must never outlive a replacement: if it cannot be removed, the download fails before anything is fetched.
-  if [[ -e "$ready" || -L "$ready" ]] && ! rm -f -- "$ready" 2>/dev/null; then
+  if [[ -e "$ready" || -L "$ready" ]] && { rm -f -- "$ready" 2>/dev/null || true; [[ -e "$ready" || -L "$ready" ]]; }; then
     if (( replaced )); then
       err "The file already there for $name did not match its checksum so I left it untouched, and I could not remove the old marker file ($ready), so remove it yourself and run this again."
     else
