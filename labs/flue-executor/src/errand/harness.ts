@@ -416,9 +416,12 @@ export async function runErrand(a: RunArgs): Promise<RunRecord> {
   const { claims, dropped } = verifyClaims(final ? final.claims : findings, fetches, a.manifest.request.criteria);
   if (workerError) labels.add('the worker stopped with an error');
   if (!final) labels.add('no final answer from the worker; built from the notes it had recorded');
-  const outcome: RunRecord['outcome'] = !final
-    ? (claims.length > 0 ? 'partial' : 'failed')
-    : (labels.size > 0 ? 'partial' : 'done');
+  // Usable evidence decides the outcome, not the shape of the reply: no verified claim at all (an empty list, or every claim
+  // dropped) is "failed", never "done".
+  if (final && claims.length === 0) labels.add('no claim could be backed by a page the worker actually read');
+  const outcome: RunRecord['outcome'] = claims.length === 0
+    ? 'failed'
+    : (!final || labels.size > 0 ? 'partial' : 'done');
   return {
     outcome,
     labels: [...labels],

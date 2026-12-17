@@ -312,6 +312,51 @@ test('an unexpected harness error is recorded by class only: its text reaches ne
   assert.equal(JSON.stringify({ row, activity: pool.activity }).includes(SENTINEL), false);
 });
 
+test('two enqueues of the same approved ticket queue one row; a failed insert gives the reservation back', async () => {
+  // Control run: the reservation moved back after the await (the old order) -> two rows, two workers, and this failed.
+  const pool = new FakePool();
+  const cfg = labConfig();
+  const one = ticketFor().ticket;
+  const both = await Promise.all([enqueueErrand(pool.pg, cfg, one, HOUSEHOLD), enqueueErrand(pool.pg, cfg, one, HOUSEHOLD)]);
+  assert.deepEqual(both.map((r) => r.ok).sort(), [false, true]);
+  assert.equal(pool.rows.length, 1, 'one row on the queue');
+
+  const down = { query: async () => { throw new Error('db down'); } } as unknown as typeof pool.pg;
+  const two = ticketFor().ticket;
+  await assert.rejects(() => enqueueErrand(down, cfg, two, HOUSEHOLD), /db down/);
+  assert.equal(two.state, 'awaiting_approval');
+  assert.equal(two.attempt, 0);
+  assert.equal((await enqueueErrand(pool.pg, cfg, two, HOUSEHOLD)).ok, true, 'it can be queued again');
+});
+
+test('when the run reports, the live ticket reaches its terminal state and points at the card', async () => {
+  // Control run: no settleLive -> the ticket stayed "running" with no pointer, and this failed.
+  const done = ticketFor().ticket;
+  const ran = await runOnExecutor(done, new ScriptedWorker(researcher()), new FakeWeb());
+  assert.equal(done.state, 'done');
+  assert.equal(done.resultPointer, join(ran.scratch!, 'card.json'));
+  assert.ok(done.history.every((h) => h.reason.length > 0));
+  assert.equal(stopErrand(done, adult(), { stop: () => 'finished' }).ok, true);
+  assert.equal(done.state, 'done', 'a stop after the end leaves a finished errand finished');
+
+  const failed = ticketFor().ticket;
+  const bad = await runOnExecutor(failed, new ScriptedWorker(async () => JSON.stringify({ claims: [] })), new FakeWeb());
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.resultPointer, join(bad.scratch!, 'card.json'));
+});
+
+test('a reply with no usable claim is "failed", never "done"', async () => {
+  // Control run: outcome decided by the presence of a result-shaped reply -> {"claims":[]} reported done, and this failed.
+  const empty = await runOnExecutor(ticketFor().ticket, new ScriptedWorker(async () => JSON.stringify({ claims: [] })), new FakeWeb());
+  assert.equal(empty.card?.outcome, 'failed');
+  assert.ok(empty.card?.labels.includes('no claim could be backed by a page the worker actually read'));
+  assert.equal(empty.pool.row(empty.taskId).status, 'failed');
+  // every claim dropped (cites a page that was never read) is the same
+  const unsourced = await runOnExecutor(ticketFor().ticket, new ScriptedWorker(async () => JSON.stringify({ claims: [
+    { option: 'Ghost Kettle', criterion: PRICE, quote: 'never read', source: 'https://kettle-reviews.example/never-fetched', meets: true }] })), new FakeWeb());
+  assert.equal(unsourced.card?.outcome, 'failed');
+});
+
 test('only the adult who asked can say yes', () => {
   const { ticket, hash } = ticketFor({ answer: 'none' });
   for (const who of [CHILD, GUEST, OTHER_ADULT, undefined]) {
@@ -777,8 +822,9 @@ test('budgets hold: helper runs stop at the sub-run cap', { timeout: 15_000 }, a
   });
   assert.equal(worker.runs, 2);
   assert.equal(run.subRuns, 2);
-  assert.deepEqual(run.labels, ['sub-run budget used up']);
-  assert.equal(run.outcome, 'partial');
+  // the worker never read a page, so there is no sourced claim: the budget label stays, and the run is "failed", not "partial"
+  assert.deepEqual(run.labels, ['sub-run budget used up', 'no claim could be backed by a page the worker actually read']);
+  assert.equal(run.outcome, 'failed');
 });
 
 // ── 8. no subscription ────────────────────────────────────────────────────
@@ -978,7 +1024,7 @@ test('a no said AFTER the errand is queued and BEFORE its worker starts means it
   // decide() is the answer to "may this leave the box?"; it does not apply once the worker has begun. Stopping does.
   const late = decide(ok.ticket, HOUSEHOLD, ok.requester, 'no', ok.hash);
   assert.equal(late.ok, false);
-  assert.equal(ok.ticket.state, 'running');
+  assert.equal(ok.ticket.state, 'done', 'the live ticket followed the run to its end');
 });
 
 // ---- stop: works at every stage; its only refusal is identity ----------------------------------------------------

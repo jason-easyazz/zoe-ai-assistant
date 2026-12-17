@@ -78,15 +78,26 @@ export async function enqueueErrand(
     max_runtime: ticket.plan.deadline,
     errand: { ...ticket, attempt: 1 },
   };
-  const res = await pool.query(
-    `INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, context, work_dir, max_attempts)
-     VALUES ($1, $2, 'queued', $3, $4::jsonb, NULL, 1)
-     RETURNING id`,
-    [LAB_AGENT_ID, cfg.runtimeId, ERRAND_PRIORITY, JSON.stringify(context)],
-  );
+  // Reserve the ticket BEFORE the first await: a second enqueue of the same ticket then finds it "running" at the check above and
+  // inserts nothing. If the insert fails the reservation is taken back, so the ticket can be queued again.
+  const before = { attempt: ticket.attempt, reason: ticket.reason, historyLength: ticket.history.length };
   ticket.attempt = 1;
   transition(ticket, 'running', 'approved by the adult; waiting its turn in the single lane, behind engineering work');
-  return { ok: true, taskId: String(res.rows[0].id) };
+  try {
+    const res = await pool.query(
+      `INSERT INTO agent_task_queue (agent_id, runtime_id, status, priority, context, work_dir, max_attempts)
+       VALUES ($1, $2, 'queued', $3, $4::jsonb, NULL, 1)
+       RETURNING id`,
+      [LAB_AGENT_ID, cfg.runtimeId, ERRAND_PRIORITY, JSON.stringify(context)],
+    );
+    return { ok: true, taskId: String(res.rows[0].id) };
+  } catch (err) {
+    ticket.history.length = before.historyLength;
+    ticket.state = 'awaiting_approval';
+    ticket.reason = before.reason;
+    ticket.attempt = before.attempt;
+    throw err;
+  }
 }
 
 /** True when `dir` is inside a git checkout or worktree: some ancestor holds
@@ -244,6 +255,13 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
       owned.add(task.id);
       const running: TaskRow = { ...task, status: 'running', context: { ...ctx, scratch_dir: scratch } };
       const pointer = join(scratch, 'card.json');
+      // The live ticket follows the queue row to its end, so a caller holding the ticket sees the terminal state and where the
+      // card is (and a later stop sees a finished errand, not a running one). Skipped if a stop already ended it.
+      const settleLive = (to: 'done' | 'failed', reason: string): void => {
+        if (live.state !== 'running') return;
+        live.resultPointer = pointer;
+        transition(live, to, reason);
+      };
       const scrubber = makeScrubber(deps.household, ticket.tickedFactIds);
       const budgets = {
         // The executor's own runtime budget: the row's max_runtime, else the
@@ -274,9 +292,11 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
           const card = buildCard(ticket, run, scrubber);
           writeFileSync(pointer, JSON.stringify(card, null, 2));
           if (run.outcome === 'failed') {
+            settleLive('failed', 'the errand produced nothing that could be checked; the card says what was and was not done');
             await failOrRequeue(pool, cfg, running,
               `errand produced nothing that could be checked (${run.labels.join('; ') || 'no sourced claim'}); card at ${pointer}`);
           } else {
+            settleLive('done', `the errand finished (${run.outcome}); the card has the sourced answer`);
             await reportTransition(pool, cfg.runtimeId, running, 'completed',
               `errand ${run.outcome}: structured result checked by code ` +
                 `(${run.claims.length} sourced claims kept, ${run.dropped.length} dropped); card at ${pointer}`,
@@ -286,10 +306,12 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
           if (err instanceof RunKilled) return; // a killed process reports nothing
           if (err instanceof RunStopped) {
             writeFileSync(pointer, JSON.stringify(buildInterruptedCard(ticket, readJournal(scratch), 'stopped'), null, 2));
+            if (live.state === 'running') live.resultPointer = pointer;
             await reportTransition(pool, cfg.runtimeId, running, 'failed',
               `stopped by the adult; nothing more was sent and it was not run again; card at ${pointer}`);
             return;
           }
+          settleLive('failed', 'the errand harness stopped with an error; nothing more was sent');
           await failOrRequeue(pool, cfg, running, `errand harness stopped with an error (${err instanceof Error ? err.name : 'non-error'}); the details are not recorded`);
         } finally {
           owned.delete(task.id);
@@ -308,6 +330,11 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
         const card = buildInterruptedCard(ctx.errand, readJournal(ctx.scratch_dir));
         writeFileSync(pointer, JSON.stringify(card, null, 2));
         where = `interrupted card at ${pointer}`;
+      }
+      const liveTicket = ctx.errand && typeof deps.liveTicket === 'function' ? deps.liveTicket(ctx.errand.id) : undefined;
+      if (liveTicket && liveTicket.state === 'running') {
+        if (where !== 'no card could be written') liveTicket.resultPointer = pointer;
+        transition(liveTicket, 'failed', 'interrupted: the errand worker\'s run was lost part-way; it is never run a second time');
       }
       // failOrRequeue asks the errand profile, which says: never a second run.
       await failOrRequeue(pool, cfg, row,
