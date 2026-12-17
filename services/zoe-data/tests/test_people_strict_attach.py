@@ -518,3 +518,62 @@ async def test_the_split_slug_relinker_needs_every_stated_role_to_agree(monkeypa
 
     monkeypatch.setattr(memory_extractor, "_person_name_and_role", _who)
     assert await memory_digest._relink_supported("Sam", "p-sam", U, None, {}, words, True) is ok
+
+
+# ── one flag read per write (review, Codex #2746) ────────────────────────────────────────────────────────────────────
+
+def _count_reads(monkeypatch):
+    """Every ZOE_PEOPLE_STRICT_ATTACH read, counted (the real value is still returned)."""
+    reads = []
+    real = pe.strict_attach_enabled
+    monkeypatch.setattr(pe, "strict_attach_enabled", lambda: reads.append(1) or real())
+    return reads
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_a_named_list_write_reads_the_flag_once(db, store, monkeypatch, on):
+    """The whole named-list write - owner hold check, fact ingest, one edge per listed name, and the speaker-owned list's
+    role stamping on a contact matched by one word - reads the flag ONCE (it read it once per step before).
+    Counting control: one more direct strict check without a value handed down is counted."""
+    import named_relations as nr
+
+    await _person(db, "p-annabel", "Annabel")
+    await _person(db, "p-sam", "Sam Jones")
+    _set(monkeypatch, on)
+    reads = _count_reads(monkeypatch)
+    await nr.apply_named_relations("Ann has two kids, Mika and Juno.", user_id=U, db=db)
+    assert len(reads) == 1
+    await nr.apply_named_relations("my kids are Sam and Mika", user_id=U, db=db)
+    assert len(reads) == 2
+    res = await pe._resolve_person("Ann", U, db)
+    await pe._attach_hold_basis(res, U, db, "")                 # control: an unpassed check reads, and the counter sees it
+    assert len(reads) == 3
+    await pe._attach_hold_basis(res, U, db, "", strict=on)      # a passed value is never re-read
+    assert len(reads) == 3
+
+
+async def test_one_turn_with_an_edge_a_named_list_and_a_fact_reads_the_flag_once(db, store, monkeypatch):
+    """``process_text`` shares one read across its whole pass (``StrictOnce``): edge, named list and fact."""
+    _set(monkeypatch, False)
+    reads = _count_reads(monkeypatch)
+    await pe.process_text("Sarah is Tom's sister. Dana has two kids, Mika and Juno. Sam's birthday is 3 March",
+                          user_id=U, db=db)
+    assert len(reads) == 1
+    assert store.current()                                       # the pass really wrote (the path ran)
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_the_relinker_reads_the_flag_once_per_pass(db, monkeypatch, on):
+    """The idle relinker read the flag twice before its loop and again for every resolved row; now once per pass.
+    Counting control: ``memory_digest._strict_links`` itself is counted."""
+    import memory_digest as md
+
+    await _person(db, "p-sam", "Sam", relationship="nephew")
+    _set(monkeypatch, on)
+    reads = _count_reads(monkeypatch)
+    linked = await _relink(db, monkeypatch, TWO_SAMS + [_pending("m-third", "Sam's birthday is 4 March",
+                                                                 "my nephew Sam's birthday is 4 March")])
+    assert len(reads) == 1
+    assert linked if not on else ("m-nephew", "p-sam") in linked       # the rows were resolved: the per-row path ran
+    md._strict_links()
+    assert len(reads) == 2

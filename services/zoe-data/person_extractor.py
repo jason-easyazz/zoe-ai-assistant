@@ -86,6 +86,21 @@ def strict_attach_enabled() -> bool:
     except Exception:  # noqa: BLE001 - a flag read never stops a write
         return False
 
+class StrictOnce:
+    """``strict_attach_enabled()`` read at most once for one write pass, on first use, then the same answer for the rest of
+    the pass (an edge, a named list and a fact in one turn share it)."""
+
+    __slots__ = ("_v",)
+
+    def __init__(self):
+        self._v: Optional[bool] = None
+
+    def __call__(self) -> bool:
+        if self._v is None:
+            self._v = strict_attach_enabled()
+        return self._v
+
+
 # ── Regex patterns ────────────────────────────────────────────────────────────
 
 # Case-SENSITIVE by construction: every pattern below compiles with re.IGNORECASE,
@@ -250,25 +265,43 @@ def _plausible_name_shape(name: str) -> bool:
     return not any(w.lower() in _NOT_IN_A_NAME for w in words)
 
 
-#: Fact kinds the code itself defines; anything else a model supplies is logged as "other" (a model-supplied kind can carry
-#: a household member's words, so the raw string never reaches a log line).
-_LOGGABLE_KINDS = frozenset({"preference", "meeting", "gift_idea", "gift_given", "bucket", "bucket_list", "birthday", "work", "age", "name"})
+#: Fact and relationship kinds the code itself defines; anything else a model supplies is logged as "other" (a model-supplied
+#: kind can carry a household member's words, so the raw string never reaches a log line). A static set: ``log_kind`` imports
+#: nothing and builds nothing. The relationship keys of ``routers.people.RELATIONSHIP_TYPES`` are listed here by hand (that
+#: module is a router: never imported from a log call); ``tests/test_person_extractor_log_kinds.py`` pins the two together.
+_LOGGABLE_KINDS = frozenset({
+    "preference", "meeting", "gift_idea", "gift_given", "bucket", "bucket_list", "birthday", "work", "age", "name",
+    "partner", "spouse", "ex", "parent", "sibling", "grandparent", "aunt_uncle", "cousin", "in_law", "friend", "best_friend",
+    "met_through", "colleague", "boss", "mentor", "client", "pet",
+})
 
 
-def log_kind(value) -> str:
+class _LogKind:
+    """What ``log_kind`` returns: the label is worked out only when a log line is actually FORMATTED (``str()``), so a line
+    below the logger's level (every ``debug`` in production) costs nothing beyond this object."""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def __str__(self) -> str:
+        v = str(self._raw or "").strip().lower()
+        return v if v in _LOGGABLE_KINDS else "other"
+
+    __repr__ = __str__
+
+    def __eq__(self, other) -> bool:
+        return str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(str(self))
+
+
+def log_kind(value) -> "_LogKind":
     """The bounded, allowlisted label a log line may carry for a model-supplied fact or relationship kind: the value when the
-    code defines it, else the fixed token ``other``. Never the raw string. Pure."""
-    v = str(value or "").strip().lower()
-    if v in _LOGGABLE_KINDS or v in {t for t, _g in _ROLE_TO_TYPE.values()}:
-        return v
-    try:
-        from routers.people import RELATIONSHIP_TYPES
-
-        if any(k == v for entries in RELATIONSHIP_TYPES.values() for k, _a, _b in entries):
-            return v
-    except Exception:
-        pass
-    return "other"
+    code defines it, else the fixed token ``other``. Never the raw string. Pure; lazy (see ``_LogKind``)."""
+    return _LogKind(value)
 
 
 # ── Month name → int ──────────────────────────────────────────────────────────
@@ -356,7 +389,7 @@ HOLD_PREFIX = "prefix_match"
 HOLD_FIRST_NAME = "first_name_only"
 
 
-async def _attach_hold_basis(res, user_id: str, db, context_text: str = "") -> str:
+async def _attach_hold_basis(res, user_id: str, db, context_text: str = "", *, strict: Optional[bool] = None) -> str:
     """Why this UNIQUE resolution must be HELD instead of attached to, or ``""`` (attach). ``ZOE_PEOPLE_STRICT_ATTACH``
     only: with the flag off this is ``""`` before anything is read.
 
@@ -369,8 +402,9 @@ async def _attach_hold_basis(res, user_id: str, db, context_text: str = "") -> s
     supporting context (``name_context_supports``); otherwise it is held too: the only Sam on file is not every Sam.
     An EXACT name is that person and attaches at once.
 
-    ``context_text`` is the member's own words the fact was read from - never a model's paraphrase."""
-    if not strict_attach_enabled():
+    ``context_text`` is the member's own words the fact was read from - never a model's paraphrase. ``strict``: the flag as
+    the caller already read it (``None`` = read it here)."""
+    if not (strict_attach_enabled() if strict is None else strict):
         return ""
     if res is None or not getattr(res, "person_id", None):
         return ""
@@ -1488,6 +1522,7 @@ async def _write_relationship(
     origin: str = "person_extractor",
     evidence=None,
     context_text: str = "",
+    strict: Optional[bool] = None,
 ) -> None:
     """Upsert a relationship edge, creating partial stubs for unknown people.
 
@@ -1502,8 +1537,10 @@ async def _write_relationship(
     transaction under the pair's advisory lock; with the temporal flag OFF a changed relationship is no longer dropped
     silently - it is kept as a pending candidate; ``evidence`` (``people_graph.Evidence``: turn id, quote span, speaker
     rank) is stored on the edge. ``context_text``: the words the edge was read from, for the strict-attach rule
-    (``_attach_hold_basis``, ``ZOE_PEOPLE_STRICT_ATTACH``); unread with the flag off."""
-    strict = strict_attach_enabled()      # the ONE flag read; off = main's behaviour before any attachment check
+    (``_attach_hold_basis``, ``ZOE_PEOPLE_STRICT_ATTACH``); unread with the flag off. ``strict``: the flag as the caller
+    already read it (``None`` = this edge reads it once here)."""
+    if strict is None:
+        strict = strict_attach_enabled()  # the ONE flag read; off = main's behaviour before any attachment check
     import people_graph as _pg
     from routers.people import _WORK_GROUPS
 
@@ -1940,6 +1977,7 @@ async def process_text(
             tasks.append((name, f"Want to {activity[:150]} with {name}", "bucket"))
 
         # ── Relationships ────────────────────────────────────────────────────
+        _strict_once = StrictOnce()     # ZOE_PEOPLE_STRICT_ATTACH: read at most ONCE per pass (first edge, named list or fact)
         for m in _REL_RE.finditer(text):
             if m.group("role1"):
                 name_a = m.group("a").strip()
@@ -1959,7 +1997,7 @@ async def process_text(
                     await _write_relationship(user_id, name_a, name_b, rel_type, rel_group, _db,
                                               authority=edge_authority, origin=source,
                                               evidence=_pg.evidence_for(user_id, original_turn, m.group(0), rank=edge_rank),
-                                              context_text=text)
+                                              context_text=text, strict=_strict_once())
                     written += 1
                 except Exception as exc:
                     logger.debug("person_extractor: relationship write failed: %s", exc)
@@ -1975,7 +2013,8 @@ async def process_text(
         from named_relations import apply_named_relations
 
         written += await apply_named_relations(
-            text, user_id=user_id, source=source, session_id=session_id, db=_db, turn_text=original_turn)
+            text, user_id=user_id, source=source, session_id=session_id, db=_db, turn_text=original_turn,
+            strict_once=_strict_once)
 
         if not tasks:
             return written
@@ -1994,7 +2033,7 @@ async def process_text(
             uuid_cache[name] = res_cache[name].person_id if res_cache[name] is not None else None
 
         # Process each task
-        _strict_attach = strict_attach_enabled() if tasks else False      # ONE flag read per pass; off = no attachment check
+        _strict_attach = _strict_once() if tasks else False      # ONE flag read per pass; off = no attachment check
         for name, fact_text, pattern_type in tasks:
             # QA review F2/F4: the pattern branches capture raw regex groups, and
             # with IGNORECASE that minted junk person entities — literally "her"

@@ -316,6 +316,7 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
     try:
         svc = get_memory_service()
         col = leased_drawers(svc)   # per-call lease: never a handle across an await
+        strict = _strict_links()    # ZOE_PEOPLE_STRICT_ATTACH, read ONCE per pass (never per row)
         # Owner + status scoped scan: only THIS user's still-pending person facts.
         results = await _store(
             col.get,
@@ -323,12 +324,12 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
                 {"user_id": {"$eq": user_id}},
                 {"entity_type": {"$eq": "person_pending"}},
             ]},
-            include=["metadatas", "documents"] if _strict_links() else ["metadatas"],
+            include=["metadatas", "documents"] if strict else ["metadatas"],
         )
         ids = results.get("ids") or []
         metas = results.get("metadatas") or []
         docs = dict(zip(ids, results.get("documents") or []))
-        split = _split_slugs(metas, results.get("documents") or []) if _strict_links() else frozenset()
+        split = _split_slugs(metas, results.get("documents") or []) if strict else frozenset()
         for mem_id, meta in zip(ids, metas):
             meta = dict(meta) if meta else {}
             result["scanned"] += 1
@@ -340,7 +341,7 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
             person_uuid = await _resolve_unique_person_uuid(name, user_id, _db)
             if not person_uuid:
                 continue
-            if _strict_links() and not await _relink_supported(
+            if strict and not await _relink_supported(
                     name, str(person_uuid), user_id, _db, meta, str(docs.get(mem_id) or ""),
                     str(meta.get("entity_id") or "") in split):
                 logger.info("link_resolver: %s kept pending - the name alone is not a link user=%s", mem_id, user_id)
