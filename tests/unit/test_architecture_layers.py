@@ -156,13 +156,14 @@ HTTP_IMPORTS = {
     'zoe_ui_components.py': ('httpx',),
 }
 
-# non-ZOE_ / computed-key environment reads (typed_env.py itself is exempt)
+# non-ZOE_ / computed-key / whole-environment uses (typed_env.py itself is exempt)
 ENV_READS = {
     'agent_sync.py': ('name',),
     'async_subprocess.py': ('name',),
     'auth_handoff.py': ('self.secret_env',),
     'contact_backfill.py': ("'MEMORY_DIGEST_MODEL'",),
     'conversation_notes.py': ("'MEMORY_DIGEST_MODEL'",),
+    'conversation_opener.py': ('os.environ (whole environment)', 'os.environ (whole environment)'),
     'database.py': ("'POSTGRES_URL'",),
     'db_pool.py': ("'POSTGRES_URL'",),
     'exact_words.py': ('ENV',),
@@ -179,6 +180,7 @@ ENV_READS = {
     'kv_miss_alert.py': ("'PYTEST_CURRENT_TEST'", "'PYTEST_CURRENT_TEST'", "'PYTEST_CURRENT_TEST'", "'PYTEST_CURRENT_TEST'"),
     'latent_intent_detector.py': ("'MEMORY_DIGEST_MODEL'",),
     'live_store_guard.py': ("'MEMPALACE_DATA_DIR'", "'PYTEST_CURRENT_TEST'"),
+    'live_voice_gate.py': ('os.environ (whole environment)',),
     'logging_setup.py': ('name',),
     'ma_ondemand.py': ("'MUSIC_ASSISTANT_URL'",),
     'main.py': ("'HA_BASE_URL'",),
@@ -186,7 +188,7 @@ ENV_READS = {
     'memory_authority.py': ("'MEMORY_DIGEST_MODEL'", 'OBSERVATION_GATE_ENV'),
     'memory_digest.py': ("'GEMMA_SERVER_URL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'MEMORY_DIGEST_MODEL'", "'NIGHT_REPORT_DIR'"),
     'memory_idle_consolidation.py': ('key',),
-    'memory_residue.py': ("'MALLOC_PERTURB_'",),
+    'memory_residue.py': ("'MALLOC_PERTURB_'", 'os.environ (whole environment)'),
     'memory_retire.py': ("'MEMORY_DIGEST_MODEL'",),
     'memory_service.py': ("'MEMPALACE_DATA_DIR'", '_NO_DECAY_ENV'),
     'multi_hop_recall.py': ('ENV',),
@@ -196,11 +198,22 @@ ENV_READS = {
     'multica_webhook_emitter.py': ("'MULTICA_WEBHOOK_SECRET'", "'MULTICA_WEBHOOK_TARGET_URL'"),
     'music_oauth.py': ("'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_URL'"),
     'music_service.py': ("'MUSIC_ASSISTANT_TOKEN'", "'MUSIC_ASSISTANT_URL'"),
+    'night_extract.py': ('os.environ (whole environment)',),
     'night_mind.py': ("'GEMMA_SERVER_URL'", "'MEMORY_DIGEST_MODEL'", 'ENV', 'MODEL_ENV', 'SCHEMA_ENV', 'URL_ENV', 'name', 'name'),
     'omi_day_review.py': ("'GEMMA_SERVER_URL'", "'MEMORY_DIGEST_MODEL'", 'name'),
+    'omi_repass.py': ('os.environ (whole environment)',),
     'panel_kiosk_credential.py': ('name',),
     'person_extractor_llm.py': ("'MEMORY_DIGEST_MODEL'",),
-    'pi_intent_lab.py': ('key', 'key', 'key', 'key', 'key'),
+    'pi_executor.py': ('os.environ.copy (whole environment)',),
+    'pi_hybrid_buffer.py': ('os.environ (whole environment)',),
+    'pi_hybrid_production.py': ('os.environ (whole environment)',),
+    'pi_intent_classifier.py': ('os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)'),
+    'pi_intent_evidence.py': ('os.environ (whole environment)', 'os.environ (whole environment)'),
+    'pi_intent_lab.py': ('key', 'key', 'key', 'key', 'key', 'os.environ (whole environment)'),
+    'pi_intent_shadow.py': ('os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)'),
+    'pi_readiness_report.py': ('os.environ (whole environment)',),
+    'pi_runtime_probe.py': ('os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)'),
+    'pipeline_focused_tests.py': ('os.environ (whole environment)',),
     'proactive/scheduler.py': ("'POSTGRES_APSCHEDULER_URL'",),
     'restraint.py': ('ENV',),
     'router_retrain_ledger.py': ("'PYTEST_CURRENT_TEST'",),
@@ -212,20 +225,23 @@ ENV_READS = {
     'routers/voice_livekit.py': ("'LIVEKIT_API_KEY'", "'LIVEKIT_API_KEY'", "'LIVEKIT_API_KEY'", "'LIVEKIT_API_SECRET'"),
     'routers/voice_tts.py': ("'LIVEKIT_TURN_URL'",),
     'routers/weather.py': ("'OPENWEATHERMAP_API_KEY'",),
-    'runtime_env.py': ('key',),
+    'runtime_env.py': ('key', 'key'),
     'self_model.py': ("'NIGHT_DIR'", 'flag', "spec['url_env']"),
     'skybridge_service.py': ("'TZ'",),
     'structural_reader.py': ("'MEMORY_DIGEST_MODEL'",),
     'structural_verifier.py': ("'MEMORY_DIGEST_MODEL'",),
     'ui_compose.py': ("'GEMMA_SERVER_URL'",),
     'user_portrait.py': ("'MEMORY_DIGEST_MODEL'", "'PORTRAIT_MAX_INJECT_CHARS'", "'PORTRAIT_MIN_MEMORIES'", "'PORTRAIT_PROMPT_BUDGET_TOKENS'"),
+    'voice_presence.py': ('os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)', 'os.environ (whole environment)'),
     'voice_settings.py': ("'KOKORO_VOICE'",),
     'voice_turn.py': ('_MODEL_PATH_ENV',),
     'warm_speaker.py': ("'PYTEST_CURRENT_TEST'",),
     'write_claim_guard.py': ('ENV_FLAG',),
     'ytmusic_signin.py': ("'CLOAKBROWSER_AUTO_UPDATE'", "'DISPLAY'"),
     'zoe_agent.py': ("'FORCE_FULL_CONTEXT'", "'GEMMA_SERVER_URL'", "'JETSON_AGENT_MODE'", "'MEMPALACE_DATA_DIR'", "'MEMPALACE_DATA_DIR'", "'ORT_DISABLE_GPU'", "'OTEL_EXPORTER_OTLP_ENDPOINT'", "'PI_USER_FACTS_CACHE_TTL_S'"),
+    'zoe_core_client.py': ('os.environ (whole environment)',),
     'zoe_flue_client.py': ('_OFFER_INJECT_ENV', '_RECALL_INJECT_ENV'),
+    'zoe_memory_router_runtime.py': ('os.environ (whole environment)', 'os.environ (whole environment)'),
 }
 
 
@@ -306,7 +322,10 @@ def _os_bindings(tree: ast.AST):
 
 
 def find_env_reads(root: Path):
-    """Direct os.environ/os.getenv reads whose key is not a literal ZOE_* string -> list of (module, lineno, why).
+    """Direct os.environ/os.getenv uses whose key is not a literal ZOE_* string -> list of (module, lineno, symbol).
+
+    Covers ``os.environ[k]``, ``.get/.pop/.setdefault(k)``, ``k in os.environ``, ``os.getenv(k)`` and ANY other use of
+    the environ mapping (``os.environ.copy()``, ``dict(os.environ)``, ``**os.environ``, iterating or passing it on).
 
     Recognises ``import os as x``, ``from os import environ [as y]`` and ``from os import getenv [as z]`` per module.
     """
@@ -322,23 +341,35 @@ def find_env_reads(root: Path):
                     or (isinstance(v, ast.Attribute) and v.attr == "environ"
                         and isinstance(v.value, ast.Name) and v.value.id in os_names))
 
+        parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+        def add(n, key):
+            if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value.startswith("ZOE_"):
+                return  # a literal ZOE_ key is ratcheted by tests/unit/test_flag_registry.py
+            out.append((rel, n.lineno, ast.unparse(key) if key is not None else "?"))
+
         for n in ast.walk(tree):
-            key = None
-            hit = False
-            if isinstance(n, ast.Call):
+            if isinstance(n, ast.Call):  # os.getenv(k) / getenv(k)
                 f = n.func
                 if ((isinstance(f, ast.Attribute) and f.attr == "getenv" and isinstance(f.value, ast.Name)
                      and f.value.id in os_names) or (isinstance(f, ast.Name) and f.id in getenv_names)):
-                    hit, key = True, (n.args[0] if n.args else None)
-                elif isinstance(f, ast.Attribute) and f.attr in {"get", "pop", "setdefault"} and is_environ(f.value):
-                    hit, key = True, (n.args[0] if n.args else None)
-            elif isinstance(n, ast.Subscript) and is_environ(n.value):
-                hit, key = True, n.slice
-            if not hit:
-                continue
-            if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value.startswith("ZOE_"):
-                continue
-            out.append((rel, n.lineno, ast.unparse(key) if key is not None else "?"))
+                    add(n, n.args[0] if n.args else None)
+            elif is_environ(n):  # EVERY use of the environ mapping itself, classified by how it is used
+                up = parent.get(n)
+                up2 = parent.get(up)
+                if isinstance(up, ast.Subscript) and up.value is n:  # os.environ[k] (read, write or del)
+                    add(up, up.slice)
+                elif (isinstance(up, ast.Attribute) and up.value is n and up.attr in {"get", "pop", "setdefault"}
+                      and isinstance(up2, ast.Call) and up2.func is up):  # os.environ.get(k) / pop / setdefault
+                    add(up2, up2.args[0] if up2.args else None)
+                elif (isinstance(up, ast.Compare) and n in up.comparators
+                      and isinstance(up.ops[up.comparators.index(n)], (ast.In, ast.NotIn))):  # k in os.environ
+                    add(up, up.left if up.comparators.index(n) == 0 else up.comparators[up.comparators.index(n) - 1])
+                elif isinstance(up, ast.Attribute) and up.value is n:  # os.environ.copy() / .items() / .update(...)
+                    out.append((rel, n.lineno, f"{ast.unparse(up)} (whole environment)"))
+                else:  # passed on, iterated, dict(os.environ), **os.environ, assigned: the whole environment
+                    out.append((rel, n.lineno, f"{ast.unparse(n)} (whole environment)"))
+    out.sort(key=lambda site: (site[0], site[1]))
     return out
 
 
@@ -473,6 +504,29 @@ def test_control_env_reads_resolve_os_aliases_and_from_imports(tmp_path):
            "e = _os.environ['W']\nf = g('ZOE_OK')\nh = other.environ['Q']\n")
     root = _tree(tmp_path, {"svc.py": src})
     assert [s[1] for s in find_env_reads(root)] == [3, 4, 5, 6, 7]
+
+
+def test_control_environ_membership_copy_and_bare_uses_are_detected(tmp_path):
+    """Negative control: each form below was invisible to the old checker (only os.environ[k]/.get/.pop/.setdefault and
+    os.getenv were seen), so a new module could read settings through it without appearing in ENV_READS."""
+    src = ("import os\nfrom os import environ as E\n"
+           "a = 'DB_URL' in os.environ\n"          # 3 membership, non-ZOE
+           "b = 'X' not in E\n"                    # 4 negative membership through an alias
+           "c = os.environ.copy()\n"               # 5 copy
+           "d = dict(os.environ)\n"                # 6 passed on
+           "e = {**os.environ, 'A': '1'}\n"        # 7 splat
+           "for k in os.environ:\n    pass\n"     # 8 iterated
+           "f = os.environ.items()\n"              # 10 other attribute
+           "g = 'ZOE_OK' in os.environ\n"          # 11 literal ZOE_ membership: ratcheted elsewhere, NOT counted
+           "h = os.environ.get('ZOE_OK')\n"        # 12 not counted
+           "i = other.environ.copy()\n")           # 13 unrelated object: not counted
+    root = _tree(tmp_path, {"svc.py": src})
+    sites = find_env_reads(root)
+    assert [s[1] for s in sites] == [3, 4, 5, 6, 7, 8, 10]
+    assert [s[2] for s in sites] == ["'DB_URL'", "'X'", "os.environ.copy (whole environment)",
+                                     "os.environ (whole environment)", "os.environ (whole environment)",
+                                     "os.environ (whole environment)", "os.environ.items (whole environment)"]
+    assert judge(sites, {}, "env", "FIX")  # none is allowlisted, so each fails the ratchet
 
 
 def test_control_http_import_counted_per_name_not_per_statement(tmp_path):
