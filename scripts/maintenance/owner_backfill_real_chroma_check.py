@@ -69,9 +69,9 @@ def main() -> int:
 
         results = []
 
-        def check(name: str, ok: bool) -> None:
+        def check(check_label: str, ok: bool) -> None:      # a fixed label of this script's own check, never stored words
             results.append(ok)
-            print(("PASS " if ok else "FAIL ") + name)
+            print(("PASS " if ok else "FAIL ") + check_label)
 
         data = os.path.join(work, "palace")
         before = snap()

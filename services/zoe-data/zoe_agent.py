@@ -4448,7 +4448,7 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
     if not force and os.path.exists(done):     # the start-up check (in a thread): already complete
         return 0
     try:
-        from memory_service import collection_op, get_drawers_collection
+        from memory_service import MemoryService, collection_op, get_drawers_collection
 
         def scan(c) -> list:
             found: list = []
@@ -4473,7 +4473,7 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
                 os.chmod(ids_path, 0o600)
                 for i in range(0, len(targets), _OWNER_BACKFILL_PAGE):
                     chunk = targets[i:i + _OWNER_BACKFILL_PAGE]
-                    c.update(ids=[rid for rid, _w in chunk], metadatas=[{"user_id": w} for _r, w in chunk])
+                    MemoryService.stamp_owner_on_wing_only_rows_sync(c, chunk)
             # offset paging is not a snapshot (a delete between pages can shift an unscanned row past the next offset): the marker
             # is written only when a FULL confirming scan finds no target left; otherwise the next start runs again
             if scan(c):

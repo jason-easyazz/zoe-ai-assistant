@@ -3393,6 +3393,14 @@ class MemoryService:
         except Exception as exc:
             raise MemoryServiceError(f"list_own_rows_strict failed: {exc}") from exc
 
+    @staticmethod
+    def stamp_owner_on_wing_only_rows_sync(col: Any, pairs: list) -> None:
+        """The one-time owner backfill's ONLY write (``zoe_agent.backfill_owner_user_id``, run in a thread at start-up): for each
+        ``(row id, wing)`` set ``user_id`` = that wing and nothing else. Chroma merges an update's metadata key by key, so the
+        document, embedding, ``wing`` and every other key are left as they are. The caller picks the rows (no ``user_id`` key)."""
+        if pairs:
+            col.update(ids=[rid for rid, _w in pairs], metadatas=[{"user_id": w} for _r, w in pairs])
+
     async def sweep_soft_archive(
         self,
         *, acting: "memory_actor.Acting",
