@@ -755,3 +755,37 @@ def test_a_late_claim_marks_the_turn_late_whether_or_not_it_arrived():
     """``speaker_late`` is what lets voice_command stop a fresh-PIN borrow on an unverified late verdict (test_pin_window_strict)."""
     assert mailbox.apply_claim({"speaker_pending": True}, None)["speaker_late"] is True
     assert mailbox.apply_claim({"speaker_pending": True}, {"speaker": {"verified": False}})["speaker_late"] is True
+
+
+def _spy_command(monkeypatch):
+    """Every payload ``voice_turn_stream`` hands to ``voice_command`` (the real one still runs)."""
+    import routers.voice_tts as vt
+
+    got: list = []
+    real = vt.voice_command
+
+    async def spy(payload, *a, **k):
+        got.append(dict(payload))
+        return await real(payload, *a, **k)
+    monkeypatch.setattr(vt, "voice_command", spy)
+    return got
+
+
+def test_turn_stream_hands_a_late_unverified_verdict_to_voice_command(monkeypatch):
+    """End to end through the real ``voice_turn_stream``: the late claim never comes, so the command it invokes gets the
+    unverified block AND ``_speaker_late`` (what makes voice_command refuse the fresh-PIN borrow)."""
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", "1")
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM_WAIT_S", "0.2")
+    got = _spy_command(monkeypatch)
+    _window_run(monkeypatch, window="", extra={"speaker_pending": True, "utt_id": UTT})
+    assert got and got[0].get("_speaker_late") is True and got[0]["speaker"]["verified"] is False, got
+
+
+@pytest.mark.parametrize("flag", ["1", "0"])
+def test_turn_stream_without_a_late_claim_never_marks_the_command_late(monkeypatch, flag):
+    """No ``speaker_pending`` (flag on), or the flag off (a pending key is then ignored): the key is never set."""
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", flag)
+    got = _spy_command(monkeypatch)
+    extra = {"utt_id": UTT} if flag == "1" else {"speaker_pending": True, "utt_id": UTT}
+    _window_run(monkeypatch, window="", speaker=_resnet_block(0.55), extra=extra)
+    assert got and "_speaker_late" not in got[0] and "speaker_late" not in got[0], got
