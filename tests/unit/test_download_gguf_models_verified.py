@@ -1009,20 +1009,37 @@ def test_router_move_failure_is_one_plain_sentence_and_installs_nothing(env, tmp
     assert not list(rd.glob("*.gguf")) and not list(rd.glob(".part.*"))
 
 
-def test_router_staging_cleanup_is_quiet_and_never_fatal(env, tmp_path):
-    """rm of the staging folder fails noisily: the run still succeeds, prints none of rm's text, and keeps the real exit status
-    (0 here; a real failure keeps its own non-zero). Control: an unchecked `rm -rf` under set -e ended the run mid-way with rm's text."""
+def test_router_staging_cleanup_failure_is_said_plainly_and_fails(env, tmp_path):
+    """rm of the staging folder fails (noisily): the run says it could not remove the folder, prints none of rm's text, exits
+    non-zero, and does not claim it removed anything. The file that did land stays (a good file is never deleted). Control: the
+    old `rm -rf ... || true` ended 0, or said "I removed what it left" with the folder still there."""
     rd = _router_env(env, tmp_path, "ok")
     _tool(env, "rm", '#!/usr/bin/env bash\ncase "$*" in */.part.*) echo "rm: noisy tool error" >&2; exit 1;; esac\nexec /bin/rm "$@"\n')
     r = _run_router(env)
-    assert r.returncode == 0, r.stderr
+    assert r.returncode != 0
     assert "noisy tool error" not in r.stdout + r.stderr
+    assert "could not remove the download folder" in _one_sentence(r)
     assert (rd / "router.gguf").stat().st_size > 0
-    env.env["FAKE_HF_MODE"] = "partial"          # a real failure under the same broken rm keeps its non-zero status and sentence
+    env.env["FAKE_HF_MODE"] = "partial"          # a failed CLI under the same broken rm must not say it removed the leftovers
     (rd / "router.gguf").unlink()
     r2 = _run_router(env)
     assert r2.returncode != 0 and "noisy tool error" not in r2.stdout + r2.stderr
-    _one_sentence(r2)
+    assert "could not remove what it left" in _one_sentence(r2) and "I removed what it left" not in r2.stderr
+
+
+def test_router_move_rollback_that_cannot_remove_says_so(env, tmp_path):
+    """One staged file moves, the other fails to move, and the rollback rm fails: the sentence says the new files are still
+    there, never "I did not install it". Control: the old `rm -f ... || true` printed the did-not-install sentence over a
+    file that was in place."""
+    rd = _router_env(env, tmp_path, "ok")
+    (Path(env.env["PATH"].split(":")[0]) / "hf").write_text(FAKE_HF_TWO)
+    _tool(env, "mv", '#!/usr/bin/env bash\ncase "$*" in *second.gguf*) exit 1;; esac\nexec /bin/mv "$@"\n')
+    _tool(env, "rm", '#!/usr/bin/env bash\ncase "$*" in *router.gguf*) exit 1;; esac\nexec /bin/rm "$@"\n')
+    r = _run_router(env)
+    assert r.returncode != 0
+    line = _one_sentence(r)
+    assert "could not take back" in line and "did not install it" not in line
+    assert (rd / "router.gguf").exists()
 
 
 def test_a_part_whose_size_cannot_be_read_says_the_mismatched_file_was_left_untouched(env):
@@ -1053,3 +1070,32 @@ def test_a_failed_marker_write_after_a_replacement_says_the_copy_was_replaced_no
     assert "could not write its marker" in line and "replaced the copy that did not match its checksum" in line
     assert "untouched" not in line
     assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+
+
+@pytest.mark.parametrize("free", ["999999999999", "not-a-number"])
+def test_df_that_prints_then_fails_does_not_authorise_a_download(env, free):
+    """df prints plenty of free space (or junk) and then exits 1: free space is unknown, so nothing is fetched and no file is
+    touched, in one plain sentence. Control: the old pipeline kept the printed number and downloaded."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))       # present but wrong: it would be replaced
+    _tool(env, "df", f'#!/usr/bin/env bash\nprintf "Avail\\n%s\\n" "{free}"\nexit 1\n')
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not check the free space" in _one_sentence(r)
+    assert fetches(env) == []
+    assert (env.models / BRAIN).read_bytes() == b"x" * len(BRAIN_BYTES)
+
+
+def test_pip3_that_installs_the_cli_then_exits_1_is_a_failure(env, tmp_path):
+    """pip3 puts a working hf in place and prints success, then exits 1: the install is not believed, nothing is downloaded,
+    one plain sentence. Control: ignoring pip3's status would run the router download."""
+    rd = _router_env(env, tmp_path, "ok")
+    bindir = Path(env.env["PATH"].split(":")[0])
+    (bindir / "hf").rename(bindir / "hf.real")                       # no hf on PATH until pip3 "installs" it
+    (bindir / "pip3").write_text('#!/usr/bin/env bash\ncp "$FAKE_BIN/hf.real" "$FAKE_BIN/hf"\necho "Successfully installed huggingface_hub"\nexit 1\n')
+    (bindir / "pip3").chmod(0o755)
+    r = _run_router(env)
+    assert r.returncode != 0
+    assert "could not install the Hugging Face tool" in _one_sentence(r)
+    assert not any(c.startswith("hf download") for c in calls(env))
+    assert not list(rd.glob("*.gguf"))

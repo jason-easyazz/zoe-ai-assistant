@@ -27,7 +27,15 @@ PY
 }
 
 # Free bytes as a plain integer. No awk integer formatting: mawk's printf %d saturates at 2^31 (a ~4.2 GB need would be refused).
-_vd_free_bytes() { df --output=avail -B1 "$1" 2>/dev/null | tail -n 1 | tr -d '[:space:]'; }
+# df's status is read apart from its output (a pipeline would hide it): a failed df, or an answer that is not a plain integer,
+# gives an empty answer = UNKNOWN, and the download is not authorised.
+_vd_free_bytes() {
+  local o
+  o="$(df --output=avail -B1 -- "$1" 2>/dev/null)" || return 0
+  o="${o##*$'\n'}"; o="${o//[[:space:]]/}"
+  [[ "$o" =~ ^[0-9]+$ ]] && printf '%s\n' "$o"
+  return 0
+}
 # A tool that exits non-zero answers NOTHING, even if it printed something first: the status is checked apart from the output, and
 # a failed run gives an empty answer (UNKNOWN to every caller). Both always return 0, so set -e does not end the run.
 _vd_size() { local o; o="$(stat -c %s -- "$1" 2>/dev/null)" || return 0; printf '%s\n' "$o"; }
@@ -48,7 +56,8 @@ _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
 
 # _vd_mark_ready <ready> <sha> <final> <name> [suffix]: write the marker; a failed write is a loud failure, never a silent success.
 _vd_mark_ready() {
-  printf '%s  %s\n' "$2" "$(_vd_size "$3")" 2>/dev/null > "$1" || {
+  local msz; msz="$(_vd_size "$3")"
+  [[ -n "$msz" ]] && printf '%s  %s\n' "$2" "$msz" 2>/dev/null > "$1" || {
     err "$4 is in place and verified but I could not write its marker file ($1), so remove whatever is at that path and run this again${5:-}."
     return 1
   }
