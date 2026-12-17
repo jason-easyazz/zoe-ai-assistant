@@ -154,9 +154,20 @@ def start_all(reg):
 
 zoe(f"printf %s \"{EVIL.format(tag='R5')}\" > {HUB_OLD}/custom_components/p02_evil.py")
 start_all(REG)
-ins = run(*PATHS, "inspect", "-", input=inspect_lines(REG))
-cell("R5a-route-exists-dormant-definition-on-old-path", root_marker("/root/p02-R5") and ins.returncode == 1
-     and "FAIL hub-dormant" in ins.stdout, ins.stdout.strip().replace("\n", " / ")[:300])
+cell("R5a-route-exists-dormant-definition-on-old-path", root_marker("/root/p02-R5"), "starting the stopped definition ran the plugin")
+# The dormant definition above is privileged, so `inspect` would FAIL it for that alone and prove nothing about the bind
+# path. Inspect the same bind UNPRIVILEGED (not started: `inspect` reads only the definition) and assert the bind-chain
+# diagnostic itself; the same definition on the root-owned new path is the control that must pass.
+unpriv = {"hub-dormant-unpriv": spec("hub-dormant-unpriv", HUB_OLD, ["hub"]),
+          "hub-new-unpriv": spec("hub-new-unpriv", HUB_NEW, ["hub"])}
+ins_u = run(*PATHS, "inspect", "-", input=inspect_lines(unpriv))
+lines_u = {ln.split()[1]: ln for ln in ins_u.stdout.splitlines() if ln.strip()}
+dormant_line = lines_u.get("hub-dormant-unpriv", "")
+dormant_problems = dormant_line.split("): ", 1)[1] if "): " in dormant_line else ""
+cell("R5a2-inspect-flags-the-old-bind-path-itself",
+     ins_u.returncode == 1 and dormant_line.startswith("FAIL ") and HUB_OLD in dormant_problems
+     and "privileged" not in dormant_problems and lines_u.get("hub-new-unpriv", "").startswith("PASS "),
+     ins_u.stdout.strip().replace("\n", " / ")[:300])
 rm("/root/p02-R5")
 dormant = REG.pop("hub-dormant")  # the fix: `docker rm` of the stopped definition
 ins = run(*PATHS, "inspect", "-", input=inspect_lines(REG))
