@@ -1520,6 +1520,12 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
         else:
             existing_text = ""
 
+        # "said later wins" (a fact whose turn a later statement already changed is dropped) needs the live rows stamped
+        # with their turn's time, which only ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` does: unstamped, a same-turn live row reads as
+        # "later" and the nightly enrichment of it would be lost. Off: this one flag read, then exactly main's path.
+        from typed_env import env_bool
+        later_wins = env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False)
+
         for item in facts:
             fact = (item.get("fact") or "").strip()
             if not fact or len(fact) < 10:
@@ -1627,7 +1633,8 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
 
                 if drops_value(existing_fact, fact):
                     continue        # never replace a row with one that holds less (QA round 10): both stay
-                if said_after_turn(getattr(candidate, "metadata", None) or {}, turn_said):
+                if later_wins and later_row_wins(getattr(candidate, "metadata", None) or {}, candidate.text or "", turn_said,
+                                                 fact, anchor_for_write, user_id):
                     stale = True    # the member said the contradicting row AFTER this turn: this fact is already out of date
                     break
                 if night_dry_run.skip("digest.supersede"):
@@ -1697,8 +1704,9 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             if op == "update" and target_id and night_dry_run.skip("digest.reconcile_supersede"):
                 continue
             if op == "update" and target_id:
-                target = await svc.get(target_id) if turn_said is not None else None
-                if target is not None and said_after_turn(getattr(target, "metadata", None) or {}, turn_said):
+                target = await svc.get(target_id) if later_wins and turn_said is not None else None
+                if target is not None and later_row_wins(getattr(target, "metadata", None) or {}, target.text or "", turn_said,
+                                                         fact, anchor_for_write, user_id):
                     _count_drop("digest", "said_before_current", gate=False)    # the row it would replace was said later
                     result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
                     continue
@@ -2263,6 +2271,17 @@ def said_after_turn(meta: dict, turn_said: float | None) -> bool:
     if ts is None or turn_said is None:
         return False
     return ts > turn_said
+
+
+def later_row_wins(meta: dict, text: str, turn_said: float | None, fact: str, anchor_text: str, user_id: str) -> bool:
+    """Does a stored row said AFTER the turn (``said_after_turn``) make the nightly ``fact`` stale? Only when the row has at
+    least the authority the fact would be written with (the same ``resolve_write`` the digest's ``review(edit)`` applies):
+    "said later wins" orders statements of the SAME standing. A later INFERRED row never drops what the member said; the fact
+    goes on to ``review``, where the authority wall decides (authority stays above time)."""
+    if not said_after_turn(meta, turn_said):
+        return False
+    power = memory_authority.resolve_write("digest", fact, anchor_text=anchor_text, user_id=user_id).power
+    return memory_authority.row_rank(meta or {}, text) >= power
 
 
 class ExtractorError(RuntimeError):

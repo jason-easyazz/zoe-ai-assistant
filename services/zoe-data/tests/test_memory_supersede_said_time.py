@@ -293,3 +293,134 @@ def test_write_time_retire_paths_go_through_the_said_time_gate(monkeypatch):
 
     current, out = asyncio.run(go())
     assert out["superseded"] == 0 and col.rows[current][1]["status"] == "approved"
+
+
+# ── the nightly digest end to end: "said later wins" sits below authority, and is flag-gated ──────────────────────
+
+from test_memory_digest_dedup import _Row as _DRow, _Svc as _DSvc, _stub_world  # noqa: E402
+
+NIGHT_FACT = "User lives in Dunedin."
+NIGHT_TURN = "I live in Dunedin."
+FILLER = " ".join(["words"] * 30)
+LATER_ID = "later-1"
+
+
+class _NightSvc(_DSvc):
+    def __init__(self, rows=None):
+        super().__init__(rows)
+        self.gets: list[str] = []
+
+    async def get(self, mem_id):
+        self.gets.append(mem_id)
+        return await super().get(mem_id)
+
+
+def _later(cls, *, said=True, after_s=2 * 3600):
+    """A stored contradicting row, said ``after_s`` after the nightly turn; ``said=False`` = an unstamped live row."""
+    when = BASE.timestamp() + after_s
+    meta = {"status": "approved", "memory_type": "fact", "authority_class": cls, "added_ts": when}
+    if said:
+        meta["said_at"] = when
+    return _DRow(LATER_ID, "User lives in Hobart.", meta)
+
+
+def _night(monkeypatch, tmp_path, svc, item, *, contradiction, reconcile=("add", None), flag=True):
+    import memory_quality
+    import memory_reject_ledger as led
+
+    monkeypatch.setenv("ZOE_MEMORY_REJECT_LEDGER", str(tmp_path / "ledger.json"))
+    led.reset_for_tests()
+    monkeypatch.setenv(ma.OBSERVATION_GATE_ENV, "off")
+    monkeypatch.delenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", raising=False)
+    if flag:
+        monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+    _stub_world(monkeypatch, svc, [], "- User likes quiet mornings.")
+    tx = memory_digest.Transcript(f"{NIGHT_TURN}\n{FILLER}", turns=(("m-1", NIGHT_TURN), ("m-2", FILLER)),
+                                  times=(BASE.isoformat(), (BASE + dt.timedelta(minutes=1)).isoformat()))
+
+    async def extracted(_chat):
+        return [dict(item)]
+
+    async def messages(*a, **k):
+        return tx
+
+    async def contradicts(*a, **k):
+        return contradiction
+
+    async def no_emotion(*a, **k):
+        return 0
+
+    async def reconciled(*a, **k):
+        return reconcile
+
+    monkeypatch.setattr(memory_digest, "_extract_facts_with_gemma", extracted)
+    monkeypatch.setattr(memory_digest, "_load_todays_messages", messages)
+    monkeypatch.setattr(memory_digest, "_is_contradiction", contradicts)
+    monkeypatch.setattr(memory_digest, "_emotional_memory_pass", no_emotion)
+    monkeypatch.setattr(memory_quality, "reconcile_for_ingest", reconciled)
+    try:
+        return asyncio.run(memory_digest.run_memory_digest(UID))
+    finally:
+        led.reset_for_tests()
+
+
+def _power(item):
+    return ma.resolve_write("digest", item["fact"], anchor_text=memory_digest.fact_anchor(item, NIGHT_TURN)).power
+
+
+USER_ITEM = {"fact": NIGHT_FACT, "type": "fact"}                                              # the member's own words carry it
+INFERRED_ITEM = {"fact": "User is planning to sell the car.", "type": "fact", "quote": NIGHT_TURN}   # a guess at that turn
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_user_statement_reaches_review_over_a_later_inference(monkeypatch, tmp_path, branch):
+    """The reviewer's case: a morning statement in the member's own words, an INFERRED row written that afternoon. The
+    statement is not dropped for being earlier: it reaches ``review``, where the authority wall decides. Old code: dropped
+    as stale (``stale_said_earlier`` 1, nothing reviewed), in both branches."""
+    assert _power(USER_ITEM) > ma.RANK[ma.MODEL_FROM_TRANSCRIPT]                       # precondition: user-backed fact
+    svc = _NightSvc([_later(ma.MODEL_FROM_TRANSCRIPT)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID))
+    assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [(LATER_ID, NIGHT_FACT)]
+    assert "stale_said_earlier" not in result
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_inference_is_dropped_against_a_later_user_statement(monkeypatch, tmp_path, branch):
+    """The mirror: an inference from the morning turn against what the member SAID that afternoon - the inference is
+    stale and dropped before any write (it would also lose at the wall)."""
+    assert _power(INFERRED_ITEM) <= ma.RANK[ma.USER_STATED]
+    svc = _NightSvc([_later(ma.USER_STATED)])
+    result = _night(monkeypatch, tmp_path, svc, INFERRED_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID))
+    assert svc.reviewed == [] and svc.ingested == []
+    assert result["stale_said_earlier"] == 1
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_two_user_statements_the_later_wins(monkeypatch, tmp_path, branch):
+    """Two statements of the same standing: the one said later wins, the morning one is dropped. Control: the same row
+    said BEFORE the turn is superseded."""
+    svc = _NightSvc([_later(ma.USER_STATED_DERIVED)])
+    assert ma.row_rank(svc.rows[0].metadata) == _power(USER_ITEM)                      # precondition: same standing
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID))
+    assert svc.reviewed == [] and svc.ingested == [] and result["stale_said_earlier"] == 1
+    earlier = _NightSvc([_later(ma.USER_STATED_DERIVED, after_s=-3600)])
+    _night(monkeypatch, tmp_path, earlier, USER_ITEM, contradiction=branch == "contradiction", reconcile=("update", LATER_ID))
+    assert [i for i, _kw in earlier.reviewed] == [LATER_ID]
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_flag_off_enriches_a_same_turn_live_row_as_main_did(monkeypatch, tmp_path, branch):
+    """Flag unset: the live turn digest stamps nothing, so its row of this very turn arrived 40 s after it. The nightly
+    re-read of the same turn enriches it as on main (review), and no stored row is even fetched for a time check. Old code:
+    classed stale and dropped. Control: flag on, the same unstamped row counts as later and the fact is dropped."""
+    svc = _NightSvc([_later(ma.USER_STATED_DERIVED, said=False, after_s=40)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID), flag=False)
+    assert [i for i, _kw in svc.reviewed] == [LATER_ID] and "stale_said_earlier" not in result
+    assert svc.gets == []
+    on = _NightSvc([_later(ma.USER_STATED_DERIVED, said=False, after_s=40)])
+    assert _night(monkeypatch, tmp_path, on, USER_ITEM, contradiction=branch == "contradiction",
+                  reconcile=("update", LATER_ID))["stale_said_earlier"] == 1
