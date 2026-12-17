@@ -607,6 +607,28 @@ def test_an_empty_feed_deletes_nothing_until_it_repeats(db):
 
 
 @needs_ics
+def test_a_recovered_feed_clears_the_pending_suspect_so_an_isolated_empty_body_is_held_again(db):
+    """Review thread: A -> empty -> A (a 304 on A's validators) -> empty must NOT delete: the 304 says the provider is back on the
+    accepted feed, so the empty body's pending confirmation is dropped and the next empty body is held again. Confirmation needs
+    two CONSECUTIVE identical suspect bodies. Control: with the suspect kept through a 304 (the reviewed code) all 3 are deleted."""
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    full = f.body
+    f.body = ics()
+    assert sync(a, f).error_code == "suspect_empty"
+    f.body = full
+    r = sync(a, f)
+    assert (r.outcome, f.etags[-1] == f.etag) == ("ok", True)                       # A's validators were kept: a 304
+    f.body = ics()
+    r = sync(a, f)
+    assert (r.outcome, r.error_code, r.counts.get("deleted", 0)) == ("partial", "suspect_empty", 0)
+    assert db.one("SELECT COUNT(*) FROM events") == 3
+    r = sync(a, f)                                                                  # now it repeats: confirmed
+    assert (r.outcome, r.counts.get("deleted")) == ("ok", 3)
+
+
+@needs_ics
 def test_a_big_drop_is_held_and_a_small_one_is_not(db):
     a = account()
     many = [vevent(f"m{i}@example.test", f"Fixture {i}", f"202612{10 + i % 15:02d}T010000Z", f"202612{10 + i % 15:02d}T020000Z")

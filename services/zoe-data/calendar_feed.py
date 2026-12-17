@@ -701,7 +701,10 @@ async def _sync_once(account_id: str, fetcher: Fetcher, *, run_mode: Optional[st
     async def unchanged() -> SyncReport:
         rep.counts["unchanged"] = len(stored)
         if cal_row is not None and writes:
-            new_cursor = dict(cursor, etag=res.etag or cursor.get("etag"), last_modified=res.last_modified or cursor.get("last_modified"))
+            # the provider is back on the accepted feed: a pending mass-delete suspect is dropped, so a confirmation needs two
+            # CONSECUTIVE identical suspect bodies (A -> empty -> A -> empty never deletes)
+            new_cursor = {k: v for k, v in cursor.items() if k != "suspect"}
+            new_cursor.update(etag=res.etag or cursor.get("etag"), last_modified=res.last_modified or cursor.get("last_modified"))
 
             async def mark(db, _w):
                 await _mark_success(db, cal_row["id"], new_cursor, now, "ok")
