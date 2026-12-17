@@ -70,7 +70,7 @@ def client(tmp_path, monkeypatch):
         return {"name": provider}
 
     class _B:
-        async def broadcast_to_panel(self, *a):
+        async def broadcast_to_panel(self, *a, **_kw):
             return 1
 
     monkeypatch.setattr(auth, "_validate_with_auth_service", fake_validate)

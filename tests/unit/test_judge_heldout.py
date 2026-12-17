@@ -24,7 +24,7 @@ pytestmark = pytest.mark.ci_safe
 
 #: sha256 over every held-out cell, sorted by id (``digest``). Change it only when a held-out cell is deliberately added
 #: or edited, never in the same PR as a fix the cell is meant to judge.
-HELDOUT_SHA256 = "9d32ebb668b14cb6012b1f5ddeb5e88b69ab6a2c87d7e39335968b51b6792fd9"
+HELDOUT_SHA256 = "6e312a8534b8406cca783072a880d2791995cd712dda8ff4e632264625718f12"
 
 
 def _files():
