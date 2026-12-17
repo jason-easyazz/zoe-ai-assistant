@@ -23,7 +23,9 @@ canary read back. Synthetic names, users and contents only.
 **Run:** `labs/p0-2-root-paths/run.sh [--keep-image]`. It refuses 01:00-05:00, waits (up to
 `P02LAB_WAIT_MEM_S`, default 1800 s) for no voice probe running and `MemAvailable >= 2000` MiB, then takes
 `flock -x -w 14000 /tmp/zoe-test-lane.lock`, runs niced, re-checks, removes the container (and the image unless
-`--keep-image`) and asserts it is gone. Exit 0 = every cell passed; 5 = no result (read `last-console.log`).
+`--keep-image`) and asserts it is gone. Container and image get per-run unique names (`lifecycle.sh`), and
+teardown removes only what that run recorded creating, never a fixed shared name; hermetic check (fake `docker`, no
+real docker): `python3 -m pytest labs/p0-2-root-paths/test_lifecycle.py`. Exit 0 = every cell passed; 5 = no result (read `last-console.log`).
 `last-result.json` and `last-console.log` are git-ignored.
 
 **Not provable here, still to be checked in the live rehearsal (not done yet):** Docker's own resolution of a bind source, compose
