@@ -35,6 +35,17 @@ SPOKEN = {
     "cancel_nothing": "I haven't just set a reminder, so there's nothing to cancel.",
     "cancel_not_found": "I couldn't find that reminder, so nothing has changed.",
     "cancel_failed": "I couldn't cancel that reminder just now, so nothing has changed.",
+    # a create whose outcome is not known: never spoken as set (the voice path used to say "I set that reminder.")
+    "create_not_saved": "I couldn't save that reminder, so it isn't set.",
+    "create_unsure": "I'm not sure that reminder was saved. Please check your reminders before asking again.",
+    # a spoken correction (reminder_correction.py, ZOE_REMINDER_CORRECTION): every reply but a question is read from the row
+    "corrected": "Okay, {when}.",
+    "alert_pending": " It's saved, but its alert isn't set up yet. I'll keep trying.",
+    "correct_which": "Which reminder do you mean? I haven't changed anything.",
+    "correct_time_unclear": "I didn't catch the new time, so I haven't changed the reminder.",
+    "correct_not_saved": "I couldn't change that reminder, so it's still {when}.",
+    "correct_unsure": "I'm not sure that change was saved. Please check your reminders.",
+    "settled": "We settled on {title}, {when}.",
 }
 
 
@@ -660,15 +671,20 @@ async def _reread(db, reminder_id: str) -> dict | None:
 
 
 async def update_reminder_record(db, actor: Mapping[str, object], reminder_id: str, changes: Mapping[str, object], *,
-                                 own_only: bool = False, now_utc: datetime | None = None) -> dict:
+                                 own_only: bool = False, now_utc: datetime | None = None, stamps_at: dict | None = None) -> dict:
     """Edit (the screen's PUT, statement for statement): dates and times normalised, an RRULE row re-anchored, the old job
     cancelled before and rescheduled after the write.
 
     The one addition is create's past-time rule: an edit that MOVES a one-off to a clock time already gone today is refused
     (``ReminderPastError``, nothing written), because the scan never fires it. A day or time re-sent unchanged is not a move (an
     edit form sends the whole row), so renaming or switching off a reminder whose time has passed is as it always was. A
-    recurring row is never refused for its time: its date is re-anchored to the next occurrence."""
-    stamps_at = stamps_now()
+    recurring row is never refused for its time: its date is re-anchored to the next occurrence.
+
+    The ONE edit: the screen's PUT, the brain's ``reminder_update`` tool (``own_only=True``) and a spoken correction
+    (``reminder_correction``, ``own_only=True``) all come here, so every edit cancels the old job, bumps the schedule generation
+    (an already-claimed old job voids itself) and reschedules. ``stamps_at``: the caller's snapshot when it took one first."""
+    if stamps_at is None:
+        stamps_at = stamps_now()
     await require_feature_access(db, actor, feature="reminders", action="update")
     user_id = str(actor["user_id"])
     existing = await load_for_actor(db, actor, reminder_id, verb="edit", own_only=own_only)
@@ -838,33 +854,11 @@ async def acknowledge_reminder_record(db, actor: Mapping[str, object], reminder_
 
 
 # ── The brain's MCP reminder tools (``mcp_server``: reminder_update / reminder_delete / reminder_snooze) ────────────────────
-# The edit and delete tools have always written DIFFERENT rows from the screen's routes (no normalising, a delete that also
-# switches the reminder off). Unifying them with the screen is a separate, later decision; until then each tool's row is written
-# HERE, statement for statement, so this module stays the one writer of the table. The tools
-# keep their own lookups, UI notice and job cancelling in ``mcp_server``.
+# The edit tool calls ``update_reminder_record`` (own rows only) with just these fields: it used to write its own bare UPDATE,
+# which left the old job scheduled at the old generation, so a corrected reminder could still fire at its old time. The delete
+# tool still writes a DIFFERENT row from the screen's (a delete that also switches the reminder off), HERE, statement for
+# statement, so this module stays the one writer of the table; it keeps its own lookup, UI notice and job cancelling in ``mcp_server``.
 TOOL_EDIT_FIELDS = ("title", "due_date", "due_time", "priority")
-
-
-async def tool_update_reminder_record(db, *, user_id: str, reminder_id: str, fields: Mapping[str, object],
-                                      stamps_at: dict | None = None) -> bool:
-    """The edit tool's row: the given fields as given, on the member's OWN reminder. False (nothing written) with no field."""
-    if stamps_at is None:
-        stamps_at = stamps_now()
-    updates, params = [], []
-    for field in TOOL_EDIT_FIELDS:
-        if field in fields:
-            updates.append(f"{field}=?")
-            params.append(fields[field])
-    if not updates:
-        return False
-    # the statement touches only the member's own row (``AND user_id=?``): the reminder is theirs, or nothing is written
-    asked = await _gate("reminder.edit", actor={"user_id": user_id}, reminder_id=reminder_id, owner=user_id, visibility=None,
-                        stamps_at=stamps_at)
-    updates.append("updated_at=NOW()")
-    params.extend([reminder_id, user_id])
-    async with _reported(asked):
-        await db.execute(f"UPDATE reminders SET {','.join(updates)} WHERE id=? AND user_id=?", params)
-    return True
 
 
 async def tool_delete_reminder_record(db, *, user_id: str, reminder_id: str, stamps_at: dict | None = None) -> None:

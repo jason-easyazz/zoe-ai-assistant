@@ -5583,22 +5583,27 @@ async def voice_command(
                 except Exception as _cal_exc:
                     logger.warning("voice/command calendar_create panel failed: %s", _cal_exc)
         # reminder_cancel is "cancel that" right after a reminder was set (conversation_context); its executor always answers.
-        if _quick_intent and (_quick_intent.name == "reminder_create" or (
+        # reminder_correct ("No, four", detected only with ZOE_REMINDER_CORRECTION on) edits that reminder; it always answers.
+        if _quick_intent and (_quick_intent.name in ("reminder_create", "reminder_correct") or (
                 _quick_intent.name == "reminder_cancel" and (getattr(_quick_intent, "slots", None) or {}).get("after") == "reminder_create")):
             _allow_quick_reminder = True
             try:
                 from voice_scope import classify as _vscope_rem
                 _rem_scope = _vscope_rem(text, _quick_intent)
-                if _rem_scope.scope == "user_scoped" and not _has_scope_identity:
-                    _allow_quick_reminder = False
+                if (_rem_scope.scope == "user_scoped" or _quick_intent.name == "reminder_correct") and not _has_scope_identity:
+                    _allow_quick_reminder = False      # (a correction edits a member's reminder: an identity, as for the create)
             except Exception:
                 pass
             if _allow_quick_reminder:
                 try:
                     from intent_router import execute_intent as _exec_rem
                     _rem_reply = await _exec_rem(_quick_intent, effective_user)
-                    reply_text = _rem_reply or "I set that reminder."
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # a WRITE
+                    if _rem_reply:
+                        reply_text = _rem_reply
+                    else:      # no confirmation came back: never claimed as set (nothing was written - see the executor)
+                        from reminder_service import SPOKEN as _rem_spoken
+                        reply_text = _rem_spoken["create_not_saved"]
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # durable as on main, whatever the executor answered
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))

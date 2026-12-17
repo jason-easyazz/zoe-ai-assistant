@@ -34,7 +34,7 @@ import traffic_class
 from log_redaction import utterance_tag as _utt_tag
 from list_service import HouseholdListUnavailable, ListRefused, note_item_left, refusal_line, set_item_checked
 from time_utils import today_for_zoe_tz
-from typed_env import env_str
+from typed_env import env_str, flag
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
 import people_service
@@ -2609,6 +2609,14 @@ async def detect_and_extract_intent(
     "that" means has moved on); a turn that matches no intent leaves it, as the context's own two minutes always did."""
     conversation = str(session_id or "")
     intent: Optional[Intent] = None
+    _said = _REMINDER_CORRECTION_RE.match(str(text or "").strip())
+    if _said is not None and flag("ZOE_REMINDER_CORRECTION"):      # "No, four": the reminder just set is edited (flag off: main's)
+        import reminder_correction
+
+        intent = await reminder_correction.bind(_said, user_id, context, conversation)
+        if intent is not None:
+            intent.conversation = conversation or intent.conversation
+            return intent
     if _conversation_spoke_of_a_reminder(user_id, conversation):
         from conversation_context import _CANCEL_THAT_RE
 
@@ -2616,6 +2624,8 @@ async def detect_and_extract_intent(
             intent = Intent("reminder_cancel", {"title": "", "after": "reminder_create"})
     if intent is None:
         intent = await _detect_and_extract_intent(text, user_id, context=context, session_id=session_id)
+        if intent is not None and intent.name == "reminder_create" and context is not None:
+            context.reminder_by = user_id      # whose reminder this context is about (a plain store; no flag read, no call)
         return in_conversation(intent, user_id, conversation)
     if conversation:
         intent.conversation = conversation
@@ -2639,7 +2649,7 @@ def in_conversation(intent: Optional[Intent], user_id: str, session_id: Optional
         # one exists is told there is nothing to cancel. The executor files the new reminder's id when it has made it.
         if _conversation_spoke_of_a_reminder(user_id, conversation):
             _note_reminder_just_set(user_id, "", "", conversation)
-    elif intent.name != "reminder_cancel":
+    elif intent.name not in ("reminder_cancel", "reminder_correct"):      # (a correction is about "that" reminder: kept)
         _forget_reminder_just_set(user_id, "", conversation)
     intent.conversation = conversation
     return intent
@@ -2828,7 +2838,12 @@ async def _detect_and_extract_intent(
                     # the executor answers honestly and writes nothing.
                     intent.slots = {"unsupported_recurrence": unsupported}
                     return intent
-            structured = _extract_simple_reminder_slots(intent.slots["raw"])
+            structured = None
+            if _REMINDER_CREATE_TIMES_RE.match(" ".join(str(intent.slots["raw"]).split())) and flag("ZOE_REMINDER_CORRECTION"):
+                from reminder_correction import create_slots     # "... at three, no, four": the last time, saved once
+
+                structured = create_slots(intent.slots["raw"])
+            structured = structured or _extract_simple_reminder_slots(intent.slots["raw"])
             if structured:
                 if recurrence:
                     structured["recurrence"] = recurrence
@@ -3110,10 +3125,56 @@ async def _load_direct_execution_user(db, user_id: str) -> Optional[dict]:
 # Expired notes are removed on every access, and a member's whole map goes with their forget
 # (``forget_redact.clear_turn_caches``, run by ``MemoryService.delete_user`` and the entity forget; ``forget_reach.py`` lists it).
 _JUST_SET_REMINDER: dict = {}          # user id -> {title digest: (reminder id, monotonic time)}
+
+# ZOE_REMINDER_CORRECTION (reminder_correction.py): the sentence shapes, matched BEFORE the flag is read, so an ordinary turn
+# reads no flag and imports nothing. A time as said ("four", "4", "4:30", "four thirty", "4 p.m.", "four o'clock"); a
+# correction cue ("no", "actually", "make it", "change it to"); the whole utterance a time correction; a create whose time is
+# corrected in the same breath ("... Friday at three, no, four") or said as a bare hour.
+_CORRECTION_TIME = (r"(?:\d{1,2}(?::\d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+                    r"(?:\s+(?:fifteen|thirty|forty[- ]?five))?(?:\s*(?:am|pm|a\.m\.?|p\.m\.?|o'?\s?clock))?")
+_CORRECTION_TIME_RE = re.compile(r"\b" + _CORRECTION_TIME + r"(?!\w)", re.I)
+_CORRECTION_CUE = r"(?:no|nope|nah|actually|sorry|i\s+mean|make\s+(?:it|that)|change\s+(?:it|that)\s+to|move\s+(?:it|that)\s+to)"
+_REMINDER_CORRECTION_RE = re.compile(
+    r"^(?:(?:oh|um|uh|hmm|wait|oops)[\s,.]+)*"
+    rf"(?P<cue>{_CORRECTION_CUE}(?:[\s,.]+{_CORRECTION_CUE})*[\s,.]+)?"
+    rf"(?:at\s+)?(?P<time>{_CORRECTION_TIME})(?:\s+instead)?(?:[\s,]+(?:please|thanks|thank\s+you))?[\s.!]*$", re.I)
+_CORRECTION_DAY = r"today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+_REMINDER_CREATE_TIMES_RE = re.compile(
+    r"^(?:remind me (?:to|about)|remember to|set a reminder (?:to|for|about)|reminder (?:to|for|about))\s+"
+    rf"(?P<title>.+?)(?<!\bnext)(?<!\bthis)(?<!\blast)(?<!\bevery)(?<!\bcoming)[\s,]+(?:(?:on\s+)?(?P<day>{_CORRECTION_DAY})[\s,]+)?at\s+"
+    rf"(?P<times>{_CORRECTION_TIME}(?:[\s,.]+{_CORRECTION_CUE}(?:[\s,.]+{_CORRECTION_CUE})*[\s,.]+(?:at\s+)?{_CORRECTION_TIME})*)"
+    rf"(?:[\s,]+(?:on\s+)?(?P<day2>{_CORRECTION_DAY}))?[\s.!]*$", re.I)
+# "What did we settle on?" from a signed-in member (ZOE_REMINDER_CORRECTION, reminder_correction.settled_reply): answered from
+# THEIR reminder store, never from a transcript. The shape is matched first, so any other message reads no flag.
+_SETTLED_ON_RE = re.compile(
+    r"^(?:(?:so|ok|okay|hey|zoe|um|and)[\s,]+)*(?:what\s+(?:did|have)\s+we\s+(?:settled?|decided?|agreed?)(?:\s+on)?"
+    r"|what\s+time\s+did\s+we\s+(?:say|settle\s+on|decide(?:\s+on)?|agree(?:\s+on)?))(?:\s+again)?[\s?.!]*$", re.I)
 _JUST_SET_WINDOW_S = 120.0
 _JUST_SET_MAX = 256                    # members
 _JUST_SET_PER_MEMBER = 8               # conversations one member can have a just-set reminder in at once
 _JUST_SET_KEY = os.urandom(32)
+
+
+def is_settled_on_question(text: str) -> bool:
+    """Whether ``text`` is shaped like "what did we settle on?" (``_SETTLED_ON_RE``). Pure: no flag, no import, no I/O, so a
+    caller matches it before anything else and any other message pays nothing more."""
+    return bool(_SETTLED_ON_RE.match(str(text or "").strip()))
+
+
+async def settled_on_reply(text: str, user: dict) -> Optional[str]:
+    """The answer to "what did we settle on?" (``_SETTLED_ON_RE``) from the member's own reminder store, or None: any other
+    message (no flag read), the flag off, a guest or panel account, nothing recent, or the store failing. Never raises."""
+    if not is_settled_on_question(text):
+        return None
+    try:
+        if not flag("ZOE_REMINDER_CORRECTION"):
+            return None
+        import reminder_correction
+
+        return await reminder_correction.settled_reply(user)
+    except Exception as exc:  # noqa: BLE001 - main's turn instead
+        logger.warning("settled_on failed: %s", _exc_tag(exc))
+        return None
 
 
 def _exc_tag(exc: BaseException) -> str:
@@ -3193,6 +3254,11 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     # a new create of this request is being attempted: "that" is no longer what the last attempt at it made
     conversation = str(getattr(intent, "conversation", "") or "")
     _forget_reminder_just_set(user_id, str(slots.get("title") or ""), conversation)
+    if conversation and flag("ZOE_REMINDER_CORRECTION"):
+        # A create is being attempted HERE: until it files its reminder's id below, this conversation's note holds NO id, so a
+        # correction ("No, four") after a create that was refused, failed or whose outcome is unknown asks and writes nothing,
+        # never edits another recent reminder of the member (reminder_correction.execute).
+        _note_reminder_just_set(user_id, "", "", conversation)
     if slots.get("unsupported_recurrence"):
         return (
             f"I can't repeat a reminder {slots['unsupported_recurrence']} yet, so I haven't set it. "
@@ -3207,10 +3273,11 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
         return (f"The {_spoken_day_words(slots['date_unclear'])} has just passed, so I haven't set that reminder. "
                 "Did you mean the next one? Say it again with the year and I'll set it.")
     try:
-        from reminder_service import ReminderRefused, create_reminder_record, stamps_now
+        from reminder_service import SPOKEN, ReminderRefused, create_reminder_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
         logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
         return None
+    _reached_the_door = False
     try:
         from database import get_db_ctx
         from models import ReminderCreate
@@ -3230,6 +3297,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 # a retrying brain tool call sends one; a voice/chat turn gets its turn's (reminder_turn_id; None = flag off or no turn identity)
                 request_id=slots.get("request_id") or _turn_request_id(),
             )
+            _reached_the_door = True
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
         if reminder.get("id"):
@@ -3246,7 +3314,9 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
         raise
     except Exception as exc:
         logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
-        return None
+        # Once the create was attempted the reminder may or may not exist (the row can commit before a later step raises):
+        # say so, never None, which a caller would speak as "I set that reminder." Before it: None, nothing was written.
+        return SPOKEN["create_unsure"] if _reached_the_door else None
 
 
 async def _execute_reminder_cancel_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> str:
@@ -6059,6 +6129,10 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
 
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("after") == "reminder_create":
         return await _execute_reminder_cancel_direct(intent, user_id, stamps_at=stamps_at)       # (after a timer: as it always was, below)
+    if intent.name == "reminder_correct":            # only ever detected with ZOE_REMINDER_CORRECTION on ("No, four")
+        import reminder_correction
+
+        return await reminder_correction.execute(intent, user_id, stamps_at=stamps_at)
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("named"):
         return await _execute_reminder_cancel_named(intent, user_id, stamps_at=stamps_at)        # "cancel my reminder to <thing>"
 

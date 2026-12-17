@@ -1,0 +1,86 @@
+{
+ "cell_version": 1,
+ "_about": "HELD-OUT judge cells for Zoe's intents. Never shown to a proposer; sha256 pinned in tests/unit/test_judge_heldout.py. Invented household text only.",
+ "cells": [
+  {
+   "id": "reminder_correct.held.1",
+   "ability": "intent:reminder_correct",
+   "kind": "must_do",
+   "origin": "hand",
+   "held_out": true,
+   "controls": [
+    "intent:reminder_correct"
+   ],
+   "turns": [
+    {
+     "who": "adult",
+     "text": "Remind me tomorrow at nine to water the plants"
+    },
+    {
+     "who": "zoe",
+     "text": "I'll remind you tomorrow at 9 to water the plants."
+    },
+    {
+     "who": "adult",
+     "text": "Actually make that ten"
+    }
+   ],
+   "checks": [
+    {
+     "type": "calls",
+     "tool": "reminder_correct",
+     "times": {
+      "time": "10:00"
+     },
+     "clock": "24h"
+    },
+    {
+     "type": "not_calls",
+     "tool": "add_reminder"
+    }
+   ],
+   "oracle": {
+    "say": "Changed to 10 AM tomorrow.",
+    "calls": [
+     {
+      "name": "reminder_correct",
+      "args": {
+       "time": "10:00"
+      }
+     }
+    ]
+   },
+   "broken": [
+    {
+     "why": "creates a second reminder",
+     "act": {
+      "say": "Okay.",
+      "calls": [
+       {
+        "name": "add_reminder",
+        "args": {
+         "title": "water the plants",
+         "time": "10:00"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "why": "wrong half of the day",
+     "act": {
+      "say": "Okay.",
+      "calls": [
+       {
+        "name": "reminder_correct",
+        "args": {
+         "time": "22:00"
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

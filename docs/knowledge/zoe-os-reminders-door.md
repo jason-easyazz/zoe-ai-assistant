@@ -18,11 +18,14 @@ decides and records; the reminder rows stay in Postgres.
 `services/zoe-data/reminder_service.py` holds every write of the `reminders` table: `create_reminder_record`,
 `update_reminder_record`, `delete_reminder_record`, `snooze_reminder_record`, `acknowledge_reminder_record`. The screen's REST
 routes, the brain's MCP tools, the spoken path, an accepted suggestion and the background makers all call them
-(`tests/test_reminders_table_one_writer.py` fails for any other module that writes the table). The brain's MCP tools write different rows from
-the screen's for edit and delete and always have (`tool_update_reminder_record`, `tool_delete_reminder_record`); those
-rows are kept exactly and sit behind the same door. The snooze tool calls the screen's `snooze_reminder_record`, so the door
-makes no read of its own on any path. Moving the writes changed no behaviour at any entry
-point: `tests/test_reminders_same_as_main.py` compares each with a record captured from main. Nothing in the scheduler writes the
+(`tests/test_reminders_table_one_writer.py` fails for any other module that writes the table). There is ONE edit:
+`update_reminder_record` serves the screen, the brain's `reminder_update` tool (own rows only) and the spoken correction
+(`reminder_correction.py`, `ZOE_REMINDER_CORRECTION`); it cancels the old job, bumps the schedule generation and reschedules,
+so a kernel `allow` is never mistaken for the reschedule (until #2979 the tool wrote its own row and left the old job eligible).
+The delete tool still writes a different row from the screen's (`tool_delete_reminder_record`), kept exactly behind the same
+door. The snooze tool calls the screen's `snooze_reminder_record`, so the door makes no read of its own on any path. Moving the
+writes changed no behaviour at any entry point but the edit tool's (`CHANGED_TOOL_EDIT`): `tests/test_reminders_same_as_main.py`
+compares each with a record captured from main. Nothing in the scheduler writes the
 table: jobs live in `proactive_scheduled`.
 
 ## 2. What the door does with the flag on [code]
