@@ -100,3 +100,36 @@ def test_join_safety_counts_would_play_turns_near_a_server_marker():
     assert r == {"would_play": 2, "near_marker": 1, "by_marker": {"DISTRESS_HANDOFF": 1}}       # the none-turn is not counted;
     assert SIM.join_safety(dec, [])["near_marker"] == 0                                         # a non-allowlisted line is ignored
     assert SIM.join_safety(dec, ["2026-01-01 11:59:00 DISTRESS_HANDOFF"])["near_marker"] == 0   # a marker BEFORE the turn is not near it
+
+
+def test_a_speaker_verdict_after_the_decision_is_unknown_not_waited_for():
+    """The daemon's worker decides when the mic reports; a verdict still scoring then is unknown and silent."""
+    turns_ = turns(5, ttfa=3000)
+    late = SIM.Assumptions(talk_ready_ms=160.0, verdict_p50_ms=200.0, verdict_p95_ms=210.0)      # every verdict lands after 160 ms
+    r = SIM.simulate(turns_, late)
+    assert r["plays"] == 0 and r["skips"] == {"low_confidence": 5}
+    early = SIM.Assumptions(talk_ready_ms=160.0, verdict_p50_ms=20.0, verdict_p95_ms=30.0)       # POSITIVE CONTROL: ready first
+    assert SIM.simulate(turns_, early)["plays"] == 5
+
+
+def test_a_mic_that_reports_after_the_deadline_leaves_talking_unknown():
+    r = SIM.simulate(turns(5, ttfa=3000), SIM.Assumptions(talk_ready_ms=320.0))
+    assert r["plays"] == 0 and sum(r["skips"].values()) == 5
+
+
+def test_safety_lines_are_counted_per_class_and_unknown_is_said_aloud():
+    unknown = ["2026-01-01 12:00:00,1 INFO REFLEX_SAFETY mode=shadow would_play=1 class=unknown",
+               "REFLEX_SAFETY mode=shadow would_play=pending class=unknown", "garbage"]
+    out = SIM.summarise_safety(unknown)
+    assert "2 safety lines" in out and "UNAVAILABLE" in out and "unknown: would_play=1 1, would_play=0 0, pending 1" in out
+    known = unknown + ["REFLEX_SAFETY mode=shadow would_play=1 class=medical", "REFLEX_SAFETY mode=shadow would_play=0 class=none"]
+    out = SIM.summarise_safety(known)                                    # NEGATIVE CONTROL: a stated class is not unavailable
+    assert "UNAVAILABLE" not in out and "medical: would_play=1 1" in out and "none: would_play=1 0, would_play=0 1" in out
+    assert SIM.summarise_safety(["x"]) == "no REFLEX_SAFETY lines"
+
+
+def test_the_decisions_command_prints_the_safety_count(tmp_path, capsys):
+    f = tmp_path / "d.txt"
+    f.write_text("REFLEX_SAFETY mode=shadow would_play=1 class=refusal\n")
+    assert SIM.main(["--decisions", str(f)]) == 0
+    assert "refusal: would_play=1 1" in capsys.readouterr().out

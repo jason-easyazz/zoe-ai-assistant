@@ -148,14 +148,20 @@ def simulate(turns: "Sequence[Turn]", a: Assumptions = Assumptions(), *, deadlin
             return draw() < p
 
         verdict = math.exp(rng.gauss(mu, sigma))
-        decided = max(verdict, a.talk_ready_ms)                   # the decision waits for the post-close mic window
+        # The daemon's worker decides when the post-close mic window reports, or at the deadline, whichever is first; it never
+        # waits for the speaker. A verdict ready by then counts; one still scoring is unknown (silence), as in _ReflexTurn._run.
+        decided = min(a.talk_ready_ms, float(deadline_ms))
+        mic_in_time = a.talk_ready_ms <= deadline_ms              # a mic that reports after the deadline leaves "talking" unknown
+        spk_ready = verdict <= decided
         since = None if state.get("last_at") is None else max(0.0, t.ts.timestamp() - state["last_at"])
         ctx = RX.Ctx(
             rule="deep" if t.close_ms <= 640 else "quiet", speech_ms=1200 if ok(a.p_long) else 300,
             turn_kind="wake" if ok(a.p_wake) else "followup", local_hour=t.ts.hour, idle_h=idle_h, since_last_s=since,
             bank_voice="af_sky", current_voice="af_sky", takes=takes, committed=True,
-            guest=False if ok(a.p_speaker) else True, speaker_accept=True, speaker_model=RX.KNOWN_SPEAKER_MODELS[0],
-            verdict_ms=decided, media_active=False if ok(a.p_media_clear) else True, talking=False if ok(a.p_still) else True,
+            guest=False if ok(a.p_speaker) else True, speaker_accept=True if spk_ready else None,
+            speaker_model=RX.KNOWN_SPEAKER_MODELS[0] if spk_ready else None,
+            verdict_ms=verdict if spk_ready else None, media_active=False if ok(a.p_media_clear) else True,
+            talking=(False if ok(a.p_still) else True) if mic_in_time else None,
             noise_dbfs=-60.0 if ok(a.p_quiet) else -20.0)
         d = RX.decide(ctx, state, s=s, seed=rng.randrange(1 << 30))
         sound_ms = first_today
@@ -244,6 +250,29 @@ def summarise_decisions(lines: Iterable[str]) -> str:
     return "\n".join(out)
 
 
+SAFETY_RE = re.compile(r"REFLEX_SAFETY mode=(shadow|on) would_play=(0|1|pending) class=(none|distress|medical|child_floor|refusal|unknown)\b")
+
+
+def summarise_safety(lines: Iterable[str]) -> str:
+    """The shadow week's safety count, from the panel's REFLEX_SAFETY lines: turns by (would_play, class). Reported, never a
+    pass bar. ``unknown`` (the server states no class) and ``pending`` (the worker had not finished) stay explicit, and when
+    every line is ``unknown`` the count is said to be unavailable rather than silently zero."""
+    rows = [m for m in (SAFETY_RE.search(x) for x in lines) if m]
+    if not rows:
+        return "no REFLEX_SAFETY lines"
+    by_class: "dict[str, dict[str, int]]" = {}
+    for m in rows:
+        c = by_class.setdefault(m.group(3), {"0": 0, "1": 0, "pending": 0})
+        c[m.group(2)] += 1
+    out = [f"{len(rows)} safety lines; would-play turns by class:"]
+    if all(m.group(3) == "unknown" for m in rows):
+        out.append("UNAVAILABLE: every line is class=unknown (the server states no safety class), so the count says nothing")
+    for k in sorted(by_class):
+        v = by_class[k]
+        out.append(f"- {k}: would_play=1 {v['1']}, would_play=0 {v['0']}, pending {v['pending']}")
+    return "\n".join(out)
+
+
 TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 MARKER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (DISTRESS_HANDOFF|MEDICAL_SAFETY|CHILD_SAFETY_FLOOR)$")
 
@@ -287,6 +316,7 @@ def main(argv: "Optional[Sequence[str]]" = None) -> int:
     if a.decisions:
         dec = Path(a.decisions).read_text().splitlines()
         print(summarise_decisions(dec))
+        print("\n" + summarise_safety(dec))
         if a.markers:
             print("\nwould-play turns with a safety marker within 45 s:", join_safety(dec, Path(a.markers).read_text().splitlines()))
         return 0
