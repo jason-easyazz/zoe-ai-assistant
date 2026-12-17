@@ -19,13 +19,12 @@ Invented content only. Negative controls run while writing this file: the ``off_
 the pendant case (the forwarded-message fence was already cut by the "forwarded message" marker). Each was restored.
 Second round: the five readers now run over a stand-in table (the off-record clause each reader's own SQL carries is what filters it);
 removing that clause from each of the five failed all five cases. The fenced-forget cases drive ``routers.chat.chat`` (typed turn);
-the ``untrusted_source_in`` gate disabled there failed both. The streaming lane's identical gate is not driven (that generator is too
-wide to stand up here) and stays pinned by a source count in ``test_the_streaming_lane_has_the_same_gate`` (weaker, and said so).
+the ``untrusted_source_in`` gate disabled there failed both. The streaming lane is driven too (``chat_stream_generator``, up to its
+brain stage): its fast-path gate replaced by ``if False`` failed both fenced stream cases; the unfenced stream case is the control.
 """
 from __future__ import annotations
 
 import asyncio
-import inspect
 
 import pytest
 
@@ -391,8 +390,48 @@ def test_the_same_words_unfenced_are_the_members_command(chat_turn):
     assert seen["resolve"] == ["Forget everything about Dana."]
 
 
-def test_the_streaming_lane_has_the_same_gate():
-    """The stream generator is too wide to drive here, so this one is a source pin (weaker than the behaviour cases above): the
-    fenced check must guard the fast path in BOTH lanes."""
-    src = inspect.getsource(__import__("routers.chat", fromlist=["chat"]))
-    assert src.count("if untrusted_content.untrusted_source_in(message_for_processing):") == 2
+class _StopStream(Exception):
+    """Raised at the brain stage of the stream generator: the fast-path decision has been made by then, so the drive ends there."""
+
+
+def _stream_turn(monkeypatch, message):
+    """Drive ``routers.chat.chat_stream_generator`` (the streaming lane) with the ``chat_turn`` stand-ins in place, up to the brain
+    stage: past the fast-path decision, the first brain read (``_mempalace_load_user_facts``) raises and ends the run."""
+    import routers.chat as chat_router
+
+    async def noop(*_a, **_k):
+        return None
+
+    async def stop(*_a, **_k):
+        raise _StopStream()
+
+    def no_db():
+        raise _StopStream()                                  # the history read is non-fatal; nothing here touches a database
+
+    monkeypatch.setattr(chat_router, "_record_run_state", noop)
+    monkeypatch.setattr(chat_router, "_persist_ag_ui_run", noop)
+    monkeypatch.setattr(chat_router, "get_db_ctx", no_db, raising=False)
+    monkeypatch.setattr(chat_router, "_mempalace_load_user_facts", stop)
+
+    async def drain():
+        return [ev async for ev in chat_router.chat_stream_generator(message, "t-fence-stream", {"user_id": A})]
+
+    return run(drain())
+
+
+@pytest.mark.parametrize("source", sorted(FENCED))
+def test_a_forget_inside_a_fence_is_not_run_by_the_streaming_lane(chat_turn, monkeypatch, source):
+    """BEHAVIOUR in the streaming lane (it used to be a source-count pin): the fenced words reach the generator, the fast path
+    (``fast_tiers.resolve`` and the intent detector/executor) never sees them, and Dana's row is still there."""
+    _turn, store, seen = chat_turn
+    _stream_turn(monkeypatch, FENCED[source])
+    assert store == {"dana": "Dana is the neighbour who waters the plants"}, "a forget written inside the fence ran"
+    assert seen["resolve"] == [] and seen["execute"] == [], "the streaming fast path saw fenced words"
+
+
+def test_the_same_words_unfenced_are_run_by_the_streaming_lane(chat_turn, monkeypatch):
+    """The positive control for the stream: the very same words, unfenced, reach the fast path and the forget runs."""
+    _turn, store, seen = chat_turn
+    _stream_turn(monkeypatch, "Forget everything about Dana.")
+    assert seen["resolve"] == ["Forget everything about Dana."], "the stream never reached the fast path: the case above proves nothing"
+    assert store == {}

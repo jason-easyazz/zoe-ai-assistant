@@ -12,7 +12,8 @@ a recorder - and the module's own builder elsewhere), then asserts each rule is 
 data it reads. No model is called.
 
 Negative controls run while writing this file (each restored): ``FACT_RULES`` dropped from ``memory_digest._shared_rules`` failed
-the 4 digest cases (three turn-digest modes and the nightly / idle call); the rule removed from ``self_review._SYSTEM`` failed the
+the 5 digest cases (three turn-digest modes, the nightly call, and the idle consolidation driven end to end through
+``consolidate_session``); the rule removed from ``self_review._SYSTEM`` failed the
 self-review case; the bullet removed from ``omi_day_review.USER`` failed the day-review case.
 """
 from __future__ import annotations
@@ -85,9 +86,8 @@ def test_the_turn_digest_prompt_carries_every_fact_rule_before_the_turn(monkeypa
         _before(text, rule, "User said: " + DATA)
 
 
-def test_the_nightly_and_idle_digest_call_sends_every_fact_rule_before_the_transcript(monkeypatch):
+def test_the_nightly_digest_call_sends_every_fact_rule_before_the_transcript(monkeypatch):
     import memory_digest
-    import memory_idle_consolidation
 
     rec = _Recorder()
     monkeypatch.setattr(memory_digest.httpx, "AsyncClient", rec)
@@ -95,9 +95,47 @@ def test_the_nightly_and_idle_digest_call_sends_every_fact_rule_before_the_trans
     text = _user_text(rec.payloads[0])
     for rule in FACT:
         _before(text, rule, DATA)
-    # the idle consolidation extracts through the SAME function (not a copy of the prompt)
-    import inspect
-    assert "_extract_facts_with_gemma" in inspect.getsource(memory_idle_consolidation)
+
+
+def test_idle_consolidation_sends_every_fact_rule_before_the_transcript(monkeypatch):
+    """BEHAVIOUR (it used to be a source-text pin): drive ``memory_idle_consolidation.consolidate_session`` over a session holding
+    one member turn, with ``httpx`` replaced by the recorder, and read the prompt the model would have received."""
+    import contextlib
+
+    import erase_watermark
+    import memory_digest
+    import memory_idle_consolidation
+
+    async def keep_all(rows, **_kw):
+        return rows
+
+    async def nothing_forgotten(_uid, turns, _reader):
+        return turns
+
+    rows = [{"role": "user", "content": DATA, "metadata": {"user_id": "member-rules"}, "at": 1}]
+
+    class _Conn:
+        async def fetch(self, *_a, **_k):
+            return rows
+
+        async def execute(self, *_a, **_k):
+            return None
+
+    @contextlib.asynccontextmanager
+    async def ctx():
+        yield _Conn()
+
+    rec = _Recorder()
+    monkeypatch.setattr(memory_digest.httpx, "AsyncClient", rec)
+    monkeypatch.setattr(erase_watermark, "keep_after", keep_all)
+    monkeypatch.setattr(memory_digest, "_skip_forgotten_turns", nothing_forgotten)
+    monkeypatch.setattr(memory_idle_consolidation, "MIN_TURNS", 1)
+    asyncio.run(memory_idle_consolidation.consolidate_session("s-rules", "member-rules", since=None, get_ctx=ctx))
+    assert rec.payloads, "the idle consolidation never called the model: this case would prove nothing"
+    for payload in rec.payloads:
+        text = _user_text(payload)
+        for rule in FACT:
+            _before(text, rule, DATA)
 
 
 def test_the_emotional_pass_sends_the_feeling_rules_before_the_transcript(monkeypatch):
