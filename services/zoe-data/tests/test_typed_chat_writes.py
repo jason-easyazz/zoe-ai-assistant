@@ -379,7 +379,7 @@ async def _typed_turn(monkeypatch, intent, *, ui_forms, flag):
         executed.append((it.name, user_id))
         return "Saved your note." if it.name == "note_create" else "Done for real."
 
-    for name in ("_ensure_user_and_chat_session", "_record_run_state", "_persist_ag_ui_run", "_persist_memory_candidates",
+    for name in ("_ensure_user_and_chat_session", "_persist_ag_ui_run", "_persist_memory_candidates",
                  "_save_chat_message"):
         monkeypatch.setattr(chat, name, _none)
     monkeypatch.setattr(chat, "_check_frustration", lambda *a, **k: None)

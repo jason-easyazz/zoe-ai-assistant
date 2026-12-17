@@ -20,9 +20,14 @@ What reaches them:
   * ENTITY      ``erase_entity(rx)`` - a record whose text names a forgotten entity is DROPPED whole (the hash of a sentence that
                 named them goes too). Wired as the cascade step ``text_logs`` (``memory_forget_cascade``), so a failure is
                 recorded and retried from the ledger alone.
-  * MEMBER      ``erase_all_text()`` - the logs carry no user id (by design: a hash cannot be attributed), so a member erase
-                (``MemoryService.delete_user``) clears the TEXT layer of every record household-wide. Hash-only rows stay: they
-                hold no words.
+  * MEMBER      ``erase_all_text(user_id)`` (``MemoryService.delete_user``). With ``ZOE_TEXT_LOG_OWNER_TAG`` off (default) the
+                lines carry no user id, so the erase clears the TEXT layer of every record household-wide (hash-only rows hold no
+                words and stay). With it ``on`` (owner direction 2026-12-16, "tag everything") every NEW line carries an ``owner``
+                field (``owner_of``: the member id, ``@named-guest``, ``@guest`` or ``@unknown``) and the erase DROPS that member's lines
+                whole and clears every line that cannot tell whose it is (untagged, ``@unknown``, a generic ``@guest``) as before;
+                another member's and a named guest's lines stay. Every line a voice turn writes before its speaker is resolved (the
+                STT line, the router lines) waits for that speaker (``_Held``) and is appended off the event loop; one never
+                attributed carries the request's authenticated principal, ``@unknown`` only when there is none.
 
 A pass over the router log holds ``locked(log)``: the in-process append lock and an exclusive ``flock`` on ``<log>.lock``, the same
 two locks ``semantic_router._append_shadow_line`` takes (same order) around rotate + append. The writer never WAITS for them (it
@@ -239,13 +244,28 @@ def locked(log: TextLog):
             fh.close()
 
 
-def append_line(log: TextLog, line: Optional[str], epoch: Optional[int] = None, *, max_bytes: int = 0) -> bool:
+def append_line(log: TextLog, line: Optional[str], epoch: Optional[int] = None, *, max_bytes: int = 0, owner: Any = None,
+                hold: bool = False, principal: Any = None) -> bool:
     """Append one JSON line to ``log`` under the SAME locks a rewrite pass holds (in-process lock + ``flock`` on ``<log>.lock``), so
     an append can never land in an inode a sweep/erase is about to replace. Never WAITS (it runs on a live voice turn): if a pass
     holds the lock the observation is skipped and False returned. I/O errors raise to the caller (which swallows them).
     ``max_bytes``: rotate to ``.1`` under the same locks before appending; None as the line rotates only.
     ``epoch``: the ``erase_epoch()`` captured BEFORE the observation was computed; inside the lock the line is refused if an erase is
-    in progress or the epoch moved (same rule as ``semantic_router._append_shadow_line``): it may carry words an erase just removed."""
+    in progress or the epoch moved (same rule as ``semantic_router._append_shadow_line``): it may carry words an erase just removed.
+    ``owner``: the speaker the write site knows (``owner_of``); with ``ZOE_TEXT_LOG_OWNER_TAG`` on the line gains its ``owner`` field.
+    ``hold`` (the voice STT line, built before the speaker is known): with tags on it opens the turn's pending-speaker hold
+    (``open_turn``). With tags on, ANY line written while a voice turn's speaker is still pending waits for ``turn_identified`` and
+    is tagged with that speaker (``submit_line``); off, the line is appended now exactly as without these arguments.
+    ``principal`` (with ``hold``): the request's authenticated principal, the tag if the turn's speaker is never resolved."""
+    if line is not None and owner_tag_on():
+        if hold:
+            open_turn(principal)
+        return submit_line(line, lambda tagged: _append_raw(log, tagged, epoch, max_bytes=max_bytes), owner)
+    return _append_raw(log, line, epoch, max_bytes=max_bytes)
+
+
+def _append_raw(log: TextLog, line: Optional[str], epoch: Optional[int] = None, *, max_bytes: int = 0) -> bool:
+    """``append_line`` after tagging: the locked, epoch-checked, never-waiting append itself."""
     tlock = _append_lock(log)
     if not tlock.acquire(blocking=False):
         return False
@@ -384,13 +404,21 @@ def _record(line: str) -> Optional[dict[str, Any]]:
 
 
 def _strip_or_drop(log: TextLog, line: str, *, older_than: Optional[float] = None, match: Any = None,
-                   everything: bool = False) -> Optional[str]:
+                   everything: bool = False, owner: Optional[str] = None) -> Optional[str]:
     """One line through the log's expiry rule when the line is selected (by age, by name match, or unconditionally).
     A malformed (non-JSON, or JSON that is not an object) row is always DROPPED: forget must fail closed, and such a row could be a
-    torn append or a hand-edit that still carries a word nothing here could match."""
+    torn append or a hand-edit that still carries a word nothing here could match.
+    ``owner`` (a member erase with owner tags on): a line tagged ``owner`` is DROPPED whole; a line tagged another member or a named
+    guest is kept; a line that cannot tell whose it is (no usable tag, ``@unknown``, a generic ``@guest``) takes the ``everything``
+    rule, as on main (the router log strips its text, the others drop it)."""
     rec = _record(line)
     if rec is None:
         return None                                   # FAIL CLOSED: a row that cannot be parsed cannot be judged, and may hold words
+    if owner is not None:
+        tag = rec.get(OWNER_FIELD)
+        if isinstance(tag, str) and tag and tag not in CANNOT_TELL_TAGS:
+            return None if tag == owner else line     # theirs goes whole; another member's or a named guest's stays
+        # untagged, ``@unknown`` or a generic ``@guest``: cannot tell whose - main's household-wide rule (they may be this member's)
     text = rec.get(log.text_field)
     if not isinstance(text, str) or not text:
         # a text-less record (router hash-only row) is not selected by name; an age/all rule may still DROP a text-less miss row
@@ -791,17 +819,274 @@ def erase_entity(rx: Any) -> int:
         _bump_epoch(-1)
 
 
-def erase_all_text() -> int:
-    """Member erase: the logs cannot be attributed to one member, so clear the text layer of every record. RAISES on failure."""
+def erase_all_text(user_id: Optional[str] = None) -> int:
+    """Member erase. ``ZOE_TEXT_LOG_OWNER_TAG`` off (or no member id): the logs cannot be attributed to one member, so clear the text
+    layer of every record. On: drop ``user_id``'s tagged lines whole and clear untagged lines as before; other members', guest and
+    unknown lines stay (``_strip_or_drop``). The recall trace and the capture corpus stay household-wide. RAISES on failure."""
     import recall_gate_trace
 
+    owner = _member_tag(user_id)
     _bump_epoch(+1)
     try:
         # ... and the owner's opt-in recall-gate trace (owner words + row text) the same household-wide way, inside the same interval
         extra = erase_capture(everything=True) if extra_reach_on() else 0
-        return sum(_apply(log, everything=True) for log in active_logs()) + recall_gate_trace.erase_all() + extra
+        return (sum(_apply(log, everything=True, owner=owner) if owner is not None else _apply(log, everything=True)
+                    for log in active_logs()) + recall_gate_trace.erase_all() + extra)
     finally:
         _bump_epoch(-1)
+
+
+# ── owner tags (``ZOE_TEXT_LOG_OWNER_TAG``, off | on, default off) ─────────────────────────────────────────────────────────────
+OWNER_FIELD = "owner"
+GUEST_TAG = "@guest"             # a generic guest principal (``guest`` / ``voice-guest`` / ``guest-<id>``): nobody named
+NAMED_GUEST_TAG = "@named-guest" # a NAMED guest the server matched by voice (``named_guests.current``): not a member's words
+UNKNOWN_TAG = "@unknown"         # nobody identified: no principal, a device / shared household principal, an internal caller
+#: tags that cannot tell whose words a line holds: a member erase treats them like an untagged line (they may be that member's)
+CANNOT_TELL_TAGS = frozenset({GUEST_TAG, UNKNOWN_TAG})
+_GUEST_IDS = frozenset({"guest", "voice-guest"})
+_NOBODY_IDS = frozenset({"", "unknown", "anonymous", "voice-daemon", "family-admin", "__household__", "household", "panel", "system"})
+#: the member this turn's words belong to, once a turn's entry point has identified the speaker (``note_owner``); read by the
+#: writers through ``owner_of``. A ContextVar: a task or ``to_thread`` the turn spawns copies it, another panel's turn never sees it.
+_TURN_OWNER: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("local_text_logs_turn_owner", default=None)
+
+
+def owner_tag_on() -> bool:
+    """``ZOE_TEXT_LOG_OWNER_TAG`` (off | on, default off): new lines carry ``owner`` and a member erase removes only that member's."""
+    return str(_flag("ZOE_TEXT_LOG_OWNER_TAG")).lower() == "on"
+
+
+def _classify(user_id: Any) -> str:
+    """A principal as an owner tag: a member id, ``GUEST_TAG`` or ``UNKNOWN_TAG`` (never blank; a fixed tag is never a member id)."""
+    u = str(user_id or "").strip()
+    low = u.lower()
+    if low in _GUEST_IDS or low.startswith("guest-"):
+        return GUEST_TAG
+    if low in _NOBODY_IDS or u.startswith("@") or low.startswith("internal-"):
+        return UNKNOWN_TAG
+    return u
+
+
+def note_owner(user_id: Optional[str]) -> None:
+    """A turn's entry point has identified who is speaking (a voice turn knows it only after STT and the speaker check): the rest of
+    the turn's lines carry them. The caller has checked the flag. Never raises."""
+    try:
+        if user_id:
+            _TURN_OWNER.set(str(user_id))
+    except Exception:  # noqa: BLE001 - tagging must never break a turn
+        pass
+
+
+def owner_of(user_id: Any = None) -> str:
+    """The owner tag of a line written now. A NAMED GUEST bound to this turn wins (``NAMED_GUEST_TAG``: the voice matched a
+    guest, whatever session the panel holds). Then ``user_id`` when the write site has one that names somebody; else the turn's
+    noted speaker (``note_owner``); else whoever the request or turn acts for (``kernel_door.acting``); else ``UNKNOWN_TAG``.
+    Modules are only looked up if already loaded (this module stays stdlib-only for the hourly job)."""
+    ng = sys.modules.get("named_guests")
+    try:
+        if ng is not None and ng.current() is not None:
+            return NAMED_GUEST_TAG
+    except Exception:  # noqa: BLE001
+        pass
+    tag = _classify(user_id)
+    if tag != UNKNOWN_TAG:
+        return tag
+    held = _TURN_OWNER.get()
+    if held:
+        return _classify(held)
+    kd = sys.modules.get("kernel_door")
+    try:
+        act = kd.acting() if kd is not None else None
+    except Exception:  # noqa: BLE001
+        act = None
+    return _classify(act[0]) if act else UNKNOWN_TAG
+
+
+def with_owner(line: str, user_id: Any = None, *, tag: Optional[str] = None) -> str:
+    """``line`` (one JSON object) with an ``owner`` field ADDED at the end; every existing byte before the closing brace is kept, so
+    every reader parses it as before. A line that is not a JSON object, or already has the field, is returned unchanged.
+    ``tag``: an owner tag already resolved (a deferred line); else ``owner_of(user_id)``."""
+    body = line.rstrip("\n").rstrip()
+    rec = _record(body)
+    if rec is None or OWNER_FIELD in rec or not body.endswith("}"):
+        return line
+    field = json.dumps(OWNER_FIELD) + ": " + json.dumps(tag or owner_of(user_id))
+    return body[:-1] + (", " if rec else "") + field + "}"
+
+
+def _member_tag(user_id: Optional[str]) -> Optional[str]:
+    """The tag a member erase for ``user_id`` removes, or None (flag off, or the id names no member: then the erase is main's)."""
+    if user_id is None or not owner_tag_on():
+        return None
+    tag = _classify(user_id)
+    return None if tag in CANNOT_TELL_TAGS else tag
+
+
+# ── a voice turn's lines wait for its speaker (owner tags on only) ─────────────────────────────────────────────────────────────
+# A voice turn writes lines before the server knows who spoke: the STT audit line (built when the clip is transcribed) and the
+# router shadow lines (``semantic_router.route`` runs before ``voice_command`` resolves a fresh PIN member, a panel binding or a
+# named guest). Tagging them at write time would guess from the request principal and could name the WRONG member, whose erase
+# then misses the line (review #3007). So a voice turn opens a pending-speaker hold (``open_turn``: the STT line's ``hold=True``,
+# and ``voice_command`` before it routes) and every line written in its context while the speaker is pending - from the loop or a
+# ``to_thread`` worker, which copies the context - is held exactly as built (same ``ts``, fields, epoch) until ``turn_identified``
+# appends it tagged with the final speaker. A turn that never gets that far (empty transcript, an error, a request that only
+# transcribes) appends its held lines when the task that opened the hold ends, tagged with the LATEST speaker the hold learned of:
+# a named guest or a voice-identified member matched before ``voice_command`` routes (its ``open_turn`` call, which runs after that
+# match and refreshes the hold; the done callback itself runs in the context copied when the hold opened and cannot see the turn's
+# later ContextVars), else the request's AUTHENTICATED principal (``principal``, else whoever the request acts for), and
+# ``UNKNOWN_TAG`` only when there is none: a member's transcription request is that member's, so their erase removes it and another
+# member's does not; a named guest's words are ``NAMED_GUEST_TAG``, never the signed-in member's.
+# The flush runs ON the event loop (``turn_identified``, the task's done callback), and each append takes the log's write lock, which
+# a rewrite pass or a ``to_thread`` router write may hold. So a resolved hold never writes on the calling thread: its lines go, in
+# order, to ONE writer thread (``_held_writer``, a single-worker FIFO), and so does every later line of the same turn, so a line
+# never lands ahead of a line held before it. No await is added; each append is the writer's own (epoch-checked, as always).
+# Off: never reached (no thread, no import).
+_HELD_WRITER: Any = None
+_HELD_WRITER_INIT = threading.Lock()
+
+
+def _held_writer() -> Any:
+    """The single-worker executor held lines are appended on (created on first use: owner tags on only)."""
+    global _HELD_WRITER
+    if _HELD_WRITER is None:
+        with _HELD_WRITER_INIT:
+            if _HELD_WRITER is None:
+                from concurrent.futures import ThreadPoolExecutor    # stdlib; reached only with tags on
+
+                _HELD_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="text-log-held")
+    return _HELD_WRITER
+
+
+def _write_batch(batch: list[tuple[str, Callable[[str], bool]]]) -> None:
+    for text, write in batch:
+        try:
+            write(text)
+        except Exception as exc:  # noqa: BLE001 - an audit line must never break a turn (same as the direct write)
+            logger.debug("local_text_logs: held line not written (%s)", type(exc).__name__)
+
+
+def _write_off_loop(batch: list[tuple[str, Callable[[str], bool]]]) -> None:
+    """Queue ``batch`` (already tagged) on the held-line writer, behind everything queued before it. Never waits on a write lock."""
+    try:
+        _held_writer().submit(_write_batch, batch)
+    except RuntimeError:                              # interpreter shutting down: no thread to hand it to, write it here
+        _write_batch(batch)
+
+
+def drain_held_writes(timeout: float = 5.0) -> bool:
+    """Wait until every held line queued so far is written (tests; a shutdown). True when drained within ``timeout``."""
+    w = _HELD_WRITER
+    if w is None:
+        return True
+    try:
+        w.submit(lambda: None).result(timeout=timeout)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _principal_tag(principal: Any, speaker: Any = None) -> str:
+    """The tag of a turn whose speaker is never resolved, from what is known NOW: a named guest bound to this turn
+    (``NAMED_GUEST_TAG``), else the voice-matched member ``speaker``, else the request's authenticated principal (a user id, or the
+    voice endpoint's auth ``caller`` dict), else whoever the request acts for (``owner_of``), else ``UNKNOWN_TAG``."""
+    if isinstance(principal, dict):
+        principal = principal.get("user_id")
+    try:
+        if speaker is not None:
+            tag = owner_of(speaker)                   # a bound named guest wins inside owner_of
+            if tag not in CANNOT_TELL_TAGS:
+                return tag
+        return owner_of(principal)
+    except Exception:  # noqa: BLE001
+        return UNKNOWN_TAG
+
+
+class _Held:
+    __slots__ = ("lines", "tag", "done", "lock")
+
+    def __init__(self, tag: str = UNKNOWN_TAG) -> None:
+        self.lines: list[tuple[str, Callable[[str], bool]]] = []
+        self.tag = tag                                # the fallback until ``turn_identified``: the request's principal
+        self.done = False
+        self.lock = threading.Lock()                  # a ``to_thread`` router write may race the loop's flush
+
+    def submit(self, line: str, write: Callable[[str], bool], owner: Any = None) -> bool:
+        """Hold ``line`` while the speaker is pending; once resolved, queue it on the held-line writer with the turn's tag (or the
+        site's own ``owner`` when it names one), behind the turn's held lines. True when the line is ACCEPTED (held or queued), not
+        when it is written: the append happens later on the writer thread and may still be refused there (lock busy, an erase)."""
+        text = with_owner(line, owner) if owner is not None else None     # in the caller's context (named guest, turn owner)
+        with self.lock:
+            if not self.done:
+                self.lines.append((line, write))
+                return True
+            _write_off_loop([(text if text is not None else with_owner(line, tag=self.tag), write)])
+        return True
+
+    def flush(self, tag: Optional[str] = None) -> None:
+        with self.lock:
+            if self.done:
+                return
+            self.done = True
+            if tag:
+                self.tag = tag
+            lines, self.lines = self.lines, []
+            if lines:                                 # queued under the lock: a later line of the turn cannot overtake them
+                _write_off_loop([(with_owner(line, tag=self.tag), write) for line, write in lines])
+
+
+_HELD: "contextvars.ContextVar[Optional[_Held]]" = contextvars.ContextVar("local_text_logs_held_lines", default=None)
+
+
+def open_turn(principal: Any = None, speaker: Any = None) -> None:
+    """Owner tags ON (the caller checked): this voice turn's speaker is not known yet, so the lines its context writes from now on
+    are held for ``turn_identified`` (see ``_Held``). ``principal``: the request's authenticated principal (a user id, or the voice
+    endpoint's auth ``caller`` dict); ``speaker``: a member the voice already matched. With a named guest bound to the turn they set
+    the tag used if the speaker is never resolved (``_principal_tag``). Reuses a hold still pending (``/turn_stream`` opens it at
+    STT and hands its context to ``voice_command``), refreshing that tag with what is known now. Outside a running asyncio task
+    there is no turn to wait for: nothing is opened. Never raises."""
+    import asyncio                                    # stdlib; reached only with tags on
+
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return
+    try:
+        held = _HELD.get()
+        if task is None:
+            return
+        if held is not None and not held.done:
+            latest = _principal_tag(principal, speaker)
+            if latest not in CANNOT_TELL_TAGS or held.tag in CANNOT_TELL_TAGS:
+                with held.lock:                       # the latest known speaker; a cannot-tell never overwrites a known one
+                    if not held.done:
+                        held.tag = latest
+            return
+        held = _Held(_principal_tag(principal, speaker))
+        _HELD.set(held)
+        task.add_done_callback(lambda _t, h=held: h.flush())
+    except Exception:  # noqa: BLE001 - tagging must never break a turn
+        pass
+
+
+def submit_line(line: str, write: Callable[[str], bool], owner: Any = None) -> bool:
+    """Owner tags ON (the caller checked): ``write`` (the log's own locked append) ``line`` with its owner tag - held first if this
+    context's voice turn has not resolved its speaker yet (``_Held.submit``), else tagged now (``with_owner(line, owner)``)."""
+    held = _HELD.get()
+    if held is not None:
+        return held.submit(line, write, owner)
+    return write(with_owner(line, owner))
+
+
+def turn_identified(user_id: Optional[str]) -> None:
+    """The turn's speaker is resolved (``voice_command``: the identity its own writes are attributed to). Note it for the turn's
+    later lines and append every held line tagged with it. The caller checked the flag. Never raises."""
+    try:
+        if user_id:
+            _TURN_OWNER.set(str(user_id))
+        held = _HELD.get()
+        if held is not None:
+            held.flush(owner_of(user_id))
+    except Exception:  # noqa: BLE001 - tagging must never break a turn
+        pass
 
 
 def count_malformed(log: TextLog) -> int:

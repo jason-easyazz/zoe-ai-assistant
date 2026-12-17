@@ -17,7 +17,7 @@ REACHED by its scenarios (a trace of who called the door), not only named.
 
 Negative controls run (each broke the code, saw the named scenario fail, restored): ``is_active=0`` dropped from the delete
 tool's statement -> ``tool_delete``; ``acknowledged = 0`` added to the screen's snooze -> ``rest_snooze_a_done_reminder``; the
-edit tool's value normalised -> ``tool_update``; the role check added to the delete tool -> ``tool_delete``; the receipt moved
+edit tool's value normalised -> ``tool_update`` (since #2979 it IS normalised: ``CHANGED_TOOL_EDIT``); the role check added to the delete tool -> ``tool_delete``; the receipt moved
 after the read-back in create -> ``rest_create``; for the automatic makers: the late commitment's title changed ->
 ``maker_commitment_late``; the leave-by reminder made ``family`` -> ``maker_anticipation_leave``; the pendant's description
 reworded -> ``maker_pendant_review``; the open-loop card's description reworded -> ``maker_panel_card``; an accepted suggestion
@@ -56,7 +56,7 @@ RECORDED = {
     (_REST, "snooze_reminder", "snooze_reminder_record"): ("rest_snooze", "rest_snooze_a_done_reminder"),
     (_REST, "acknowledge_reminder", "acknowledge_reminder_record"): ("rest_done", "rest_done_recurring"),
     (*_TOOL, "create_reminder_record"): ("tool_create",),
-    (*_TOOL, "tool_update_reminder_record"): ("tool_update", "tool_update_another_members_row"),
+    (*_TOOL, "update_reminder_record"): ("tool_update", "tool_update_another_members_row"),
     (*_TOOL, "tool_delete_reminder_record"): ("tool_delete", "tool_delete_another_members_row"),
     (*_TOOL, "snooze_reminder_record"): ("tool_snooze", "tool_snooze_another_members_row"),
     (_SPOKEN, "_execute_reminder_create_direct", "create_reminder_record"): ("spoken_create",),
@@ -73,6 +73,8 @@ NOT_RECORDED = {
         "new with the one-door change (main had no handler for it): pinned by the cancel-that tests in test_reminders_one_door.py",
     (_SPOKEN, "_execute_reminder_cancel_named", "delete_reminder_record"):
         "new 2026-12-07 (main had no named cancel): pinned by the cancel-by-name tests in test_typed_chat_writes.py",
+    ("reminder_correction.py", "execute", "update_reminder_record"):
+        "new 2026-12-16 (#2979, ZOE_REMINDER_CORRECTION; main had no spoken edit): pinned by test_reminder_correction.py",
     ("proactive/triggers/reminders.py", "schedule_reminder", "clear_schedule_pending"):
         "new (alembic 0087): bookkeeping of the create-time schedule obligation, not a change a member makes; pinned by test_reminder_schedule_obligation.py",
     ("proactive/triggers/reminder_scan.py", "_recover_past_due", "clear_schedule_pending"):
@@ -181,6 +183,9 @@ def test_every_moved_entry_point_does_exactly_what_main_did(here, name):
     if name in CHANGED_DELETE:
         assert _without_the_second_cancel(list(here[name])) == ON_MAIN[name]
         return
+    if name in CHANGED_TOOL_EDIT:          # pinned by its own test below
+        assert here[name] != ON_MAIN[name]
+        return
     snoozed = _main_without_the_snooze_precancel(ON_MAIN[name])
     if snoozed is not None:
         assert here[name] == snoozed
@@ -269,8 +274,22 @@ def test_the_snooze_tool_now_does_what_the_screens_snooze_does(here):
     assert _writes(here["tool_snooze_another_members_row"]) == []
 
 
-def test_the_edit_tool_writes_the_values_as_given_and_touches_no_job(here):
-    (sql, params), = _writes(here["tool_update"])
-    assert sql == "UPDATE reminders SET title=?,due_date=?,due_time=?,priority=?,updated_at=NOW() WHERE id=? AND user_id=?"
-    assert params[1:3] == ["tomorrow", "9am"]                      # as on main: not normalised (unifying is a later decision)
-    assert not any(e[0] in ("cancel_jobs", "schedule", "schedule_due", "feature", "broadcast") for e in here["tool_update"])
+#: The FIFTH deliberate change (issue #2979): the brain's edit tool is the screen's edit (``update_reminder_record``, own rows only).
+#: On main it wrote the values as given with no job touched, so a moved reminder kept its old job at the old generation and could
+#: still fire at the old time. Its record is no longer main's; this pins what it does now. The two scenarios that never reach the
+#: write (no fields, another member's row) are main's exactly (the comparison above).
+CHANGED_TOOL_EDIT = {"tool_update"}
+
+
+def test_the_edit_tool_is_the_screens_edit_old_job_cancelled_generation_bumped_values_normalised(here):
+    record = here["tool_update"]
+    ((sql, params),) = [w for w in _writes(record) if w[0].startswith("UPDATE reminders")]
+    assert sql.startswith("UPDATE reminders SET ") and "schedule_generation = COALESCE(schedule_generation, 0) + 1" in sql
+    assert "9am" not in params and "tomorrow" not in params and "09:00" in params        # normalised, as the screen's PUT
+    cancel = record.index(["cancel_jobs", [scenarios.RID], {}])
+    write = next(i for i, e in enumerate(record) if e[0] == "sql" and str(e[1]).startswith("UPDATE reminders"))
+    assert cancel < write and any(e[0] == "feature" for e in record[:write])       # old job cancelled first; the role check ran
+    (row,) = _rows(record)["reminders"]
+    assert (row["title"], row["due_time"], row["priority"]) == (scenarios.WORD + " two", "09:00", "high")
+    assert row["schedule_generation"] == ON_MAIN["tool_update"][-1][1]["reminders"][0]["schedule_generation"] + 1
+    assert _returned(record) == ["returned", {"id": scenarios.RID, "status": "updated"}]
