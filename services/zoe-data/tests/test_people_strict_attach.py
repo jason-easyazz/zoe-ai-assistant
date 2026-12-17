@@ -275,6 +275,11 @@ async def test_a_known_person_still_gets_their_birthday(db, store, monkeypatch, 
     ("Sam", "Sam Jones", "nephew", "Alex's nephew Sam loves trains. my nephew Sam likes cake", True),   # the member's own role still counts
     ("Sam", "Sam Jones", "", "Jones is visiting. Sam's birthday is 3 June", False),   # a full name cannot be built across a full stop
     ("Sam", "Sam Jones", "", "Hi Sam. Jones is here", False),
+    # one matching role never outweighs a conflicting one in the same words (another Sam)
+    ("Sam", "Sam Jones", "nephew", "my nephew Sam likes trains. my boss Sam's birthday is 3 June", False),
+    # "Sam has a daughter called Mika": Sam OWNS the role, Mika holds it
+    ("Sam", "Sam Jones", "daughter", "Sam has a daughter called Mika. Sam's birthday is 3 June", False),
+    ("Sam", "Sam Jones", "daughter", "my daughter Sam likes trains", True),
 ])
 def test_the_supporting_context_rule(handle, stored, role, text, ok):
     """The rule itself, pure: the role on file said about this name, or the full stored name in the same words; never
@@ -468,3 +473,13 @@ async def test_my_kids_are_still_gives_the_exact_name_its_role(db, store, monkey
     await _person(db, "p-mika", "Mika", relationship="niece")
     await nr.apply_named_relations("my kids are Sam and Mika", user_id=U, db=db)
     assert await _roles(db) == {"Mika": "niece", "Sam": "child"}
+
+
+async def test_an_unrelated_correction_is_not_identity_evidence_for_replacing_a_row(db, store, monkeypatch):
+    """A boss Sam's stored birthday is not replaced by another Sam's because the same turn restates an age ("Sam is 9 now"): the
+    correction must name the attribute the row holds. Control: accept any correction whose owner is the name -> red."""
+    _set(monkeypatch, True)
+    await pe.process_text("my boss Sam's birthday is 3 March", user_id=U, db=db)
+    await pe._ingest_to_mempalace("Sam's birthday is 4 March", U, "Sam", None, pattern_type="birthday",
+                                  source_excerpt="Sam is 9 now. my nephew Sam's birthday is 4 March")
+    assert store.current(SLUG) == ["Sam's birthday is 3 March", "Sam's birthday is 4 March"]

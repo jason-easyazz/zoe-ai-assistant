@@ -415,21 +415,34 @@ def _stated_roles(name: str, text: str) -> set:
     text = re.sub(rf"\b\w+['’]s\s+({_pr._ROLE_ALT})s?\b", "someone", text, flags=re.IGNORECASE)
     text = re.sub(r"['’]s\b", "", text)     # "my nephew Sam's birthday": the possessive is not part of the name
     found = {m.group(1).lower() for m in _pr._ROLE_RE.finditer(text)}
-    return {r for r in found if _pr.role_assignment_supported(name, r, text)}
+    first = re.escape(name.split()[0])
+    out = set()
+    for r in found:
+        if not _pr.role_assignment_supported(name, r, text):
+            continue
+        role_alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(r)), key=len, reverse=True))
+        # "Sam has a daughter called Mika": the name OWNS the role, somebody else holds it - not the name's role
+        if re.search(rf"\b{first}\b\s+(?:has|have|had|got|lost|with)\b[^.!?;,]{{0,25}}?\b(?:{role_alt})s?\b", text, re.IGNORECASE):
+            continue
+        out.add(r)
+    return out
 
 
-def _roles_agree(stated, on_file: str) -> bool:
+def _roles_agree(stated, on_file: str, every: bool = False) -> bool:
     """Is one of the ``stated`` role words the role ``on_file`` (everyday synonyms and kinds count: mum / mother,
-    son / child)? A blank role on file agrees with nothing."""
+    son / child)? A blank role on file agrees with nothing. ``every``: ALL the stated roles must agree, so one matching
+    role never outweighs a conflicting one in the same words (another Sam)."""
     import people_roles as _pr
 
     words = set(re.findall(r"[^\W\d_]+", (on_file or "").lower()))
-    for said in stated:
-        if {v.lower() for v in _pr._variants(said)} & words:
-            return True
-        if any(said in {v.lower() for v in _pr._variants(w)} for w in words):
-            return True
-    return False
+
+    def one(said) -> bool:
+        return bool({v.lower() for v in _pr._variants(said)} & words) or \
+            any(said in {v.lower() for v in _pr._variants(w)} for w in words)
+
+    if not stated:
+        return False
+    return all(one(r) for r in stated) if every else any(one(r) for r in stated)
 
 
 def name_context_supports(handle: str, person_name: str, role_on_file: str, text: str) -> bool:
@@ -448,7 +461,7 @@ def name_context_supports(handle: str, person_name: str, role_on_file: str, text
 
     stated = _stated_roles(handle, text)
     if stated and (role_on_file or "").strip():
-        return _roles_agree(stated, role_on_file)
+        return _roles_agree(stated, role_on_file, every=True)
     full = _pg.fold_name(person_name)
     if len(full.split()) < 2:
         return False
@@ -792,8 +805,9 @@ def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -
 
         corr = value_correction.statement(excerpt)
         if corr is not None and (not corr.old or corr.old.lower() in row_text.lower()):
-            subject = (value_correction.owner_noun(corr.subject) or (corr.subject,))[0]      # "Sam's birthday" -> "Sam"
-            if re.sub(r"['’]s$", "", str(subject or "")).strip().lower() == person_name.lower():
+            on = value_correction.owner_noun(corr.subject)      # "Sam's birthday" -> ("Sam", "birthday")
+            # the correction must name the attribute this row holds ("Sam is 9 now" says nothing about a birthday row)
+            if on and on[1] in row_text.lower() and re.sub(r"['’]s$", "", str(on[0] or "")).strip().lower() == person_name.lower():
                 return True
         new = _stated_roles(person_name, excerpt)
         old = _stated_roles(person_name, f"{meta.get('source_excerpt') or ''}\n{row_text}")
