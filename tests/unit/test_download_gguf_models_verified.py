@@ -502,14 +502,15 @@ def _router_env(env, tmp_path, mode):
 @pytest.mark.parametrize("mode", ["ok", "partial"])
 def test_router_good_file_beside_empty_leftover_is_untouched(env, tmp_path, mode):
     """Judge each file on its own: the empty leftover goes, the good one keeps its bytes and mtime, no download is
-    attempted (so even a CLI that would fail cannot hurt it). Control: be8564f21 deleted every .gguf when any was
-    empty, then fetched; with a failing CLI neither file was left."""
+    attempted (so even a CLI that would fail cannot hurt it), and the run exits non-zero because a refused file was removed.
+    Control: be8564f21 deleted every .gguf when any was empty, then fetched; with a failing CLI neither file was left."""
     rd = _router_env(env, tmp_path, mode)
     good = rd / "good.gguf"; good.write_bytes(b"working-router")
     os.utime(good, (1_000_000_000, 1_000_000_000))
     (rd / "empty.gguf").write_bytes(b"")
     r = _run_router(env)
-    assert r.returncode == 0, r.stderr
+    assert r.returncode != 0
+    assert "removed the router file empty.gguf" in _one_sentence(r)
     assert good.read_bytes() == b"working-router" and int(good.stat().st_mtime) == 1_000_000_000
     assert not (rd / "empty.gguf").exists()
     assert not any(c.startswith("hf download") for c in calls(env))
@@ -525,14 +526,14 @@ def test_router_skip_line_for_unpinned_file_carries_the_note(env, tmp_path):
 
 
 def test_router_pinned_mismatch_removed_alone_good_one_kept(env, tmp_path):
-    """A file the lock pins that fails its check is removed on its own; an unrelated good file beside it survives."""
+    """A file the lock pins that fails its check is removed on its own and the run fails; an unrelated good file beside it survives."""
     rd = _router_env(env, tmp_path, "partial")
     (rd / "good.gguf").write_bytes(b"good")
     (rd / "pinned.gguf").write_bytes(b"wrong")
     _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
                                                    "sha256": _sha(b"right"), "bytes": 5}))
     r = _run_router(env)
-    assert r.returncode == 0, r.stderr
+    assert r.returncode != 0 and "removed the router file pinned.gguf" in _one_sentence(r)
     assert (rd / "good.gguf").read_bytes() == b"good" and not (rd / "pinned.gguf").exists()
     assert not any(c.startswith("hf download") for c in calls(env))
 
@@ -1036,18 +1037,19 @@ def test_unwritable_tmpdir_is_one_sentence_not_a_bash_redirect_error(env, tmp_pa
 FAKE_HF_TWO = FAKE_HF.replace("  ok) echo x > \"$d/router.gguf\" ;;", "  ok) echo x > \"$d/router.gguf\"; echo y > \"$d/second.gguf\" ;;")
 
 
-def test_router_move_failure_is_one_plain_sentence_and_installs_nothing(env, tmp_path):
-    """The mv of ONE staged router file fails noisily while another staged file would move: non-zero, one plain sentence, none of
-    mv's own text, and nothing from this run left at the final path. Control: an unchecked/unsuppressed mv leaked its stderr and
-    the run exited 0 on the file that did move."""
+def test_router_move_failure_keeps_the_file_that_did_move(env, tmp_path):
+    """The mv of ONE staged router file fails noisily while another staged file moves fine: non-zero, one plain sentence naming the
+    file that did not move, none of mv's own text, no staging folder, and the file that DID move stays (a good file is never
+    deleted). Control: the old rollback removed the installed file."""
     rd = _router_env(env, tmp_path, "ok")
     (Path(env.env["PATH"].split(":")[0]) / "hf").write_text(FAKE_HF_TWO)
     _tool(env, "mv", '#!/usr/bin/env bash\ncase "$*" in *second.gguf*) echo "mv: noisy tool error" >&2; exit 1;; esac\nexec /bin/mv "$@"\n')
     r = _run_router(env)
     assert r.returncode != 0
     assert "noisy tool error" not in r.stdout + r.stderr
-    assert "could not move" in _one_sentence(r)
-    assert not list(rd.glob("*.gguf")) and not list(rd.glob(".part.*"))
+    assert "could not move the downloaded router file second.gguf" in _one_sentence(r)
+    assert (rd / "router.gguf").read_bytes() == b"x\n" and not (rd / "second.gguf").exists()
+    assert not list(rd.glob(".part.*"))
 
 
 def test_router_staging_cleanup_failure_is_said_plainly_and_fails(env, tmp_path):
@@ -1066,21 +1068,6 @@ def test_router_staging_cleanup_failure_is_said_plainly_and_fails(env, tmp_path)
     r2 = _run_router(env)
     assert r2.returncode != 0 and "noisy tool error" not in r2.stdout + r2.stderr
     assert "could not remove what it left" in _one_sentence(r2) and "I removed what it left" not in r2.stderr
-
-
-def test_router_move_rollback_that_cannot_remove_says_so(env, tmp_path):
-    """One staged file moves, the other fails to move, and the rollback rm fails: the sentence says the new files are still
-    there, never "I did not install it". Control: the old `rm -f ... || true` printed the did-not-install sentence over a
-    file that was in place."""
-    rd = _router_env(env, tmp_path, "ok")
-    (Path(env.env["PATH"].split(":")[0]) / "hf").write_text(FAKE_HF_TWO)
-    _tool(env, "mv", '#!/usr/bin/env bash\ncase "$*" in *second.gguf*) exit 1;; esac\nexec /bin/mv "$@"\n')
-    _tool(env, "rm", '#!/usr/bin/env bash\ncase "$*" in *router.gguf*) exit 1;; esac\nexec /bin/rm "$@"\n')
-    r = _run_router(env)
-    assert r.returncode != 0
-    line = _one_sentence(r)
-    assert "could not take back" in line and "did not install it" not in line
-    assert (rd / "router.gguf").exists()
 
 
 def test_a_part_whose_size_cannot_be_read_says_the_mismatched_file_was_left_untouched(env):

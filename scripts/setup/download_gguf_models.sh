@@ -97,10 +97,10 @@ router_file_ok() {
 # good one. A file whose lock entry is incomplete or damaged is not the file's fault: it is kept on disk but NEVER accepted
 # (no .ready marker, not counted as good), and the others are still judged. Returns 0 if at least one good file remains
 # (ROUTER_BLOCKED names an unaccepted one, if any), 1 otherwise (ROUTER_WHY=none|empty|mismatch|incomplete|damaged).
-ROUTER_BLOCKED=""
+ROUTER_BLOCKED=""; ROUTER_PRUNED=()
 router_prune() {
   local f good=0 rc goodpinned=0 why=""
-  ROUTER_WHY=none; ROUTER_BLOCKED=""
+  ROUTER_WHY=none; ROUTER_BLOCKED=""; ROUTER_PRUNED=()
   # A tombstone whose model file is gone (the owner removed it) is stale: drop it so a fresh download is not refused.
   for f in "$ROUTER_DIR"/*.gguf.unusable; do
     [[ -e "$f" ]] || continue
@@ -111,7 +111,7 @@ router_prune() {
     router_file_ok "$f" && rc=0 || rc=$?
     if (( rc == 0 )); then good=1; goodpinned=$ROUTER_PINNED
     elif (( rc == 2 || rc == 3 )); then ROUTER_BLOCKED="$f"; why="$ROUTER_WHY"
-    else _router_rm "$f"; fi
+    else ROUTER_PRUNED+=("${f##*/}"); _router_rm "$f"; fi   # recorded: the caller fails the run if a good file remains beside it
   done
   ROUTER_PINNED=$goodpinned
   if (( good )); then return 0; fi
@@ -124,6 +124,10 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
   if router_prune; then
     # A file that could not be verified is never waved through, even beside a good one: the run fails and says so.
     [[ -z "$ROUTER_BLOCKED" ]] || die "I could not verify the router file ${ROUTER_BLOCKED##*/} (a checking tool failed, it is marked unusable, or its model checksum list entry is incomplete or damaged), so I left it untouched and did not accept it, and the run stops here: fix that and run this again."
+    # A bad file that had to be removed (empty, or it failed its checksum) is a refused file too: the run fails, the good one stays.
+    if (( ${#ROUTER_PRUNED[@]} )); then
+      die "I removed the router file ${ROUTER_PRUNED[*]} because it was empty or did not match its checksum and I kept the good router file, so the run stops here: check that and run this again."
+    fi
     if (( ROUTER_PINNED )); then ok "router model already present — skipping"
     else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
   else
@@ -164,13 +168,13 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
         _router_stage_clean || die "The router decoder download failed part way and I could not remove what it left in $ROUTER_STAGE, so remove that folder yourself and run this again."
         die "The router decoder download failed part way, so I removed what it left and you can run this again or skip --with-router."
       }
-    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=(); router_bad=()
+    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=(); router_bad=(); router_mv_bad=()
     for f in "$ROUTER_STAGE"/*.gguf; do
       [[ -e "$f" ]] || continue
       rc=0; router_file_ok "$f" || rc=$?
       if (( rc == 0 )); then
         if mv -f -- "$f" "$ROUTER_DIR/" >/dev/null 2>&1; then router_good=1; router_moved+=("$ROUTER_DIR/${f##*/}")
-        else router_mv_failed=1; fi
+        else router_mv_failed=1; router_mv_bad+=("${f##*/}"); fi
       else
         router_why_last="$ROUTER_WHY"
         router_bad+=("${f##*/}")   # every recorded failure reason counts at the final gate below, whatever else was installed
@@ -178,16 +182,8 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     done
     stage_left=0; _router_stage_clean || stage_left=1
     if (( router_mv_failed )); then
-      # one file could not be put in place: leave nothing from this run at the final path and fail
-      rollback_left=0
-      for f in "${router_moved[@]+"${router_moved[@]}"}"; do
-        rmrc=0; rm -f -- "$f" 2>/dev/null || rmrc=$?
-        if (( rmrc != 0 )) || [[ -e "$f" || -L "$f" ]]; then rollback_left=1; fi
-      done
-      if (( rollback_left )); then
-        die "I could not move the downloaded router decoder into $ROUTER_DIR and I could not take back the part that did move, so remove the new files from the router folder yourself and run this again."
-      fi
-      die "I could not move the downloaded router decoder into $ROUTER_DIR, so I did not install it and you can run this again."
+      # A file that moved is a good, verified file and stays (a good file is never deleted); only the one that could not move is lost.
+      die "I could not move the downloaded router file ${router_mv_bad[*]} into $ROUTER_DIR, so the run stops here and any router file that did move stays: run this again."
     fi
     if (( stage_left )); then
       die "I could not remove the download folder $ROUTER_STAGE, so remove it yourself and run this again."
