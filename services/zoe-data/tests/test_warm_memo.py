@@ -253,8 +253,10 @@ def test_a_delete_with_no_file_writes_nothing(monkeypatch, tmp_path):
     monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS", raising=False)
     monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(f))
     warm_memo.reset()
-    monkeypatch.setattr(warm_memo, "_write_snapshot", lambda d: (_ for _ in ()).throw(AssertionError("write")))
+    writes = []   # forget_user swallows exceptions from a write, so a raising mock proves nothing: record the calls instead
+    monkeypatch.setattr(warm_memo, "_write_snapshot", lambda d: writes.append(d))
     assert warm_memo.forget_user("adult_a") == 0
+    assert writes == []
     assert not f.exists()
 
 
