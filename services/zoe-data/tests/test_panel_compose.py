@@ -30,6 +30,7 @@ import ipaddress
 import json
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -506,9 +507,8 @@ def test_the_old_brain_value_is_off(monkeypatch):
 _STEP_SENTENCES = ["Sure.", "First, crease the sheet in half.", "Then fold both corners to the middle.",
                    "Finally, tuck the tail under."]
 # What a streamed brain turn tells the panel on main, in order: captured 2026-11-28 by running this same wiring in a
-# `git archive` export of main 4523da0b7. The full event list (channel, event, payload with timestamps zeroed) was
-# compared byte for byte against this branch: flag off identical; flag on identical plus ONE trailing panel_card frame on
-# panel_<id>.
+# `git archive` export of main 4523da0b7. Flag off and flag on, every one of these frames is byte for byte main's; flag on
+# adds ONE later panel_card frame on panel_<id> (the only frame that carries the turn's key).
 _MAIN_FRAMES = ["voice:transcript", "voice:thinking", "voice:responding", "voice:responding", "voice:responding", "voice:responding",
                 "voice:responding", "ui_action", "voice:done"]
 
@@ -558,23 +558,39 @@ async def test_flag_off_sends_exactly_todays_frames(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_flag_on_adds_one_late_card_and_names_the_turn_on_answer_frames(monkeypatch):
+async def test_flag_on_sends_todays_frames_plus_one_late_card(monkeypatch):
+    """Flag on, every existing frame is byte for byte main's (channel, event, payload, serialised); the turn's key travels
+    ONLY on the one extra panel_card frame.
+
+    Negative control run: the earlier ``_send_responding`` that added ``turn`` to each answer frame -> red.
+    """
     monkeypatch.setenv(pc.ENV, "local")
     bc, sent, done = await _streamed_turn(monkeypatch)
     assert bc.names() == _MAIN_FRAMES, "the turn's own frames are untouched; the card is a separate, later frame"
-    # Byte for byte against main with ONE stated addition (docs/knowledge/panel-composed-cards.md section 4): each answer
-    # sentence's voice:responding names its turn, the same key the card carries, so the page can drop a late card from an
-    # older turn. The spoken filler (processing_ack) is not an answer sentence and is unchanged. Nothing is stripped.
-    (_panel, _event, _data), = sent.frames
-    key = _data["turn"]
-    expected = [(c, e, ({**p, "turn": key} if e == "voice:responding" and not p.get("processing_ack") else p))
-                for c, e, p in _MAIN_FULL_FRAMES]
-    assert bc.events == expected
+    assert [json.dumps(f, sort_keys=True) for f in bc.events] == [json.dumps(f, sort_keys=True) for f in _MAIN_FULL_FRAMES]
     assert done["reply"] == " ".join(_STEP_SENTENCES), "what is spoken does not change"
     (panel, event, data), = sent.frames
-    assert (panel, event, data["engine"]) == (PANEL, "panel_card", "local")
+    assert (panel, event, data["engine"]) == (PANEL, "panel_card", "local") and data["turn"]
     assert [c["component"] for c in data["tree"]["children"]] == ["Text", "Text", "Steps"]
     assert pc.STATS == {"sent": 1}
+
+
+def test_a_fresh_pin_alone_is_not_a_verified_viewer():
+    """The composed card's private-answer gate (``viewer_verified``): only a voice that passed the speaker gate this turn
+    AND is the turn's member. A fresh panel PIN session with an unidentified voice (verdict None or False) is not.
+
+    Negative control run: ``_compose_viewer_verified`` returning ``bool(scope_user)`` (the earlier wiring) -> the PIN rows
+    go red.
+    """
+    from routers import voice_tts
+
+    assert voice_tts._compose_viewer_verified(True, "demo-member-0001") is True
+    assert voice_tts._compose_viewer_verified(None, "demo-member-0001") is False, "PIN session, no voice verdict"
+    assert voice_tts._compose_viewer_verified(False, "demo-member-0001") is False, "PIN session, voice not matched"
+    assert voice_tts._compose_viewer_verified(True, None) is False
+    assert voice_tts._compose_viewer_verified(True, "guest") is False
+    src = Path(voice_tts.__file__).read_text(encoding="utf-8")
+    assert "viewer_verified=_compose_viewer_verified(_speaker_verified, _ident_for_scope)" in src
 
 
 # ── the decline root ─────────────────────────────────────────────────────────

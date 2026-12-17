@@ -285,6 +285,13 @@ def _real_user_or_none(value) -> Optional[str]:
     return cleaned
 
 
+def _compose_viewer_verified(speaker_verified: Optional[bool], scope_user) -> bool:
+    """For ``panel_compose``'s private-answer gate: a member whose VOICE passed the speaker gate this turn
+    (``_speaker_verdict`` is True) and who is the turn's scope member. A fresh panel PIN session alone does not
+    count: the voice at the panel may be someone else, so a private answer stays text."""
+    return speaker_verified is True and bool(_real_user_or_none(scope_user))
+
+
 def _get_or_create_voice_session(panel_id: str) -> str:
     """Return the existing session_id for this panel, or create a new one."""
     import uuid as _uuid
@@ -5990,8 +5997,6 @@ async def voice_command(
 
                 def _send_responding(payload: dict):
                     """voice:responding: awaited inline (default), or queued in order behind the previous send."""
-                    if _pc_on:   # names the turn the answer belongs to, so the page can drop a late card from an older one
-                        payload = {**payload, "turn": _turn_key}
                     if not _responding_nowait():
                         return _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload)
                     prev = _responding_tail[0]
@@ -6278,7 +6283,7 @@ async def voice_command(
                     _panel_compose.offer(
                         panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
                         routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
-                        viewer_verified=bool(_real_user_or_none(_ident_for_scope)),
+                        viewer_verified=_compose_viewer_verified(_speaker_verified, _ident_for_scope),
                         degraded=(final_reply == _FALLBACK_PHRASE),
                     )
                     try:

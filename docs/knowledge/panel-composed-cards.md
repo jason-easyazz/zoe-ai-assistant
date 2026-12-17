@@ -23,7 +23,9 @@ Decided in code (`panel_compose.decide`), never by a model:
    times, a choice ("or", "vs") answered with numbers, a list of three or more short items, two to four numbers with units.
 3. **Text last.** Chit-chat and prose (`plain`), a reply that is only a question (`clarifying`), a one-word transcript
    or the turn-failed phrase (`unclear`), and anything `restraint.classify` puts in a sensitive class while the turn has
-   no verified member (`private`; a lexicon that cannot be read counts as private). Every failure is text too.
+   no verified member (`private`; a lexicon that cannot be read counts as private). Verified means the VOICE passed the
+   speaker gate this turn (`voice_tts._compose_viewer_verified`); a fresh panel PIN session alone is not. Every failure
+   is text too.
 
 The card is drawn from the answer text that is already on the screen for that turn, so it shows nothing the text did not.
 
@@ -105,22 +107,20 @@ One new push frame, on the panel's own channel only (`voice_session.send_to_pane
 panel_card  {"panel_id": "...", "turn": "<turn key>", "engine": "local"|"model", "tree": {catalogue tree}}
 ```
 
-One existing frame gains one key, with the flag ON only: each answer sentence's `voice:responding` carries
-`"turn": "<turn key>"` (the same key as the card; the spoken filler `processing_ack` frame does not). Everything else in
-every existing frame is unchanged (`test_flag_on_adds_one_late_card_and_names_the_turn_on_answer_frames` compares the
-full frames byte for byte with that key included). It cannot live on `panel_card` alone: the page has to know which
-server turn the answer ON SCREEN belongs to, and only the answer frames carry that answer, so without it a delayed card
-from an older turn could land over a newer answer (`B2b` / `NC22` in `test_touch_composed_card.js`). With the flag off
-a streamed turn sends exactly what it sends on main (`test_flag_off_sends_exactly_todays_frames`). A card whose turn
-is no longer the panel's newest is dropped on the server, and again on the page.
+Every existing frame is unchanged, flag on or off: the turn's key travels only on `panel_card`
+(`test_flag_on_sends_todays_frames_plus_one_late_card` and `test_flag_off_sends_exactly_todays_frames` compare every
+frame byte for byte with main's). A card whose turn is no longer the panel's newest is dropped on the server, checked
+synchronously just before the send; a newer turn starts with `note_turn`, so its answer frames always follow any card
+that passed that check, and its transcript (which moves the page's turn counter on) can only come before a card the
+page then drops.
 
 ## 5. The page
 
 `js/touch-ui-executor.js` relays `panel_card` as `zoe:panel-card` only when the frame names this panel.
 `ZoeEstateVoice.card(d)` in `touch/home.html`:
 
-- draws only over the answer text of the SAME turn (`_ansTurn === _turnSeq`; a new transcript moves the turn on), and
-  only when the card's `turn` is the one the answer's `voice:responding` named (`_ansKey`);
+- draws only over the answer text of the SAME turn (`_ansTurn === _turnSeq`; a new transcript moves the turn on); it
+  needs no turn key on the answer frames (the server's order, section 4);
 - never calls `show()`: a panel on the night clock, the home screen or any other screen is left alone;
 - a card that arrives inside the 1.2 s the estate defers a chat answer waits for that answer, and dies with its turn;
 - an undrawable card leaves the text untouched and says nothing; the next answer removes the card.
