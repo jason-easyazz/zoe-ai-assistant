@@ -232,7 +232,7 @@ async def test_delete_user_clears_the_text_layer_and_fails_closed(shadow, monkey
     assert await svc.delete_user("jason", actor="admin") == 1
     assert "private words" not in shadow.read_text() and load(shadow)[0]["utt"] == "a" * 12
 
-    def boom():
+    def boom(*_a):
         raise OSError("disk")
     monkeypatch.setattr(ltl, "erase_all_text", boom)
     with pytest.raises(MemoryServiceError, match="local text-log erasure failed"):

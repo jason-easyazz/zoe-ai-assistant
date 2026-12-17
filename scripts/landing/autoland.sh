@@ -24,7 +24,21 @@ while [ "$(date +%s)" -lt "$STOP_AT" ]; do
     gh pr view "$pr" --json files --jq '.files[].path' > "$C/files-$pr.txt" 2>/dev/null || continue
     scope=$(cd "$LANDING_REPO" && python3 scripts/maintenance/voice_gate_check.py --scope-only --changed-files-from "$C/files-$pr.txt" 2>&1 | grep -o 'scope: [A-Z]*' | awk '{print $2}')
     if [ "$scope" = VOICE ]; then
-      grep -qE "^$pr " "$P/voice-pending.txt" 2>/dev/null || { echo "$pr $LANDING_WORKTREES/land-$pr $br pr$pr" >> "$P/voice-pending.txt"; log "#$pr voice-path -> queued for the voice loop"; }
+      # a PR the voice loop dropped on rc 6 (draft / open review threads) waits in voice-waiting.txt; the voice loop re-queues it
+      # once answered, so autoland must not put it straight back (that was the 2026-12-15 spin). Anything else: queued as on main.
+      # While a voice batch runs (the loop holds voice-batch.lock until every batch PR has its next place), that batch's PRs are left
+      # for the next autoland pass; any other voice PR is queued as on main (only a batch PR can be moved to waiting by this batch).
+      # The waiting check and the append hold voice-pending's lock, which the loop also takes to read+empty and to rewrite pending,
+      # so an append is never lost; lock not had in 10 s: left for the next pass.
+      # Order: voice-pending's lock FIRST. The loop writes queue-voice-batch.txt and empties pending under that same lock, so the
+      # batch file read here is never a stale one from before a build (if the build is waiting on this lock, an append here is
+      # simply read into that batch).
+      ( flock -w 10 9 || exit 0
+        # lock held AND the live marker: the batch file is the running batch (during a build it is the previous one - not used)
+        if ! flock -n 6 && [ -e "$P/queue-voice-batch.live" ]; then grep -qE "^$pr " "$P/queue-voice-batch.txt" 2>/dev/null && exit 0; fi
+        grep -qE "^$pr " "$P/voice-waiting.txt" 2>/dev/null && exit 0
+        grep -qE "^$pr " "$P/voice-pending.txt" 2>/dev/null || { echo "$pr $LANDING_WORKTREES/land-$pr $br pr$pr" >> "$P/voice-pending.txt"; log "#$pr voice-path -> queued for the voice loop"; }
+      ) 6>"$P/voice-batch.lock" 9>"$P/voice-pending.txt.lock"
       continue
     fi
     exec 9>"$C/docs-chain.lock"; flock 9
