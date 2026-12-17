@@ -3392,6 +3392,16 @@ class MemoryService:
             return None
         return row
 
+    async def get_owner_metadata(self, mem_id: str) -> Optional[dict]:
+        """ONE row's METADATA by id - never its document - for a caller that must check who owns a row before reading its words
+        (``provenance_answers._own_row``'s fallback when the member's scoped listing misses: a row filed under another spelling of
+        their key). None = no such row; a read failure RAISES (``MemoryServiceError``), never "no such row"."""
+        self._require(mem_id, "mem_id is required")
+        try:
+            return await self._run_sync(self._get_meta_sync, mem_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"get_owner_metadata failed: {type(exc).__name__}") from exc
+
     @_memory_door.reporting
     async def review(
         self,
@@ -5637,6 +5647,13 @@ class MemoryService:
                                       result.get("metadatas") or [])
             if isinstance(meta, dict) and meta.get("authority_class") in (_auth.OPERATOR, _auth.CURATED)
         ]
+
+    def _get_meta_sync(self, mem_id: str) -> Optional[dict]:
+        result = self._collection().get(ids=[mem_id], include=["metadatas"])
+        if not (result.get("ids") or []):
+            return None
+        metas = result.get("metadatas") or [None]
+        return dict(metas[0]) if isinstance(metas[0], dict) else {}
 
     def _get_sync(self, mem_id: str) -> Optional[MemoryRef]:
         col = self._collection()

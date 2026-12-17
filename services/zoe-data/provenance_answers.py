@@ -580,10 +580,10 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
     of rows - is scanned in a worker thread.
 
-    ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
-    the rule every other ownership check here uses. The listing is the store's own scope for the asker's key - the same one the
-    screen forget walks (``memory_space._retired_index``) and every member read uses - so a row is reachable here exactly when it
-    is reachable there."""
+    The listing matches the store's owner key EXACTLY, while :func:`_owns` ignores case and surrounding spaces. So when the
+    listing misses the id, ONE metadata-only read of that id (``get_owner_metadata``: never the document) is checked with
+    :func:`_owns`; only a row that is the asker's is then read in full (as main read it). A row that is not theirs, or no row, is
+    the same plain miss: which of the two is never said, and a foreign row's words are never fetched."""
     if not row_id or not user_id:
         return None
     lister = getattr(svc, "list_all_rows_strict", None)
@@ -596,7 +596,17 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
             return _pick_own_row(rows, row_id, user_id)
         return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
 
-    return await asyncio.wait_for(scan(), READ_BUDGET_S)
+    async def look() -> Optional[Any]:
+        found = await scan()
+        meta_of = getattr(svc, "get_owner_metadata", None)
+        if found is not None or meta_of is None:
+            return found
+        meta = await meta_of(row_id)                     # metadata only: whose row is it?
+        if meta is None or not _owns(meta, user_id):
+            return None                                  # someone else's, or none: one answer for both
+        ref = await svc.get(row_id, strict=True)         # the asker's own row under another spelling of their key
+        return ref if ref is not None and _owns(ref.metadata or {}, user_id) else None
+    return await asyncio.wait_for(look(), READ_BUDGET_S)
 
 
 def _pick_own_row(rows: list, row_id: str, user_id: str) -> Optional[Any]:

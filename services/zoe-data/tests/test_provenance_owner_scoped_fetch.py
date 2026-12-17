@@ -20,17 +20,44 @@ pytestmark = pytest.mark.ci_safe
 
 
 @pytest.fixture
-def loaded(svc):  # noqa: F811 - the imported fixture
-    """Every id the store's collection is asked to LOAD (``get(ids=...)``), in order."""
+def by_id(svc):  # noqa: F811 - the imported fixture
+    """Every by-id read at the store's collection boundary, as ``(id, include)``, in order. ``include`` None is Chroma's default
+    (documents AND metadatas)."""
     seen: list = []
     real_get = svc._col.get
 
-    def spy_get(*, ids=None, **kw):
-        if ids is not None:
-            seen.extend(ids)
-        return real_get(ids=ids, **kw)
+    def spy_get(*, ids=None, include=None, **kw):
+        for i in ids or ():
+            seen.append((i, tuple(include) if include is not None else None))
+        return real_get(ids=ids, include=include, **kw)
     svc._col.get = spy_get
     return seen
+
+
+class _WordsLoaded(list):
+    """The ids whose DOCUMENT (the row's words) was fetched: a view over :func:`by_id`."""
+
+    def __init__(self, reads):
+        super().__init__()
+        self._reads = reads
+
+    def _ids(self):
+        return [i for i, inc in self._reads if inc is None or "documents" in inc]
+
+    def __contains__(self, rid):
+        return rid in self._ids()
+
+    def __repr__(self):
+        return repr(self._reads)
+
+    def clear(self):
+        self._reads.clear()
+
+
+@pytest.fixture
+def loaded(by_id):
+    """Every id whose words the store's collection is asked to LOAD (``get(ids=..., include=[... "documents" ...])``)."""
+    return _WordsLoaded(by_id)
 
 
 def _other_row(svc, **kw):  # noqa: F811
@@ -102,10 +129,11 @@ def test_finish_superseded_never_loads_or_corrects_another_members_row(svc, load
 
 def test_forget_it_never_loads_another_members_row(svc, loaded):  # noqa: F811
     other = _other_row(svc)
+    before = dict(svc._col.rows[other.id][1])
     loaded.clear()
-    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY   # the plain miss's reply
     assert other.id not in loaded, loaded
-    assert svc._col.rows[other.id][1]["status"] == "approved"            # untouched
+    assert svc._col.rows[other.id][1] == before                          # untouched
 
 
 def test_the_own_row_scan_runs_off_the_event_loop():
@@ -164,7 +192,7 @@ def listings(svc):  # noqa: F811
 
 
 def test_a_missing_id_costs_exactly_one_listing(svc, listings, loaded):  # noqa: F811
-    """A miss is answered from the one listing: no further listings under other spellings of the asker's key, no id loaded."""
+    """A miss is answered from the one listing: no further listings under other spellings of the asker's key, no words loaded."""
     put(svc, ROW_SISTER, excerpt=SAY_SISTER)
     loaded.clear()
     ev = run(pa.evidence_for_row(UID, "demo-no-such-row", svc=svc))
@@ -232,3 +260,56 @@ def test_forget_finds_the_askers_row_filed_under_an_odd_case_key(svc):  # noqa: 
 def test_a_forget_that_finds_nothing_is_never_spoken_as_gone(svc):  # noqa: F811
     reply = run(pa.forget_it(UID, _explained("demo-no-such-row"), svc=svc))
     assert reply == pa.FORGET_NOT_FOUND_REPLY and "gone" not in reply
+
+
+# ── the asker's row filed under another spelling of their key in BOTH owner fields: the metadata-only fallback ───────────────
+
+def _padded_row(svc):  # noqa: F811
+    """The asker's row with ``user_id`` AND ``wing`` both padded and mixed-case: the exact-key listing never returns it."""
+    ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    meta = svc._col.rows[ref.id][1]
+    meta["user_id"] = meta["wing"] = "  " + UID[:1].upper() + UID[1:].lower() + " "
+    assert pa._owns(meta, UID) and meta["user_id"] != UID and meta["wing"] != UID
+    return ref
+
+
+def test_forget_it_reaches_the_askers_row_under_a_padded_mixed_case_owner_and_wing(svc, by_id):  # noqa: F811
+    """The forget FINDS the row (metadata-only ownership read first) and asks the store to reject THAT id - as main did after its
+    bare read. The store's own write wall then judges the reject: ``review``'s authority check compares the acting member with the
+    row's owner key exactly, so today it refuses this row (``None``) and the reply is the store-down one, never "not found" and
+    never "forgot" - main's outcome for the same row, unchanged here."""
+    ref = _padded_row(svc)
+    assert ref.id not in {r.id for r in run(svc.list_all_rows_strict(user_id=UID, include_expired=True))}   # the listing misses
+    by_id.clear()
+    asked = []
+    real_review = svc.review
+
+    async def review(rid, **kw):
+        asked.append((rid, kw.get("decision")))
+        return await real_review(rid, **kw)
+    svc.review = review
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert (ref.id, "reject") in asked, (asked, reply)
+    assert reply != pa.FORGET_NOT_FOUND_REPLY and "gone" not in reply, reply
+    assert by_id[0] == (ref.id, ("metadatas",)), by_id                    # ownership read first, metadata only
+
+
+def test_explain_reaches_the_askers_row_under_a_padded_mixed_case_owner_and_wing(svc):  # noqa: F811
+    ref = _padded_row(svc)
+    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
+    assert not ev.refusal and ev.wording == ROW_SISTER, ev
+
+
+def test_a_foreign_id_gets_the_plain_miss_and_only_its_metadata_is_read(svc, by_id):  # noqa: F811
+    """The fallback's ownership check reads ONE row's metadata, never its words; a foreign row is answered exactly as no row."""
+    other = _other_row(svc)
+    before = dict(svc._col.rows[other.id][1])
+    by_id.clear()
+    assert run(pa.evidence_for_row(UID, other.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
+    assert run(pa.evidence_for_row(UID, "demo-no-such-row", svc=svc)).refusal == pa.NOT_FOUND_REPLY
+    assert [r for r in by_id if r[0] == other.id] == [(other.id, ("metadatas",))], by_id
+    by_id.clear()
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert run(pa.forget_it(UID, _explained("demo-no-such-row"), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert all(inc == ("metadatas",) for _i, inc in by_id), by_id
+    assert svc._col.rows[other.id][1] == before
