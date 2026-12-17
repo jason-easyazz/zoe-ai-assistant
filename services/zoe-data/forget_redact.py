@@ -231,26 +231,27 @@ def clear_calendar_memo(user_id: str) -> int:
         return n
 
 
-def roster_state_present() -> bool:
-    """True when slot 0 may still hold a roster-warmed prompt although the flag is now off (the durable warmed-marker, one stat). Call it
-    OFF the event loop only; the flag-on case is the caller's own ``roster_on()`` read, so this is reached only with the flag off. Never raises."""
+def roster_marked() -> bool:
+    """In-process bool: the roster warmed slot 0 and nothing has erased it since (``brain_prefix_keeper._roster["marked"]``: set by a warm,
+    set once at start-up from the durable marker, cleared by the erase that empties the slot). ``sys.modules`` only, so a flag-off process
+    that never loaded the keeper imports nothing. No file, no thread. Never raises."""
     try:
-        import brain_prefix_keeper
-        return bool(brain_prefix_keeper.has_prefix_state())
+        m = sys.modules.get("brain_prefix_keeper")
+        return m is not None and bool(m.roster_marked())
     except Exception:  # noqa: BLE001
         return False
 
 
+def roster_forget_due() -> bool:
+    """Does a forget or member delete owe the brain prefix roster a purge? The flag is on (the one flag read), or the roster warmed slot 0
+    and the flag was turned off since (the bool above): a rolled-back flag must still erase. Neither = nothing more, as on main."""
+    return roster_on() or roster_marked()
+
+
 async def roster_forget(user_id: str) -> None:
-    """A forget's brain-prefix part, keyed on the warmed-marker's PRESENCE as well as the flag: a flag turned off after a roster warm
-    must still erase slot 0. Flag on: ``persist_roster_forget``. Flag off: ONE stat on a worker thread (never on the loop); no marker =
-    nothing more, as on main. Never raises."""
+    """A forget's brain-prefix part: ``persist_roster_forget`` when ``roster_forget_due()``. Never raises."""
     try:
-        if roster_on():
-            await persist_roster_forget(user_id)
-            return
-        import asyncio
-        if await asyncio.to_thread(roster_state_present):
+        if roster_forget_due():
             await persist_roster_forget(user_id)
     except Exception:  # noqa: BLE001
         pass

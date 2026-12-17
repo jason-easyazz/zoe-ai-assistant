@@ -1040,6 +1040,7 @@ def _rolled_back(env, monkeypatch, tmp_path):
     monkeypatch.delenv("ZOE_FORGET_REDACT", raising=False)
     k.reset()
     (tmp_path / "prefix-roster-warmed").touch()                # the roster warmed slot 0 before the rollback
+    k.load_tombs_if_state()                                    # start-up's ONE off-loop check: the in-process bool a forget reads
     return st
 
 
@@ -1075,12 +1076,13 @@ def _thread_spy(monkeypatch):
 
 
 def test_flag_off_after_a_roster_warm_a_forget_still_erases_slot_0(env, monkeypatch, tmp_path):
-    """Round 2 (review 566fac96): the flag was turned off AFTER the roster warmed slot 0. The warmed-marker is still there, so the forget
-    drops the member, tombstones them and erases the slot. The marker is stat'ed on a worker thread, never on the loop."""
+    """Round 3: the marker was found at start-up (a previous process warmed). The flag-off forget reads only the in-process bool:
+    no thread hop and no file call of its own; it then drops the member, tombstones them and erases slot 0, and the bool goes false."""
     import forget_redact
 
     st = _rolled_back(env, monkeypatch, tmp_path)
-    fs = _loop_fs_calls(monkeypatch, tmp_path)
+    assert k.roster_marked() and forget_redact.roster_marked()
+    seen = _record_fs(monkeypatch, fail=False)
 
     async def go():
         loop_thread = threading.get_ident()
@@ -1089,9 +1091,26 @@ def test_flag_off_after_a_roster_warm_a_forget_still_erases_slot_0(env, monkeypa
         return loop_thread
 
     loop_thread = asyncio.run(go())
+    marker_calls = [(n, t) for n, t, p in seen if p.endswith("prefix-roster-warmed")]   # before this test's own exists() below
     assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
-    assert not (tmp_path / "prefix-roster-warmed").exists()                  # erased: the marker is gone
-    assert all(t != loop_thread for n, t in fs() if n in ("exists", "stat")), fs()   # the marker check never ran on the loop
+    assert not (tmp_path / "prefix-roster-warmed").exists() and not k.roster_marked()   # erased: marker gone, bool false
+    assert all(t != loop_thread for _n, t in marker_calls), marker_calls                  # the marker is never checked on the loop
+
+
+def test_flag_off_the_bool_is_set_by_a_warm_in_this_process(env, monkeypatch, tmp_path):
+    """No start-up check involved: the flag-on roster warms slot 0 (sets the bool), the flag is turned off, the forget still erases."""
+    import forget_redact
+
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    k.reset()
+    _tick()
+    assert k.roster_marked()                                                  # the warm set the bool
+    st["calls"].clear()
+    monkeypatch.delenv(k.ROSTER_ENV)                                          # rolled back
+    asyncio.run(forget_redact.on_forget("adult_b", "x"))
+    asyncio.run(_drain())
+    assert ("erase",) in st["calls"] and "adult_b" in k._roster["tomb"] and not k.roster_marked()
 
 
 def test_control_the_old_flag_only_gate_skips_the_erase_with_a_marker_present(env, monkeypatch, tmp_path):
@@ -1109,13 +1128,25 @@ def test_control_the_old_flag_only_gate_skips_the_erase_with_a_marker_present(en
     assert ("erase",) not in st["calls"] and k._roster["tomb"] == {}
 
 
-def test_flag_off_with_no_marker_the_forget_path_costs_one_worker_thread_stat(env, monkeypatch, tmp_path):
-    """Flag off and the roster never warmed slot 0: one flag read and one marker stat on a worker thread; no warm-speaker / flue /
-    warm-memo import, no erase, no tombstone, nothing on the loop."""
+def test_control_without_the_startup_check_a_previous_process_marker_is_not_seen(env, monkeypatch, tmp_path):
+    """The bool is what makes the marker count: a marker on disk that start-up never adopted does not purge (and costs nothing)."""
+    import forget_redact
+
+    st = _rolled_back(env, monkeypatch, tmp_path)
+    k._roster["marked"] = False                                               # start-up's check had not run
+    asyncio.run(forget_redact.on_forget("adult_a", "x"))
+    asyncio.run(_drain())
+    assert ("erase",) not in st["calls"]
+
+
+def test_flag_off_with_no_marker_the_forget_path_does_no_extra_work(env, monkeypatch, tmp_path):
+    """Flag off, the roster never warmed: one flag read, one bool; no thread hop, no file call, no warm-speaker / flue / warm-memo
+    import, no erase, no tombstone."""
     import forget_redact
 
     st = _rolled_back(env, monkeypatch, tmp_path)
     (tmp_path / "prefix-roster-warmed").unlink()
+    k.reset()                                                                  # a fresh process: nothing adopted, bool false
     reads = []
     real_on = forget_redact.roster_on
     monkeypatch.setattr(forget_redact, "roster_on", lambda: reads.append(1) or real_on())
@@ -1128,9 +1159,8 @@ def test_flag_off_with_no_marker_the_forget_path_costs_one_worker_thread_stat(en
         await _drain()
 
     asyncio.run(go())
-    assert reads == [1] and threads == ["roster_state_present"]   # the stat is handed to to_thread (the spy runs it inline; the thread itself is pinned above)
-    assert len(fs()) == 2, fs()                                     # exists + its stat: the one marker check, nothing else
-    assert not {"warm_speaker", "zoe_flue_client", "warm_memo"} & set(imports), imports
+    assert reads == [1] and threads == [] and fs() == []
+    assert not {"brain_prefix_keeper", "warm_speaker", "zoe_flue_client", "warm_memo"} & set(imports), imports
     assert ("erase",) not in st["calls"] and k._roster["tomb"] == {} and k._roster["purge"] is False
 
 
@@ -1152,19 +1182,20 @@ def test_flag_off_after_a_roster_warm_a_member_delete_still_erases_slot_0(env, m
 def test_flag_off_with_no_marker_a_member_delete_leaves_the_roster_alone(env, monkeypatch, tmp_path):
     st = _rolled_back(env, monkeypatch, tmp_path)
     (tmp_path / "prefix-roster-warmed").unlink()
+    k.reset()                                                                  # a fresh process: nothing adopted, bool false
     threads = _thread_spy(monkeypatch)
     asyncio.run(_real_delete_user(tmp_path / "svc", monkeypatch))
     assert ("erase",) not in st["calls"] and k._roster["tomb"] == {} and k._roster["purge"] is False
-    assert threads.count("_wake_memos") == 1    # the marker stat rides the EXISTING warm-memo hop; no hop of its own
+    assert "_wake_memos" in threads and "roster_state_present" not in threads and "persist_tombs" not in threads
+    assert not [t for t in threads if "roster" in t or "tomb" in t], threads    # no hop of the roster's own
 
 
-def test_member_delete_reads_the_flag_once_and_checks_the_marker_inside_the_existing_hop():
+def test_member_delete_asks_forget_redact_once_and_adds_no_hop():
     import inspect
 
     src = inspect.getsource(memory_service.MemoryService.delete_user)
-    assert src.count("forget_redact.roster_on()") == 1
-    hop = src[src.index("def _wake_memos() -> bool:"):src.index("await forget_redact.persist_roster_forget(user_id)", src.index("def _wake_memos"))]
-    assert "forget_redact.roster_state_present()" in hop and "asyncio.to_thread(_wake_memos)" in hop
+    assert src.count("forget_redact.roster_forget_due()") == 1 and "roster_on()" not in src
+    assert "def _wake_memos() -> None:" in src and src.count("asyncio.to_thread(_wake_memos)") == 1   # the existing hop, unchanged
 
 
 def test_start_up_reads_the_flag_once_and_loads_tombstones_off_the_loop_only_when_on(env, monkeypatch, tmp_path):
@@ -1176,7 +1207,8 @@ def test_start_up_reads_the_flag_once_and_loads_tombstones_off_the_loop_only_whe
     src = inspect.getsource(main)
     block = src[src.index("_roster_on = brain_prefix_keeper.roster_enabled()"):src.index('name="brain_prefix_keeper")')]
     gated = block[block.index("if _roster_on:"):block.index("if brain_prefix_keeper.enabled() or _roster_on:")]
-    assert "asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state)" in gated   # flag off: no task, no marker stat at start-up
+    assert "asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state)" in gated   # flag on: loaded now; flag off: ONE marker check (else branch)
+    assert block.count("brain_prefix_keeper.load_tombs_if_state") == 2 and "prefix_marker_check" in block
     assert block.count("roster_enabled()") == 1 and "has_prefix_state" not in block
     st, _clk = env                                              # flag on (the fixture): the load runs on a worker thread
     monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
@@ -1268,7 +1300,8 @@ def test_with_the_flag_off_start_up_schedules_no_roster_work(monkeypatch):
     exec(compile(code, "main-lifespan-excerpt", "exec"), ns)
     imports = _import_spy(monkeypatch)
     asyncio.run(ns["_boot"]())
-    assert tasks == [] and "warm_memo" not in imports, (tasks, imports)
+    # flag off: no warm_memo import, no preload; exactly ONE off-loop marker check (the in-process bool a forget reads)
+    assert tasks == ["load_tombs_if_state", "prefix_marker_check"] and "warm_memo" not in imports, (tasks, imports)
 
 
 # -- Codex thread (roster backoff): a failed member warm or spill backs the roster off, not one 4.6k prefill per poll ----------------

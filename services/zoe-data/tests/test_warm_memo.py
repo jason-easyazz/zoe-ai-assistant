@@ -278,17 +278,17 @@ def test_a_delete_with_the_flag_off_removes_their_row_and_keeps_another_members(
 
 def test_member_delete_erases_the_warm_memo_on_its_existing_thread_hop_whatever_the_flag():
     """``MemoryService.delete_user``: the warm-memo row goes inside the SAME ``to_thread`` as the warm-speaker memo (no new hop, nothing
-    on the loop, no flag read); the roster purge stays behind ONE ``forget_redact.roster_on()`` read (flag off: the marker stat rides that hop)."""
+    on the loop, no flag read); the roster purge stays behind ONE ``forget_redact.roster_forget_due()`` (the flag read + an in-process bool)."""
     import inspect
 
     import memory_service
 
     src = inspect.getsource(memory_service.MemoryService.delete_user)
-    assert src.count("forget_redact.roster_on()") == 1
-    hop = src[src.index("def _wake_memos() -> bool:"):src.index("asyncio.to_thread(_wake_memos)")]
+    assert src.count("forget_redact.roster_forget_due()") == 1
+    hop = src[src.index("def _wake_memos() -> None:"):src.index("asyncio.to_thread(_wake_memos)")]
     assert "warm_memo.forget_user(user_id)" in hop and "warm_speaker.forget_user(user_id)" in hop
     assert "asyncio.to_thread(warm_speaker.forget_user" not in src         # the one hop carries both
-    gate = src.index("if _roster_flag:")
+    gate = src.index("if forget_redact.roster_forget_due():")
     gated = src[gate:src.index("except Exception:", gate)]
     assert "warm_memo" not in gated and "await forget_redact.persist_roster_forget(user_id)" in gated
 

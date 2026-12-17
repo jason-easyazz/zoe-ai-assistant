@@ -399,10 +399,23 @@ def has_prefix_state() -> bool:
         return False
 
 
+def roster_marked() -> bool:
+    """The in-process bool a forget reads with the flag off: the roster warmed slot 0 (this process, or a previous one: see
+    ``load_tombs_if_state``) and no erase has emptied it since."""
+    return bool(_roster["marked"])
+
+
 def load_tombs_if_state() -> None:
-    """Start-up (on a worker thread): load the forgotten-member tombstones when the roster flag is on or it warmed slot 0 before a rollback."""
+    """Start-up (on a worker thread, once, flag on OR off): when the roster flag is on or it warmed slot 0 before a rollback, load the
+    forgotten-member tombstones and, if the durable warmed-marker is there, set the in-process ``marked`` bool a flag-off forget reads."""
     if has_prefix_state():
         _ensure_tombs()
+        try:
+            p = _marker_path()
+            if p is not None and p.exists():
+                _roster["marked"] = True
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _mark_warmed() -> None:
