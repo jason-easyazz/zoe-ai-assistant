@@ -35,6 +35,10 @@ class ConversationContext:
     last_slots:  dict       = field(default_factory=dict)
     last_text:   str | None = None
     updated_at:  float      = field(default_factory=time.time)
+    #: the member whose reminder create this context last saw (``intent_router.detect_and_extract_intent``): a panel's context
+    #: is shared by everyone at it, so a bare "four" is a correction only from the member who set the reminder
+    #: (``reminder_correction.bind``). Read only with ZOE_REMINDER_CORRECTION on.
+    reminder_by: str | None = field(default=None, compare=False, repr=False)
     TTL: ClassVar[float]    = 120.0  # 2-minute window
 
     def is_fresh(self) -> bool:
@@ -110,6 +114,10 @@ class ConversationContext:
                 return "calendar_delete_event", {"title": event_id}
             if _SHOW_RE.search(t):
                 return "calendar_list_events", {}
+
+        # "cancel that" after a spoken correction ("No, four"; only ever with ZOE_REMINDER_CORRECTION on): the same reminder
+        if self.last_intent == "reminder_correct" and _CANCEL_THAT_RE.match(t):
+            return "reminder_cancel", {"title": "", "after": "reminder_create"}
 
         # ── Reminder follow-ups ────────────────────────────────────────────────
         # "actually remind me at 9am" / "cancel that reminder" after reminder_create
