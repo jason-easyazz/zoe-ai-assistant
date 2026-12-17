@@ -820,10 +820,16 @@ def test_disconnect_leaves_zero_rows_and_zero_offers(db):
 
 
 @needs_ics
-def test_disconnect_removes_only_the_members_own_rows_and_detaches_anothers(db):
+def test_disconnect_removes_only_the_members_own_rows_and_leaves_anothers_identical(db, monkeypatch):
     """Ben's event (and his own series: a parent and an override) sits in Ann's feed calendar. Ann's disconnect removes Ann's rows
-    and her calendar; Ben's rows are kept whole, only detached (``calendar_id`` cleared), their series link untouched. Control: the
-    pre-fix disconnect (every row in the calendar) deletes Ben's three rows, and this test fails on it."""
+    and her feed secret; Ben's rows stay identical, field for field (his calendar_id too). The calendar he still uses is therefore
+    NOT deleted: its feed connection is stripped (no account, no source ids, no fetch state, sync off, a plain name), so nothing
+    syncs into it again. Controls: the pre-fix disconnect deleted Ben's rows; the round-3 one cleared their calendar_id."""
+    removed = []
+
+    async def remove(aid):
+        removed.append(aid)
+    monkeypatch.setattr(account_secrets, "remove", remove)
     a = account()
     sync(a, Feed(ics(*THREE)))
     cal = db.one("SELECT id FROM calendars WHERE user_id = 'ann'")
@@ -833,11 +839,26 @@ def test_disconnect_removes_only_the_members_own_rows_and_detaches_anothers(db):
     db.conn.execute(ins, ("ben-override", "Ben's swim lesson (moved)", cal, "ben-parent"))
     db.conn.execute(ins, ("ben-elsewhere", "Ben's swim lesson (pool B)", None, "ben-parent"))
     db.conn.commit()
+    before = _ben_rows(db)
     assert run(feed.disconnect_feed(a)) > 0
     assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0
-    assert db.one("SELECT COUNT(*) FROM calendars") == 0
-    assert set(db.rows("SELECT id, calendar_id, series_id FROM events WHERE user_id = 'ben'")) == {
-        ("ben-parent", None, None), ("ben-override", None, "ben-parent"), ("ben-elsewhere", None, "ben-parent")}
+    assert _ben_rows(db) == before                                              # identical, calendar_id included
+    assert removed == [a]                                                       # the feed secret is gone
+    assert db.rows("SELECT id, name, source, source_account_id, source_calendar_id, sync_enabled, sync_cursor, last_synced_at, "
+                   "last_success_at FROM calendars") == [(cal, feed.STRIPPED_CALENDAR_NAME, "local", None, None, 0, None, None,
+                                                          None)]
+    f = Feed(ics(*THREE))
+    r = sync(a, f)                                                              # no further sync
+    assert r.outcome == "fenced"
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0 and _ben_rows(db) == before
+
+
+@needs_ics
+def test_a_disconnected_calendar_nobody_else_uses_is_deleted(db):
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    assert run(feed.disconnect_feed(a)) > 0
+    assert db.one("SELECT COUNT(*) FROM calendars") == 0 and db.one("SELECT COUNT(*) FROM events") == 0
 
 
 def _ben_rows(db):
@@ -862,31 +883,43 @@ def test_a_sync_never_changes_or_deletes_another_members_event_in_the_calendar(d
     assert _ben_rows(db) == before
 
 
-@needs_ics
-def test_another_members_child_of_a_gone_master_is_left_exactly_as_it_was(db):
-    """Ben's event names Ann's feed master as its series master. When the master leaves Ann's feed, Ben's row is not changed (no
-    series_id cleared) and not cascaded: Ann's master is kept while his event links to it. Control: the round-1 code clears his
-    series_id and deletes the master."""
-    a = account()
-    sync(a, Feed(ics(*THREE)))
-    master = eid(db, "Market day")
+def _unlinked_only(db, before) -> bool:
+    """Ben's rows now equal ``before`` with ``series_id`` cleared and nothing else changed."""
+    i = [r[1] for r in db.rows("PRAGMA table_info(events)")].index("series_id")
+    want = [tuple(None if k == i else v for k, v in enumerate(r)) for r in before]
+    return _ben_rows(db) == want and before[0][i] is not None
+
+
+def _ben_linked_to(db, master):
     db.conn.execute("INSERT INTO events (id, user_id, title, start_date, series_id, visibility) "
                     "VALUES ('ben-child', 'ben', 'Ben at the market', '2026-12-12', ?, 'family')", (master,))
     db.conn.commit()
-    before = _ben_rows(db)
-    assert sync(a, Feed(ics(*THREE[:2]))).outcome == "ok"
-    assert _ben_rows(db) == before
-    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 1
-    run(feed.disconnect_feed(a))                                 # the disconnect leaves him untouched too (the master is detached)
-    assert [r for r in _ben_rows(db)] == before
-    assert db.rows("SELECT calendar_id FROM events WHERE id = ?", (master,)) == [(None,)]
+    return _ben_rows(db)
+
+
+@needs_ics
+@pytest.mark.parametrize("path", ("gone_from_the_feed", "disconnect"))
+def test_another_members_event_linked_to_a_removed_feed_row_is_unlinked_and_the_row_goes(db, path):
+    """Ben's event names Ann's feed event as its series master. When Ann's row is removed (the event left her feed, or she
+    disconnects), the link on Ben's row is cut (``series_id`` only, nothing else of his row changes) and Ann's row is DELETED: her
+    content never stays behind because someone linked to it. Control: the round-2 code kept Ann's row and this test fails."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    master = eid(db, "Market day")
+    before = _ben_linked_to(db, master)
+    if path == "gone_from_the_feed":
+        assert sync(a, Feed(ics(*THREE[:2]))).outcome == "ok"
+    else:
+        run(feed.disconnect_feed(a))
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 0
+    assert _unlinked_only(db, before)
 
 
 @needs_ics
 def test_forgetting_an_event_another_members_event_links_to_severs_the_link_and_deletes_it(db):
     """Ann forgets her feed event that Ben's event names as its series master: as the member erase does, the link on Ben's row is
-    cut (series_id cleared, nothing else changed), Ann's row is deleted, and the call says True. Control: without ``sever`` the
-    row is kept and the call must say False (the next test pins that)."""
+    cut (series_id cleared, nothing else changed), Ann's row is deleted, and the call says True. Control: with the link cut
+    removed from ``_delete_rows`` this fails (a kept row must also say False: the next test pins that)."""
     a = account()
     sync(a, Feed(ics(*THREE)))
     master = eid(db, "Market day")

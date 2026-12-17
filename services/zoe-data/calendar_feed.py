@@ -457,34 +457,27 @@ def _shielded(user_id: str, wanted: frozenset, key: "tuple[str, str]") -> bool:
     return bool(key[1]) and memory_forgotten.feed_item_hash(user_id, key[0], None) in wanted   # the whole series was forgotten
 
 
-async def _delete_rows(db, user_id: str, ids: list, *, sever: bool = False) -> int:
-    """Hard-delete the member's OWN rows among ``ids`` with their alarms, attendees and offers. An id that is not the member's is
-    skipped. A row of the member's that another member's event names as its series master is KEPT (deleting it would cascade
-    onto, or need a change to, their row) - unless ``sever`` (the member's own forget, as the member erase does): that link is cut
-    on the other member's row (``series_id`` cleared, nothing else of it changed) and the member's row is deleted."""
+async def _delete_rows(db, user_id: str, ids: list) -> int:
+    """THE removal of the feed owner's rows (their forget, a sync where the event left the feed, a disconnect): the member's OWN
+    rows among ``ids`` go with their alarms, attendees and offers; an id that is not the member's is skipped. Another member's
+    event that names one of them as its series master has that link cut (``series_id`` cleared, nothing else of their row
+    changes), as the member erase does, so the owner's content never stays behind because someone linked to it."""
     n = 0
     for i in range(0, len(ids), BATCH):
         chunk = [str(x) for x in ids[i:i + BATCH]]
         ph = ", ".join("?" for _ in chunk)
         cur = await db.execute(f"SELECT id FROM events WHERE id IN ({ph}) AND user_id = ?", (*chunk, user_id))
         own = {str(r[0]) for r in await cur.fetchall()}
-        cur = await db.execute(f"SELECT DISTINCT series_id FROM events WHERE series_id IN ({ph}) AND user_id <> ?", (*chunk, user_id))
-        linked = {str(r[0]) for r in await cur.fetchall()}
-        if sever and linked & own:
-            cut = sorted(linked & own)
-            await db.execute(f"UPDATE events SET series_id = NULL WHERE series_id IN ({', '.join('?' for _ in cut)}) "
-                             "AND user_id <> ?", (*cut, user_id))
-            linked = set()
-        if linked & own:
-            logger.warning("CALENDAR_FEED kept rows=%d: another member's event is linked to them", len(linked & own))
-        chunk = [x for x in chunk if x in own and x not in linked]
+        chunk = [x for x in chunk if x in own]
         if not chunk:
             continue
         ph = ", ".join("?" for _ in chunk)
         await calendar_forget.withdraw_event_offers(db, user_id, chunk)
         await db.execute(f"DELETE FROM event_alarms WHERE event_id IN ({ph})", chunk)
         await db.execute(f"DELETE FROM event_attendees WHERE event_id IN ({ph})", chunk)
-        await db.execute(f"UPDATE events SET series_id = NULL WHERE series_id IN ({ph}) AND user_id = ?", (*chunk, user_id))
+        # every event linked to a row going now (the member's own overrides, another member's event) is cut loose first: only
+        # ``series_id`` changes, and the delete below can never cascade onto a kept row
+        await db.execute(f"UPDATE events SET series_id = NULL WHERE series_id IN ({ph})", chunk)
         cur = await db.execute(f"DELETE FROM events WHERE id IN ({ph}) AND user_id = ?", (*chunk, user_id))
         n += int(getattr(cur, "rowcount", 0) or 0)
     return n
@@ -889,7 +882,7 @@ async def forget_feed_event(user_id: str, event_id: str) -> bool:
                     ids = [str(r[0]) for r in await cur.fetchall()]
                 else:
                     ids = [event_id]
-                n = await _delete_rows(db, user_id, ids, sever=True)
+                n = await _delete_rows(db, user_id, ids)
                 ph = ", ".join("?" for _ in ids)
                 cur = await db.execute(f"SELECT COUNT(*) FROM events WHERE id IN ({ph}) AND user_id = ?", (*ids, user_id))
                 left = int((await cur.fetchone())[0] or 0)
@@ -897,17 +890,24 @@ async def forget_feed_event(user_id: str, event_id: str) -> bool:
     return left == 0          # True only when the member's row (and its series) is really gone
 
 
+#: the name a disconnected feed calendar keeps while another member's event still sits in it (the feed's own name is feed content)
+STRIPPED_CALENDAR_NAME = "Calendar"
+
+
 async def disconnect_feed(account_id: str) -> Optional[int]:
     """Disconnect a feed: the fence first (``connected_accounts.disconnect``: generation bumped, revoked, secrets removed), then the
-    account's calendars and the member's OWN rows in them. Another member's event in one of those calendars is kept and detached
-    (``calendar_id`` cleared, nothing else of it changed), as the member erase does. Rows removed, or None when there is no such
-    account."""
+    account's calendars and the member's OWN rows in them (``_delete_rows``: the one removal rule). Another member's event in one of
+    those calendars is never changed (only a ``series_id`` that pointed at a removed row is cleared). So a calendar that still holds
+    another member's event is NOT deleted out from under it: its feed connection is stripped instead (no account, no source ids, no
+    fetch state, sync off, a plain name), so nothing can sync into it again. A calendar nobody else uses is deleted. Rows removed,
+    or None when there is no such account."""
     acct = await _account(account_id)
     if acct is None:
         return None
     if await ca.disconnect(account_id) is None:
         return None
     uid = acct["user_id"]
+    stamp = _iso(datetime.now(timezone.utc))
     async with erase_gate.erasing(uid, bump=False):
         async with _db() as db:
             async with db.transaction():
@@ -917,9 +917,14 @@ async def disconnect_feed(account_id: str) -> Optional[int]:
                 for cid in cal_ids:
                     cur = await db.execute("SELECT id FROM events WHERE calendar_id = ? AND user_id = ?", (cid, uid))
                     n += await _delete_rows(db, uid, [str(r[0]) for r in await cur.fetchall()])
-                    # what is left in the calendar is detached, not deleted: another member's event, and a row of the member's
-                    # that another member's event names as its series master (``_delete_rows`` keeps it)
-                    await db.execute("UPDATE events SET calendar_id = NULL WHERE calendar_id = ?", (cid,))
+                    cur = await db.execute("SELECT COUNT(*) FROM events WHERE calendar_id = ?", (cid,))
+                    if int((await cur.fetchone())[0] or 0):
+                        await db.execute(
+                            "UPDATE calendars SET name = ?, description = NULL, source = 'local', source_account_id = NULL, "
+                            "source_calendar_id = NULL, sync_enabled = 0, sync_cursor = NULL, last_synced_at = NULL, "
+                            "last_sync_status = NULL, last_success_at = NULL, consecutive_failures = 0, updated_at = ? "
+                            "WHERE id = ? AND user_id = ?", (STRIPPED_CALENDAR_NAME, stamp, cid, uid))
+                        continue
                     cur = await db.execute("DELETE FROM calendars WHERE id = ? AND user_id = ?", (cid, uid))
                     n += int(getattr(cur, "rowcount", 0) or 0)
     logger.info("CALENDAR_FEED disconnect account=%s rows=%d", account_id, n)
