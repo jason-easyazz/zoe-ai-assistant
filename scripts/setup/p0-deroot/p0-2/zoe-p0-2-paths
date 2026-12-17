@@ -126,6 +126,10 @@ def verify_item(it, root, svc):
         kind_ok = stat.S_ISDIR(st.st_mode) if it["kind"] == "dir" else stat.S_ISREG(st.st_mode)
         if not kind_ok:
             problems.append(f"{new} is not a {'directory' if it['kind'] == 'dir' else 'regular file'}")
+        elif it["kind"] == "dir" and not os.path.lexists(os.path.join(new, STAMP)):
+            problems.append(f"{new} has no {STAMP} stamp: the migration did not complete (partial or never applied)")
+    if os.path.lexists(new + ".p0-2-partial"):
+        problems.append(f"{new}.p0-2-partial exists: an interrupted copy; re-run apply")
     return problems
 
 
@@ -265,31 +269,41 @@ def apply_item(it, root, state):
         raise RuntimeError(f"{old} resolves through a symlink ({os.path.realpath(old)}); refusing to copy")
     if not done:
         if it["kind"] == "dir":
-            if os.path.isdir(old):
-                src = open_nofollow(old, directory=True)  # pinned: a swap after the check above cannot redirect it
-                try:
+            # Built in a sibling and renamed into place only when complete (copied, hardened, stamped): a failed or
+            # interrupted copy leaves nothing at `new`, so a retry starts clean instead of hitting FileExistsError,
+            # and verify never sees a half tree.
+            partial = new + ".p0-2-partial"
+            if os.path.lexists(partial):
+                shutil.rmtree(partial)   # a leftover from an earlier crash: never "done", always rebuilt
+            try:
+                if os.path.isdir(old):
+                    src = open_nofollow(old, directory=True)  # pinned: a swap after the check above cannot redirect it
                     try:
-                        os.lstat(STAMP, dir_fd=src)
-                        raise RuntimeError(f"{old} already contains {STAMP}: refusing before copying (a planted "
-                                           f"stamp, or a source that was itself a moved tree); inspect it by hand")
-                    except FileNotFoundError:
-                        pass
-                    copy_tree_pinned(src, new)            # a planted symlink is copied as a link, never followed
-                finally:
-                    os.close(src)
-            elif os.path.lexists(old):
-                raise RuntimeError(f"{old} exists but is not a directory; refusing (fix the manifest or the path)")
-            else:
-                os.makedirs(new, exist_ok=True)       # an absent source is a first initialisation: an empty dir
-            stamp = os.path.join(new, STAMP)
-            if os.path.lexists(stamp):   # planted DURING the copy: remove the half-made tree so a retry starts clean
-                shutil.rmtree(new)       # never follows links (fd-based on Linux); this run created new
-                raise RuntimeError(f"{old} gained {STAMP} during the copy: refusing and removing the partial copy; "
-                                   f"inspect it by hand")
-            chown_tree(new, uid, gid)    # harden FIRST: the stamp means "done", so it is written only after this
-            # Created EXCLUSIVELY and never through a link.
-            os.close(os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
-            os.lchown(stamp, uid, gid)
+                        try:
+                            os.lstat(STAMP, dir_fd=src)
+                            raise RuntimeError(f"{old} already contains {STAMP}: refusing before copying (a planted "
+                                               f"stamp, or a source that was itself a moved tree); inspect it by hand")
+                        except FileNotFoundError:
+                            pass
+                        copy_tree_pinned(src, partial)        # a planted symlink is copied as a link, never followed
+                    finally:
+                        os.close(src)
+                elif os.path.lexists(old):
+                    raise RuntimeError(f"{old} exists but is not a directory; refusing (fix the manifest or the path)")
+                else:
+                    os.makedirs(partial)                      # an absent source is a first initialisation: an empty dir
+                stamp = os.path.join(partial, STAMP)
+                if os.path.lexists(stamp):   # planted DURING the copy: refuse; the partial is removed below
+                    raise RuntimeError(f"{old} gained {STAMP} during the copy: refusing and removing the partial copy; "
+                                       f"inspect it by hand")
+                chown_tree(partial, uid, gid)    # harden FIRST: the stamp means "done", so it is written only after this
+                # Created EXCLUSIVELY and never through a link.
+                os.close(os.open(stamp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+                os.lchown(stamp, uid, gid)
+                os.rename(partial, new)
+            finally:
+                if os.path.lexists(partial):
+                    shutil.rmtree(partial)
         else:
             if not os.path.isfile(old) or os.path.islink(old):
                 raise RuntimeError(f"{old} is not a regular file; nothing to copy")

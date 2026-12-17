@@ -441,3 +441,77 @@ def test_an_exec_item_cut_short_by_a_size_limit_is_never_published(tmp_path):
     assert cut.returncode != 0, cut.stdout
     assert f.read_text() == body and f.stat().st_mode & 0o777 == 0o775
     assert not any(p.name.startswith(".run.sh") for p in f.parent.iterdir())
+
+
+def test_a_directory_copy_that_fails_midway_leaves_nothing_and_the_retry_completes(box):
+    """A file-size limit cuts the directory copy partway. Nothing may remain at the destination (a half tree there
+    made the retry hit FileExistsError and verify still pass), and the retry copies the whole tree."""
+    import resource
+    import signal
+    root, man, common = box
+    big = "y" * 8192 + "\n"
+    (root / "home/zoe/app/sub/big").write_text(big)
+
+    def small_files():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
+
+    cut = subprocess.run([sys.executable, "-I", str(TOOL), "apply", str(man), *common, "--only", "app",
+                          "--container-stopped"], capture_output=True, text=True, preexec_fn=small_files)
+    # Unlike the file case, a short os.write on the stream is not necessarily an error: the copy may simply be
+    # short. Either way the destination must be absent or complete, and verify must agree.
+    dest = root / "srv/zoe/app"
+    if cut.returncode != 0:
+        assert not dest.exists(), "a half tree was published"
+        assert not (root / "srv/zoe/app.p0-2-partial").exists(), "the staging tree was left behind"
+    again = tool("apply", str(man), *common, "--only", "app", "--container-stopped")
+    assert again.returncode == 0, again.stderr
+    assert (dest / "sub/big").read_text() == big
+    assert tool("verify", str(man), *common, "--only", "app").returncode == 0
+
+
+def test_a_failed_directory_copy_is_cleaned_up_and_never_published(box, monkeypatch):
+    """Deterministic version: fail in the middle of the tree copy in-process."""
+    import importlib.machinery
+    import importlib.util
+    root, man, common = box
+    loader = importlib.machinery.SourceFileLoader("p02paths", str(TOOL))
+    spec = importlib.util.spec_from_loader("p02paths", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    real = mod._copy_fd
+    calls = {"n": 0}
+
+    def flaky(src_fd, dst, mode):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(28, "No space left on device")
+        return real(src_fd, dst, mode)
+
+    monkeypatch.setattr(mod, "_copy_fd", flaky)
+    argv = ["apply", str(man), *common, "--only", "app", "--container-stopped"]
+    assert mod.main(argv) == 1
+    assert not (root / "srv/zoe/app").exists(), "a partial tree was published at the destination"
+    assert not (root / "srv/zoe/app.p0-2-partial").exists()
+    monkeypatch.setattr(mod, "_copy_fd", real)
+    assert mod.main(argv) == 0, "the retry must work after a failed copy"
+    assert (root / "srv/zoe/app/sub/x").read_text() == "x\n"
+    assert (root / "srv/zoe/app/.p0-2-moved").exists()
+
+
+def test_verify_fails_on_an_unstamped_or_partial_directory_destination(box):
+    root, man, common = box
+    dest = root / "srv/zoe/app"
+    dest.mkdir(parents=True)
+    os.chmod(dest, 0o700)
+    (dest / "conf.yaml").write_text("half")
+    v = tool("verify", str(man), *common, "--only", "app")
+    assert v.returncode == 1 and "FAIL" in v.stdout and "stamp" in v.stdout, v.stdout
+    # a completed apply passes; a leftover staging sibling then fails it again
+    import shutil
+    shutil.rmtree(dest)
+    assert tool("apply", str(man), *common, "--only", "app", "--container-stopped").returncode == 0
+    assert tool("verify", str(man), *common, "--only", "app").returncode == 0
+    (root / "srv/zoe/app.p0-2-partial").mkdir()
+    v = tool("verify", str(man), *common, "--only", "app")
+    assert v.returncode == 1 and "p0-2-partial" in v.stdout, v.stdout
