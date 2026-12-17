@@ -59,9 +59,9 @@ UPWARD_IMPORTS = {
     'mcp_server.py': ('routers.journal', 'routers.notes', 'routers.panel_auth', 'routers.people'),
     'memory_digest.py': ('routers.journal',),
     'omi_recordings.py': ('routers.voice_tts',),
-    'omi_voices.py': ('routers',),
+    'omi_voices.py': ('routers.voice_tts',),
     'panel_kiosk_credential.py': ('routers.panel_auth',),
-    'panel_review_cards.py': ('routers', 'routers'),
+    'panel_review_cards.py': ('routers.omi_day_review', 'routers.omi_voices'),
     'person_extractor.py': ('routers.people', 'routers.people'),
     'proactive/engine.py': ('routers.push',),
     'relay_ingress.py': ('routers.panel_auth', 'routers.panel_auth', 'routers.voice_tts'),
@@ -261,18 +261,42 @@ def _parse(p: Path) -> ast.AST:
     return ast.parse(p.read_text(encoding="utf-8"))
 
 
-def _import_sites(root: Path, matcher):
+def _absolute_module(rel: str, level: int, module: str | None) -> str:
+    """The dotted module a ``from <dots><module> import`` names, resolved against the importing file's own package.
+
+    ``rel`` is the importer's path under services/zoe-data: ``proactive/engine.py`` lives in package ``proactive``, so
+    ``from ..routers import x`` is ``routers`` and ``from . import y`` is ``proactive``; one level up from a top-level
+    module (or past the root) is the root itself, which is spelled ``''``.
+    """
+    if level == 0:
+        return module or ""
+    package = rel.split("/")[:-1]
+    base = package[: max(len(package) - (level - 1), 0)]
+    return ".".join([*base, *([module] if module else [])])
+
+
+def _import_sites(root: Path, matcher, *, per_name: bool = False):
     """-> list of (module, lineno, dotted-name): one entry per imported MODULE that matches, not per statement.
 
     ``import requests, httpx`` is two modules (two sites). ``from m import x, y`` is one module ``m`` (one site if ``m``
     matches); only when ``m`` itself does not match are the submodule names ``m.x`` / ``m.y`` tried, one site each
     (``from urllib import request`` -> urllib.request; ``from routers import x`` -> routers.x).
+
+    ``per_name=True`` (the upward-import rule) pins what is imported when the source is a bare package: ``from routers
+    import x, y`` is the two sites ``routers.x`` and ``routers.y`` (so adding ``y`` to a pinned ``from routers import x``
+    is a NEW site, and so is ``from . import main`` / ``from .. import main``). Every import there is first resolved
+    against the importing file's own package, so a relative import (``from ..routers import x``) is judged like the
+    absolute one; ``from routers.people import a, b`` stays one site, ``routers.people``.
     """
     out = []
     for rel, p in _py_files(root):
         for n in ast.walk(_parse(p)):
             if isinstance(n, ast.Import):
                 names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and per_name:
+                mod = _absolute_module(rel, n.level, n.module)
+                # a bare package (``routers``, or the root): the imported names ARE modules, so each is its own site
+                names = [f"{mod}.{a.name}" if mod else a.name for a in n.names] if mod in ("", "routers") else [mod]
             elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
                 names = [n.module] if matcher(rel, n.module) else [f"{n.module}.{a.name}" for a in n.names]
             else:
@@ -289,7 +313,7 @@ def find_upward_imports(root: Path):
         if top == "routers":
             return not rel.startswith("routers/") and rel != "main.py"  # main.py mounts the routers
         return top == "main" and rel != "main.py"
-    return _import_sites(root, m)
+    return _import_sites(root, m, per_name=True)
 
 
 def find_framework_imports(root: Path):
@@ -451,11 +475,46 @@ def test_control_upward_import_is_detected(tmp_path):
         "svc.py": "from routers.people import x\n",
         "svc2.py": "from routers import people\n",
         "svc3.py": "import main\n",
+        "svc4.py": "from routers import people, weather\n",
     })
     sites = find_upward_imports(root)
-    assert {s[0] for s in sites} == {"svc.py", "svc2.py", "svc3.py"}
+    assert {s[0] for s in sites} == {"svc.py", "svc2.py", "svc3.py", "svc4.py"}
     problems = judge(sites, {}, "upward import", _FIX_UP)
-    assert len(problems) == 3 and "svc.py:1" in problems[0] and "move the shared helper" in problems[0]
+    assert len(problems) == 5 and "svc.py:1" in problems[0] and "move the shared helper" in problems[0]
+
+
+def test_control_upward_import_pins_the_names_not_just_the_statement(tmp_path):
+    """Negative control (ran for real: with the single-symbol ``routers`` site, ``from routers import people, weather``
+    matched a pin made for ``from routers import people`` and passed).
+
+    The statement that grows by one router is a NEW site, naming the router that was added; the pinned one is unchanged."""
+    root = _tree(tmp_path, {"svc.py": "from routers import people, weather\n"})
+    sites = find_upward_imports(root)
+    assert [s[2] for s in sites] == ["routers.people", "routers.weather"]
+    problems = judge(sites, {"svc.py": ("routers.people",)}, "upward import", _FIX_UP)
+    assert len(problems) == 1 and "NEW exception 'routers.weather' in svc.py" in problems[0]
+    assert judge(sites, {"svc.py": ("routers.people", "routers.weather")}, "upward import", _FIX_UP) == []
+
+
+def test_control_relative_upward_imports_are_detected(tmp_path):
+    """Negative control (ran for real: with ``level != 0`` imports skipped, none of these was found).
+
+    Resolved against the importing file's own package: ``..routers`` from a sub-package, ``.routers`` and ``. import main``
+    from a top-level module, ``..`` + ``main`` from a sub-package. Relative imports that stay inside the services
+    (``from . import helper``, ``from .sibling import x``) are not upward, and a router importing a sibling router is fine."""
+    root = _tree(tmp_path, {
+        "pkg/__init__.py": "",
+        "pkg/a.py": "from ..routers import people\nfrom ..routers.weather import w\nfrom .. import main\nfrom . import helper\n"
+                    "from .sibling import x\n",
+        "svc.py": "from .routers import notes\nfrom . import main\nfrom .other import y\n",
+        "routers/__init__.py": "",
+        "routers/r.py": "from . import s\nfrom .s import t\nfrom .. import main\n",
+    })
+    got = sorted((s[0], s[1], s[2]) for s in find_upward_imports(root))
+    assert got == [("pkg/a.py", 1, "routers.people"), ("pkg/a.py", 2, "routers.weather"), ("pkg/a.py", 3, "main"),
+                   ("routers/r.py", 3, "main"), ("svc.py", 1, "routers.notes"), ("svc.py", 2, "main")]
+    problems = judge(find_upward_imports(root), {}, "upward import", _FIX_UP)
+    assert len(problems) == 6 and any("pkg/a.py:1" in p for p in problems)
 
 
 def test_control_framework_import_is_detected(tmp_path):
