@@ -50,6 +50,7 @@ NOT_A_PERSON_WRITERS = {
     ("calendar_forget.py", "forget_user"): 7, ("calendar_forget.py", "<module>"): 3,       # the module docstring names two; _UNSERIES (cut a kept occurrence loose)
     # the entity forget's calendar_events step: ONE in-place redaction of the words of the member's own event (nobody is acting)
     ("calendar_forget.py", "redact_entity"): 4,   # the read, the compare-and-swap write, the re-read of a row that changed (and its docstring)
+    ("calendar_forget.py", "erase_event"): 3,      # one event the panel card wrote while a forget landed (panel_event_card)
     ("memory_forget_cascade.py", "_run"): 2,
 }
 
