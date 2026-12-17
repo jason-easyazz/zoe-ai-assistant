@@ -7,6 +7,7 @@ Each site also has its own-row control (the member's own row is still read and u
 """
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -19,18 +20,11 @@ from test_provenance_answers import NOW, OTHER, ROW_SISTER, SAY_SISTER, UID, _cl
 pytestmark = pytest.mark.ci_safe
 
 
-@pytest.fixture(autouse=True)
-def _wide_phase(monkeypatch):
-    """Every test starts in the phase BEFORE the owner backfill's marker (the in-process state is restored afterwards)."""
-    import memory_service
-    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
-
-
 @pytest.fixture
-def strict(monkeypatch):
-    """The phase AFTER the owner backfill's marker: the lookup lists by ``user_id`` alone."""
+def strict():
+    """The steady state (conftest): the one-time owner backfill is done, so the lookup goes straight to the strict listing."""
     import memory_service
-    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+    assert memory_service.owner_backfill_done() is True
 
 
 @pytest.fixture
@@ -321,7 +315,7 @@ def test_a_foreign_id_never_reaches_the_stores_get_at_all(svc, by_id):  # noqa: 
     assert svc._col.rows[other.id][1] == before
 
 
-# ── the phase BEFORE the owner backfill's marker: the wide owner listing ──────────────────────────────────────────────────────
+# ── before the one-time owner backfill is done: the lookup WAITS for it (strict listing always) ─────────────────────────────
 
 def _wing_only_row(svc):  # noqa: F811
     ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
@@ -329,26 +323,120 @@ def _wing_only_row(svc):  # noqa: F811
     return ref
 
 
-def test_before_the_marker_a_wing_only_row_is_found_and_forgettable(svc, listed, by_id):  # noqa: F811
+@pytest.fixture
+def pending(monkeypatch):
+    """The window before the backfill is done, with a chain registered: ``runs`` counts chain runs, ``plan`` decides each run."""
+    import memory_service
+
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+    state = {"runs": 0, "plan": []}
+
+    async def chain():
+        state["runs"] += 1
+        step = state["plan"].pop(0) if state["plan"] else (lambda: True)
+        out = step()
+        return (await out) if asyncio.iscoroutine(out) else out
+    memory_service.set_owner_backfill_runner(chain)
+    return state
+
+
+def _owner_listings(listed):
+    """The own-row lookup's listings among every by-``where`` read (others - e.g. the twin scan's status listing - are not it)."""
+    return [(w, ids) for w, ids in listed if "$and" not in w and "status" not in w]
+
+
+def _backfill_rows(svc):  # noqa: F811
+    """The v2 step on the fake store: a wing-only row gets user_id = its wing."""
+    def step():
+        for _doc, meta in svc._col.rows.values():
+            if "user_id" not in meta and meta.get("wing"):
+                meta["user_id"] = meta["wing"]
+        return True
+    return step
+
+
+def test_before_the_backfill_a_request_waits_for_it_then_finds_the_wing_only_row(svc, pending, listed):  # noqa: F811
     ref = _wing_only_row(svc)
-    other = _other_row(svc)
-    listed.clear()
-    by_id.clear()
-    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
-    assert not ev.refusal and ev.wording == ROW_SISTER, ev
-    assert listed and listed[0][0] == {"$or": [{"user_id": UID}, {"wing": UID}]}, listed
-    # a foreign id is still never read by id (the wide listing's metadata filter drops it before any document is read)
-    by_id.clear()
-    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
-    assert all(i != other.id for i, _inc in by_id), by_id
+    pending["plan"] = [_backfill_rows(svc)]
     reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
     assert reply.startswith("Done - I forgot"), reply
-    assert svc._col.rows[ref.id][1]["status"] == "rejected"
+    assert pending["runs"] == 1 and svc._col.rows[ref.id][1]["status"] == "rejected"
+    own = _owner_listings(listed)
+    assert own and all(w == {"user_id": UID} for w, _ids in own), listed       # strict, even in the window
 
 
-def test_after_the_marker_the_same_wing_only_row_is_not_listed(svc, listed, strict):  # noqa: F811
-    """Control for the phase switch: with the marker the strict listing is used (the backfill has given such rows a user_id)."""
+def test_a_failed_backfill_is_store_down_with_a_back_off_then_a_retry(svc, pending, monkeypatch):  # noqa: F811
+    import memory_service
+
     ref = _wing_only_row(svc)
+    before = dict(svc._col.rows[ref.id][1])
+    pending["plan"] = [lambda: False]
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.STORE_DOWN_REPLY
+    with pytest.raises(Exception):
+        run(pa.evidence_for_row(UID, ref.id, svc=svc))                # explain's caller maps a raise to STORE_DOWN_REPLY
+    assert pending["runs"] == 1                                          # inside the back-off: no new run per request
+    assert svc._col.rows[ref.id][1] == before
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_FAILED_AT", memory_service._OWNER_BACKFILL_FAILED_AT - 3600)
+    pending["plan"] = [_backfill_rows(svc)]
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")
+    assert pending["runs"] == 2 and memory_service.owner_backfill_done() is True
+
+
+def test_concurrent_requests_share_one_backfill(svc, pending, listed):  # noqa: F811
+    ref = _wing_only_row(svc)
+    gate = {}
+
+    async def slow():
+        gate["ev"] = gate.get("ev") or asyncio.Event()
+        await asyncio.sleep(0.05)
+        return _backfill_rows(svc)()
+    pending["plan"] = [slow]
+
+    async def many():
+        return await asyncio.gather(*(pa.evidence_for_row(UID, ref.id, svc=svc) for _ in range(5)))
+    evs = run(many())
+    assert pending["runs"] == 1, pending
+    assert all(not ev.refusal and ev.wording == ROW_SISTER for ev in evs), evs
+    own = _owner_listings(listed)
+    assert len(own) == 5 and all(w == {"user_id": UID} for w, _ids in own), listed
+
+
+def test_a_backfill_that_outlasts_the_budget_is_store_down_and_is_not_cancelled(svc, pending, monkeypatch):  # noqa: F811
+    import memory_service
+
+    monkeypatch.setattr(pa, "READ_BUDGET_S", 0.1)
+    ref = _wing_only_row(svc)
+    finished = []
+
+    async def slow():
+        await asyncio.sleep(0.3)
+        finished.append(1)
+        return True
+    pending["plan"] = [slow]
+
+    async def go():
+        reply = await pa.forget_it(UID, _explained(ref.id), svc=svc)
+        await asyncio.sleep(0.4)                                          # the shared task keeps running past the caller's budget
+        return reply
+    assert run(go()) == pa.STORE_DOWN_REPLY
+    assert finished == [1] and memory_service.owner_backfill_done() is True
+    assert svc._col.rows[ref.id][1]["status"] == "approved"
+
+
+def test_with_no_chain_registered_the_window_is_store_down(svc, monkeypatch):  # noqa: F811
+    import memory_service
+
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+    ref = _wing_only_row(svc)
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.STORE_DOWN_REPLY
+
+
+def test_a_foreign_row_with_the_askers_wing_is_never_listed_in_the_window(svc, pending, listed, loaded):  # noqa: F811
+    other = _other_row(svc)
+    svc._col.rows[other.id][1]["wing"] = UID
+    pending["plan"] = [_backfill_rows(svc)]
     listed.clear()
-    assert run(pa.evidence_for_row(UID, ref.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
-    assert listed and all(w == {"user_id": UID} for w, _ids in listed), listed
+    loaded.clear()
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert listed and all(w == {"user_id": UID} and other.id not in ids for w, ids in listed), listed
+    assert other.id not in loaded

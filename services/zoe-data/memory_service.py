@@ -60,7 +60,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 import memory_authority as _auth
 import memory_forgotten as _forgotten
@@ -414,6 +414,61 @@ def owner_backfill_done() -> bool:
 def mark_owner_backfill_done(done: bool = True) -> None:
     global _OWNER_BACKFILL_DONE
     _OWNER_BACKFILL_DONE = bool(done)
+
+
+#: the single-flight owner-backfill chain (``main._owner_backfill_chain``: v1's gate, then a v2 pass), registered at start-up
+_OWNER_BACKFILL_RUNNER: Optional[Callable[[], Awaitable[bool]]] = None
+_OWNER_BACKFILL_TASK: Optional["asyncio.Task"] = None
+_OWNER_BACKFILL_FAILED_AT: Optional[float] = None
+#: after a failed chain, lookups get the store-down reply for this long before one of them may start a retry (no scan per request)
+OWNER_BACKFILL_RETRY_S = 30.0
+
+
+def set_owner_backfill_runner(runner: Optional[Callable[[], Awaitable[bool]]]) -> None:
+    global _OWNER_BACKFILL_RUNNER, _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT
+    _OWNER_BACKFILL_RUNNER, _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT = runner, None, None
+
+
+def start_owner_backfill() -> Optional["asyncio.Task"]:
+    """The ONE in-flight chain task (started here if none is running and no back-off applies), or None: already done, no runner
+    registered (not the service process), or inside the back-off after a failure. Must be called on the event loop."""
+    global _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT
+    if _OWNER_BACKFILL_DONE or _OWNER_BACKFILL_RUNNER is None:
+        return None
+    task = _OWNER_BACKFILL_TASK
+    if task is not None and not task.done():
+        return task
+    if _OWNER_BACKFILL_FAILED_AT is not None and time.monotonic() - _OWNER_BACKFILL_FAILED_AT < OWNER_BACKFILL_RETRY_S:
+        return None
+    runner = _OWNER_BACKFILL_RUNNER
+
+    async def run() -> bool:
+        global _OWNER_BACKFILL_FAILED_AT
+        try:
+            ok = bool(await runner())
+        except Exception as exc:  # noqa: BLE001 - a failed chain is "not done", never an error into a turn
+            logger.warning("owner backfill chain failed (%s); lookups answer store-down until it succeeds", type(exc).__name__)
+            ok = False
+        if ok:
+            mark_owner_backfill_done()
+            _OWNER_BACKFILL_FAILED_AT = None
+        else:
+            mark_owner_backfill_done(False)
+            _OWNER_BACKFILL_FAILED_AT = time.monotonic()
+        return ok
+    _OWNER_BACKFILL_TASK = asyncio.ensure_future(run())
+    return _OWNER_BACKFILL_TASK
+
+
+async def await_owner_backfill() -> bool:
+    """True once the owner backfill is done (a turn then pays one bool read). Otherwise waits on the SHARED chain task (shielded:
+    a caller's timeout never cancels it); False when it failed, is backing off, or no chain is registered."""
+    if _OWNER_BACKFILL_DONE:
+        return True
+    task = start_owner_backfill()
+    if task is None:
+        return _OWNER_BACKFILL_DONE
+    return bool(await asyncio.shield(task))
 
 
 @contextlib.contextmanager

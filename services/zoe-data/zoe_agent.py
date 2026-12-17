@@ -4431,7 +4431,7 @@ def owner_backfill_targets(metas_by_id: list) -> list:
     return out
 
 
-def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None) -> Optional[int]:
+def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
     """One-time, idempotent: every row with no ``user_id`` key whose ``wing`` names a member gets ``user_id`` = that wing, so the
     member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
 
@@ -4440,15 +4440,12 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None) -> O
     rows are found by a metadata-only paged scan (Chroma's filter cannot test a key's absence). The touched ids (ids only) are
     written to a 0600 file beside the done-marker BEFORE the update, so the step can be undone. Logs a COUNT only. The done-marker
     is written only after every update succeeded: a failure part-way leaves no marker and the next start retries (rows already
-    given a ``user_id`` are then no longer targets). Never raises; returns the count, or None when it did not finish."""
+    given a ``user_id`` are then no longer targets). ``force``: run a pass even though the marker exists (v1 has just re-tagged rows
+    this process, which may have made new wing-only rows). Never raises; returns the count, or None when it did not finish. Whether
+    lookups may rely on it is the start-up chain's call (``main._owner_backfill_chain`` -> ``memory_service`` done-bool)."""
     base = data_dir or _MEMPALACE_DATA
     done = os.path.join(base, _OWNER_BACKFILL_DONE)
-    try:
-        import memory_service as _ms
-    except ImportError:
-        return None
-    if os.path.exists(done):           # the start-up check (this runs in a thread): turns then read only the in-process bool
-        _ms.mark_owner_backfill_done()
+    if not force and os.path.exists(done):     # the start-up check (in a thread): already complete
         return 0
     try:
         from memory_service import collection_op, get_drawers_collection
@@ -4484,7 +4481,6 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None) -> O
         os.makedirs(base, exist_ok=True)
         with open(done, "w") as fh:
             fh.write(f"backfilled {len(targets)} rows\n")
-        _ms.mark_owner_backfill_done()
         logger.info("mempalace: owner backfill set user_id on %d wing-only rows", len(targets))
         return len(targets)
     except ImportError:

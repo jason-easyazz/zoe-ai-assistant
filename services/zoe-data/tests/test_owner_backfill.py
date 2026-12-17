@@ -23,13 +23,6 @@ from test_provenance_answers import NOW, OTHER, ROW_SISTER, SAY_SISTER, UID, _cl
 pytestmark = pytest.mark.ci_safe
 
 
-@pytest.fixture(autouse=True)
-def _phase(monkeypatch):
-    """The in-process "backfill finished" state starts unknown (False) and is restored after each test."""
-    import memory_service
-    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
-
-
 @pytest.fixture
 def store(svc, tmp_path):  # noqa: F811 - the imported fixture
     """The svc's collection with Chroma's update-merge rule and paging, plus a temp data directory."""
@@ -68,18 +61,13 @@ def _explained(row_id):
     return mp.Explained(seq=1, row_id=row_id, ts=NOW, text=ROW_SISTER, quote="", turn_id="")
 
 
-def test_the_strict_phase_needs_the_backfill_and_the_backfill_switches_to_it(svc, store, monkeypatch):  # noqa: F811
-    import memory_service
-
+def test_a_wing_only_row_is_missed_by_the_strict_lookup_until_the_backfill_and_forgettable_after(svc, store):  # noqa: F811
     col, data = store
     ref = _wing_only(svc)
-    # control: in the strict phase WITHOUT the backfill the user_id-only listing misses the row
-    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+    # control: the strict user_id-only lookup (steady state) does not reach a row the backfill has not given a user_id
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
     assert col.rows[ref.id][1]["status"] == "approved"
-    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
     assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1
-    assert memory_service.owner_backfill_done() is True                 # finished in this process: the strict phase
     assert col.rows[ref.id][1]["user_id"] == UID and col.rows[ref.id][1]["wing"] == UID
     reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
     assert reply.startswith("Done - I forgot"), reply
@@ -189,30 +177,6 @@ def test_the_backfill_on_a_real_chroma_store_adds_only_user_id(tmp_path):
     assert snapshot() == after
 
 
-def test_the_marker_seen_at_start_up_switches_the_phase_and_unknown_is_wide(svc, store):  # noqa: F811
-    import memory_service
-
-    col, data = store
-    assert memory_service.owner_backfill_done() is False                 # unknown = the wide phase
-    os.makedirs(data, exist_ok=True)
-    open(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE), "w").close()
-    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0
-    assert memory_service.owner_backfill_done() is True
-
-
-def test_a_failed_backfill_leaves_the_wide_phase(svc, store):  # noqa: F811
-    import memory_service
-
-    col, data = store
-    _wing_only(svc)
-
-    def broken(**_kw):
-        raise RuntimeError("store hiccup")
-    col.update = broken
-    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) is None
-    assert memory_service.owner_backfill_done() is False
-
-
 def test_a_row_still_unmigrated_after_the_pass_writes_no_marker(svc, store):  # noqa: F811
     """Offset paging is not a snapshot: when the confirming scan still finds a target, no marker (the next start runs again)."""
     col, data = store
@@ -222,9 +186,71 @@ def test_a_row_still_unmigrated_after_the_pass_writes_no_marker(svc, store):  # 
     assert not os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
 
 
-def test_v2_runs_only_after_a_successful_v1():
+# ── the start-up chain (``main._owner_backfill_chain``): v1's gate, then v2, whatever v1 said ──────────────────────────────
+
+def _chain(gate, backfill):
     import main
 
-    ran = []
-    assert main._schedule_owner_backfill(False, schedule=ran.append) is False and ran == []
-    assert main._schedule_owner_backfill(True, schedule=ran.append) is True and ran == [zoe_agent.backfill_owner_user_id]
+    return run(main._owner_backfill_chain(gate=gate, backfill=backfill))
+
+
+@pytest.fixture
+def fresh_chain(monkeypatch):
+    import main
+
+    monkeypatch.setitem(main._OWNER_CHAIN, "v1_ran", False)
+    return main
+
+
+def test_v1_failing_does_not_block_v2(fresh_chain, svc, store):  # noqa: F811
+    col, data = store
+    ref = _wing_only(svc)
+
+    async def v1_raises(report=None):
+        raise RuntimeError("v1 store hiccup")
+
+    async def v1_false(report=None):
+        return False
+    for gate in (v1_raises, v1_false):
+        calls = []
+        assert _chain(gate, lambda force=False: calls.append(force) or zoe_agent.backfill_owner_user_id(
+            data_dir=data, col=col, force=force)) is True
+        assert calls == [False]
+    assert col.rows[ref.id][1]["user_id"] == UID
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")   # strict and available
+
+
+def test_a_later_v1_run_forces_a_v2_pass_despite_its_old_marker(fresh_chain, svc, store):  # noqa: F811
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0          # an earlier start: v2's marker exists
+    assert os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
+    moved = _wing_only(svc, wing="zoe")                                             # a legacy row v1 has not re-tagged yet
+
+    async def v1_runs_now(report=None):
+        for _doc, meta in col.rows.values():                                       # v1: wing "zoe" -> the member, wing only
+            if meta.get("wing") == "zoe":
+                meta["wing"] = UID
+        report["ran"] = True
+        return True
+    forces = []
+    assert _chain(v1_runs_now, lambda force=False: forces.append(force) or zoe_agent.backfill_owner_user_id(
+        data_dir=data, col=col, force=force)) is True
+    assert forces == [True] and col.rows[moved.id][1]["user_id"] == UID
+    ev = run(pa.evidence_for_row(UID, moved.id, svc=svc))
+    assert not ev.refusal, ev
+
+
+def test_a_failed_forced_pass_keeps_forcing_until_one_completes(fresh_chain, svc, store):  # noqa: F811
+    col, data = store
+
+    async def v1_runs_now(report=None):
+        report["ran"] = True
+        return True
+
+    async def v1_already(report=None):
+        return True
+    forces = []
+    assert _chain(v1_runs_now, lambda force=False: forces.append(force) or None) is False      # v2 failed
+    assert _chain(v1_already, lambda force=False: forces.append(force) or 0) is True           # the retry still forces
+    assert _chain(v1_already, lambda force=False: forces.append(force) or 0) is True           # then back to normal
+    assert forces == [True, True, False]

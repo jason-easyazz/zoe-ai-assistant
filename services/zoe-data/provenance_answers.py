@@ -581,23 +581,25 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     of rows - is scanned in a worker thread.
 
     ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
-    the rule every other ownership check here uses. Which listing depends on the one-time owner backfill: BEFORE it has finished
-    (``memory_service.owner_backfill_done()`` False: not run, part-way, failed, or not yet known) the WIDE owner listing
-    (``list_all_rows_strict``: ``user_id`` OR ``wing``, metadata first, then the ownership filter), which reaches a legacy wing-only
-    row; AFTER it the strict ``list_own_rows_strict`` (``user_id`` alone), which never loads another member's row that carries the
-    asker's ``wing``. Neither reads a row by bare id. A row whose key differs from the asker's by case or spaces is a plain miss."""
+    the rule every other ownership check here uses. The listing is ALWAYS the strict ``list_own_rows_strict`` (``user_id`` alone), so
+    another member's row that carries the asker's ``wing`` is never loaded, in any phase. Until the one-time owner backfill has
+    finished (``memory_service.owner_backfill_done()``) the lookup waits on it within the same budget; a backfill that failed or did
+    not finish in time raises (store-down reply). A row whose key differs from the asker's by case or spaces is a plain miss."""
     if not row_id or not user_id:
         return None
     import memory_service as _ms
 
-    # Two phases (``memory_service.owner_backfill_done``, an in-process bool): BEFORE the one-time owner backfill has finished the
-    # WIDE owner listing (user_id OR wing; it reaches a legacy wing-only row); AFTER it the strict user_id-only listing.
-    name = "list_own_rows_strict" if _ms.owner_backfill_done() else "list_all_rows_strict"
-    lister = getattr(svc, name, None)
+    lister = getattr(svc, "list_own_rows_strict", None)
     if lister is None:
         raise RuntimeError("this memory store cannot list a member's own rows, so the row could not be checked")
 
     async def scan() -> Optional[Any]:
+        # The one-time owner backfill must have finished first (until then a legacy wing-only row is not under its owner's
+        # user_id): once done this is ONE in-process bool read; before, the lookup WAITS on the shared single-flight chain inside
+        # this read budget. Not done (failed, backing off, or the budget ran out) RAISES: the caller answers store-down, never
+        # "not found".
+        if not _ms.owner_backfill_done() and not await _ms.await_owner_backfill():
+            raise RuntimeError("the one-time owner backfill has not finished, so the row could not be checked")
         rows = await lister(user_id=user_id, include_expired=True)
         if len(rows) <= TWIN_INLINE_WORK:
             return _pick_own_row(rows, row_id, user_id)

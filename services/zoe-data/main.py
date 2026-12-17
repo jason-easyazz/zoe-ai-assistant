@@ -929,23 +929,34 @@ def _schedule_unclear_turn_warm() -> bool:
         return False
 
 
-def _schedule_owner_backfill(v1_ok: bool, schedule=None) -> bool:
-    """The one-time owner backfill (v2, ``zoe_agent.backfill_owner_user_id``), ONLY after v1 succeeded (``v1_ok``): v1 re-tags
-    ``wing="zoe"`` rows to a member, which v2 must see. In a thread, NOT awaited: start-up and turns never wait on it. Until it has
-    finished (its done-marker seen or written in this process), provenance uses the wide owner listing. Never raises."""
-    if not v1_ok:
-        return False
+#: set when v1 did its re-tag work in THIS process (it may have made new wing-only rows); cleared once a v2 pass completes after it
+_OWNER_CHAIN = {"v1_ran": False}
+
+
+async def _owner_backfill_chain(gate=None, backfill=None) -> bool:
+    """The single-flight owner-backfill chain (``memory_service.start_owner_backfill`` runs it; one task at a time): v1's gate,
+    then a v2 pass (``zoe_agent.backfill_owner_user_id``, in a thread). v2 runs WHATEVER v1's result: v1 only concerns
+    ``wing="zoe"`` rows, which v2 skips. But v1 rewrites only ``wing``, so when v1 actually ran its re-tag in this process (not merely
+    "already done": the gate's ``report["ran"]``), v2 runs a pass after it even if v2's marker exists from an earlier start, and the
+    chain is done only once that pass completed. True = done (lookups go strict); False = not done (store-down, back-off, retry)."""
+    if backfill is None:
+        from zoe_agent import backfill_owner_user_id as backfill
+    report: dict = {}
     try:
-        from zoe_agent import backfill_owner_user_id as _owner_backfill
-
-        (schedule or (lambda fn: asyncio.create_task(asyncio.to_thread(fn), name="mempalace_owner_backfill")))(_owner_backfill)
-        return True
-    except Exception as exc:  # noqa: BLE001 - never raises into lifespan
-        logger.warning("MemPalace owner backfill not scheduled (non-fatal): %s", type(exc).__name__)
+        await (gate or _run_mempalace_migration_gate)(report=report)
+    except Exception as exc:  # noqa: BLE001 - v1 failing does not block v2
+        logger.warning("MemPalace migration (non-fatal): %s", type(exc).__name__)
+    if report.get("ran"):
+        _OWNER_CHAIN["v1_ran"] = True
+    force = _OWNER_CHAIN["v1_ran"]
+    result = await asyncio.to_thread(backfill, force=force)
+    if result is None:
         return False
+    _OWNER_CHAIN["v1_ran"] = False
+    return True
 
 
-async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None) -> bool:
+async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None, report=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
     The expensive ChromaDB re-tag only runs on first startup. ``migrate``
@@ -953,7 +964,9 @@ async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path
     successful run, so the DB gate flag is persisted only when that filesystem
     flag exists afterwards — otherwise a silently-failed migration would be
     permanently skipped on every future restart. Returns True when the DB gate
-    flag is (or already was) set.
+    flag is (or already was) set. ``report`` (a dict): ``report["ran"] = True``
+    when THIS call ran the migration (not merely found the DB flag), so the owner
+    backfill knows v1 may have made new wing-only rows.
     """
     if get_db_ctx is None:
         from db_pool import get_db_ctx as get_db_ctx  # noqa: PLW0127
@@ -971,6 +984,8 @@ async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path
     if flag_path is None:
         from zoe_agent import _MIGRATION_DONE_FLAG as flag_path
     await asyncio.get_event_loop().run_in_executor(None, migrate)
+    if report is not None:
+        report["ran"] = True
 
     if not os.path.exists(flag_path):
         logger.warning(
@@ -1148,12 +1163,14 @@ async def lifespan(app: FastAPI):
     _schedule_unclear_turn_warm()
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
-    _v1_ok = False
+    # One-time MemPalace migrations as ONE single-flight chain (v1's gate, then the v2 owner backfill): started here, NOT awaited.
+    # Until it is done, a provenance lookup waits on this same task (within its read budget) or answers store-down.
     try:
-        _v1_ok = await _run_mempalace_migration_gate()
-    except Exception as _mig_exc:
-        logger.warning("MemPalace migration (non-fatal): %s", _mig_exc)
-    _schedule_owner_backfill(_v1_ok)
+        import memory_service as _ms_chain
+        _ms_chain.set_owner_backfill_runner(_owner_backfill_chain)
+        _ms_chain.start_owner_backfill()
+    except Exception as _chain_exc:  # noqa: BLE001 - never raises into lifespan
+        logger.warning("MemPalace migration chain not started (non-fatal): %s", type(_chain_exc).__name__)
     # Load device tokens into memory so voice daemons can authenticate.
     try:
         from routers.panel_auth import load_device_tokens
