@@ -84,8 +84,10 @@ def svc(monkeypatch, forget_env, tmp_path):  # noqa: F811
     monkeypatch.setattr(memory_service, "_user_opted_out", opted_in)
     monkeypatch.setattr(memory_service, "get_memory_service", lambda: s)
     s._col = col
+    forget_topic._RESUME.clear()
     yield s
     memory_tombstones.clear_all()
+    forget_topic._RESUME.clear()
 
 
 def _seed(svc, rid: str, text: str, owner: str = A, **kw) -> None:
@@ -217,6 +219,68 @@ def test_the_cap_still_refuses_what_main_refused(svc):
     res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert res.too_many and res.forgotten == 0, res
     assert {m["status"] for _t, m in svc._col.rows.values()} == {"approved"}
+
+
+def test_a_repeat_after_an_incomplete_walk_resumes_from_where_it_started(svc, monkeypatch):
+    """Review item 2: the first forget's walk fails, so the corrected earlier value (linked only through the found row's history)
+    stays. That found row is archived by then, so the repeat's lookup cannot find it; it must walk from it anyway. Control: on the
+    code that forgot the starting point the earlier value stays superseded after the repeat."""
+    import memory_space
+
+    real, calls = memory_space.chain_of, []
+
+    async def fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise memory_space.ChainIncomplete("could not read")
+        return await real(*a, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", fails_once)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert first.store_down and svc._col.rows["r-new"][1]["status"] == "archived"
+    assert svc._col.rows["r-old"][1]["status"] == "superseded"
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert svc._col.rows["r-old"][1]["status"] == "archived", second
+    assert not second.store_down
+    assert not forget_topic._RESUME                                    # a complete walk drops the starting point
+
+
+def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
+    """The plan is not finished on an incomplete walk (the replay and the repeat still have it); a complete one finishes it."""
+    import memory_space
+    import os_shadow
+
+    oks = []
+
+    class _Plan:
+        has_failed = False
+
+        def failed(self):
+            self.has_failed = True
+
+        def note_erase(self, **_k):
+            pass
+
+        async def ok(self):
+            oks.append(1)
+
+    async def plan_erase(*_a, **_k):
+        return _Plan()
+
+    async def broken(*_a, **_k):
+        raise memory_space.ChainIncomplete("could not read")
+
+    real = memory_space.chain_of
+    monkeypatch.setattr(os_shadow, "plan_erase", plan_erase)
+    monkeypatch.setattr(memory_space, "chain_of", broken)
+    _seed(svc, "r-new", SAID)
+    assert asyncio.run(forget_topic.forget(svc, A, TOPIC)).store_down and oks == []
+    monkeypatch.setattr(memory_space, "chain_of", real)
+    _seed(svc, "r-two", "my favourite tea is earl grey again")
+    asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert oks == [1]
 
 
 def test_another_members_row_is_never_touched(svc):

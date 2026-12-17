@@ -33,6 +33,14 @@ logger = logging.getLogger(__name__)
 
 #: A topic forget touching more rows than this is refused (ask which part): a broad word must never sweep a lot.
 MAX_ROWS = 12
+#: (member, topic key) -> the row ids an INCOMPLETE history walk started from (in-process). Those rows are archived by then, so the
+#: member's repeat could not find them again; it walks from them first, so it resumes the walk rather than restarting blind. The
+#: durable half is the parked plan, which an incomplete walk leaves parked.
+_RESUME: dict = {}
+
+
+def _topic_key(groups: list) -> tuple:
+    return tuple(sorted(tuple(sorted(g)) for g in groups))
 
 _OPENER = (r"(?:(?:ok(?:ay)?|no+|nope|oh+|wait|please|actually|yes|yeah|so|and|um+|hey|zoe)\b[\s,.!?;:-]*)*"
            r"(?:(?:forget|scrap|delete)\s+that\b[\s,.!?;:-]*(?:and\s+)?)?(?:please\s+)?")
@@ -376,15 +384,30 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # utterance left, are the same fact even when their wording holds no topic word. A twin is kept only when it comes from the SAME
     # saved turn: the clock-window twin rule would also take "Asha is 5" with "Asha dislikes mushrooms", another fact. A walk that
     # cannot complete never costs reach: what the topic lookup (and the walk so far) found is still forgotten, and the forget is
-    # then NOT confirmed (``store_down``) so the member's repeat finishes the rest.
+    # then NOT confirmed (``store_down``) so the member's repeat finishes the rest: the parked plan is left parked, and the walk's
+    # starting rows are remembered (``_RESUME``) so the repeat walks from them again instead of restarting blind.
     reach_incomplete = False
     hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
-    if rows and hasattr(svc, "list_all_rows_strict"):
+    resume_key = (user_id, _topic_key(groups))
+    anchors = list(_RESUME.get(resume_key) or ())
+    walk_from = [r.id for r in rows]
+    if (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
         try:
             import memory_space
             import provenance_answers
 
             have = {r.id for r in rows}
+            starts = list(rows)
+            for aid in anchors:                # an earlier, incomplete walk's starting rows (archived by now): resume from them
+                if aid in have:
+                    continue
+                a = await svc.get(aid, strict=True)
+                if a is None:
+                    continue
+                have.add(aid)
+                starts.append(a)
+                status = str((getattr(a, "metadata", {}) or {}).get("status") or "approved").lower()
+                (hidden_history if status in ("archived", "rejected") else rows).append(a)
             # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
             # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
             # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop
@@ -393,7 +416,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             approved = index[1]
             if len(rows) * len(approved) > memory_space.TWIN_WORK_LIMIT:
                 raise memory_space.ChainIncomplete("too many rows to check for twins")
-            for r in list(rows):
+            for r in starts:
                 chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
                 twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
                                                                        inline_budget=inline) if _same_utterance(r, t)]
@@ -407,6 +430,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True
         res.found = len(rows)
+    if reach_incomplete:
+        _RESUME[resume_key] = list(dict.fromkeys([*anchors, *walk_from]))
+    elif (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
+        _RESUME.pop(resume_key, None)
 
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the
     # pending offers, the value registry, the words, the rows): fail closed whenever shadow state exists (a no-op with none),
@@ -567,7 +594,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if plan.has_failed and not res.failed:
         res.store_down = True
         return res
-    if not res.failed:
+    if not res.failed and not reach_incomplete:
         await plan.ok()      # every step confirmed: the plan leaves the park (any return above left it for the shadow's replay)
     res.forgotten = len(archived)
     if archived:
