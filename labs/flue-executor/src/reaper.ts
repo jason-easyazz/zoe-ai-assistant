@@ -14,6 +14,7 @@ import type { ExecutorConfig } from './config.ts';
 import { failOrRequeue } from './spawn.ts';
 import { doneToken, effectiveOmnigentTimeoutMs, sessionTokenReply, OmnigentApiError } from './omnigent.ts';
 import { activityWorkspaceId, reportTransition, type TaskRow } from './queue.ts';
+import { profileFor, runnerFor } from './profiles.ts';
 
 function pidAlive(pid: number): boolean {
   try {
@@ -45,6 +46,13 @@ export async function reapDeadWorkers(
     const ctx = (row.context ?? {}) as { lane?: string; worker_pid?: unknown };
     if (ctx.lane === 'omnigent') {
       reaped += await reapOmnigentRow(pool, cfg, row);
+      continue;
+    }
+    // A kind with its own liveness rule (e.g. an in-process errand run, which
+    // has no child pid of its own) answers for its running rows.
+    const kindReaper = runnerFor(profileFor(row.context))?.reapRunning;
+    if (kindReaper) {
+      reaped += await kindReaper(pool, cfg, row);
       continue;
     }
     const pid = Number(ctx.worker_pid);
