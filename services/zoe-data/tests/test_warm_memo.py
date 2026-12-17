@@ -123,7 +123,7 @@ def test_forget_user_erases_the_member_from_the_file(world):
     _real_turn(blocks)
     assert "adult_a" in json.loads(state.read_text())
     assert warm_memo.forget_user("adult_a") == 1
-    assert "adult_a" not in json.loads(state.read_text())
+    assert not state.exists()   # the only member: the file itself goes
     warm_memo.reset()
     assert warm_memo.get("adult_a") is None
 
@@ -247,65 +247,77 @@ def test_with_the_flag_off_startup_schedules_no_preload_and_preload_reads_nothin
     assert "import warm_memo" not in block.replace(gated, "")
 
 
-def _delete(uid):
-    return asyncio.run(warm_memo.forget_user_on_delete(uid))
-
-
-def test_delete_with_the_flag_off_and_no_file_loads_and_writes_nothing(monkeypatch, tmp_path):
+def test_a_delete_with_no_file_writes_nothing(monkeypatch, tmp_path):
+    """The delete's warm-memo step when no flag-on run ever wrote the file: one failed open on the worker thread, no write."""
+    f = tmp_path / "none.json"
     monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS", raising=False)
-    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(tmp_path / "none.json"))
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(f))
     warm_memo.reset()
-    monkeypatch.setattr(warm_memo, "_read_file", lambda: (_ for _ in ()).throw(AssertionError("read")))
     monkeypatch.setattr(warm_memo, "_write_snapshot", lambda d: (_ for _ in ()).throw(AssertionError("write")))
-    called = []
-    monkeypatch.setattr(warm_memo, "forget_user", lambda m: called.append(m) or 0)
-    assert _delete("adult_a") == 0
-    assert called == [] and not (tmp_path / "none.json").exists()
+    assert warm_memo.forget_user("adult_a") == 0
+    assert not f.exists()
 
 
-def test_delete_with_the_flag_off_makes_no_thread_hop_and_no_file_check_even_with_a_file(monkeypatch, tmp_path):
-    """Review blocker (warm_memo.forget_user_on_delete): flag off = one flag read, then return. No ``to_thread``, no stat, no load,
-    even when a file from a flag-on run exists (it holds no words and nothing reads it while the flag is off)."""
-    from pathlib import Path
-
+def test_a_delete_with_the_flag_off_removes_their_row_and_keeps_another_members(monkeypatch, tmp_path):
+    """Owner forget rules (2026-12-16): a file a flag-on run left is still the member's. Their row goes; another member's stays;
+    the file goes once nobody is left in it."""
     f = tmp_path / "m.json"
     monkeypatch.setenv("ZOE_PREFIX_PREWARM_MEMBERS", "1")
     monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(f))
     warm_memo.reset()
-    warm_memo.note("adult_a", system=4000, card="c", manner_line="m", persona_line="p", sync=True)
-    before = f.read_text()
-    monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS")     # turned off since
+    for uid in ("adult_a", "adult_b"):
+        warm_memo.note(uid, system=4000, card="c", manner_line="m", persona_line="p", sync=True)
+    monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS")     # turned off since; a fresh process
     warm_memo.reset()
-    seen = []
-
-    async def _spy_thread(fn, *a, **kw):
-        seen.append(("to_thread", getattr(fn, "__name__", repr(fn))))
-        return fn(*a, **kw)
-
-    real_exists = Path.exists
-    monkeypatch.setattr(asyncio, "to_thread", _spy_thread)
-    monkeypatch.setattr(Path, "exists", lambda self: seen.append(("exists", str(self))) or real_exists(self))
-    monkeypatch.setattr(warm_memo, "_path", lambda: seen.append(("_path",)) or f)
-    monkeypatch.setattr(warm_memo, "forget_user", lambda m: seen.append(("forget_user", m)) or 0)
-    assert _delete("adult_a") == 0
-    assert seen == []
-    assert f.read_text() == before
+    assert warm_memo.forget_user("adult_a") == 1
+    assert set(json.loads(f.read_text())) == {"adult_b"}
+    assert warm_memo.forget_user("adult_b") == 1 and not f.exists()
 
 
-def test_member_delete_with_the_flag_off_reads_the_flag_once_and_awaits_nothing_of_the_roster():
-    """``MemoryService.delete_user``: the roster purge and the warm memo sit behind ONE ``forget_redact.roster_on()`` read, so with
-    the flag off there is no import of ``warm_memo`` and no await of either helper."""
+def test_member_delete_erases_the_warm_memo_on_its_existing_thread_hop_whatever_the_flag():
+    """``MemoryService.delete_user``: the warm-memo row goes inside the SAME ``to_thread`` as the warm-speaker memo (no new hop, nothing
+    on the loop, no flag read); the roster purge stays behind ONE ``forget_redact.roster_on()`` read."""
     import inspect
 
     import memory_service
 
     src = inspect.getsource(memory_service.MemoryService.delete_user)
-    gate = src.index("if forget_redact.roster_on():")
     assert src.count("forget_redact.roster_on()") == 1
-    for needle in ("await forget_redact.persist_roster_forget(user_id)", "import warm_memo", "await warm_memo.forget_user_on_delete(user_id)"):
-        assert src.count(needle) == 1 and src.index(needle) > gate, needle
-    body = src[gate:src.index("except Exception:  # noqa: BLE001\n                    logger.warning(\"memory_service: in-process turn caches", gate)]
-    assert "await warm_memo.forget_user_on_delete(user_id)" in body and "await forget_redact.persist_roster_forget(user_id)" in body
+    hop = src[src.index("def _wake_memos() -> None:"):src.index("await asyncio.to_thread(_wake_memos)")]
+    assert "warm_memo.forget_user(user_id)" in hop and "warm_speaker.forget_user(user_id)" in hop
+    assert "asyncio.to_thread(warm_speaker.forget_user" not in src         # the one hop carries both
+    gate = src.index("if forget_redact.roster_on():")
+    gated = src[gate:src.index("except Exception:", gate)]
+    assert "warm_memo" not in gated and "await forget_redact.persist_roster_forget(user_id)" in gated
+
+
+def test_flag_on_a_forget_during_the_wake_warms_preparation_skips_the_warm(world, monkeypatch, tmp_path):
+    """Codex thread (wake recheck): a forget that lands while the warm awaits its preparation must stop the warm before the slot is
+    taken; the entry check alone saw no tombstone."""
+    import brain_prefix_keeper as k
+    import brain_slot_guard
+
+    state, calls, blocks = world
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    k.reset()
+    k._ensure_tombs()
+    monkeypatch.setattr(k, "_save_tombs", lambda: None)
+    monkeypatch.setattr(k, "_schedule_erase", lambda: None)
+    real_outbound = zfc._kv_warm_outbound
+
+    async def outbound_then_forget(member):
+        out = await real_outbound(member)
+        k.request_purge("adult_a", state_known=True)                # the forget lands mid-preparation
+        return out
+
+    monkeypatch.setattr(zfc, "_kv_warm_outbound", outbound_then_forget)
+    starts = brain_slot_guard.starts()
+    try:
+        assert asyncio.run(zfc.warm_kv_prefix("adult_a")) == "skipped:forgotten"
+        assert calls == [] and brain_slot_guard.starts() == starts
+    finally:
+        k.reset()
 
 
 def test_a_late_terminal_from_a_pre_delete_turn_writes_no_memo(world):

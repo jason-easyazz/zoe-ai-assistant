@@ -10,8 +10,8 @@ This module keeps the part of that memo the comparison needs, and nothing else: 
 manner + persona envelope lines that turn carried, so a restarted process can tell that the warm is about to send the SAME lines
 without ever storing their words. ``card`` is zoe-data's user-model card version (a content hash). No text, no session id.
 
-Flag off: nothing is read or written, the member erase included (one flag read). ``forget_user`` (called from the member erase,
-flag on) removes the member. Entries older than
+Flag off: nothing is read or written, except that a member delete still removes that member's row (``forget_user``, on the delete's
+existing worker thread), because a file a flag-on run left is still theirs. Entries older than
 ``MAX_AGE_S`` read as absent. Never raises.
 """
 from __future__ import annotations
@@ -226,19 +226,9 @@ def get(uid: str) -> "Optional[dict]":
         return None
 
 
-async def forget_user_on_delete(member_id: str) -> int:
-    """``memory_service.delete_user``'s call (it reads the flag first and awaits this only when it is on). Flag off: one flag read, then
-    nothing (no stat, no thread hop, no load, no write). A file left by a run with the flag on is not touched while it is off: it holds no
-    words (member id, a prompt size, a card hash, a line digest) and its rows read as absent after ``MAX_AGE_S``."""
-    if not enabled():
-        return 0
-    import asyncio
-
-    return await asyncio.to_thread(forget_user, member_id)
-
-
 def forget_user(member_id: str) -> int:
-    """Remove ``member_id`` from memory and the file (whatever the flag says: the file may predate a flag flip). Never raises."""
+    """Remove ``member_id`` from memory and the file, whatever the flag says (``memory_service.delete_user`` runs it on its existing
+    worker-thread hop: a file a flag-on run left is still the member's). The file goes entirely once no member is left in it. Never raises."""
     try:
         m = (member_id or "").strip()
         if not m:
@@ -250,7 +240,16 @@ def forget_user(member_id: str) -> int:
             with _lock:
                 gone = 1 if _mem.pop(m, None) is not None else 0
             if gone:
-                _write_snapshot(_snapshot())
+                data = _snapshot()
+                if data == "{}":
+                    p = _path()
+                    if p is not None:
+                        try:
+                            p.unlink()
+                        except FileNotFoundError:
+                            pass
+                else:
+                    _write_snapshot(data)
         return gone
     except Exception:  # noqa: BLE001
         logger.warning("warm_memo: member not erased from the state file")

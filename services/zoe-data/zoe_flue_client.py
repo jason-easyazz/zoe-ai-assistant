@@ -3061,6 +3061,11 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         # Preparation that swallowed its cancellation and returned late must not go on to take the guard and submit.
         if asyncio.get_running_loop().time() - t0 >= cap_s:
             return "failed:timeout", -1, -1
+        if members_on and member:   # a forget may have landed while the preparation above awaited: re-check right before the slot is taken
+            import brain_prefix_keeper
+
+            if brain_prefix_keeper._tombstoned(member):
+                return "skipped:forgotten", -1, -1
         brain_scheduler.note("prefix_keeper" if yield_to_helpers else "wake_prewarm")   # declared exceptions: one log line + count
         slot_token = brain_slot_guard.turn_started(keeper=yield_to_helpers, track=members_on)
         acquired = True

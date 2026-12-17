@@ -1239,3 +1239,27 @@ def test_with_the_flag_off_start_up_schedules_no_roster_work(monkeypatch):
     imports = _import_spy(monkeypatch)
     asyncio.run(ns["_boot"]())
     assert tasks == [] and "warm_memo" not in imports, (tasks, imports)
+
+
+# -- Codex thread (roster backoff): a failed member warm or spill backs the roster off, not one 4.6k prefill per poll ----------------
+
+@pytest.mark.parametrize("fail", ["warm", "spill"])
+def test_a_failed_member_warm_or_spill_backs_the_roster_off(env, monkeypatch, fail):
+    st, clk = env
+    if fail == "warm":
+        st["outcome"] = "failed:timeout"
+    else:
+        async def _bad_spill():
+            st["calls"].append(("spill",))
+            return False
+        monkeypatch.setattr(k, "_spill", _bad_spill)
+    _tick()
+    first = len(_warms(st))
+    assert first >= 1 and k._roster["retry_at"] > clk.t
+    for _ in range(5):                                         # five keeper polls inside the backoff: no further warm
+        clk.t += k.POLL_S
+        _tick()
+    assert len(_warms(st)) == first
+    clk.t = k._roster["retry_at"] + 1                          # control: once the backoff is over, the owed pass runs again
+    _tick()
+    assert len(_warms(st)) > first

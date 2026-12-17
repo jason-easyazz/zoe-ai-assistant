@@ -770,6 +770,9 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
                 r["pass_done"].add(m)
             warmed += 1
     complete = len(outcomes) == len(todo) and all(o == "warmed" for o in outcomes)
+    if any(o.startswith("failed") or o == "spill_failed" for o in outcomes):
+        # a member warm or its spill FAILED: the owed members wait, as after a failed final warm, not one 4.6k prefill per poll
+        r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
     if complete and not _person_waiting():
         # the final occupant stays in the slot without a spill: the likely speaker if one is known, else the guest.
         # The likely speaker is re-checked like any member: a revoked consent or a forget since the guess means the guest is warmed.

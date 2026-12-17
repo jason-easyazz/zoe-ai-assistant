@@ -312,8 +312,8 @@ OTHER: tuple[Store, ...] = (
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
     Store("warm_memo", "file", METADATA, REACHED, "~/.zoe/warm-memo.json (ZOE_PREFIX_PREWARM_MEMBERS only): member id -> the system-prompt "
           "size of their last real turn, zoe-data's card version and a digest of two envelope lines, so a restarted zoe-data need not repeat "
-          "the wake warm (no words). Entries older than 7 days are dropped; delete_user removes the member with the flag on. With it off nothing reads or writes the file (one flag read, no stat): a file left from a run with it on is not touched while it is off.",
-          member="warm_memo.forget_user_on_delete", markers=("warm-memo.json",)),
+          "the wake warm (no words). Entries older than 7 days are dropped; delete_user removes the member whatever the flag says (on its existing worker-thread hop; the file goes once no member is left in it). Nothing else touches the file while the flag is off.",
+          member="warm_memo.forget_user", markers=("warm-memo.json",)),
     Store("brain_host_prompt_cache", "memory", DERIVED, OUT_OF_SCOPE, "KNOWN LIMIT, owner-accepted 2026-12-06: llama-server's --cache-ram host prompt cache "
           "(ZOE_PREFIX_PREWARM_MEMBERS only) holds KV tensors, not text, in the brain's RAM, and b13004 cannot evict one entry. A forget or member delete "
           "drops the member from the roster and erases slot 0 (brain_prefix_keeper.request_purge); the residual entry leaves when superseded, evicted or "
