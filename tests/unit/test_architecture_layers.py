@@ -97,7 +97,7 @@ FRAMEWORK_IMPORTS = {
 
 HTTP_IMPORTS = {
     'action_doors.py': ('httpx',),
-    'agent_safety.py': ('http.client', 'socket.create_connection', 'urllib.request'),
+    'agent_safety.py': ('http.client', 'socket.create_connection', 'socket.create_connection', 'urllib.request'),
     'agent_sync.py': ('httpx',),
     'auth.py': ('httpx',),
     'auth_handoff.py': ('httpx', 'httpx', 'httpx'),
@@ -132,7 +132,7 @@ HTTP_IMPORTS = {
     'omi_day_review.py': ('httpx', 'httpx'),
     'omi_repass_clean.py': ('httpx',),
     'omnigent_issue_executor.py': ('urllib.request',),
-    'os_shadow.py': ('socket.socket',),
+    'os_shadow.py': ('socket.socket', 'socket.socket', 'socket.socket', 'socket.socket'),
     'person_extractor_llm.py': ('httpx',),
     'plan_loop_planner.py': ('httpx',),
     'presence/ha_presence.py': ('httpx',),
@@ -158,7 +158,7 @@ HTTP_IMPORTS = {
     'ui_compose.py': ('httpx',),
     'user_portrait.py': ('httpx',),
     'web_search_provider.py': ('httpx',),
-    'ytmusic_signin.py': ('httpx', 'socket.socket'),
+    'ytmusic_signin.py': ('httpx', 'socket.socket', 'socket.socket'),
     'zoe_agent.py': ('httpx', 'urllib.request'),
     'zoe_flue_client.py': ('httpx', 'httpx', 'httpx', 'httpx', 'httpx', 'httpx'),
     'zoe_ui_components.py': ('httpx',),
@@ -338,30 +338,31 @@ _SOCKET_EGRESS = {"socket", "create_connection"}
 
 
 def _socket_sites(root: Path):
-    """Raw-socket egress: ``socket.socket`` / ``socket.create_connection``, one site per (module, symbol), at its first use.
+    """Raw-socket egress: ``socket.socket`` / ``socket.create_connection``, ONE site per import and per use, so a second use in
+    an already-pinned module changes the count.
 
-    Found as ``import socket [as s]`` then ``s.socket`` / ``s.create_connection``, as ``from socket import socket,
-    create_connection [as x]`` (the import is the site), and as ``from socket import *`` (symbol ``socket.*``).
-    A bare ``import socket`` that never opens one is not a site (``socket`` also does name lookups and option constants).
+    Found as ``import socket [as s]`` then every ``s.socket`` / ``s.create_connection`` (each is a site), as ``from socket
+    import socket, create_connection [as x]`` (each imported name is a site) and as ``from socket import *`` (symbol
+    ``socket.*``). A bare ``import socket`` that never opens one is not a site (``socket`` also does name lookups and
+    option constants).
     """
     out = []
     for rel, p in _py_files(root):
         tree = _parse(p)
-        mod_names, first = set(), {}
+        mod_names = set()
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):
                 mod_names |= {a.asname or "socket" for a in n.names if a.name == "socket"}
-            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "socket":
-                for a in n.names:
-                    sym = "socket.*" if a.name == "*" else f"socket.{a.name}"
-                    if a.name == "*" or a.name in _SOCKET_EGRESS:
-                        first[sym] = min(first.get(sym, n.lineno), n.lineno)
         for n in ast.walk(tree):
-            if (isinstance(n, ast.Attribute) and n.attr in _SOCKET_EGRESS and isinstance(n.value, ast.Name)
-                    and n.value.id in mod_names):
-                sym = f"socket.{n.attr}"
-                first[sym] = min(first.get(sym, n.lineno), n.lineno)
-        out.extend((rel, line, sym) for sym, line in first.items())
+            if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "socket":
+                for a in n.names:
+                    if a.name == "*":
+                        out.append((rel, n.lineno, "socket.*"))
+                    elif a.name in _SOCKET_EGRESS:
+                        out.append((rel, n.lineno, f"socket.{a.name}"))
+            elif (isinstance(n, ast.Attribute) and n.attr in _SOCKET_EGRESS and isinstance(n.value, ast.Name)
+                  and n.value.id in mod_names):
+                out.append((rel, n.lineno, f"socket.{n.attr}"))
     return out
 
 
@@ -397,6 +398,14 @@ def _os_bindings(tree: ast.AST):
     return os_names, environ_names, getenv_names
 
 
+def _key_arg(call: ast.Call):
+    """The key of an env call: the first positional argument, else the ``key=`` keyword (``os.getenv(key="X")``); None only
+    when the call truly names no key (then the site is recorded as ``?``)."""
+    if call.args:
+        return call.args[0]
+    return next((k.value for k in call.keywords if k.arg == "key"), None)
+
+
 def find_env_reads(root: Path):
     """Direct os.environ/os.getenv uses whose key is not a literal ZOE_* string -> list of (module, lineno, symbol).
 
@@ -429,7 +438,7 @@ def find_env_reads(root: Path):
                 f = n.func
                 if ((isinstance(f, ast.Attribute) and f.attr in ("getenv", "getenvb") and isinstance(f.value, ast.Name)
                      and f.value.id in os_names) or (isinstance(f, ast.Name) and f.id in getenv_names)):
-                    add(n, n.args[0] if n.args else None)
+                    add(n, _key_arg(n))
             elif is_environ(n):  # EVERY use of the environ mapping itself, classified by how it is used
                 up = parent.get(n)
                 up2 = parent.get(up)
@@ -437,7 +446,7 @@ def find_env_reads(root: Path):
                     add(up, up.slice)
                 elif (isinstance(up, ast.Attribute) and up.value is n and up.attr in {"get", "pop", "setdefault"}
                       and isinstance(up2, ast.Call) and up2.func is up):  # os.environ.get(k) / pop / setdefault
-                    add(up2, up2.args[0] if up2.args else None)
+                    add(up2, _key_arg(up2))
                 elif (isinstance(up, ast.Compare) and n in up.comparators
                       and isinstance(up.ops[up.comparators.index(n)], (ast.In, ast.NotIn))):  # k in os.environ
                     add(up, up.left if up.comparators.index(n) == 0 else up.comparators[up.comparators.index(n) - 1])
@@ -655,6 +664,55 @@ def test_control_every_named_env_form_is_detected(tmp_path, src, symbols):
     sites = find_env_reads(root)
     assert [s[2] for s in sites] == symbols
     assert judge(sites, {}, "env", "FIX")
+
+
+@pytest.mark.parametrize("finder,pinned_src,grown_src,pin", [
+    # upward imports: a second import of the same router, and a second name in a bare-package import
+    (find_upward_imports, "from routers.people import a\n", "from routers.people import a\nfrom routers.people import b\n", ("routers.people",)),
+    (find_upward_imports, "from routers import people\n", "from routers import people\nfrom routers import people as p2\n", ("routers.people",)),
+    (find_upward_imports, "import main\n", "import main\nimport main as m2\n", ("main",)),
+    # framework
+    (find_framework_imports, "from fastapi import APIRouter\n", "from fastapi import APIRouter\nfrom fastapi import Depends\n", ("fastapi",)),
+    (find_framework_imports, "import starlette.requests\n", "import starlette.requests\nimport starlette.requests as r2\n", ("starlette.requests",)),
+    # http
+    (find_http_imports, "import httpx\n", "import httpx\nimport httpx as h2\n", ("httpx",)),
+    (find_http_imports, "import http.client\n", "import http.client\nfrom http import client\n", ("http.client",)),
+    # socket: a second use in an already-pinned module, as attribute use and as from-import
+    (find_http_imports, "import socket\ns = socket.socket()\n", "import socket\ns = socket.socket()\nt = socket.socket()\n", ("socket.socket",)),
+    (find_http_imports, "import socket\nsocket.create_connection(a)\n",
+     "import socket\nsocket.create_connection(a)\nsocket.create_connection(b)\n", ("socket.create_connection",)),
+    (find_http_imports, "from socket import socket\n", "from socket import socket\nfrom socket import socket as S\n", ("socket.socket",)),
+    # env: a second read of the same key, and a second whole-environment use
+    (find_env_reads, "import os\nos.getenv('DB')\n", "import os\nos.getenv('DB')\nos.getenv('DB')\n", ("'DB'",)),
+    (find_env_reads, "import os\nos.environ.copy()\n", "import os\nos.environ.copy()\nos.environ.copy()\n", ("os.environ.copy (whole environment)",)),
+])
+def test_control_a_second_site_in_a_pinned_module_is_caught(tmp_path, finder, pinned_src, grown_src, pin):
+    """Every checker emits one entry per import/call site, compared as a multiset: the pin made from the first source passes
+    it and fails the grown source, naming one NEW exception."""
+    one = finder(_tree(tmp_path / "a", {"svc.py": pinned_src}))
+    assert judge(one, {"svc.py": pin}, "w", "FIX") == []
+    two = finder(_tree(tmp_path / "b", {"svc.py": grown_src}))
+    problems = judge(two, {"svc.py": pin}, "w", "FIX")
+    assert len(problems) == 1 and "NEW exception" in problems[0]
+
+
+@pytest.mark.parametrize("a_src,b_src,key_a,key_b", [
+    ("import os\nos.getenv(key='DB_URL')\n", "import os\nos.getenv(key='OTHER')\n", "'DB_URL'", "'OTHER'"),
+    ("import os\nos.getenvb(key=b'DB_URL')\n", "import os\nos.getenvb(key=b'OTHER')\n", "b'DB_URL'", "b'OTHER'"),
+    ("from os import getenv\ngetenv(key='DB_URL')\n", "from os import getenv\ngetenv(key='OTHER')\n", "'DB_URL'", "'OTHER'"),
+    ("import os\nos.getenv('DB_URL', default='x')\n", "import os\nos.getenv('OTHER', default='x')\n", "'DB_URL'", "'OTHER'"),
+])
+def test_control_keyword_env_keys_are_read_so_swapping_one_is_caught(tmp_path, a_src, b_src, key_a, key_b):
+    """Negative control (ran for real: ``os.getenv(key="DB_URL")`` recorded as ``?``, so a different key passed the pin)."""
+    a = find_env_reads(_tree(tmp_path / "a", {"svc.py": a_src}))
+    b = find_env_reads(_tree(tmp_path / "b", {"svc.py": b_src}))
+    assert [s[2] for s in a] == [key_a] and [s[2] for s in b] == [key_b]
+    assert len(judge(b, {"svc.py": (key_a,)}, "env", "FIX")) == 2   # the new key AND the vanished one
+
+
+def test_control_a_call_that_names_no_key_is_recorded_as_unknown(tmp_path):
+    root = _tree(tmp_path, {"svc.py": "import os\nos.getenv()\n"})
+    assert [s[2] for s in find_env_reads(root)] == ["?"]
 
 
 def test_control_framework_import_is_detected(tmp_path):
