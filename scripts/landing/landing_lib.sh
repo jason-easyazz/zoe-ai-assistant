@@ -65,7 +65,10 @@ PY
 }
 
 # landing_requeue_decision <pr> <rc>: what the voice loop does with a PR whose lander exited <rc> and is still open.
-# Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop | drop-held.
+# Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop | drop-held | drop-waiting.
+#   rc 6 (draft, unresolved or unreadable review threads): DROPPED with one log line - re-queueing it re-ran the lander every
+#   few seconds on the same thread (2026-12-15: 03:23-07:45, ~1300 runs) and kept voice-pending.txt non-empty, which stalls the
+#   docs chains and the test lane; it waits in voice-waiting.txt and landing_promote_waiting re-queues it once answered.
 #   rc 10 (on a hold list): DROPPED from the queue - re-queueing it looped forever (held every cycle) and kept voice-pending.txt
 #   non-empty, which shuts the test lane; autoland re-queues it once it is off the hold list.
 #   rc 4 (probe NOT PASS): a SPEED-only fail is re-queued ONCE per (pr, head) - load spikes fail the speed bar without any
@@ -73,10 +76,71 @@ PY
 #   rc 12 (probe PASSED, then BEHIND/DIRTY or the CI wait ended unmerged): FRONT of the queue - it was ready and lost its turn to
 #   something else, so it must not wait behind every newer PR (it is still re-probed: the evidence binds to the exact head/tree).
 #   Every other rc keeps today's behaviour: back in the queue.
+# landing_waiting_add <waiting-file> <line>: append under the waiting file's lock (the promoter rewrites that file).
+# Every writer of the waiting file bumps "$1.gen" under the lock, so a promoter scan that raced a change can tell and throw its result away.
+landing_waiting_add(){
+  ( flock -w "${LANDING_WAITING_LOCK_S:-60}" 8 || exit 1; grep -qE "^${2%% *} " "$1" 2>/dev/null || echo "$2" >> "$1"; landing_waiting_bump "$1" ) 8>"$1.lock"
+}
+landing_waiting_bump(){ echo $(( $(cat "$1.gen" 2>/dev/null || echo 0) + 1 )) > "$1.gen"; }
+
+# landing_promote_waiting <waiting-file> <promoted-file>: every PR in the waiting file that is out of draft with ZERO unresolved threads
+# moves to the promoted file (one log line); the voice loop folds that file into its next batch. Merged/closed PRs are dropped;
+# anything else (draft, open or unreadable threads) stays waiting. Replaces relying on autoland (first 40 PRs, only while it runs)
+# to refill a PR dropped on rc 6. The voice loop runs it in the BACKGROUND; the GitHub checks run WITHOUT the lock, which is held
+# only for the snapshot and the final file update (so the batch build never waits on GitHub). Bounded: at most once every
+# LANDING_WAITING_EVERY_S (300 s), and only when the voice loop starts a cycle (between batches, when no other lane is busy) - so a
+# long batch or chain delays it. Each GitHub call gets LANDING_WAITING_CALL_S (10 s) and starts only if that much + 2 s of
+# LANDING_WAITING_BUDGET_S (60 s) is left, so the calls never run past the budget (plus at most two 10 s lock waits). PRs the budget
+# did not reach go FIRST next time; a PR whose call failed or timed out goes to the END, so one slow PR cannot stall the rest.
+# (Internal shell variables, not ZOE_ flags - like LANDING_BATCH_MAX.)
+landing_promote_waiting(){
+  local wf=$1 mf=$2 stamp="$1.checked" now pr rest st n call=${LANDING_WAITING_CALL_S:-10} promote="" gone="" checked=""
+  [ -s "$wf" ] || return 0
+  exec 7>"$wf.scan"; flock -n 7 || return 0                       # one scan at a time
+  now=$(date +%s)
+  [ $(( now - $(cat "$stamp" 2>/dev/null || echo 0) )) -ge "${LANDING_WAITING_EVERY_S:-300}" ] || { exec 7>&-; return 0; }
+  echo "$now" > "$stamp"
+  local snap gen0; snap=$(mktemp) || { exec 7>&-; return 0; }
+  # snapshot the file and its generation together, under the lock
+  ( flock -w 10 8 || exit 1; cat "$wf" > "$snap"; cat "$wf.gen" 2>/dev/null || echo 0 ) 8>"$wf.lock" > "$snap.gen" || { rm -f "$snap" "$snap.gen"; exec 7>&-; return 0; }
+  gen0=$(cat "$snap.gen"); rm -f "$snap.gen"
+  while read -r pr rest; do
+    [ -z "$pr" ] && continue
+    # a GitHub call starts only with its FULL allowance + 2 s left (1 s kill grace of `timeout -k 1`, 1 s for whole-second
+    # clock reads), so it always ends inside the budget and the budget never cuts one short (it stops the scan instead,
+    # and that PR keeps its place at the front); a call that fails or times out on its own allowance rotates the PR to the end
+    # (so one slow PR cannot stall the rest) and the scan goes on
+    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge $(( call + 2 )) ] || break
+    # output goes to a file, not a $( ) pipe, and the scan lock (fd 7) is closed for the call: a killed call's leftover child
+    # could otherwise hold the pipe open (stalling this scan) or the scan lock (stalling every later one)
+    timeout -k 1 "$call" gh pr view "$pr" --json state,isDraft --jq '"\(.state) \(.isDraft)"' >"$snap.out" 2>/dev/null </dev/null 7>&- \
+      || { checked="$checked $pr"; continue; }
+    st=$(cat "$snap.out")
+    case "$st" in MERGED*|CLOSED*) gone="$gone $pr"; continue;; "OPEN false") ;; *) checked="$checked $pr"; continue;; esac
+    [ $(( ${LANDING_WAITING_BUDGET_S:-60} - ($(date +%s) - now) )) -ge $(( call + 2 )) ] || break
+    if timeout -k 1 "$call" bash "$LANDING_DIR/threads.sh" --count "$pr" >"$snap.out" 2>/dev/null </dev/null 7>&-; then n=$(cat "$snap.out"); else n=unreadable; fi
+    checked="$checked $pr"
+    [ "$n" = 0 ] && promote="$promote $pr"
+  done < "$snap"
+  rm -f "$snap" "$snap.out"
+  # apply only if nobody changed the waiting file since the snapshot (an explicit re-queue may have run the PR and put a FRESH rc 6
+  # entry back, whose threads this scan never saw). On a change the whole result is dropped and the next cycle scans again.
+  ( flock -w 10 8 || exit 1
+    [ "$(cat "$wf.gen" 2>/dev/null || echo 0)" = "$gen0" ] || { echo 0 > "$stamp"; exit 1; }
+    awk -v promote="$promote" -v gone="$gone" -v checked="$checked" -v mf="$mf" '
+      BEGIN{ split(promote,a," "); for(k in a) P[a[k]]=1; split(gone,b," "); for(k in b) G[b[k]]=1; split(checked,c," "); for(k in c) C[c[k]]=1 }
+      NF{ if ($1 in P) print >> mf; else if ($1 in G) next; else if ($1 in C) late[++m]=$0; else print }
+      END{ for(i=1;i<=m;i++) print late[i] }' "$wf" > "$wf.new" && mv -f "$wf.new" "$wf" && landing_waiting_bump "$wf"
+  ) 8>"$wf.lock" || { exec 7>&-; return 0; }
+  for pr in $promote; do echo "[$(date '+%F %T')] voice-loop #$pr review threads answered - re-queued from voice-waiting.txt" >> "$LANDING_LOG"; done
+  exec 7>&-
+}
+
 landing_requeue_decision(){
   local pr=$1 rc=${2:-} head key marks="$LANDING_HOME/voice-probe-retried.txt"
   if [ "$rc" = 11 ]; then echo drop; return; fi   # parked head already: do not run it again
   if [ "$rc" = 10 ]; then echo drop-held; return; fi   # held: autoland refills it after release
+  if [ "$rc" = 6 ]; then echo drop-waiting; return; fi   # draft or review threads open: re-queued once they are answered
   if [ "$rc" = 12 ]; then echo requeue-front; return; fi
   if [ "$rc" != 4 ]; then echo requeue; return; fi
   head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null); key="$pr:${head:0:12}"

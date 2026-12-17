@@ -56,6 +56,9 @@ with its own README/RUNBOOK and is self-contained.
   stdlib process that records every real list add beside the live path in its OWN store under `~/.zoe/os-shadow/`; never authoritative, owner
   opt-in, never auto-installed or auto-enabled, and inert until `ZOE_OS_LIST_SHADOW=shadow` is also set for zoe-data. zoe-data reaches it ONLY over
   its Unix socket (`services/zoe-data/os_shadow.py`, no import from `labs/`); contract `docs/knowledge/zoe-os-list-shadow.md`).
+  `speed-loop/` -> `labs/speed-loop/speed-loop.{service,timer}` (the guarded response-speed lab window; user-unit templates kept under the
+  lab, never installed by any script, owner opt-in and never auto-enabled; the timer only proposes weekday windows mirrored from `windows.json`,
+  and the service runs `run_window.sh` once per window under the declared limits in `labs/speed-loop/AGENTS.md`).
   No other lab may ship a unit without amending this contract.)
 - ⚠ **`labs/flue-zoe-brain-2x/` AND `labs/flue-zoe-telegram-2x/` ARE AUTO-DEPLOYED.** They
   are the two labs where "it's only a lab directory" is false. `.github/workflows/deploy.yml`
@@ -105,6 +108,13 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
 
 ## Child DOX Index
 
+- `anticipation/` - **the anticipation lab** (`docs/knowledge/anticipation.md`): 35 invented household-days (two adults, a child, a guest;
+  placeholder names), hand-labelled with the offers a thoughtful human assistant would make (`days.py`; `DEV` 18 / `HELD` 17,
+  the held-out ones labelled before the harness first ran), and `run_lab.py`, which runs the engine's PURE modules
+  (`services/zoe-data/anticipation_situations.py` / `_rules.py` / `_learning.py`, imported read-only) and prints precision and
+  recall against the labels, privacy violations from a checker that does not use the engine's clamp (must be 0; non-zero exits
+  1), offers per person per day, and precision / recall after 30 / 90 / 180 simulated days of yes / no feedback. No database, no
+  model, no network; deterministic. Hand-run under the light pre-check lock; never CI-wired. README is the record.
 - `dock-pins-mockup/` — design spec + reproducible mockup for **user-pinned dock
   controls** on the touch panel (`SPEC-dock-pinned-controls.md`, `dock-mockup.html`,
   `shoot.js`). Research only; nothing here is wired to production. Verified against
@@ -562,11 +572,32 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   reads the diff) requires the supervised gate (one sandboxed process per base node, verdict = exit
   status + token; its in-process residual is in the README). Has its
   own AGENTS.md with the Forbidden list. Local net: `python3 -m pytest labs/self-heal/tests` (fake
-  engine, throwaway repos); `e2e_scratch.py` is the synthetic end-to-end proof.
+  engine, throwaway repos; run it in parts); `e2e_scratch.py` is the synthetic end-to-end proof. v4 (lab,
+  fake engine only): the `propose(fault_packet) -> patch` engine protocol, landing with no GitHub
+  (proof on the merged tree, health window, ledger, rollback, kill recovery) and the loop driver
+  (`loop_scratch.py` prints the result JSON with the measures).
 - `memory-claims-lab/` - **the memory-correction golden set's baseline runner** (2026-11-14): `run_baseline.py` scores TODAY'S
   `value_correction` / `memory_quality` / emergency-filing code against `services/zoe-data/tests/fixtures/memory_claims_golden.json`
   on in-memory doubles (no database, no model, no network) as a REPORT (PASS / FAIL / NOT_RUNNABLE), never a gate.
   `baseline-today.json` is the committed score; `test_memory_claims_golden.py` pins it. Synthetic data only.
+- `web-lookup/` - **the privacy-first web lookup's lab proof** (2026-11-14): `run_lab.py` drives a FROZEN 40-question
+  corpus (`corpus.json`, synthetic household, scripted provider responses) through zoe-data's `web_lookup_scrub` ->
+  `web_lookup_provider` (FakeProvider) -> `web_lookup_answer`, called as a library - no network, no model, no database -
+  and reports answered with a source / refused / unavailable / withheld, privacy leaks (must be 0) and injected
+  instructions followed (must be 0); `--negative-control` proves both counters can go red. `report.json` is the
+  committed result; `services/zoe-data/tests/test_web_lookup_lab.py` pins it. README is the record; operator doc
+  `docs/knowledge/web-lookup.md`.
+- `plan-loop/` - **the plan loop lab** (2026-11-14): `corpus.json` is 56 frozen synthetic multi-part asks (reminders, lists, calendar, timers,
+  memory, tool faults, and the adversarial set: child / guest / unrecognised voice / list deletion / repeated tool / planted
+  instructions); `harness.py` runs them through the real `services/zoe-data/plan_loop*.py` with a scripted planner and in-memory
+  tool fakes and prints the numbers (false claims must be 0; ground truth is the fake world). No database, model or network.
+  Local net: `python3 -m pytest labs/plan-loop/test_harness.py`. Record: `docs/knowledge/plan-loop.md`.
+- `first-boot/` - **the first-boot simulator** (2026-11-14; design `docs/architecture/first-boot.md`): drives
+  `services/zoe-data/first_boot.py` (the ordered setup checklist), `first_boot_probe.py` (reads it from the real tables) and the
+  flow script (`lexicons_data/first_boot.json` + `first_boot_en.json`) against a throwaway SQLite store with scripted synthetic
+  people (silence, "later", mistakes, a child answering, walking away, power loss). `--today` makes every step whose mechanism is
+  `missing` fail, so it reports where a buyer stops. Hand-run under `flock /tmp/zoe-precheck.lock`; its own checks are
+  `test_sim.py` (plain asserts, not CI). No live database, model or network.
 - `zoe-os/` — **Zoe OS kernel** (binding local contract: [zoe-os/AGENTS.md](zoe-os/AGENTS.md); `docs/architecture/zoe-os.md`): stdlib Python, SQLite in a temp dir,
   synthetic people. An event spine (closed set of kinds, private by default, durable append, capability-filtered
   subscriptions, bounded queues with lag-to-replay, replay, forget with cascade + on-disk erase + a re-publish
@@ -586,3 +617,6 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `shadow_daemon.py` is the one long-running entry point: the kernel + the lab list, reminder and alarm drivers (plus its own `list.remove` over the list rows) for zoe-data's SHADOW of list add / list remove / reminder create / alarm create (`docs/knowledge/zoe-os-list-shadow.md`, `docs/knowledge/zoe-os-integration.md`),
   started only by the owner-installed `zoe-os-shadow-kernel.service` (see Forbidden); `services/zoe-data/tests/test_os_shadow_contract.py` runs the zoe-data client against it
   and is skipped with a named reason when this lab is absent.
+- [speed-loop/AGENTS.md](speed-loop/AGENTS.md) — unwired single-knob response-speed
+  search with a numeric ledger, declared windows, safe surface loader, fake backend
+  and refusing replay stub. Local net: `test_speed_loop.py` (no ci_safe marker).

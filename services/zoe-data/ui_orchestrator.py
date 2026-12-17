@@ -194,8 +194,17 @@ async def enqueue_ui_action(
         "confirmation_token": confirmation_token if requires_confirmation else None,
     }
     if broadcast:
+        # the delivery re-check's keys (routers/ui_actions._scoped_announce_ok: a member id, the fallback line) stay in the
+        # stored row: the frame a screen receives never carries them
+        frame = message
+        if isinstance(payload, dict) and any(k in payload for k in _ROW_ONLY_PAYLOAD_KEYS):
+            frame = dict(message, payload={k: v for k, v in payload.items() if k not in _ROW_ONLY_PAYLOAD_KEYS})
         if panel_id:
-            await broadcaster.broadcast_to_panel(panel_id, "ui_action", message)
+            await broadcaster.broadcast_to_panel(panel_id, "ui_action", frame)
         else:
-            await broadcaster.broadcast("all", "ui_action", message)
+            await broadcaster.broadcast("all", "ui_action", frame)
     return message
+
+
+#: payload keys kept in the queued row for the server's own delivery checks, never sent to a screen
+_ROW_ONLY_PAYLOAD_KEYS = frozenset({"scope_member", "guest_safe_message"})

@@ -1,5 +1,7 @@
 """scripts/landing - the voice loop's per-cycle decisions (stacked on test_landing_lander_rules.py)."""
 import json
+import signal
+import os
 import shutil
 import subprocess
 import time
@@ -69,8 +71,9 @@ def test_vad_failure_error_or_unproven_speed_is_not_a_speed_only_fail(rig):
 
 def test_other_exit_codes_keep_the_old_requeue_behaviour(rig):
     prs(rig)
-    for rc in ("5", "6", "7", "9", ""):
+    for rc in ("5", "7", "9", ""):
         assert decide(rig, rc=rc) == "requeue"
+    assert decide(rig, rc="6") == "drop-waiting"        # draft / open threads: dropped, re-queued once answered
     assert decide(rig, rc="10") == "drop-held"          # held: dropped, never re-queued (see the cycle test below)
 
 
@@ -84,23 +87,139 @@ def test_voice_loop_cycle_requeues_parks_and_retries(tmp_path):
     heads = {"7": "7" * 40, "8": "8" * 40, "9": "9" * 40, "10": "a" * 40}
     rig.set_state({"prs": {"7": {"headRefOid": heads["7"]}, "8": {"headRefOid": heads["8"]},
                            "9": {"headRefOid": heads["9"], "mergeable": "CONFLICTING"},
-                           "10": {"headRefOid": heads["10"]}}, "threads": {}})
+                           "10": {"headRefOid": heads["10"]}}, "threads": {"8": {"total": 1, "unresolved": [0]}}})
     (rig.home / "voice-pending.txt").write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n9 /w/9 b9 pr9\n10 /w/10 b10 pr10\n")
     snapshot(rig, "7", head=heads["7"], **SPEED_ONLY)                                              # speed-only
     snapshot(rig, "10", head=heads["10"], **dict(SPEED_ONLY, said_vs_did_regressions=["x"]))      # real regression
-    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON)
+    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON,
+                  LANDING_WAITING_EVERY_S="0")
     cycle = lambda: subprocess.run(["bash", str(tmp_path / "landing-copy" / "after_voice_more.sh")], env=env, cwd=rig.repo,
                                    capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     queued = lambda: [ln.split()[0] for ln in (rig.home / "voice-pending.txt").read_text().splitlines()]
     r = cycle()
     assert r.returncode == 0, r.stdout + r.stderr
-    assert queued() == ["7", "8"], "7 retried once, 8 requeued (rc 6); 9 parked (conflict); 10 parked (said-vs-did)"
+    assert queued() == ["7"], "7 retried once, 8 dropped (rc 6, threads open); 9 parked (conflict); 10 parked (said-vs-did)"
     assert (rig.home / "needs-hand-merge.txt").read_text().split()[0] == "9"
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10"]
     r = cycle()                                       # second cycle: 7's retry is spent -> parked too
     assert r.returncode == 0, r.stdout + r.stderr
-    assert queued() == ["8"]
+    assert queued() == []
+    log = (rig.home / "logs" / "land_queue.log").read_text()
+    assert log.count("voice-loop #8 draft or unresolved review thread(s) - dropped") == 1
     assert [ln.split()[0] for ln in (rig.home / "probe-failed.txt").read_text().splitlines()] == ["10", "7"]
+    assert (rig.home / "voice-waiting.txt").read_text().split()[0] == "8", "8 waits (threads still open), not lost"
+    (rig.home / "voice-pending.txt").write_text("8 /w/8 b8 pr8\n")   # an explicit re-queue (relpr) while it waits: it runs now
+    r = cycle()
+    assert (rig.home / "queue-voice-batch.txt").read_text().split()[0] == "8", "an explicit re-queue is not held back"
+    assert (rig.home / "voice-waiting.txt").read_text().split()[0] == "8", "threads still open: rc 6 puts it back in waiting"
+    assert (rig.home / "voice-pending.txt").read_text() == "", "and it does not stay in voice-pending"
+    st = json.loads(rig.state_file.read_text()); st["threads"]["8"] = {"total": 1, "unresolved": []}; rig.set_state(st)
+    r = cycle()                                       # third cycle: 8's threads answered -> re-queued (in line under ZOE_LANDING_ONCE)
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = (rig.home / "logs" / "land_queue.log").read_text()
+    assert log.count("voice-loop #8 review threads answered - re-queued") == 1, log
+    assert (rig.home / "queue-voice-batch.txt").read_text().split()[0] == "8", "answered: 8 is back in this cycle's batch"
+
+
+def test_an_rc6_pr_whose_waiting_lock_times_out_goes_back_in_the_queue(tmp_path):
+    """review round 9: if voice-waiting.txt's lock cannot be had, the rc 6 PR must still get a next place (pending), not vanish."""
+    rig = Rig(tmp_path)
+    (rig.home / "voice-day-ok").write_text(DAY + "\n")
+    shutil.copytree(LANDING, tmp_path / "landing-copy")
+    # the stub lander grabs the waiting lock in the background (after the batch build) and exits 6
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text(
+        '( flock "$ZOE_LANDING_HOME/voice-waiting.txt.lock" sleep 4 >/dev/null 2>&1 & ); sleep 0.5; exit 6\n')
+    rig.set_state({"prs": {"8": {"headRefOid": "8" * 40}}, "threads": {"8": {"total": 1, "unresolved": [0]}}})
+    (rig.home / "voice-pending.txt").write_text("8 /w/8 b8 pr8\n")
+    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON,
+                  LANDING_WAITING_EVERY_S="999999", LANDING_WAITING_LOCK_S="1")
+    r = subprocess.run(["bash", str(tmp_path / "landing-copy" / "after_voice_more.sh")], env=env, cwd=rig.repo,
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (rig.home / "voice-pending.txt").read_text().split()[0] == "8", "lock timed out: back in the queue, not lost"
+    assert not (rig.home / "voice-waiting.txt").exists() or "8 " not in (rig.home / "voice-waiting.txt").read_text()
+    assert "rc 6 but voice-waiting.txt was locked - re-queued instead" in (rig.home / "logs" / "land_queue.log").read_text()
+
+
+def test_the_scan_budget_bounds_the_whole_scan_even_when_a_call_hangs(rig):
+    """review round 9: each GitHub call gets only the budget time left, so a hanging call cannot stretch the scan past it."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n")
+    shim = rig.tmp / "slow-bin"; shim.mkdir()
+    # ignores SIGTERM (kill grace used) and leaves a child outside the kill that holds stdout open (as threads.sh's gh can)
+    (shim / "gh").write_text("#!/bin/bash\ntrap '' TERM\nsetsid sleep 20 &\nsleep 20\n"); (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="5", LANDING_WAITING_CALL_S="2")
+    env["PATH"] = f"{shim}:{env['PATH']}"
+    t0 = time.monotonic()
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert time.monotonic() - t0 < 5.5, "the scan ends inside the 5 s budget, kill grace included (a call starts only with call + 2 s left)"
+    assert wf.read_text().split()[0] in ("7", "8") and (not pf.exists() or pf.read_text() == ""), "nothing promoted, nothing lost"
+    assert subprocess.run(["flock", "-n", f"{wf}.scan", "true"]).returncode == 0, \
+        "review round 15: the leftover child does not hold the scan lock, so the next scan is not stalled"
+
+
+def test_a_pr_whose_thread_check_the_budget_cut_short_keeps_its_place(rig):
+    """review round 10: a PR moves behind unreached ones only once BOTH checks ran; if too little budget is left to START its
+    thread check (a call only starts with its full allowance), it stays FIRST, so its threads are read next time."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n")
+    shim = rig.tmp / "slow-state-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" pr view "*) sleep 2;; esac\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="5", LANDING_WAITING_CALL_S="3")
+    env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert [ln.split()[0] for ln in wf.read_text().splitlines()] == ["7", "8"], "7's threads were never read: it stays first"
+
+
+def test_one_slow_pr_cannot_stall_the_others(rig):
+    """review round 11: a PR whose check times out on its own allowance goes to the END and the scan goes on, so an answered PR
+    behind it is still checked and promoted."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n8 /w/8 b8 pr8\n")
+    shim = rig.tmp / "slow-seven-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" view 7 "*) sleep 20;; esac\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="20", LANDING_WAITING_CALL_S="2")
+    env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert pf.read_text().startswith("8 "), "8 (answered) is promoted despite 7 hanging"
+    assert wf.read_text().split()[0] == "7", "7 stays waiting (its ordering is pinned by the next test)"
+
+
+def test_a_front_requeue_left_over_is_read_first_by_the_next_batch(tmp_path):
+    """review rounds 12-13: when the front rewrite cannot get voice-pending's lock (held elsewhere, times out) it leaves
+    queue-voice-front.txt in place - no unlocked write to pending - and the next batch build reads that file FIRST."""
+    rig = Rig(tmp_path)
+    (rig.home / "voice-day-ok").write_text(DAY + "\n")
+    shutil.copytree(LANDING, tmp_path / "landing-copy")
+    # PR 5: probe passed but not merged (rc 12 -> front); the stub also holds voice-pending's lock for 4 s from the background,
+    # so the loop's front rewrite (1 s lock wait) times out
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text(
+        'case "$1" in 5) ( flock "$ZOE_LANDING_HOME/voice-pending.txt.lock" sleep 4 >/dev/null 2>&1 & ); sleep 0.5; exit 12;; esac; exit 0\n')
+    rig.set_state({"prs": {"5": {"headRefOid": "5" * 40}, "6": {"headRefOid": "6" * 40}}})
+    (rig.home / "voice-pending.txt").write_text("5 /w/5 b5 pr5\n")
+    env = rig.env(ZOE_LANDING_ONCE="1", ZOE_LANDING_LOOP_SLEEP="0", ZOE_LANDING_NO_BUSY_WAIT="1", ZOE_LANDING_NOW_EPOCH=NOON,
+                  LANDING_WAITING_EVERY_S="999999", LANDING_PENDING_LOCK_S="1")
+    cycle = lambda: subprocess.run(["bash", str(tmp_path / "landing-copy" / "after_voice_more.sh")], env=env, cwd=rig.repo,
+                                   capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    r = cycle()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (rig.home / "queue-voice-front.txt").read_text().split()[0] == "5", "rewrite timed out: the front file is kept"
+    assert "5 " not in (rig.home / "voice-pending.txt").read_text(), "and nothing was written to pending without the lock"
+    time.sleep(4)                                                     # the other holder lets go
+    (rig.home / "voice-pending.txt").write_text("6 /w/6 b6 pr6\n")
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text("exit 0\n")
+    r = cycle()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [ln.split()[0] for ln in (rig.home / "queue-voice-batch.txt").read_text().splitlines()] == ["5", "6"], "front first"
+    assert (rig.home / "queue-voice-front.txt").read_text() == ""
 
 
 def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
@@ -110,7 +229,7 @@ def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     rig = Rig(tmp_path)
     (rig.home / "voice-day-ok").write_text(DAY + "\n")
     shutil.copytree(LANDING, tmp_path / "landing-copy")
-    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text("exit 6\n")       # the un-held PR: plain requeue
+    (tmp_path / "landing-copy" / "land_voice_pr.sh").write_text("exit 5\n")       # the un-held PR: plain requeue
     rig.set_state({"prs": {"7": {"headRefOid": "7" * 40}, "8": {"headRefOid": "8" * 40}}, "threads": {}})
     (rig.home / "coord").mkdir(exist_ok=True)
     (rig.home / "coord" / "hold.txt").write_text("7\n")
@@ -122,7 +241,7 @@ def test_a_held_pr_is_dropped_from_the_batch_not_requeued_forever(tmp_path):
     for _ in range(2):                                   # stays dropped on the next cycle too
         r = cycle()
         assert r.returncode == 0, r.stdout + r.stderr
-        assert queued() == ["8"], "7 (held) dropped; 8 (rc 6) requeued"
+        assert queued() == ["8"], "7 (held) dropped; 8 (rc 5) requeued"
     log = (rig.home / "logs" / "land_queue.log").read_text()
     assert log.count("voice-loop #7 on a hold list - dropped") == 1
 
@@ -259,6 +378,125 @@ def test_autoland_queues_a_voice_pr_but_not_a_head_the_loop_parked(rig):
     (rig.home / "probe-failed-heads.txt").write_text(f"7:{HEAD[:12]}\n")
     run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
     assert pending.read_text() == "", "a parked head must not be refilled"
+
+
+def test_autoland_leaves_a_waiting_voice_pr_to_the_voice_loop(rig):
+    """rc 6 moves the PR to voice-waiting.txt; autoland must not put it straight back (the 12-15 spin). A voice PR that is not
+    waiting is queued exactly as on main, open threads or not (the lander's own rc 6 then parks it in voice-waiting.txt)."""
+    prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
+    st = json.loads(rig.state_file.read_text())
+    st["threads"]["7"] = {"total": 2, "unresolved": [1]}
+    rig.set_state(st)
+    pending = rig.home / "voice-pending.txt"
+    (rig.home / "voice-waiting.txt").write_text("7 /w/7 b7 pr7\n")
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert not pending.exists() or pending.read_text() == "", "waiting: left to the voice loop"
+    (rig.home / "voice-waiting.txt").write_text("")
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert pending.read_text().startswith("7 "), "control: not waiting -> queued as on main"
+
+
+def test_autoland_skips_a_pr_of_a_running_voice_batch(rig):
+    """between the pending truncate and the PR's rc 6 move to waiting, autoland must not re-append it (review round 8):
+    while the voice loop holds the batch lock, a batch PR is skipped; once released, it is queued as on main."""
+    prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
+    pending = rig.home / "voice-pending.txt"
+    (rig.home / "queue-voice-batch.txt").write_text("7 /w/7 b7 pr7\n")
+    live = rig.home / "queue-voice-batch.live"
+    holder = subprocess.Popen(["flock", str(rig.home / "voice-batch.lock"), "sleep", "30"], start_new_session=True)
+    try:
+        import time
+        for _ in range(50):
+            if subprocess.run(["flock", "-n", str(rig.home / "voice-batch.lock"), "true"]).returncode: break
+            time.sleep(0.1)
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert pending.read_text().startswith("7 "), "review round 15: lock held but no live marker = a build in progress; the file is the OLD batch"
+        pending.write_text("")
+        live.write_text("")
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert pending.read_text() == "", "batch running: autoland leaves it to the voice loop"
+        (rig.home / "queue-voice-batch.txt").write_text("99 /w/99 b99 pr99\n")   # a batch of OTHER PRs (review round 10)
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert pending.read_text().startswith("7 "), "not in the running batch: queued as on main, not delayed"
+        pending.write_text("")
+        (rig.home / "queue-voice-batch.txt").write_text("7 /w/7 b7 pr7\n")
+    finally:
+        os.killpg(holder.pid, signal.SIGKILL); holder.wait()   # the sleep child holds the lock too
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert pending.read_text().startswith("7 "), "control: batch lock free -> queued as on main"
+
+
+def test_autoland_appends_only_under_the_pending_lock(rig):
+    """review round 11: autoland's append holds voice-pending's lock (which the loop takes to read+empty and to rewrite pending),
+    so while that lock is held elsewhere autoland appends nothing (left for its next pass) instead of racing the rewrite."""
+    prs(rig, files=["services/zoe-data/routers/voice_tts.py"])
+    pending = rig.home / "voice-pending.txt"
+    holder = subprocess.Popen(["flock", str(rig.home / "voice-pending.txt.lock"), "sleep", "30"], start_new_session=True)
+    try:
+        for _ in range(50):
+            if subprocess.run(["flock", "-n", str(rig.home / "voice-pending.txt.lock"), "true"]).returncode: break
+            time.sleep(0.1)
+        run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+        assert not pending.exists() or pending.read_text() == "", "pending lock held: no unlocked append"
+    finally:
+        os.killpg(holder.pid, signal.SIGKILL); holder.wait()
+    run_once(rig, "autoland.sh", rig.repo, ZOE_LANDING_REPO=str(REPO))
+    assert pending.read_text().startswith("7 "), "control: lock free -> queued"
+
+
+def test_a_pr_whose_call_timed_out_goes_behind_unreached_ones(rig):
+    """review round 14: a PR whose own call timed out is rotated BEHIND the PRs the budget did not reach (so it cannot stay first
+    and stall them every scan). 7 hangs (ignores SIGTERM: 2 s + 1 s kill grace); with a 6 s budget, 9 is never reached."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n9 /w/9 b9 pr9\n")
+    shim = rig.tmp / "hung-seven-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\ncase " $* " in *" view 7 "*) trap "" TERM; setsid sleep 20 & sleep 20;; esac\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="6", LANDING_WAITING_CALL_S="2")
+    env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert [ln.split()[0] for ln in wf.read_text().splitlines()] == ["9", "7"], "9 (unreached) first, 7 (timed out) behind"
+
+
+def test_a_scan_that_raced_a_waiting_change_is_thrown_away(rig):
+    """the promoter decides outside the lock; if the waiting file changed meanwhile (an explicit re-queue ran the PR and put a
+    FRESH rc 6 entry back), its stale result must not be applied, and the next cycle scans again (review round 8)."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n")
+    # a gh wrapper first on PATH bumps the generation during the scan, as a concurrent landing_waiting_add would
+    shim = rig.tmp / "racing-bin"; shim.mkdir()
+    (shim / "gh").write_text(f'#!/bin/bash\n. "{LANDING}/landing_lib.sh"; landing_waiting_bump "{wf}"\nexec "{rig.bin}/gh" "$@"\n')
+    (shim / "gh").chmod(0o755)
+    env = rig.env(LANDING_WAITING_EVERY_S="300"); env["PATH"] = f"{shim}:{env['PATH']}"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=env, capture_output=True, text=True, timeout=60)
+    assert wf.read_text().startswith("7 ") and (not pf.exists() or pf.read_text() == ""), "stale scan: nothing promoted"
+    assert (wf.parent / "voice-waiting.txt.checked").read_text().strip() == "0", "the stamp is reset so the next cycle re-scans"
+    subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                   env=rig.env(LANDING_WAITING_EVERY_S="300"), capture_output=True, text=True, timeout=60)
+    assert pf.read_text().startswith("7 ") and wf.read_text() == "", "control: an undisturbed scan promotes"
+
+
+def test_waiting_checks_are_rate_limited(rig):
+    """the per-cycle waiting re-check must not add GitHub calls to every voice batch: once per LANDING_WAITING_EVERY_S."""
+    prs(rig)
+    wf, pf = rig.home / "voice-waiting.txt", rig.home / "voice-promoted.txt"
+    wf.write_text("7 /w/7 b7 pr7\n")
+    call = lambda: subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                                  env=rig.env(LANDING_WAITING_EVERY_S="300"), capture_output=True, text=True, timeout=60)
+    call()
+    assert pf.read_text().startswith("7 ") and wf.read_text() == "", "first call checks (threads clear) and moves it to promoted"
+    pf.write_text(""); wf.write_text("7 /w/7 b7 pr7\n")
+    n = len(rig.gh_calls()); call()
+    assert len(rig.gh_calls()) == n and pf.read_text() == "", "second call inside the window makes no GitHub call"
+    over = lambda: subprocess.run(["bash", "-c", f'. "{LANDING}/landing_lib.sh"; landing_promote_waiting "{wf}" "{pf}"'],
+                                  env=rig.env(LANDING_WAITING_EVERY_S="0", LANDING_WAITING_BUDGET_S="0"),
+                                  capture_output=True, text=True, timeout=60)
+    n = len(rig.gh_calls()); over()
+    assert len(rig.gh_calls()) == n and wf.read_text().startswith("7 "), "budget spent: the scan stops, entries stay waiting"
 
 
 # ---- second review round (2026-10-29) ----------------------------------------------------------------------------
