@@ -200,12 +200,24 @@ async def test_a_relative_date_retried_on_a_later_day_is_the_same_request(rid_wo
 
 
 @pytest.mark.asyncio
-async def test_a_different_time_under_the_same_id_is_refused_even_when_the_date_cannot_be_resolved(rid_world):
-    """A changed due time, or a date that no longer normalises, must refuse (fail closed), never replay."""
+async def test_a_different_time_under_the_same_id_is_refused_even_when_the_date_cannot_be_resolved(rid_world, monkeypatch):
+    """A changed due time, or a date that no longer normalises, must refuse (fail closed), never replay.
+
+    The household clock is pinned to 22:59, the minute at which "an hour from now" is 23:59: the "different" time is derived
+    from the stored one, so it can never equal it (it was a fixed "23:59" and the test failed for that one minute of the day)."""
+    import proactive.triggers.reminder_scan as scan_mod
+    from datetime import datetime, timedelta
+
+    day = (datetime.now(scan_mod._ZOE_TZ) + timedelta(days=2)).date()      # a future day: the past-time check reads the real clock
+    pinned = datetime(day.year, day.month, day.day, 22, 59, tzinfo=scan_mod._ZOE_TZ)
+    monkeypatch.setattr(scan_mod, "zoe_now", lambda now_utc=None: pinned)
     w = rid_world
     d, t = _at(1.0)
+    assert t == "23:59"
+    other_time = f"{(int(t[:2]) + 1) % 24:02d}:{t[3:]}"
+    assert other_time != t
     await svc.create_reminder_record(ReminderCreate(title="x", due_date=d, due_time=t, request_id="req-9"), user=_ACTOR, db=w.db)
-    for kw in ({"due_time": "23:59"}, {"due_date": "not a date"}, {"recurring_pattern": "daily"}, {"category": "work"}):
+    for kw in ({"due_time": other_time}, {"due_date": "not a date"}, {"recurring_pattern": "daily"}, {"category": "work"}):
         args = {"title": "x", "due_date": d, "due_time": t, "request_id": "req-9", **kw}
         with pytest.raises(HTTPException) as exc:
             await svc.create_reminder_record(ReminderCreate(**args), user=_ACTOR, db=w.db)

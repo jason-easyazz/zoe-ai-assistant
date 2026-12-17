@@ -88,8 +88,8 @@ BEFORE_THE_DOOR = {
         "INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, NOW())",
         "COMMIT",
         "SELECT * FROM reminders WHERE id = ?"],
-    # the brain tools' rows (``tests/fixtures/reminders_as_on_main.json``: the same statements, there with their values)
-    "tool_update_reminder_record": ["UPDATE reminders SET title=?,updated_at=NOW() WHERE id=? AND user_id=?"],
+    # the brain's delete tool's row (``tests/fixtures/reminders_as_on_main.json``: the same statement, there with its values). The
+    # edit tool has no row of its own any more: it calls ``update_reminder_record`` (own rows only), the door above.
     "tool_delete_reminder_record": ["UPDATE reminders SET deleted=1, is_active=0, updated_at=NOW() WHERE id=? AND user_id=?"],
 }
 
@@ -156,9 +156,7 @@ DOORS = {
     "delete_reminder_record": ("reminder.delete", lambda db, who: rs.delete_reminder_record(db, _actor(who), RID)),
     "snooze_reminder_record": ("reminder.snooze", lambda db, who: rs.snooze_reminder_record(db, _actor(who), RID, 10)),
     "acknowledge_reminder_record": ("reminder.done", lambda db, who: rs.acknowledge_reminder_record(db, _actor(who), RID)),
-    # the brain's MCP tools: their own rows (kept as on main), behind the same door
-    "tool_update_reminder_record": ("reminder.edit", lambda db, who: rs.tool_update_reminder_record(
-        db, user_id=who, reminder_id=RID, fields={"title": WORD + " two"})),
+    # the brain's MCP delete tool: its own row (kept as on main), behind the same door
     "tool_delete_reminder_record": ("reminder.delete", lambda db, who: rs.tool_delete_reminder_record(db, user_id=who, reminder_id=RID)),
 }
 
@@ -262,8 +260,8 @@ async def test_every_door_asks_once_with_ids_only_and_reports_done(door, caplog,
     not only that a report and a write both exist (review round 4).
 
     Controls run: with the ``_gate`` call removed from one door (delete), its case fails at ``len(asks) == 1``;
-    ``kernel_door.report(asked, "done")`` put before ``async with _reported(asked)`` in ``delete_reminder_record`` and in
-    ``tool_update_reminder_record`` (done told before the write) -> those two cases fail at the order assertion."""
+    ``kernel_door.report(asked, "done")`` put before ``async with _reported(asked)`` in ``delete_reminder_record`` (done told
+    before the write) -> that case fails at the order assertion."""
     verb = DOORS[name][0]
     db = DB(owner=KID, visibility="family")
     send = os_shadow.report_door
@@ -283,8 +281,8 @@ async def test_every_door_asks_once_with_ids_only_and_reports_done(door, caplog,
     assert all(i < told for i, s in enumerate(db.sql) if s == "COMMIT"), (told, db.sql)
     (ask,) = door.ops("door_ask")
     assert set(ask) == {"area", "verb", "person", "target", "owner", "visibility", "stamps"}
-    # the edit and delete tools touch only the member's OWN row and never read it: its visibility is not told (the owner may anyway)
-    told = "private" if name in ("tool_update_reminder_record", "tool_delete_reminder_record") else "household"
+    # the delete tool touches only the member's OWN row and never reads it: its visibility is not told (the owner may anyway)
+    told = "private" if name == "tool_delete_reminder_record" else "household"
     assert (ask["area"], ask["verb"], ask["person"], ask["owner"], ask["visibility"]) == ("reminders", verb, KID, KID, told)
     assert ask["stamps"] == {KID: os_shadow.erase_stamp(KID)}
     assert (ask["target"] == RID) is (name != "create_reminder_record") and len(ask["target"]) <= 80
@@ -390,8 +388,8 @@ async def test_a_write_that_fails_is_reported_failed_never_done(door):
 
 
 # ---- ordered against a forget: the stamps are taken before anything that names the owner is read ----------------------------------
-#: the doors that READ who the reminder is for (the others are told: create, and the edit and delete tools' own-row statements)
-READS_THE_OWNER = sorted(n for n in DOORS if n not in ("create_reminder_record", "tool_update_reminder_record", "tool_delete_reminder_record"))
+#: the doors that READ who the reminder is for (the others are told: create, and the delete tool's own-row statement)
+READS_THE_OWNER = sorted(n for n in DOORS if n not in ("create_reminder_record", "tool_delete_reminder_record"))
 
 
 @pytest.mark.parametrize("name", READS_THE_OWNER)

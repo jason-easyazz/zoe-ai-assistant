@@ -75,7 +75,7 @@ def hdb(tmp_path, monkeypatch):
     sent, woke = [], []
 
     class _Broadcaster:
-        async def broadcast_to_panel(self, panel_id, event, data):
+        async def broadcast_to_panel(self, panel_id, event, data, **_kw):
             sent.append((panel_id, event, data))
             return 1
 
