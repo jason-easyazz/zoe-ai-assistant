@@ -3795,11 +3795,15 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
+        # ZOE_MEMORY_IMPLICIT_SUPERSEDE on: stamp the digest with when this turn was said (now, before any extraction), not when
+        # its extraction finishes, so the nightly re-read never sees this turn's own rows as a later statement. Off: one flag read.
+        from typed_env import env_bool as _env_bool
+        _turn_kw = {"turn_at": time.time()} if _env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else {}
         _mx_results = await asyncio.gather(
             _mi(user_text, reply, user_id=user_id, session_id=session_id,
                 source="voice_regex", auto_approve=True, **_verdict_kw),
             _td(user_id, user_text, reply, session_id=session_id,
-                source="voice_turn_digest", **_verdict_kw),
+                source="voice_turn_digest", **_verdict_kw, **_turn_kw),
             # USER TEXT ONLY — never mine the assistant reply for facts
             # (poisoned-store bug 2026-07-07: Zoe's own sentences were stored
             # as approved user memories; see the matching comment in

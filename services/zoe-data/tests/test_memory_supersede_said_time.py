@@ -269,6 +269,51 @@ def test_chat_marks_the_turn_time_only_with_the_flag_on(monkeypatch):
     assert isinstance(run(True), float)                                       # control: on -> set
 
 
+def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
+    """The voice post-turn digest gets ``turn_at`` (the turn's own time) with the flag on, and the exact old call with it off."""
+    import time
+
+    import memory_digest
+    import memory_extractor
+    import person_extractor
+    import person_extractor_llm
+    import latent_intent_detector
+    import struggle_detector
+    from routers import voice_tts as v
+
+    seen: list[dict] = []
+
+    async def digest(*_a, **kw):
+        seen.append(kw)
+        return {}
+
+    async def quiet(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(memory_digest, "run_turn_digest", digest)
+    monkeypatch.setattr(memory_extractor, "extract_and_ingest", quiet)
+    monkeypatch.setattr(person_extractor, "process_text", quiet)
+    monkeypatch.setattr(person_extractor_llm, "process_text_llm", quiet)
+    monkeypatch.setattr(latent_intent_detector, "detect_and_store", quiet)
+    monkeypatch.setattr(struggle_detector, "observe", lambda *a, **k: False)
+    monkeypatch.setattr(v, "_spawn_bg", lambda coro: asyncio.get_event_loop().create_task(coro))
+
+    async def go():
+        await v._run_voice_memory_passes("I take my coffee black.", "Noted.", UID, "voice-panel-s1")
+        await asyncio.sleep(0)
+
+    for flag, expect in (("1", True), ("0", False)):
+        seen.clear()
+        monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", flag)
+        t0 = time.time()
+        asyncio.run(go())
+        assert len(seen) == 1, seen
+        if expect:
+            assert t0 <= seen[0]["turn_at"] <= time.time()
+        else:
+            assert "turn_at" not in seen[0]
+
+
 def test_two_undated_facts_are_still_resolved():
     """Rows with no time at all are not skipped: the pair is still made (the id decides), and the store gate does not
     refuse it (unknown is not "earlier")."""
