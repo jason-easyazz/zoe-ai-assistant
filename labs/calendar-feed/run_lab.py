@@ -257,6 +257,38 @@ async def scenario(d: _Db, srv: FeedServer) -> list:
     return rows
 
 
+#: the documented outcome of each step (README "Result"): step -> (outcome, code, seen, created, updated, unchanged, deleted,
+#: pruned, skipped, suppressed, rrule_unsupported, events after). Step 10: (rows removed, rows left in every table).
+EXPECTED = {
+    "1 create": ("ok", "-", 5, 5, 0, 0, 0, 0, 0, 0, 0, 5),
+    "2 unchanged (304)": ("ok", "-", 0, 0, 0, 5, 0, 0, 0, 0, 0, 5),
+    "3 unchanged (same sha256)": ("ok", "-", 0, 0, 0, 5, 0, 0, 0, 0, 0, 5),
+    "4 change": ("ok", "-", 5, 0, 1, 4, 0, 0, 0, 0, 0, 5),
+    "5 remote delete": ("ok", "-", 4, 0, 0, 4, 1, 0, 0, 0, 0, 4),
+    "6 empty feed: guard holds": ("partial", "suspect_empty", 0, 0, 0, 0, 0, 0, 0, 0, 0, 4),
+    "7 empty again: confirmed": ("ok", "-", 0, 0, 0, 0, 4, 0, 0, 0, 0, 0),
+    "8 back": ("ok", "-", 5, 5, 0, 0, 0, 0, 0, 0, 0, 5),
+    "9 forgotten event resent": ("ok", "-", 6, 1, 0, 4, 0, 0, 0, 1, 0, 5),
+}
+EXPECTED_DISCONNECT = ("6", 0)
+
+
+def check(rows) -> list:
+    """The steps whose result differs from ``EXPECTED`` (empty = every documented outcome held)."""
+    bad = []
+    for r in rows:
+        if r[0] == "10 disconnect":
+            got = (r[2], r[-1])
+            want = EXPECTED_DISCONNECT
+        else:
+            got, want = tuple(r[1:]), EXPECTED.get(r[0])
+        if got != want:
+            bad.append(f"{r[0]}: expected {want}, got {got}")
+    if [r[0] for r in rows] != [*EXPECTED, "10 disconnect"]:
+        bad.append("the steps that ran are not the documented ones")
+    return bad
+
+
 def print_table(rows):
     head = ("step", *COLS[:2], *COLS[2:], "events")
     widths = [max(len(str(r[i])) for r in [head, *rows]) for i in range(len(head))]
@@ -341,9 +373,12 @@ def main() -> int:
         print_table(rows)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    bad = check(rows)
+    for line in bad:
+        print("MISMATCH " + line)
     if a.big:
         measure(a.big)
-    return 0
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

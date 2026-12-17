@@ -86,6 +86,10 @@ async def forget_user(user_id: str) -> int:
             async with get_compat_db() as db:
                 async with db.transaction():
                     cur = await db.execute(_EVENTS, (uid, uid))
+                    # UNFLAGGED on purpose (not behind ZOE_CALENDAR_FEED): forget completeness - an anticipation offer about one of
+                    # the member's events otherwise outlives their delete. Cost: one read of the member's OWN offers per member
+                    # delete that has events (none when they have none), never per turn; the event id is only inside the offer's
+                    # JSON slots, so the read is narrowed by member and action type in SQL and by event id in Python.
                     n += await withdraw_event_offers(db, uid, [r[0] for r in await cur.fetchall()])
                     # ``events.series_id`` references ``events(id) ON DELETE CASCADE`` and nothing makes a series' parent and
                     # children share an owner or a visibility: every occurrence that is KEPT (another member's, or a shared

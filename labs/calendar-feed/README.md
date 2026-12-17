@@ -12,7 +12,8 @@ ICAL=$(dirname "$(find ~/.cache/uv -maxdepth 4 -type d -name 'icalendar-*.dist-i
 PYTHONPATH=$ICAL flock -x -w 14000 /tmp/zoe-test-lane.lock python3 labs/calendar-feed/run_lab.py --big 5
 ```
 
-`icalendar` is not installed on the box (CI pins it). The command above puts a cached uv copy (7.3.0) on `PYTHONPATH` for this
+The script checks every step against the table below (`EXPECTED` in `run_lab.py`) and exits 1, printing a `MISMATCH` line
+per step, when any differs. `icalendar` is not installed on the box (CI pins it). The command above puts a cached uv copy (7.3.0) on `PYTHONPATH` for this
 one run and installs nothing.
 
 ## Rails

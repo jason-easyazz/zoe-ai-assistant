@@ -951,6 +951,25 @@ def test_a_forget_that_leaves_the_row_says_false(db, monkeypatch):
     assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (target,)) == 1
 
 
+def test_a_member_delete_with_the_feed_off_leaves_no_offer_about_their_events(db, monkeypatch):
+    """Unflagged on purpose: with ``ZOE_CALENDAR_FEED`` off (no feed, plain local events) a member delete withdraws the member's
+    anticipation offers about their events; another member's offers, and the member's offers of another kind, stay. On main the
+    offer outlived the delete. Control: with ``withdraw_event_offers`` stubbed out (main's behaviour) this fails."""
+    monkeypatch.delenv("ZOE_CALENDAR_FEED", raising=False)
+    for eid_, owner in (("ev-ann", "ann"), ("ev-ben", "ben")):
+        db.conn.execute("INSERT INTO events (id, user_id, title, start_date, visibility) VALUES (?, ?, 'Dentist', '2026-12-20', "
+                        "'personal')", (eid_, owner))
+    offer(db, "ann", "ev-ann", "off-ann")
+    offer(db, "ben", "ev-ben", "off-ben")
+    offer(db, "ben", "ev-ann", "off-ben-about-ann")                   # another member's offer: never touched by Ann's delete
+    db.conn.execute("INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, offer_phrase, created_at) "
+                    "VALUES ('keep', 'ann', 's', 'list_add', 'x', 'x', 'x')")
+    db.conn.commit()
+    run(calendar_forget.forget_user("ann"))
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0
+    assert {r[0] for r in db.rows("SELECT id FROM pending_suggestions")} == {"off-ben", "off-ben-about-ann", "keep"}
+
+
 @needs_ics
 def test_forget_me_after_a_sync_reaches_every_feed_row_and_offer(db):
     a = account()
