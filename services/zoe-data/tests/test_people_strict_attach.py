@@ -363,6 +363,22 @@ async def test_the_same_unknown_person_can_still_be_corrected(db, store, monkeyp
     assert store.current(SLUG) == [second]
 
 
+async def test_a_matching_role_beside_a_conflicting_one_does_not_replace_another_unknown_persons_fact(db, store, monkeypatch):
+    """Review (Codex P1, #2746): the new words give "Sam" the stored row's role AND a conflicting one ("my nephew Sam likes
+    trains. my boss Sam's birthday is 9 June" names two Sams). That is not the same unknown Sam: the nephew's birthday is
+    kept and the boss's is stored beside it. Control (same test): the same role alone still corrects (one current row).
+    Negative control: with ``_same_unknown_person`` accepting ANY matching role (the old ``any``) -> red (one row left)."""
+    _set(monkeypatch, True)
+    await pe.process_text("my nephew Sam's birthday is 3 March", user_id=U, db=db)
+    await pe._ingest_to_mempalace("Sam's birthday is 9 June", U, "Sam", None, pattern_type="birthday",
+                                  source_excerpt="my nephew Sam likes trains. my boss Sam's birthday is 9 June")
+    assert store.current(SLUG) == ["Sam's birthday is 3 March", "Sam's birthday is 9 June"]
+    row = type("Row", (), {"metadata": {"source_excerpt": "my nephew Sam's birthday is 3 March"},
+                           "text": "Sam's birthday is 3 March"})()
+    assert pe._same_unknown_person(row, "Sam", "my nephew Sam likes trains. my boss Sam's birthday is 9 June") is False
+    assert pe._same_unknown_person(row, "Sam", "my nephew Sam's birthday is 4 March") is True
+
+
 async def test_a_known_person_never_swallows_the_rows_of_the_unknown_ones(db, store, monkeypatch):
     """A birthday was said for an unknown Sam (slug row). Later a contact "Sam" exists and gets a different birthday:
     the slug row must stay as it was (it may be another Sam's); the contact gets its own row. Flag off: whatever main does today

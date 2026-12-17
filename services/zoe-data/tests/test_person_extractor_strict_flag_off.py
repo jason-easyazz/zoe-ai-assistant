@@ -46,8 +46,9 @@ async def test_reconcile_flag_off_one_read_and_no_helpers(spied, entity_id):
         async def review(self, *a, **k):
             return None
 
-    await pe._reconcile_same_kind_entity_row(Svc(), "Ana: birthday 4 June", USER, "Ana", entity_id, "birthday", "t")
-    assert len(spied) == 1
+    await pe._reconcile_same_kind_entity_row(Svc(), "Ana: birthday 4 June", USER, "Ana", entity_id, "birthday", "t",
+                                             strict=False)
+    assert len(spied) == 0          # the caller's one read is passed in; this never re-reads
 
 
 @pytest.mark.asyncio
@@ -78,3 +79,52 @@ async def test_edge_path_flag_off_one_read_and_no_helpers(spied):
         await db.close()
     assert n == 1
     assert len(spied) == 1
+
+
+@pytest.mark.asyncio
+async def test_full_fact_write_flag_off_reads_the_flag_once(spied, monkeypatch):
+    """Review (Codex, #2746): the WHOLE fact write (entry, same-kind reconcile, text reconcile onto a slug row) reads
+    ZOE_PEOPLE_STRICT_ATTACH once at the entry point and passes it down; it used to read it up to three times."""
+    import memory_quality
+    import memory_service
+
+    slug_row = _Row(id="r2", text="Ana: likes coffee",
+                    metadata={"entity_type": "person_pending", "entity_id": "slug:ana", "pattern_type": "preference"})
+    calls = []
+
+    class Svc:
+        async def list_by_entity(self, user_id, ids):
+            calls.append("list_by_entity")
+            return []               # no same-kind row: on to the text reconcile
+
+        async def get(self, mem_id):
+            calls.append("get")
+            return slug_row         # the reconcile target is this name's slug row (the third read used to be here)
+
+    async def _none(*a, **k):
+        return False
+
+    async def _kind_guard(*a, **k):
+        return False, None
+
+    async def _reconcile(*a, **k):
+        return "skip", "r2"
+
+    monkeypatch.setattr(pe, "_opted_out", _none)
+    monkeypatch.setattr(pe, "_names_forgotten", _none)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: Svc())
+    monkeypatch.setattr(memory_quality, "kind_guard", _kind_guard)
+    monkeypatch.setattr(memory_quality, "reconcile_for_ingest", _reconcile)
+    db = await _open_db()
+    try:
+        wrote = await pe.apply_person_fact("Ana", "preference", "Ana likes tea", user_id=USER, source="t", db=db)
+    finally:
+        await db.close()
+    assert calls == ["list_by_entity", "get"]          # the whole path ran: both reconcile steps were reached
+    assert wrote is True
+    assert len(spied) == 1
+
+    # Counting control: the same ingest with no value handed down reads the flag itself, and the counter sees it.
+    calls.clear()
+    assert await pe._ingest_to_mempalace("Ana likes tea", USER, "Ana", None, pattern_type="preference") == "r2"
+    assert calls == ["list_by_entity", "get"] and len(spied) == 2

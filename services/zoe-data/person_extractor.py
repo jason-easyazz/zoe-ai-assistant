@@ -811,7 +811,10 @@ def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -
                 return True
         new = _stated_roles(person_name, excerpt)
         old = _stated_roles(person_name, f"{meta.get('source_excerpt') or ''}\n{row_text}")
-        return bool(new and old) and _roles_agree(new, " ".join(sorted(old)))
+        # unambiguous agreement, both ways: one matching role never outweighs a conflicting one in the same words ("my nephew
+        # Sam likes trains. my boss Sam's birthday is ..." names two Sams), as on the known-person and split-slug paths
+        return bool(new and old) and _roles_agree(new, " ".join(sorted(old)), every=True) \
+            and _roles_agree(old, " ".join(sorted(new)), every=True)
     except Exception:  # noqa: BLE001 - unreadable is not "the same person"
         return False
 
@@ -827,13 +830,16 @@ async def _reconcile_same_kind_entity_row(
     source_excerpt: Optional[str] = None,
     session_id: Optional[str] = None,
     origin: Optional[str] = None,
+    *,
+    strict: bool,
 ) -> Optional[str]:
     """Supersede/skip against an existing row of the SAME person + SAME kind.
 
     Returns the surviving mem_id when the candidate was handled here (skip or
     supersede), or None to fall through to the text reconcile + plain ingest.
+    ``strict`` is ``ZOE_PEOPLE_STRICT_ATTACH`` as read ONCE by the write's entry point (never re-read here);
+    off = main's behaviour with no new lookup or computation.
     """
-    strict = strict_attach_enabled()      # the ONE flag read; off = main's behaviour with no new lookup or computation
     slug = f"slug:{person_name.lower().replace(' ', '_')}"
     entity_ids = [e for e in (entity_id, slug) if e]
     known = _is_person_id(entity_id) if strict else False
@@ -960,8 +966,12 @@ async def _ingest_to_mempalace(
     pattern_type: Optional[str] = None,
     source_excerpt: Optional[str] = None,
     origin: Optional[str] = None,
+    strict: Optional[bool] = None,
 ) -> Optional[str]:
     """Write one fact to MemPalace and return the mem_id.
+
+    ``strict``: ``ZOE_PEOPLE_STRICT_ATTACH`` as the entry point already read it (one read per fact write, passed down to
+    every strict check below); ``None`` = this call reads it once itself.
 
     ``origin`` names the real writer when it is finer than the lane ``source`` (the LLM half
     of the person extractor shares ``source="conversation"`` with the regex half).
@@ -975,6 +985,8 @@ async def _ingest_to_mempalace(
     parseable attribute for text reconciliation, so same-person + same-kind
     supersession is decided by linkage instead (QA follow-up 2026-07-13).
     """
+    if strict is None:
+        strict = strict_attach_enabled()
     try:
         # Quality gate: this LLM person-extraction path was writing transcript
         # echoes as facts ("Zoe: is being addressed in a conversation"). Drop
@@ -1007,7 +1019,7 @@ async def _ingest_to_mempalace(
             try:
                 handled = await _reconcile_same_kind_entity_row(
                     svc, text, user_id, person_name, entity_id, pattern_type, source,
-                    source_excerpt, session_id, origin,
+                    source_excerpt, session_id, origin, strict=strict,
                 )
             except Exception as exc:
                 logger.debug(
@@ -1050,7 +1062,7 @@ async def _ingest_to_mempalace(
                     str(meta.get("entity_type") or "") in ("person", "person_pending")
                     and str(meta.get("entity_id") or "") in {e for e in (entity_id, slug) if e}
                 )
-                if acceptable and strict_attach_enabled() and str(meta.get("entity_id") or "") == slug:
+                if acceptable and strict and str(meta.get("entity_id") or "") == slug:
                     # strict attach: a slug row belongs to whoever was called that name - never folded into a known
                     # person, and replaced for an unknown one only when the words show it is the same person
                     acceptable = (not _is_person_id(entity_id)) and (
@@ -1769,7 +1781,8 @@ async def apply_person_fact(
             await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis="ambiguous_name",
                                     extra={"ambiguous_name": name, "fact_type": pattern_type})
             return False
-        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "") if strict_attach_enabled() else ""
+        _strict = strict_attach_enabled()      # the ONE flag read for this fact write, passed down to the ingest
+        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "") if _strict else ""
         if _basis:
             # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
             logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
@@ -1790,6 +1803,7 @@ async def apply_person_fact(
             pattern_type=pattern_type,
             source_excerpt=source_excerpt,
             origin=origin,
+            strict=_strict,
         )
 
         if mem_id == AUTHORITY_BLOCKED:
@@ -2037,6 +2051,7 @@ async def process_text(
                 session_id=session_id,
                 pattern_type=pattern_type,
                 source_excerpt=excerpt,
+                strict=_strict_attach,
             )
             if mem_id == AUTHORITY_BLOCKED:
                 continue  # held back as a candidate: nothing to apply to the structured tables
