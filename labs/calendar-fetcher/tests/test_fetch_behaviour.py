@@ -125,6 +125,21 @@ def test_a_declared_length_over_the_cap_is_refused_before_reading(net):
     assert net.socks[0].received < 8192 + 512
 
 
+def test_eof_before_the_declared_length_is_a_network_error_never_ok(net):
+    net.dns[HOST] = [[PUBLIC_V4]]
+    net.servers[(PUBLIC_V4, 443)] = lambda conn, req: conn.sendall(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n" + b"Z" * 64)
+    r = get(net)
+    assert (r.status, r.reason) == ("network", "body_failed") and r.body == b""
+
+
+def test_a_body_exactly_the_declared_length_is_still_ok(net):
+    net.dns[HOST] = [[PUBLIC_V4]]
+    net.servers[(PUBLIC_V4, 443)] = respond(200, [], b"Q" * 64)
+    r = get(net)
+    assert r.status == "ok" and r.body == b"Q" * 64
+
+
 def _declared(n):
     def handler(conn, request):
         conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n".encode() + b"Y" * 4096)

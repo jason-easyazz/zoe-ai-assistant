@@ -620,6 +620,11 @@ class CalendarFetcher:
             raise
         except Exception:  # noqa: BLE001 - truncated / malformed chunking / reset
             raise _Stop("network", "body_failed") from None
+        if (declared and declared.strip().isdigit() and not getattr(resp, "chunked", False)
+                and len(buf) < int(declared.strip())):
+            # EOF before the declared length: http.client can hand back the remaining bytes and then b"" without
+            # raising IncompleteRead, so a truncated transfer must be refused here, never reported ok.
+            raise _Stop("network", "body_failed")
         return bytes(buf)
 
 
