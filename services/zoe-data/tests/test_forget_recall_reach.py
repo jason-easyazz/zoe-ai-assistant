@@ -175,16 +175,25 @@ def test_the_history_walk_is_what_takes_the_earlier_value(svc, monkeypatch):
     assert svc._col.rows["r-old"][1]["status"] == "superseded"
 
 
-def test_a_history_walk_that_cannot_complete_changes_nothing(svc, monkeypatch):
+@pytest.mark.parametrize("where", ("chain_of", "history_index"))
+def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is_not_confirmed(svc, monkeypatch, where):
+    """Forget reach never drops below the topic lookup's: an incomplete walk (a timed-out index, a broken chain) still archives
+    the rows the lookup found, and the forget is NOT confirmed (``store_down``: never "Done"), so the member's repeat finishes it.
+    Control: on the pre-fix code (the walk failing returned before any archive) ``r-new`` stays approved."""
     import memory_space
 
     async def broken(*_a, **_k):
         raise memory_space.ChainIncomplete("could not read")
 
-    monkeypatch.setattr(memory_space, "chain_of", broken)
+    monkeypatch.setattr(memory_space, where, broken)
     _seed(svc, "r-new", SAID)
+    _seed(svc, "r-control", CONTROL)
     res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
-    assert res.store_down and svc._col.rows["r-new"][1]["status"] == "approved"
+    assert svc._col.rows["r-new"][1]["status"] == "archived", res
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert res.store_down and res.forgotten == 1, res
+    assert not forget_topic.reply(res, TOPIC).startswith("Done")
+    assert not any(_tea(v) for v in _served(svc).values())
 
 
 def test_another_members_row_is_never_touched(svc):

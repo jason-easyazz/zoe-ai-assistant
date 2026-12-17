@@ -375,7 +375,9 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # same-utterance TWINS (``provenance_answers.twins_of``): the earlier value a correction superseded, and the paraphrase one
     # utterance left, are the same fact even when their wording holds no topic word. A twin is kept only when it comes from the SAME
     # saved turn: the clock-window twin rule would also take "Asha is 5" with "Asha dislikes mushrooms", another fact. A walk that
-    # cannot complete changes nothing and is not confirmed.
+    # cannot complete never costs reach: what the topic lookup (and the walk so far) found is still forgotten, and the forget is
+    # then NOT confirmed (``store_down``) so the member's repeat finishes the rest.
+    reach_incomplete = False
     hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
     if rows and hasattr(svc, "list_all_rows_strict"):
         try:
@@ -402,9 +404,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                     status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
                     (hidden_history if status in ("archived", "rejected") else rows).append(h)
         except Exception as exc:  # noqa: BLE001
-            logger.info("forget_topic: history not complete (%s) - nothing changed", type(exc).__name__)
-            res.store_down = True
-            return res
+            logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
+            reach_incomplete = True
         res.found = len(rows)
 
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the
@@ -571,6 +572,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     res.forgotten = len(archived)
     if archived:
         res.preview = _preview(archived[0].text)
+    if reach_incomplete:
+        res.store_down = True      # what was found is forgotten, but linked versions may remain: never "Done"
     logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d",
                 user_id, res.found, res.forgotten, res.failed, res.turns_retracted, res.words_erased)
     return res
