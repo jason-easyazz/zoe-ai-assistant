@@ -63,6 +63,10 @@ ROUTER_WHY=""; ROUTER_PINNED=0
 _router_rm() {
   local rmrc=0
   rm -f -- "$1" 2>/dev/null || rmrc=$?   # set -e must not end the run before the sentence below
+  if (( rmrc != 0 )) && [[ ! -e "$1" && ! -L "$1" ]]; then
+    # rm said it failed but the file is gone: do not recreate it (the empty-file fallback below is for a file that is still there)
+    die "The removal of the bad router file ${1##*/} reported a failure although the file is gone, so check the router folder and run this again."
+  fi
   if (( rmrc != 0 )) || [[ -e "$1" || -L "$1" ]]; then
     if ! { : > "$1"; } 2>/dev/null || [[ -s "$1" ]]; then
       if ! { printf 'unusable\n' > "$1.unusable"; } 2>/dev/null; then
@@ -97,10 +101,10 @@ router_file_ok() {
 # good one. A file whose lock entry is incomplete or damaged is not the file's fault: it is kept on disk but NEVER accepted
 # (no .ready marker, not counted as good), and the others are still judged. Returns 0 if at least one good file remains
 # (ROUTER_BLOCKED names an unaccepted one, if any), 1 otherwise (ROUTER_WHY=none|empty|mismatch|incomplete|damaged).
-ROUTER_BLOCKED=""; ROUTER_PRUNED=()
+ROUTER_BLOCKED=""; ROUTER_PRUNED=(); ROUTER_UNPINNED=()
 router_prune() {
   local f good=0 rc goodpinned=0 why=""
-  ROUTER_WHY=none; ROUTER_BLOCKED=""; ROUTER_PRUNED=()
+  ROUTER_WHY=none; ROUTER_BLOCKED=""; ROUTER_UNPINNED=()   # ROUTER_PRUNED lives on to the success line of a later download
   # A tombstone whose model file is gone (the owner removed it) is stale: drop it so a fresh download is not refused.
   for f in "$ROUTER_DIR"/*.gguf.unusable; do
     [[ -e "$f" ]] || continue
@@ -109,9 +113,9 @@ router_prune() {
   compgen -G "${ROUTER_DIR}/*.gguf" >/dev/null 2>&1 || return 1
   for f in "$ROUTER_DIR"/*.gguf; do
     router_file_ok "$f" && rc=0 || rc=$?
-    if (( rc == 0 )); then good=1; goodpinned=$ROUTER_PINNED
+    if (( rc == 0 )); then good=1; goodpinned=$ROUTER_PINNED; (( ROUTER_PINNED )) || ROUTER_UNPINNED+=("${f##*/}")
     elif (( rc == 2 || rc == 3 )); then ROUTER_BLOCKED="$f"; why="$ROUTER_WHY"
-    else ROUTER_PRUNED+=("${f##*/}"); _router_rm "$f"; fi   # recorded: the caller fails the run if a good file remains beside it
+    else ROUTER_PRUNED+=("${f##*/}"); _router_rm "$f"; fi   # recorded: named on the success line
   done
   ROUTER_PINNED=$goodpinned
   if (( good )); then return 0; fi
@@ -124,12 +128,11 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
   if router_prune; then
     # A file that could not be verified is never waved through, even beside a good one: the run fails and says so.
     [[ -z "$ROUTER_BLOCKED" ]] || die "I could not verify the router file ${ROUTER_BLOCKED##*/} (a checking tool failed, it is marked unusable, or its model checksum list entry is incomplete or damaged), so I left it untouched and did not accept it, and the run stops here: fix that and run this again."
-    # A bad file that had to be removed (empty, or it failed its checksum) is a refused file too: the run fails, the good one stays.
-    if (( ${#ROUTER_PRUNED[@]} )); then
-      die "I removed the router file ${ROUTER_PRUNED[*]} because it was empty or did not match its checksum and I kept the good router file, so the run stops here: check that and run this again."
-    fi
-    if (( ROUTER_PINNED )); then ok "router model already present — skipping"
-    else ok "router model already present — skipping (not checksum-verified: the router is replaced by design, so it is not pinned)"; fi
+    # A bad file removed beside a good one is named on the success line; the good file stays (a good file is never deleted).
+    removed_note=""; (( ${#ROUTER_PRUNED[@]} )) && removed_note=" I removed the bad router file ${ROUTER_PRUNED[*]} (empty or it failed its checksum) and kept the good one."
+    if (( ${#ROUTER_UNPINNED[@]} )); then
+      ok "router model already present — skipping (not checksum-verified: ${ROUTER_UNPINNED[*]}; the router is replaced by design, so it is not pinned).${removed_note}"
+    else ok "router model already present — skipping.${removed_note}"; fi
   else
     case "$ROUTER_WHY" in
       incomplete) die "The model checksum list has an incomplete entry (no checksum or no size) for a router file, so I will not accept it without proof it is the right file." ;;
@@ -168,12 +171,12 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
         _router_stage_clean || die "The router decoder download failed part way and I could not remove what it left in $ROUTER_STAGE, so remove that folder yourself and run this again."
         die "The router decoder download failed part way, so I removed what it left and you can run this again or skip --with-router."
       }
-    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=(); router_bad=(); router_mv_bad=()
+    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=(); router_bad=(); router_mv_bad=(); router_unpinned_new=()
     for f in "$ROUTER_STAGE"/*.gguf; do
       [[ -e "$f" ]] || continue
       rc=0; router_file_ok "$f" || rc=$?
       if (( rc == 0 )); then
-        if mv -f -- "$f" "$ROUTER_DIR/" >/dev/null 2>&1; then router_good=1; router_moved+=("$ROUTER_DIR/${f##*/}")
+        if mv -f -- "$f" "$ROUTER_DIR/" >/dev/null 2>&1; then router_good=1; router_moved+=("$ROUTER_DIR/${f##*/}"); (( ROUTER_PINNED )) || router_unpinned_new+=("${f##*/}")
         else router_mv_failed=1; router_mv_bad+=("${f##*/}"); fi
       else
         router_why_last="$ROUTER_WHY"
@@ -204,7 +207,10 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     if (( ${#router_bad[@]} )); then
       die "I did not install the router file ${router_bad[*]} because it could not be verified (a checking tool failed, its model checksum list entry is incomplete or damaged, it was empty, or it did not match its checksum), so the run stops here: check that and run this again."
     fi
-    ok "router model downloaded (not checksum-verified: the router is replaced by design, so it is not pinned)"
+    replaced_note=""; (( ${#ROUTER_PRUNED[@]} )) && replaced_note=" It replaced a bad file (${ROUTER_PRUNED[*]}) that was empty or failed its checksum."
+    if (( ${#router_unpinned_new[@]} )); then
+      ok "router model downloaded (not checksum-verified: ${router_unpinned_new[*]}; the router is replaced by design, so it is not pinned).${replaced_note}"
+    else ok "router model downloaded and verified against the model checksum list.${replaced_note}"; fi
   fi
 fi
 

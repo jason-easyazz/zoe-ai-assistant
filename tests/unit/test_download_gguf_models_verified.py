@@ -448,6 +448,33 @@ def test_router_empty_file_from_earlier_run_is_not_skipped(env, tmp_path):
     assert r.returncode == 0, r.stderr
     assert (rd / "router.gguf").stat().st_size > 0
     assert any(c.startswith("hf download") for c in calls(env))
+    assert "replaced a bad file (router.gguf)" in r.stdout          # the success line says plainly that it replaced a bad file
+
+
+@pytest.mark.parametrize("unpinned", ["a-unpinned.gguf", "z-unpinned.gguf"])
+def test_router_unpinned_file_is_named_whichever_side_of_a_pinned_one_it_sorts(env, tmp_path, unpinned):
+    """A good pinned file and a good unpinned one are both present: the success line names the unpinned file as not
+    checksum-verified whichever sorts first. Control: one `goodpinned` overwritten per file lost the notice when the unpinned
+    file sorted before the pinned one."""
+    rd = _router_with_pinned_file(env, tmp_path, b"right")
+    (rd / unpinned).write_bytes(b"working-router")
+    r = _run_router(env)
+    assert r.returncode == 0, r.stderr
+    assert f"not checksum-verified: {unpinned}" in r.stdout
+
+
+def test_router_removal_that_reports_failure_but_removed_the_file_is_not_recreated(env, tmp_path):
+    """rm removes a bad router file and exits 1: the run fails with one sentence that says the file is gone, and the file is NOT
+    recreated as an empty one. Control: the fallback recreated it, then told the owner to remove it."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok"
+    rd = tmp_path / "models/functiongemma-270m"; rd.mkdir(parents=True)
+    (rd / "router.gguf").write_bytes(b"")
+    _tool(env, "rm", '#!/usr/bin/env bash\n/bin/rm "$@"\ncase "$*" in *router.gguf*) exit 1;; esac\nexit 0\n')
+    r = _run_router(env)
+    assert r.returncode != 0 and "reported a failure although the file is gone" in _one_sentence(r)
+    assert not (rd / "router.gguf").exists()
 
 
 def test_router_good_existing_file_is_still_skipped(env, tmp_path):
@@ -502,15 +529,15 @@ def _router_env(env, tmp_path, mode):
 @pytest.mark.parametrize("mode", ["ok", "partial"])
 def test_router_good_file_beside_empty_leftover_is_untouched(env, tmp_path, mode):
     """Judge each file on its own: the empty leftover goes, the good one keeps its bytes and mtime, no download is
-    attempted (so even a CLI that would fail cannot hurt it), and the run exits non-zero because a refused file was removed.
-    Control: be8564f21 deleted every .gguf when any was empty, then fetched; with a failing CLI neither file was left."""
+    attempted (so even a CLI that would fail cannot hurt it), and the run succeeds and its success line names the bad file it
+    removed. Control: be8564f21 deleted every .gguf when any was empty, then fetched; with a failing CLI neither file was left."""
     rd = _router_env(env, tmp_path, mode)
     good = rd / "good.gguf"; good.write_bytes(b"working-router")
     os.utime(good, (1_000_000_000, 1_000_000_000))
     (rd / "empty.gguf").write_bytes(b"")
     r = _run_router(env)
-    assert r.returncode != 0
-    assert "removed the router file empty.gguf" in _one_sentence(r)
+    assert r.returncode == 0, r.stderr
+    assert "removed the bad router file empty.gguf" in r.stdout
     assert good.read_bytes() == b"working-router" and int(good.stat().st_mtime) == 1_000_000_000
     assert not (rd / "empty.gguf").exists()
     assert not any(c.startswith("hf download") for c in calls(env))
@@ -526,14 +553,15 @@ def test_router_skip_line_for_unpinned_file_carries_the_note(env, tmp_path):
 
 
 def test_router_pinned_mismatch_removed_alone_good_one_kept(env, tmp_path):
-    """A file the lock pins that fails its check is removed on its own and the run fails; an unrelated good file beside it survives."""
+    """A file the lock pins that fails its check is removed on its own (named on the success line); an unrelated good file beside it survives."""
     rd = _router_env(env, tmp_path, "partial")
     (rd / "good.gguf").write_bytes(b"good")
     (rd / "pinned.gguf").write_bytes(b"wrong")
     _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
                                                    "sha256": _sha(b"right"), "bytes": 5}))
     r = _run_router(env)
-    assert r.returncode != 0 and "removed the router file pinned.gguf" in _one_sentence(r)
+    assert r.returncode == 0, r.stderr
+    assert "removed the bad router file pinned.gguf" in r.stdout
     assert (rd / "good.gguf").read_bytes() == b"good" and not (rd / "pinned.gguf").exists()
     assert not any(c.startswith("hf download") for c in calls(env))
 
