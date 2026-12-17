@@ -833,8 +833,9 @@ def test_lock_reader_stderr_never_reaches_the_user(env):
 def test_router_download_never_installs_a_file_whose_lock_entry_is_incomplete_or_damaged(env, tmp_path, entry):
     """The CLI SUCCEEDS and stages two files: one whose models.lock entry is incomplete or damaged, one the lock does not list.
     The lock check runs on both: the unlisted one is installed (the router is unpinned by design), the one with the bad entry is
-    NOT installed (the entry is the problem, so it is refused, never size-filled or accepted) and no staging folder is left.
-    Control: make router_file_ok accept an incomplete or damaged entry and pinned.gguf lands at the final path."""
+    NOT installed (the entry is the problem, so it is refused, never size-filled or accepted), no staging folder is left, and the
+    run exits non-zero. Control: make router_file_ok accept an incomplete or damaged entry and pinned.gguf lands at the final
+    path; take the final gate out and the run exits 0 beside the good file."""
     bindir = _sandbox(env, tmp_path)
     (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
     env.env["FAKE_HF_MODE"] = "ok_pinned"
@@ -844,8 +845,9 @@ def test_router_download_never_installs_a_file_whose_lock_entry_is_incomplete_or
     r = _run_router(env)
     rd = tmp_path / "models/functiongemma-270m"
     assert any(c.startswith("hf download") for c in calls(env))     # the CLI ran: the lock check had real files to judge
-    assert r.returncode == 0, r.stderr
-    assert (rd / "router.gguf").exists()
+    assert r.returncode != 0                                          # a refused file fails the run, even beside a good one
+    assert "did not install the router file pinned.gguf" in _one_sentence(r)
+    assert (rd / "router.gguf").exists()                              # the good file stays: a good file is never deleted
     assert not (rd / "pinned.gguf").exists()
     assert not list(rd.glob("*.ready")) and not list(rd.glob(".part.*"))
 
@@ -1138,3 +1140,57 @@ def test_pip3_that_installs_the_cli_then_exits_1_is_a_failure(env, tmp_path):
     assert "could not install the Hugging Face tool" in _one_sentence(r)
     assert not any(c.startswith("hf download") for c in calls(env))
     assert not list(rd.glob("*.gguf"))
+
+
+@pytest.mark.parametrize("tool", ["sha256sum", "stat"])
+@pytest.mark.parametrize("mode", ["fail", "printfail"])
+def test_router_download_whose_check_fails_beside_a_good_file_fails_the_run(env, tmp_path, tool, mode):
+    """The CLI succeeds and stages a pinned file plus an unlisted good one; the checking tool fails on the pinned one (silently,
+    or after printing the right answer). The unlisted file is installed, the pinned one is not, and the run exits non-zero."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "ok_pinned"
+    _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                   "sha256": _sha(b"right"), "bytes": 5}))
+    _flaky(env, tool, mode, "pinned.gguf")
+    r = _run_router(env)
+    rd = tmp_path / "models/functiongemma-270m"
+    assert r.returncode != 0
+    assert "did not install the router file pinned.gguf" in _one_sentence(r)
+    assert (rd / "router.gguf").exists() and not (rd / "pinned.gguf").exists()
+    assert not list(rd.glob(".part.*"))
+
+
+def test_router_download_with_a_real_mismatch_beside_a_good_file_fails_the_run(env, tmp_path):
+    """A staged file that really fails its pin, beside a good unlisted one: non-zero, the good one stays."""
+    bindir = _sandbox(env, tmp_path)
+    (bindir / "hf").write_text(FAKE_HF.replace("  mismatch)", '  mismatch_two) echo x > "$d/router.gguf"; printf wrong > "$d/pinned.gguf" ;;\n  mismatch)')); (bindir / "hf").chmod(0o755)
+    env.env["FAKE_HF_MODE"] = "mismatch_two"
+    _edit_lock(env, lambda d: d["models"].append({"role": "router", "path": "models/functiongemma-270m/pinned.gguf",
+                                                   "sha256": _sha(b"right"), "bytes": 5}))
+    r = _run_router(env)
+    rd = tmp_path / "models/functiongemma-270m"
+    assert r.returncode != 0 and "did not install the router file pinned.gguf" in _one_sentence(r)
+    assert (rd / "router.gguf").exists() and not (rd / "pinned.gguf").exists()
+
+
+_RM_REMOVES_THEN_FAILS = '#!/usr/bin/env bash\n/bin/rm "$@"\ncase "$*" in *{match}*) exit 1;; esac\nexit 0\n'
+
+
+def test_rm_that_removes_the_old_marker_but_exits_1_fails_the_download(env):
+    """rm removes the stale .ready marker and then exits non-zero: its status is believed, so the download fails before fetching.
+    Control: with only the existence check after `rm ... || true`, the run carried on and fetched."""
+    env.models.mkdir()
+    (env.models / f"{BRAIN}.ready").write_text("stale\n")
+    _tool(env, "rm", _RM_REMOVES_THEN_FAILS.format(match=".ready"))
+    r = env.run()
+    assert r.returncode != 0 and "could not remove the old marker" in _one_sentence(r)
+    assert fetches(env) == []
+
+
+def test_rm_that_removes_the_staging_folder_but_exits_1_is_reported(env, tmp_path):
+    """The staging folder is gone but rm said it failed: the run says it could not remove it and exits non-zero."""
+    _router_env(env, tmp_path, "ok")
+    _tool(env, "rm", _RM_REMOVES_THEN_FAILS.format(match=".part."))
+    r = _run_router(env)
+    assert r.returncode != 0 and "could not remove the download folder" in _one_sentence(r)

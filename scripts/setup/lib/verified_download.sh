@@ -46,8 +46,10 @@ _vd_hash() { local o; o="$(sha256sum -- "$1" 2>/dev/null)" || return 0; printf '
 _vd_unknown() { err "I could not check $1 because a checking tool failed, so I left it untouched and you can run this again once the tools work${2:-}."; }
 # _vd_rm <file> <what> [suffix]: remove a leftover; if it is still there afterwards say so in one sentence and return 1.
 _vd_rm() {
-  rm -f -- "$1" 2>/dev/null || true   # set -e must not end the run before the sentence below
-  if [[ -e "$1" || -L "$1" ]]; then
+  local rc=0
+  rm -f -- "$1" 2>/dev/null || rc=$?   # set -e must not end the run before the sentence below
+  # a non-zero status is a failure even when the file is gone: rm's own word is not overruled by what the folder looks like
+  if (( rc != 0 )) || [[ -e "$1" || -L "$1" ]]; then
     err "I could not remove $2 ($1), so remove it yourself and run this again${3:-}."
     return 1
   fi
@@ -108,7 +110,8 @@ verified_download() {
   (( replaced )) && rn=", and the file already there did not match its checksum so I left it untouched"
 
   # A stale marker must never outlive a replacement: if it cannot be removed, the download fails before anything is fetched.
-  if [[ -e "$ready" || -L "$ready" ]] && { rm -f -- "$ready" 2>/dev/null || true; [[ -e "$ready" || -L "$ready" ]]; }; then
+  local rmrc=0
+  if [[ -e "$ready" || -L "$ready" ]] && { rm -f -- "$ready" 2>/dev/null || rmrc=$?; (( rmrc != 0 )) || [[ -e "$ready" || -L "$ready" ]]; }; then
     if (( replaced )); then
       err "The file already there for $name did not match its checksum so I left it untouched, and I could not remove the old marker file ($ready), so remove it yourself and run this again."
     else

@@ -61,8 +61,9 @@ ROUTER_WHY=""; ROUTER_PINNED=0
 # tombstone that router_file_ok refuses on every later run. Then die with one sentence; if no refusing state could be left at
 # all, the sentence says so and tells the owner to remove the file by hand before running this again.
 _router_rm() {
-  rm -f -- "$1" 2>/dev/null || true   # set -e must not end the run before the sentence below
-  if [[ -e "$1" || -L "$1" ]]; then
+  local rmrc=0
+  rm -f -- "$1" 2>/dev/null || rmrc=$?   # set -e must not end the run before the sentence below
+  if (( rmrc != 0 )) || [[ -e "$1" || -L "$1" ]]; then
     if ! { : > "$1"; } 2>/dev/null || [[ -s "$1" ]]; then
       if ! { printf 'unusable\n' > "$1.unusable"; } 2>/dev/null; then
         die "I could not remove the bad router file ${1##*/} or mark it unusable, so remove it yourself from the router folder before you run this again."
@@ -153,8 +154,9 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
     # and the trap keeps the real exit status.
     # Returns 1 (and the callers say so) if the folder is still there afterwards; the trap's own try is best effort.
     _router_stage_clean() {
-      rm -rf -- "$ROUTER_STAGE" 2>/dev/null || true
-      [[ ! -e "$ROUTER_STAGE" && ! -L "$ROUTER_STAGE" ]]
+      local rmrc=0
+      rm -rf -- "$ROUTER_STAGE" 2>/dev/null || rmrc=$?
+      (( rmrc == 0 )) && [[ ! -e "$ROUTER_STAGE" && ! -L "$ROUTER_STAGE" ]]
     }
     trap '_router_stage_clean || true' EXIT
     "$HF" download "$ROUTER_REPO" --include "*.gguf" --local-dir "$ROUTER_STAGE" >/dev/null 2>&1 \
@@ -162,7 +164,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
         _router_stage_clean || die "The router decoder download failed part way and I could not remove what it left in $ROUTER_STAGE, so remove that folder yourself and run this again."
         die "The router decoder download failed part way, so I removed what it left and you can run this again or skip --with-router."
       }
-    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=()
+    ROUTER_WHY=none; router_good=0; router_mv_failed=0; router_why_last=""; router_moved=(); router_bad=()
     for f in "$ROUTER_STAGE"/*.gguf; do
       [[ -e "$f" ]] || continue
       rc=0; router_file_ok "$f" || rc=$?
@@ -171,6 +173,7 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
         else router_mv_failed=1; fi
       else
         router_why_last="$ROUTER_WHY"
+        router_bad+=("${f##*/}")   # every recorded failure reason counts at the final gate below, whatever else was installed
       fi
     done
     stage_left=0; _router_stage_clean || stage_left=1
@@ -178,8 +181,8 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
       # one file could not be put in place: leave nothing from this run at the final path and fail
       rollback_left=0
       for f in "${router_moved[@]+"${router_moved[@]}"}"; do
-        rm -f -- "$f" 2>/dev/null || true
-        [[ -e "$f" || -L "$f" ]] && rollback_left=1
+        rmrc=0; rm -f -- "$f" 2>/dev/null || rmrc=$?
+        if (( rmrc != 0 )) || [[ -e "$f" || -L "$f" ]]; then rollback_left=1; fi
       done
       if (( rollback_left )); then
         die "I could not move the downloaded router decoder into $ROUTER_DIR and I could not take back the part that did move, so remove the new files from the router folder yourself and run this again."
@@ -199,6 +202,11 @@ if [[ "$WITH_ROUTER" == "1" ]]; then
         empty) die "The router decoder download left an empty model file, so I removed it and you can run this again or skip --with-router." ;;
         *) die "The router decoder file does not match its pinned checksum, so I removed it and you can run this again." ;;
       esac
+    fi
+    # The final gate: ANY file that was refused (a checking tool failed, a bad or incomplete lock entry, empty, mismatched) fails the
+    # run even though another file was good and is now installed (a good file is never deleted).
+    if (( ${#router_bad[@]} )); then
+      die "I did not install the router file ${router_bad[*]} because it could not be verified (a checking tool failed, its model checksum list entry is incomplete or damaged, it was empty, or it did not match its checksum), so the run stops here: check that and run this again."
     fi
     ok "router model downloaded (not checksum-verified: the router is replaced by design, so it is not pinned)"
   fi
