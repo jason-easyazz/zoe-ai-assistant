@@ -34,7 +34,7 @@ import os
 import re
 import subprocess
 import time
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Optional
 
 import user_erase_gate as _erase_gate
 
@@ -4406,3 +4406,76 @@ def migrate_mempalace_legacy_records(default_user_id: str = "family-admin") -> N
         pass  # chromadb not installed — nothing to migrate
     except Exception as exc:
         logger.warning("mempalace migration failed (non-fatal): %s", exc)
+
+
+# ── One-time owner backfill (v2): a wing-only row gets ``user_id`` = its wing ─────────────────────────────────────────────────
+
+#: the done-marker and the undo list (row ids only, 0600) sit beside v1's marker in the MemPalace data directory
+_OWNER_BACKFILL_DONE = ".migration_v2_owner_user_id_done"
+_OWNER_BACKFILL_IDS = ".migration_v2_owner_user_id_ids"
+#: the shared pre-ownership wing: never an owner
+_SHARED_WING = "zoe"
+_OWNER_BACKFILL_PAGE = 500
+
+
+def owner_backfill_targets(metas_by_id: list) -> list:
+    """``[(id, wing)]`` of the rows the backfill may touch: NO ``user_id`` key at all, and a ``wing`` that is a non-empty string and
+    not the shared ``"zoe"`` wing. A row that has a ``user_id`` key (any value, empty included) is never a target. Pure."""
+    out = []
+    for rid, meta in metas_by_id:
+        if not isinstance(meta, dict) or "user_id" in meta:
+            continue
+        wing = meta.get("wing")
+        if isinstance(wing, str) and wing.strip() and wing.strip().lower() != _SHARED_WING:
+            out.append((rid, wing))
+    return out
+
+
+def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None) -> Optional[int]:
+    """One-time, idempotent: every row with no ``user_id`` key whose ``wing`` names a member gets ``user_id`` = that wing, so the
+    member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
+
+    Only the ``user_id`` key is written (``col.update(ids, metadatas=[{"user_id": wing}])``: Chroma merges an update's metadata key
+    by key and leaves documents, embeddings and every other key as they are), so wing, words and the rest are never changed. The
+    rows are found by a metadata-only paged scan (Chroma's filter cannot test a key's absence). The touched ids (ids only) are
+    written to a 0600 file beside the done-marker BEFORE the update, so the step can be undone. Logs a COUNT only. The done-marker
+    is written only after every update succeeded: a failure part-way leaves no marker and the next start retries (rows already
+    given a ``user_id`` are then no longer targets). Never raises; returns the count, or None when it did not finish."""
+    base = data_dir or _MEMPALACE_DATA
+    done = os.path.join(base, _OWNER_BACKFILL_DONE)
+    if os.path.exists(done):
+        return 0
+    try:
+        from memory_service import collection_op, get_drawers_collection
+
+        with collection_op():
+            c = col if col is not None else get_drawers_collection(base)
+            targets: list = []
+            offset = 0
+            while True:
+                page = c.get(include=["metadatas"], limit=_OWNER_BACKFILL_PAGE, offset=offset)
+                ids = page.get("ids") or []
+                targets.extend(owner_backfill_targets(list(zip(ids, page.get("metadatas") or []))))
+                if len(ids) < _OWNER_BACKFILL_PAGE:
+                    break
+                offset += len(ids)
+            if targets:
+                os.makedirs(base, exist_ok=True)
+                ids_path = os.path.join(base, _OWNER_BACKFILL_IDS)
+                fd = os.open(ids_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a") as fh:
+                    fh.write("".join(f"{rid}\n" for rid, _w in targets))
+                os.chmod(ids_path, 0o600)
+                for i in range(0, len(targets), _OWNER_BACKFILL_PAGE):
+                    chunk = targets[i:i + _OWNER_BACKFILL_PAGE]
+                    c.update(ids=[rid for rid, _w in chunk], metadatas=[{"user_id": w} for _r, w in chunk])
+        os.makedirs(base, exist_ok=True)
+        with open(done, "w") as fh:
+            fh.write(f"backfilled {len(targets)} rows\n")
+        logger.info("mempalace: owner backfill set user_id on %d wing-only rows", len(targets))
+        return len(targets)
+    except ImportError:
+        return None
+    except Exception as exc:  # noqa: BLE001 - never into start-up; no marker, so the next start retries
+        logger.warning("mempalace owner backfill did not finish (non-fatal, retries next start): %s", type(exc).__name__)
+        return None

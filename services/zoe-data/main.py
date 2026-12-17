@@ -1136,6 +1136,13 @@ async def lifespan(app: FastAPI):
         await _run_mempalace_migration_gate()
     except Exception as _mig_exc:
         logger.warning("MemPalace migration (non-fatal): %s", _mig_exc)
+    # One-time owner backfill (v2, after v1): a wing-only row gets user_id = its wing. In a thread, NOT awaited: start-up and
+    # turns never wait on it; it writes its own done-marker only on success (zoe_agent.backfill_owner_user_id).
+    try:
+        from zoe_agent import backfill_owner_user_id as _owner_backfill
+        asyncio.create_task(asyncio.to_thread(_owner_backfill), name="mempalace_owner_backfill")
+    except Exception as _bf_exc:  # noqa: BLE001 - never raises into lifespan
+        logger.warning("MemPalace owner backfill not scheduled (non-fatal): %s", type(_bf_exc).__name__)
     # Load device tokens into memory so voice daemons can authenticate.
     try:
         from routers.panel_auth import load_device_tokens
