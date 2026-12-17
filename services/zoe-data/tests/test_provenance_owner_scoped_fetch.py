@@ -1,5 +1,5 @@
 """provenance_answers reads ONLY the acting member's own rows: a row id taken from a reply record or an explained answer is looked up
-in the owner's scoped listing (``pa._own_row`` -> ``list_all_rows_strict(user_id=...)``), never fetched by a bare id.
+in the owner's scoped listing (``pa._own_row`` -> ``list_own_rows_strict(user_id=...)``), never fetched by a bare id.
 
 One spy test per read site (explain's ``evidence_for_row``, the fix's twin lookup, ``_finish_superseded``, ``forget_it``): the
 store's collection records every id it is asked to load, and an id that belongs to another (invented) member must never appear.
@@ -155,21 +155,20 @@ def test_the_own_row_scan_runs_off_the_event_loop():
     rows = [Row(f"demo-scan-{i:04d}") for i in range(200)]
 
     class Store:
-        async def list_all_rows_strict(self, *, user_id, include_expired=False):
+        async def list_own_rows_strict(self, *, user_id, include_expired=False):
             return list(rows)
 
     assert run(pa._own_row(UID, "demo-scan-0199", Store())) is rows[-1]
     assert touched and loop_thread not in touched, "the scan ran on the event loop thread"
 
 
-# ── ownership is ``_owns``'s rule over ONE listing: case and surrounding spaces of a row's owner key are ignored ──────────────
+# ── the lookup lists rows by ``user_id`` ONLY: never by ``wing`` ───────────────────────────────────────────────────────────
 
 ODD_KEY = " " + UID.upper() + " "          # the same member's key, differing in case and surrounding spaces
 
 
 def _odd_key_row(svc):  # noqa: F811
-    """The asker's row whose ``user_id`` is spelled differently while its ``wing`` is the asker's exact key: the store's scoped
-    listing returns it (it matches on ``wing``) and only ``_owns``'s normalisation then accepts it as the asker's."""
+    """The asker's row whose ``user_id`` is spelled differently while its ``wing`` is the asker's exact key."""
     ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
     meta = svc._col.rows[ref.id][1]
     meta["user_id"] = ODD_KEY
@@ -179,15 +178,60 @@ def _odd_key_row(svc):  # noqa: F811
 
 
 @pytest.fixture
+def listed(svc):  # noqa: F811
+    """Every by-``where`` read at the collection boundary: ``(where, ids it returned)``, in order."""
+    seen: list = []
+    real_get = svc._col.get
+
+    def spy_get(*, ids=None, where=None, **kw):
+        out = real_get(ids=ids, where=where, **kw)
+        if ids is None and where is not None:
+            seen.append((where, list(out.get("ids") or [])))
+        return out
+    svc._col.get = spy_get
+    return seen
+
+
+def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loaded):  # noqa: F811
+    """Another member's row stamped with the asker's ``wing``: the lookup's listing asks for ``user_id`` only, so the row is not
+    even among the ids the collection returns (its metadata is never read), and the asker is answered the plain miss."""
+    other = _other_row(svc)
+    svc._col.rows[other.id][1]["wing"] = UID
+    before = dict(svc._col.rows[other.id][1])
+    own = put(svc, ROW_SISTER + " too", excerpt=SAY_SISTER)
+    listed.clear()
+    loaded.clear()
+    assert run(pa.evidence_for_row(UID, other.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert listed and all(where == {"user_id": UID} for where, _ids in listed), listed
+    assert all(other.id not in ids for _w, ids in listed), listed
+    assert other.id not in loaded and svc._col.rows[other.id][1] == before
+    # own-row control: the asker's own row is still listed and found
+    listed.clear()
+    ev = run(pa.evidence_for_row(UID, own.id, svc=svc))
+    assert not ev.refusal and any(own.id in ids for _w, ids in listed), (ev, listed)
+
+
+def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc):  # noqa: F811
+    """The listing matches ``user_id`` exactly, so a row filed under another spelling of the asker's key is not found (explain and
+    forget answer the plain miss, the row is unchanged) even when its ``wing`` is the asker's exact key."""
+    ref = _odd_key_row(svc)
+    before = dict(svc._col.rows[ref.id][1])
+    assert run(pa.evidence_for_row(UID, ref.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert svc._col.rows[ref.id][1] == before
+
+
+@pytest.fixture
 def listings(svc):  # noqa: F811
     """Every owner key the store's scoped listing is asked for, in order."""
     keys: list = []
-    real = svc.list_all_rows_strict
+    real = svc.list_own_rows_strict
 
     async def spy(*, user_id, include_expired=False):
         keys.append(user_id)
         return await real(user_id=user_id, include_expired=include_expired)
-    svc.list_all_rows_strict = spy
+    svc.list_own_rows_strict = spy
     return keys
 
 
@@ -209,52 +253,6 @@ def test_another_members_row_costs_exactly_one_listing(svc, listings, loaded):  
     loaded.clear()
     assert run(pa.evidence_for_row(UID, other.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
     assert listings == [UID] and other.id not in loaded, (listings, loaded)
-
-
-def test_the_pick_is_owns_rule_not_an_exact_key_match(svc, listings):  # noqa: F811
-    """Positive control for the compare: a listed row whose ``user_id`` differs only in case and spaces is the asker's, found by
-    the one listing."""
-    ref = _odd_key_row(svc)
-    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
-    assert not ev.refusal and ev.wording == ROW_SISTER, ev
-    assert listings == [UID], listings
-
-
-def test_explain_finds_the_askers_row_filed_under_an_odd_case_key(svc):  # noqa: F811
-    ref = _odd_key_row(svc)
-    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
-    assert not ev.refusal and ev.wording == ROW_SISTER, ev
-
-
-def test_correct_finds_the_askers_row_filed_under_an_odd_case_key(svc, monkeypatch):  # noqa: F811
-    import correction_apply
-
-    monkeypatch.setenv("ZOE_CORRECTION_APPLY", "1")
-    ref = _odd_key_row(svc)
-    applied = []
-
-    async def apply(user_id, row_id, new, **_kw):
-        applied.append((row_id, new))
-        return SimpleNamespace(reply="Fixed.")
-    monkeypatch.setattr(correction_apply, "apply_row_correction", apply)
-    assert run(pa.fix(UID, "s1", "no, it's Tuesday", "Tuesday", _explained(ref.id), svc=svc)) == "Fixed."
-    assert applied == [(ref.id, ROW_SISTER.replace("Thursday", "Tuesday"))]
-
-
-def test_forget_finds_the_askers_row_filed_under_an_odd_case_key(svc):  # noqa: F811
-    """The forget REACHES the row (it asks the store to reject that id) and is never answered "not found" or "gone". Whether the
-    store's own write wall then accepts a row filed under an odd-case key is the store's rule, unchanged here."""
-    ref = _odd_key_row(svc)
-    asked = []
-    real_review = svc.review
-
-    async def review(rid, **kw):
-        asked.append(rid)
-        return await real_review(rid, **kw)
-    svc.review = review
-    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
-    assert ref.id in asked, (asked, reply)
-    assert reply != pa.FORGET_NOT_FOUND_REPLY and "gone" not in reply, reply
 
 
 def test_a_forget_that_finds_nothing_is_never_spoken_as_gone(svc):  # noqa: F811

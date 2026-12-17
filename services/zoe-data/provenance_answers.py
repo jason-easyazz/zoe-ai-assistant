@@ -574,21 +574,21 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     """The member's OWN row ``row_id`` (any status, expired included), or None when it is not one of theirs or no longer exists.
 
     OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
-    member shared, so it is looked up ONLY in the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - a row id that
+    member shared, so it is looked up ONLY in the owner's own listing (``list_own_rows_strict(user_id=...)``: ``user_id`` matches exactly, never ``wing``) - a row id that
     is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
     memory", never "it's gone"). The listing plus the scan share ONE read budget. A listing within :data:`TWIN_INLINE_WORK` rows is
     scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
     of rows - is scanned in a worker thread.
 
     ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
-    the rule every other ownership check here uses. The listing is the store's own scope for the asker's key - the same one the
-    screen forget walks (``memory_space._retired_index``) and every member read uses - so a row is reachable here exactly when it
-    is reachable there."""
+    the rule every other ownership check here uses. The listing matches ``user_id`` alone, so a row another member owns that carries
+    the asker's ``wing`` is never loaded; a row with no ``user_id`` key, or one whose key differs from the asker's by case or spaces,
+    is a plain miss here."""
     if not row_id or not user_id:
         return None
-    lister = getattr(svc, "list_all_rows_strict", None)
+    lister = getattr(svc, "list_own_rows_strict", None)
     if lister is None:
-        raise RuntimeError("this memory store cannot list a member's rows, so the row could not be checked")
+        raise RuntimeError("this memory store cannot list a member's own rows, so the row could not be checked")
 
     async def scan() -> Optional[Any]:
         rows = await lister(user_id=user_id, include_expired=True)

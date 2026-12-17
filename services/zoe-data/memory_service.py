@@ -3312,6 +3312,16 @@ class MemoryService:
         except Exception as exc:
             raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
 
+    async def list_own_rows_strict(self, *, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
+        """Every row whose ``user_id`` IS ``user_id`` (exact), whatever its status; a storage failure RAISES. Unlike
+        :meth:`list_all_rows_strict` (``user_id`` OR ``wing``, the screen forget walk's scope) it never matches on ``wing``, so a row
+        another member owns that carries this member's wing is never loaded. A row with no ``user_id`` key is not listed."""
+        self._require(user_id, "user_id is required")
+        try:
+            return list(await self._run_sync(self._list_all_rows_sync, user_id, include_expired, True))
+        except Exception as exc:
+            raise MemoryServiceError(f"list_own_rows_strict failed: {exc}") from exc
+
     async def sweep_soft_archive(
         self,
         *, acting: "memory_actor.Acting",
@@ -5595,11 +5605,13 @@ class MemoryService:
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
         return rows
 
-    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
+    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False, owner_only: bool = False) -> list[MemoryRef]:
         col = self._collection()
         # Metadata FIRST, no documents: a row whose ``wing`` matches while its ``user_id`` names another member is dropped here, so
         # no other member's words are ever fetched into this request. Only the owner's own ids then have their documents read.
-        head = col.get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]}, include=["metadatas"])
+        # ``owner_only`` (``list_own_rows_strict``): match ``user_id`` alone, so no wing-matching row of another member is listed.
+        where = {"user_id": user_id} if owner_only else {"$or": [{"user_id": user_id}, {"wing": user_id}]}
+        head = col.get(where=where, include=["metadatas"])
         own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
                if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
         now = datetime.datetime.now(datetime.timezone.utc)
