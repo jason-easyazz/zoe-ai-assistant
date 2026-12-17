@@ -4432,6 +4432,12 @@ async def voice_command(
         pin_user=_recent_real_user, verdict=_speaker_verified)
     if _pin_borrowed and _speaker_verified is False:
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # ZOE_SPEAKER_LATE_CLAIM (only that path sets ``_speaker_late``; flag off = this key is never there): the late claim's
+    # verdict is UNVERIFIED (refused, or nothing arrived) -> an unidentified voice for this turn, whatever ZOE_PIN_WINDOW_STRICT
+    # says: it never borrows the panel's fresh member sign-in (the PIN replay and an own session still identify themselves).
+    if ((payload or {}).get("_speaker_late") and _speaker_verified is False
+            and not _turn_own_identity(caller, identified_user_id)):
+        _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
 
     if _named_guests.current() is not None:
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
@@ -7639,6 +7645,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             command_payload["prev_reply_question"] = True
     if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
         command_payload["utt_id"] = payload["utt_id"]
+    if (payload or {}).get("speaker_late"):                  # ZOE_SPEAKER_LATE_CLAIM: this turn's verdict came late (or never)
+        command_payload["_speaker_late"] = True
 
     # Delegate LLM + per-sentence TTS to the existing streaming pipeline.
     # (voice_command's stream generator records the downstream llm_first_token /

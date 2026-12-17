@@ -328,8 +328,8 @@ def test_the_late_claim_endpoint_is_gated_and_takes_only_claim_keys(monkeypatch)
 
 def test_apply_claim_fails_closed_and_never_mixes():
     p = {"voice_user_id": "x", "speaker": {"verified": None, "member": "x"}, "speaker_pending": True, "panel_id": "a"}
-    assert mailbox.apply_claim(p, None) == {"panel_id": "a", "speaker": mailbox.UNVERIFIED}
-    assert mailbox.apply_claim(p, {}) == {"panel_id": "a"}          # = an inline turn with no verdict
+    assert mailbox.apply_claim(p, None) == {"panel_id": "a", "speaker": mailbox.UNVERIFIED, "speaker_late": True}
+    assert mailbox.apply_claim(p, {}) == {"panel_id": "a", "speaker_late": True}      # = an inline turn with no verdict
     assert mailbox.apply_claim(p, {"voice_user_id": "y", "voice_score": 0.8})["voice_user_id"] == "y"
 
 
@@ -749,3 +749,9 @@ def test_a_turn_whose_only_claim_is_empty_is_an_unverified_voice(monkeypatch):
     assert mailbox.deliver_claim("hall-panel", UTT, {"utt_id": UTT}) is False
     turns, _ = _window_run(monkeypatch, window="", extra={"speaker_pending": True, "utt_id": UTT})
     assert len(turns) == 1 and turns[0]["verdict"] is False and turns[0]["user_id"] != MEMBER, turns
+
+
+def test_a_late_claim_marks_the_turn_late_whether_or_not_it_arrived():
+    """``speaker_late`` is what lets voice_command stop a fresh-PIN borrow on an unverified late verdict (test_pin_window_strict)."""
+    assert mailbox.apply_claim({"speaker_pending": True}, None)["speaker_late"] is True
+    assert mailbox.apply_claim({"speaker_pending": True}, {"speaker": {"verified": False}})["speaker_late"] is True
