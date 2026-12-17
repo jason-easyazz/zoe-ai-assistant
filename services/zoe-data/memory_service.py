@@ -2027,6 +2027,68 @@ def _luhn_valid(digits: str) -> bool:
     return total % 10 == 0
 
 
+#: every card network's numbers start with 2-6 (Mastercard 2 / 5, Amex / JCB / Diners 3, Visa 4, Maestro / Discover / UnionPay 6):
+#: a Luhn-valid ORDER number, booking reference or long id that starts with 0, 1, 7, 8 or 9 is kept (the reference memory writer's
+#: rule: prefix AND Luhn)
+_CARD_PREFIX = frozenset("23456")
+#: a run of digit groups with any separators between them (a space, a dash, a tab, a line break): where a card can sit with a short
+#: number in front of it ("Ref 7 4111 ...") or its expiry behind it ("... 1111 12/27"), which the 13-19 digit match swallows whole
+_DIGIT_RUN_RE = re.compile(r"\d+(?:[\s-]+\d+)*")
+#: a JWT split across lines: the line breaks (and the spaces around them) between its characters are joined before the check
+_JWT_JOIN_RE = re.compile(r"(?<=[A-Za-z0-9_.-])[ \t]*\n[ \t]*(?=[A-Za-z0-9_.-])")
+#: a URL with a password in it (``scheme://user:password@host``)
+_URL_CRED_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s/:@]{1,64}:[^\s/@]{1,128}@[^\s/@]")
+
+
+def _card_number(digits: str) -> bool:
+    """A card network's number: 13-19 digits, a network's first digit, Luhn-valid."""
+    d = re.sub(r"\D", "", digits)
+    return 13 <= len(d) <= 19 and d[0] in _CARD_PREFIX and _luhn_valid(d)
+
+
+def _card_shaped(groups: list) -> bool:
+    """Groups written the way a card is written: one unbroken run, 4-4-4-4(-1..4), or the 4-6-4 / 4-6-5 of Amex and Diners."""
+    lens = [len(g) for g in groups]
+    if len(lens) == 1:
+        return True
+    if lens[:-1] == [4] * (len(lens) - 1) and 1 <= lens[-1] <= 4 and len(lens) >= 4:
+        return True
+    return lens in ([4, 6, 4], [4, 6, 5])
+
+
+#: the lengths of the cards in use (Amex 15; Visa, Mastercard, Discover, JCB 16) looked for at either END of one unbroken digit run
+_EMBEDDED_CARD_LENS = (15, 16)
+
+
+def _card_at_run_end(digits: str) -> bool:
+    """A card glued to other digits with no separator ("7" + a card, a card + its expiry "1227"): one unbroken run LONGER than a
+    card whose first or last 15 / 16 digits are a card number. Only the two ends are read, the way the grouped check reads a
+    number in front and an expiry behind: scanning every window of a long id would refuse most long ids (a random 20-digit run
+    holds a prefix-and-Luhn window about four times in ten; anchored to the ends, about one in five)."""
+    n = len(digits)
+    return any(_card_number(digits[:k]) or _card_number(digits[n - k:]) for k in _EMBEDDED_CARD_LENS if n > k)
+
+
+def _card_inside(text: str) -> bool:
+    """A card INSIDE a longer run of digits: in card-shaped groups among other groups (a number in front, an expiry behind), or
+    at either end of one unbroken run (:func:`_card_at_run_end`)."""
+    for run in _DIGIT_RUN_RE.finditer(text):
+        groups = re.findall(r"\d+", run.group(0))
+        if len(groups) < 2:
+            if groups and _card_at_run_end(groups[0]):
+                return True
+            continue
+        for i in range(len(groups)):
+            for j in range(i + 1, min(len(groups), i + 6) + 1):
+                window = groups[i:j]
+                n = sum(len(g) for g in window)
+                if n > 19:
+                    break
+                if n >= 13 and _card_shaped(window) and _card_number("".join(window)):
+                    return True
+    return False
+
+
 #: any run of horizontal whitespace (a tab, several spaces, a no-break space) is ONE separator: the text is judged with every such
 #: run folded to a single space, so no pattern needs a count of how many spaces may sit between a label, its connector, its value
 #: or two digit groups (review, PR #2660: every counted limit was a way through). Line breaks are kept. One linear substitution.
@@ -2075,7 +2137,7 @@ async def scrub_pii_matchable_async(text: str) -> tuple[str, Optional[str]]:
 def _scrub_pii(text: str, *, contact: bool = True) -> tuple[str, Optional[str]]:
     """Return (possibly-redacted-text, reject_reason_or_None). Pure, compiled regexes only, never logs.
 
-    REJECT (the whole text is refused): a Luhn-valid card, an SSN, a labelled TOTP, an AWS key, a PEM key, a JWT, an
+    REJECT (the whole text is refused): a card (network prefix + Luhn, in any separator form), an SSN, a labelled TOTP, an AWS key, a PEM key, a JWT (one split across lines too), a URL with a password in it, an
     IBAN in a banking context. REDACT in place (value -> ``[REDACTED]``, the label kept): a labelled password / PIN /
     key / token / secret; a labelled door / alarm / gate / garage / safe / lock / wifi code (``_CODE_LABELS``); a PIN or
     password said without "is" (``my pin 4821``); a labelled account / identity number (``_ACCOUNT_LABELS``).
@@ -2092,8 +2154,10 @@ def _scrub_pii(text: str, *, contact: bool = True) -> tuple[str, Optional[str]]:
         return text, None
 
     for match in _CC_RE.finditer(text):
-        if _luhn_valid(match.group(0)):
+        if _card_number(match.group(0)):
             return text, "luhn_cc"
+    if _card_inside(text):
+        return text, "luhn_cc"
 
     if _SSN_RE.search(text):
         return text, "ssn"
@@ -2108,8 +2172,11 @@ def _scrub_pii(text: str, *, contact: bool = True) -> tuple[str, Optional[str]]:
     if _PEM_RE.search(text):
         return text, "pem"
 
-    if _JWT_RE.search(text):
+    if _JWT_RE.search(text) or ("eyJ" in text and _JWT_RE.search(_JWT_JOIN_RE.sub("", text))):
         return text, "jwt"
+
+    if _URL_CRED_RE.search(text):
+        return text, "url_credentials"
 
     if _IBAN_RE.search(text) and _BANKING_CONTEXT_RE.search(text):
         return text, "iban"

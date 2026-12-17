@@ -1485,6 +1485,54 @@ async def _rotate_session(user_id: str) -> None:
         pass
 
 
+#: how far back a forget follows a row's earlier versions (``supersedes_id`` links); a chain is a few corrections long
+EARLIER_VERSIONS_MAX = 20
+
+
+async def earlier_versions(user_id: str, ref: Any, *, svc: Any = None) -> list:
+    """The row's EARLIER versions: the ``superseded`` rows it replaced, following ``supersedes_id`` back (owned rows only). A forget
+    takes them too - they are served as "Before that ..." history, so forgetting only the newest version left the older value
+    answerable (the reference memory writer: forget removes the note and its whole superseded chain). RAISES on a store failure:
+    a forget must not report done with an older version still readable.
+
+    OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): a ``supersedes_id`` link is stored data and may name another member's
+    row, so the chain is followed ONLY through the owner's own scoped listing (``list_all_rows_strict(user_id=...)``) - no row is
+    ever fetched by a bare id here, and a link to an id that is not the owner's ends the walk without loading anything. No link =
+    no listing (most forgets pay nothing).
+
+    OFF THE LOOP, INSIDE THE BUDGET: the listing is the member's WHOLE store, so the per-row index and the walk over it run in ONE
+    worker thread (:func:`_earlier_chain`, pure CPU over rows already read - like ``memory_space._index_rows`` and the twin scan),
+    and the listing plus that thread share ONE :data:`READ_BUDGET_S` deadline (a timeout RAISES: the forget does not start)."""
+    svc = svc or _svc_default()
+    prev = str((getattr(ref, "metadata", None) or {}).get("supersedes_id") or "")
+    if not prev:
+        return []
+    lister = getattr(svc, "list_all_rows_strict", None)
+    if lister is None:
+        raise RuntimeError("this memory store cannot list a member's rows, so the earlier versions could not be checked")
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + READ_BUDGET_S
+    rows = await asyncio.wait_for(lister(user_id=user_id, include_expired=True), READ_BUDGET_S)
+    walk = asyncio.to_thread(_earlier_chain, user_id, rows, str(getattr(ref, "id", "") or ""), prev)
+    return await asyncio.wait_for(walk, max(0.0, deadline - loop.time()))
+
+
+def _earlier_chain(user_id: str, rows: list, ref_id: str, prev: str) -> list:
+    """:func:`earlier_versions`' CPU half over the rows already read: index the owner's rows by id, then follow ``supersedes_id``
+    back through that index only. Pure (row metadata only), so it runs in a worker thread."""
+    own = {r.id: r for r in rows if _owns(r.metadata or {}, user_id)}
+    out, seen = [], {ref_id}
+    while prev and prev not in seen and len(out) < EARLIER_VERSIONS_MAX:
+        seen.add(prev)
+        old = own.get(prev)
+        if old is None:                     # not the owner's id (or no such row): never read, never followed
+            break
+        if str((old.metadata or {}).get("status") or "").lower() == "superseded":
+            out.append(old)
+        prev = str((old.metadata or {}).get("supersedes_id") or "")
+    return out
+
+
 async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     """Erase the owner's words behind an explained answer: the quoted ``exact_words`` turn (by id when known - a displayed quote can
     be shortened), every indexed turn holding those words, and flag the saved transcript turn ``off_record`` so the nightly catch-up
@@ -1618,6 +1666,7 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
             mp.clear_explained(user_id)
             return f"Done - I forgot: \"{trim((ref.text or '').strip(), 80)}\"." if left else FORGET_GONE_REPLY
         twins = await twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops the forget BEFORE it starts
+        twins += await earlier_versions(user_id, ref, svc=svc)          # ... and the versions it replaced go with it
         await _speculation_barrier()
         plan = await _plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST, before the reject
         done = await svc.review(ref.id, decision="reject", actor=user_id, note="forget_explained", acting=acting)
