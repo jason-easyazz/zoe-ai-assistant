@@ -171,8 +171,8 @@ def test_the_night_mind_moments_prompt_reads_feelings_only_as_said():
     import night_mind as nm
 
     text = nm.MOMENTS_USER.format(lines="[m1] Sat 3 Oct: " + DATA, cap=8)
-    _before(text, rules.MOOD_RULE.replace("Never", "never"), "Return JSON")
-    _before(text, "a plan is not done", "Return JSON")
+    _before(text, rules.MOOD_RULE.replace("Never", "never"), DATA)      # before the person's words, not merely before the answer format
+    _before(text, "a plan is not done", DATA)
 
 
 def test_the_conversation_note_prompt_reads_mood_only_as_said():
