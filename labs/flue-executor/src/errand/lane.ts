@@ -290,7 +290,7 @@ export function createErrandLane(deps: ErrandLaneDeps): ErrandLane {
               `stopped by the adult; nothing more was sent and it was not run again; card at ${pointer}`);
             return;
           }
-          await failOrRequeue(pool, cfg, running, `errand harness stopped with an error: ${err}`);
+          await failOrRequeue(pool, cfg, running, `errand harness stopped with an error (${err instanceof Error ? err.name : 'non-error'}); the details are not recorded`);
         } finally {
           owned.delete(task.id);
           stops.delete(ticket.id);

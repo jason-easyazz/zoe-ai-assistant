@@ -289,6 +289,29 @@ test('change then a revised plan then a fresh yes: re-planning a planned ticket 
   assert.equal(ticket.plan?.pageCap, 3);
 });
 
+test('an unexpected harness error is recorded by class only: its text reaches neither the queue row nor the activity log', async () => {
+  // Control run: the reason reverted to `...: ${err}` -> the sentinel was in failure_reason and the activity log, and this failed.
+  // (A worker's own throw is swallowed inside runErrand; this error escapes it, through the clock the run reads first.)
+  const SENTINEL = 'zz-private-words-9141';
+  const ticket = ticketFor().ticket;
+  const pool = new FakePool();
+  const cfg = labConfig();
+  const lane = createErrandLane({
+    worker: new ScriptedWorker(researcher()), web: new FakeWeb(), household: HOUSEHOLD, scratchRoot: SCRATCH_ROOT,
+    now: () => { throw new TypeError(`clock failed while handling ${SENTINEL}`); },
+    liveTicket: live(ticket),
+  });
+  lane.register();
+  const queued = await enqueueErrand(pool.pg, cfg, ticket, HOUSEHOLD);
+  assert.ok(queued.ok);
+  await tick(pool.pg, cfg, { trackedPids: new Set() });
+  await lane.settled(queued.taskId);
+  const row = pool.row(queued.taskId);
+  assert.equal(row.status, 'failed');
+  assert.match(row.failure_reason ?? '', /errand harness stopped with an error \(TypeError\)/);
+  assert.equal(JSON.stringify({ row, activity: pool.activity }).includes(SENTINEL), false);
+});
+
 test('only the adult who asked can say yes', () => {
   const { ticket, hash } = ticketFor({ answer: 'none' });
   for (const who of [CHILD, GUEST, OTHER_ADULT, undefined]) {
