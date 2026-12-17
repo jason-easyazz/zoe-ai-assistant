@@ -389,8 +389,8 @@ def _overlap(db, monkeypatch, entry):
     v2 = ics(vevent("new@example.test", "Planning (moved room)", seq=1, attendees=[("Pat Example", "pat@example.org")], alarm=True))
     real, paused, resume = feed._stored, asyncio.Event(), asyncio.Event()
 
-    async def stored_then_wait(calendar_id):
-        rows = await real(calendar_id)
+    async def stored_then_wait(*args):
+        rows = await real(*args)
         if not paused.is_set():
             paused.set()
             await resume.wait()
@@ -838,6 +838,48 @@ def test_disconnect_removes_only_the_members_own_rows_and_detaches_anothers(db):
     assert db.one("SELECT COUNT(*) FROM calendars") == 0
     assert set(db.rows("SELECT id, calendar_id, series_id FROM events WHERE user_id = 'ben'")) == {
         ("ben-parent", None, None), ("ben-override", None, "ben-parent"), ("ben-elsewhere", None, "ben-parent")}
+
+
+def _ben_rows(db):
+    return db.rows("SELECT * FROM events WHERE user_id = 'ben' ORDER BY id")
+
+
+@needs_ics
+def test_a_sync_never_changes_or_deletes_another_members_event_in_the_calendar(db):
+    """Ben's event sits in Ann's feed calendar with an external UID the feed does not carry: the reconcile used to read it as
+    Ann's stored row and delete it as gone. Now a sync (and a re-sync that drops an event) leaves Ben's row exactly as it was.
+    Control: with ``_stored`` unfiltered by owner this test fails (Ben's row deleted)."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    cal = db.one("SELECT id FROM calendars WHERE user_id = 'ann'")
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, calendar_id, external_uid, visibility) "
+                    "VALUES ('ben-1', 'ben', 'Ben''s swim lesson', '2026-12-14', ?, 'ben-uid@example.test', 'family')", (cal,))
+    db.conn.commit()
+    before = _ben_rows(db)
+    f = Feed(ics(*THREE[:2]))                                     # Market day is gone from Ann's feed
+    assert sync(a, f).outcome == "ok"
+    assert "Market day" not in events(db) and len(events(db)) == 2
+    assert _ben_rows(db) == before
+
+
+@needs_ics
+def test_another_members_child_of_a_gone_master_is_left_exactly_as_it_was(db):
+    """Ben's event names Ann's feed master as its series master. When the master leaves Ann's feed, Ben's row is not changed (no
+    series_id cleared) and not cascaded: Ann's master is kept while his event links to it. Control: the round-1 code clears his
+    series_id and deletes the master."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    master = eid(db, "Market day")
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, series_id, visibility) "
+                    "VALUES ('ben-child', 'ben', 'Ben at the market', '2026-12-12', ?, 'family')", (master,))
+    db.conn.commit()
+    before = _ben_rows(db)
+    assert sync(a, Feed(ics(*THREE[:2]))).outcome == "ok"
+    assert _ben_rows(db) == before
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 1
+    run(feed.disconnect_feed(a))                                 # the disconnect leaves him untouched too (the master is detached)
+    assert [r for r in _ben_rows(db)] == before
+    assert db.rows("SELECT calendar_id FROM events WHERE id = ?", (master,)) == [(None,)]
 
 
 @needs_ics

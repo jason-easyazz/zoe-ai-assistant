@@ -395,11 +395,13 @@ async def _calendar(user_id: str, account_id: str) -> Optional[dict]:
             "failures": int(row[3] or 0)}
 
 
-async def _stored(calendar_id: str) -> dict:
+async def _stored(calendar_id: str, user_id: str) -> dict:
+    """The feed owner's OWN synced rows in the calendar (what the reconcile may update or delete): another member's event in the
+    same calendar is never read here, so a sync can never change or delete it."""
     async with _db() as db:
         cur = await db.execute("SELECT id, external_uid, recurrence_id, content_hash, start_date, end_date, rrule, recurring, "
-                               "rdates, exdates, all_day FROM events WHERE calendar_id = ? AND external_uid IS NOT NULL",
-                               (calendar_id,))
+                               "rdates, exdates, all_day FROM events WHERE calendar_id = ? AND user_id = ? "
+                               "AND external_uid IS NOT NULL", (calendar_id, user_id))
         rows = await cur.fetchall()
     names = ("id", "external_uid", "recurrence_id", "content_hash", "start_date", "end_date", "rrule", "recurring", "rdates",
              "exdates", "all_day")
@@ -456,15 +458,28 @@ def _shielded(user_id: str, wanted: frozenset, key: "tuple[str, str]") -> bool:
 
 
 async def _delete_rows(db, user_id: str, ids: list) -> int:
+    """Hard-delete the member's OWN rows among ``ids`` with their alarms, attendees and offers. Another member's row is never
+    read for a change and never written: an id that is not the member's is skipped, and a row of the member's that another
+    member's event names as its series master is KEPT (deleting it would cascade onto, or need a change to, their row)."""
     n = 0
     for i in range(0, len(ids), BATCH):
-        chunk = ids[i:i + BATCH]
+        chunk = [str(x) for x in ids[i:i + BATCH]]
+        ph = ", ".join("?" for _ in chunk)
+        cur = await db.execute(f"SELECT id FROM events WHERE id IN ({ph}) AND user_id = ?", (*chunk, user_id))
+        own = {str(r[0]) for r in await cur.fetchall()}
+        cur = await db.execute(f"SELECT DISTINCT series_id FROM events WHERE series_id IN ({ph}) AND user_id <> ?", (*chunk, user_id))
+        linked = {str(r[0]) for r in await cur.fetchall()}
+        if linked & own:
+            logger.warning("CALENDAR_FEED kept rows=%d: another member's event is linked to them", len(linked & own))
+        chunk = [x for x in chunk if x in own and x not in linked]
+        if not chunk:
+            continue
         ph = ", ".join("?" for _ in chunk)
         await calendar_forget.withdraw_event_offers(db, user_id, chunk)
         await db.execute(f"DELETE FROM event_alarms WHERE event_id IN ({ph})", chunk)
         await db.execute(f"DELETE FROM event_attendees WHERE event_id IN ({ph})", chunk)
-        await db.execute(f"UPDATE events SET series_id = NULL WHERE series_id IN ({ph})", chunk)
-        cur = await db.execute(f"DELETE FROM events WHERE id IN ({ph})", chunk)
+        await db.execute(f"UPDATE events SET series_id = NULL WHERE series_id IN ({ph}) AND user_id = ?", (*chunk, user_id))
+        cur = await db.execute(f"DELETE FROM events WHERE id IN ({ph}) AND user_id = ?", (*chunk, user_id))
         n += int(getattr(cur, "rowcount", 0) or 0)
     return n
 
@@ -682,7 +697,7 @@ async def _sync_once(account_id: str, fetcher: Fetcher, *, run_mode: Optional[st
     if res.status in _FAILURES:
         cls, code = _FAILURES[res.status]
         return await failed(cls, code, res.retry_after_s)
-    stored = await _stored(cal_row["id"]) if cal_row else {}
+    stored = await _stored(cal_row["id"], uid) if cal_row else {}
 
     async def unchanged() -> SyncReport:
         rep.counts["unchanged"] = len(stored)
@@ -822,7 +837,8 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
                               account_generation=run.generation, last_synced_at=stamp, content_hash=it.hash)
                 # the STORED row's id, re-read in this transaction: another sync may have created the row since ``stored`` was read
                 got, eid = await ca.upsert_row(
-                    db, "events", match={"calendar_id": cal_id, "external_uid": it.key[0], "recurrence_id": it.key[1] or None},
+                    db, "events", match={"calendar_id": cal_id, "user_id": user_id, "external_uid": it.key[0],
+                                         "recurrence_id": it.key[1] or None},     # never another member's row
                     values=values, version_col="content_hash")
                 c[got] = c.get(got, 0) + 1
                 if not it.key[1]:
@@ -833,8 +849,9 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
                     await cal.replace_alarms(db, eid, user_id, it.alarms)
                     await _link_members(db, eid, attendees)
                 if it.key[1]:
-                    await db.execute("UPDATE events SET series_id = ? WHERE id = ? AND COALESCE(series_id, '') <> COALESCE(?, '')",
-                                     (master_ids.get(it.key[0]), eid, master_ids.get(it.key[0])))
+                    await db.execute("UPDATE events SET series_id = ? WHERE id = ? AND user_id = ? "
+                                     "AND COALESCE(series_id, '') <> COALESCE(?, '')",
+                                     (master_ids.get(it.key[0]), eid, user_id, master_ids.get(it.key[0])))
         await _gated(run, step, shield=True)
 
 
@@ -891,7 +908,9 @@ async def disconnect_feed(account_id: str) -> Optional[int]:
                 for cid in cal_ids:
                     cur = await db.execute("SELECT id FROM events WHERE calendar_id = ? AND user_id = ?", (cid, uid))
                     n += await _delete_rows(db, uid, [str(r[0]) for r in await cur.fetchall()])
-                    await db.execute("UPDATE events SET calendar_id = NULL WHERE calendar_id = ? AND user_id <> ?", (cid, uid))
+                    # what is left in the calendar is detached, not deleted: another member's event, and a row of the member's
+                    # that another member's event names as its series master (``_delete_rows`` keeps it)
+                    await db.execute("UPDATE events SET calendar_id = NULL WHERE calendar_id = ?", (cid,))
                     cur = await db.execute("DELETE FROM calendars WHERE id = ? AND user_id = ?", (cid, uid))
                     n += int(getattr(cur, "rowcount", 0) or 0)
     logger.info("CALENDAR_FEED disconnect account=%s rows=%d", account_id, n)
