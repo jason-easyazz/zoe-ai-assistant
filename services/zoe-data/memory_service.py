@@ -3150,13 +3150,16 @@ class MemoryService:
                     logger.warning("memory_service: outcome edges not erased for a deleted user (%s)", type(exc).__name__)
                 # The in-process per-turn text (exact-words mark, retirement notes, the voice-session bridge's held exchanges): verbatim
                 # words that would otherwise survive a member-wide forget and be bridged into the next session. Never raises.
+                _roster_flag = False   # set by the one roster flag read below
                 try:
                     import correction_marker
                     correction_marker.forget_user(user_id, reason="delete_user")   # pending-correction markers: ids only, never raises
                     import forget_redact
                     forget_redact.clear_turn_caches(user_id)
-                    # ZOE_PREFIX_PREWARM_MEMBERS (the brain prefix roster): ONE flag read; off = nothing more here.
-                    if forget_redact.roster_on():
+                    # ZOE_PREFIX_PREWARM_MEMBERS (the brain prefix roster): ONE flag read. Off = only the warmed-marker stat in the
+                    # worker-thread hop below (a flag turned off after a roster warm must still erase slot 0).
+                    _roster_flag = forget_redact.roster_on()
+                    if _roster_flag:
                         await forget_redact.persist_roster_forget(user_id)   # tombstone on disk before delete_user returns (off the loop)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process turn caches not cleared for a deleted user")
@@ -3173,11 +3176,14 @@ class MemoryService:
                     import warm_memo
                     import warm_speaker
 
-                    def _wake_memos() -> None:
+                    def _wake_memos() -> bool:
                         warm_memo.forget_user(user_id)   # never raises
                         warm_speaker.forget_user(user_id)
+                        # flag off: is slot 0 still holding a roster-warmed prompt? One stat here, on the worker thread
+                        return False if _roster_flag else forget_redact.roster_state_present()
 
-                    await asyncio.to_thread(_wake_memos)
+                    if await asyncio.to_thread(_wake_memos):
+                        await forget_redact.persist_roster_forget(user_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: warm-speaker memo not erased for a deleted user (%s)", type(exc).__name__)
                 # The carried verified speaker (in memory, seconds-long ttl): dropped too, so no window turn starts on its row.

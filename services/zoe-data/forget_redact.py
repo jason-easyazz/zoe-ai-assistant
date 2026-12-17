@@ -231,18 +231,41 @@ def clear_calendar_memo(user_id: str) -> int:
         return n
 
 
+def roster_state_present() -> bool:
+    """True when slot 0 may still hold a roster-warmed prompt although the flag is now off (the durable warmed-marker, one stat). Call it
+    OFF the event loop only; the flag-on case is the caller's own ``roster_on()`` read, so this is reached only with the flag off. Never raises."""
+    try:
+        import brain_prefix_keeper
+        return bool(brain_prefix_keeper.has_prefix_state())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def roster_forget(user_id: str) -> None:
+    """A forget's brain-prefix part, keyed on the warmed-marker's PRESENCE as well as the flag: a flag turned off after a roster warm
+    must still erase slot 0. Flag on: ``persist_roster_forget``. Flag off: ONE stat on a worker thread (never on the loop); no marker =
+    nothing more, as on main. Never raises."""
+    try:
+        if roster_on():
+            await persist_roster_forget(user_id)
+            return
+        import asyncio
+        if await asyncio.to_thread(roster_state_present):
+            await persist_roster_forget(user_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
         clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
-        if roster_on():                     # the brain prefix roster + slot 0 are not a redaction: purged whatever ZOE_FORGET_REDACT says
-            await persist_roster_forget(user_id)
+        await roster_forget(user_id)        # the brain prefix roster + slot 0 are not a redaction: purged whatever ZOE_FORGET_REDACT says
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
     clear_turn_caches(user_id)
-    if roster_on():
-        await persist_roster_forget(user_id)
+    await roster_forget(user_id)
     logger.info("FORGET_REDACT user=%s rows=%d spans=%d", user_id, rows, spans)
     return rows, spans
 
