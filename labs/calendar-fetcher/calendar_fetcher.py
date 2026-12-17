@@ -50,7 +50,7 @@ import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, List, Optional, Sequence, Tuple
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 logger = logging.getLogger("calendar_fetcher")
 
@@ -75,6 +75,8 @@ _TAG_SALT = b"zoe-calendar-fetcher-host-tag-v1|"
 
 _REDIRECTS = (301, 302, 303, 307, 308)
 _VALIDATOR_RE = re.compile(r"^[\x21-\x7e][\x20-\x7e]*$")   # printable ASCII, no CR / LF / NUL; no leading space
+_SECRET_SPLIT_RE = re.compile(r"[^A-Za-z0-9_~%-]+")    # path / query pieces: a link token is one of these runs
+MIN_SECRET_LEN = 8                                      # shorter runs ("feed", "ics") are not credentials
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$")
 #: names that are never a public calendar host, refused before any lookup (the address check would refuse most anyway)
@@ -414,6 +416,28 @@ def _clean_validator(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def _link_secrets(target: _Target) -> List[str]:
+    """The parts of a hop's address that may carry the subscription token: the host and every long path / query run (raw and
+    percent-decoded), lower-cased. A provider that echoes one of them in a header must not hand it to zoe-data."""
+    found = {target.host.lower()}
+    for run in _SECRET_SPLIT_RE.split(target.path):
+        for piece in (run, unquote(run)):
+            if len(piece) >= MIN_SECRET_LEN:
+                found.add(piece.lower())
+    return sorted(found)
+
+
+def _returned_header(value: Optional[str], secrets: Sequence[str]) -> Optional[str]:
+    """A provider header that is returned to zoe-data: a clean validator that carries no part of the link, else ``None``."""
+    value = _clean_validator(value)
+    if value is None:
+        return None
+    low = value.lower()
+    if any(s in low for s in secrets):
+        return None
+    return value
+
+
 def _retry_after(value: Optional[str]) -> Optional[int]:
     if not value:
         return None
@@ -492,6 +516,7 @@ class CalendarFetcher:
     def _run(self, target: _Target, clock: _Clock, max_bytes: int, etag: Optional[str],
              last_modified: Optional[str]) -> Tuple[FeedResponse, int]:
         redirects = 0
+        secrets = set(_link_secrets(target))
         while True:
             bsock, resp = self._request(target, clock, etag, last_modified)
             try:
@@ -505,19 +530,23 @@ class CalendarFetcher:
                     redirects += 1
                     nxt = urljoin(target.url, location.strip())
                     target = _parse_target(nxt, previous_scheme=target.scheme, lab=self._lab, allowed_ports=self._ports)
+                    secrets.update(_link_secrets(target))
                     continue
                 if code == 304:
-                    return FeedResponse("not_modified", etag=_clean_validator(resp.getheader("ETag")) or etag,
-                                        last_modified=_clean_validator(resp.getheader("Last-Modified")) or last_modified,
+                    return FeedResponse("not_modified",
+                                        etag=_returned_header(resp.getheader("ETag"), secrets)
+                                        or _returned_header(etag, secrets),
+                                        last_modified=_returned_header(resp.getheader("Last-Modified"), secrets)
+                                        or _returned_header(last_modified, secrets),
                                         reason="http_304"), redirects + 1
                 if code != 200:
                     status, reason = _status_for(code)
                     retry = _retry_after(resp.getheader("Retry-After")) if status in ("rate_limited", "server_error") else None
                     return FeedResponse(status, retry_after_s=retry, reason=reason), redirects + 1
                 body = self._read_body(resp, clock, max_bytes)
-                return FeedResponse("ok", body=body, etag=_clean_validator(resp.getheader("ETag")),
-                                    last_modified=_clean_validator(resp.getheader("Last-Modified")),
-                                    content_type=_clean_validator(resp.getheader("Content-Type")),
+                return FeedResponse("ok", body=body, etag=_returned_header(resp.getheader("ETag"), secrets),
+                                    last_modified=_returned_header(resp.getheader("Last-Modified"), secrets),
+                                    content_type=_returned_header(resp.getheader("Content-Type"), secrets),
                                     reason="http_200"), redirects + 1
             finally:
                 try:

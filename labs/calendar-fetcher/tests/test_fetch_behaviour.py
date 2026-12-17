@@ -323,8 +323,12 @@ def test_the_sentinel_token_never_leaks(net, caplog, monkeypatch):
     caplog.set_level(logging.DEBUG)
     url = f"https://{HOST}/feed/{TOKEN}.ics?token={TOKEN}"
     results = []
+    echoed = [("ETag", f'"{TOKEN}"'), ("Last-Modified", f"token={TOKEN}"),       # a provider echoing the link back
+              ("Content-Type", f"text/calendar; feed={TOKEN.lower()}")]
     scenarios = [
-        ([PUBLIC_V4], respond(200, [("ETag", '"e"')], ICS)),
+        ([PUBLIC_V4], respond(200, echoed, ICS)),
+        ([PUBLIC_V4], respond(304, [("ETag", f'W/"{HOST.upper()}"'), ("Last-Modified", f"/feed/{TOKEN}.ics")])),
+        ([PUBLIC_V4], respond(200, [("ETag", '"e"'), ("Content-Type", "text/calendar")], ICS)),   # clean ones still pass
         ([PUBLIC_V4], respond(404, [], f"no such feed {TOKEN} at {HOST}".encode())),
         ([PUBLIC_V4], redirect(f"https://127.0.0.1/{TOKEN}?again={TOKEN}")),
         ([PUBLIC_V4], redirect(f"http://{HOST}/{TOKEN}")),
@@ -343,12 +347,13 @@ def test_the_sentinel_token_never_leaks(net, caplog, monkeypatch):
         url, max_bytes=100_000))
     monkeypatch.setattr(cf, "_parse_target", lambda *a, **k: (_ for _ in ()).throw(ValueError(url)))
     results.append(cf.CalendarFetcher().fetch(url, max_bytes=1))
-    assert [r.status for r in results] == ["ok", "not_found", "blocked", "blocked", "server_error", "too_large", "server_error",
+    assert [r.status for r in results] == ["ok", "not_modified", "ok", "not_found", "blocked", "blocked", "server_error", "too_large", "server_error",
                                            "blocked", "network", "network"]
+    assert (results[2].etag, results[2].content_type) == ('"e"', "text/calendar")
     text = "\n".join(r.getMessage() + repr(r.args) + str(r.exc_text) for r in caplog.records)
     for r in results:
         fields = (r.etag, r.last_modified, r.content_type, r.reason, repr(r), str(r.retry_after_s))
-        assert not any(TOKEN in str(v) or HOST in str(v) for v in fields)
+        assert not any(TOKEN.lower() in str(v).lower() or HOST in str(v).lower() for v in fields)
         assert TOKEN.encode() not in r.body
     assert TOKEN not in text and HOST not in text and "10.9.9.9" not in text and "127.0.0.1" not in text
     assert all(r.name == "calendar_fetcher" for r in caplog.records if "CALENDAR_FETCH" in r.getMessage())
