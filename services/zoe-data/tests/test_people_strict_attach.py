@@ -483,3 +483,22 @@ async def test_an_unrelated_correction_is_not_identity_evidence_for_replacing_a_
     await pe._ingest_to_mempalace("Sam's birthday is 4 March", U, "Sam", None, pattern_type="birthday",
                                   source_excerpt="Sam is 9 now. my nephew Sam's birthday is 4 March")
     assert store.current(SLUG) == ["Sam's birthday is 3 March", "Sam's birthday is 4 March"]
+
+
+@pytest.mark.parametrize("words,ok", [
+    ("my nephew Sam likes trains", True),
+    ("my nephew Sam likes trains. my boss Sam's birthday is 3 June", False),     # a conflicting role in the same words
+    ("my boss Sam's birthday is 3 June", False),
+])
+async def test_the_split_slug_relinker_needs_every_stated_role_to_agree(monkeypatch, words, ok):
+    """On a slug that holds two people (``split``) a row is relinked only when ALL the roles its words give the name agree with the
+    contact's role: one matching role must not outweigh a conflicting one. Control: ``every=True`` removed -> the conflict row
+    goes red (relinked)."""
+    import memory_digest
+    import memory_extractor
+
+    async def _who(person_uuid, user_id, db):
+        return "Sam Jones", "nephew"
+
+    monkeypatch.setattr(memory_extractor, "_person_name_and_role", _who)
+    assert await memory_digest._relink_supported("Sam", "p-sam", U, None, {}, words, True) is ok

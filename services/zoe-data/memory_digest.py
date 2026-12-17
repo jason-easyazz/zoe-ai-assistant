@@ -281,7 +281,7 @@ async def _relink_supported(name: str, person_uuid: str, user_id: str, db, meta:
         return False
     words = f"{doc}\n{meta.get('source_excerpt') or ''}"
     if split:
-        return bool(role) and pe._roles_agree(pe._stated_roles(name, words), role)
+        return bool(role) and pe._roles_agree(pe._stated_roles(name, words), role, every=True)   # one matching role never outweighs a conflicting one
     return pe.name_context_supports(name, stored, role, words)
 
 
