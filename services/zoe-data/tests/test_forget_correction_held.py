@@ -347,34 +347,34 @@ def test_the_line_is_written_off_the_event_loop_through_perf_summary():
 
 
 
-def test_the_matching_runs_off_the_event_loop_awaited_by_the_forget(monkeypatch, caplog):
-    """Review of #2521: the matching (joining the forgotten text, the subject regex searches, the forget's own pattern) is work
-    proportional to what was forgotten, so a forget on the loop runs it in a thread, never the loop's, and AWAITS it (the counts
-    are final when the await returns; only they are queued for the line)."""
-    import threading
-
+def test_a_forget_never_waits_on_an_executor_to_measure_even_with_a_live_correction(monkeypatch, caplog):
+    """Review of #2521: the forget must not wait on the measurement. With live corrections (A holds 3) the count is a bounded
+    inline match (at most 16 entries, at most FORGET_HELD_MAX_CHARS of text): no ``asyncio.to_thread`` / ``run_in_executor`` and
+    no task. Past the text bound nothing is matched at all and the line says held=-1 (not counted)."""
     caplog.set_level(logging.INFO, logger="value_correction")
-    threads = []
-    real_subject_re = vc._subject_re
-
-    def watched_subject_re(*a, **k):
-        threads.append(threading.get_ident())
-        return real_subject_re(*a, **k)
+    hops, calls = [], []
+    real_to_thread = asyncio.to_thread
+    monkeypatch.setattr(asyncio, "to_thread", lambda *a, **k: hops.append("to_thread") or real_to_thread(*a, **k))
+    real_create_task = asyncio.create_task
+    monkeypatch.setattr(asyncio, "create_task", lambda *a, **k: hops.append("create_task") or real_create_task(*a, **k))
 
     def watched_pattern(_t):
-        threads.append(threading.get_ident())
+        calls.append(1)
         return False
 
-    monkeypatch.setattr(vc, "_subject_re", watched_subject_re)
-
     async def on_loop():
+        loop = asyncio.get_running_loop()
+        real_rie = loop.run_in_executor
+        loop.run_in_executor = lambda *a, **k: hops.append("run_in_executor") or real_rie(*a, **k)
         await vc.alog_held_after_forget("topic", A, pattern=watched_pattern, texts=["wren is 4 not 3"])
-        vc.reset_state()                                          # after the await: the counts were already taken
-        return threading.get_ident()
+        n = len(calls)
+        await vc.alog_held_after_forget("topic", A, pattern=watched_pattern, texts=["x" * (vc.FORGET_HELD_MAX_CHARS + 1)])
+        return n
 
-    loop_thread = asyncio.run(on_loop())
-    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]
-    assert threads and loop_thread not in threads                             # the matching ran, and not on the loop thread
+    matched = asyncio.run(on_loop())
+    assert hops == []
+    assert matched == 3 and len(calls) == 3                                   # matched inline once; the oversized forget not at all
+    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3", "FORGET_CORRECTION_HELD path=topic held=-1 live=3"]
 
 
 def test_nothing_holds_the_forgotten_words_after_the_forget_returns():

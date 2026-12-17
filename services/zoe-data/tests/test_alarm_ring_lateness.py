@@ -168,12 +168,24 @@ def test_a_missed_read_is_reported_at_the_summary_tick_without_a_later_event(cap
     assert _lines(caplog) == ["ALARM_RING_SEEN event=rang ms=-1 changes=1"] and arl._pending is None
 
 
-def test_the_sql_memo_summary_tick_reports_a_stale_change(monkeypatch):
+def test_the_sql_memo_summary_tick_reports_a_stale_change(monkeypatch, caplog):
+    """End to end through the real wiring: a SQL rewrite whose memo-summary interval has elapsed runs the stale check, and an
+    unread ring change is reported (ms=-1). Calling the after-hook directly would pass with the summary unwired."""
     import db_pool
-    seen = []
-    monkeypatch.setattr(arl, "report_stale", lambda **k: seen.append(1))
-    db_pool._sql_memo_after_tick()
-    assert seen == [1]
+    import perf_summary
+
+    caplog.set_level(logging.INFO, logger="alarm_ring_lateness")
+    summary = db_pool._SQL_MEMO_SUMMARY
+    assert summary is not None
+    clk = Clock()
+    arl.changed("rang", {"id": "a"}, clock=clk)
+    clk.t += arl.STALE_MS / 1000 + 1
+    real = arl.report_stale
+    monkeypatch.setattr(arl, "report_stale", lambda **k: real(clock=clk))
+    monkeypatch.setattr(summary, "started", summary.clock() - summary.every_s - 1)
+    db_pool._adapt_sql("SELECT ?")                                # one ordinary SQL rewrite: the tick is due
+    perf_summary.flush()
+    assert _lines(caplog) == ["ALARM_RING_SEEN event=rang ms=-1 changes=1"] and arl._pending is None
 
 
 def test_the_stale_report_runs_with_the_summary_lock_free(monkeypatch):
