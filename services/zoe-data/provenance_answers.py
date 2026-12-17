@@ -580,45 +580,23 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
     of rows - is scanned in a worker thread.
 
-    Ownership is :func:`_owns`'s (case and surrounding spaces ignored), but the store's listing matches its owner key EXACTLY. So
-    when the exact listing misses, the same scoped listing is asked again for each case / spacing variant of the asker's own key
-    (:func:`_owner_key_variants`, every one of which :func:`_owns` treats as the asker): still only rows filed under the asker's
-    key, never another member's, never a bare id."""
+    ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
+    the rule every other ownership check here uses. The listing is the store's own scope for the asker's key - the same one the
+    screen forget walks (``memory_space._retired_index``) and every member read uses - so a row is reachable here exactly when it
+    is reachable there."""
     if not row_id or not user_id:
         return None
     lister = getattr(svc, "list_all_rows_strict", None)
     if lister is None:
         raise RuntimeError("this memory store cannot list a member's rows, so the row could not be checked")
 
-    async def scan(key: str) -> Optional[Any]:
-        rows = await lister(user_id=key, include_expired=True)
+    async def scan() -> Optional[Any]:
+        rows = await lister(user_id=user_id, include_expired=True)
         if len(rows) <= TWIN_INLINE_WORK:
             return _pick_own_row(rows, row_id, user_id)
         return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
 
-    async def look() -> Optional[Any]:
-        found = await scan(user_id)
-        for key in (() if found is not None else _owner_key_variants(user_id)):    # a miss only: the common hit pays nothing
-            found = await scan(key)
-            if found is not None:
-                break
-        return found
-    return await asyncio.wait_for(look(), READ_BUDGET_S)
-
-
-def _owner_key_variants(user_id: str) -> list:
-    """The other spellings of the asker's OWN owner key a row may be filed under that :func:`_owns` still treats as theirs: the
-    key in lower / upper / capitalised / title case, each bare or with a surrounding space. Every one normalises to the asker's
-    key; the asker's exact key is not repeated."""
-    core = (user_id or "").strip()
-    forms = {core, core.lower(), core.upper(), core.capitalize(), core.title()}
-    want = core.lower()
-    out = []
-    for f in sorted(forms):
-        for k in (f, f" {f}", f"{f} ", f" {f} "):
-            if k != user_id and k.strip().lower() == want and k not in out:
-                out.append(k)
-    return out
+    return await asyncio.wait_for(scan(), READ_BUDGET_S)
 
 
 def _pick_own_row(rows: list, row_id: str, user_id: str) -> Optional[Any]:

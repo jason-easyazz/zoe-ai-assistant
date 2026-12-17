@@ -134,19 +134,62 @@ def test_the_own_row_scan_runs_off_the_event_loop():
     assert touched and loop_thread not in touched, "the scan ran on the event loop thread"
 
 
-# ── the asker's own row filed under their key in another case / with spaces (``_owns`` ignores both) ──────────────────────
+# ── ownership is ``_owns``'s rule over ONE listing: case and surrounding spaces of a row's owner key are ignored ──────────────
 
 ODD_KEY = " " + UID.upper() + " "          # the same member's key, differing in case and surrounding spaces
 
 
 def _odd_key_row(svc):  # noqa: F811
+    """The asker's row whose ``user_id`` is spelled differently while its ``wing`` is the asker's exact key: the store's scoped
+    listing returns it (it matches on ``wing``) and only ``_owns``'s normalisation then accepts it as the asker's."""
     ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
     meta = svc._col.rows[ref.id][1]
     meta["user_id"] = ODD_KEY
-    if "wing" in meta:
-        meta["wing"] = ODD_KEY
-    assert pa._owns(meta, UID)                 # by the ownership rule it IS the asker's row
+    meta["wing"] = UID
+    assert pa._owns(meta, UID) and meta["user_id"] != UID
     return ref
+
+
+@pytest.fixture
+def listings(svc):  # noqa: F811
+    """Every owner key the store's scoped listing is asked for, in order."""
+    keys: list = []
+    real = svc.list_all_rows_strict
+
+    async def spy(*, user_id, include_expired=False):
+        keys.append(user_id)
+        return await real(user_id=user_id, include_expired=include_expired)
+    svc.list_all_rows_strict = spy
+    return keys
+
+
+def test_a_missing_id_costs_exactly_one_listing(svc, listings, loaded):  # noqa: F811
+    """A miss is answered from the one listing: no further listings under other spellings of the asker's key, no id loaded."""
+    put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    loaded.clear()
+    ev = run(pa.evidence_for_row(UID, "demo-no-such-row", svc=svc))
+    assert ev.refusal == pa.NOT_FOUND_REPLY
+    assert listings == [UID], listings
+    assert "demo-no-such-row" not in loaded
+    listings.clear()
+    assert run(pa.forget_it(UID, _explained("demo-no-such-row"), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert listings == [UID], listings
+
+
+def test_another_members_row_costs_exactly_one_listing(svc, listings, loaded):  # noqa: F811
+    other = _other_row(svc)
+    loaded.clear()
+    assert run(pa.evidence_for_row(UID, other.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
+    assert listings == [UID] and other.id not in loaded, (listings, loaded)
+
+
+def test_the_pick_is_owns_rule_not_an_exact_key_match(svc, listings):  # noqa: F811
+    """Positive control for the compare: a listed row whose ``user_id`` differs only in case and spaces is the asker's, found by
+    the one listing."""
+    ref = _odd_key_row(svc)
+    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
+    assert not ev.refusal and ev.wording == ROW_SISTER, ev
+    assert listings == [UID], listings
 
 
 def test_explain_finds_the_askers_row_filed_under_an_odd_case_key(svc):  # noqa: F811
