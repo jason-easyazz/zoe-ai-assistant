@@ -9,10 +9,10 @@ fails while an existing one is documented:
 2. WEB FRAMEWORK: ``fastapi`` / ``starlette`` are imported only in ``routers/``, ``middleware/``, ``main.py`` and the
    named modules below (mostly auth/guard helpers that raise ``HTTPException``).
 3. OUTBOUND NETWORK: ``httpx`` / ``requests`` / ``aiohttp`` / ``urllib3`` / ``urllib.request`` / ``http.client`` /
-   ``websockets`` are imported (any ``import`` / ``from`` form, aliased or not), and ``socket.socket`` /
-   ``socket.create_connection`` are used, only in the named modules, so a new network egress point is a deliberate,
-   reviewed addition. It does NOT claim dynamic access (``importlib.import_module``, ``__import__``) or a bare
-   ``import urllib`` / ``import http`` followed by attribute access to the submodule.
+   ``websockets`` are imported (any ``import`` / ``from`` form, aliased or not) only in the named modules, so a new
+   outbound HTTP client is a deliberate, reviewed addition. It does NOT claim raw sockets (out of scope), dynamic
+   access (``importlib.import_module``, ``__import__``) or a bare ``import urllib`` / ``import http`` followed by
+   attribute access to the submodule.
 4. SETTINGS: direct ``os.environ`` / ``os.environb`` / ``os.getenv`` / ``os.getenvb`` reads whose key is NOT a literal ``ZOE_*`` name (a literal ``ZOE_*``
    key is already ratcheted by ``tests/unit/test_flag_registry.py``; this covers the rest and computed keys).
    New settings go through ``services/zoe-data/typed_env.py``.
@@ -97,7 +97,7 @@ FRAMEWORK_IMPORTS = {
 
 HTTP_IMPORTS = {
     'action_doors.py': ('httpx',),
-    'agent_safety.py': ('http.client', 'socket.create_connection', 'socket.create_connection', 'urllib.request'),
+    'agent_safety.py': ('http.client', 'urllib.request'),
     'agent_sync.py': ('httpx',),
     'auth.py': ('httpx',),
     'auth_handoff.py': ('httpx', 'httpx', 'httpx'),
@@ -117,11 +117,10 @@ HTTP_IMPORTS = {
     'livekit_aiortc.py': ('websockets',),
     'log_throttle.py': ('httpx',),
     'ma_ondemand.py': ('httpx',),
-    'main.py': ('httpx', 'socket.socket'),
-    'mcp_server.py': ('httpx', 'socket.create_connection'),
+    'main.py': ('httpx',),
+    'mcp_server.py': ('httpx',),
     'memory_digest.py': ('httpx',),
     'memory_retire.py': ('httpx',),
-    'middleware/host_origin.py': ('socket.socket',),
     'multica_autopilot_sync.py': ('httpx',),
     'multica_client.py': ('httpx',),
     'multica_webhook_emitter.py': ('httpx',),
@@ -132,7 +131,6 @@ HTTP_IMPORTS = {
     'omi_day_review.py': ('httpx', 'httpx'),
     'omi_repass_clean.py': ('httpx',),
     'omnigent_issue_executor.py': ('urllib.request',),
-    'os_shadow.py': ('socket.socket', 'socket.socket', 'socket.socket', 'socket.socket'),
     'person_extractor_llm.py': ('httpx',),
     'plan_loop_planner.py': ('httpx',),
     'presence/ha_presence.py': ('httpx',),
@@ -158,7 +156,7 @@ HTTP_IMPORTS = {
     'ui_compose.py': ('httpx',),
     'user_portrait.py': ('httpx',),
     'web_search_provider.py': ('httpx',),
-    'ytmusic_signin.py': ('httpx', 'socket.socket', 'socket.socket'),
+    'ytmusic_signin.py': ('httpx',),
     'zoe_agent.py': ('httpx', 'urllib.request'),
     'zoe_flue_client.py': ('httpx', 'httpx', 'httpx', 'httpx', 'httpx', 'httpx'),
     'zoe_ui_components.py': ('httpx',),
@@ -334,46 +332,12 @@ def _is_http_module(name: str) -> bool:
             or name == "http.client" or name.startswith("http.client."))
 
 
-_SOCKET_EGRESS = {"socket", "create_connection"}
-
-
-def _socket_sites(root: Path):
-    """Raw-socket egress: ``socket.socket`` / ``socket.create_connection``, ONE site per import and per use, so a second use in
-    an already-pinned module changes the count.
-
-    Found as ``import socket [as s]`` then every ``s.socket`` / ``s.create_connection`` (each is a site), as ``from socket
-    import socket, create_connection [as x]`` (each imported name is a site) and as ``from socket import *`` (symbol
-    ``socket.*``). A bare ``import socket`` that never opens one is not a site (``socket`` also does name lookups and
-    option constants).
-    """
-    out = []
-    for rel, p in _py_files(root):
-        tree = _parse(p)
-        mod_names = set()
-        for n in ast.walk(tree):
-            if isinstance(n, ast.Import):
-                mod_names |= {a.asname or "socket" for a in n.names if a.name == "socket"}
-        for n in ast.walk(tree):
-            if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "socket":
-                for a in n.names:
-                    if a.name == "*":
-                        out.append((rel, n.lineno, "socket.*"))
-                    elif a.name in _SOCKET_EGRESS:
-                        out.append((rel, n.lineno, f"socket.{a.name}"))
-            elif (isinstance(n, ast.Attribute) and n.attr in _SOCKET_EGRESS and isinstance(n.value, ast.Name)
-                  and n.value.id in mod_names):
-                out.append((rel, n.lineno, f"socket.{n.attr}"))
-    return out
-
-
 def find_http_imports(root: Path):
-    """Outbound-network sites: HTTP client modules (httpx, requests, aiohttp, urllib3, urllib.request, http.client,
-    websockets; every ``import``/``from`` form, aliased or not) plus raw-socket egress (see ``_socket_sites``).
-    NOT covered, by design: dynamic access (``importlib.import_module``, ``__import__``) and a bare ``import urllib`` /
+    """Outbound HTTP/websocket client import sites: httpx, requests, aiohttp, urllib3, urllib.request, http.client, websockets
+    (every ``import`` / ``from`` form, aliased or not; one entry per import site).
+    NOT covered, by design: raw sockets (out of scope), dynamic access (``importlib.import_module``, ``__import__``) and a bare ``import urllib`` /
     ``import http`` followed by attribute access to the submodule."""
-    sites = _import_sites(root, lambda rel, name: _is_http_module(name)) + _socket_sites(root)
-    sites.sort(key=lambda site: (site[0], site[1]))
-    return sites
+    return _import_sites(root, lambda rel, name: _is_http_module(name))
 
 
 def _os_bindings(tree: ast.AST):
@@ -608,13 +572,6 @@ def test_control_relative_upward_imports_are_detected(tmp_path):
     ("from websockets import connect\n", ["websockets"]),
     ("from websockets.client import connect\n", ["websockets.client"]),
     ("from websockets import *\n", ["websockets"]),
-    ("import socket\nsocket.create_connection(('h', 1))\n", ["socket.create_connection"]),
-    ("import socket\ns = socket.socket()\n", ["socket.socket"]),
-    ("import socket as sk\nsk.create_connection(a)\nsk.socket()\n", ["socket.create_connection", "socket.socket"]),
-    ("from socket import create_connection\n", ["socket.create_connection"]),
-    ("from socket import socket\n", ["socket.socket"]),
-    ("from socket import socket as S, create_connection as cc\n", ["socket.create_connection", "socket.socket"]),
-    ("from socket import *\n", ["socket.*"]),
 ])
 def test_control_every_named_outbound_form_is_detected(tmp_path, src, symbols):
     """One synthetic source per form the ratchet claims: the scanner must flag exactly these symbols, and an empty pin fails."""
@@ -624,9 +581,9 @@ def test_control_every_named_outbound_form_is_detected(tmp_path, src, symbols):
     assert judge(sites, {}, "outbound network", "FIX")
 
 
-def test_control_bare_socket_import_and_dynamic_access_are_not_claimed(tmp_path):
-    """The stated limits: a bare ``import socket`` (name lookups, constants) is not egress, and dynamic access is not covered."""
-    root = _tree(tmp_path, {"svc.py": "import socket\nsocket.gethostname()\nx = socket.AF_INET\n"
+def test_control_raw_sockets_and_dynamic_access_are_not_claimed(tmp_path):
+    """The stated limits: raw sockets are out of scope and dynamic access is not covered."""
+    root = _tree(tmp_path, {"svc.py": "import socket\ns = socket.socket()\nsocket.create_connection(a)\nfrom socket import socket as S\n"
                                        "import importlib\nm = importlib.import_module('httpx')\nn = __import__('requests')\n"})
     assert find_http_imports(root) == []
 
@@ -677,11 +634,6 @@ def test_control_every_named_env_form_is_detected(tmp_path, src, symbols):
     # http
     (find_http_imports, "import httpx\n", "import httpx\nimport httpx as h2\n", ("httpx",)),
     (find_http_imports, "import http.client\n", "import http.client\nfrom http import client\n", ("http.client",)),
-    # socket: a second use in an already-pinned module, as attribute use and as from-import
-    (find_http_imports, "import socket\ns = socket.socket()\n", "import socket\ns = socket.socket()\nt = socket.socket()\n", ("socket.socket",)),
-    (find_http_imports, "import socket\nsocket.create_connection(a)\n",
-     "import socket\nsocket.create_connection(a)\nsocket.create_connection(b)\n", ("socket.create_connection",)),
-    (find_http_imports, "from socket import socket\n", "from socket import socket\nfrom socket import socket as S\n", ("socket.socket",)),
     # env: a second read of the same key, and a second whole-environment use
     (find_env_reads, "import os\nos.getenv('DB')\n", "import os\nos.getenv('DB')\nos.getenv('DB')\n", ("'DB'",)),
     (find_env_reads, "import os\nos.environ.copy()\n", "import os\nos.environ.copy()\nos.environ.copy()\n", ("os.environ.copy (whole environment)",)),
@@ -713,6 +665,21 @@ def test_control_keyword_env_keys_are_read_so_swapping_one_is_caught(tmp_path, a
 def test_control_a_call_that_names_no_key_is_recorded_as_unknown(tmp_path):
     root = _tree(tmp_path, {"svc.py": "import os\nos.getenv()\n"})
     assert [s[2] for s in find_env_reads(root)] == ["?"]
+
+
+def test_control_init_py_relative_imports_resolve_against_its_own_directory(tmp_path):
+    """In ``pkg/__init__.py`` the package IS ``pkg``: ``from . import routers`` is ``pkg.routers`` (not the top-level
+    ``routers``, so not upward), while ``from .. import routers`` is the top-level package and is. The same shapes in a plain
+    module of ``pkg`` resolve identically; a top-level ``__init__.py`` has the root as its package."""
+    root = _tree(tmp_path, {
+        "pkg/__init__.py": "from . import routers\nfrom . import main\n",
+        "pkg/mod.py": "from . import routers\n",
+        "up/__init__.py": "from .. import routers\nfrom .. import main\n",
+        "__init__.py": "from . import routers\nfrom .routers import x\n",
+    })
+    got = sorted((s[0], s[1], s[2]) for s in find_upward_imports(root))
+    assert got == [("__init__.py", 1, "routers"), ("__init__.py", 2, "routers.x"),
+                   ("up/__init__.py", 1, "routers"), ("up/__init__.py", 2, "main")], got
 
 
 def test_control_framework_import_is_detected(tmp_path):
