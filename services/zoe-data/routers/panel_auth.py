@@ -757,6 +757,7 @@ async def create_pin_challenge_internal(panel_id: str, user_id, action_context, 
                     },
                 }
             },
+            transient=True,   # a prompt for whoever is at the screen: also reaches a socket that connected as this alias
         )
     except Exception as exc:
         logger.warning("panel_auth: broadcast failed: %s", exc)

@@ -2193,7 +2193,8 @@ async def test_a_curation_forget_the_kernel_refused_is_replayed_for_the_row_and_
     kernel.forget_mode, st.svc.before_erase, st.svc.stuck = "ok", None, set(stuck)
     add()                                                                           # any job: nobody asks again
     if not stuck:
-        assert await _until(lambda: not (kernel.state / "pending-erases.json").exists())
+        # the park file goes first and the stuck-count is updated a moment later on the loop: wait for BOTH, never read the count at the instant the file is gone
+        assert await _until(lambda: not (kernel.state / "pending-erases.json").exists() and os_shadow.parked_unfinished() == 0)
         assert st.svc.rows == {} and os_shadow.parked_unfinished() == 0
         return
     assert await _until(lambda: sorted(st.svc.rows) == ["r0b"] and os_shadow.parked_unfinished() == 1)
@@ -2201,7 +2202,8 @@ async def test_a_curation_forget_the_kernel_refused_is_replayed_for_the_row_and_
     assert st.svc.rows["r0b"].text == "The synthetic garden grew sage"
     st.svc.stuck = set()
     add()
-    assert await _until(lambda: not (kernel.state / "pending-erases.json").exists())
+    # the park file goes first and the stuck-count is updated a moment later on the loop: wait for BOTH, never read the count at the instant the file is gone
+    assert await _until(lambda: not (kernel.state / "pending-erases.json").exists() and os_shadow.parked_unfinished() == 0)
     assert st.svc.rows == {} and os_shadow.parked_unfinished() == 0
 
 
@@ -2227,7 +2229,8 @@ async def test_a_read_that_fails_during_the_replay_is_never_read_as_gone(kernel,
         assert "r1" in st.svc.rows                                                  # not even erased: the replay stopped at the look
     st.svc.read_down = None
     add()                                                                           # the store answers again
-    assert await _until(lambda: not (kernel.state / "pending-erases.json").exists())
+    # the park file goes first and the stuck-count is updated a moment later on the loop: wait for BOTH, never read the count at the instant the file is gone
+    assert await _until(lambda: not (kernel.state / "pending-erases.json").exists() and os_shadow.parked_unfinished() == 0)
     assert st.svc.rows == {} and os_shadow.parked_unfinished() == 0
 
 
