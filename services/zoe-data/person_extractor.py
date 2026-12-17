@@ -438,6 +438,44 @@ async def _role_on_file(db, user_id: str, person_id: str) -> str:
     return ""
 
 
+#: words that turn "Sam ... my nephew" into a denial or a past one ("Sam is not my nephew", "isn't", "is no longer", "never
+#: was", "used to be my", "not really my", "my ex", "my former"): with one of them between or just before the pair, the text
+#: does NOT say the role is Sam's. Any n't contraction counts too.
+_ROLE_NEGATORS = frozenset({"not", "never", "no", "longer", "used", "ex", "former", "formerly", "neither", "nor", "none",
+                            "nobody", "anymore", "hardly", "nothing"})
+_ROLE_NEG_LEAD = 3      # tokens before the earlier of the pair that can still negate it ("not my nephew Sam")
+_ROLE_NEAR = 12         # tokens apart at most for a pair to be one statement
+
+
+def _is_negator(token: str) -> bool:
+    t = token.lower().replace("\u2019", "'")
+    return t in _ROLE_NEGATORS or t.endswith("n't") or t.endswith("nt") and t[:-2] in ("isn", "wasn", "aren", "weren", "don",
+                                                                                        "doesn", "didn")
+
+
+def _role_affirmed(name: str, role: str, text: str) -> bool:
+    """Strict attach: does ``text`` AFFIRM ``role`` for ``name``? At least one sentence must hold the name and the role word
+    near each other with no negation or past-tense disclaimer between them or just before them (``_ROLE_NEGATORS``). Fails
+    closed: a denial anywhere in that span means not affirmed, so the fact is held rather than attached. Pure; no model."""
+    import people_roles as _pr
+
+    variants = {v.lower() for v in _pr._variants(role.lower())}
+    first = (name.split() or [""])[0].lower()
+    for sent in _pr._sentences(text):
+        toks = re.findall(r"[A-Za-z'\u2019]+", sent)
+        low = [t.lower() for t in toks]
+        hits = [i for i, t in enumerate(low) if t == first]
+        roles = [i for i, t in enumerate(low) if t in variants or (t.endswith("s") and t[:-1] in variants)]
+        for h in hits:
+            for r in roles:
+                lo, hi = min(h, r), max(h, r)
+                if hi - lo > _ROLE_NEAR:
+                    continue
+                if not any(_is_negator(t) for t in low[max(0, lo - _ROLE_NEG_LEAD):hi]):
+                    return True
+    return False
+
+
 def _stated_roles(name: str, text: str) -> set:
     """The role words ``text`` itself puts on ``name`` ("my nephew Sam", "Sam is my nephew", "Sam, my nephew"): the role
     lexicon plus ``people_roles.role_assignment_supported`` (same sentence, side by side). Pure; no model."""
@@ -452,7 +490,7 @@ def _stated_roles(name: str, text: str) -> set:
     first = re.escape(name.split()[0])
     out = set()
     for r in found:
-        if not _pr.role_assignment_supported(name, r, text):
+        if not _pr.role_assignment_supported(name, r, text) or not _role_affirmed(name, r, text):
             continue
         role_alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(r)), key=len, reverse=True))
         # "Sam has a daughter called Mika": the name OWNS the role, somebody else holds it - not the name's role

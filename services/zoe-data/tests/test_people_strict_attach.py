@@ -577,3 +577,44 @@ async def test_the_relinker_reads_the_flag_once_per_pass(db, monkeypatch, on):
     assert linked if not on else ("m-nephew", "p-sam") in linked       # the rows were resolved: the per-row path ran
     md._strict_links()
     assert len(reads) == 2
+
+
+# ── a denied role is not support (review, Codex P1 #2746) ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("said", [
+    "Sam is not my nephew. Sam's birthday is 3 June",          # the reviewer's sentence
+    "Sam isn't my nephew. Sam's birthday is 3 June",
+    "Sam is no longer my nephew",
+    "Sam never was my nephew",
+    "Sam used to be my nephew",
+    "Sam is not really my nephew",
+    "Sam’s not my nephew",
+    "not my nephew Sam, the other one",
+])
+def test_a_negated_role_is_not_support(said):
+    """With the flag on, a denial puts no role on the name: the nephew Sam Jones on file is not "Sam" on these words, so
+    another Sam's fact is held, never attached to him. Fails closed. Flag-free: ``_stated_roles`` is pure text."""
+    assert pe._stated_roles("Sam", said) == set()
+    assert pe.name_context_supports("Sam", "Sam Jones", "nephew", said) is False
+
+
+@pytest.mark.parametrize("said", ["Sam is my nephew", "my nephew Sam's birthday is 3 June", "Sam, my nephew, likes trains"])
+def test_an_affirmed_role_is_still_support(said):
+    """Control: the affirmative shapes still give the name its role and still support the attachment."""
+    assert pe._stated_roles("Sam", said) == {"nephew"}
+    assert pe.name_context_supports("Sam", "Sam Jones", "nephew", said) is True
+
+
+def test_affirmed_and_negated_roles_in_one_sentence_keep_only_the_affirmed():
+    assert pe._stated_roles("Sam", "Sam is my nephew, not my boss") == {"nephew"}
+    # a denial between the name and a later role makes the pair unsure: fails closed (held), never guessed
+    assert pe._stated_roles("Sam", "Sam is not my boss but he is my nephew") == set()
+
+
+async def test_a_denied_role_does_not_carry_another_sams_birthday_onto_the_nephew(db, store, monkeypatch):
+    """End to end, flag on: "Sam is not my nephew. Sam's birthday is 3 June" with only the nephew Sam Jones on file: the
+    birthday is held, not written onto him."""
+    await _person(db, "p-sam", "Sam Jones", relationship="nephew")
+    _set(monkeypatch, True)
+    await pe.process_text("Sam is not my nephew. Sam's birthday is 3 June", user_id=U, db=db)
+    assert store.current("p-sam") == []
