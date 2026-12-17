@@ -858,6 +858,8 @@ def test_failed_transfer_discards_a_damaged_part_but_keeps_a_resumable_one(env, 
 _TOOL_MODES = {
     "fail": '#!/usr/bin/env bash\ncase "$*" in *{match}*) exit 1;; esac\nexec {real} "$@"\n',
     "empty": '#!/usr/bin/env bash\ncase "$*" in *{match}*) exit 0;; esac\nexec {real} "$@"\n',
+    # prints the REAL answer, then exits non-zero: the output must not be believed
+    "printfail": '#!/usr/bin/env bash\ncase "$*" in *{match}*) {real} "$@"; exit 1;; esac\nexec {real} "$@"\n',
     "real": '#!/usr/bin/env bash\nexec {real} "$@"\n',
 }
 
@@ -881,7 +883,7 @@ def _router_with_pinned_file(env, tmp_path, content):
 
 
 @pytest.mark.parametrize("tool", ["sha256sum", "stat"])
-@pytest.mark.parametrize("mode", ["fail", "empty"])
+@pytest.mark.parametrize("mode", ["fail", "empty", "printfail"])
 def test_router_file_is_kept_when_a_checking_tool_fails(env, tmp_path, tool, mode):
     """A failing or empty sha256sum/stat answer is unknown, not a mismatch: the (good) router file stays, the run exits
     non-zero with one plain sentence, nothing is fetched and no marker is written. Control: the old code compared the empty
@@ -907,7 +909,7 @@ def test_router_real_mismatch_still_discards_with_working_tools(env, tmp_path, t
 
 
 @pytest.mark.parametrize("tool", ["sha256sum", "stat"])
-@pytest.mark.parametrize("mode", ["fail", "empty"])
+@pytest.mark.parametrize("mode", ["fail", "empty", "printfail"])
 def test_failed_checking_tool_never_replaces_or_deletes_a_model_file(env, tool, mode):
     """verified_download: an existing brain file whose hash/size cannot be read is left untouched with one sentence, and
     nothing is fetched over it; a complete .part whose hash cannot be read is kept, not discarded as damaged."""
@@ -922,13 +924,16 @@ def test_failed_checking_tool_never_replaces_or_deletes_a_model_file(env, tool, 
 
 
 @pytest.mark.parametrize("tool", ["sha256sum", "stat"])
-def test_part_is_kept_when_its_check_cannot_run(env, tool):
+@pytest.mark.parametrize("mode", ["fail", "printfail"])
+def test_part_is_kept_when_its_check_cannot_run(env, tool, mode):
+    """A complete .part whose checking tool prints the right answer and then exits 1 is NOT installed (printfail), and is kept."""
     env.models.mkdir()
     (env.models / f"{BRAIN}.part").write_bytes(BRAIN_BYTES)          # complete and good, but the tool cannot say so
-    _flaky(env, tool, "fail", ".part")
+    _flaky(env, tool, mode, ".part")
     r = env.run()
     assert r.returncode != 0
     assert (env.models / f"{BRAIN}.part").read_bytes() == BRAIN_BYTES
+    assert not (env.models / BRAIN).exists() and not list(env.models.glob("*.ready"))
     assert "could not check" in _one_sentence(r)
 
 

@@ -28,8 +28,10 @@ PY
 
 # Free bytes as a plain integer. No awk integer formatting: mawk's printf %d saturates at 2^31 (a ~4.2 GB need would be refused).
 _vd_free_bytes() { df --output=avail -B1 "$1" 2>/dev/null | tail -n 1 | tr -d '[:space:]'; }
-_vd_size() { stat -c %s "$1" 2>/dev/null; }
-_vd_hash() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+# A tool that exits non-zero answers NOTHING, even if it printed something first: the status is checked apart from the output, and
+# a failed run gives an empty answer (UNKNOWN to every caller). Both always return 0, so set -e does not end the run.
+_vd_size() { local o; o="$(stat -c %s -- "$1" 2>/dev/null)" || return 0; printf '%s\n' "$o"; }
+_vd_hash() { local o; o="$(sha256sum -- "$1" 2>/dev/null)" || return 0; printf '%s\n' "${o%% *}"; }
 # A failed or empty hash/size/free-space result means UNKNOWN, never "different": only a tool that ran and returned a value that
 # differs from the pin is a mismatch. Callers keep the file and stop with this one sentence.
 # $2 (optional) rides before the full stop: what is true of an earlier file that was left alone.
