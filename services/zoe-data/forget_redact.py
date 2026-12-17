@@ -231,27 +231,42 @@ def clear_calendar_memo(user_id: str) -> int:
         return n
 
 
-def roster_marked() -> bool:
-    """In-process bool: the roster warmed slot 0 and nothing has erased it since (``brain_prefix_keeper._roster["marked"]``: set by a warm,
-    set once at start-up from the durable marker, cleared by the erase that empties the slot). ``sys.modules`` only, so a flag-off process
-    that never loaded the keeper imports nothing. No file, no thread. Never raises."""
+def roster_marked() -> "Optional[bool]":
+    """In-process state: True = the roster warmed slot 0 and nothing has erased it since; False = known clear; None = unknown (the
+    start-up marker check has not finished or failed). ``sys.modules`` only: a process that never loaded the keeper imports nothing
+    (False). No file, no thread. Never raises (an error reads as unknown)."""
     try:
         m = sys.modules.get("brain_prefix_keeper")
-        return m is not None and bool(m.roster_marked())
+        return False if m is None else m.roster_marked()
     except Exception:  # noqa: BLE001
-        return False
+        return None
 
 
-def roster_forget_due() -> bool:
-    """Does a forget or member delete owe the brain prefix roster a purge? The flag is on (the one flag read), or the roster warmed slot 0
-    and the flag was turned off since (the bool above): a rolled-back flag must still erase. Neither = nothing more, as on main."""
-    return roster_on() or roster_marked()
+def _marker_present_now() -> bool:
+    import brain_prefix_keeper
+    return brain_prefix_keeper.marker_present()
+
+
+async def roster_forget_due() -> bool:
+    """Does a forget or member delete owe the brain prefix roster a purge? Flag on (the one flag read); else the in-process state: True =
+    yes, False = no (one read, nothing else); UNKNOWN (only the moment after boot, or a failed start-up check) = ONE marker check on a
+    worker thread, and an unreadable marker counts as present (a forget is never skipped)."""
+    if roster_on():
+        return True
+    m = roster_marked()
+    if m is not None:
+        return m
+    try:
+        import asyncio
+        return bool(await asyncio.to_thread(_marker_present_now))
+    except Exception:  # noqa: BLE001
+        return True
 
 
 async def roster_forget(user_id: str) -> None:
     """A forget's brain-prefix part: ``persist_roster_forget`` when ``roster_forget_due()``. Never raises."""
     try:
-        if roster_forget_due():
+        if await roster_forget_due():
             await persist_roster_forget(user_id)
     except Exception:  # noqa: BLE001
         pass

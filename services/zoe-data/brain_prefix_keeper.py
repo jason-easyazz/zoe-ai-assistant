@@ -74,7 +74,8 @@ def reset() -> None:
     STATS.clear()
     _roster.clear()
     _roster.update(_roster_fresh())
-    global _loop, _tombs_loaded, _tombs_failed
+    global _loop, _tombs_loaded, _tombs_failed, _marker_checked
+    _marker_checked = False
     _loop = None
     _tombs_loaded = False
     _tombs_failed = False
@@ -399,23 +400,38 @@ def has_prefix_state() -> bool:
         return False
 
 
-def roster_marked() -> bool:
-    """The in-process bool a forget reads with the flag off: the roster warmed slot 0 (this process, or a previous one: see
-    ``load_tombs_if_state``) and no erase has emptied it since."""
-    return bool(_roster["marked"])
+_marker_checked = False   # start-up's ONE marker check has finished (set by it, or by an erase that removed the marker)
+
+
+def roster_marked() -> "Optional[bool]":
+    """The in-process state a flag-off forget reads: True = the roster warmed slot 0 (this process, or a previous one: see
+    ``load_tombs_if_state``) and no erase has emptied it since; False = known to be clear; None = UNKNOWN (start-up's check has not
+    finished, or it failed): the caller must fall back to ``marker_present`` off the loop."""
+    if _roster["marked"]:
+        return True
+    return False if _marker_checked else None
+
+
+def marker_present() -> bool:
+    """One stat of the durable warmed-marker. Raises on an unreadable path: the caller treats that as 'check again / purge'. Off the loop."""
+    p = _marker_path()
+    return p is not None and p.exists()
 
 
 def load_tombs_if_state() -> None:
-    """Start-up (on a worker thread, once, flag on OR off): when the roster flag is on or it warmed slot 0 before a rollback, load the
-    forgotten-member tombstones and, if the durable warmed-marker is there, set the in-process ``marked`` bool a flag-off forget reads."""
-    if has_prefix_state():
-        _ensure_tombs()
-        try:
-            p = _marker_path()
-            if p is not None and p.exists():
-                _roster["marked"] = True
-        except Exception:  # noqa: BLE001
-            pass
+    """Start-up (on a worker thread, once, flag on OR off): one marker stat. If the marker is there, set the in-process ``marked`` state;
+    if it is there or the roster flag is on, load the forgotten-member tombstones. A failed check leaves the state UNKNOWN (a forget
+    then checks for itself), never false."""
+    global _marker_checked
+    try:
+        present = marker_present()
+        if present:
+            _roster["marked"] = True
+        if present or roster_enabled():
+            _ensure_tombs()
+        _marker_checked = True
+    except Exception:  # noqa: BLE001
+        logger.warning("PREFIX_KEEPER start-up marker check failed; a forget will check the marker itself")
 
 
 def _mark_warmed() -> None:
@@ -433,7 +449,9 @@ def _mark_warmed() -> None:
 
 
 def _clear_marker() -> None:
+    global _marker_checked
     _roster["marked"] = False
+    _marker_checked = True   # the slot is erased and the marker is going: known clear
     try:
         p = _marker_path()
         if p is not None:

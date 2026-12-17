@@ -3155,9 +3155,9 @@ class MemoryService:
                     correction_marker.forget_user(user_id, reason="delete_user")   # pending-correction markers: ids only, never raises
                     import forget_redact
                     forget_redact.clear_turn_caches(user_id)
-                    # ZOE_PREFIX_PREWARM_MEMBERS (the brain prefix roster): ONE flag read plus an in-process bool (the roster warmed slot 0
-                    # and the flag was turned off since). Neither = nothing more here: no thread, no file.
-                    if forget_redact.roster_forget_due():
+                    # ZOE_PREFIX_PREWARM_MEMBERS (the brain prefix roster): ONE flag read plus an in-process state (the roster warmed slot 0
+                    # and the flag was turned off since). Known clear = nothing more here; unknown (just after boot) = one marker check on a thread.
+                    if await forget_redact.roster_forget_due():
                         await forget_redact.persist_roster_forget(user_id)   # tombstone on disk before delete_user returns (off the loop)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process turn caches not cleared for a deleted user")
