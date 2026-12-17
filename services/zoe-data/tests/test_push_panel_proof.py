@@ -69,7 +69,7 @@ class _Broadcaster:
     def __init__(self):
         self.panels, self.channels = [], []
 
-    async def connect_panel(self, _ws, panel_id):
+    async def connect_panel(self, _ws, panel_id, alias=None):
         self.panels.append(panel_id)
 
     async def connect(self, _ws, channel, user_id=None):
