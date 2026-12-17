@@ -91,6 +91,7 @@ def _fresh(daemon, monkeypatch, tmp_path):
     monkeypatch.setattr(daemon, "_REFLEX_ON_ALLOWED", False)   # production: on is BLOCKED (no at-close safety gate)
     monkeypatch.setattr(daemon, "_REFLEX_BANK", None)
     monkeypatch.setattr(daemon, "_REFLEX_STATE", {})
+    monkeypatch.setattr(daemon, "_REFLEX_SHADOW_STATE", {})
     monkeypatch.setattr(daemon, "_REFLEX_CUR", None)
     monkeypatch.setattr(daemon, "_REFLEX_DONE_VOICE", None)
     daemon._reflex_worker_start()                              # production starts it once at daemon start (_reflex_init)
@@ -1130,3 +1131,45 @@ def test_the_off_row_is_mains_row_and_reads_no_reflex_field(daemon):
     assert row == expect and " spk=" not in row
     fs2 = daemon._FirstSound(speculative=False)                               # POSITIVE CONTROL: on appends the speaker pair
     assert fs2.line((2, 1, 900), True).endswith(" spk=-1 spk_ms=-1")
+
+
+# ── shadow spends the 30 s budget like a real play, in its OWN state ──────────────────────────────────────────────────────────
+
+def _shadow_gap(daemon, monkeypatch, caplog, bank, gap_s):
+    """Shadow turn, then the same wake turn ``gap_s`` later (the scripted clock restarts at 100.0 each turn, so the first
+    turn's stamp is moved back by the gap). Returns both REFLEX_DECISION rows."""
+    _, _, _, p1, _, _, d1 = _turn(daemon, monkeypatch, caplog, mode="shadow", bank=bank)
+    assert p1 == [] and "kind=heard" in d1[0]
+    assert daemon._REFLEX_SHADOW_STATE.get("last_at") is not None and daemon._REFLEX_STATE == {}
+    daemon._REFLEX_SHADOW_STATE["last_at"] = 100.0 - gap_s
+    _, _, _, p2, _, _, d2 = _turn(daemon, monkeypatch, caplog, mode="shadow", bank=bank)
+    assert p2 == []
+    return d1[0], d2[0]
+
+
+def test_shadow_applies_the_30_second_budget(daemon, monkeypatch, caplog, bank):
+    _, second = _shadow_gap(daemon, monkeypatch, caplog, bank, 10)
+    assert "kind=none skip=budget" in second
+    assert daemon._REFLEX_STATE == {}                                          # the real play state was never touched
+
+
+def test_shadow_two_turns_31_s_apart_both_would_play(daemon, monkeypatch, caplog, bank):      # CONTROL: past the window
+    first, second = _shadow_gap(daemon, monkeypatch, caplog, bank, 31)
+    assert "kind=heard" in first and "kind=heard" in second and "skip=budget" not in second
+
+
+def test_off_touches_neither_budget_state(daemon, monkeypatch, caplog, bank):
+    _turn(daemon, monkeypatch, caplog, mode="off", bank=bank)
+    assert daemon._REFLEX_SHADOW_STATE == {} and daemon._REFLEX_STATE == {}
+
+
+def test_a_vad_read_failure_is_not_observed_silence(daemon):
+    t = daemon._PostCloseTalk()
+    daemon._turn_close.update(t=100.0)
+    t.begin()
+    t.mic_open()
+    for i in range(20):
+        t.feed(-1.0, 100.05 + 0.08 * i)
+    assert t.first_cap is None and t.last_end is None                          # unread chunks leave no window at all
+    t.feed(0.0, 100.05)                                                        # CONTROL: a real silent read does
+    assert t.first_cap is not None

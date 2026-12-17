@@ -4546,6 +4546,8 @@ class _PostCloseTalk:
         t = _turn_close.get("t")
         if not self.armed or self.stopped or t is None:
             return
+        if prob < 0.0:               # the VAD could not read this chunk (-1.0 sentinel): unobserved, never "silence"
+            return
         rel = captured_at - t
         if rel < 0.0 or rel >= _OBS_MS / 1000.0:
             return
@@ -4990,6 +4992,7 @@ _REFLEX_CUT_POLL_S = 0.01
 _REFLEX_CUT_BOUND_S = 0.05
 _REFLEX_BANK = None              # the loaded Bank (zoe_voice_reflex.Bank) or None
 _REFLEX_STATE: dict = {}         # {"recent": [<=2 take ids], "last_at": monotonic s}: in memory, reset by a restart
+_REFLEX_SHADOW_STATE: dict = {}  # the same budget / rotation state for shadow would-plays only; never read or written by a real play
 _REFLEX_LOCK: "threading.Lock | None" = None     # created with the worker (mode shadow / on); off creates nothing
 _REFLEX_CUR: "_ReflexTurn | None" = None
 _REFLEX_DONE_VOICE: "str | None" = None   # the household voice named by a done frame (additive key; absent on today's server)
@@ -5167,6 +5170,7 @@ class _ReflexTurn:
         return "heard", self.at_ms, self.dur_ms, 1 if self.cut else 0, gap
 
     def _run(self) -> None:
+        global _REFLEX_SHADOW_STATE
         try:
             import dataclasses
             s = dataclasses.replace(_reflex.settings(), enabled=True)
@@ -5191,8 +5195,9 @@ class _ReflexTurn:
                 self._log(decided_ms, obs, "none")
                 return
             self.fs.take_speaker_job()   # SPEAKER_ID_ASYNC: a claim READY by now counts; one still scoring is unknown (silence)
+            playing = self.mode == "on" and _REFLEX_ON_ALLOWED
             with _REFLEX_LOCK:
-                state = dict(_REFLEX_STATE)
+                state = dict(_REFLEX_STATE if playing else _REFLEX_SHADOW_STATE)
             # The speaker gate judges when the verdict was READY (stamped where it arrived: fs.spk_at), never when this
             # worker got round to deciding: a verdict on time stays on time however late the mic or the scheduler made us.
             d = _reflex.decide(_reflex_ctx(self.fs, talking=talking, verdict_ms=_reflex_verdict_ms(self.fs), bank=self.bank,
@@ -5202,6 +5207,9 @@ class _ReflexTurn:
             self._log(decided_ms, obs, d.kind)
             if d.kind == "heard" and self.mode == "on" and _REFLEX_ON_ALLOWED:   # on is BLOCKED: see _REFLEX_ON_ALLOWED
                 self._play(d)
+            elif d.kind == "heard":             # shadow: a would-play spends the budget exactly as a real play would
+                with _REFLEX_LOCK:
+                    _REFLEX_SHADOW_STATE = _reflex.record(_REFLEX_SHADOW_STATE, d, _fs_now())
         except Exception as exc:  # noqa: BLE001  # a reflex failure never touches the turn
             self._decided = True
             if not self._logged:         # context or decision failed before any row: account for the turn (skip=error)
