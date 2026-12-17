@@ -382,6 +382,21 @@ cell("X2-verify-catches-a-writable-parent", v2.returncode == 1 and v2.stdout.cou
 again = paths("apply", PUB, "--container-stopped")
 cell("X3-apply-is-idempotent", again.returncode == 0 and again.stdout.count("re-asserted") == len(items)
      and paths("verify", PUB).returncode == 0, again.stdout.strip().replace("\n", " / ")[:300])
+# X6: a directory migration is published only when complete: a leftover `.p0-2-partial` sibling, or a destination with
+# no `.p0-2-moved` stamp, is NOT a pass (the stamp means "done"). Both are put back exactly as they were.
+_d = next(it for it in items if it[0] == "dir")
+_new, _stamp, _partial = _d[3], os.path.join(_d[3], ".p0-2-moved"), _d[3] + ".p0-2-partial"
+os.mkdir(_partial)
+v_partial = paths("verify", PUB, "--only", _d[1])
+rm(_partial)
+os.rename(_stamp, _stamp + ".away")
+v_nostamp = paths("verify", PUB, "--only", _d[1])
+os.rename(_stamp + ".away", _stamp)
+v_back = paths("verify", PUB, "--only", _d[1])
+cell("X6-verify-rejects-a-partial-copy-and-a-missing-stamp",
+     v_partial.returncode == 1 and ".p0-2-partial exists" in v_partial.stdout
+     and v_nostamp.returncode == 1 and "no .p0-2-moved stamp" in v_nostamp.stdout and v_back.returncode == 0,
+     f"partial rc={v_partial.returncode} nostamp rc={v_nostamp.returncode} restored rc={v_back.returncode}")
 write("/srv/zoe/smb-drop/after-apply.txt", "written after the move\n", 0o600)   # data the revert must keep
 rv = paths("revert", PUB, "--only", "smb-drop")
 v3 = paths("verify", PUB, "--only", "smb-drop")
