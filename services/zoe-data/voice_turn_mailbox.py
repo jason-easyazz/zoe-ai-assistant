@@ -16,6 +16,7 @@ waiter comes or the slot ages out. Pure asyncio + stdlib, single event loop; nev
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from collections import OrderedDict
@@ -100,16 +101,36 @@ played_reports = Mailbox("played_reports")
 CLAIM_KEYS = ("voice_user_id", "voice_score", "speaker")
 
 
+def _scored(member: Any, score: Any) -> bool:
+    """A member named and a finite numeric score: a claim the turn's own gate can judge."""
+    return (isinstance(member, str) and bool(member.strip()) and isinstance(score, (int, float))
+            and not isinstance(score, bool) and math.isfinite(score))
+
+
+def _usable_block(block: Any) -> bool:
+    """A ``speaker`` block that carries a verdict the turn's gate reads (``voice_tts._speaker_verdict``): a scored member claim,
+    or the daemon's explicit ``verified: false`` (it scored the turn and nobody matched). Anything else - a model id alone, a
+    bare ``verified: true``, a member with no usable score - carries no verdict."""
+    return isinstance(block, dict) and (_scored(block.get("member"), block.get("score")) or block.get("verified") is False)
+
+
 def claim_fields(body: dict) -> dict:
-    """The claim keys of a late-claim POST, type-checked; never more than a turn payload could have carried itself."""
+    """The claim keys of a late-claim POST, type-checked; never more than a turn payload could have carried itself.
+
+    ``{}`` unless the POST carries a USABLE claim (a scored flat ``voice_user_id`` / ``voice_score`` pair, or a ``speaker`` block
+    :func:`_usable_block` accepts): a report with no verdict must never fill the slot, or it would stand in for "nothing came" and
+    defeat the fail-closed unverified fallback (:func:`apply_claim`). The block rides along with a usable flat pair (it names the
+    model the score was computed in)."""
     out: dict = {}
     if not isinstance(body, dict):
         return out
     uid, score = body.get("voice_user_id"), body.get("voice_score")
-    if isinstance(uid, str) and uid and isinstance(score, (int, float)) and not isinstance(score, bool):
+    flat = _scored(uid, score)
+    if flat:
         out["voice_user_id"], out["voice_score"] = uid[:128], float(score)
-    if isinstance(body.get("speaker"), dict) and body["speaker"]:
-        out["speaker"] = dict(body["speaker"])
+    block = body.get("speaker")
+    if isinstance(block, dict) and block and (flat or _usable_block(block)):
+        out["speaker"] = dict(block)
     return out
 
 

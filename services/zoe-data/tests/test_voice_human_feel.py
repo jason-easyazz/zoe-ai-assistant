@@ -705,7 +705,11 @@ def test_the_panels_device_credential_posts_for_its_own_panel_only(monkeypatch):
 @pytest.mark.parametrize("body", [
     {"utt_id": UTT}, {"utt_id": UTT, "speaker": {}}, {"utt_id": UTT, "voice_user_id": MEMBER},
     {"utt_id": UTT, "voice_user_id": "", "voice_score": 0.9}, {"utt_id": UTT, "voice_user_id": MEMBER, "voice_score": True},
-    {"utt_id": UTT, "speaker": "yes"}])
+    {"utt_id": UTT, "speaker": "yes"},
+    # a speaker block with no usable verdict: never a claim (it would fill the slot and defeat the unverified fallback)
+    {"utt_id": UTT, "speaker": {"model_id": "resnet34"}}, {"utt_id": UTT, "speaker": {"verified": True}},
+    {"utt_id": UTT, "speaker": {"member": MEMBER}}, {"utt_id": UTT, "speaker": {"member": MEMBER, "score": "high"}},
+    {"utt_id": UTT, "speaker": {"member": "", "score": 0.9, "verified": True}}])
 def test_an_empty_or_malformed_late_claim_is_rejected_and_never_satisfies_the_mailbox(monkeypatch, body):
     with _claim_client(monkeypatch, _DEVICE) as c:
         assert c.post("/api/voice/turn_stream/speaker", json=body).status_code == 400
@@ -713,6 +717,30 @@ def test_an_empty_or_malformed_late_claim_is_rejected_and_never_satisfies_the_ma
     assert asyncio.run(mailbox.speaker_claims.wait_for("hall-panel", UTT, 0.05)) is None   # nothing arrived = unverified
     # ...and a real claim can still follow the rejected one (the slot was not burned)
     assert mailbox.deliver_claim("hall-panel", UTT, _GOOD) is True
+
+
+@pytest.mark.parametrize("block", [{"verified": False, "model_id": "resnet34"},
+                                   {"member": MEMBER, "score": 0.4, "model_id": "resnet34"}])
+def test_a_late_claim_with_a_verdict_is_accepted(block):
+    """Control for the rejections above: an explicit "nobody matched" or a scored member claim IS a claim."""
+    assert mailbox.claim_fields({"utt_id": UTT, "speaker": block}) == {"speaker": block}
+    assert mailbox.deliver_claim("hall-panel", UTT, {"utt_id": UTT, "speaker": block}) is True
+    assert asyncio.run(mailbox.speaker_claims.wait_for("hall-panel", UTT, 0.05)) == {"speaker": block}
+
+
+def test_a_late_claim_with_a_non_finite_score_is_no_claim():
+    assert mailbox.claim_fields({"utt_id": UTT, "speaker": {"member": MEMBER, "score": float("nan")}}) == {}
+    assert mailbox.deliver_claim("hall-panel", UTT, {"utt_id": UTT, "speaker": {"member": MEMBER, "score": float("inf")}}) is False
+
+
+def test_a_turn_whose_only_late_claim_has_no_verdict_is_an_unverified_voice(monkeypatch):
+    """A block naming only its model is not a claim: the slot stays empty and the turn is the unverified voice (fail closed),
+    never a turn with no verdict that the window gate and the fresh-panel fallback let through as the member."""
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", "1")
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM_WAIT_S", "0.2")
+    mailbox.deliver_claim("hall-panel", UTT, {"utt_id": UTT, "speaker": {"model_id": "resnet34"}})
+    turns, _ = _window_run(monkeypatch, window="", extra={"speaker_pending": True, "utt_id": UTT})
+    assert len(turns) == 1 and turns[0]["verdict"] is False and turns[0]["user_id"] != MEMBER, turns
 
 
 def test_a_turn_whose_only_claim_is_empty_is_an_unverified_voice(monkeypatch):
