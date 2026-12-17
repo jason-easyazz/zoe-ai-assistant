@@ -368,7 +368,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         res.store_down = True
         return res
     res.found = len(rows)
-    if _too_many(rows):
+    if _too_many(rows, groups, also):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
     # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
@@ -579,9 +579,18 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     return res
 
 
-def _too_many(rows: list) -> bool:
-    """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched."""
-    return len(rows) > MAX_ROWS
+def _too_many(rows: list, groups: list, also: Any = None) -> bool:
+    """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched. It counts
+    main's topic matches only (``_base_match``): the rows this PR's wider search adds (a value, a ``source_excerpt``) are forgotten ON
+    TOP, so a forget main did is never refused because the search grew."""
+    return sum(1 for r in rows if _base_match(groups, r, also)) > MAX_ROWS
+
+
+def _base_match(groups: list, row: Any, also: Any = None) -> bool:
+    """main's topic match for a row: its text or its retired quote holds the whole topic, or ``also`` names it by identity."""
+    md = getattr(row, "metadata", {}) or {}
+    return (row_matches(groups, getattr(row, "text", "") or "") or row_matches(groups, str(md.get("retire_quote") or ""))
+            or (also is not None and bool(also(md))))
 
 
 async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Optional[Result]:
@@ -594,7 +603,7 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
-    return Result(found=len(rows), too_many=True) if _too_many(rows) else None
+    return Result(found=len(rows), too_many=True) if _too_many(rows, topic_groups(topic), also) else None
 
 
 def reply(res: Result, topic: str) -> str:

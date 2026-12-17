@@ -196,6 +196,29 @@ def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is
     assert not any(_tea(v) for v in _served(svc).values())
 
 
+def test_value_rows_never_push_a_forget_main_did_over_the_cap(svc):
+    """One row holds the topic and twelve more hold only its value ("Earl Grey"). main's lookup found ONE row and archived it; the
+    cap counts main's topic matches only, so the forget goes ahead and the value rows go on top. Control: with the cap counting
+    every found row (the reviewed code) this is refused and nothing is archived."""
+    _seed(svc, "r-topic", SAID)
+    for i in range(forget_topic.MAX_ROWS):
+        _seed(svc, f"r-value-{i}", f"User drinks Earl Grey with breakfast number {i}.")
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not res.too_many and res.forgotten == forget_topic.MAX_ROWS + 1, res
+    assert {svc._col.rows[r][1]["status"] for r in svc._col.rows if r != "r-control"} == {"archived"}
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_the_cap_still_refuses_what_main_refused(svc):
+    """More than ``MAX_ROWS`` rows hold the topic itself: refused, nothing touched, as on main."""
+    for i in range(forget_topic.MAX_ROWS + 1):
+        _seed(svc, f"r-topic-{i}", f"my favourite tea is earl grey, note {i}")
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.too_many and res.forgotten == 0, res
+    assert {m["status"] for _t, m in svc._col.rows.values()} == {"approved"}
+
+
 def test_another_members_row_is_never_touched(svc):
     _seed(svc, "r-theirs", "Their favourite tea is Earl Grey.", B)
     _seed(svc, "r-mine", SAID)
