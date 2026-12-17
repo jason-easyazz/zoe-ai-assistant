@@ -130,6 +130,9 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   through the live Kokoro sidecar after deploying an augmented voices bin. Not
   wired anywhere; deployment (augmented voices bin + env flip) is a documented
   operator step gated on the voice replay harness — see its README.
+- `calendar-fetcher/` — the calendar subscription fetcher behind `calendar_feed`'s seam (stdlib; SSRF policy after
+  resolution, pinned connect, capped redirects / body / time), written to be hosted by the credential broker after P0;
+  unwired. Owns a local regression net (`tests/`) and a loopback lab; see its `AGENTS.md`.
 - `presence/` — the presence-fusion lab: synthetic multi-day household traces with ground truth (`household.py`,
   placeholder people), a harness that runs `services/zoe-data/presence_fusion.py` over them and prints the numbers per
   sensor set (`harness.py`; chunk with `--seed N --save f.jsonl`, then `--report f.jsonl`), and its own checks

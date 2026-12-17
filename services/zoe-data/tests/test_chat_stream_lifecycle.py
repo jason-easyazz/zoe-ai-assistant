@@ -31,7 +31,6 @@ def _quiet_common_gates(monkeypatch):
 
     # Persisted writes / bookkeeping the generator does up front and at the end.
     monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", _anoop)
-    monkeypatch.setattr(chat_router, "_record_run_state", _anoop)
     monkeypatch.setattr(chat_router, "_persist_ag_ui_run", _anoop)
     monkeypatch.setattr(chat_router, "_persist_memory_candidates", _anoop)
     monkeypatch.setattr(chat_router, "_check_frustration", lambda *a, **k: None)
@@ -232,14 +231,8 @@ async def test_failed_normal_save_leaves_reply_recoverable(monkeypatch):
 
     monkeypatch.setattr(chat_router, "_save_chat_message", failing_save)
 
-    # Blow up AFTER the normal save path ran (completion bookkeeping), so the
-    # error handler runs with the persisted flag already decided.
-    async def exploding_record(run_id, session_id, user_id, *, status, **k):
-        if status == "completed":
-            raise RuntimeError("post-save failure")
-
-    monkeypatch.setattr(chat_router, "_record_run_state", exploding_record)
-
+    # The failed save raises inside the stream, so the error handler runs with
+    # the persisted flag already decided.
     gen = chat_router.chat_stream_generator("tell me a story", "sess-savefail", _user())
     async for _ in gen:
         pass
@@ -265,19 +258,14 @@ async def test_failed_normal_save_reports_error_not_completed(monkeypatch):
 
     monkeypatch.setattr(chat_router, "_save_chat_message", failing_save)
 
-    states: list[str] = []
-
-    async def record_state(run_id, session_id, user_id, *, status, **k):
-        states.append(status)
-
-    monkeypatch.setattr(chat_router, "_record_run_state", record_state)
-
     gen = chat_router.chat_stream_generator("tell me a story", "sess-savefalse", _user())
-    async for _ in gen:
-        pass
+    frames = [line async for line in gen]
+    wire = "".join(frames)
 
-    assert "completed" not in states, states
-    assert "error" in states, states
+    # What the page sees (the run-state row that used to carry this is retired, 2026-11-29).
+    # Control: making the failed save not raise puts RUN_FINISHED back and fails here.
+    assert "RUN_FINISHED" not in wire, wire[-400:]
+    assert "RUN_ERROR" in wire, wire[-400:]
     assistant_saves = [s for s in saves if s["role"] == "assistant"]
     assert assistant_saves[0] == {
         "role": "assistant", "content": "Hello world", "truncated": False,
@@ -301,15 +289,19 @@ async def test_successful_normal_save_skips_truncated_fallback(monkeypatch):
 
     monkeypatch.setattr(chat_router, "_save_chat_message", ok_save)
 
-    async def exploding_record(run_id, session_id, user_id, *, status, **k):
-        if status == "completed":
-            raise RuntimeError("post-save failure")
-
-    monkeypatch.setattr(chat_router, "_record_run_state", exploding_record)
-
+    # A failure AFTER the save: thrown into the stream where it yields RUN_FINISHED
+    # (inside the generator's try), so the error handler runs with persisted=True.
+    # Control: forcing persisted_assistant False in the handler re-adds the duplicate and fails here.
     gen = chat_router.chat_stream_generator("tell me a story", "sess-saveok", _user())
-    async for _ in gen:
-        pass
+    thrown = False
+    async for line in gen:
+        if not thrown and "RUN_FINISHED" in line:
+            thrown = True
+            try:
+                await gen.athrow(RuntimeError("post-save failure"))
+            except StopAsyncIteration:
+                pass
+    assert thrown, "the stream never reached RUN_FINISHED"
 
     assistant_saves = [s for s in saves if s["role"] == "assistant"]
     assert [s for s in assistant_saves if not s["truncated"]], f"normal save missing; saves={saves}"
