@@ -28,7 +28,13 @@ LINE_RE = re.compile(r"^FORGET_CORRECTION_HELD path=(topic|name|last|member|othe
 
 
 def run(coro):
-    return asyncio.run(coro)
+    """Run a forget, then let any measurement it started finish before the loop closes (production keeps its loop)."""
+    async def drained():
+        out = await coro
+        while vc._HELD_TASKS:
+            await asyncio.gather(*list(vc._HELD_TASKS), return_exceptions=True)
+        return out
+    return asyncio.run(drained())
 
 
 @pytest.fixture(autouse=True)
@@ -347,40 +353,114 @@ def test_the_line_is_written_off_the_event_loop_through_perf_summary():
 
 
 
-def test_a_forget_never_waits_on_an_executor_to_measure_even_with_a_live_correction(monkeypatch, caplog):
-    """Review of #2521: the forget must not wait on the measurement. With live corrections (A holds 3) the count is a bounded
-    inline match (at most 16 entries, at most FORGET_HELD_MAX_CHARS of text): no ``asyncio.to_thread`` / ``run_in_executor`` and
-    no task. Past the text bound nothing is matched at all and the line says held=-1 (not counted)."""
-    caplog.set_level(logging.INFO, logger="value_correction")
-    hops, calls = [], []
-    real_to_thread = asyncio.to_thread
-    monkeypatch.setattr(asyncio, "to_thread", lambda *a, **k: hops.append("to_thread") or real_to_thread(*a, **k))
-    real_create_task = asyncio.create_task
-    monkeypatch.setattr(asyncio, "create_task", lambda *a, **k: hops.append("create_task") or real_create_task(*a, **k))
+def test_a_forget_returns_before_its_measurement_and_the_matching_runs_off_the_loop(caplog):
+    """Review of #2521: the forget never waits on the measurement. With live corrections (A holds 3) the matching runs in a worker
+    thread from a background task: ``alog_held_after_forget`` returns while the matcher is still blocked, the loop keeps running,
+    and the line arrives once the matcher is released. Past ``FORGET_HELD_MAX_CHARS`` nothing is matched (held=-1).
 
-    def watched_pattern(_t):
-        calls.append(1)
-        return False
+    Negative control run: the earlier bounded inline count (matching inside ``alog_held_after_forget``) -> the matcher blocks the
+    loop, the ``wait_for`` below times out and the "returned before the match" row goes red."""
+    import threading
+
+    caplog.set_level(logging.INFO, logger="value_correction")
+    entered, release, threads = threading.Event(), threading.Event(), []
+
+    def blocking_pattern(t):
+        threads.append(threading.get_ident())
+        entered.set()
+        release.wait(5)
+        return "wren" in t.lower()
 
     async def on_loop():
-        loop = asyncio.get_running_loop()
-        real_rie = loop.run_in_executor
-        loop.run_in_executor = lambda *a, **k: hops.append("run_in_executor") or real_rie(*a, **k)
-        await vc.alog_held_after_forget("topic", A, pattern=watched_pattern, texts=["wren is 4 not 3"])
-        n = len(calls)
-        await vc.alog_held_after_forget("topic", A, pattern=watched_pattern, texts=["x" * (vc.FORGET_HELD_MAX_CHARS + 1)])
-        return n
+        loop_thread = threading.get_ident()
+        task = await asyncio.wait_for(vc.alog_held_after_forget("topic", A, pattern=blocking_pattern, texts=["wren is 4 not 3"]), 1)
+        assert task is not None and not task.done(), "the forget got its answer before the measurement finished"
+        await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+        await asyncio.sleep(0)                                           # the loop is free while the matcher is blocked
+        assert not task.done() and not [r for r in caplog.records if r.getMessage().startswith("FORGET_CORRECTION_HELD")]
+        release.set()
+        await task
+        oversized = await vc.alog_held_after_forget("topic", A, pattern=blocking_pattern, texts=["x" * (vc.FORGET_HELD_MAX_CHARS + 1)])
+        n = len(threads)
+        await oversized
+        return loop_thread, n
 
-    matched = asyncio.run(on_loop())
-    assert hops == []
-    assert matched == 3 and len(calls) == 3                                   # matched inline once; the oversized forget not at all
+    loop_thread, n = asyncio.run(on_loop())
+    assert threads and all(t != loop_thread for t in threads), "every match ran in a worker thread"
+    assert len(threads) == n == 3, "matched once per live entry; the oversized forget not at all"
     assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3", "FORGET_CORRECTION_HELD path=topic held=-1 live=3"]
+
+
+def test_a_real_forget_returns_while_its_measurement_is_still_running(forget_env, monkeypatch, caplog):
+    """The real topic forget (with #2487's clears off, so a live correction is held and matching is needed) returns its result
+    while the measurement is still blocked in its thread; the line follows once it is released.
+
+    Negative control run: the matching inline in ``alog_held_after_forget`` (the earlier bounded inline count) -> the forget
+    waits on the blocked measurement and this test goes red."""
+    import threading
+
+    import forget_topic
+
+    for name in ("forget_matching", "forget_turns", "forget_in_texts", "forget_user"):
+        monkeypatch.setattr(vc, name, lambda *_a, **_k: 0)
+    caplog.set_level(logging.INFO, logger="value_correction")
+    release = threading.Event()
+    real_count = vc._count_named
+
+    def slow_count(*a, **k):
+        release.wait(5)
+        return real_count(*a, **k)
+    monkeypatch.setattr(vc, "_count_named", slow_count)
+
+    async def go():
+        res = await asyncio.wait_for(forget_topic.forget(_Svc(("r1", "The book club meets at the library")), A, "the book club"), 2)
+        pending = list(vc._HELD_TASKS)
+        assert len(pending) == 1 and not pending[0].done(), "the forget returned; its measurement is still running"
+        release.set()
+        await pending[0]
+        return res
+
+    try:
+        res = asyncio.run(go())
+    finally:
+        release.set()
+    assert res.forgotten == 1
+    assert _lines(caplog) == ["FORGET_CORRECTION_HELD path=topic held=1 live=3"]
+
+
+def test_measurements_in_flight_are_bounded_and_never_queue(caplog):
+    """At most ``FORGET_HELD_MAX_INFLIGHT`` measurements run at once; a forget past that is not measured (held=-1, no task),
+    so a burst of forgets never builds a queue of threads holding forgotten words. Negative control run: the inline count ->
+    no task is started and the count row goes red."""
+    import threading
+
+    caplog.set_level(logging.INFO, logger="value_correction")
+    release = threading.Event()
+
+    def blocked(t):
+        release.wait(5)
+        return False
+
+    async def burst():
+        tasks = [await vc.alog_held_after_forget("name", A, pattern=blocked) for _ in range(vc.FORGET_HELD_MAX_INFLIGHT + 1)]
+        started = [t for t in tasks if t is not None]
+        assert len(started) == vc.FORGET_HELD_MAX_INFLIGHT and tasks[-1] is None
+        release.set()
+        await asyncio.gather(*started)
+
+    try:
+        asyncio.run(burst())
+    finally:
+        release.set()
+    lines = _lines(caplog)
+    assert sorted(lines) == sorted(["FORGET_CORRECTION_HELD path=name held=-1 live=3"]
+                                   + ["FORGET_CORRECTION_HELD path=name held=0 live=3"] * vc.FORGET_HELD_MAX_INFLIGHT)
 
 
 def test_nothing_holds_the_forgotten_words_after_the_forget_returns():
     """Review of #2521 (privacy): forgotten means forever, so the instrument must not keep the forget's words or matcher alive in
-    process once the forget is done (no queued closure, no worker reference). A weakref to the matcher that carries them is dead
-    as soon as the caller drops it."""
+    process once the forget and its (bounded, off-loop) measurement are done (no queued closure, no worker reference). A weakref
+    to the matcher that carries them is dead as soon as the caller drops it and the measurement has ended."""
     import gc
     import weakref
 
@@ -406,7 +486,7 @@ def test_nothing_holds_the_forgotten_words_after_the_forget_returns():
         return ref
 
     for awaited in (True, False):
-        ref = asyncio.run(forget(awaited))
+        ref = run(forget(awaited))
         gc.collect()
         assert ref() is None, awaited
     perf_summary.flush()                                          # write this test's queued counts-only lines before the next test

@@ -480,7 +480,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     try:    # instrument (counts only, read-only): corrections about the topic the in-process memory still holds (0 since #2487)
         import value_correction
         await value_correction.alog_held_after_forget("topic", user_id, pattern=lambda t: any(row_matches([g], t) for g in groups),
-                                                      texts=turn_texts + row_texts)   # bounded inline count
+                                                      texts=turn_texts + row_texts)   # returns at once; any match runs off the loop
     except Exception:  # noqa: BLE001
         pass
     logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d",

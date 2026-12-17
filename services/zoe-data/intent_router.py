@@ -4874,7 +4874,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     except Exception:  # noqa: BLE001
         held_log = None
     if held_log is not None:
-        await held_log      # never raises; a bounded inline count (no thread, no task)
+        await held_log      # never raises and returns at once: any matching runs off the loop, after this forget
     logger.info("memory_forget_last: user=%s rows=%d failed=%d", user_id, len(gone), failed)
     if failed:
         # some of it is still saved: say so, and keep the target so "forget that" again finishes the same turn
