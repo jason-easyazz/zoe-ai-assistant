@@ -194,7 +194,7 @@ def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is
     assert svc._col.rows["r-new"][1]["status"] == "archived", res
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     assert res.store_down and res.forgotten == 1, res
-    assert not forget_topic.reply(res, TOPIC).startswith("Done")
+    assert forget_topic.reply(res, TOPIC) == "I couldn't finish forgetting that just now. Ask me again in a minute."
     assert not any(_tea(v) for v in _served(svc).values())
 
 
@@ -281,6 +281,11 @@ def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
     _seed(svc, "r-two", "my favourite tea is earl grey again")
     asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert oks == [1]
+
+
+def test_mains_own_store_down_reply_is_unchanged():
+    """Only the incomplete-walk path (this PR's) says the new line; a store that could not be reached keeps main's wording."""
+    assert forget_topic.reply(forget_topic.Result(store_down=True), TOPIC).startswith("I couldn't reach my notes just now")
 
 
 def test_another_members_row_is_never_touched(svc):

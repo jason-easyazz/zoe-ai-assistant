@@ -214,6 +214,11 @@ class Result:
     finished_earlier: int = 0      # rows an earlier, unconfirmed forget had already hidden, erased by this one (turn_forget.unerased)
 
 
+#: the reply when a forget did what it found but its history walk did not finish (this PR's path): no shield backs "I won't bring it
+#: up meanwhile" here, so it is not said; main's own store-down paths keep main's wording
+UNFINISHED_REPLY = "I couldn't finish forgetting that just now. Ask me again in a minute."
+
+
 def _preview(text: str) -> str:
     p = " ".join((text or "").split())
     return p if len(p) <= 80 else p[:77].rstrip() + "…"
@@ -601,6 +606,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         res.preview = _preview(archived[0].text)
     if reach_incomplete:
         res.store_down = True      # what was found is forgotten, but linked versions may remain: never "Done"
+        res.walk_incomplete = True     # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
     logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d",
                 user_id, res.found, res.forgotten, res.failed, res.turns_retracted, res.words_erased)
     return res
@@ -635,6 +641,8 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
 
 def reply(res: Result, topic: str) -> str:
     """The honest sentence for a ``Result``."""
+    if res.store_down and getattr(res, "walk_incomplete", False):
+        return UNFINISHED_REPLY
     if res.store_down:
         return ("I couldn't reach my notes just now, so I can't say that's forgotten. "
                 "I won't bring it up meanwhile - please tell me again in a moment.")
@@ -863,6 +871,8 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
         return (text[0].upper() + text[1:] + ". Nothing else was changed - say it again if you still want it gone." + kept)
     res = await forget(svc, user_id, topic, acting=acting, also=mirrors)
     head = _count(deleted, f"I deleted your note {about}", f"I deleted your {{n}} notes {about}") if deleted else ""
+    if res.store_down and head and getattr(res, "walk_incomplete", False):
+        return head + ". " + UNFINISHED_REPLY + kept
     if res.store_down and head:
         return (head + ", but I couldn't reach my memory just now, so I can't say the rest is forgotten. "
                 "I won't bring it up meanwhile - please tell me again in a moment." + kept)
