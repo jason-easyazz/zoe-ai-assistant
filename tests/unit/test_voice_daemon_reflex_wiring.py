@@ -853,9 +853,13 @@ def test_a_broken_reflex_never_changes_the_turn(daemon, monkeypatch, caplog, ban
                 self.stdin = types.SimpleNamespace(write=lambda b: 1 / 0, close=lambda: None, flush=lambda: None)
 
             m.setattr(_Player, "__init__", init)
-        ok, line, writes, players, first, _, _ = _turn(daemon, m, caplog, mode="on", bank=bank)
+        ok, line, writes, players, first, _, dec = _turn(daemon, m, caplog, mode="on", bank=bank)
     assert ok is True and b"".join(writes) == b"".join(base[2]) and first == base[4]
     assert _f(line, "reflex") == "none"
+    if what in ("decide_raises", "ctx_raises"):                 # a failed decision is still ACCOUNTED for in the shadow data
+        assert len(dec) == 1 and "kind=none skip=error " in dec[0]
+    elif what in ("player_raises", "stdin_raises"):
+        assert len(dec) == 1 and "skip=error" not in dec[0]    # NEGATIVE CONTROL: a decision that was logged is not logged twice
     if what in ("player_raises", "stdin_raises"):
         assert _f(line, "skip") == "player_failed"
 
@@ -1088,3 +1092,41 @@ def test_a_slow_player_pipe_is_cut_within_the_bound_and_the_rest_is_never_writte
             real.wait(timeout=2)
         except Exception:  # noqa: BLE001
             pass
+
+
+# ── flag off: one flag read, nothing created, the row is main's ───────────────────────────────────────────────────────────────
+
+def test_off_creates_no_lock_and_no_queue_and_on_creates_them():
+    fresh = FS._load("zoe_voice_daemon_reflex_import_test")                   # a clean import: what the daemon does at start
+    assert fresh._REFLEX_LOCK is None and fresh._REFLEX_QUEUE is None and fresh._REFLEX_WORKER is None
+    fresh._reflex = REFLEX
+    fresh.REFLEX_MODE = "off"
+    fresh._reflex_init()
+    assert fresh._REFLEX_LOCK is None and fresh._REFLEX_QUEUE is None and fresh._REFLEX_WORKER is None
+    fresh.REFLEX_MODE = "shadow"                                              # POSITIVE CONTROL: shadow makes them, once
+    fresh._reflex_worker_start()
+    lock, queue = fresh._REFLEX_LOCK, fresh._REFLEX_QUEUE
+    assert lock is not None and queue is not None and fresh._REFLEX_WORKER.is_alive()
+    fresh._reflex_worker_start()
+    assert fresh._REFLEX_LOCK is lock and fresh._REFLEX_QUEUE is queue
+    queue.put(None)
+
+
+_MAIN_ROW = ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=%s reflex_at_ms=-1 reflex_dur_ms=-1 "
+             "reflex_cut=0 reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 still_talking=%d "
+             "talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s quiet_ms=%d fall=%s "
+             "muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d")
+
+
+def test_the_off_row_is_mains_row_and_reads_no_reflex_field(daemon):
+    class _Boom:
+        def __getattr__(self, name):
+            raise AssertionError("the off row read the controller: " + name)
+
+    fs = daemon._FirstSound(speculative=False)
+    fs.reflex = _Boom()
+    row = fs.line((2, 1, 900), False)
+    expect = _MAIN_ROW % ("none", 0, -1, "-", -1, "none", 1, 2, 0, 0, 0, 900, fs.win, -1, "none", -1, -1, -1, -1)
+    assert row == expect and " spk=" not in row
+    fs2 = daemon._FirstSound(speculative=False)                               # POSITIVE CONTROL: on appends the speaker pair
+    assert fs2.line((2, 1, 900), True).endswith(" spk=-1 spk_ms=-1")
