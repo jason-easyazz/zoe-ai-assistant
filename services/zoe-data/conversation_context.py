@@ -35,6 +35,10 @@ class ConversationContext:
     last_slots:  dict       = field(default_factory=dict)
     last_text:   str | None = None
     updated_at:  float      = field(default_factory=time.time)
+    #: the member whose reminder create this context last saw (``intent_router.detect_and_extract_intent``): a panel's context
+    #: is shared by everyone at it, so a bare "four" is a correction only from the member who set the reminder
+    #: (``reminder_correction.bind``). Read only with ZOE_REMINDER_CORRECTION on.
+    reminder_by: str | None = field(default=None, compare=False, repr=False)
     TTL: ClassVar[float]    = 120.0  # 2-minute window
 
     def is_fresh(self) -> bool:

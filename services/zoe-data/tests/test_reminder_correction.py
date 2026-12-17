@@ -227,8 +227,38 @@ def test_a_retried_turn_after_a_lost_reply_neither_duplicates_nor_double_applies
 def test_no_reminder_just_set_is_one_question_and_no_write(pick):
     panel = Panel()
     panel.ctx.activate("reminder_create", {}, "")                 # the panel was just talking about a reminder that was never made
+    panel.ctx.reminder_by = A                                     # (detected for A, as the detector stamps it)
     name, reply = panel.say("No, four.")
     assert name == "reminder_correct" and reply == svc.SPOKEN["correct_which"] and _active(pick) == []
+
+
+def _by_member(w):
+    return {r["user_id"]: (r["title"], r["due_time"], r["schedule_generation"]) for r in _active(w)}
+
+
+def test_shared_panel_another_member_bare_number_takes_no_correction_path(pick):
+    """Review (Codex P1, #3006): per-speaker sessions off, the panel's ONE context is everyone's. Member B made a reminder of
+    their own a moment ago elsewhere; member A then sets one at the panel; B says "four". A's context must not turn B's bare
+    number into a correction: no correction path, B's reminder unchanged, A's unchanged. Control: A's own "four" corrects A's."""
+    Panel(who=B).say("Remind me to water the ferns Friday at five.")          # B's own recent reminder, another conversation
+    panel_a = Panel(who=A)
+    panel_a.say("Remind me to call Sam Friday at three.")
+    before = _by_member(pick)
+    assert {k: v[:2] for k, v in before.items()} == {A: ("call Sam", "15:00"), B: ("water the ferns", "17:00")}, before
+    at_panel_b = Panel(who=B)
+    at_panel_b.ctx = panel_a.ctx                                              # the same panel, the same shared context
+    name, reply = at_panel_b.say("Four.")
+    assert name != "reminder_correct" and reply is None                       # main's turn: nothing about A's reminder told
+    assert _by_member(pick) == before                                         # nothing written to either member's reminder
+    # an unknown speaker at the same panel: the same
+    unknown = asyncio.run(ir.detect_and_extract_intent("Four.", "", context=panel_a.ctx))
+    assert unknown is None or unknown.name != "reminder_correct"
+    assert _by_member(pick) == before
+    # control: the member who set it corrects it
+    name, reply = panel_a.say("Four.")
+    assert name == "reminder_correct" and reply.endswith("at 4 pm.")
+    after = _by_member(pick)
+    assert after[A][:2] == ("call Sam", "16:00") and after[B] == before[B]
 
 
 def test_two_candidates_after_a_restart_is_one_question_and_no_write(pick):
@@ -262,7 +292,8 @@ def test_another_member_at_the_same_panel_cannot_correct_it(pick):
     panel.say("Remind me to call Sam Friday at three.")
     panel.who = B                                                 # a different member speaks within the window
     name, reply = panel.say("No, four.")
-    assert reply == svc.SPOKEN["correct_which"] and [r["due_time"] for r in _active(pick)] == ["15:00"]
+    # the shared context is A's: B takes no correction path at all (main's turn), not even a question about A's reminder
+    assert name != "reminder_correct" and reply is None and [r["due_time"] for r in _active(pick)] == ["15:00"]
 
 
 @pytest.mark.parametrize("said", ["Friday", "four", "on Friday", "no"])

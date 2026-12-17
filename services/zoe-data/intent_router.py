@@ -2624,6 +2624,8 @@ async def detect_and_extract_intent(
             intent = Intent("reminder_cancel", {"title": "", "after": "reminder_create"})
     if intent is None:
         intent = await _detect_and_extract_intent(text, user_id, context=context, session_id=session_id)
+        if intent is not None and intent.name == "reminder_create" and context is not None:
+            context.reminder_by = user_id      # whose reminder this context is about (a plain store; no flag read, no call)
         return in_conversation(intent, user_id, conversation)
     if conversation:
         intent.conversation = conversation

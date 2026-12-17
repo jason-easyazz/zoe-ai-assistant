@@ -110,8 +110,17 @@ async def bind(match: "re.Match[str]", user_id: str, context, conversation: str)
     (the panel's context, or the chat's just-set note); with a correction cue ("no", "make it") also when the store holds a
     reminder of this member's made in the last two minutes (after a restart the in-memory reference is gone)."""
     import intent_router as ir
+    from voice_speaker_sessions import TurnContext
 
     fresh = (context is not None and context.is_fresh() and context.last_intent in ("reminder_create", "reminder_correct"))
+    if fresh and not isinstance(context, TurnContext):
+        # A per-speaker TurnContext is this speaker's own. A SHARED one (a panel with per-speaker sessions off) authorizes only the
+        # member whose create it saw: about ANOTHER member's reminder, this speaker takes no correction path at all (main's
+        # turn), so nothing is written and nothing about that reminder is told. Named for nobody: the context alone binds nothing.
+        by = getattr(context, "reminder_by", None)
+        if by is not None and by != user_id:
+            return None
+        fresh = by is not None
     if not fresh and conversation and ir._conversation_spoke_of_a_reminder(user_id, conversation):
         fresh = True
     if not fresh:
