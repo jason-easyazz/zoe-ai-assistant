@@ -864,6 +864,38 @@ def _is_person_id(entity_id: Optional[str]) -> bool:
     return bool(entity_id) and not str(entity_id).startswith("slug:")
 
 
+def _has_words(text: str, words: str) -> bool:
+    """``words`` stand in ``text`` as whole words (case and spacing folded): "3 March" is not in "13 March", "age" is not in
+    "marriage". Pure."""
+    w = " ".join(str(words or "").lower().split())
+    return bool(w) and re.search(rf"(?<!\w){re.escape(w)}(?!\w)", " ".join(str(text or "").lower().split())) is not None
+
+
+_MONTH_WORDS = "|".join(sorted(set(_MONTHS) | {"sept"}, key=len, reverse=True))
+_DAY_MONTH_RE = re.compile(rf"(?<![\w])(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_WORDS})\.?(?![\w])", re.I)
+_MONTH_DAY_RE = re.compile(rf"(?<![\w])({_MONTH_WORDS})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?![\w])", re.I)
+
+
+def _dates_in(text: str) -> set:
+    """Every (month, day) ``text`` names with a WHOLE month word ("3 March", "March 3rd", "3rd of Mar"); a number glued to
+    more digits or a word that only starts like a month ("13 March" is not 3 March, "Marchmont" is no month). Pure."""
+    out = set()
+    for m in _DAY_MONTH_RE.finditer(str(text or "")):
+        out.add((_MONTHS[m.group(2).lower()[:3]], int(m.group(1))))
+    for m in _MONTH_DAY_RE.finditer(str(text or "")):
+        out.add((_MONTHS[m.group(1).lower()[:3]], int(m.group(2))))
+    return out
+
+
+def _holds_value(row_text: str, old: str) -> bool:
+    """Does the stored row hold the OLD value a correction names? A date is compared as the date it names (``_dates_in``:
+    "3 March" = "March 3", never "13 March"); anything else must stand in the row as whole words (``_has_words``). Pure."""
+    old_dates = _dates_in(old)
+    if old_dates:
+        return bool(old_dates & _dates_in(row_text))
+    return _has_words(row_text, old)
+
+
 def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -> bool:
     """Strict attach: is the stored ``slug:<name>`` row about the SAME not-yet-known person as the fact being written?
     The name alone never says so (two unknown people called Sam share one slug). The words must: the new turn is an
@@ -876,10 +908,10 @@ def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -
         import value_correction
 
         corr = value_correction.statement(excerpt)
-        if corr is not None and (not corr.old or corr.old.lower() in row_text.lower()):
+        if corr is not None and (not corr.old or _holds_value(row_text, corr.old)):
             on = value_correction.owner_noun(corr.subject)      # "Sam's birthday" -> ("Sam", "birthday")
             # the correction must name the attribute this row holds ("Sam is 9 now" says nothing about a birthday row)
-            if on and on[1] in row_text.lower() and re.sub(r"['’]s$", "", str(on[0] or "")).strip().lower() == person_name.lower():
+            if on and _has_words(row_text, str(on[1] or "")) and re.sub(r"['’]s$", "", str(on[0] or "")).strip().lower() == person_name.lower():
                 return True
         new = _stated_roles(person_name, excerpt)
         old = _stated_roles(person_name, f"{meta.get('source_excerpt') or ''}\n{row_text}")

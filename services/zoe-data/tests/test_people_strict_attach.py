@@ -618,3 +618,36 @@ async def test_a_denied_role_does_not_carry_another_sams_birthday_onto_the_nephe
     _set(monkeypatch, True)
     await pe.process_text("Sam is not my nephew. Sam's birthday is 3 June", user_id=U, db=db)
     assert store.current("p-sam") == []
+
+
+# ── a correction's old value is matched whole (review, Codex P1 #2746) ──────────────────────────────────────────────
+
+@pytest.mark.parametrize("row,old,want", [
+    ("Sam's birthday is 13 March", "3 March", False),          # near miss: a different day that ENDS with the old one
+    ("Sam's birthday is 23 March", "3 March", False),
+    ("Sam's birthday is 3 Marchmont fair", "3 March", False),  # not a date the row holds either
+    ("Sam's birthday is 3 March", "3 March", True),            # exact control
+    ("Sam's birthday is March 3", "3 March", True),            # the same date said the other way round
+    ("Sam works at Acme Corp", "Acme", True),                  # a non-date value: whole words
+    ("Sam works at Acmeville", "Acme", False),
+])
+def test_a_corrections_old_value_must_be_the_rows_whole_value(row, old, want):
+    assert pe._holds_value(row, old) is want
+
+
+def test_the_attribute_word_must_be_a_whole_word():
+    assert pe._has_words("Sam's birthday is 3 March", "birthday") is True
+    assert pe._has_words("Sam's marriage was in May", "age") is False          # "age" inside "marriage" is not an age row
+
+
+async def test_a_correction_never_erases_another_unknown_sams_nearby_date(db, store, monkeypatch):
+    """The reviewer's case: ``slug:sam`` holds a boss's birthday on 13 March and a nephew's on 3 March; "actually Sam's
+    birthday is 4 March, not 3 March" is about the 3 March Sam only. The 13 March row stays.
+    Negative control: the old substring check -> red (13 March edited or archived too)."""
+    _set(monkeypatch, True)
+    await pe.process_text("my boss Sam's birthday is 13 March", user_id=U, db=db)
+    await pe.process_text("my nephew Sam's birthday is 3 March", user_id=U, db=db)
+    assert store.current(SLUG) == ["Sam's birthday is 13 March", "Sam's birthday is 3 March"]
+    await pe._ingest_to_mempalace("Sam's birthday is 4 March", U, "Sam", None, pattern_type="birthday",
+                                  source_excerpt="actually Sam's birthday is 4 March, not 3 March")
+    assert store.current(SLUG) == ["Sam's birthday is 13 March", "Sam's birthday is 4 March"]
