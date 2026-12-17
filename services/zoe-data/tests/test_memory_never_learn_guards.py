@@ -408,7 +408,6 @@ def _stream_turn(monkeypatch, message):
     def no_db():
         raise _StopStream()                                  # the history read is non-fatal; nothing here touches a database
 
-    monkeypatch.setattr(chat_router, "_record_run_state", noop)
     monkeypatch.setattr(chat_router, "_persist_ag_ui_run", noop)
     monkeypatch.setattr(chat_router, "get_db_ctx", no_db, raising=False)
     monkeypatch.setattr(chat_router, "_mempalace_load_user_facts", stop)
