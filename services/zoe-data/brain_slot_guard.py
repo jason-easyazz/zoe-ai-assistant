@@ -124,6 +124,15 @@ _next_token = 0
 FORGET_HOOKS: "list[Callable[[], None]]" = []
 
 
+ROSTER_ENV = "ZOE_PREFIX_PREWARM_MEMBERS"   # brain_prefix_keeper.ROSTER_ENV: only its forgets move the epoch
+
+
+def roster_on() -> bool:
+    """The member roster's flag, readable from the turn path without importing the keeper. With it off no forget moves the epoch, so a
+    turn is not tracked at all (``turn_started(track=False)``): one flag read per turn and nothing else, as main."""
+    return env_bool(ROSTER_ENV, default=False)
+
+
 def forget_epoch() -> int:
     """The forget epoch NOW. A turn records it when it STARTS."""
     return _forget_epoch
@@ -168,20 +177,25 @@ def reset() -> None:
         STATS[k] = 0
 
 
-def turn_started(keeper: bool = False) -> int:
+def turn_started(keeper: bool = False, track: "Optional[bool]" = None) -> int:
     """A brain turn is about to fill the slot. Always paired with ``turn_finished`` (try/finally).
 
     ``keeper=True`` (the idle-time prefix keeper's throwaway warm, no person speaking) is in flight like any turn but does
     not stamp the conversation's quiet timer, so another member's wake is not told the slot is 'hot'.
 
-    A household turn (``keeper=False``) also preempts every background call holding the slot (``run_background``)."""
+    A household turn (``keeper=False``) also preempts every background call holding the slot (``run_background``).
+
+    ``track``: record the forget epoch this household turn started in (returns its token; 0 = untracked). The caller passes the
+    ``roster_on()`` it already read; None reads it here. Untracked (flag off) is main's bookkeeping exactly."""
     global _active, _last_activity, _starts, _household, _next_token
     _active += 1
     _starts += 1
-    _next_token += 1
-    token = _next_token
+    token = 0
     if not keeper:
-        _open_turns[token] = _forget_epoch
+        if track if track is not None else roster_on():
+            _next_token += 1
+            token = _next_token
+            _open_turns[token] = _forget_epoch
         _household += 1
         _last_activity = _clock()
         _preempt_holders()
@@ -195,7 +209,8 @@ def turn_started(keeper: bool = False) -> int:
 
 def turn_finished(keeper: bool = False, token: "Optional[int]" = None) -> None:
     """Pass the token ``turn_started`` returned: the turn is judged against the forget epoch IT started in, whatever order turns end in.
-    No token (or an unknown one) fails closed: the turn counts as having started before every forget."""
+    No token (or an unknown one) fails closed: the turn counts as having started before every forget. Token 0 (an untracked turn,
+    roster flag off) does nothing more, as main."""
     global _active, _last_activity, _keeper_activity, _household
     _active = max(0, _active - 1)
     if keeper:
@@ -203,7 +218,8 @@ def turn_finished(keeper: bool = False, token: "Optional[int]" = None) -> None:
     else:
         _household = max(0, _household - 1)
         _last_activity = _clock()
-        _generation_ended(_open_turns.pop(token, 0) if token is not None else 0)
+        if token != 0:
+            _generation_ended(_open_turns.pop(token, 0) if token is not None else 0)
 
 
 def _fire(fut: "asyncio.Future") -> None:

@@ -144,9 +144,10 @@ def _reset_debounce() -> None:
 async def tick() -> str:
     """One decision. Returns a short label (tests and the loop's counters); warms at most once."""
     try:
-        if roster_enabled():
+        roster = roster_enabled()   # the one roster flag read this tick; off = main's keeper (no tombstone load, no purge check)
+        if roster:
             await asyncio.to_thread(_ensure_tombs)
-        if _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
+        if roster and _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
             if not await _erase_pending():
                 return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
         if not enabled():
@@ -163,9 +164,9 @@ async def tick() -> str:
         member = await asyncio.to_thread(warm_speaker.latest)
         # Flag on only: a forgotten member (not active since) is never warmed; the guest is. Flag off is main: tombstones left by a
         # rollback are ignored here (the warm renders current, already-forgotten memory, and the forget's slot-0 erase still ran).
-        if member and roster_enabled() and _tombstoned(member):
+        if member and roster and _tombstoned(member):
             member = ""
-        if not member and not roster_enabled():
+        if not member and not roster:
             _reset_debounce()
             return "no_speaker"
         if brain_slot_guard.is_hot() or brain_slot_guard.waiters() > 0 or brain_slot_guard.active_turns() > 0:
@@ -179,7 +180,7 @@ async def tick() -> str:
             _reset_debounce()
             return "window_lock"
         try:
-            return await _decide_and_warm(member, zoe_flue_client)
+            return await _decide_and_warm(member, zoe_flue_client, roster)
         finally:
             os.close(lock_fd)   # released only after the warm has finished
     except asyncio.CancelledError:
@@ -189,7 +190,7 @@ async def tick() -> str:
         return "error"
 
 
-async def _decide_and_warm(member: str, zoe_flue_client) -> str:
+async def _decide_and_warm(member: str, zoe_flue_client, roster: "Optional[bool]" = None) -> str:
     """The rest of one tick, run with the window lock held (exclusive) so no harness can start under the warm."""
     slot = await read_slot()
     if slot is None:
@@ -198,7 +199,7 @@ async def _decide_and_warm(member: str, zoe_flue_client) -> str:
     if slot["processing"]:
         _reset_debounce()
         return "processing"
-    if roster_enabled():
+    if roster_enabled() if roster is None else roster:
         label = await _roster_tick(slot, member, zoe_flue_client)
         if label:
             _reset_debounce()
@@ -344,9 +345,9 @@ def tombs_ready() -> bool:
 
 
 def request_purge(uid: str, *, persist: bool = True, state_known: bool = False) -> None:
-    """Called by every forget path and the member delete through ``forget_redact`` (``clear_roster_purge`` with the flag on,
-    ``persist_roster_forget`` after a rollback), which pass ``state_known=True`` once they have checked ``has_prefix_state`` (off the loop).
-    Without it this checks itself (one stat: only for callers that are not on the event loop).
+    """Called by every forget path and the member delete through ``forget_redact.persist_roster_forget`` (flag on only: with it off
+    those callers make one flag read and nothing more), which passes ``state_known=True``. Without it this checks ``has_prefix_state``
+    itself (one stat: only for callers that are not on the event loop).
 
     Drops the member from the roster at once (no further warm renders their card) and queues a slot erase for the keeper's next
     pass, so the brain's live slot stops holding the forgotten prompt. What this CANNOT do: llama-server (b13004) has no API to evict
@@ -386,38 +387,14 @@ def _marker_path() -> "Optional[Path]":
     return None if p is None else p.with_name("prefix-roster-warmed")
 
 
-# What the last marker stat found (None = not looked yet). Start-up looks once on a worker thread (``load_tombs_if_state``) and only this
-# process writes or removes the marker, so with the flag off an async forget answers from here and makes no extra call (same as main).
-_marker_seen: "Optional[bool]" = None
-
-
-def _set_marker_seen(value: "Optional[bool]") -> None:
-    global _marker_seen
-    _marker_seen = value
-
-
 def has_prefix_state() -> bool:
     """True when a forget has prefix-cache work to do: the roster flag is on, or the roster warmed slot 0 since the last erase (a durable
     marker file, so a rollback that turned the flag off still erases). One stat; with neither, a forget is identical to main."""
-    global _marker_seen
     if roster_enabled():
         return True
     try:
         p = _marker_path()
-        _marker_seen = p is not None and p.exists()
-        return _marker_seen
-    except Exception:  # noqa: BLE001
-        return False
-
-
-async def has_prefix_state_async() -> bool:
-    """``has_prefix_state`` for the event loop: the flag is read in place, the marker stat runs on a worker thread."""
-    if roster_enabled():
-        return True
-    if _marker_seen is not None:   # known since start-up (or the last write): no thread hop, no stat
-        return _marker_seen
-    try:
-        return await asyncio.to_thread(has_prefix_state)
+        return p is not None and p.exists()
     except Exception:  # noqa: BLE001
         return False
 
@@ -437,7 +414,6 @@ def _mark_warmed() -> None:
         if p is not None:
             p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             p.touch(mode=0o600)
-            _set_marker_seen(True)
         r["marked"] = True
     except Exception:  # noqa: BLE001
         logger.warning("PREFIX_KEEPER warmed-marker not written")
@@ -449,7 +425,6 @@ def _clear_marker() -> None:
         p = _marker_path()
         if p is not None:
             p.unlink(missing_ok=True)
-            _set_marker_seen(False)
     except Exception:  # noqa: BLE001
         pass
 

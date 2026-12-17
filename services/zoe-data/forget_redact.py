@@ -26,6 +26,7 @@ import re
 from typing import Any, Callable, Iterable, Optional
 
 import forget_match as fm
+from typed_env import env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -175,22 +176,16 @@ def clear_turn_caches(user_id: str) -> int:
         n += voice_speaker_sessions.drop_member(user_id)
     except Exception:  # noqa: BLE001
         pass
-    clear_roster_purge(user_id)
     return n + clear_calendar_memo(user_id)
 
 
-def clear_roster_purge(user_id: str) -> None:
-    """The brain prefix roster, synchronous half (flag ON only, one flag read when off, no file check here: callers run on the loop):
-    drop the member, tombstone them and erase slot 0 at once. A rollback (flag off, warmed-marker left) is handled by the awaited
-    ``persist_roster_forget``, which checks the marker on a worker thread. A cache purge, not a redaction, so every forget does it
-    whatever ZOE_FORGET_REDACT says. Never raises."""
-    try:
-        import brain_prefix_keeper
-        if not brain_prefix_keeper.roster_enabled():
-            return
-        _roster_purge_now(user_id)
-    except Exception:  # noqa: BLE001
-        pass
+ROSTER_ENV = "ZOE_PREFIX_PREWARM_MEMBERS"   # brain_prefix_keeper.ROSTER_ENV, read here so a flag-off caller imports nothing
+
+
+def roster_on() -> bool:
+    """The brain prefix roster's flag: the ONE read a forget or member delete makes when it is off. Callers await
+    ``persist_roster_forget`` only when this is True, so with the flag off there is no import, no await and no file check (as main)."""
+    return env_bool(ROSTER_ENV, default=False)
 
 
 def _roster_purge_now(user_id: str) -> None:
@@ -201,16 +196,14 @@ def _roster_purge_now(user_id: str) -> None:
 
 
 async def persist_roster_forget(user_id: str) -> None:
-    """The async half of a forget for the brain prefix roster, awaited by the async forget paths: the tombstone is on disk and the panel's
-    likely-speaker memo is cleared BEFORE the forget returns, both off the loop. Nothing when the roster has no state (identical to main)."""
+    """The brain prefix roster's part of a forget or member delete (flag ON: callers check ``roster_on()`` first). Before any await the
+    member is dropped, tombstoned and a slot-0 erase is queued; then the tombstone is on disk and the panel's likely-speaker memo is cleared
+    BEFORE the forget returns, both off the loop. A cache purge, not a redaction, so it runs whatever ZOE_FORGET_REDACT says. Never raises."""
     try:
+        _roster_purge_now(user_id)
         import asyncio
 
         import brain_prefix_keeper
-        if not await brain_prefix_keeper.has_prefix_state_async():   # the marker stat runs on a worker thread, never on the loop
-            return
-        if not brain_prefix_keeper.roster_enabled():   # rolled back: the roster had warmed slot 0, so the forget still purges and erases it
-            _roster_purge_now(user_id)
         await asyncio.to_thread(brain_prefix_keeper._persist_tombs)
         import warm_speaker
         await asyncio.to_thread(warm_speaker.forget_user, user_id)
@@ -242,13 +235,14 @@ async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
-        clear_roster_purge(user_id)         # the brain prefix roster + slot 0 are not a redaction: purged whatever the flag says
         clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
-        await persist_roster_forget(user_id)
+        if roster_on():                     # the brain prefix roster + slot 0 are not a redaction: purged whatever ZOE_FORGET_REDACT says
+            await persist_roster_forget(user_id)
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
     clear_turn_caches(user_id)
-    await persist_roster_forget(user_id)
+    if roster_on():
+        await persist_roster_forget(user_id)
     logger.info("FORGET_REDACT user=%s rows=%d spans=%d", user_id, rows, spans)
     return rows, spans
 

@@ -10,7 +10,8 @@ This module keeps the part of that memo the comparison needs, and nothing else: 
 manner + persona envelope lines that turn carried, so a restarted process can tell that the warm is about to send the SAME lines
 without ever storing their words. ``card`` is zoe-data's user-model card version (a content hash). No text, no session id.
 
-Flag off: nothing is read or written. ``forget_user`` (called from the member erase) removes the member. Entries older than
+Flag off: nothing is read or written, the member erase included (one flag read). ``forget_user`` (called from the member erase,
+flag on) removes the member. Entries older than
 ``MAX_AGE_S`` read as absent. Never raises.
 """
 from __future__ import annotations
@@ -225,22 +226,14 @@ def get(uid: str) -> "Optional[dict]":
         return None
 
 
-def state_file_exists() -> bool:
-    """One stat of the state file (no read, no load). For ``delete_user`` with the flag OFF: memos written while it was on must still go."""
-    try:
-        p = _path()
-        return p is not None and p.exists()
-    except Exception:  # noqa: BLE001
-        return False
-
-
 async def forget_user_on_delete(member_id: str) -> int:
-    """``memory_service.delete_user``'s call. Flag ON: erase. Flag OFF: only when the state file exists (memos written while the flag was
-    on must still go; one stat, off the loop). Flag off and no file: no load and no write at all."""
+    """``memory_service.delete_user``'s call (it reads the flag first and awaits this only when it is on). Flag off: one flag read, then
+    nothing (no stat, no thread hop, no load, no write). A file left by a run with the flag on is not touched while it is off: it holds no
+    words (member id, a prompt size, a card hash, a line digest) and its rows read as absent after ``MAX_AGE_S``."""
+    if not enabled():
+        return 0
     import asyncio
 
-    if not enabled() and not await asyncio.to_thread(state_file_exists):
-        return 0
     return await asyncio.to_thread(forget_user, member_id)
 
 

@@ -65,10 +65,15 @@ def world(monkeypatch, tmp_path):
     warm_memo.reset()
 
 
+def _turn_gen():
+    """What ``_run_flue_brain_streaming_turn`` captures at the turn's START: the erase generation, flag on only (None when off)."""
+    return warm_memo.generation("adult_a") if warm_memo.enabled() else None
+
+
 def _real_turn(blocks, system=4333):
     """What a real voice turn leaves behind: the envelope memo, then the sidecar's context budget for that turn."""
     out = zfc._wrap_message_with_persona(zfc._wrap_message_with_manner(" zoe-uid:adult_a\nhello", blocks["manner"]), blocks["persona"])
-    zfc._note_turn_envelope("adult_a", "voice-panel-t-1", out)
+    zfc._note_turn_envelope("adult_a", "voice-panel-t-1", out, None, _turn_gen())
     zfc._log_context_budget("voice-panel-t-1", {"context_budget": {"system": system}})
 
 
@@ -236,7 +241,10 @@ def test_with_the_flag_off_startup_schedules_no_preload_and_preload_reads_nothin
     wm.preload()
     assert wm.get("adult_a") is None and not wm._loaded
     src = (Path(__file__).resolve().parents[1] / "main.py").read_text()
-    assert re.search(r"if _warm_memo\.enabled\(\):[^\n]*\n\s+asyncio\.create_task\(asyncio\.to_thread\(_warm_memo\.preload\)", src)
+    block = src[src.index("_roster_on = brain_prefix_keeper.roster_enabled()"):src.index('name="brain_prefix_keeper")')]
+    gated = block[block.index("if _roster_on:"):block.index("if brain_prefix_keeper.enabled() or _roster_on:")]
+    assert "import warm_memo" in gated and "_warm_memo.preload" in gated   # the import and the preload, both behind the one read
+    assert "import warm_memo" not in block.replace(gated, "")
 
 
 def _delete(uid):
@@ -255,24 +263,56 @@ def test_delete_with_the_flag_off_and_no_file_loads_and_writes_nothing(monkeypat
     assert called == [] and not (tmp_path / "none.json").exists()
 
 
-def test_delete_with_the_flag_off_still_erases_a_memo_written_while_it_was_on(monkeypatch, tmp_path):
+def test_delete_with_the_flag_off_makes_no_thread_hop_and_no_file_check_even_with_a_file(monkeypatch, tmp_path):
+    """Review blocker (warm_memo.forget_user_on_delete): flag off = one flag read, then return. No ``to_thread``, no stat, no load,
+    even when a file from a flag-on run exists (it holds no words and nothing reads it while the flag is off)."""
+    from pathlib import Path
+
     f = tmp_path / "m.json"
     monkeypatch.setenv("ZOE_PREFIX_PREWARM_MEMBERS", "1")
     monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(f))
     warm_memo.reset()
     warm_memo.note("adult_a", system=4000, card="c", manner_line="m", persona_line="p", sync=True)
-    assert "adult_a" in json.loads(f.read_text())
+    before = f.read_text()
     monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS")     # turned off since
     warm_memo.reset()
-    assert _delete("adult_a") == 1
-    assert "adult_a" not in json.loads(f.read_text())
+    seen = []
+
+    async def _spy_thread(fn, *a, **kw):
+        seen.append(("to_thread", getattr(fn, "__name__", repr(fn))))
+        return fn(*a, **kw)
+
+    real_exists = Path.exists
+    monkeypatch.setattr(asyncio, "to_thread", _spy_thread)
+    monkeypatch.setattr(Path, "exists", lambda self: seen.append(("exists", str(self))) or real_exists(self))
+    monkeypatch.setattr(warm_memo, "_path", lambda: seen.append(("_path",)) or f)
+    monkeypatch.setattr(warm_memo, "forget_user", lambda m: seen.append(("forget_user", m)) or 0)
+    assert _delete("adult_a") == 0
+    assert seen == []
+    assert f.read_text() == before
+
+
+def test_member_delete_with_the_flag_off_reads_the_flag_once_and_awaits_nothing_of_the_roster():
+    """``MemoryService.delete_user``: the roster purge and the warm memo sit behind ONE ``forget_redact.roster_on()`` read, so with
+    the flag off there is no import of ``warm_memo`` and no await of either helper."""
+    import inspect
+
+    import memory_service
+
+    src = inspect.getsource(memory_service.MemoryService.delete_user)
+    gate = src.index("if forget_redact.roster_on():")
+    assert src.count("forget_redact.roster_on()") == 1
+    for needle in ("await forget_redact.persist_roster_forget(user_id)", "import warm_memo", "await warm_memo.forget_user_on_delete(user_id)"):
+        assert src.count(needle) == 1 and src.index(needle) > gate, needle
+    body = src[gate:src.index("except Exception:  # noqa: BLE001\n                    logger.warning(\"memory_service: in-process turn caches", gate)]
+    assert "await warm_memo.forget_user_on_delete(user_id)" in body and "await forget_redact.persist_roster_forget(user_id)" in body
 
 
 def test_a_late_terminal_from_a_pre_delete_turn_writes_no_memo(world):
     """The turn began, the member was deleted, then the turn's terminal arrived: the memo is not written back."""
     state, calls, blocks = world
     out = zfc._wrap_message_with_persona(zfc._wrap_message_with_manner(" zoe-uid:adult_a\nhello", blocks["manner"]), blocks["persona"])
-    zfc._note_turn_envelope("adult_a", "voice-panel-t-9", out)      # the turn starts (records the erase generation)
+    zfc._note_turn_envelope("adult_a", "voice-panel-t-9", out, None, _turn_gen())   # the turn starts (records the erase generation)
     warm_memo.forget_user("adult_a")                                  # member deleted mid-turn (gen moves)
     zfc._log_context_budget("voice-panel-t-9", {"context_budget": {"system": 4444}})
     for _ in range(50):
@@ -287,3 +327,101 @@ def test_forget_member_drops_the_last_turn_entry(world):
     zfc._LAST_TURN["adult_a"] = {"session": "s"}
     zfc.forget_member("adult_a")
     assert "adult_a" not in zfc._LAST_TURN
+
+
+# -- review blocker class on #2812: with ZOE_PREFIX_PREWARM_MEMBERS off, each entry point makes ONE flag read and nothing more ------
+
+def _imports(monkeypatch):
+    import builtins
+
+    real, seen = builtins.__import__, []
+
+    def spy(name, *a, **kw):
+        seen.append(name)
+        return real(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", spy)
+    return seen
+
+
+def _flag_reads(monkeypatch):
+    import brain_slot_guard
+
+    reads, real = [], brain_slot_guard.roster_on
+    monkeypatch.setattr(brain_slot_guard, "roster_on", lambda: reads.append(1) or real())
+    return reads
+
+
+def test_flag_off_the_wake_warm_reads_the_flag_once_and_imports_nothing_of_the_roster(world, monkeypatch):
+    """Wake prewarm (``warm_kv_prefix``): no keeper import / tombstone check, no persisted-memo lookup, no turn tracking."""
+    import brain_slot_guard
+
+    state, calls, blocks = world
+    monkeypatch.delenv(warm_memo.ENV)
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    monkeypatch.setattr(warm_memo, "get", lambda u: (_ for _ in ()).throw(AssertionError("memo lookup with the flag off")))
+    reads = _flag_reads(monkeypatch)
+    token0 = brain_slot_guard._next_token
+    imports = _imports(monkeypatch)
+    out = asyncio.run(zfc.warm_kv_prefix("adult_a"))
+    assert out == "warmed" and reads == [1]
+    assert not {"brain_prefix_keeper", "warm_memo"} & set(imports), imports
+    assert brain_slot_guard._next_token == token0 and brain_slot_guard._open_turns == {}
+
+
+def test_flag_off_a_turn_start_reads_no_epoch_and_imports_no_memo(monkeypatch):
+    """Turn path (``_run_flue_brain_streaming_turn``): flag off = no forget-epoch read, no ``warm_memo`` import, nothing remembered
+    for the memo. Passed in by ``run_flue_brain_streaming`` (no read here) and read once by a direct caller."""
+    import brain_slot_guard
+    import flue_turn_rig as rig
+
+    monkeypatch.delenv(warm_memo.ENV, raising=False)
+    monkeypatch.setattr(zfc, "_LAST_TURN", {})
+    monkeypatch.setattr(zfc, "_SESSION_UID", {})
+    cap = rig.install(monkeypatch, {"manner": "MANNER-X", "persona": "PERSONA-X"})
+    monkeypatch.setattr(brain_slot_guard, "forget_epoch", lambda: (_ for _ in ()).throw(AssertionError("epoch read with the flag off")))
+    for passed, want_reads in ((False, []), (None, [1])):
+        reads = _flag_reads(monkeypatch)
+        imports = _imports(monkeypatch)
+        asyncio.run(rig.outbound(cap, "hello", "voice-panel-rig", "rig-member", _members_on=passed))
+        assert reads == want_reads and "warm_memo" not in imports, (passed, reads)
+        ent = zfc._LAST_TURN["rig-member"]
+        assert ent["memo_gen"] is None and ent["start_epoch"] is None
+
+
+def test_flag_off_a_turn_terminal_imports_no_memo(monkeypatch):
+    """Turn path (``_log_context_budget``): a turn that began with the flag off writes the size as main does and imports nothing."""
+    monkeypatch.setattr(zfc, "_LAST_TURN", {"rig-member": {"session": "s-1", "memo_gen": None}})
+    monkeypatch.setattr(zfc, "_SESSION_UID", {"s-1": "rig-member"})
+    imports = _imports(monkeypatch)
+    zfc._log_context_budget("s-1", {"context_budget": {"system": 4100}})
+    assert zfc._LAST_TURN["rig-member"]["system"] == 4100
+    assert "warm_memo" not in imports, imports
+
+
+def test_flag_off_the_outer_turn_reads_the_flag_once_and_hands_it_on():
+    """``run_flue_brain_streaming``: ONE ``roster_on()`` read, passed to the inner turn and to the slot guard (no second read)."""
+    import inspect
+
+    src = inspect.getsource(zfc.run_flue_brain_streaming)
+    assert src.count("roster_on()") == 1
+    assert "_members_on=members_on" in src and "brain_slot_guard.turn_started(track=members_on)" in src
+
+
+def test_flag_off_the_slot_guard_tracks_nothing():
+    """``brain_slot_guard``: an untracked turn (flag off) takes no token, records no epoch and runs no forget hook when it ends."""
+    import brain_slot_guard as g
+
+    g.reset()
+    hooks = []
+    g.FORGET_HOOKS.append(lambda: hooks.append(1))
+    try:
+        token0 = g._next_token
+        tok = g.turn_started(track=False)
+        assert tok == 0 and g._next_token == token0 and g._open_turns == {}
+        g._forget_epoch += 1                      # even a moved epoch is not consulted for an untracked turn
+        g.turn_finished(token=tok)
+        assert hooks == []
+    finally:
+        g.FORGET_HOOKS.pop()
+        g.reset()

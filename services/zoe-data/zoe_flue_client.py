@@ -2423,10 +2423,12 @@ def _log_context_budget(session_id: str, terminal: dict) -> None:
                         session_id, *(int(b.get(k) or 0) for k in keys), " tools_changed=1" if changed else "")
             u = _SESSION_UID.get(session_id)
             if u and u in _LAST_TURN and _LAST_TURN[u].get("session") == session_id:
-                _LAST_TURN[u]["system"] = int(b.get("system") or 0)
-                import warm_memo   # ZOE_PREFIX_PREWARM_MEMBERS: keep the size across a zoe-data restart (no-op when off)
-
                 m = _LAST_TURN[u]
+                m["system"] = int(b.get("system") or 0)
+                if m.get("memo_gen") is None:   # ZOE_PREFIX_PREWARM_MEMBERS was off when the turn began: no import, no memo (as main)
+                    return
+                import warm_memo   # keep the size across a zoe-data restart
+
                 warm_memo.note(u, system=m["system"], card=m.get("card", ""), manner_line=m.get("manner", ""),
                                persona_line=m.get("persona", ""), gen=m.get("memo_gen"))
     except Exception:  # noqa: BLE001 - instrumentation must never break a turn
@@ -2845,12 +2847,8 @@ def _note_turn_envelope(uid: str, session_id: str, outbound_message: str, start_
         prev = _LAST_TURN.get(u) or {}
         # "session" ties the later system-size write to THIS turn: a late terminal from an older, overlapping session of the
         # same member must not overwrite the size of the newer turn the warm compares against.
-        if memo_gen is None:   # the member's erase generation when THIS turn began (the caller captured it at the turn's start)
-            try:
-                import warm_memo
-                memo_gen = warm_memo.generation(u) if warm_memo.enabled() else None   # flag off: no lock, no lookup (note() is a no-op)
-            except Exception:  # noqa: BLE001
-                memo_gen = None
+        # ``memo_gen``: the member's warm-memo erase generation when THIS turn began (the turn captured it at its start, flag on only;
+        # None = flag off, and then no memo is written for this turn)
         _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id, "memo_gen": memo_gen,
                                   "start_epoch": start_epoch}, _LAST_TURN_MAX)
         _remember(_SESSION_UID, session_id, u, 256)
@@ -3008,11 +3006,13 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         pass
     if not kv_warm_enabled():
         return "skipped:off"
+    # ZOE_PREFIX_PREWARM_MEMBERS, read ONCE per warm. Off: no import, no tombstone check, no persisted memo, no turn tracking (as main).
+    members_on = brain_slot_guard.roster_on()
     try:   # the ONE choke point every warm goes through (wake, keeper, roster, final occupant): a forgotten member's card is never rendered
-        import brain_prefix_keeper
-        # Flag off: nothing here (no file check, no load, no skip): exactly as main. Flag on: no filesystem work on the loop either;
-        # the tombstone file is read only by ``_ensure_tombs`` on a worker thread (below, and at startup).
-        if member and brain_prefix_keeper.roster_enabled():
+        # Flag on: no filesystem work on the loop; the tombstone file is read only by ``_ensure_tombs`` on a worker thread (below, and at startup).
+        if member and members_on:
+            import brain_prefix_keeper
+
             if not brain_prefix_keeper.tombs_ready():   # the saved tombstones are not read yet: fail closed, load them now, the next wake warms
                 asyncio.ensure_future(asyncio.to_thread(brain_prefix_keeper._ensure_tombs))
                 return "skipped:tombstones_loading"
@@ -3062,7 +3062,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         if asyncio.get_running_loop().time() - t0 >= cap_s:
             return "failed:timeout", -1, -1
         brain_scheduler.note("prefix_keeper" if yield_to_helpers else "wake_prewarm")   # declared exceptions: one log line + count
-        slot_token = brain_slot_guard.turn_started(keeper=yield_to_helpers)
+        slot_token = brain_slot_guard.turn_started(keeper=yield_to_helpers, track=members_on)
         acquired = True
         _kv_warm_clock["acquired"] = time.monotonic()
         starts_after_mine = brain_slot_guard.starts()   # any later start is a REAL turn, even one already finished
@@ -3073,7 +3073,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         # turn will. Repeat ONCE (after a short beat for the refresh to land) unless the card is confirmed rendered:
         # no remembered turn to compare with, a system size missing or different, or a card version that moved.
         if res[0] == "warmed" and is_member:
-            memo = _LAST_TURN.get(uid) or _persisted_memo(uid, warm_msg)
+            memo = _LAST_TURN.get(uid) or (_persisted_memo(uid, warm_msg) if members_on else {})
             want, got = int(memo.get("system") or 0), int(state.get("system") or 0)
             moved = bool(memo) and (_CARD_SEEN.get(uid, "") != memo.get("card", ""))
             unverified = (not memo) or (not want) or (not got) or want != got
@@ -3243,10 +3243,12 @@ async def run_flue_brain_streaming(
     # Set by the inner turn when it answered in code without ever reaching the sidecar (verify-on-challenge): that exchange is NOT in the
     # sidecar's history, so it must not be marked brain-owned (flue_fastpath_context).
     code_reply: dict[str, bool] = {}
+    # ZOE_PREFIX_PREWARM_MEMBERS, read ONCE for the whole turn (the inner turn and the slot guard both take it from here).
+    members_on = brain_slot_guard.roster_on()
     turn = _run_flue_brain_streaming_turn(
         message, session_id, user_id, day_brief_block=brief.block if brief else "",
         raise_block=raised.block if raised else "", _role_guard=role_guard, _code_reply=code_reply,
-        _emotional_hold=emotional_hold, **kwargs,
+        _emotional_hold=emotional_hold, _members_on=members_on, **kwargs,
     )
     import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
 
@@ -3303,7 +3305,7 @@ async def run_flue_brain_streaming(
     emitted = False  # real reply text went out (never a sentinel or the fallback)
     # The brain's ONE llama slot now holds this conversation: post-turn 4B callers wait for it to go quiet instead of
     # evicting it (brain_slot_guard; ZOE_BRAIN_SLOT_GUARD). Nothing awaits between this call and the try.
-    slot_token = brain_slot_guard.turn_started()
+    slot_token = brain_slot_guard.turn_started(track=members_on)
     try:
         async for delta in turn:
             if not delta.startswith(("__TOOL__:", "__THINKING__:")):
@@ -3399,13 +3401,17 @@ async def _run_flue_brain_streaming_turn(
     # The turn's START, before any await: the forget epoch and the member's warm-memo erase generation as they are NOW. The turn's envelope is
     # noted much later; a forget or delete in between must still read as "this turn began before it" (a pre-forget turn never lifts a tombstone
     # and a late terminal never writes a deleted member's memo back).
-    _turn_start_epoch = brain_slot_guard.forget_epoch()
-    try:
-        import warm_memo as _wm
+    # ZOE_PREFIX_PREWARM_MEMBERS off: nothing but the flag (passed by ``run_flue_brain_streaming``; read here for a direct caller).
+    _members_on = kwargs.pop("_members_on", None)
+    _turn_start_epoch = _turn_memo_gen = None
+    if brain_slot_guard.roster_on() if _members_on is None else _members_on:
+        _turn_start_epoch = brain_slot_guard.forget_epoch()
+        try:
+            import warm_memo as _wm
 
-        _turn_memo_gen = _wm.generation((user_id or "").strip()) if _wm.enabled() and (user_id or "").strip() else None
-    except Exception:  # noqa: BLE001
-        _turn_memo_gen = None
+            _turn_memo_gen = _wm.generation((user_id or "").strip()) if _wm.enabled() and (user_id or "").strip() else None
+        except Exception:  # noqa: BLE001
+            _turn_memo_gen = None
     # Forward the caller's identity when known so the sidecar isn't pinned to one
     # env-configured user. The id is carried as an ENVELOPE PREFIX on the message,
     # not a separate body field: the sidecar's Flue payload schema accepts only

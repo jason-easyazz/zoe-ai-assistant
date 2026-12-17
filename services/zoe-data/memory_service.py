@@ -3155,7 +3155,14 @@ class MemoryService:
                     correction_marker.forget_user(user_id, reason="delete_user")   # pending-correction markers: ids only, never raises
                     import forget_redact
                     forget_redact.clear_turn_caches(user_id)
-                    await forget_redact.persist_roster_forget(user_id)   # tombstone on disk before delete_user returns (off the loop)
+                    # ZOE_PREFIX_PREWARM_MEMBERS (the brain prefix roster + the persisted wake-warm memo): ONE flag read; off = nothing more.
+                    if forget_redact.roster_on():
+                        await forget_redact.persist_roster_forget(user_id)   # tombstone on disk before delete_user returns (off the loop)
+                        try:   # ... and the wake-warm memo (member -> prompt size + card version + a digest of two envelope lines). No words.
+                            import warm_memo
+                            await warm_memo.forget_user_on_delete(user_id)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("memory_service: warm memo not erased for a deleted user (%s)", type(exc).__name__)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process turn caches not cleared for a deleted user")
                 try:   # ... and the in-process correction memory (value_correction._REMEMBERED: names + values for 6 h). Never raises.
@@ -3169,14 +3176,6 @@ class MemoryService:
                     await asyncio.to_thread(warm_speaker.forget_user, user_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: warm-speaker memo not erased for a deleted user (%s)", type(exc).__name__)
-                # ... and the persisted wake-warm memo (member -> prompt size + card version + a digest of two envelope lines). No words.
-                # Flag OFF and no state file: nothing was ever written, so there is no load and no write. Flag off WITH a file (written while
-                # ZOE_PREFIX_PREWARM_MEMBERS was on): the member's entry must still be erased, so it runs. One stat, off the loop.
-                try:
-                    import warm_memo
-                    await warm_memo.forget_user_on_delete(user_id)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("memory_service: warm memo not erased for a deleted user (%s)", type(exc).__name__)
                 # The carried verified speaker (in memory, seconds-long ttl): dropped too, so no window turn starts on its row.
                 try:
                     import carried_speaker
