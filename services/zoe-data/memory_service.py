@@ -401,6 +401,21 @@ def _wait_for_maintenance_gate(timeout: float | None = None) -> None:
     raise _gate_error(wait)
 
 
+#: Has the one-time owner backfill (``zoe_agent.backfill_owner_user_id``) finished on this store? False until THIS process saw its
+#: done-marker (the start-up check, off the loop) or finished it: unknown is False, the safe direction (provenance then uses the
+#: WIDE owner listing, which reaches wing-only rows). A turn reads this bool and never touches the disk.
+_OWNER_BACKFILL_DONE = False
+
+
+def owner_backfill_done() -> bool:
+    return _OWNER_BACKFILL_DONE
+
+
+def mark_owner_backfill_done(done: bool = True) -> None:
+    global _OWNER_BACKFILL_DONE
+    _OWNER_BACKFILL_DONE = bool(done)
+
+
 @contextlib.contextmanager
 def collection_op(timeout: float | None = None):
     """Admit ONE collection operation under the maintenance gate and hold its lease until

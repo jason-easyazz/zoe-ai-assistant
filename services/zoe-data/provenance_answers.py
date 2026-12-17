@@ -581,12 +581,19 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     of rows - is scanned in a worker thread.
 
     ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
-    the rule every other ownership check here uses. The listing matches ``user_id`` alone, so a row another member owns that carries
-    the asker's ``wing`` is never loaded; a row with no ``user_id`` key, or one whose key differs from the asker's by case or spaces,
-    is a plain miss here."""
+    the rule every other ownership check here uses. Which listing depends on the one-time owner backfill: BEFORE it has finished
+    (``memory_service.owner_backfill_done()`` False: not run, part-way, failed, or not yet known) the WIDE owner listing
+    (``list_all_rows_strict``: ``user_id`` OR ``wing``, metadata first, then the ownership filter), which reaches a legacy wing-only
+    row; AFTER it the strict ``list_own_rows_strict`` (``user_id`` alone), which never loads another member's row that carries the
+    asker's ``wing``. Neither reads a row by bare id. A row whose key differs from the asker's by case or spaces is a plain miss."""
     if not row_id or not user_id:
         return None
-    lister = getattr(svc, "list_own_rows_strict", None)
+    import memory_service as _ms
+
+    # Two phases (``memory_service.owner_backfill_done``, an in-process bool): BEFORE the one-time owner backfill has finished the
+    # WIDE owner listing (user_id OR wing; it reaches a legacy wing-only row); AFTER it the strict user_id-only listing.
+    name = "list_own_rows_strict" if _ms.owner_backfill_done() else "list_all_rows_strict"
+    lister = getattr(svc, name, None)
     if lister is None:
         raise RuntimeError("this memory store cannot list a member's own rows, so the row could not be checked")
 

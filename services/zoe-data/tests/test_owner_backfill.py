@@ -23,6 +23,13 @@ from test_provenance_answers import NOW, OTHER, ROW_SISTER, SAY_SISTER, UID, _cl
 pytestmark = pytest.mark.ci_safe
 
 
+@pytest.fixture(autouse=True)
+def _phase(monkeypatch):
+    """The in-process "backfill finished" state starts unknown (False) and is restored after each test."""
+    import memory_service
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+
+
 @pytest.fixture
 def store(svc, tmp_path):  # noqa: F811 - the imported fixture
     """The svc's collection with Chroma's update-merge rule and paging, plus a temp data directory."""
@@ -61,13 +68,18 @@ def _explained(row_id):
     return mp.Explained(seq=1, row_id=row_id, ts=NOW, text=ROW_SISTER, quote="", turn_id="")
 
 
-def test_a_wing_only_row_is_missed_before_and_forgettable_after_the_backfill(svc, store):  # noqa: F811
+def test_the_strict_phase_needs_the_backfill_and_the_backfill_switches_to_it(svc, store, monkeypatch):  # noqa: F811
+    import memory_service
+
     col, data = store
     ref = _wing_only(svc)
-    # control: without the backfill the own-row lookup (user_id only) misses it
+    # control: in the strict phase WITHOUT the backfill the user_id-only listing misses the row
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
     assert col.rows[ref.id][1]["status"] == "approved"
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
     assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1
+    assert memory_service.owner_backfill_done() is True                 # finished in this process: the strict phase
     assert col.rows[ref.id][1]["user_id"] == UID and col.rows[ref.id][1]["wing"] == UID
     reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
     assert reply.startswith("Done - I forgot"), reply
@@ -137,3 +149,82 @@ def test_a_failure_part_way_writes_no_marker_and_the_next_start_finishes(svc, st
     assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1      # the row already done is no longer a target
     assert os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
     assert col.rows[first.id][1]["user_id"] == UID and col.rows[second.id][1]["user_id"] == UID
+
+
+# ── the same step against the REAL Chroma library (skipped where chromadb is not installed, e.g. CI's interpreter) ─────────
+
+def test_the_backfill_on_a_real_chroma_store_adds_only_user_id(tmp_path):
+    """A throwaway ``PersistentClient`` in a temp directory (never the live store), the installed chromadb: only the wing-only row
+    gains ``user_id``; its document and other keys are unchanged; every other row is byte-identical; a second run is a no-op."""
+    chromadb = pytest.importorskip("chromadb")
+    client = chromadb.PersistentClient(path=str(tmp_path / "chroma"),
+                                       settings=chromadb.Settings(anonymized_telemetry=False, allow_reset=True))
+    col = client.get_or_create_collection("demo_drawers", embedding_function=None)
+    rows = {
+        "demo-wing-only": ("User keeps a demo kayak", {"wing": "demo-member", "status": "approved", "room": "hobbies"}),
+        "demo-owned": ("User reads demo novels", {"user_id": "demo-member", "wing": "demo-member", "status": "approved",
+                                                  "room": "books"}),
+        "demo-shared": ("User liked the demo radio", {"wing": "zoe", "status": "approved", "room": "media"}),
+    }
+    col.add(ids=list(rows), documents=[d for d, _m in rows.values()], metadatas=[m for _d, m in rows.values()],
+            embeddings=[[0.1, 0.2, 0.3]] * len(rows))
+
+    def snapshot():
+        got = col.get(ids=list(rows), include=["documents", "metadatas", "embeddings"])
+        return {rid: (doc, dict(meta), [float(x) for x in emb])
+                for rid, doc, meta, emb in zip(got["ids"], got["documents"], got["metadatas"], got["embeddings"])}
+    before = snapshot()
+    data = str(tmp_path / "palace")
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1
+    after = snapshot()
+    doc, meta, emb = after["demo-wing-only"]
+    assert doc == before["demo-wing-only"][0] and emb == before["demo-wing-only"][2]
+    assert meta == {**before["demo-wing-only"][1], "user_id": "demo-member"}
+    assert after["demo-owned"] == before["demo-owned"] and after["demo-shared"] == before["demo-shared"]
+    assert open(os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)).read().split() == ["demo-wing-only"]
+    # a second run: the marker stops it, nothing changes; and with the marker removed the row is no longer a target
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0
+    os.remove(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0
+    assert snapshot() == after
+
+
+def test_the_marker_seen_at_start_up_switches_the_phase_and_unknown_is_wide(svc, store):  # noqa: F811
+    import memory_service
+
+    col, data = store
+    assert memory_service.owner_backfill_done() is False                 # unknown = the wide phase
+    os.makedirs(data, exist_ok=True)
+    open(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE), "w").close()
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0
+    assert memory_service.owner_backfill_done() is True
+
+
+def test_a_failed_backfill_leaves_the_wide_phase(svc, store):  # noqa: F811
+    import memory_service
+
+    col, data = store
+    _wing_only(svc)
+
+    def broken(**_kw):
+        raise RuntimeError("store hiccup")
+    col.update = broken
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) is None
+    assert memory_service.owner_backfill_done() is False
+
+
+def test_a_row_still_unmigrated_after_the_pass_writes_no_marker(svc, store):  # noqa: F811
+    """Offset paging is not a snapshot: when the confirming scan still finds a target, no marker (the next start runs again)."""
+    col, data = store
+    _wing_only(svc)
+    col.update = lambda **_kw: None                                       # an update that silently did not land
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) is None
+    assert not os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
+
+
+def test_v2_runs_only_after_a_successful_v1():
+    import main
+
+    ran = []
+    assert main._schedule_owner_backfill(False, schedule=ran.append) is False and ran == []
+    assert main._schedule_owner_backfill(True, schedule=ran.append) is True and ran == [zoe_agent.backfill_owner_user_id]

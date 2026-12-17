@@ -138,6 +138,8 @@ class _Store:
     async def list_own_rows_strict(self, *, user_id: str, include_expired: bool = False):
         return [r for r in [await self.get("row-sister")] if r is not None and r.metadata["user_id"] == user_id]
 
+    list_all_rows_strict = list_own_rows_strict      # before the owner backfill's marker provenance uses the wide listing
+
     async def get(self, row_id: str):
         if row_id != "row-sister":
             return None

@@ -929,6 +929,22 @@ def _schedule_unclear_turn_warm() -> bool:
         return False
 
 
+def _schedule_owner_backfill(v1_ok: bool, schedule=None) -> bool:
+    """The one-time owner backfill (v2, ``zoe_agent.backfill_owner_user_id``), ONLY after v1 succeeded (``v1_ok``): v1 re-tags
+    ``wing="zoe"`` rows to a member, which v2 must see. In a thread, NOT awaited: start-up and turns never wait on it. Until it has
+    finished (its done-marker seen or written in this process), provenance uses the wide owner listing. Never raises."""
+    if not v1_ok:
+        return False
+    try:
+        from zoe_agent import backfill_owner_user_id as _owner_backfill
+
+        (schedule or (lambda fn: asyncio.create_task(asyncio.to_thread(fn), name="mempalace_owner_backfill")))(_owner_backfill)
+        return True
+    except Exception as exc:  # noqa: BLE001 - never raises into lifespan
+        logger.warning("MemPalace owner backfill not scheduled (non-fatal): %s", type(exc).__name__)
+        return False
+
+
 async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
@@ -1132,17 +1148,12 @@ async def lifespan(app: FastAPI):
     _schedule_unclear_turn_warm()
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
+    _v1_ok = False
     try:
-        await _run_mempalace_migration_gate()
+        _v1_ok = await _run_mempalace_migration_gate()
     except Exception as _mig_exc:
         logger.warning("MemPalace migration (non-fatal): %s", _mig_exc)
-    # One-time owner backfill (v2, after v1): a wing-only row gets user_id = its wing. In a thread, NOT awaited: start-up and
-    # turns never wait on it; it writes its own done-marker only on success (zoe_agent.backfill_owner_user_id).
-    try:
-        from zoe_agent import backfill_owner_user_id as _owner_backfill
-        asyncio.create_task(asyncio.to_thread(_owner_backfill), name="mempalace_owner_backfill")
-    except Exception as _bf_exc:  # noqa: BLE001 - never raises into lifespan
-        logger.warning("MemPalace owner backfill not scheduled (non-fatal): %s", type(_bf_exc).__name__)
+    _schedule_owner_backfill(_v1_ok)
     # Load device tokens into memory so voice daemons can authenticate.
     try:
         from routers.panel_auth import load_device_tokens

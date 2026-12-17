@@ -19,6 +19,20 @@ from test_provenance_answers import NOW, OTHER, ROW_SISTER, SAY_SISTER, UID, _cl
 pytestmark = pytest.mark.ci_safe
 
 
+@pytest.fixture(autouse=True)
+def _wide_phase(monkeypatch):
+    """Every test starts in the phase BEFORE the owner backfill's marker (the in-process state is restored afterwards)."""
+    import memory_service
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+
+
+@pytest.fixture
+def strict(monkeypatch):
+    """The phase AFTER the owner backfill's marker: the lookup lists by ``user_id`` alone."""
+    import memory_service
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+
+
 @pytest.fixture
 def by_id(svc):  # noqa: F811 - the imported fixture
     """Every by-id read at the store's collection boundary, as ``(id, include)``, in order. ``include`` None is Chroma's default
@@ -158,6 +172,8 @@ def test_the_own_row_scan_runs_off_the_event_loop():
         async def list_own_rows_strict(self, *, user_id, include_expired=False):
             return list(rows)
 
+        list_all_rows_strict = list_own_rows_strict
+
     assert run(pa._own_row(UID, "demo-scan-0199", Store())) is rows[-1]
     assert touched and loop_thread not in touched, "the scan ran on the event loop thread"
 
@@ -192,7 +208,7 @@ def listed(svc):  # noqa: F811
     return seen
 
 
-def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loaded):  # noqa: F811
+def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loaded, strict):  # noqa: F811
     """Another member's row stamped with the asker's ``wing``: the lookup's listing asks for ``user_id`` only, so the row is not
     even among the ids the collection returns (its metadata is never read), and the asker is answered the plain miss."""
     other = _other_row(svc)
@@ -212,8 +228,8 @@ def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loa
     assert not ev.refusal and any(own.id in ids for _w, ids in listed), (ev, listed)
 
 
-def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc):  # noqa: F811
-    """The listing matches ``user_id`` exactly, so a row filed under another spelling of the asker's key is not found (explain and
+def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc, strict):  # noqa: F811
+    """After the backfill's marker the listing matches ``user_id`` exactly, so a row filed under another spelling of the asker's key is not found (explain and
     forget answer the plain miss, the row is unchanged) even when its ``wing`` is the asker's exact key."""
     ref = _odd_key_row(svc)
     before = dict(svc._col.rows[ref.id][1])
@@ -224,14 +240,15 @@ def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc
 
 @pytest.fixture
 def listings(svc):  # noqa: F811
-    """Every owner key the store's scoped listing is asked for, in order."""
+    """Every owner key the store's owner listings (wide and strict) are asked for, in order."""
     keys: list = []
-    real = svc.list_own_rows_strict
+    for name in ("list_own_rows_strict", "list_all_rows_strict"):
+        real = getattr(svc, name)
 
-    async def spy(*, user_id, include_expired=False):
-        keys.append(user_id)
-        return await real(user_id=user_id, include_expired=include_expired)
-    svc.list_own_rows_strict = spy
+        async def spy(*, user_id, include_expired=False, _real=real):
+            keys.append(user_id)
+            return await _real(user_id=user_id, include_expired=include_expired)
+        setattr(svc, name, spy)
     return keys
 
 
@@ -302,3 +319,36 @@ def test_a_foreign_id_never_reaches_the_stores_get_at_all(svc, by_id):  # noqa: 
     assert other.id not in gets, gets
     assert all(i != other.id for i, _inc in by_id), by_id
     assert svc._col.rows[other.id][1] == before
+
+
+# ── the phase BEFORE the owner backfill's marker: the wide owner listing ──────────────────────────────────────────────────────
+
+def _wing_only_row(svc):  # noqa: F811
+    ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    del svc._col.rows[ref.id][1]["user_id"]
+    return ref
+
+
+def test_before_the_marker_a_wing_only_row_is_found_and_forgettable(svc, listed, by_id):  # noqa: F811
+    ref = _wing_only_row(svc)
+    other = _other_row(svc)
+    listed.clear()
+    by_id.clear()
+    ev = run(pa.evidence_for_row(UID, ref.id, svc=svc))
+    assert not ev.refusal and ev.wording == ROW_SISTER, ev
+    assert listed and listed[0][0] == {"$or": [{"user_id": UID}, {"wing": UID}]}, listed
+    # a foreign id is still never read by id (the wide listing's metadata filter drops it before any document is read)
+    by_id.clear()
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert all(i != other.id for i, _inc in by_id), by_id
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    assert svc._col.rows[ref.id][1]["status"] == "rejected"
+
+
+def test_after_the_marker_the_same_wing_only_row_is_not_listed(svc, listed, strict):  # noqa: F811
+    """Control for the phase switch: with the marker the strict listing is used (the backfill has given such rows a user_id)."""
+    ref = _wing_only_row(svc)
+    listed.clear()
+    assert run(pa.evidence_for_row(UID, ref.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
+    assert listed and all(w == {"user_id": UID} for w, _ids in listed), listed

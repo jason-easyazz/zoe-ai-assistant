@@ -4443,22 +4443,30 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None) -> O
     given a ``user_id`` are then no longer targets). Never raises; returns the count, or None when it did not finish."""
     base = data_dir or _MEMPALACE_DATA
     done = os.path.join(base, _OWNER_BACKFILL_DONE)
-    if os.path.exists(done):
+    try:
+        import memory_service as _ms
+    except ImportError:
+        return None
+    if os.path.exists(done):           # the start-up check (this runs in a thread): turns then read only the in-process bool
+        _ms.mark_owner_backfill_done()
         return 0
     try:
         from memory_service import collection_op, get_drawers_collection
 
-        with collection_op():
-            c = col if col is not None else get_drawers_collection(base)
-            targets: list = []
+        def scan(c) -> list:
+            found: list = []
             offset = 0
             while True:
                 page = c.get(include=["metadatas"], limit=_OWNER_BACKFILL_PAGE, offset=offset)
                 ids = page.get("ids") or []
-                targets.extend(owner_backfill_targets(list(zip(ids, page.get("metadatas") or []))))
+                found.extend(owner_backfill_targets(list(zip(ids, page.get("metadatas") or []))))
                 if len(ids) < _OWNER_BACKFILL_PAGE:
-                    break
+                    return found
                 offset += len(ids)
+
+        with collection_op():
+            c = col if col is not None else get_drawers_collection(base)
+            targets = scan(c)
             if targets:
                 os.makedirs(base, exist_ok=True)
                 ids_path = os.path.join(base, _OWNER_BACKFILL_IDS)
@@ -4469,9 +4477,14 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None) -> O
                 for i in range(0, len(targets), _OWNER_BACKFILL_PAGE):
                     chunk = targets[i:i + _OWNER_BACKFILL_PAGE]
                     c.update(ids=[rid for rid, _w in chunk], metadatas=[{"user_id": w} for _r, w in chunk])
+            # offset paging is not a snapshot (a delete between pages can shift an unscanned row past the next offset): the marker
+            # is written only when a FULL confirming scan finds no target left; otherwise the next start runs again
+            if scan(c):
+                raise RuntimeError("a wing-only row is still unmigrated after the pass")
         os.makedirs(base, exist_ok=True)
         with open(done, "w") as fh:
             fh.write(f"backfilled {len(targets)} rows\n")
+        _ms.mark_owner_backfill_done()
         logger.info("mempalace: owner backfill set user_id on %d wing-only rows", len(targets))
         return len(targets)
     except ImportError:

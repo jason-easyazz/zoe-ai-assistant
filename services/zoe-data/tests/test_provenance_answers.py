@@ -1304,8 +1304,8 @@ def _spoken_recorder(monkeypatch, *, noise: int):
             calls.append(("svc.get", rid, tuple(sorted(kw.items()))))
             return next((r for r in rows if r.id == rid), None)
 
-        async def list_own_rows_strict(self, **kw):
-            calls.append(("svc.list_own_rows_strict", tuple(sorted(kw.items()))))
+        async def list_all_rows_strict(self, **kw):
+            calls.append(("svc.list_all_rows_strict", tuple(sorted(kw.items()))))
             return [r for r in rows if r.metadata["user_id"] == kw["user_id"]]
 
         async def list_by_status(self, **kw):
@@ -1393,7 +1393,7 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     """"forget it" after an answer that named a row (``forget_it``, the row path) over a store with more approved rows than
     ``TWIN_INLINE_WORK``: every store / index / transcript / night / shadow call, in order, equals the sequence DERIVED FROM
     ``origin/main``'s code (``git show origin/main:services/zoe-data/provenance_answers.py``, ``forget_it`` + ``twins_of`` +
-    ``_plan_forget`` + ``_erase_words``) except the row read, which is now the owner's own listing (``list_own_rows_strict``,
+    ``_plan_forget`` + ``_erase_words``) except the row read, which is now the owner's own listing (``list_all_rows_strict``,
     never a bare ``svc.get`` by id) scanned in a worker thread (``_pick_own_row``); ``twins_of``'s ONE bounded listing ``list_by_status(status="approved",
     limit=SCAN_LIMIT, strict=True)`` scanned ON the loop (no ``asyncio.to_thread``); ``_plan_forget`` = ``plan_erase(rows=[row,
     twin])`` -> ``words_plan(texts, [turn], night=True)``; ``review(row)`` then ``review(twin)`` (reject, ``forget_explained``);
@@ -1405,7 +1405,7 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     reply = run(pa.forget_it(UID, exp, svc=svc))
     assert reply.startswith("Done - I forgot"), reply
     expected_before = [
-        ("svc.list_own_rows_strict", (("include_expired", True), ("user_id", UID))),   # the owner's rows, not a bare read by id
+        ("svc.list_all_rows_strict", (("include_expired", True), ("user_id", UID))),   # the owner's rows, not a bare read by id
         ("asyncio.to_thread", "_pick_own_row"),                                          # ... scanned off the loop
         ("svc.list_by_status", (("limit", pa.SCAN_LIMIT), ("status", "approved"), ("strict", True), ("user_id", UID))),
         ("os_shadow.plan_erase", "rows", ("demo-sp-ref", "demo-sp-twin")),
