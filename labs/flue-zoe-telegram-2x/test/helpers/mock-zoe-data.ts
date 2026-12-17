@@ -43,6 +43,8 @@ export interface MockZoeData {
   tokens: Map<string, string>;
   /** Canned /api/chat reply. */
   reply: string;
+  /** When set, /api/chat answers this JSON body verbatim instead of `{ response: reply }`. */
+  chatBody: unknown;
   /** Canned transcript for telegram/transcribe ('' = no speech). */
   transcript: string;
   /** When false, telegram/synthesize answers 503 (Kokoro down). */
@@ -59,6 +61,7 @@ export async function startMockZoeData(): Promise<MockZoeData> {
 
   const state = {
     reply: 'Hi — this is Zoe.',
+    chatBody: undefined as unknown,
     transcript: 'what time is it',
     synthOk: true,
     ogg: new Uint8Array([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02, 0xaa, 0xbb]), // "OggS" + filler
@@ -110,7 +113,7 @@ export async function startMockZoeData(): Promise<MockZoeData> {
         return res.end(Buffer.from(state.ogg));
       }
       if (url.startsWith('/api/chat/')) {
-        return json({ response: state.reply });
+        return json(state.chatBody ?? { response: state.reply });
       }
       return json({ detail: 'not found' }, 404);
     });
@@ -124,6 +127,12 @@ export async function startMockZoeData(): Promise<MockZoeData> {
     requests,
     links,
     tokens,
+    get chatBody() {
+      return state.chatBody;
+    },
+    set chatBody(value: unknown) {
+      state.chatBody = value;
+    },
     get reply() {
       return state.reply;
     },

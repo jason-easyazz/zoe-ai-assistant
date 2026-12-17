@@ -30,7 +30,7 @@ A store can be reached by one path and not the other; that asymmetry is what `st
 
 ## Local utterance-text logs (A6)
 
-`services/zoe-data/local_text_logs.py` owns the two JSONL logs that keep words:
+`services/zoe-data/local_text_logs.py` owns the JSONL logs that keep words:
 
 | log | file | what expiry does | forget |
 |---|---|---|---|
@@ -52,8 +52,24 @@ use the resulting directory descriptor for file operations, including deletes; a
   the words by re-hashing `chat_messages.content` and joining on the 12-hex hash (BOOTSTRAP). Stripping an old record therefore only loses
   the turns that never reached `chat_messages` (~40% in the first measured run). The loop is weekly and dark, so a 30-day window covers it; mine the
   backlog before the first sweep if you want the old text (`ZOE_TEXT_LOG_RETENTION_DAYS=keep` pauses the sweep).
-- **No user id:** the logs carry none by design (a hash cannot be attributed), so a member erase clears the text layer household-wide.
-  Hash-only rows hold no words and stay.
+- **Owner tags (`ZOE_TEXT_LOG_OWNER_TAG`, default `off`):** with it off the lines carry no user id, so a member erase clears the text
+  layer household-wide (hash-only rows hold no words and stay). The owner overruled that design on 2026-12-16 ("tag everything"): with it
+  `on`, every NEW line of the three logs carries an `owner` field added after the existing ones - the speaker's member id,
+  `@named-guest` (a named guest the server matched by voice), `@guest` (a generic guest principal: nobody named) or `@unknown` (nobody
+  identified). The tag is the identity the turn's own writes are attributed to (a voice-identified member, or a fresh-PIN member at the
+  panel). A voice turn writes lines before its speaker is known (the STT line when the clip is transcribed, the router lines before
+  `voice_command` resolves a fresh PIN member, a binding or a named guest), so every line it writes while the speaker is pending is HELD
+  unchanged (same `ts`, fields and erase epoch; `local_text_logs.open_turn` / `submit_line`) and written once the turn resolves its
+  speaker, tagged with them, on one writer thread off the event loop (in order). A turn that never gets that far writes them when its
+  request ends, tagged with the latest speaker known: a named guest (`@named-guest`) or member the voice matched before routing, else
+  the request's authenticated principal (a member's own transcription request is theirs), `@unknown` only when there is none. A member erase (`erase_all_text(user_id)`) then:
+  - **theirs goes:** every line tagged with that member is dropped whole (hash and features too);
+  - **cannot-tell goes too:** every line that cannot say whose it is (untagged, `@unknown`, a generic `@guest`) gets main's household-wide
+    rule - dropped from the intent-miss and STT logs, text stripped from the router log - because it may be that member's words;
+  - **another member's lines and a named guest's lines stay.**
+
+  It reaches the rotated segments exactly as before, under the same lock. A second erase finds nothing to change. The recall-gate trace
+  and the Telegram capture corpus stay household-wide.
 - `~/training/data/production-feedback.jsonl` (message + reply verbatim, no retention) is **no longer written** unless
   `ZOE_TRAINING_FEEDBACK_LOG=1`.
 
@@ -266,14 +282,14 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `ui_action_ledger` | pg_table | metadata | out_of_scope | - | Event ledger for UI actions: type and ids. |
 | `engineering_tasks` | pg_table | metadata | out_of_scope | - | The household's engineering pipeline (tickets about the code, owner-authored), not member memory. |
 | `openclaw_approvals` | pg_table | words | gap | - | Dead since OpenClaw was retired but may hold old request text; goes with the table drop in the OpenClaw removal PR. |
-| `openclaw_run_state` | pg_table | words | gap | - | Dead since OpenClaw was retired but may hold old request/response text; goes with the table drop in the OpenClaw removal PR. |
+| `openclaw_run_state` | pg_table | words | gap | - | Old chat request/reply text: chat wrote it every turn until 2026-11-29 and nothing writes or reads it now; alembic 0088 drops the table and its rows, and until that is applied neither forget path reaches them. |
 | `palace_sqlite` | palace | words | reached | member: `memory_service.delete_user` / entity: `memory_residue.scrub_sqlite` | MemoryService.delete_user hard-deletes the rows, purges the audit trail and runs the physical erase (free pages, FTS5, WAL, orphan HNSW dirs); entity forget sweeps + memory_residue.scrub_sqlite. |
 | `chroma_collections` | chroma | words | reached | member: `memory_service._delete_ids` / entity: `memory_residue.scrub_sqlite` | The palace's Chroma collections (drawers/audit) are the same store: rows deleted by id, then physically erased and verified. |
-| `router_shadow_log` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | Utterance text ages out after ZOE_TEXT_LOG_RETENTION_DAYS (default 30), a record naming a forgotten entity is dropped (cascade step text_logs), a member erase clears the text layer. Hash-only rows hold no words. |
+| `router_shadow_log` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | Utterance text ages out after ZOE_TEXT_LOG_RETENTION_DAYS (default 30), a record naming a forgotten entity is dropped (cascade step text_logs), a member erase clears the text layer (with ZOE_TEXT_LOG_OWNER_TAG=on: drops that member's tagged lines and clears every line that cannot tell whose it is - untagged, @unknown, generic @guest; another member's and a named guest's lines stay). Hash-only untagged rows hold no words. |
 | `intent_miss_log` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | Same module and rules as the router shadow log (records are dropped, not stripped). |
 | `recall_gate_trace` | file | words | reached | member: `local_text_logs.erase_all_text` / entity: `local_text_logs.erase_entity` | ~/.zoe/recall-gate-trace/: the owner's opt-in trace (ZOE_RECALL_GATE_TRACE, default off) - the owner's words + row text per gate decision, 0600, 7-day retention, never off-box. A member erase clears it household-wide (via local_text_logs.erase_all_text), an entity forget drops every line naming the entity (via local_text_logs.erase_entity, cascade step text_logs); both inside that module's erase barrier, which the trace's appends honour. |
 | `production_feedback_log` | file | words | out_of_scope | - | Stopped at the source: no longer written unless ZOE_TRAINING_FEEDBACK_LOG=1 (default off): it held the message and Zoe's reply verbatim with no retention. Nothing reads it; an opt-in copy would be outside the cascade, so do not opt in. |
-| `voice_stt_log` | file | words | gap | - | ZOE_VOICE_STT_LOG (~/.zoe-voice/voice_stt.jsonl): the Moonshine transcript of each utterance, no user id, outside the cascade by default; rotated by size. With ZOE_FORGET_REACH_EXTRA=on (default off) local_text_logs takes it into retention, the entity forget (step text_logs) and the member erase: a gap until the owner turns that on. |
+| `voice_stt_log` | file | words | gap | - | ZOE_VOICE_STT_LOG (~/.zoe-voice/voice_stt.jsonl): the Moonshine transcript of each utterance, no user id unless ZOE_TEXT_LOG_OWNER_TAG=on (then an owner tag), outside the cascade by default; rotated by size. With ZOE_FORGET_REACH_EXTRA=on (default off) local_text_logs takes it into retention, the entity forget (step text_logs) and the member erase: a gap until the owner turns that on. |
 | `flue_session_log` | file | words | gap | - | The Flue brain sidecar's append-only event log (labs/flue-zoe-brain-2x/data/zoe-brain.db): its own session history, which keeps the words (off the record included). Zoe only READS it (mode=ro) for the guest-notes backfill, and the notes made from it are erased by the forget cascade (conversation_notes.erase_entity); the log itself is outside the cascade. |
 | `voice_sample_corpus` | corpus | biometric | gap | - | ~/.zoe-voice-samples: the owner's permanent regression corpus (real WAVs of whoever spoke at the panel, ZOE_VOICE_SAVE_AUDIO). Owner-designated and never erased by forget; a member's clips cannot be located by member. A named guest's clips go with the guest, and guest / unknown clips expire after 30 days (voice_clips.py). |
 | `flue_session_store` | db | words | out_of_scope | - | labs/flue-zoe-brain-2x/data/zoe-brain.db: the Flue brain's own session store (Zoe's replies and the panel turns' STT text). The pendant panel-anchor step (omi_panel_anchor.py) only READS it, read-only, and returns text to the caller in memory: nothing is copied out of it. Its retention and erasure are the brain's own. |

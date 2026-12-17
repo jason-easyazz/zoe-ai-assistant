@@ -40,6 +40,7 @@ WEB_LOOKUP_NO_RESULTS = "no_results"
 WEB_LOOKUP_BLOCKED = "blocked"
 WEB_LOOKUP_ERROR = "error"
 WEB_LOOKUP_OFF = "off"
+WEB_LOOKUP_WITHHELD = "withheld"    # rows came back but every one read as an instruction (web_lookup_answer): none passed on
 WEB_LOOKUP_REFUSED = "refused"      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): nothing was sent
 
 DDG_BLOCK_MARKERS = (
@@ -106,6 +107,7 @@ WEB_LOOKUP_MESSAGES = {
     WEB_LOOKUP_ERROR: "Web lookup unavailable right now.",
     WEB_LOOKUP_OFF: "Web lookup is switched off.",
     WEB_LOOKUP_REFUSED: lookup_door.LookupRefused.fallback,
+    WEB_LOOKUP_WITHHELD: "Web lookup found results but held them back — they read like instructions, not facts.",
 }
 _STOPWORDS = {
     "the",
@@ -601,7 +603,9 @@ def _verify_rows(
     return filtered or rows
 
 
-def _fetch_ddg(query: str, max_results: int, timeout_s: float, *, enrich_prices: bool = True) -> WebFallbackOutcome:
+def _fetch_ddg(
+    query: str, max_results: int, timeout_s: float, *, enrich_prices: bool = True, max_redirects: int | None = None
+) -> WebFallbackOutcome:
     url = f"https://duckduckgo.com/html/?q={quote_plus(query)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
@@ -610,8 +614,9 @@ def _fetch_ddg(query: str, max_results: int, timeout_s: float, *, enrich_prices:
     status: int | None = None
     body = ""
     detail = ""
+    hops = {} if max_redirects is None else {"max_redirects": max_redirects}
     try:
-        with guarded_urlopen(url, timeout=timeout_s, headers=headers) as resp:
+        with guarded_urlopen(url, timeout=timeout_s, headers=headers, **hops) as resp:
             lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
             status = int(getattr(resp, "status", None) or getattr(resp, "code", None) or 200)
             body = _read_bounded_response(resp, DDG_SEARCH_HTML_MAX_BYTES).decode("utf-8", errors="replace")
@@ -638,12 +643,15 @@ def _fetch_ddg(query: str, max_results: int, timeout_s: float, *, enrich_prices:
     return WebFallbackOutcome(WEB_LOOKUP_RESULTS, "duckduckgo", rows)
 
 
-def _fetch_tavily(query: str, max_results: int, timeout_s: float, *, enrich_prices: bool = True) -> WebFallbackOutcome:
+def _fetch_tavily(
+    query: str, max_results: int, timeout_s: float, *, enrich_prices: bool = True, max_bytes: int | None = None
+) -> WebFallbackOutcome:
     # Lazy import: web_search_provider pulls typed_env/httpx; the classifier half
     # of this module stays stdlib-only for the slim CI lane.
     from web_search_provider import tavily_search_outcome
 
-    status, raw = tavily_search_outcome(query, max_results=max_results, timeout_s=timeout_s)
+    cap = {} if max_bytes is None else {"max_bytes": max_bytes}
+    status, raw = tavily_search_outcome(query, max_results=max_results, timeout_s=timeout_s, **cap)
     if status != WEB_LOOKUP_RESULTS:
         return WebFallbackOutcome(status, "tavily", [])
     rows = [
@@ -726,6 +734,8 @@ def fetch_web_fallback(
     *,
     enrich_prices: bool = True,
     deadline_s: float | None = None,
+    max_redirects: int | None = None,
+    max_response_bytes: int | None = None,
 ) -> WebFallbackOutcome:
     """Web lookup with an HONEST outcome: rows plus status + provider.
 
@@ -739,6 +749,10 @@ def fetch_web_fallback(
     capped at what remains, and a provider is not started once less than
     ``_MIN_PROVIDER_BUDGET_S`` is left — the outcome then says so in ``detail``.
     ``None`` (B10.0 chat callers) keeps the plain per-provider timeout.
+
+    ``max_redirects`` (DuckDuckGo fetch) and ``max_response_bytes`` (Tavily body)
+    are the web-lookup seam's outbound caps (``web_lookup_provider.LiveProvider``);
+    ``None`` leaves every other caller exactly as it was.
     """
     lookup_door.check(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     q = (query or "").strip()
@@ -763,7 +777,8 @@ def fetch_web_fallback(
             budget = _budget()
             if budget is not None:
                 attempted.append("tavily")
-                tavily = _fetch_tavily(q, max_results, budget, enrich_prices=enrich_prices)
+                cap = {} if max_response_bytes is None else {"max_bytes": max_response_bytes}
+                tavily = _fetch_tavily(q, max_results, budget, enrich_prices=enrich_prices, **cap)
         if tavily is not None and tavily.status == WEB_LOOKUP_RESULTS:
             outcome = tavily
         elif (ddg_budget := _budget()) is None:
@@ -779,7 +794,8 @@ def fetch_web_fallback(
                 attempted.append("none")
         else:
             attempted.append("duckduckgo")
-            ddg = _fetch_ddg(q, max_results, ddg_budget, enrich_prices=enrich_prices)
+            hops = {} if max_redirects is None else {"max_redirects": max_redirects}
+            ddg = _fetch_ddg(q, max_results, ddg_budget, enrich_prices=enrich_prices, **hops)
             if tavily is None:
                 outcome = ddg
             else:
