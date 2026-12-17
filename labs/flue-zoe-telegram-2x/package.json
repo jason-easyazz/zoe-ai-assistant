@@ -25,9 +25,9 @@
   "devDependencies": {
     "@flue/cli": "2.3.1",
     "@flue/vite": "2.3.1",
-    "@types/node": "22.20.7",
+    "@types/node": "22.20.8",
     "typescript": "5.7.2",
-    "vite": "^8.4.1"
+    "vite": "^8.4.2"
   },
   "overrides": {
     "@hono/node-server": "2.1.5",
