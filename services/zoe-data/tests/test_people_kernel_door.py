@@ -138,7 +138,9 @@ async def test_a_change_asks_with_ids_only_and_is_reported_after_the_write(door,
     assert [(x["target"], x["visibility"]) for x in asks] == [(made["id"], "household"), ("p-ann-private", "private"),
                                                                ("p-ann-private", "household")]     # (the update shared it)
     assert [r["outcome"] for r in _wait(door, "door_report", 3)] == ["done"] * 3
-    sent = json.dumps(door.calls)
+    # The boot stamp is a nanosecond clock reading and the new contact's id is generated: both are random digits that can contain
+    # "1990" by chance (a rare red CI run), so they are taken out before the scan. Everything else the kernel was sent is still scanned.
+    sent = json.dumps(door.calls).replace(str(os_shadow._BOOT), "").replace(made["id"], "")
     assert all(word not in sent for word in (WORD, "wombles", "1990", "friend", "Quango"))        # never a name, a note or a birthday
     lines = _lines(caplog)
     assert len(lines) == 3 and all("area=people" in line and "decision=allow reason=-" in line for line in lines)
