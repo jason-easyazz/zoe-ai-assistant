@@ -401,7 +401,7 @@ def test_the_migration_chain_has_one_head_and_this_revision_hangs_off_a_real_par
     carers = script.get_revision("0083")                                             # carer_grants, on 0082
     perms = script.get_revision("0084")                                              # care roles and permissions, on 0083
     assert perms.down_revision == "0083" and "on 0083" in Path(perms.path).read_text()
-    assert heads == ["0087"] and script.get_revision("0087").down_revision == "0086"   # the head: reminder schedule pending, on 0086
+    assert heads == ["0088"] and script.get_revision("0088").down_revision == "0087"   # the head: drop openclaw_run_state, on 0087 (reminder schedule pending)
     assert given.down_revision == "0081" and "on 0081" in Path(given.path).read_text()
     assert carers.down_revision == "0082" and "on 0082" in Path(carers.path).read_text()
 
