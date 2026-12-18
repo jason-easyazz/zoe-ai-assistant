@@ -578,10 +578,12 @@ def _said_a_length(said: str) -> bool:
 
 
 def _today_iso() -> str:
-    """Today's date as the reminder parser writes its default (``intent_router._parse_date("today")``)."""
-    from intent_router import _parse_date
+    """Today's date as the reminder parser writes its default: the HOUSEHOLD date (ZOE_TIMEZONE), the one
+    ``intent_router._extract_simple_reminder_slots`` fills in. Never the box's own date, or on a host in another zone the
+    parser's default would look like a day the member said."""
+    from proactive.triggers.reminder_scan import zoe_now
 
-    return str(_parse_date("today") or "")
+    return zoe_now().date().isoformat()
 
 
 def _typed_direct_writes_on() -> bool:
