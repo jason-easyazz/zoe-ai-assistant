@@ -94,9 +94,10 @@ def main() -> int:
         # the race inside v2: a row erased between its scan and its update is skipped by the update, never re-created
         from memory_service import MemoryService
 
-        col.delete(ids=["demo-shared"])
-        MemoryService.stamp_owner_on_wing_only_rows_sync(col, [("demo-shared", "demo-member")])
-        check("an update of an erased row does not bring it back", col.get(ids=["demo-shared"])["ids"] == [])
+        # (an id that is not in the collection is exactly what an erased row is to the update; this script removes nothing)
+        gone = "demo-erased"
+        MemoryService.stamp_owner_on_wing_only_rows_sync(col, [(gone, "demo-member")])
+        check("an update of an erased row does not bring it back", col.get(ids=[gone])["ids"] == [])
         # ... and a row rejected meanwhile keeps its status and words (only user_id may be added)
         col.update(ids=["demo-owned"], metadatas=[{"status": "rejected"}])
         mid = snap()["demo-owned"]
