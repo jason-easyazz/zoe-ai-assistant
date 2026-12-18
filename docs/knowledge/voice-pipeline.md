@@ -797,7 +797,7 @@ Two INFO lines in `~/.zoe-logs/zoe-data.app.log` attribute a slow voice first to
 Join them on `session=`:
 
 ```
-VOICE TIMING turn=<ns> session=<sid> path=stream|command pre_brain_ms=… memory_packet_ms=… (history=… memory=… domain=…) brain_ttft_ms=… llm_first_token_ms=… packet=eager|lazy|interrupted|skipped
+VOICE TIMING turn=<ns> session=<sid> path=stream|command pre_brain_ms=… memory_packet_ms=… (history=… memory=… domain=…) brain_ttft_ms=… llm_first_token_ms=… packet=eager|lazy|interrupted|skipped traffic_class=… sid=<10 hex> first_audio_ms=… first_tts_ms=… slot=… slot_wait_ms=… dispatch_epoch_ms=…
 FLUE_PROMPT_CACHE session=<sid> rounds=N first_prompt_n=… first_cache_n=… total_prompt_n=… per_round=p/c,…
 ```
 
@@ -809,6 +809,31 @@ FLUE_PROMPT_CACHE session=<sid> rounds=N first_prompt_n=… first_cache_n=… to
   includes `memory_packet`.
 - **`brain_ttft_ms`**: brain dispatch to the first token. This is the part the prompt cache
   controls.
+- **The tail (2026-11-29, `voice_turn_timing.py`; numbers, fixed class names and a hash only)**. Lines written
+  before it end at `packet=`; parsers read both shapes (`self_review.parse_log`, `labs/felt-scorecard`).
+  - `traffic_class`: the server's class (`traffic_class.current()`), so the line needs no join to the request.
+  - `sid`: 10-hex sha256 of the id the sidecar is addressed with (`zoe_flue_client.sidecar_session_hash`, after
+    any forget remap). The sidecar's `FLUE_EARLY_TEXT` carries the same `sid`, so the two lines join exactly.
+  - `first_audio_ms`: from `voice_command` start (the `pre_brain_ms` origin) to the first synthesised sentence
+    handed to the panel stream. A tool filler or tool ack counts, because the user hears it first. The cached
+    processing ack, the /turn_stream timer filler and the day greeting are emitted elsewhere and are not counted.
+    `first_tts_ms`: that sentence's synthesis call, including a failed sidecar attempt before the fallback. Both
+    are -1 on the non-stream path and when no audio went out.
+  - `slot`: what held the brain's one llama slot at dispatch (a read of `zoe_flue_client.kv_warm_state` and
+    `brain_slot_guard`): `wake_warm` / `keeper_warm` (the KV prefix warm had taken the slot), `warm_prep` (a warm
+    was preparing, not yet in the slot), `bg` (a preemptible background call), `turn` (another brain turn),
+    `idle`, or `late_warm` (idle at dispatch, but a warm took the slot after dispatch and before the first token).
+    `slot_wait_ms`: how long a warm held the slot between dispatch and the first token, an upper bound on the
+    queueing behind it. It is 0 for `idle` and -1 when unknowable (`bg` is preempted at turn start and cancels
+    inside llama-server; `turn`).
+  - `dispatch_epoch_ms`: wall clock at dispatch. Minus the sidecar's `accept_epoch_ms` (same box, same clock),
+    it gives the zoe-data to sidecar leg of `brain_ttft_ms`.
+- **`VOICE_EXIT_TIMING exit=<kind> path=turn_stream traffic_class=… <stage>_ms=… total_ms=…`**: one line for a
+  turn that ends before the brain. Kinds: `empty_transcript`, `speculative_empty`, `speculative_window`,
+  `incomplete`, `not_addressed`, `mishear_clarify`, `conversation_open`, `conversation_end`. Stages:
+  `upload`, `stt`, `gate`, `tts`, whichever ran. The marker differs on purpose, because tooling reads a turn
+  with a `VOICE TIMING` line as a brain turn. Pinned by `services/zoe-data/tests/test_voice_turn_timing.py`,
+  which includes a planted-marker test: no field carries utterance text.
 - **`first_prompt_n`**: tokens llama-server re-prefilled for the turn's first model call. The
   sidecar forwards it as `prompt_cache` on its NDJSON `{"done": true}` terminal. A hit is tens of
   tokens (~200 ms). A miss is hundreds (~1.7 ms/token): the 2026-09-26 replay measured 282–854
@@ -876,8 +901,11 @@ the `{"done": true}` terminal and its `prompt_cache` still come from `observe()`
   observe-only stream. The flag is read per turn.
 - **Per-turn log line** (sidecar journal): `FLUE_EARLY_TEXT first_delta_ms=… first_sentence_ms=…
   deltas=… deduped=… enabled=0|1`, plus `diverged=N` when the two copies ever disagree (they
-  should not). Times are measured from when the request reaches the streaming middleware. With
-  the tap on, `deduped` equals `deltas`.
+  should not), then `sid=<10 hex> recv_ms=… accept_epoch_ms=…` and the harness suffix when set. Times are
+  measured from when the request reaches the streaming middleware. With the tap on, `deduped` equals
+  `deltas`. `sid` joins `VOICE TIMING`. `recv_ms` runs from the arrival stamp (`acceptStampMiddleware`, the
+  first middleware on `/agents/*`) to the streaming middleware. `accept_epoch_ms` is that arrival's wall clock.
+  Both are -1 when no stamp exists.
 - **Measured** (parallel-port smoke, 2026-09-28, same prompts, warm): the largest gap between
   text frames fell from 1069–1085 ms to 85–91 ms. First token → first sentence fell from
   1069–1086 ms to 494–913 ms, which is now just the model's own decode time for the first
@@ -1721,6 +1749,26 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
     turn's end, off the path to the first sound. `-1` when no recording is known.
   - `media=<1|0|-1> media_age_ms=<n|-1>` (appended last, 2026-11-14): the media watch's snapshot at the close (see
     below). `-1 -1` while `MEDIA_WATCH_ENABLED` is off (the default).
+  - `spk=<1|0|-1> spk_ms=<n|-1>` (appended after the media pair, ONLY with `REFLEX_MODE` shadow / on; with the default
+    `off` the line is byte-equal to the line before the reflex existed): this turn's speaker claim judged by the model's OWN
+    accept at the stricter window bar (ResNet34 FAR 0.1 %: 0.309 for 2 s or less, 0.351 longer; an env override can
+    only raise it): `1` a member cleared it and no named guest is closer, `0` scored and not accepted (under the bar, a
+    scored no-match, a closer guest), `-1` not scored on this turn (speaker shadow mode, no claim, encoder missing, an
+    unknown model, a claim carried in from a speculative stream). `spk_ms` = close -> the verdict ready (the inline
+    score before the POST; with `SPEAKER_ID_ASYNC` the moment the background scorer finished, read at the turn's end,
+    and a scorer still running then is `-1`), `-1` with `spk=-1` or a carried claim. No id, no score.
+  - `skip=` is the SHADOW reflex decision, made ONLY when the panel's `REFLEX_MODE` is `shadow` (or `on`); with the
+    default `off` nothing reflex-related runs (no decide(), no pre-roll RMS) and the line says `skip=-`. In shadow it is
+    `zoe_voice_reflex.decide()` over this turn's real close-time inputs (committed close, rule, speech length, mute,
+    another player, `media`, pre-roll level, hour, idle time, the speaker as `guest` + `speaker_accept` +
+    `verdict_ms`: a member's claim under the bar is `low_confidence`, a scored no-match or a closer named guest is
+    `guest`, a member listed in `REFLEX_SILENT_MEMBERS` is `guest`), with the master switch forced on inside that one
+    call. It runs at the turn's
+    end, after the stream; it creates no player, loads no bank and changes nothing. With no bank, a turn every guard
+    clears reads `skip=no_bank` - that is "would have played". Unknown inputs map to the silent side (unknown speech
+    -> `short`, unknown mute -> `muted`, unknown pre-roll -> `noisy`, unknown idle -> `idle_greeting`). `-` when
+    `zoe_voice_reflex.py` is not deployed. OPEN: the pre-roll holds the wake word, so expect `noisy` to dominate
+    ([voice-reflex-noise-input.md](voice-reflex-noise-input.md)).
 - **Media watch** (`_MediaWatch`, flag `MEDIA_WATCH_ENABLED` in `.env.voice`, default off, LOG-ONLY): is anything that
   is not the daemon playing into the panel's PulseAudio server (AirPlay, the kiosk browser)? The reflex's `media`
   input. A `media-watch` thread re-reads `pactl list sink-inputs` (C locale) on a `pactl subscribe` sink-input event
@@ -1742,6 +1790,9 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
   `python3 scripts/setup/panel_care.py deploy` (keeps a backup set in `~/.zoe-voice/.panel-care-backups/<ts>/`, restarts `zoe-voice`, verifies, reverts itself on a failed check). No `.env.voice`
   change: there is no flag. Read the lines with `ssh zoe-pi "grep -E 'PCM_WRITE|FIRST_SOUND' /home/pi/.zoe-voice/voice.log"`.
   **Rollback:** a failed deploy reverts itself; by hand, follow "Roll back by hand" in `docs/knowledge/panel-care.md` (copy the files from the backup set under `.panel-care-backups/<ts>/`, then `systemctl --user restart zoe-voice`). Nothing server-side changes.
+- The speaker fields and the shadow decision are pinned by `tests/unit/test_voice_daemon_shadow_reflex.py` (far01 vs
+  far1, each real input moving the skip, no player or bank touched, identical playback with the shadow on, off or
+  raising).
 - Pinned by `tests/unit/test_voice_daemon_first_sound_log.py`. It covers field order, sentinels, underrun
   arithmetic, close carry on wake and follow-up, talk counting, no text, the two existing lines byte-identical, and
   identical playback, POSTs and barge decisions with the instrument stubbed out or raising.
@@ -2281,3 +2332,4 @@ longer loaded; feature extraction ~7–14 ms.
   `ZOE_HA_TURN_BUDGET_S` (default 9 s, `resolve_smart_home_bounded`). A timed-out command is spoken as "taking longer than usual, so I
   can't tell yet whether it changed" - never "done", never a proven failure. The success check is unchanged (the bridge acknowledges).
 - **Window bar + media skip:** see `voice-verified-session.md` section 3b.
+- **Per-speaker panel sessions (`ZOE_VOICE_SESSION_PER_SPEAKER`, default off):** one conversation per speaker instead of per panel, chosen after the speaker is final; the wake warm never creates or extends a session. See `voice-speaker-sessions.md` (replay sequence A, A, B, A before turning on).

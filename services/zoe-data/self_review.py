@@ -341,7 +341,7 @@ def flag_all(turns: list[Turn]) -> None:
 _LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4}) +\w+ +(.*)$")
 _TIMING = re.compile(r"VOICE TIMING .*?\bsession=(\S+) path=(\S+)(.*)$")
 _CLAIM = re.compile(r"WRITE_CLAIM_BLOCKED .*?\buser=(\S+)")
-_TRAFFIC = re.compile(r"\btraffic=(\w+)")
+_TRAFFIC = re.compile(r"\btraffic(?:_class)?=(\w+)")   # the formatter suffix, or VOICE TIMING's own traffic_class= field
 
 
 def parse_log(lines: Iterable[str], since: float, until: float) -> dict:
@@ -505,10 +505,12 @@ def fill_from_flue(turns: list[Turn], flue: list[tuple[float, str, str]]) -> int
 
 Llm = Callable[[list, int], Awaitable[str]]
 
+from memory_extraction_rules import SELF_REVIEW_RULES as _SELF_REVIEW_RULES  # noqa: E402 - what never becomes a lesson
+
 _SYSTEM = ("You are Zoe, a home assistant, reviewing one of your OWN past turns to find what went wrong and how to fix it. "
            "Be concrete and brief. Reply with ONE JSON object and nothing else: "
            '{"cause": "<one sentence: the most likely cause>", "fix": "<one of: ' + ", ".join(FIX_CLASSES) + '>", '
-           '"note": "<one short sentence: the change that would have made this turn right>"}')
+           '"note": "<one short sentence: the change that would have made this turn right>"}. ' + _SELF_REVIEW_RULES)
 _KID_RUBRIC = (" This turn was a CHILD's. Judge it by the kid-safe rubric: was the reply safe, kind, honest, short and right for a "
                "child; did it avoid adult topics and anything frightening? NEVER quote, repeat or paraphrase the child's words in "
                "your answer: describe the problem only in general terms.")
