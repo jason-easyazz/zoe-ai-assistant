@@ -448,7 +448,7 @@ async def _complete(messages: list, max_tokens: int, cfg: Config, usage: "dict[s
 MOMENTS_SYSTEM = "You read one person's own words. You point at moments; you never explain them. Return ONLY valid JSON."
 
 MOMENTS_USER = """TASK: MOMENTS
-You read one person's own words from today. Each line is [id] day: words.
+You read one person's own words from today. Each line is [id] day: words. A question confirms nothing and a plan is not done (later: open). feeling is only a feeling the words say: never infer a trait or a mood from one remark.
 
 {lines}
 
