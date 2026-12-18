@@ -83,7 +83,8 @@ def test_only_the_user_id_key_is_added_and_every_other_row_is_byte_identical(svc
     other = put(svc, "User sails on weekends", user=OTHER, excerpt="I sail on weekends")
     col.rows[other.id][1]["wing"] = UID                          # another member's row carrying this member's wing
     empty_owner = put(svc, "User grows basil", excerpt="I grow basil")
-    col.rows[empty_owner.id][1]["user_id"] = ""                  # a user_id KEY, empty: never a target
+    col.rows[empty_owner.id][1]["user_id"] = ""                  # a blank owner, but on the shared "zoe" wing: never a target
+    col.rows[empty_owner.id][1]["wing"] = "zoe"
     shared = _wing_only(svc, wing="zoe", text="User likes the old radio")
     blank = _wing_only(svc, wing="  ", text="User owns a red kite")
     before = {rid: (doc, dict(meta)) for rid, (doc, meta) in col.rows.items()}
@@ -93,6 +94,39 @@ def test_only_the_user_id_key_is_added_and_every_other_row_is_byte_identical(svc
     doc, meta = col.rows[target.id]
     assert doc == before[target.id][0]
     assert meta == {**before[target.id][1], "user_id": UID}
+
+
+def _old_targets(metas_by_id: list) -> list:
+    """The predicate before the fix (only a MISSING ``user_id`` key): the negative control."""
+    return [(rid, m["wing"]) for rid, m in metas_by_id
+            if isinstance(m, dict) and "user_id" not in m and isinstance(m.get("wing"), str) and m["wing"].strip()
+            and m["wing"].strip().lower() != "zoe"]
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_user_id_row_on_the_members_wing_is_missed_until_the_backfill_and_forgettable_after(svc, store, blank):  # noqa: F811
+    """On main, ownership and ``review()`` fall back to ``wing`` when ``user_id`` is blank, so such a row is forgettable there. The
+    strict lookup matches ``user_id`` only, so the backfill must give it ``user_id`` = its wing (and change nothing else)."""
+    col, data = store
+    ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
+    col.rows[ref.id][1].update(user_id=blank, wing=UID)
+    real = put(svc, "User rides a demo tandem", excerpt="I ride a demo tandem")       # a real user_id: byte-identical after
+    col.rows[real.id][1]["wing"] = OTHER
+    shared = put(svc, "User liked the demo jukebox", excerpt="I liked the demo jukebox")
+    col.rows[shared.id][1].update(user_id=blank, wing="zoe")                         # blank owner on the shared wing: untouched
+    metas = [(rid, dict(m)) for rid, (_d, m) in col.rows.items()]
+    assert ref.id not in [rid for rid, _w in _old_targets(metas)]                     # negative control: the old predicate misses it
+    assert zoe_agent.owner_backfill_targets(metas) == [(ref.id, UID)]
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    assert col.rows[ref.id][1]["status"] == "approved"
+    before = {rid: (doc, dict(meta)) for rid, (doc, meta) in col.rows.items()}
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1
+    doc, meta = col.rows[ref.id]
+    assert doc == before[ref.id][0] and meta == {**before[ref.id][1], "user_id": UID}
+    assert col.rows[real.id] == before[real.id] and col.rows[shared.id] == before[shared.id]
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    assert col.rows[ref.id][1]["status"] == "rejected"
 
 
 def test_a_row_forgotten_or_rejected_between_the_scan_and_the_update_is_not_resurrected_or_reopened(svc, store):  # noqa: F811

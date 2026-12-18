@@ -9,8 +9,9 @@ It works ONLY in a fresh temporary directory it creates itself (``tempfile.mkdte
 be an EMPTY directory under the system temp dir, else it refuses), pointed ``MEMPALACE_DATA_DIR`` there before importing anything,
 and deletes it at the end. It never opens the live store. Rows use invented ids. Output names no path (``<temp dir>``).
 
-Asserts: only the wing-only row gains ``user_id``; its document, embedding and other keys are unchanged; the owned row and the
-``"zoe"``-wing ownerless row are byte-identical; the ids file holds only that id, mode 0600; a second run (marker) and a forced
+Asserts: only the wing-only row and the blank-``user_id`` (``""``) row on a member's wing gain ``user_id``; their documents,
+embeddings and other keys are unchanged; the owned row and the ``"zoe"``-wing ownerless rows are byte-identical; the ids file holds
+only those ids, mode 0600; a second run (marker) and a forced
 pass are no-ops; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status. Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
 """
 from __future__ import annotations
@@ -58,6 +59,10 @@ def main() -> int:
             "demo-owned": ("User reads demo novels",
                            {"user_id": "demo-member", "wing": "demo-member", "status": "approved", "room": "books"}),
             "demo-shared": ("User liked the demo radio", {"wing": "zoe", "status": "approved", "room": "media"}),
+            "demo-empty-owner": ("User flies a demo glider",
+                                 {"user_id": "", "wing": "demo-member", "status": "approved", "room": "hobbies"}),
+            "demo-shared-empty": ("User liked the demo gramophone",
+                                  {"user_id": "", "wing": "zoe", "status": "approved", "room": "media"}),
         }
         col.add(ids=list(rows), documents=[d for d, _ in rows.values()], metadatas=[m for _, m in rows.values()],
                 embeddings=[[0.1, 0.2, 0.3]] * len(rows))
@@ -75,18 +80,24 @@ def main() -> int:
 
         data = os.path.join(work, "palace")
         before = snap()
-        check("first run touches exactly one row", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1)
+        check("first run touches exactly two rows", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 2)
         after = snap()
         doc, meta, emb = after["demo-wing-only"]
         check("wing-only row: document unchanged", doc == before["demo-wing-only"][0])
         check("wing-only row: embedding unchanged", emb == before["demo-wing-only"][2])
         check("wing-only row: metadata = before + user_id only",
               meta == {**before["demo-wing-only"][1], "user_id": "demo-member"})
+        doc, meta, emb = after["demo-empty-owner"]
+        check("empty user_id row: document and embedding unchanged",
+              doc == before["demo-empty-owner"][0] and emb == before["demo-empty-owner"][2])
+        check("empty user_id row: metadata = before with user_id = wing only",
+              meta == {**before["demo-empty-owner"][1], "user_id": "demo-member"})
         check("owned row byte-identical", after["demo-owned"] == before["demo-owned"])
         check("zoe-wing ownerless row byte-identical", after["demo-shared"] == before["demo-shared"])
+        check("zoe-wing empty user_id row byte-identical", after["demo-shared-empty"] == before["demo-shared-empty"])
         ids_path = os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)
-        check("ids file holds only that id, mode 0600",
-              open(ids_path).read().split() == ["demo-wing-only"] and (os.stat(ids_path).st_mode & 0o777) == 0o600)
+        check("ids file holds only those ids, mode 0600",
+              sorted(open(ids_path).read().split()) == ["demo-empty-owner", "demo-wing-only"] and (os.stat(ids_path).st_mode & 0o777) == 0o600)
         check("second run (marker present) is a no-op", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0)
         check("a forced pass finds no target",
               zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=True) == 0)

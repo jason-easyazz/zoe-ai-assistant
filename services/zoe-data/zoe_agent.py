@@ -4419,11 +4419,16 @@ _OWNER_BACKFILL_PAGE = 500
 
 
 def owner_backfill_targets(metas_by_id: list) -> list:
-    """``[(id, wing)]`` of the rows the backfill may touch: NO ``user_id`` key at all, and a ``wing`` that is a non-empty string and
-    not the shared ``"zoe"`` wing. A row that has a ``user_id`` key (any value, empty included) is never a target. Pure."""
+    """``[(id, wing)]`` of the rows the backfill may touch: a BLANK owner (no ``user_id`` key, or ``None``, ``""`` or whitespace-only -
+    ownership and ``review()`` fall back to ``wing`` for these, so the strict lookup must reach them too), and a ``wing`` that is a
+    non-empty string and not the shared ``"zoe"`` wing. A row with a real (non-blank) ``user_id`` is never a target. Pure; the ONE
+    target definition for the pass, its confirming scan (hence the done-marker) and the forced pass after v1."""
     out = []
     for rid, meta in metas_by_id:
-        if not isinstance(meta, dict) or "user_id" in meta:
+        if not isinstance(meta, dict):
+            continue
+        owner = meta.get("user_id")
+        if owner is not None and not (isinstance(owner, str) and not owner.strip()):
             continue
         wing = meta.get("wing")
         if isinstance(wing, str) and wing.strip() and wing.strip().lower() != _SHARED_WING:
@@ -4432,7 +4437,7 @@ def owner_backfill_targets(metas_by_id: list) -> list:
 
 
 def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
-    """One-time, idempotent: every row with no ``user_id`` key whose ``wing`` names a member gets ``user_id`` = that wing, so the
+    """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the
     member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
 
     Only the ``user_id`` key is written (``col.update(ids, metadatas=[{"user_id": wing}])``: Chroma merges an update's metadata key
