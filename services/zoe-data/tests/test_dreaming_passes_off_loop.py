@@ -22,7 +22,22 @@ import memory_service as ms
 pytestmark = pytest.mark.ci_safe
 
 UID = "u-test"
-TODAY = datetime.datetime.utcnow().date().isoformat()
+
+
+class _FrozenDateTime(datetime.datetime):
+    """``datetime.datetime`` with ``utcnow()``/``now()`` pinned to ``_FrozenDateTime.pinned`` (naive UTC)."""
+
+    pinned: datetime.datetime = datetime.datetime(2026, 6, 15, 12, 0, 0)
+
+    @classmethod
+    def utcnow(cls):
+        return cls.pinned
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return cls.pinned
+        return cls.pinned.replace(tzinfo=datetime.timezone.utc).astimezone(tz)
 
 
 class Store:
@@ -82,11 +97,11 @@ class Svc:
             self.store.rows.pop(rid, None)
 
 
-def _seed() -> dict:
+def _seed(today: str) -> dict:
     rows = {}
     for n in range(6):
         rows[f"m{n}"] = (f"User fact number {n}.", {"user_id": UID, "status": "approved", "source": "chat",
-                                                    "added_at": f"{TODAY}T0{n}:00:00Z" if n < 2 else "2020-01-01T00:00:00Z",
+                                                    "added_at": f"{today}T0{n}:00:00Z" if n < 2 else "2020-01-01T00:00:00Z",
                                                     "concept_tags": "tea" if n >= 1 else "", "consolidation_count": 0,
                                                     "unique_query_count": 5 if n == 3 else 0})
     rows["p1"] = ("User is pending.", {"user_id": UID, "status": "pending", "added_at": "2020-01-01T00:00:00Z",
@@ -122,8 +137,22 @@ class _Client:
 
 
 @pytest.fixture
-def store(monkeypatch):
-    st = Store(_seed())
+def pinned_now():
+    """The instant the passes see as "now" (naive UTC, what they read via ``datetime.datetime.utcnow()``). Never the real clock."""
+    return datetime.datetime(2026, 6, 15, 12, 0, 0)
+
+
+@pytest.fixture
+def clock(monkeypatch, pinned_now):
+    """Pin the one seam the passes read "today" from (``datetime.datetime`` inside ``memory_digest``)."""
+    monkeypatch.setattr(_FrozenDateTime, "pinned", pinned_now)
+    monkeypatch.setattr(datetime, "datetime", _FrozenDateTime)
+    return pinned_now
+
+
+@pytest.fixture
+def store(monkeypatch, clock):
+    st = Store(_seed(clock.date().isoformat()))
     svc = Svc(st)
     monkeypatch.setattr(ms, "get_memory_service", lambda: svc)
     monkeypatch.setattr(ms, "leased_drawers", lambda s: st)
@@ -142,6 +171,25 @@ def store(monkeypatch):
 
 
 GOLDEN_REM_IDS = [["m1", "m2", "m3", "m4", "m5"], ["m0"], ["m0", "m2", "m3", "m4", "m5"], ["m1"]]
+
+
+@pytest.mark.parametrize("pinned_now", [datetime.datetime(2026, 6, 15, 23, 59, 58), datetime.datetime(2026, 6, 16, 0, 0, 2)],
+                         ids=["23:59:58Z", "00:00:02Z-next-day"])
+async def test_rem_writes_are_the_same_either_side_of_utc_midnight(store, pinned_now):
+    """Rows are seeded from the same pinned instant the pass reads, so the date turning over cannot change the result."""
+    await md._rem_reinforce_pass(UID)
+    assert [w[0] for w in store.writes] == GOLDEN_REM_IDS
+
+
+async def test_control_seed_a_day_behind_the_pass_clock_writes_nothing(monkeypatch, clock):
+    """The OLD arrangement (date fixed at import, one day behind the clock the pass reads) is the empty result CI saw."""
+    yesterday = (clock - datetime.timedelta(days=1)).date().isoformat()
+    st = Store(_seed(yesterday))
+    svc = Svc(st)
+    monkeypatch.setattr(ms, "get_memory_service", lambda: svc)
+    monkeypatch.setattr(ms, "leased_drawers", lambda s: st)
+    await md._rem_reinforce_pass(UID)
+    assert st.writes == []
 
 
 async def test_passes_write_exactly_what_they_wrote_on_the_loop(store):
