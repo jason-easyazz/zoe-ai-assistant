@@ -31,6 +31,9 @@ import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
 from intent_router import in_conversation as _in_conversation
+from intent_router import settled_on_reply as _settled_on_reply
+from intent_router import is_settled_on_question as _is_settled_on_question
+from typed_env import flag as _typed_flag
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -574,10 +577,12 @@ def _said_a_length(said: str) -> bool:
 
 
 def _today_iso() -> str:
-    """Today's date as the reminder parser writes its default (``intent_router._parse_date("today")``)."""
-    from intent_router import _parse_date
+    """Today's date as the reminder parser writes its default: the HOUSEHOLD date (ZOE_TIMEZONE), the one
+    ``intent_router._extract_simple_reminder_slots`` fills in. Never the box's own date, or on a host in another zone the
+    parser's default would look like a day the member said."""
+    from proactive.triggers.reminder_scan import zoe_now
 
-    return str(_parse_date("today") or "")
+    return zoe_now().date().isoformat()
 
 
 def _typed_direct_writes_on() -> bool:
@@ -1597,6 +1602,26 @@ async def _resolve_approval(user_id: str, approval_id: str) -> dict | None:
     return None
 
 
+def _settled_on_enabled() -> bool:
+    """ZOE_REMINDER_CORRECTION, read only AFTER ``_is_settled_on_question`` matched at both fast-tier call sites: a turn of any
+    other shape never gets here, and a shaped turn with the flag off pays this one read and nothing else (no import, no await)."""
+    try:
+        return bool(_typed_flag("ZOE_REMINDER_CORRECTION"))
+    except Exception:  # noqa: BLE001 - main's turn
+        return False
+
+
+async def _settled_on(message: str, user: dict):
+    """The fast-tier result for "what did we settle on?" (an object with ``reply``), or None. Recognition and the answer are
+    ``intent_router.settled_on_reply``'s (ZOE_REMINDER_CORRECTION); this only presents it. Never raises."""
+    reply = await _settled_on_reply(message, user)
+    if not reply:
+        return None
+    from types import SimpleNamespace
+
+    return SimpleNamespace(reply=reply, tier="settled", ui=None)
+
+
 def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
     """Name this chat turn for a retry-stable reminder request id (reminder_turn_id); no client_msg_id = no id (main's create)."""
     try:
@@ -1773,7 +1798,7 @@ async def chat_stream_generator(
             # only confident matches short-circuit; otherwise None → hybrid unchanged.
             try:
                 import fast_tiers as _fast_path
-                _fp_res = await _fast_path.resolve(
+                _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                     message_for_processing, user_id, session_id,
                     channel=channel,
                 )
@@ -2641,7 +2666,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 _fp_res = None
                 try:
                     import fast_tiers as _fast_path
-                    _fp_res = await _fast_path.resolve(
+                    _fp_res = (await _settled_on(message_for_processing, user) if _is_settled_on_question(message_for_processing) and _settled_on_enabled() else None) or await _fast_path.resolve(
                         message_for_processing, user_id, session_id,
                         channel=req_channel,
                     )

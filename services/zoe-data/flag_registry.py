@@ -894,6 +894,7 @@ _ENTRIES = (
     _f('ZOE_RELAY_HOSTNAME', 'str', '', doc='docs/knowledge/panel-relay-r1-box.md'),
     _f('ZOE_RELAY_INGRESS', 'str', '', doc='docs/knowledge/panel-relay-r1-box.md'),
     _f('ZOE_RELAY_TRUSTED_PEER', 'str', '', doc='docs/knowledge/panel-relay-r1-box.md'),
+    _f('ZOE_REMINDER_CORRECTION', 'bool', False, doc='services/zoe-data/AGENTS.md', note='2026-12-16 (issue #2979): a spoken time correction ("No, four") EDITS the reminder just set via update_reminder_record, never a second create; a correction in the same breath saves the last time once; a bare hour keeps the stored half of the day; "what did we settle on?" in chat answers an identified member from their own reminders (12 h). Pair with ZOE_REMINDER_REQUEST_ID for retry-safe creates. Default OFF = main'),
     _f('ZOE_REMINDER_DEFAULT_TIME', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_REMINDER_MAX_ATTEMPTS', 'int', 5, doc='docs/knowledge/feature-audit-2026-09-25.md'),
     _f('ZOE_REMINDER_PHONE_DELIVERY', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/reminder-phone-delivery.md'),
