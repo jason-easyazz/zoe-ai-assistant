@@ -685,13 +685,18 @@ async def _person_name_and_role(person_uuid: str, user_id: str, db) -> tuple[str
     return "", ""
 
 
-async def _strict_link_refused(name: str, person_uuid: str, user_id: str, db, context_text: str) -> bool:
+async def _strict_link_refused(
+    name: str, person_uuid: str, user_id: str, db, context_text: str, strict: Optional[bool] = None
+) -> bool:
     """``ZOE_PEOPLE_STRICT_ATTACH``: must this unique match stay ``person_pending`` at ingest? False with the flag off.
     The exact name is that person; a whole word of a longer name ("Katie" -> "Katie Brown") links only with the context
-    ``person_extractor.name_context_supports`` accepts. An unreadable row is not support."""
+    ``person_extractor.name_context_supports`` accepts. An unreadable row is not support.
+    ``strict`` is the flag read ONCE per turn by the caller; ``None`` (another caller) reads it here."""
+    if strict is False:
+        return False
     import person_extractor as _pe
 
-    if not _pe.strict_attach_enabled():
+    if strict is None and not _pe.strict_attach_enabled():
         return False
     import people_graph as _pg
 
@@ -701,7 +706,9 @@ async def _strict_link_refused(name: str, person_uuid: str, user_id: str, db, co
     return not (stored and _pe.name_context_supports(name, stored, role, context_text))
 
 
-async def _resolve_person_link(name: str, user_id: str, db, context_text: str = "") -> tuple[str, str]:
+async def _resolve_person_link(
+    name: str, user_id: str, db, context_text: str = "", strict: Optional[bool] = None
+) -> tuple[str, str]:
     """Map a person name to ``(entity_type, entity_id)`` — person_extractor's rule.
 
     Resolved to a real ``people`` row → ``("person", <people.id>)``; otherwise the
@@ -712,7 +719,9 @@ async def _resolve_person_link(name: str, user_id: str, db, context_text: str = 
     ``person_extractor._ingest_to_mempalace``'s convention exactly.
     """
     person_uuid = await _resolve_unique_person_uuid(name, user_id, db)
-    if person_uuid and await _strict_link_refused(name, str(person_uuid), user_id, db, context_text):
+    if person_uuid and await _strict_link_refused(
+        name, str(person_uuid), user_id, db, context_text, strict
+    ):
         logger.info("PERSON_NOT_GUESSED user=%s basis=first_name_only - fact kept person_pending", user_id)
         person_uuid = None
     if person_uuid:
@@ -1228,13 +1237,17 @@ async def extract_and_ingest(
     person_idx = [i for i, c in enumerate(candidates) if (c.entity_type or "") == "person"]
     resolved_links: dict[int, tuple[str, str]] = {}
     if person_idx:
-        from person_extractor import _ensure_db
+        from person_extractor import _ensure_db, strict_attach_enabled
+
+        _strict = strict_attach_enabled()  # the ONE flag read for this turn, passed down to every candidate
         _db, _opened = await _ensure_db(None)
         try:
             for i in person_idx:
                 c = candidates[i]
                 name = (c.title or "").strip() or (c.entity_id or "").replace("_", " ")
-                resolved_links[i] = await _resolve_person_link(name, user_id, _db, (own.text if own.changed else user_message) or "")
+                resolved_links[i] = await _resolve_person_link(
+                    name, user_id, _db, (own.text if own.changed else user_message) or "", _strict
+                )
         finally:
             if _opened and _db is not None:
                 try:

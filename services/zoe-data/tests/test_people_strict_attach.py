@@ -651,3 +651,49 @@ async def test_a_correction_never_erases_another_unknown_sams_nearby_date(db, st
     await pe._ingest_to_mempalace("Sam's birthday is 4 March", U, "Sam", None, pattern_type="birthday",
                                   source_excerpt="actually Sam's birthday is 4 March, not 3 March")
     assert store.current(SLUG) == ["Sam's birthday is 13 March", "Sam's birthday is 4 March"]
+
+
+async def test_a_turn_reads_the_strict_flag_once_however_many_people_it_names(monkeypatch):
+    """Owner flag rule: one lone read per turn. ``extract_and_ingest`` reads ``ZOE_PEOPLE_STRICT_ATTACH`` once before
+    resolving its person candidates and passes the answer down; three people in one turn = one read, flag on or off.
+    Control (run): the loop made to not pass the boolean down -> three reads (flag on) -> red."""
+    import memory_extractor as me
+
+    cands = [me.MemoryCandidate(text=f"Fact {n}.", entity_type="person", entity_id=n, title=n) for n in ("Ana", "Bo", "Cy")]
+    reads = []
+    real = pe.strict_attach_enabled
+
+    def spy():
+        reads.append(1)
+        return real()
+
+    class _Svc:
+        async def ingest(self, *a, **k):
+            return None
+
+    async def _noop_db(_arg):
+        return object(), False
+
+    async def _uuid(name, user_id, db):
+        return "p-" + name
+
+    async def _role(*a, **k):
+        return "Zed " + a[0][2:], ""
+
+    async def _not_opted_out(_u):
+        return False
+
+    import memory_service
+
+    monkeypatch.setattr(pe, "strict_attach_enabled", spy)
+    monkeypatch.setattr(pe, "_ensure_db", _noop_db)
+    monkeypatch.setattr(me, "_extract_with_drops", lambda *a, **k: (cands, []))
+    monkeypatch.setattr(me, "_resolve_unique_person_uuid", _uuid)
+    monkeypatch.setattr(me, "_person_name_and_role", _role)
+    monkeypatch.setattr(me, "_memory_opted_out", _not_opted_out)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: _Svc())
+    for on in (True, False):
+        _set(monkeypatch, on)
+        reads.clear()
+        await me.extract_and_ingest("Ana, Bo and Cy.", "", user_id=U, prev_user_message="", speaker_verified=False)
+        assert len(reads) == 1, (on, len(reads))
