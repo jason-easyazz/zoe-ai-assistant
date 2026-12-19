@@ -673,7 +673,8 @@ def test_a_forgotten_feed_event_never_comes_back(db):
     sync(a, f)
     target = eid(db, "Club practice")
     offer(db, "ann", target, "off-1")
-    assert run(feed.forget_feed_event("ann", target)) is True
+    got = run(feed.forget_feed_event("ann", target))
+    assert (got.done, got.permanent, got.note) == (True, True, "")
     assert "Club practice" not in events(db) and db.one("SELECT COUNT(*) FROM pending_suggestions") == 0
     rows = _ledger_rows()
     assert [r["scope"] for r in rows] == ["feed_item"]
@@ -682,7 +683,7 @@ def test_a_forgotten_feed_event_never_comes_back(db):
     f.body = ics(*THREE, vevent("new@example.test", "Something new"))
     r = sync(a, f)
     assert (r.counts.get("suppressed"), r.counts.get("created")) == (1, 1) and "Club practice" not in events(db)
-    assert run(feed.forget_feed_event("ben", eid(db, "Market day"))) is False      # not Ben's: nothing happens
+    assert run(feed.forget_feed_event("ben", eid(db, "Market day"))).done is False      # not Ben's: nothing happens
     assert "Market day" in events(db)
 
 
@@ -715,20 +716,16 @@ def test_forget_shield_negative_control(db, monkeypatch):
 
 
 @needs_ics
-def test_an_unconfigured_ledger_refuses_the_sync_and_the_forget(db, monkeypatch):
+def test_an_unconfigured_ledger_refuses_the_sync(db, monkeypatch):
     a = account()
     f = Feed(ics(*THREE))
     sync(a, f)                                                                     # control: configured, it syncs
-    target = eid(db, "Club practice")
     monkeypatch.delenv("ZOE_FORGET_LEDGER_SALT")
     f.calls = 0
     f.body = ics(*THREE, vevent("new@example.test", "Something new"))
     r = sync(a, f)
     assert (r.outcome, r.error_class, r.error_code, f.calls) == ("error", "config", "ledger_unavailable", 0)
     assert "Something new" not in events(db)
-    with pytest.raises(feed.FeedForgetRefused):
-        run(feed.forget_feed_event("ann", target))
-    assert "Club practice" in events(db)                                           # refused loudly, nothing deleted
 
 
 @needs_ics
@@ -741,17 +738,75 @@ def test_a_ledger_outage_refuses_the_sync(db, monkeypatch):
     assert (r.outcome, r.error_code) == ("error", "ledger_unavailable") and events(db) == {}
 
 
-@needs_ics
-def test_a_forget_shield_that_cannot_be_made_durable_deletes_nothing(db):
-    a = account()
-    sync(a, Feed(ics(*THREE)))
+def _ben_in(db, cal):
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, calendar_id, external_uid, visibility) "
+                    "VALUES ('ben-own', 'ben', 'Ben dentist', '2026-12-13', ?, 'ben-uid@example.test', 'family')", (cal,))
+    db.conn.commit()
+    return _ben_rows(db)
 
-    class ReadOnly(memory_forgotten.MemoryBackend):
-        async def upsert(self, *a, **k):
-            raise ConnectionError("synthetic write failure")
-    memory_forgotten.set_backend(ReadOnly())
-    with pytest.raises(feed.FeedForgetRefused):
-        run(feed.forget_feed_event("ann", eid(db, "Club practice")))
+
+class _ReadOnly(memory_forgotten.MemoryBackend):
+    async def upsert(self, *a, **k):
+        raise ConnectionError("synthetic write failure")
+
+
+def _forget_without_ledger(db, monkeypatch, caplog, how):
+    """Ann forgets a feed event while the ledger cannot hold it (``how``: unconfigured / write_failed). Returns the account, the
+    feed, Ben's rows before, and the result."""
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    before = _ben_in(db, db.one("SELECT id FROM calendars WHERE user_id = 'ann'"))
+    if how == "unconfigured":
+        monkeypatch.delenv("ZOE_FORGET_LEDGER_SALT")
+    else:
+        memory_forgotten.set_backend(_ReadOnly())
+    with caplog.at_level(logging.INFO, logger="calendar_feed"):
+        got = run(feed.forget_feed_event("ann", eid(db, "Club practice")))
+    return a, f, before, got
+
+
+def _next_sync_after_recovery(db, monkeypatch, a, f, how):
+    """The ledger is back (salt configured / a fresh process with a working store: nothing in memory) and the feed still carries
+    the forgotten event, plus something new so the body differs."""
+    if how == "unconfigured":
+        monkeypatch.setenv("ZOE_FORGET_LEDGER_SALT", SALT)
+    memory_forgotten.set_backend(memory_forgotten.MemoryBackend())     # a restart: no overlay, no ledger entry
+    f.honour_etag = False
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    return sync(a, f)
+
+
+@needs_ics
+@pytest.mark.parametrize("how", ["unconfigured", "write_failed"])
+def test_a_forget_without_a_durable_ledger_still_deletes_and_stays_gone(db, monkeypatch, caplog, how):
+    """Owner rule: a forget cannot be blocked. With the ledger unconfigured or its write failing the event (and its offers) is
+    deleted anyway, the log says so loudly with no words, the result is honest (not permanent, main's note), Ben's event in the
+    same calendar is untouched, and a later sync with the event still in the feed does NOT bring it back (the local marker).
+    Control: the code before this change raised ``FeedForgetRefused`` here and left the event readable."""
+    a, f, before, got = _forget_without_ledger(db, monkeypatch, caplog, how)
+    assert (got.done, got.permanent, got.note) == (True, False, memory_forgotten.UNCONFIGURED_NOTE)
+    assert "Club practice" not in events(db) and _ben_rows(db) == before
+    loud = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage() for r in loud] == [f"CALENDAR_FEED forget not permanent: ledger={how}; deleted anyway, local marker kept"]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "Club" not in text and "u-1" not in text
+    cursor = db.one("SELECT sync_cursor FROM calendars WHERE user_id = 'ann'")
+    assert "u-1" not in cursor and "Club" not in cursor                           # a hash, never the UID or the title
+    r = _next_sync_after_recovery(db, monkeypatch, a, f, how)
+    assert r.outcome == "ok" and r.counts.get("suppressed") == 1
+    assert "Club practice" not in events(db) and "Something new" in events(db) and _ben_rows(db) == before
+    f.body = ics(*THREE)                                                           # and again: the marker survived the rewrite
+    assert sync(a, f).outcome == "ok" and "Club practice" not in events(db)
+
+
+@needs_ics
+def test_the_local_marker_negative_control(db, monkeypatch, caplog):
+    """Without the local marker check the forgotten event comes back on the first sync after a restart: the marker is what keeps
+    it gone while the ledger has no entry."""
+    a, f, _before, _got = _forget_without_ledger(db, monkeypatch, caplog, "write_failed")
+    monkeypatch.setattr(feed, "_locally_forgotten", lambda *_: False)
+    _next_sync_after_recovery(db, monkeypatch, a, f, "write_failed")
     assert "Club practice" in events(db)
 
 
@@ -949,7 +1004,7 @@ def test_forgetting_an_event_another_members_event_links_to_severs_the_link_and_
                     "VALUES ('ben-child', 'ben', 'Ben at the market', '2026-12-12', ?, 'family')", (master,))
     db.conn.commit()
     before = [list(r) for r in _ben_rows(db)]
-    assert run(feed.forget_feed_event("ann", master)) is True
+    assert run(feed.forget_feed_event("ann", master)).done is True
     assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 0
     cols = [r[1] for r in db.rows("PRAGMA table_info(events)")]
     after = [list(r) for r in _ben_rows(db)]
@@ -969,7 +1024,7 @@ def test_a_forget_that_leaves_the_row_says_false(db, monkeypatch):
     async def keeps_everything(db_, user_id, ids, **kw):
         return 0
     monkeypatch.setattr(feed, "_delete_rows", keeps_everything)
-    assert run(feed.forget_feed_event("ann", target)) is False
+    assert run(feed.forget_feed_event("ann", target)).done is False
     assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (target,)) == 1
 
 
