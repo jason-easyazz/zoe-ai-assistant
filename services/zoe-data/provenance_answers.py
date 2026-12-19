@@ -90,6 +90,9 @@ EXTRA_SENTENCES = {
 UNMATCHED_REPLY = ("I had some notes about you in front of me, but nothing in that answer came from them.")
 FORGOTTEN_REPLY = "That came from a note I've since removed, so I can't show you where it came from."
 NOT_YOURS_REPLY = ("That came from a note someone else in the house shared with me, so I won't repeat it.")
+#: the source id is not one of the asker's own rows: someone else's, or a row of theirs that has since been erased. Which one is not
+#: checked - telling them apart would mean reading a row that may not be theirs (:func:`_own_row`).
+NOT_FOUND_REPLY = ("That came from a note I can't show you - it isn't one of yours, or it's since been removed.")
 UNVERIFIED_ROW_REPLY = ("That came from something said at the panel that I couldn't tie to you, so I won't quote it.")
 GUEST_REPLY = ("I don't keep anything about guests, so there's nothing for me to show. "
                "Sign in and I can tell you what I know about you.")
@@ -109,6 +112,8 @@ FIX_GONE_REPLY = "That note's already gone, so there's nothing to fix."
 FIX_TURN_REPLY = ("That was your own words from what you said, so there's no note of mine to correct. "
                   "Say forget it to drop it, or tell me the right thing and I'll keep that.")
 FORGET_GONE_REPLY = "There's nothing there to forget - it's already gone."
+#: "forget it" on a row id not found among the asker's own rows: nothing was erased, so it is never spoken as "gone"
+FORGET_NOT_FOUND_REPLY = "I couldn't find that note among yours, so I haven't forgotten anything."
 OFF_RECORD_ACKS = {
     "off_the_record": "Okay, off the record - I won't keep your next message.",
     "between_us": "Understood, this stays between us - I won't keep your next message.",
@@ -563,6 +568,52 @@ def _svc_default():
 
 def _owns(meta: dict, user_id: str) -> bool:
     return str((meta or {}).get("user_id") or (meta or {}).get("wing") or "").strip().lower() == (user_id or "").strip().lower()
+
+
+async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
+    """The member's OWN row ``row_id`` (any status, expired included), or None when it is not one of theirs or no longer exists.
+
+    OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
+    member shared, so it is looked up ONLY in the owner's own listing (``list_own_rows_strict(user_id=...)``: ``user_id`` matches exactly, never ``wing``) - a row id that
+    is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
+    memory", never "it's gone"). The listing plus the scan share ONE read budget. A listing within :data:`TWIN_INLINE_WORK` rows is
+    scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
+    of rows - is scanned in a worker thread.
+
+    ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
+    the rule every other ownership check here uses. The listing is ALWAYS the strict ``list_own_rows_strict`` (``user_id`` alone), so
+    another member's row that carries the asker's ``wing`` is never loaded, in any phase. Until the one-time owner backfill has
+    finished (``memory_service.owner_backfill_done()``) the lookup waits on it within the same budget; a backfill that failed or did
+    not finish in time raises (store-down reply). A row whose key differs from the asker's by case or spaces is a plain miss."""
+    if not row_id or not user_id:
+        return None
+    import memory_service as _ms
+
+    lister = getattr(svc, "list_own_rows_strict", None)
+    if lister is None:
+        raise RuntimeError("this memory store cannot list a member's own rows, so the row could not be checked")
+
+    async def scan() -> Optional[Any]:
+        # The one-time owner backfill must have finished first (until then a legacy wing-only row is not under its owner's
+        # user_id): once done this is ONE in-process bool read; before, the lookup WAITS on the shared single-flight chain inside
+        # this read budget. Not done (failed, backing off, or the budget ran out) RAISES: the caller answers store-down, never
+        # "not found".
+        if not _ms.owner_backfill_done() and not await _ms.await_owner_backfill():
+            raise RuntimeError("the one-time owner backfill has not finished, so the row could not be checked")
+        rows = await lister(user_id=user_id, include_expired=True)
+        if len(rows) <= TWIN_INLINE_WORK:
+            return _pick_own_row(rows, row_id, user_id)
+        return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
+
+    return await asyncio.wait_for(scan(), READ_BUDGET_S)
+
+
+def _pick_own_row(rows: list, row_id: str, user_id: str) -> Optional[Any]:
+    """:func:`_own_row`'s scan (run off the event loop)."""
+    for r in rows:
+        if r.id == row_id and _owns(r.metadata or {}, user_id):
+            return r
+    return None
 
 
 def _row_epoch(meta: dict) -> Optional[float]:
@@ -1076,20 +1127,22 @@ class Evidence:
     sensitive: str = ""
     pasted: bool = False
     batch: bool = False
+    #: the asker's own row this evidence was read from (``fix`` reuses it rather than listing the member's rows again). Never said.
+    row: Any = field(default=None, repr=False, compare=False)
 
 
 async def evidence_for_row(user_id: str, row_id: str, *, svc: Any = None) -> Evidence:
     """Re-read one row and decide what may be said about it. A row that is gone, not approved, not the asker's or unverified
-    comes back with ``refusal`` set and no words."""
+    comes back with ``refusal`` set and no words. Only the asker's own rows are read (:func:`_own_row`)."""
     import memory_authority as auth
     import own_words
     import recall_evidence
 
     svc = svc or _svc_default()
-    ref = await asyncio.wait_for(svc.get(row_id), READ_BUDGET_S)
-    ev = Evidence(row_id=row_id)
+    ref = await _own_row(user_id, row_id, svc)
+    ev = Evidence(row_id=row_id, row=ref)
     if ref is None:
-        ev.refusal = FORGOTTEN_REPLY
+        ev.refusal = NOT_FOUND_REPLY
         return ev
     meta = ref.metadata or {}
     if str(meta.get("status") or "approved").lower() != "approved":
@@ -1327,7 +1380,7 @@ async def fix(user_id: str, session_id: str, utterance: str, value: str, exp: "m
         if not new:
             mp.mark_explained(user_id, exp.row_id, text=exp.text, quote=exp.quote, awaiting_fix=True, now=now)
             return FIX_NEEDS_SENTENCE
-        old_ref = await asyncio.wait_for(svc.get(exp.row_id), READ_BUDGET_S)
+        old_ref = ev.row if ev.row is not None else await _own_row(user_id, exp.row_id, svc)   # one listing per fix turn
         twins = await twins_of(user_id, old_ref, svc=svc, strict=strict_twins) if old_ref is not None else []
         await _speculation_barrier()
         res = await correction_apply.apply_row_correction(user_id, exp.row_id, new, utterance=utterance, session_id=session_id,
@@ -1357,7 +1410,7 @@ async def _finish_superseded(user_id: str, session_id: str, utterance: str, valu
     the new words - ``memory_space.correct_row`` retires the twins that remain. "" when the row is not in that state."""
     import memory_space
 
-    ref = await asyncio.wait_for(svc.get(row_id), READ_BUDGET_S)
+    ref = await _own_row(user_id, row_id, svc)        # the asker's own row only: another member's id is never read
     if ref is None or str((ref.metadata or {}).get("status") or "").lower() != "superseded":
         return ""
     new = fix_text(ref.text or "", value)
@@ -1611,10 +1664,10 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
         return await _forget_turn(user_id, exp, svc=svc, acting=acting)
     try:
         svc = svc or _svc_default()
-        ref = await asyncio.wait_for(svc.get(exp.row_id), READ_BUDGET_S)
-        if ref is None or not _owns(ref.metadata or {}, user_id):
+        ref = await _own_row(user_id, exp.row_id, svc)
+        if ref is None:              # not found among the asker's rows: nothing was erased, so never "it's gone"
             mp.clear_explained(user_id)
-            return FORGET_GONE_REPLY
+            return FORGET_NOT_FOUND_REPLY
         if str((ref.metadata or {}).get("status") or "approved").lower() != "approved":
             # the row was rejected already - possibly by an earlier "forget it" whose word erase failed: finish that job (idempotent)
             try:

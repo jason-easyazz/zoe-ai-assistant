@@ -60,7 +60,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 import memory_authority as _auth
 import memory_forgotten as _forgotten
@@ -399,6 +399,76 @@ def _wait_for_maintenance_gate(timeout: float | None = None) -> None:
         if _MAINTENANCE_OPEN.wait(min(remaining, _MAINTENANCE_POLL_S)):
             return
     raise _gate_error(wait)
+
+
+#: Has the one-time owner backfill (``zoe_agent.backfill_owner_user_id``) finished on this store? False until THIS process saw its
+#: done-marker (the start-up check, off the loop) or finished it: unknown is False, the safe direction (provenance then uses the
+#: WIDE owner listing, which reaches wing-only rows). A turn reads this bool and never touches the disk.
+_OWNER_BACKFILL_DONE = False
+
+
+def owner_backfill_done() -> bool:
+    return _OWNER_BACKFILL_DONE
+
+
+def mark_owner_backfill_done(done: bool = True) -> None:
+    global _OWNER_BACKFILL_DONE
+    _OWNER_BACKFILL_DONE = bool(done)
+
+
+#: the single-flight owner-backfill chain (``main._owner_backfill_chain``: v1's gate, then a v2 pass), registered at start-up
+_OWNER_BACKFILL_RUNNER: Optional[Callable[[], Awaitable[bool]]] = None
+_OWNER_BACKFILL_TASK: Optional["asyncio.Task"] = None
+_OWNER_BACKFILL_FAILED_AT: Optional[float] = None
+#: after a failed chain, lookups get the store-down reply for this long before one of them may start a retry (no scan per request)
+OWNER_BACKFILL_RETRY_S = 30.0
+
+
+def set_owner_backfill_runner(runner: Optional[Callable[[], Awaitable[bool]]]) -> None:
+    global _OWNER_BACKFILL_RUNNER, _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT
+    _OWNER_BACKFILL_RUNNER, _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT = runner, None, None
+
+
+def start_owner_backfill() -> Optional["asyncio.Task"]:
+    """The ONE in-flight chain task (started here if none is running and no back-off applies), or None: already done, no runner
+    registered (not the service process), or inside the back-off after a failure. Must be called on the event loop."""
+    global _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT
+    if _OWNER_BACKFILL_DONE or _OWNER_BACKFILL_RUNNER is None:
+        return None
+    task = _OWNER_BACKFILL_TASK
+    if task is not None and not task.done():
+        return task
+    if _OWNER_BACKFILL_FAILED_AT is not None and time.monotonic() - _OWNER_BACKFILL_FAILED_AT < OWNER_BACKFILL_RETRY_S:
+        return None
+    runner = _OWNER_BACKFILL_RUNNER
+
+    async def run() -> bool:
+        global _OWNER_BACKFILL_FAILED_AT
+        try:
+            ok = bool(await runner())
+        except Exception as exc:  # noqa: BLE001 - a failed chain is "not done", never an error into a turn
+            logger.warning("owner backfill chain failed (%s); lookups answer store-down until it succeeds", type(exc).__name__)
+            ok = False
+        if ok:
+            mark_owner_backfill_done()
+            _OWNER_BACKFILL_FAILED_AT = None
+        else:
+            mark_owner_backfill_done(False)
+            _OWNER_BACKFILL_FAILED_AT = time.monotonic()
+        return ok
+    _OWNER_BACKFILL_TASK = asyncio.ensure_future(run())
+    return _OWNER_BACKFILL_TASK
+
+
+async def await_owner_backfill() -> bool:
+    """True once the owner backfill is done (a turn then pays one bool read). Otherwise waits on the SHARED chain task (shielded:
+    a caller's timeout never cancels it); False when it failed, is backing off, or no chain is registered."""
+    if _OWNER_BACKFILL_DONE:
+        return True
+    task = start_owner_backfill()
+    if task is None:
+        return _OWNER_BACKFILL_DONE
+    return bool(await asyncio.shield(task))
 
 
 @contextlib.contextmanager
@@ -3380,6 +3450,24 @@ class MemoryService:
         except Exception as exc:
             raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
 
+    async def list_own_rows_strict(self, *, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
+        """Every row whose ``user_id`` IS ``user_id`` (exact), whatever its status; a storage failure RAISES. Unlike
+        :meth:`list_all_rows_strict` (``user_id`` OR ``wing``, the screen forget walk's scope) it never matches on ``wing``, so a row
+        another member owns that carries this member's wing is never loaded. A row with no ``user_id`` key is not listed."""
+        self._require(user_id, "user_id is required")
+        try:
+            return list(await self._run_sync(self._list_all_rows_sync, user_id, include_expired, True))
+        except Exception as exc:
+            raise MemoryServiceError(f"list_own_rows_strict failed: {exc}") from exc
+
+    @staticmethod
+    def stamp_owner_on_wing_only_rows_sync(col: Any, pairs: list) -> None:
+        """The one-time owner backfill's ONLY write (``zoe_agent.backfill_owner_user_id``, run in a thread at start-up): for each
+        ``(row id, wing)`` set ``user_id`` = that wing and nothing else. Chroma merges an update's metadata key by key, so the
+        document, embedding, ``wing`` and every other key are left as they are. The caller picks the rows (blank ``user_id``: ``zoe_agent.owner_backfill_targets``)."""
+        if pairs:
+            col.update(ids=[rid for rid, _w in pairs], metadatas=[{"user_id": w} for _r, w in pairs])
+
     async def sweep_soft_archive(
         self,
         *, acting: "memory_actor.Acting",
@@ -5663,11 +5751,13 @@ class MemoryService:
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
         return rows
 
-    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
+    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False, owner_only: bool = False) -> list[MemoryRef]:
         col = self._collection()
         # Metadata FIRST, no documents: a row whose ``wing`` matches while its ``user_id`` names another member is dropped here, so
         # no other member's words are ever fetched into this request. Only the owner's own ids then have their documents read.
-        head = col.get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]}, include=["metadatas"])
+        # ``owner_only`` (``list_own_rows_strict``): match ``user_id`` alone, so no wing-matching row of another member is listed.
+        where = {"user_id": user_id} if owner_only else {"$or": [{"user_id": user_id}, {"wing": user_id}]}
+        head = col.get(where=where, include=["metadatas"])
         own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
                if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
         now = datetime.datetime.now(datetime.timezone.utc)

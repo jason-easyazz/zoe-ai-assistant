@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Check the one-time owner backfill (``zoe_agent.backfill_owner_user_id``) against the REAL chromadb library, without pytest.
+
+Run it with the zoe-data service's Python 3.12 venv interpreter (the one with chromadb installed), from the repo root:
+
+    <venv python> -I scripts/maintenance/owner_backfill_real_chroma_check.py
+
+It works ONLY in a fresh temporary directory it creates itself (``tempfile.mkdtemp``; ``--dir`` may name another one, which must
+be an EMPTY directory under the system temp dir, else it refuses), pointed ``MEMPALACE_DATA_DIR`` there before importing anything,
+and deletes it at the end. It never opens the live store. Rows use invented ids. Output names no path (``<temp dir>``).
+
+Asserts: only the wing-only row and the blank-``user_id`` (``""``) row on a member's wing gain ``user_id``; their documents,
+embeddings and other keys are unchanged; the owned row and the ``"zoe"``-wing ownerless rows are byte-identical; the ids file holds
+only those ids, mode 0600; a second run (marker) and a forced
+pass are no-ops; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status; a forced
+pass that fails part-way leaves no marker, so after a restart the unforced pass scans again and gives the re-tagged row its owner.
+Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+
+ZOE_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "services", "zoe-data")
+
+
+def _temp_dir(arg: str | None) -> str:
+    if arg is None:
+        return tempfile.mkdtemp(prefix="owner-backfill-check-")
+    path = os.path.realpath(arg)
+    base = os.path.realpath(tempfile.gettempdir())
+    if os.path.commonpath([path, base]) != base or path == base or not os.path.isdir(path) or os.listdir(path):
+        print("refused: --dir must be an existing EMPTY directory under the system temp dir")
+        sys.exit(2)
+    return path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dir", default=None, help="an empty directory under the system temp dir (default: a new one)")
+    work = _temp_dir(ap.parse_args().dir)
+    os.environ["MEMPALACE_DATA_DIR"] = os.path.join(work, "palace")      # before any import: never the live store
+    sys.path.insert(0, os.path.realpath(ZOE_DATA))
+    try:
+        try:
+            import chromadb
+        except ImportError:
+            print("refused: chromadb is not importable by this interpreter (use the zoe-data service's venv python)")
+            return 2
+        import zoe_agent
+
+        print(f"chromadb {chromadb.__version__}; store in <temp dir>")
+        client = chromadb.PersistentClient(path=os.path.join(work, "chroma"),
+                                           settings=chromadb.Settings(anonymized_telemetry=False))
+        col = client.get_or_create_collection("demo_drawers", embedding_function=None)
+        rows = {
+            "demo-wing-only": ("User keeps a demo kayak", {"wing": "demo-member", "status": "approved", "room": "hobbies"}),
+            "demo-owned": ("User reads demo novels",
+                           {"user_id": "demo-member", "wing": "demo-member", "status": "approved", "room": "books"}),
+            "demo-shared": ("User liked the demo radio", {"wing": "zoe", "status": "approved", "room": "media"}),
+            "demo-empty-owner": ("User flies a demo glider",
+                                 {"user_id": "", "wing": "demo-member", "status": "approved", "room": "hobbies"}),
+            "demo-shared-empty": ("User liked the demo gramophone",
+                                  {"user_id": "", "wing": "zoe", "status": "approved", "room": "media"}),
+        }
+        col.add(ids=list(rows), documents=[d for d, _ in rows.values()], metadatas=[m for _, m in rows.values()],
+                embeddings=[[0.1, 0.2, 0.3]] * len(rows))
+
+        def snap() -> dict:
+            got = col.get(ids=list(rows), include=["documents", "metadatas", "embeddings"])
+            return {r: (d, dict(m), [float(x) for x in e])
+                    for r, d, m, e in zip(got["ids"], got["documents"], got["metadatas"], got["embeddings"])}
+
+        results = []
+
+        def check(check_label: str, ok: bool) -> None:      # a fixed label of this script's own check, never stored words
+            results.append(ok)
+            print(("PASS " if ok else "FAIL ") + check_label)
+
+        data = os.path.join(work, "palace")
+        before = snap()
+        check("first run touches exactly two rows", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 2)
+        after = snap()
+        doc, meta, emb = after["demo-wing-only"]
+        check("wing-only row: document unchanged", doc == before["demo-wing-only"][0])
+        check("wing-only row: embedding unchanged", emb == before["demo-wing-only"][2])
+        check("wing-only row: metadata = before + user_id only",
+              meta == {**before["demo-wing-only"][1], "user_id": "demo-member"})
+        doc, meta, emb = after["demo-empty-owner"]
+        check("empty user_id row: document and embedding unchanged",
+              doc == before["demo-empty-owner"][0] and emb == before["demo-empty-owner"][2])
+        check("empty user_id row: metadata = before with user_id = wing only",
+              meta == {**before["demo-empty-owner"][1], "user_id": "demo-member"})
+        check("owned row byte-identical", after["demo-owned"] == before["demo-owned"])
+        check("zoe-wing ownerless row byte-identical", after["demo-shared"] == before["demo-shared"])
+        check("zoe-wing empty user_id row byte-identical", after["demo-shared-empty"] == before["demo-shared-empty"])
+        ids_path = os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)
+        check("ids file holds only those ids, mode 0600",
+              sorted(open(ids_path).read().split()) == ["demo-empty-owner", "demo-wing-only"] and (os.stat(ids_path).st_mode & 0o777) == 0o600)
+        check("second run (marker present) is a no-op", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0)
+        check("a forced pass finds no target",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=True) == 0)
+        check("store unchanged by the later runs", snap() == after)
+        # the race inside v2: a row erased between its scan and its update is skipped by the update, never re-created
+        from memory_service import MemoryService
+
+        # (an id that is not in the collection is exactly what an erased row is to the update; this script removes nothing)
+        gone = "demo-erased"
+        MemoryService.stamp_owner_on_wing_only_rows_sync(col, [(gone, "demo-member")])
+        check("an update of an erased row does not bring it back", col.get(ids=[gone])["ids"] == [])
+        # ... and a row rejected meanwhile keeps its status and words (only user_id may be added)
+        col.update(ids=["demo-owned"], metadatas=[{"status": "rejected"}])
+        mid = snap()["demo-owned"]
+        MemoryService.stamp_owner_on_wing_only_rows_sync(col, [("demo-owned", "demo-member")])
+        check("a rejected row keeps its status and words", snap()["demo-owned"] == mid)
+        # a FORCED pass (v1 re-tagged a row this start) that fails part-way, then a restart: the old marker went first, so the
+        # next (unforced) start scans again and finishes, instead of trusting a stale marker
+        marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+        col.add(ids=["demo-moved"], documents=["User keeps demo bees"], metadatas=[{"wing": "zoe", "status": "approved"}],
+                embeddings=[[0.1, 0.2, 0.3]])
+        col.update(ids=["demo-moved"], metadatas=[{"wing": "demo-member"}])         # what v1 does: wing only, no user_id
+
+        class _FailingUpdate:                                                         # the real collection, but its update fails
+            def get(self, **kw):
+                return col.get(**kw)
+
+            def update(self, **_kw):
+                raise RuntimeError("store hiccup")
+        check("a failed forced pass does not finish",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=_FailingUpdate(), force=True) is None)
+        check("a failed forced pass leaves no marker", not os.path.exists(marker))
+        check("after a restart the unforced pass scans again and finishes",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1 and os.path.exists(marker))
+        moved = col.get(ids=["demo-moved"], include=["metadatas"])["metadatas"][0]
+        check("the re-tagged row now has its owner", moved.get("user_id") == "demo-member" and moved.get("wing") == "demo-member")
+        print("ALL PASS" if all(results) else "SOME FAILED")
+        return 0 if all(results) else 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

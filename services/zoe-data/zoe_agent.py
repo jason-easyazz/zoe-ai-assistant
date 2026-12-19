@@ -34,7 +34,7 @@ import os
 import re
 import subprocess
 import time
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Optional
 
 import user_erase_gate as _erase_gate
 
@@ -4406,3 +4406,111 @@ def migrate_mempalace_legacy_records(default_user_id: str = "family-admin") -> N
         pass  # chromadb not installed — nothing to migrate
     except Exception as exc:
         logger.warning("mempalace migration failed (non-fatal): %s", exc)
+
+
+# ── One-time owner backfill (v2): a wing-only row gets ``user_id`` = its wing ─────────────────────────────────────────────────
+
+#: the done-marker and the undo list (row ids only, 0600) sit beside v1's marker in the MemPalace data directory
+_OWNER_BACKFILL_DONE = ".migration_v2_owner_user_id_done"
+_OWNER_BACKFILL_IDS = ".migration_v2_owner_user_id_ids"
+#: the shared pre-ownership wing: never an owner
+_SHARED_WING = "zoe"
+_OWNER_BACKFILL_PAGE = 500
+
+
+def owner_backfill_targets(metas_by_id: list) -> list:
+    """``[(id, wing)]`` of the rows the backfill may touch: a BLANK owner (no ``user_id`` key, or ``None``, ``""`` or whitespace-only -
+    ownership and ``review()`` fall back to ``wing`` for these, so the strict lookup must reach them too), and a ``wing`` that is a
+    non-empty string and not the shared ``"zoe"`` wing. A row with a real (non-blank) ``user_id`` is never a target. Pure; the ONE
+    target definition for the pass, its confirming scan (hence the done-marker) and the forced pass after v1."""
+    out = []
+    for rid, meta in metas_by_id:
+        if not isinstance(meta, dict):
+            continue
+        owner = meta.get("user_id")
+        if owner is not None and not (isinstance(owner, str) and not owner.strip()):
+            continue
+        wing = meta.get("wing")
+        if isinstance(wing, str) and wing.strip() and wing.strip().lower() != _SHARED_WING:
+            out.append((rid, wing))
+    return out
+
+
+def invalidate_owner_backfill_marker(data_dir: Optional[str] = None) -> bool:
+    """Remove v2's done-marker so the next v2 run scans again. True = the marker is now absent (removed, or never there); False =
+    it could not be removed (the caller must not treat the owner backfill as done). Its ABSENCE is the durable record that a v2
+    pass is owed: v1's gate calls this after v1 ran, and a forced v2 pass calls it before it scans, so a crash or a failed pass
+    can never leave an old marker trusted on the next start. Never raises."""
+    try:
+        os.remove(os.path.join(data_dir or _MEMPALACE_DATA, _OWNER_BACKFILL_DONE))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("mempalace owner backfill marker not removed (pass stays owed): %s", type(exc).__name__)
+        return False
+    return True
+
+
+def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
+    """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the
+    member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
+
+    Only the ``user_id`` key is written (``col.update(ids, metadatas=[{"user_id": wing}])``: Chroma merges an update's metadata key
+    by key and leaves documents, embeddings and every other key as they are), so wing, words and the rest are never changed. The
+    rows are found by a metadata-only paged scan (Chroma's filter cannot test a key's absence). The touched ids (ids only) are
+    written to a 0600 file beside the done-marker BEFORE the update, so the step can be undone. Logs a COUNT only. The done-marker
+    is written only after every update succeeded: a failure part-way leaves no marker and the next start retries (rows already
+    given a ``user_id`` are then no longer targets). ``force``: run a pass even though the marker exists (v1 has just re-tagged rows
+    this process, which may have made new wing-only rows); a forced pass first removes the old marker and clears the in-process
+    done-bool, so only a fully confirmed pass leaves a marker (if the marker cannot be removed, it returns None). Never raises; returns the count, or None when it did not finish. Whether
+    lookups may rely on it is the start-up chain's call (``main._owner_backfill_chain`` -> ``memory_service`` done-bool)."""
+    base = data_dir or _MEMPALACE_DATA
+    done = os.path.join(base, _OWNER_BACKFILL_DONE)
+    if not force and os.path.exists(done):     # the start-up check (in a thread): already complete
+        return 0
+    try:
+        from memory_service import MemoryService, collection_op, get_drawers_collection, mark_owner_backfill_done
+
+        if force:     # the old marker goes BEFORE any scan or write: a pass that fails from here on leaves no marker to trust
+            mark_owner_backfill_done(False)
+            if not invalidate_owner_backfill_marker(base):
+                return None
+
+        def scan(c) -> list:
+            found: list = []
+            offset = 0
+            while True:
+                page = c.get(include=["metadatas"], limit=_OWNER_BACKFILL_PAGE, offset=offset)
+                ids = page.get("ids") or []
+                found.extend(owner_backfill_targets(list(zip(ids, page.get("metadatas") or []))))
+                if len(ids) < _OWNER_BACKFILL_PAGE:
+                    return found
+                offset += len(ids)
+
+        with collection_op():
+            c = col if col is not None else get_drawers_collection(base)
+            targets = scan(c)
+            if targets:
+                os.makedirs(base, exist_ok=True)
+                ids_path = os.path.join(base, _OWNER_BACKFILL_IDS)
+                fd = os.open(ids_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a") as fh:
+                    fh.write("".join(f"{rid}\n" for rid, _w in targets))
+                os.chmod(ids_path, 0o600)
+                for i in range(0, len(targets), _OWNER_BACKFILL_PAGE):
+                    chunk = targets[i:i + _OWNER_BACKFILL_PAGE]
+                    MemoryService.stamp_owner_on_wing_only_rows_sync(c, chunk)
+            # offset paging is not a snapshot (a delete between pages can shift an unscanned row past the next offset): the marker
+            # is written only when a FULL confirming scan finds no target left; otherwise the next start runs again
+            if scan(c):
+                raise RuntimeError("a wing-only row is still unmigrated after the pass")
+        os.makedirs(base, exist_ok=True)
+        with open(done, "w") as fh:
+            fh.write(f"backfilled {len(targets)} rows\n")
+        logger.info("mempalace: owner backfill set user_id on %d wing-only rows", len(targets))
+        return len(targets)
+    except ImportError:
+        return None
+    except Exception as exc:  # noqa: BLE001 - never into start-up; no marker, so the next start retries
+        logger.warning("mempalace owner backfill did not finish (non-fatal, retries next start): %s", type(exc).__name__)
+        return None

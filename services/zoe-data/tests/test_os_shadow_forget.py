@@ -1203,6 +1203,10 @@ def callers(kernel, monkeypatch):
             # the screen forget's complete history read (``memory_space._retired_index``): every row of the member, any status
             return [r for r in self.rows.values() if r.metadata["user_id"] == user_id]
 
+        async def list_own_rows_strict(self, *, user_id, include_expired=False):
+            # provenance's own-row lookup (``provenance_answers._own_row``): rows whose ``user_id`` is the member, never by wing
+            return [r for r in self.rows.values() if r.metadata["user_id"] == user_id]
+
         async def review(self, rid, *, decision, **kwargs):
             self.reviews.append(rid)
             self.rows[rid].metadata.update(status="rejected" if decision == "reject" else "archived", review_note=kwargs.get("note"))
