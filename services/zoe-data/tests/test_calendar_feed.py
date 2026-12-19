@@ -610,7 +610,8 @@ def test_an_empty_feed_deletes_nothing_until_it_repeats(db):
 def test_a_recovered_feed_clears_the_pending_suspect_so_an_isolated_empty_body_is_held_again(db):
     """Review thread: A -> empty -> A (a 304 on A's validators) -> empty must NOT delete: the 304 says the provider is back on the
     accepted feed, so the empty body's pending confirmation is dropped and the next empty body is held again. Confirmation needs
-    two CONSECUTIVE identical suspect bodies. Control: with the suspect kept through a 304 (the reviewed code) all 3 are deleted."""
+    two CONSECUTIVE identical suspect bodies. Control: with the suspect kept through a 304 (the reviewed code) all 3 are deleted.
+    The recovery fetch is unconditional (see the stale-validators test below)."""
     a = account()
     f = Feed(ics(*THREE))
     sync(a, f)
@@ -619,13 +620,34 @@ def test_a_recovered_feed_clears_the_pending_suspect_so_an_isolated_empty_body_i
     assert sync(a, f).error_code == "suspect_empty"
     f.body = full
     r = sync(a, f)
-    assert (r.outcome, f.etags[-1] == f.etag) == ("ok", True)                       # A's validators were kept: a 304
+    assert (r.outcome, f.etags[-1]) == ("ok", None)                                 # A's validators were dropped: a full fetch
     f.body = ics()
     r = sync(a, f)
     assert (r.outcome, r.error_code, r.counts.get("deleted", 0)) == ("partial", "suspect_empty", 0)
     assert db.one("SELECT COUNT(*) FROM events") == 3
     r = sync(a, f)                                                                  # now it repeats: confirmed
     assert (r.outcome, r.counts.get("deleted")) == ("ok", 3)
+
+
+@needs_ics
+def test_a_suspect_body_drops_the_accepted_validators_so_recovery_reconciles_in_full(db):
+    """Review thread: a held suspect body has already rewritten the surviving events; if the cursor kept A's ETag and digest, the
+    provider's return to A answered 304 and the rewritten event stayed served. The validators and digest are dropped when a
+    suspect body is written, so the recovery fetch is unconditional and restores A. Control: keeping them leaves the wrong title."""
+    a = account()
+    many = [vevent(f"s{i}@example.test", f"Fixture {i}", f"202612{10 + i % 15:02d}T010000Z", f"202612{10 + i % 15:02d}T020000Z")
+            for i in range(30)]
+    f = Feed(ics(*many))
+    sync(a, f)
+    full = f.body
+    f.body = ics(vevent("s0@example.test", "Changed by a bad body", "20261210T010000Z", "20261210T020000Z"), *many[1:3])
+    assert sync(a, f).error_code == "suspect_empty"
+    assert db.one("SELECT COUNT(*) FROM events WHERE title = 'Changed by a bad body'") == 1
+    f.body = full
+    r = sync(a, f)
+    assert (r.outcome, f.etags[-1]) == ("ok", None)                                 # no validators: not a 304
+    assert db.one("SELECT COUNT(*) FROM events WHERE title = 'Changed by a bad body'") == 0
+    assert db.one("SELECT COUNT(*) FROM events") == 30
 
 
 @needs_ics
@@ -1363,6 +1385,50 @@ def test_abandoned_fetches_are_bounded(db, monkeypatch):
             await asyncio.sleep(0.01)
         r = await feed.sync_account(b, lambda req: feed.FetchResult("server_error"), run_mode="on", now=NOW)
         assert (r.error_class, r.detail) == ("provider", None)                                      # below it again: it runs
+    run(scenario())
+
+
+def test_concurrent_async_fetches_reserve_capacity_before_they_start(db, monkeypatch):
+    """Review thread: the capacity check counted only ABANDONED tasks, so any number of concurrent syncs all passed it and could
+    then all be abandoned past the bound. A slot is reserved before the fetch starts and released on every exit path."""
+    monkeypatch.setattr(feed, "MAX_ABANDONED_FETCHES", 2)
+    accts = [account(f"user{i}", f"subject-{i}") for i in range(5)]
+
+    async def scenario():
+        release, started = asyncio.Event(), []
+
+        async def fetcher(req):
+            started.append(req.account_id)
+            await release.wait()
+            return feed.FetchResult("server_error")
+        try:
+            tasks = [asyncio.ensure_future(feed.sync_account(x, fetcher, run_mode="on", now=NOW)) for x in accts]
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            assert len(started) == 2 and feed._inflight == 2                                       # only the bound ever started
+        finally:
+            release.set()
+        reports = await asyncio.gather(*tasks)
+        assert sorted(r.detail or "" for r in reports) == ["", "", "fetch_capacity", "fetch_capacity", "fetch_capacity"]
+        assert feed._inflight == 0 and not feed._tasks                                             # every exit released its slot
+        # the slot is also released on error and on cancellation
+        async def boom(req):
+            raise RuntimeError("x")
+        await feed.sync_account(accts[0], boom, run_mode="on", now=NOW)
+        assert feed._inflight == 0
+        async def slow(req):
+            await asyncio.sleep(30)
+        hang = asyncio.ensure_future(feed.sync_account(accts[1], slow, run_mode="on", now=NOW))
+        await asyncio.sleep(0.05)
+        assert feed._inflight == 1
+        hang.cancel()
+        await asyncio.gather(hang, return_exceptions=True)
+        assert feed._inflight == 0
+        for t in list(feed._tasks):
+            for _ in range(100):
+                if not feed._tasks:
+                    break
+                await asyncio.sleep(0.01)
     run(scenario())
 
 

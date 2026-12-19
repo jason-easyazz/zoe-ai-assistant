@@ -177,6 +177,7 @@ class FetchTimeout(Exception):
 _outstanding: set = set()
 _tasks: dict = {}                 # abandoned async fetch task -> account id (the strong reference that keeps it alive)
 _threads: dict = {}               # sync fetch future still running -> account id
+_inflight = 0                     # async fetches reserved a slot and not yet returned (they may still be abandoned into _tasks)
 _lock = threading.Lock()          # thread callbacks touch these too
 _pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
@@ -606,6 +607,31 @@ def _abandon(task: "asyncio.Task", account_id: str) -> None:
     task.add_done_callback(functools.partial(_task_done, account_id))
 
 
+def _is_async(fetcher: Any) -> bool:
+    return inspect.iscoroutinefunction(fetcher) or inspect.iscoroutinefunction(getattr(fetcher, "__call__", None))
+
+
+def _reserve_slot(fetcher: Any) -> bool:
+    """Check-and-reserve async fetch capacity in one step (no await between them), counting fetches still running as well as
+    abandoned ones, so concurrent syncs cannot together exceed ``MAX_ABANDONED_FETCHES``. A thread fetcher needs no slot."""
+    global _inflight
+    if not _is_async(fetcher):
+        with _lock:
+            return len(_tasks) < MAX_ABANDONED_FETCHES
+    with _lock:
+        if len(_tasks) + _inflight >= MAX_ABANDONED_FETCHES:
+            return False
+        _inflight += 1
+        return True
+
+
+def _release_slot(fetcher: Any) -> None:
+    global _inflight
+    if _is_async(fetcher):
+        with _lock:
+            _inflight = max(0, _inflight - 1)
+
+
 async def _fetch(fetcher: Fetcher, req: FetchRequest, timeout: float) -> FetchResult:
     """The fetch under the engine's bound (see the module docstring). Raises ``FetchTimeout`` at the bound."""
     aid = req.account_id
@@ -613,7 +639,7 @@ async def _fetch(fetcher: Fetcher, req: FetchRequest, timeout: float) -> FetchRe
         _outstanding.add(aid)
     deadline = time.monotonic() + timeout
     try:
-        if inspect.iscoroutinefunction(fetcher) or inspect.iscoroutinefunction(getattr(fetcher, "__call__", None)):
+        if _is_async(fetcher):
             res = await _bounded(fetcher(req), timeout, aid)
         else:
             cf = _fetch_pool().submit(fetcher, req)
@@ -721,7 +747,7 @@ async def _sync_once(account_id: str, fetcher: Fetcher, *, run_mode: Optional[st
     if account_id in _outstanding:                # its last fetch has not returned: never stack another on a stuck call
         rep.detail = "fetch_outstanding"
         return await failed("network", None)
-    if len(_tasks) >= MAX_ABANDONED_FETCHES:      # too many abandoned fetches still running: start no more until they end
+    if not _reserve_slot(fetcher):                # too many async fetches abandoned or reserved: start no more until they end
         rep.detail = "fetch_capacity"
         return await failed("network", None)
     # the stored digest is keyed by the window's first day: on a new day the validators are NOT sent, so a byte-identical feed is
@@ -731,7 +757,10 @@ async def _sync_once(account_id: str, fetcher: Fetcher, *, run_mode: Optional[st
     req = FetchRequest(account_id, *((cursor.get("etag"), cursor.get("last_modified")) if same_window else (None, None)), cap)
     bound = min(FETCH_TIMEOUT_S, fetch_timeout_s) if fetch_timeout_s else FETCH_TIMEOUT_S
     try:
-        res = await _fetch(fetcher, req, bound)
+        try:
+            res = await _fetch(fetcher, req, bound)
+        finally:
+            _release_slot(fetcher)                # after any abandon has registered the task in _tasks: no gap in the count
     except TypeError:
         raise
     except FetchTimeout:
@@ -822,7 +851,10 @@ async def _sync_once(account_id: str, fetcher: Fetcher, *, run_mode: Optional[st
             rep.counts["suppressed"] = rep.counts.get("suppressed", 0) + len(local_sup)
         await _write_items(run, uid, cal_id, {k: v for k, v in items.items() if k not in local_sup}, stored, now, rep)
         if guard and not confirmed:
-            new_cursor = dict(cursor, suspect=sha, v=PARSER_VERSION)
+            # the body's changes to surviving events are already written, so the accepted validators and digest are dropped:
+            # on recovery the provider cannot answer 304 against them, the next fetch is unconditional and reconciles in full
+            new_cursor = {k: v for k, v in cursor.items() if k not in ("etag", "last_modified", "sha")}
+            new_cursor.update(suspect=sha, v=PARSER_VERSION)
 
             async def hold(db, _w):
                 await _mark_success(db, cal_id, new_cursor, now, "partial")
