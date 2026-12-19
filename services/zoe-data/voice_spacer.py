@@ -59,6 +59,9 @@ DISCLOSURE_CLASSES = frozenset({"affect", "health", "grief", "family_conflict"})
 FAST_LANE_TTFT_S = 0.5
 #: how many of a panel's last lines ``pick`` avoids (it falls back to fewer when the pool is too small to avoid them all).
 RECENT_PER_PANEL = 2
+#: the early acknowledgement avoids the panel's last THREE lines (deep dive 2026-12-05: a repeat within three reads as a tic)
+ACK_RECENT = 3
+_KEEP_RECENT = max(RECENT_PER_PANEL, ACK_RECENT)
 _MAX_PANELS = 128
 
 _recent: "OrderedDict[str, list[str]]" = OrderedDict()
@@ -146,8 +149,9 @@ def tool_ack_pool(domain: str, lang: str = "en") -> list[str]:
 
 
 # ── no repeats ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
-def pick(pool: list[str], panel_key: str, *, rng: Optional[random.Random] = None) -> Optional[str]:
-    """One line from ``pool`` that is not one of the panel's last ``RECENT_PER_PANEL`` lines (fewer when the pool is too small to
+def pick(pool: list[str], panel_key: str, *, rng: Optional[random.Random] = None,
+         avoid_last: int = RECENT_PER_PANEL) -> Optional[str]:
+    """One line from ``pool`` that is not one of the panel's last ``avoid_last`` lines (fewer when the pool is too small to
     avoid them all; never the very last one unless it is the only line there is). Remembers the choice. ``None`` for an empty pool."""
     lines = [p for p in pool if p and p.strip()]
     if not lines:
@@ -155,14 +159,14 @@ def pick(pool: list[str], panel_key: str, *, rng: Optional[random.Random] = None
     key = (panel_key or "-")[:80]
     recent = _recent.get(key, [])
     chosen: Optional[str] = None
-    for avoid in range(min(RECENT_PER_PANEL, len(recent)), -1, -1):
+    for avoid in range(min(max(0, int(avoid_last)), len(recent)), -1, -1):
         banned = set(recent[len(recent) - avoid:]) if avoid else set()
         options = [p for p in lines if p not in banned]
         if options:
             chosen = (rng or _rng).choice(options)
             break
     chosen = chosen or lines[0]
-    _recent[key] = (recent + [chosen])[-RECENT_PER_PANEL:]
+    _recent[key] = (recent + [chosen])[-_KEEP_RECENT:]
     _recent.move_to_end(key)
     while len(_recent) > _MAX_PANELS:
         _recent.popitem(last=False)
@@ -176,9 +180,135 @@ def last_line(panel_key: str) -> Optional[str]:
 
 def reset() -> None:
     _recent.clear()
+    _last_brain.clear()
+    _last_warm.clear()
+    _acked_last.clear()
+
+
+# ── the predicted wait (ZOE_ACK_CACHED / ZOE_ACK_CHAT) ───────────────────────────────────────────────────────────────────────
+# Asked at the start of a brain turn, before the context is built: how long until the first CONTENT audio? Signals known then:
+#   * cache warmth: a brain dispatch on this panel within WARM_GAP_S, or a wake prewarm within WARM_PREWARM_S, keeps the
+#     brain's prompt prefix hot (deep dive 2026-12-05, 72 brain turns: TTFT p50 1.76 s with a turn <30 s before, 2.61 s first in
+#     a session);
+#   * a tool is needed: a tool-class router domain (people / lists / music / memory ... measured p50 4.1-6.4 s);
+#   * prompt size: the words' length (>= 40 characters: a little slower);
+#   * a fast lane (identity / recall-floor question answered from the account or the packet: ~0.5 s).
+# Plus first-sentence synthesis + transport (~0.6 s p50, the deep dive's residual). Measured against the 72 live brain turns
+# (scripts/perf/ack_wait_predictor_eval.py): at the 2.0 s chat threshold 88 % agree with the real first-content time (63 true
+# slow, 9 acks on turns whose content came 1.5-2 s after the slot, 0 slow turns missed); at the 1.2 s tool threshold 100 % (72 of 72).
+PRED_WARM_TTFT_S = 1.8
+PRED_COLD_TTFT_S = 2.6
+PRED_TOOL_EXTRA_S = 1.0
+PRED_LONG_TEXT_EXTRA_S = 0.2
+PRED_LONG_TEXT_CHARS = 40
+PRED_SYNTH_S = 0.6
+WARM_GAP_S = 30.0
+WARM_PREWARM_S = 15.0
+#: an acknowledgement on the previous brain turn is forgotten after this long (a new conversation may ack again at once)
+ACK_IN_A_ROW_S = 120.0
+
+_last_brain: "OrderedDict[str, float]" = OrderedDict()
+_last_warm: "OrderedDict[str, float]" = OrderedDict()
+_acked_last: "OrderedDict[str, float]" = OrderedDict()
+
+
+def _stamp(d: "OrderedDict[str, float]", panel_key: str, at: Optional[float] = None) -> None:
+    import time as _t
+
+    key = (panel_key or "-")[:80]
+    d[key] = _t.monotonic() if at is None else at
+    d.move_to_end(key)
+    while len(d) > _MAX_PANELS:
+        d.popitem(last=False)
+
+
+def note_brain_dispatch(panel_key: str, at: Optional[float] = None) -> None:
+    """A brain call left for ``panel_key`` (its prompt prefix is now warm)."""
+    _stamp(_last_brain, panel_key, at)
+
+
+def note_prewarm(panel_key: str, at: Optional[float] = None) -> None:
+    """The wake prewarm warmed the brain for ``panel_key``."""
+    _stamp(_last_warm, panel_key, at)
+
+
+def predict_wait_s(domain: str, text: str, panel_key: str, *, fast: bool = False, now: Optional[float] = None) -> float:
+    """Predicted seconds from the start of a brain turn to its first content audio (see the block comment above)."""
+    import time as _t
+
+    if fast:
+        return FAST_LANE_TTFT_S + PRED_SYNTH_S
+    now = _t.monotonic() if now is None else now
+    key = (panel_key or "-")[:80]
+    last_b, last_w = _last_brain.get(key), _last_warm.get(key)
+    warm = (last_b is not None and now - last_b < WARM_GAP_S) or (last_w is not None and now - last_w < WARM_PREWARM_S)
+    t = PRED_WARM_TTFT_S if warm else PRED_COLD_TTFT_S
+    if (domain or "").strip().lower() in DOMAIN_FAMILY:
+        t += PRED_TOOL_EXTRA_S
+    if len((text or "").strip()) >= PRED_LONG_TEXT_CHARS:
+        t += PRED_LONG_TEXT_EXTRA_S
+    return t + PRED_SYNTH_S
+
+
+def ack_min_wait_s() -> float:
+    try:
+        from typed_env import flag
+
+        return max(0.0, float(flag("ZOE_ACK_MIN_WAIT_S")))
+    except Exception:  # noqa: BLE001
+        return 1.2
+
+
+def ack_chat_min_wait_s() -> float:
+    try:
+        from typed_env import flag
+
+        return max(0.0, float(flag("ZOE_ACK_CHAT_MIN_WAIT_S")))
+    except Exception:  # noqa: BLE001
+        return 2.0
+
+
+def ack_chat_enabled() -> bool:
+    try:
+        from typed_env import flag
+
+        return bool(flag("ZOE_ACK_CHAT"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def asks_something(text: str, lang: str = "en") -> bool:
+    """The words ask a question: a trailing "?" or a first word in the lexicon's ``spacer.question_starts``."""
+    raw = (text or "").strip()
+    if raw.endswith(("?", "？")):
+        return True
+    toks = _WORD_RE.findall(raw.lower().replace("’", "'"))
+    starts = {str(w).lower() for w in (_section(lang).get("question_starts") or [])}
+    return bool(toks) and toks[0] in starts
+
+
+def chat_pool(text: str, lang: str = "en") -> list[str]:
+    """The soft chat starters: the question family when the words ask something, else the neutral one (never "Good question."
+    after a statement)."""
+    fam = (_section(lang).get("families") or {})
+    return list(fam.get("chat_question" if asks_something(text, lang) else "chat") or [])
+
+
+def repair_line(panel_key: str, lang: str = "en") -> Optional[str]:
+    """A short "Sorry?" line (``spacer.repair``) that is not one of the panel's last three. ``None`` when the pool is empty."""
+    return pick(list(_section(lang).get("repair") or []), panel_key, avoid_last=ACK_RECENT)
 
 
 # ── the turn ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _count(kind: str, outcome: str) -> None:
+    try:
+        from voice_metrics import voice_ack_count
+
+        voice_ack_count.labels(kind=kind, outcome=outcome).inc()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def is_disclosure(text: str, user_id: str = "") -> bool:
     """True when the turn discloses something emotional or personal: a restraint class (affect / health / grief / family
     conflict, ``restraint.classify``) or the continuity shape of a first-person feeling (``zoe_flue_client.is_continuity_turn``).
@@ -344,6 +474,69 @@ class SpacerTurn:
         if line is None:
             self.release(source)
         return line
+
+    def early_ack(self, *, now: Optional[float] = None) -> "Optional[tuple[str, str, float]]":
+        """The early acknowledgement for this brain turn (``ZOE_ACK_CACHED``): ``(line, kind, predicted_wait_s)`` or None.
+
+        Asked right after routing, before the brain context is built, so the line can be played from the pre-rendered bank
+        while the brain works. ``kind`` is ``tool_ack`` (a tool-class domain, with ``ZOE_FIRST_SOUND_TOOL_ACK`` on: the same
+        pools and corroboration rule as the dispatch-time ack) or ``chat`` (``ZOE_ACK_CHAT``: a soft, non-committal starter).
+        Silence when: another spacer holds the turn, the turn is a disclosure (the emotional / personal detector the other
+        spacers use), the previous brain turn on this panel was acknowledged (never two in a row), a fast lane answers, or the
+        predicted wait is under the threshold (``ZOE_ACK_MIN_WAIT_S`` for tools, ``ZOE_ACK_CHAT_MIN_WAIT_S`` for chat).
+        Claims the turn when it returns a line; records whether this turn was acknowledged. Never raises."""
+        import time as _t
+
+        try:
+            now = _t.monotonic() if now is None else now
+            key = (self.panel_key or "-")[:80]
+            domain = (self.domain or "").strip().lower()
+            if domain in DOMAIN_FAMILY:
+                from voice_first_sound import tool_ack_enabled
+
+                kind = "tool_ack" if tool_ack_enabled() else ""
+            elif domain == "chat":
+                kind = "chat" if ack_chat_enabled() else ""
+            else:
+                kind = ""            # router off / unknown domain: nothing is known about the wait
+            if not kind:
+                return None
+            wait = predict_wait_s(domain, self.text, self.panel_key, fast=self.fast, now=now)
+            reason = None
+            if self.spoken:
+                reason = f"already_spoken:{self.spoken}"
+            elif self.disclosure:
+                reason = "disclosure"
+            elif self.fast:
+                reason = "fast_lane"
+            elif (prev := _acked_last.get(key)) is not None and now - prev < ACK_IN_A_ROW_S:
+                reason = "previous_turn_acked"
+            elif wait < (ack_min_wait_s() if kind == "tool_ack" else ack_chat_min_wait_s()):
+                reason = "fast_predicted"
+            if reason:
+                _acked_last.pop(key, None)    # this turn stays silent: the next one may acknowledge again
+                logger.info("ACK skip kind=%s reason=%s domain=%s predicted_wait_ms=%d", kind, reason, domain or "-",
+                            int(wait * 1000))
+                _count(kind, f"skip:{reason.split(':')[0]}")
+                return None
+            if not self.claim("early_ack"):
+                return None
+            pool = self._domain_pool(tool_ack_pool) if kind == "tool_ack" else chat_pool(self.text, self.lang)
+            line = pick(pool, self.panel_key, avoid_last=ACK_RECENT)
+            if line is None:
+                self.release("early_ack")
+                return None
+            _stamp(_acked_last, self.panel_key, now)
+            return line, kind, wait
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("voice_spacer: early_ack failed: %s", type(exc).__name__)
+            return None
+
+    def ack_not_spoken(self) -> None:
+        """The early acknowledgement could not be played (no pre-rendered audio yet): give the turn's spacer back and do not
+        count this turn as acknowledged."""
+        self.release("early_ack")
+        _acked_last.pop((self.panel_key or "-")[:80], None)
 
     def tool_filler_line(self, templated: str) -> Optional[str]:
         """The line for a brain tool-call sentinel: ``templated`` (the tool-specific line) unless it repeats the panel's last
