@@ -574,17 +574,21 @@ def fit_panel(tree: dict) -> dict:
 # ── the late action ──────────────────────────────────────────────────────────
 
 def note_turn(panel_id: str, turn_key: str) -> None:
-    """A new turn started on ``panel_id``: any card still being composed for the previous one is abandoned."""
+    """A new turn started on ``panel_id``: any card still being composed OR SENT for the previous one is abandoned.
+
+    The cancel is what keeps an old card from landing after the newer turn: ``_run``'s newest-turn check is followed by
+    an awaited fan-out, and a check alone cannot stop a send already past it. So the cancel comes first, before anything
+    else here that could fail and skip it."""
     try:
         if not enabled() or not panel_id:
             return
         _latest[panel_id] = str(turn_key)
-        if mode() == "model":
-            _kick_own_refresh()                 # warm the address cache off the loop before this turn's offer asks
         task = _tasks.pop(panel_id, None)
         if task is not None and not task.done():
-            task.cancel()                       # model mode: closing the request frees the composer's slot
+            task.cancel()                       # mid-compose or mid-send; model mode: also frees the composer's slot
             _count("cancelled")
+        if mode() == "model":
+            _kick_own_refresh()                 # warm the address cache off the loop before this turn's offer asks
     except Exception as exc:  # noqa: BLE001 - never a reason for a turn to fail
         logger.debug("panel compose note_turn failed (non-fatal): %s", exc)
 

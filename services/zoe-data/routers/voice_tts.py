@@ -285,11 +285,15 @@ def _real_user_or_none(value) -> Optional[str]:
     return cleaned
 
 
-def _compose_viewer_verified(speaker_verified: Optional[bool], scope_user) -> bool:
+def _compose_viewer_verified(speaker_verified: Optional[bool], voice_member, scope_user) -> bool:
     """For ``panel_compose``'s private-answer gate: a member whose VOICE passed the speaker gate this turn
-    (``_speaker_verdict`` is True) and who is the turn's scope member. A fresh panel PIN session alone does not
-    count: the voice at the panel may be someone else, so a private answer stays text."""
-    return speaker_verified is True and bool(_real_user_or_none(scope_user))
+    (``_speaker_verdict`` is True) and who IS the turn's scope member (the same id, not merely both set). A fresh
+    panel PIN session alone does not count: the voice at the panel may be someone else, so a private answer stays
+    text. A guest sentinel or an empty id never matches."""
+    if speaker_verified is not True:
+        return False
+    voice = _real_user_or_none(voice_member)
+    return voice is not None and voice == _real_user_or_none(scope_user)
 
 
 def _get_or_create_voice_session(panel_id: str) -> str:
@@ -4029,6 +4033,7 @@ async def voice_command(
     import voice_session as _voice_session
 
     _by_claim = False
+    _voice_member: Optional[str] = None      # the member the speaker gate matched THIS turn (composed-card viewer check)
     if not identified_user_id:
         # Panels that match speaker profiles locally send a claim + score; the
         # threshold decision stays server-side so a panel can never lower it,
@@ -4038,6 +4043,7 @@ async def voice_command(
         _claimed = await _accepted_voice_claim(payload, caller)
         if _claimed:
             identified_user_id = _claimed
+            _voice_member = _claimed
             _by_claim = True
         _speaker_verified = _speaker_verdict(payload, caller, identified_by_claim=_by_claim)
         if _speaker_verified is not None:
@@ -6283,7 +6289,7 @@ async def voice_command(
                     _panel_compose.offer(
                         panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
                         routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
-                        viewer_verified=_compose_viewer_verified(_speaker_verified, _ident_for_scope),
+                        viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope),
                         degraded=(final_reply == _FALLBACK_PHRASE),
                     )
                     try:

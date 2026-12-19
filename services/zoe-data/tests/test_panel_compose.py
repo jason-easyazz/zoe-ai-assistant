@@ -275,6 +275,57 @@ async def test_a_new_turn_cancels_the_compose_in_flight(monkeypatch):
     assert not sent.frames and PANEL not in pc._tasks
 
 
+@pytest.mark.parametrize("how", ["local", "model"])
+@pytest.mark.asyncio
+async def test_an_old_card_never_lands_after_a_newer_turn_mid_send(monkeypatch, how):
+    """The newest-turn check in ``_run`` is followed by an awaited fan-out over the panel's sockets. A newer turn that
+    starts while that send is suspended must win: the old card reaches no socket after the newer turn's frame.
+
+    Interleaving: the card reaches socket A, the send suspends before socket B, turn t2 starts on the panel and sends its
+    own frame, then the send would resume. In model mode the address-cache warm-up in ``note_turn`` fails, too.
+
+    Negative control run: ``note_turn`` with the cancel back AFTER ``_kick_own_refresh`` (the earlier order) -> the
+    model row goes red (the old card reaches socket B after t2's frame).
+    """
+    if how == "model":
+        _model(monkeypatch)
+        _prime_own()
+
+        async def composer(heard, reply, **_k):
+            return {"component": "compose", "props": {"tree": pc.compose_local(heard, reply)}}
+
+        monkeypatch.setattr(ui_compose, "compose_card", composer)
+    else:
+        monkeypatch.setenv(pc.ENV, how)
+    wire: list[tuple[str, str]] = []           # (socket, turn) in the order the panel receives them
+    mid_send, resume = asyncio.Event(), asyncio.Event()
+
+    async def fan_out(panel_id, event, data):
+        wire.append(("A", data["turn"]))
+        mid_send.set()
+        await resume.wait()                    # a socket send that suspends
+        wire.append(("B", data["turn"]))
+        return 2
+
+    monkeypatch.setattr(voice_session, "send_to_panel", fan_out)
+    pc.note_turn(PANEL, "t1")
+    task = _offer(STEPS, turn_key="t1")
+    await mid_send.wait()
+    if how == "model":
+        def broken():
+            raise OSError("address cache warm-up failed")
+
+        monkeypatch.setattr(pc, "_kick_own_refresh", broken)
+    pc.note_turn(PANEL, "t2")                  # the household speaks again while the card is on the wire
+    wire.extend([("A", "t2"), ("B", "t2")])    # the newer turn's own frame
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await _settle()
+    assert wire == [("A", "t1"), ("A", "t2"), ("B", "t2")], wire
+    assert PANEL not in pc._tasks
+
+
 @pytest.mark.asyncio
 async def test_a_timeout_leaves_the_text(monkeypatch):
     _model(monkeypatch)
@@ -577,20 +628,28 @@ async def test_flag_on_sends_todays_frames_plus_one_late_card(monkeypatch):
 
 def test_a_fresh_pin_alone_is_not_a_verified_viewer():
     """The composed card's private-answer gate (``viewer_verified``): only a voice that passed the speaker gate this turn
-    AND is the turn's member. A fresh panel PIN session with an unidentified voice (verdict None or False) is not.
+    AND is the turn's member - the SAME member, not merely both set. A fresh panel PIN session with an unidentified voice
+    (verdict None or False), or with another member's verified voice, is not.
 
-    Negative control run: ``_compose_viewer_verified`` returning ``bool(scope_user)`` (the earlier wiring) -> the PIN rows
-    go red.
+    Negative controls run: ``_compose_viewer_verified`` returning ``bool(scope_user)`` (the earlier wiring) -> the PIN rows
+    go red; dropping the voice == scope comparison -> the member A / member B row goes red.
     """
     from routers import voice_tts
 
-    assert voice_tts._compose_viewer_verified(True, "demo-member-0001") is True
-    assert voice_tts._compose_viewer_verified(None, "demo-member-0001") is False, "PIN session, no voice verdict"
-    assert voice_tts._compose_viewer_verified(False, "demo-member-0001") is False, "PIN session, voice not matched"
-    assert voice_tts._compose_viewer_verified(True, None) is False
-    assert voice_tts._compose_viewer_verified(True, "guest") is False
+    a, b = "demo-member-0001", "demo-member-0002"
+    assert voice_tts._compose_viewer_verified(True, a, a) is True
+    assert voice_tts._compose_viewer_verified(True, f" {a} ", a) is True, "same normalisation as every identity boundary"
+    assert voice_tts._compose_viewer_verified(True, a, b) is False, "voice of member A, PIN scope of member B"
+    assert voice_tts._compose_viewer_verified(None, a, a) is False, "PIN session, no voice verdict"
+    assert voice_tts._compose_viewer_verified(None, None, a) is False, "PIN session, no voice verdict"
+    assert voice_tts._compose_viewer_verified(False, None, a) is False, "PIN session, voice not matched"
+    assert voice_tts._compose_viewer_verified(True, a, None) is False
+    assert voice_tts._compose_viewer_verified(True, None, a) is False
+    assert voice_tts._compose_viewer_verified(True, "guest", "guest") is False
+    assert voice_tts._compose_viewer_verified(True, "", "") is False
     src = Path(voice_tts.__file__).read_text(encoding="utf-8")
-    assert "viewer_verified=_compose_viewer_verified(_speaker_verified, _ident_for_scope)" in src
+    assert "viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope)" in src
+    assert "_voice_member = _claimed" in src, "the viewer's voice is the member the speaker gate accepted this turn"
 
 
 # ── the decline root ─────────────────────────────────────────────────────────
