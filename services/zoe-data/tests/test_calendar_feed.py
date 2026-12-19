@@ -823,6 +823,37 @@ def test_a_forget_without_a_durable_ledger_still_deletes_and_stays_gone(db, monk
 
 
 @needs_ics
+@pytest.mark.parametrize("target", ["u-3@example.test", "u-1@example.test"])
+def test_a_forget_landing_mid_sync_is_never_undone_by_a_later_batch(db, monkeypatch, target):
+    """Review finding: the local forget markers were read once before the write batches, so a forget (ledger unavailable, local
+    marker only) landing after that read and before a later batch let the sync re-create the event. Each batch re-reads the markers
+    in its own transaction. ``u-3``: forgotten before its batch runs; ``u-1``: forgotten after its batch already wrote it.
+    Control: without the re-read the first case brings the event back."""
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    memory_forgotten.set_backend(_ReadOnly())                                       # the ledger cannot hold the forget
+    monkeypatch.setattr(feed, "BATCH", 1)
+    real, calls = feed._gated, []
+
+    async def gated(run_, step, **kw):
+        out = await real(run_, step, **kw)
+        calls.append(1)
+        if len(calls) == 1:                                                         # after batch 1, before batch 2 and 3
+            eid_ = db.one("SELECT id FROM events WHERE user_id = 'ann' AND external_uid = ?", (target,))
+            assert (await feed.forget_feed_event("ann", eid_)).done is True
+            memory_forgotten.set_backend(memory_forgotten.MemoryBackend())          # no in-memory overlay: only the local marker
+        return out
+    monkeypatch.setattr(feed, "_gated", gated)
+    f.honour_etag = False
+    f.body = ics(*[e.replace("SUMMARY:", "SUMMARY:Edited ") for e in THREE])        # every row is an update
+    assert sync(a, f).outcome == "ok"
+    assert db.one("SELECT COUNT(*) FROM events WHERE external_uid = ?", (target,)) == 0
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 2
+    assert "forgotten" in db.one("SELECT sync_cursor FROM calendars WHERE user_id = 'ann'")
+
+
+@needs_ics
 def test_the_local_marker_negative_control(db, monkeypatch, caplog):
     """Without the local marker check the forgotten event comes back on the first sync after a restart: the marker is what keeps
     it gone while the ledger has no entry."""

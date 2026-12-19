@@ -920,8 +920,12 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
         batch = ordered[i:i + BATCH]
 
         async def step(db, wanted, batch=batch):
+            # a non-durable forget (its local marker) may have landed since the sync read the markers: re-read them on this
+            # transaction's connection. The forget holds the erase gate this step runs under, so it is either finished (its marker
+            # is visible here) or waits for this batch and then deletes what it wrote: the event can never be brought back
+            local = await _markers_on(db, cal_id)
             for it in batch:
-                if _shielded(user_id, wanted, it.key):
+                if _shielded(user_id, wanted, it.key) or _locally_forgotten(user_id, local, it.key):
                     c["suppressed"] = c.get("suppressed", 0) + 1
                     continue
                 s = stored.get(it.key)
