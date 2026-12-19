@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import random
+import sys
 
 import pytest
 
@@ -616,3 +617,94 @@ def test_nightly_repeated_statement_is_dated_by_its_latest_turn(monkeypatch, tmp
     svc = _NightSvc([_later(ma.USER_STATED_DERIVED, after_s=2 * 3600)])
     _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=True, reconcile=("update", LATER_ID), tx=repeated)
     assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [(LATER_ID, NIGHT_FACT)]
+
+
+# -- the typed chat lane: with the flag off a turn does ONE flag read and nothing else ----------------------------------------------
+
+class _ImportSpy:
+    """builtins.__import__ wrapper that records every ``typed_env`` import made from this PR's chat-turn code (``_mark_turn_at`` and the
+    memory pass) while it is installed. (Main's own ``_typed_direct_writes_on`` imports it too: not this flag's business.)"""
+
+    def __init__(self, real):
+        self.real, self.seen = real, []
+
+    def __call__(self, name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "typed_env" and (globals or {}).get("__name__") == "routers.chat":
+            caller = sys._getframe(1).f_code.co_name
+            if caller in ("_mark_turn_at", "_persist_memory_candidates_impl"):
+                self.seen.append(caller)
+        return self.real(name, globals, locals, fromlist, level)
+
+
+def _count_flag_and_imports(monkeypatch, flag_on):
+    import builtins
+    import os
+
+    _flag(monkeypatch, flag_on)
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+    spy = _ImportSpy(builtins.__import__)
+    monkeypatch.setattr(builtins, "__import__", spy)
+    return counting, spy
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_a_streamed_chat_turn_reads_the_flag_once_and_imports_nothing(monkeypatch, flag_on):
+    """The real ``chat_stream_generator``: the arrival mark is the turn's one read of ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (counted at
+    os.environ, any path) and no ``import typed_env`` runs inside the turn. Control: the old ``_mark_turn_at`` imported typed_env
+    inside the turn and read the flag through ``env_bool`` (this assertion fails on it)."""
+    from routers import chat
+    from test_typed_chat_writes import _INTENTS, _typed_turn
+
+    counting, spy = _count_flag_and_imports(monkeypatch, flag_on)
+    await _typed_turn(monkeypatch, _INTENTS["note"], ui_forms=False, flag=False)
+    assert counting.reads == 1, counting.reads
+    assert spy.seen == [], spy.seen
+    assert (chat._TURN_AT.get() is not None) is flag_on
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_a_non_streamed_chat_turn_reads_the_flag_once_and_imports_nothing(monkeypatch, flag_on):
+    """The same through ``chat(stream=False)`` (answered by its early "capabilities" exit, after the user message is saved)."""
+    from routers import chat
+
+    async def _none(*_a, **_k):
+        return None
+
+    async def _sid(*_a, **_k):
+        return "sess-nonstream-1"
+
+    class _Req:
+        headers: dict = {}
+
+        async def json(self):
+            return {"message": "capabilities", "session_id": "sess-nonstream-1"}
+
+    for name in ("_ensure_user_and_chat_session", "_save_chat_message"):
+        monkeypatch.setattr(chat, name, _none)
+    monkeypatch.setattr(chat, "resolve_session_id", _sid)
+    monkeypatch.setattr(chat.panel_principal, "mark_if_panel", _none)
+    monkeypatch.setattr(chat.panel_principal, "record_turn_home_control", _none)
+    monkeypatch.setattr(chat.traffic_class, "refine_for_session", lambda *a, **k: None)
+    counting, spy = _count_flag_and_imports(monkeypatch, flag_on)
+    out = await chat.chat(_Req(), {"user_id": UID}, stream=False)
+    assert "capabilities" in out.get("response", "").lower(), out
+    assert counting.reads == 1, counting.reads
+    assert spy.seen == [], spy.seen
+    assert (chat._TURN_AT.get() is not None) is flag_on
+
+
+def test_the_chat_arrival_mark_reads_no_clock_with_the_flag_off(monkeypatch):
+    """Off: the answer (``None``) is recorded and the clock is never read; on: the turn's time is recorded."""
+    import types as _types
+
+    from routers import chat
+
+    ticks: list[float] = []
+    monkeypatch.setattr(chat, "time", _types.SimpleNamespace(time=lambda: ticks.append(1.0) or 1.0))
+    for flag_on in (False, True):
+        ticks.clear()
+        _flag(monkeypatch, flag_on)
+        chat._mark_turn_at()
+        assert chat._TURN_AT.get() == (1.0 if flag_on else None)
+        assert len(ticks) == (1 if flag_on else 0)

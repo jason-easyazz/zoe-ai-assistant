@@ -1120,17 +1120,17 @@ def _capture_words(user_message: str) -> str:
     return words
 
 
-# The moment this turn's user message was saved (set only with ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on). Tasks scheduled from the turn
-# inherit it, so the turn digest can stamp its rows with the turn's own time (``memory_digest.run_turn_digest(turn_at=)``).
-_TURN_AT: contextvars.ContextVar = contextvars.ContextVar("zoe_chat_turn_at", default=None)
+# The moment this turn's user message was saved (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on), or ``None`` = the flag is off for this turn.
+# Set ONCE per turn by ``_mark_turn_at`` (the turn's only read of the flag); tasks scheduled from the turn inherit it, and the turn
+# digest stamps its rows with it (``run_turn_digest(turn_at=, implicit_on=)``). Unset (a memory pass run outside a chat turn) = the
+# memory pass reads the flag itself, once.
+_TURN_AT_UNSET = object()
+_TURN_AT: contextvars.ContextVar = contextvars.ContextVar("zoe_chat_turn_at", default=_TURN_AT_UNSET)
 
 
 def _mark_turn_at() -> None:
-    """Flag on: note when this turn's user message was saved. Flag off: one plain flag read, nothing else (no import, nothing set)."""
-    from typed_env import env_bool
-
-    if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
-        _TURN_AT.set(time.time())
+    """The turn's one flag read: on, note when the user's message was saved; off, record the answer and nothing else (no clock read)."""
+    _TURN_AT.set(time.time() if _typed_flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None)
 
 
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
@@ -1214,6 +1214,13 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
         from person_extractor_llm import process_text_llm as _person_extract_llm
         from latent_intent_detector import detect_and_store as _detect_suggestions
 
+        # The turn's own answer (set at arrival, inherited by this task): no second flag read. Outside a chat turn nothing marked it,
+        # so the pass reads the flag once itself and stamps "now".
+        _marked = _TURN_AT.get()
+        if _marked is _TURN_AT_UNSET:
+            _marked = time.time() if _typed_flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None
+        _turn_kw = {"implicit_on": _marked is not None, **({"turn_at": _marked} if _marked is not None else {})}
+
         _mx_results = await asyncio.gather(
             extract_and_ingest(
                 user_message,
@@ -1229,8 +1236,8 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
                 assistant_response,
                 session_id=session_id,
                 source="turn_digest",
-                # only when the flag marked the turn: otherwise the call is exactly as before
-                **({"turn_at": _TURN_AT.get()} if _TURN_AT.get() else {}),
+                # the turn's one answer goes down: the digest reads the flag NOT at all; off adds only ``implicit_on=False``
+                **_turn_kw,
             ),
             # USER MESSAGE ONLY — never mine the assistant reply for facts.
             # Feeding f"{user_message}\n{assistant_response}" here stored Zoe's
