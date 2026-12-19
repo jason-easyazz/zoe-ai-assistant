@@ -531,7 +531,7 @@ def test_speculative_screen_output_waits_for_the_verdict(monkeypatch, action):
 
     def hook():
         loop = asyncio.get_running_loop()
-        loop.call_later(0.5, lambda: vs.get_gate(turn_id) and vs.get_gate(turn_id).resolve(action))
+        loop.call_later(0.5 if action == "cancel" else 1.0, lambda: vs.get_gate(turn_id) and vs.get_gate(turn_id).resolve(action))
     seen: list = []
     app = _app(monkeypatch, seen, recorder=rec, text="what do you think about tea",
                brain_lines=("A speculative answer.",), stt_hook=hook)
@@ -546,6 +546,45 @@ def test_speculative_screen_output_waits_for_the_verdict(monkeypatch, action):
         assert "voice:done" in events, "the screen is still told the turn ended"
     else:
         assert "voice:transcript" in events and cards, rec.events
+        # the per-sentence text generated before the verdict is released on commit, ahead of the answer card
+        assert shown, "responding events held before the verdict are replayed on commit"
+        assert events.index("voice:responding") < events.index("ui_action"), events
+
+
+def _wav_of(seconds):
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(1000)
+        w.writeframes(b"\x00\x00" * int(1000 * seconds))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("greeting", [False, True])
+def test_the_heard_save_wait_counts_the_greeting_audio(monkeypatch, greeting):
+    """ZOE_VOICE_SAVE_HEARD: the greeting clip the outer stream plays ahead of the answer extends the estimated playback end."""
+    import routers.voice_tts as vt
+    import voice_greeting
+    monkeypatch.setenv("ZOE_VOICE_SAVE_HEARD", "1")
+    monkeypatch.setattr(voice_greeting, "greeting_prefix", lambda _panel: "Good morning" if greeting else "")
+    waits: list = []
+
+    async def spy(**kw):
+        waits.append(kw["wait_s"])
+    monkeypatch.setattr(vt, "_save_heard_reply", spy)
+    seen: list = []
+    app = _saving_app(monkeypatch, seen, brain_lines=("First part.",))
+
+    async def tts(_text, *_a, **_k):
+        return _wav_of(2.0)
+    monkeypatch.setattr(vt, "_synthesize_kokoro_sidecar", tts)
+    _post(app, utt_id=UTT)
+    assert len(waits) == 1, waits
+    # the answer clip alone is 2 s (+0.3); with the 2 s greeting queued ahead of it the panel is busy about 4 s
+    assert (waits[0] > 3.5) if greeting else (2.0 < waits[0] < 2.6), waits
 
 
 # ── review round fixes: deferred heard-save vs a member erase; no blocking disk I/O on the event loop ─────────────────────────

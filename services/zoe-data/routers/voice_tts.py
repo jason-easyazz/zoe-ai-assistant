@@ -6128,22 +6128,37 @@ async def voice_command(
 
                 _track_heard = _flag_is_on("ZOE_VOICE_SAVE_HEARD")   # the ONE flag read of this feature; off = _note_sent is a no-op
 
-                def _note_sent(_idx: int, _wav: bytes, _part: Optional[int]) -> None:
-                    nonlocal _play_end
-                    if not _track_heard:
-                        return
-                    if _part is not None:
-                        _chunk_part[_idx] = _part
-                    _secs = 0.0
+                def _wav_secs(_wav: bytes) -> float:
                     try:
                         import io as _io
                         import wave as _wave
 
                         with _wave.open(_io.BytesIO(_wav), "rb") as _w:
-                            _secs = _w.getnframes() / float(_w.getframerate() or 1)
+                            return _w.getnframes() / float(_w.getframerate() or 1)
                     except Exception:  # noqa: BLE001 - an unreadable chunk only weakens the play-out estimate
-                        pass
-                    _play_end = _advance_play_end(_play_end, time.monotonic(), _secs)
+                        return 0.0
+
+                _lead_folded = 0   # how many of the outer stream's greeting / filler clips are already in _play_end
+
+                def _fold_lead_audio() -> None:
+                    """ZOE_VOICE_SAVE_HEARD: the outer stream's greeting / filler clips play ahead of the answer on the same panel."""
+                    nonlocal _play_end, _lead_folded
+                    _lead = (payload or {}).get("_lead_audio")
+                    if not isinstance(_lead, list):
+                        return
+                    while _lead_folded < len(_lead):
+                        _sent_at, _lead_wav = _lead[_lead_folded]
+                        _lead_folded += 1
+                        _play_end = _advance_play_end(_play_end, _sent_at, _wav_secs(_lead_wav))
+
+                def _note_sent(_idx: int, _wav: bytes, _part: Optional[int]) -> None:
+                    nonlocal _play_end
+                    if not _track_heard:
+                        return
+                    _fold_lead_audio()
+                    if _part is not None:
+                        _chunk_part[_idx] = _part
+                    _play_end = _advance_play_end(_play_end, time.monotonic(), _wav_secs(_wav))
 
                 def _ui_allowed() -> bool:
                     """B1.1: while a speculative turn is undecided (or was dropped), nothing reaches the panel SCREEN either:
@@ -6194,6 +6209,15 @@ async def voice_command(
                     _responding_tail[0] = task
                     return None
 
+                _deferred_responding: list[dict] = []   # B1.1: voice:responding texts held while the speculation was undecided
+
+                async def _send_deferred_responding() -> None:
+                    """Release the held voice:responding texts, in order, once the verdict is a commit."""
+                    while _deferred_responding:
+                        _held = _send_responding(_deferred_responding.pop(0))
+                        if _held is not None:
+                            await _held
+
                 async def _finish_panel_screen(reply: str) -> None:
                     """The answer card (FULL text — the estate scrolls, and a card REPLACES the
                     accumulated per-sentence text, so a slice here cut every long reply short),
@@ -6207,6 +6231,11 @@ async def voice_command(
                             await _speculation.await_commit("ui:answer_card")
                         except _speculation.SpeculativeTurnCancelled:
                             reply = ""
+                    if _deferred_responding:
+                        if reply and _ui_allowed():
+                            await _send_deferred_responding()   # committed: the per-sentence texts reach the panel before the card
+                        else:
+                            _deferred_responding.clear()   # cancelled / dropped: a reply to a prefix that never happened
                     _pending = [t for t in _responding_live if not t.done()]
                     if _pending:
                         # Wait (bounded) for the queued texts; any still unsent after that are STALE (the card below carries the
@@ -6267,12 +6296,15 @@ async def voice_command(
                             full_reply_parts.append(s)
                             _part = len(full_reply_parts) - 1
                         if _ui_allowed():
+                            await _send_deferred_responding()
                             _responding = _send_responding({
                                 "panel_id": panel_id,
                                 "text": s,
                             })
                             if _responding is not None:
                                 await _responding
+                        elif _spec_turn:
+                            _deferred_responding.append({"panel_id": panel_id, "text": s})
                         if record and _spoken_limit and _spoken_sentences >= _spoken_limit:
                             # Spoken length limit: this sentence is on the card and in the transcript, not spoken.
                             _spoken_capped = True
@@ -6570,6 +6602,8 @@ async def voice_command(
                     heard_reply = " ".join(
                         part.strip() for part in full_reply_parts if part.strip()
                     ).strip()
+                    if _track_heard:
+                        _fold_lead_audio()
                     _heard_wait = (_heard_save_wait_s(payload, _play_end, abnormal=not _screen_finished)
                                    if _track_heard else None)
                     if heard_reply and _heard_wait is not None:
@@ -7629,6 +7663,9 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         "panel_id": panel_id,
         "_t_turn_start": t_turn_start,
         "_spacer": _spacer,
+        # ZOE_VOICE_SAVE_HEARD: the greeting / filler audio this outer stream plays ahead of the answer, as (monotonic time sent, wav
+        # bytes) - a bare append here, parsed only by voice_command when the flag is on - so the heard estimate counts that audio too.
+        "_lead_audio": [],
     }
     if _mc is not None and _mc.router is not None:
         # The mishear guard already ran the router on this exact (normalised) text: hand it over instead of routing twice.
@@ -7703,6 +7740,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             if _greet:
                 _greet_audio = await _synthesize_kokoro_sidecar(f"{_greet}.")
                 if _greet_audio:
+                    command_payload["_lead_audio"].append((time.monotonic(), _greet_audio))
                     yield (_json.dumps({"chunk": -2, "text": f"{_greet}.", "provider": "greeting"}) + "\n").encode()
                     yield base64.b64encode(_greet_audio) + b"\n"
         except Exception as _greet_exc:
@@ -7729,6 +7767,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             try:
                 _fill_audio = await _synthesize_kokoro_sidecar(_phrase)
                 if _fill_audio:
+                    command_payload["_lead_audio"].append((time.monotonic(), _fill_audio))
                     logger.info("voice/turn_stream filler spoken (%r) while brain works", _phrase)
                     return [
                         (_json.dumps({"chunk": -1, "text": _phrase, "provider": "filler"}) + "\n").encode(),
