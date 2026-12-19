@@ -1451,6 +1451,34 @@ def test_a_failed_final_warm_of_a_member_only_pass_is_retried_after_the_delay(en
     assert _warms(st) == []                                    # control: once it succeeded, nothing is owed
 
 
+@pytest.mark.parametrize("skip", ["skipped:hot", "skipped:busy"])
+def test_a_skipped_final_warm_of_a_member_only_pass_stays_owed_without_backoff(env, monkeypatch, skip):
+    """Thread brain_prefix_keeper.py:843: a member_changed pass whose final (guest) warm was skipped (a person or helper arrived)
+    left nothing pending, so the guest prefix was never re-warmed."""
+    st, clk = env
+    _tick()                                                    # first pass: everything warmed
+    st["calls"].clear()
+    skipping = {"on": True}
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        return skip if member == "" and skipping["on"] else "warmed"
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
+    st["keys"]["adult_b"] = "k-adult_b-newcard"
+    clk.t += k.ROSTER_CHECK_S + 1
+    assert _tick() == "roster:member_changed"
+    assert _warms(st) == ["adult_b", ""]                       # the member warmed, the final one was skipped
+    assert k._roster["due_all"] == "final_retry"               # still owed
+    assert k._roster["retry_at"] <= clk.t                      # a skip is not a failure: no backoff
+    st["calls"].clear()
+    skipping["on"] = False
+    clk.t += k.POLL_S
+    _tick()
+    assert _warms(st) == [""]                                  # the very next poll warms only the final occupant
+    assert k._roster["due_all"] == ""
+
+
 def test_a_warm_whose_envelope_changed_during_it_is_not_recorded_under_the_new_key(env, monkeypatch):
     """Thread brain_prefix_keeper.py:794: the key recorded for a member is the one read before the warm, so a card that changed while
     it ran leaves the member due again instead of looking up to date."""

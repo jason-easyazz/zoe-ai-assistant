@@ -837,8 +837,9 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
                 r["job_pass_at"] = _clock()
             r["due_all"] = ""
             r["pass_done"].clear()
-        elif not final.startswith("skipped:"):
-            r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
+        else:
+            if not final.startswith("skipped:"):   # a skip (a person or helper arrived) owes the warm again but takes no failure backoff
+                r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
             if not r["due_all"]:   # a member-only pass: keep the final occupant owed (members done), or nothing retries it after retry_at
                 r["due_all"] = "final_retry"
                 r["pass_done"].update(r["members"])
