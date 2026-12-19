@@ -1371,3 +1371,64 @@ def test_brain_table_every_file_state_against_every_pin_state(env, pin, state):
             assert expect in r.stdout
             if state == "absent":
                 assert "replaced" not in r.stdout.split(BRAIN, 1)[1].split("\n", 1)[0]
+
+
+# --- symlinked model files: size, hash and file tests all FOLLOW the link (stat -L, like sha256sum / -s / -f) -----------------------
+def _link_brain(env, tmp_path, body):
+    """models/<BRAIN> is a symlink to a real file outside the models folder holding ``body``."""
+    target = tmp_path / "elsewhere" / "real-brain.gguf"
+    target.parent.mkdir()
+    target.write_bytes(body)
+    env.models.mkdir()
+    (env.models / BRAIN).symlink_to(target)
+    return target
+
+
+def test_symlinked_good_model_is_accepted_without_download(env, tmp_path):
+    """Control: with plain `stat` (no -L) the link's own size (a few bytes) mismatches the pin, the good model counts as corrupt and
+    is re-downloaded - and with no free space the run fails (the reviewer's reproduction)."""
+    target = _link_brain(env, tmp_path, BRAIN_BYTES)
+    (env.models / MTP).write_bytes(MTP_BYTES)          # the drafter is already good too: nothing at all may be fetched
+    env.env["FAKE_FREE_BYTES"] = "0"
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert not fetches(env)
+    assert f"{BRAIN} already verified, skipping" in r.stdout
+    assert (env.models / BRAIN).is_symlink() and target.read_bytes() == BRAIN_BYTES   # adopted in place, link and target untouched
+    assert (env.models / f"{BRAIN}.ready").read_text().split() == [_sha(BRAIN_BYTES), str(len(BRAIN_BYTES))]
+
+
+def test_symlink_to_mismatched_file_is_replaced_by_a_real_file_and_target_kept(env, tmp_path):
+    """A link to a wrong file is a bad file: the verified download replaces the LINK with a real file (mv renames over the link, it
+    does not write through it), so the wrong target is left exactly as it was."""
+    target = _link_brain(env, tmp_path, b"x" * len(BRAIN_BYTES))     # right size, wrong bytes: only the hash can tell
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert [c for c in fetches(env) if BRAIN in c]
+    assert not (env.models / BRAIN).is_symlink() and (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert target.read_bytes() == b"x" * len(BRAIN_BYTES)
+    assert "replaced a copy that did not match its checksum" in r.stdout
+
+
+def test_dangling_symlink_is_a_bad_file_and_never_written_through(env, tmp_path):
+    """A link to nothing is absent/bad: handled like the empty-file rule. The download replaces the link with a real file; nothing is
+    created at the link's dead target."""
+    dead = tmp_path / "gone" / "brain.gguf"
+    env.models.mkdir()
+    (env.models / BRAIN).symlink_to(dead)
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert not (env.models / BRAIN).is_symlink() and (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert not dead.exists() and not dead.parent.exists()
+    assert "replaced an empty copy that did not match its checksum" in r.stdout
+
+
+def test_dangling_symlink_with_refused_download_is_left_alone(env, tmp_path):
+    """No free space: the dangling link is not removed or followed; the one failure sentence says the bad file was left untouched."""
+    dead = tmp_path / "gone" / "brain.gguf"
+    env.models.mkdir()
+    (env.models / BRAIN).symlink_to(dead)
+    env.env["FAKE_FREE_BYTES"] = "0"
+    r = env.run()
+    assert r.returncode != 0 and "Not enough disk space" in r.stderr
+    assert (env.models / BRAIN).is_symlink() and not dead.parent.exists()
