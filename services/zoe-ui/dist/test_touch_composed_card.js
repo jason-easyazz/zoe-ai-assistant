@@ -16,7 +16,7 @@
  *     path never wakes, navigates or lights the panel (the idle screen stays dark).
  *   Part C (wiring): the script tag, its order before the executor, and the executor's panel-named relay.
  * Negative controls: the same suite is run against deliberately broken copies of the module, the page and the
- * executor, and MUST go red for each (NC1-NC21 below; invented data only: this repo is public).
+ * executor, and MUST go red for each (NC1-NC25 below; invented data only: this repo is public).
  */
 const fs = require('fs');
 const path = require('path');
@@ -112,6 +112,8 @@ const REJECTED = {
   'cross-origin image': stack({ component: 'Image', src: '//elsewhere.example/x.png' }),
   'absolute image': stack({ component: 'Image', src: 'https://elsewhere.example/x.png' }),
   'script url image': stack({ component: 'MediaTile', src: 'javascript:womble()' }),
+  'image path the browser turns cross-origin (tab)': stack({ component: 'Image', src: '/\t/elsewhere.example/x.png' }),
+  'image path the browser turns cross-origin (newline)': stack({ component: 'MediaTile', src: '/\n/elsewhere.example/x.png' }),
   'too many rows': stack(...Array.from({ length: 9 }, (_, i) => ({ component: 'ListRow', title: 'snark ' + i }))),
   'too many buttons': stack(...Array.from({ length: 3 }, () => ({ component: 'ActionButton', action: { label: 'a', query: 'b' } }))),
   'too many options': stack({ component: 'Compare', children: Array.from({ length: 4 }, (_, i) => ({ component: 'Option', label: 'o' + i })) }),
@@ -180,7 +182,7 @@ function bootEstate(html, modSrc) {
   const V = sandbox.window.ZoeEstateVoice;
   const els = document.els;
   return {
-    V, clock, fetched, document,
+    V, clock, fetched, document, window: sandbox.window,
     onAsk: () => els.full.innerHTML.indexOf('talkBtn') >= 0,
     out: () => els.askOut,
     card: () => (els.askOut ? els.askOut.querySelector('[data-panel-card]') : null),
@@ -255,6 +257,10 @@ function runSuite(modSrc, html, execSrc) {
     const decls = M.CSS.match(/(?:^|[;{])(?:color|background|background-color|border(?:-top)?|stroke|fill):[^;}]+/g) || [];
     return decls.length > 10 && decls.every((d) => /var\(--|currentColor|transparent|^[;{]?(?:fill:none|border:0)$/.test(d));
   });
+  check('A10 a tone mixes page tokens only, never a fixed named colour', () => {
+    const tones = M.CSS.match(/\.pcd-t-[a-z]+\{[^}]*\}/g) || [];
+    return tones.length === 5 && tones.every((t) => !/,\s*(?!transparent\b|currentColor\b)[a-zA-Z]+\)/.test(t));
+  });
   check('A9 rows are not tappable', () => all(M.build(ONE_OF_EACH.ListRow, makeDoc(), { say() {} })).every((n) => !n._on.click));
 
   // Part B: the estate
@@ -308,6 +314,19 @@ function runSuite(modSrc, html, execSrc) {
     const ok = e.V.card({ tree: REJECTED['unknown component'] });
     const none = e.V.card({}); const nul = e.V.card(null);
     return ok === false && none === false && nul === false && !e.card() && e.out().textContent === REPLY && !e.out().classList.contains('card');
+  });
+  check('B5 a card that does not fit leaves the text exactly as it was', () => {
+    const e = bootEstate(html, modSrc);
+    e.turn(HEARD, REPLY);
+    const PC = e.window.ZoePanelCard, build = PC.build;
+    PC.build = (...a) => Object.assign(build(...a), { scrollHeight: 520, clientHeight: 430 });   // laid out taller than the card
+    const ok = e.V.card({ tree: STEPS_TREE });
+    const e2 = bootEstate(html, modSrc);
+    e2.turn(HEARD, REPLY);
+    const P2 = e2.window.ZoePanelCard, b2 = P2.build;
+    P2.build = (...a) => Object.assign(b2(...a), { scrollHeight: 430, clientHeight: 430 });   // control: the same card fits
+    return ok === false && !e.card() && e.out().textContent === REPLY && !e.out().classList.contains('card')
+      && e2.V.card({ tree: STEPS_TREE }) === true && !!e2.card();
   });
   check('B6 one card per answer', () => {
     const e = bootEstate(html, modSrc);
@@ -377,7 +396,10 @@ const CONTROLS = [
   ['NC1 unknown components are skipped instead of rejecting the card', () => [swap(MOD_SRC, "!own(CATALOG, name)) return 'unknown component'", "!own(CATALOG, name)) return ''"), HOME, EXEC]],
   ['NC2 unknown props are let through', () => [swap(MOD_SRC, "if (!own(spec.p, key)) return 'unknown prop';", "if (!own(spec.p, key)) continue;"), HOME, EXEC]],
   ['NC3 a button may carry an intent', () => [swap(MOD_SRC, "k !== 'label' && k !== 'kind' && k !== 'query') return false;", "k === '__never__') return false;"), HOME, EXEC]],
-  ['NC4 images may be cross-origin', () => [swap(MOD_SRC, "v.charAt(0) === '/' && v.charAt(1) !== '/'", "v.length > 0"), HOME, EXEC]],
+  ['NC4 images may be cross-origin', () => [swap(MOD_SRC, "v.charAt(0) !== '/' || v.charAt(1) === '/') return false;", "false) return false;"), HOME, EXEC]],
+  ['NC23 an image path may carry a tab or newline', () => [swap(MOD_SRC, "if (/[\\u0000-\\u001f\\u007f\\\\]/.test(v)) return false;", ""), HOME, EXEC]],
+  ['NC24 a tone mixes in a fixed named colour', () => [swap(MOD_SRC, "var(--cat-work,var(--accent))", "cyan"), HOME, EXEC]],
+  ['NC25 a card that does not fit replaces the text anyway', () => [MOD_SRC, swap(HOME, "if(el.scrollHeight>el.clientHeight+1){o.textContent=was;o.className=cls;return false;}", ""), EXEC]],
   ['NC5 the row bound is gone', () => [swap(MOD_SRC, 'n.rows > BOUNDS.rows || ', ''), HOME, EXEC]],
   ['NC6 text is written as markup', () => [swap(MOD_SRC, 'e.textContent = String(text);', 'e.innerHTML = String(text);'), HOME, EXEC]],
   ['NC7 the card scrolls inside', () => [swap(MOD_SRC, 'max-height:430px;overflow:hidden;', 'max-height:430px;overflow:auto;'), HOME, EXEC]],

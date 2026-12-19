@@ -304,8 +304,11 @@ _STEP_RX = re.compile(
     r"^(?:first(?:ly)?|second(?:ly)?|third(?:ly)?|then|next|after that|once that is done|finally|lastly|last"
     r"|step \d+|\d+[.)])[,:]?\s+", re.I)
 _CLOCK_RX = re.compile(r"\b(?:\d{1,2}(?::\d{2})?\s?(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2}|noon|midnight)(?![\w])", re.I)
+# A number after a minus sign, a dash or a slash (-20, 5-10, 1/2) is not read at all: the card would show it without its
+# sign or as a denominator, so that sentence stays text (and without two clean values there is no card).
 _NUM_RX = re.compile(
-    r"(?<![\w.:])(\$\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)(\s?%|\s?°\s?[CF]?|\s(?:[a-zA-Z]{2,14})(?![\w]))?")
+    r"(?<![\w.:/\-\u2212\u2013])(\$\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)(?![/\d])"
+    r"(\s?%|\s?°\s?[CF]?|\s(?:[a-zA-Z]{2,14})(?![\w]))?")
 _CHOICE_RX = re.compile(r"\b(?:or|vs\.?|versus|compare[ds]?|comparison|difference between|better|cheaper|faster)\b", re.I)
 _LEAD_RX = re.compile(
     r"^(.*\b(?:need|needs|are|is|include|includes|including|have|has|pack|bring|get|buy|like|of|with|for|try))\s+(.+)$",
@@ -327,6 +330,14 @@ def _clean(s: str) -> str:
     return s[:1].upper() + s[1:] if s else s
 
 
+def _fit(text: str, bound: int) -> str:
+    """The reply's own words, whole. Over the panel's bound = no card (``structure`` reads the raise as "no card"):
+    the card replaces the answer, so a sliced field would silently drop the end of it."""
+    if len(text) > bound:
+        raise ValueError("reply field over the panel bound")
+    return text
+
+
 def _text(role: str, text: str) -> dict:
     return {"component": "Text", "role": role, "text": text}
 
@@ -336,10 +347,10 @@ def _card(heard: str, tone: str, lead: list[str], body: list[dict], tail: list[s
     if _clean(heard):
         kids.append(_text("kicker", _clean(heard)[:MAX_FIELD_CHARS]))
     if lead:
-        kids.append(_text("title", _clean(" ".join(lead))[:MAX_FIELD_CHARS]))
+        kids.append(_text("title", _fit(_clean(" ".join(lead)), MAX_FIELD_CHARS)))
     kids.extend(body)
     if tail:
-        kids.append(_text("caption", " ".join(tail)[:MAX_BODY_CHARS]))
+        kids.append(_text("caption", _fit(" ".join(tail), MAX_BODY_CHARS)))
     return {"component": "Stack", "tone": tone, "gap": "md", "children": kids}
 
 
@@ -351,7 +362,7 @@ def _steps(heard: str, sents: list[str]) -> Optional[dict]:
     run = sents[first:last + 1]
     if len(run) < 2 or len(run) > MAX_ROWS:
         return None
-    steps = [{"component": "Step", "title": _clean(_STEP_RX.sub("", s, count=1))[:MAX_FIELD_CHARS]} for s in run]
+    steps = [{"component": "Step", "title": _fit(_clean(_STEP_RX.sub("", s, count=1)), MAX_FIELD_CHARS)} for s in run]
     if any(not st["title"] for st in steps):
         return None
     return _card(heard, "cool", sents[:first], [{"component": "Steps", "children": steps}], sents[last + 1:])
@@ -377,7 +388,7 @@ def _schedule(heard: str, sents: list[str]) -> Optional[dict]:
         title = _clean(_LEAD_FILL_RX.sub("", (before + " " + after).strip()))
         if not title:
             return None
-        rows.append({"component": "ListRow", "icon": "clock", "title": title[:MAX_FIELD_CHARS], "detail": _clock_text(m.group(0))})
+        rows.append({"component": "ListRow", "icon": "clock", "title": _fit(title, MAX_FIELD_CHARS), "detail": _clock_text(m.group(0))})
     if len(rows) < 2 or len(rows) > MAX_ROWS:
         return None
     return _card(heard, "cool", lead, rows, tail)
@@ -402,7 +413,7 @@ def _compare(heard: str, sents: list[str]) -> Optional[dict]:
         opt = {"component": "Option", "label": label, "value": _value(m)}
         rest = _clean(_LEAD_FILL_RX.sub("", s[m.end():].strip()))
         if rest:
-            opt["caption"] = rest[:MAX_FIELD_CHARS]
+            opt["caption"] = _fit(rest, MAX_FIELD_CHARS)
         opts.append(opt)
     if not (2 <= len(opts) <= MAX_OPTIONS):
         return None
@@ -443,7 +454,7 @@ def _list(heard: str, sents: list[str]) -> Optional[dict]:
             continue
         if any(it.split()[0].lower() in _NOT_AN_ITEM for it in items) or (s.count(",") < 2 and not lead_txt.strip()):
             continue            # clauses of a sentence ("..., but it rains and ..."), not things
-        rows = [{"component": "ListRow", "title": it[:MAX_FIELD_CHARS]} for it in items]
+        rows = [{"component": "ListRow", "title": _fit(it, MAX_FIELD_CHARS)} for it in items]
         lead = sents[:i] + ([lead_txt.strip() + ":"] if lead_txt.strip() else [])
         return _card(heard, "mint", lead, rows, sents[i + 1:])
     return None
@@ -460,7 +471,7 @@ def _numbers(heard: str, sents: list[str]) -> Optional[dict]:
         label = _clean(_LINK_TAIL_RX.sub("", _LEAD_FILL_RX.sub("", s[:m.start()].strip())) + " " + s[m.end():].strip())
         if not label:
             return None
-        stats.append({"component": "Stat", "value": _value(m), "label": label[:MAX_FIELD_CHARS]})
+        stats.append({"component": "Stat", "value": _value(m), "label": _fit(label, MAX_FIELD_CHARS)})
     if not (2 <= len(stats) <= MAX_STATS):
         return None
     return _card(heard, "sunny", [], [{"component": "Grid", "columns": len(stats), "children": stats}], tail)

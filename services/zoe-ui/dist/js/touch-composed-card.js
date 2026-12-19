@@ -77,6 +77,19 @@
 
   function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
 
+  // Same-origin path only. A browser strips tab/newline from a URL before it resolves it ('/\t/host/x' becomes '//host/x'),
+  // so a control character is refused outright, and where the page can resolve it the result must be this origin.
+  function srcOk(v) {
+    if (typeof v !== 'string' || v.length > 300 || v.charAt(0) !== '/' || v.charAt(1) === '/') return false;
+    if (/[\u0000-\u001f\u007f\\]/.test(v)) return false;
+    try {
+      if (typeof URL === 'function' && typeof location !== 'undefined' && location && location.href) {
+        return new URL(v, location.href).origin === new URL(location.href).origin;
+      }
+    } catch (e) { return false; }
+    return true;
+  }
+
   function propOk(spec, v, name) {
     if (Array.isArray(spec)) return typeof v === 'string' && spec.indexOf(v) >= 0;
     if (spec.t === 'string') return typeof v === 'string' && v.length <= (name === 'Text' ? BOUNDS.body : BOUNDS.field);
@@ -86,7 +99,7 @@
       if (spec.t === 'integer' && Math.floor(v) !== v) return false;
       return v >= spec.min && v <= spec.max;
     }
-    if (spec.t === 'src') return typeof v === 'string' && v.charAt(0) === '/' && v.charAt(1) !== '/' && v.indexOf('\\') < 0 && v.length <= 300;
+    if (spec.t === 'src') return srcOk(v);
     if (spec.t === 'action') {
       if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
       for (var k in v) if (own(v, k) && k !== 'label' && k !== 'kind' && k !== 'query') return false;   // no intent, no route
@@ -271,9 +284,9 @@
     '.pcd{--pcd-a:var(--accent);width:100%;max-width:920px;max-height:430px;overflow:hidden;box-sizing:border-box;text-align:left;',
     'padding:22px 28px;border-radius:26px;color:var(--ink);font-size:22px;line-height:1.3;',
     'background:color-mix(in srgb,var(--pcd-a) 9%,transparent);border:1px solid color-mix(in srgb,var(--pcd-a) 26%,transparent)}',
-    '.pcd-t-cool{--pcd-a:color-mix(in srgb,var(--accent) 55%,cyan)}.pcd-t-warm{--pcd-a:color-mix(in srgb,var(--accent) 30%,orange)}',
-    '.pcd-t-mint{--pcd-a:color-mix(in srgb,var(--accent) 30%,mediumspringgreen)}.pcd-t-sunny{--pcd-a:color-mix(in srgb,var(--accent) 25%,gold)}',
-    '.pcd-t-violet{--pcd-a:color-mix(in srgb,var(--accent) 60%,violet)}',
+    '.pcd-t-cool{--pcd-a:color-mix(in srgb,var(--accent) 55%,var(--cat-work,var(--accent)))}.pcd-t-warm{--pcd-a:color-mix(in srgb,var(--accent) 30%,var(--amber,var(--accent)))}',
+    '.pcd-t-mint{--pcd-a:color-mix(in srgb,var(--accent) 30%,var(--cat-personal,var(--accent)))}.pcd-t-sunny{--pcd-a:color-mix(in srgb,var(--accent) 25%,var(--cat-family,var(--accent)))}',
+    '.pcd-t-violet{--pcd-a:color-mix(in srgb,var(--accent) 60%,var(--cat-health,var(--accent)))}',
     '.pcd-stack{display:flex;flex-direction:column;min-width:0}.pcd-row{display:flex;flex-wrap:wrap;min-width:0}',
     '.pcd-grid{display:grid;gap:16px;min-width:0}.pcd-cols-1{grid-template-columns:minmax(0,1fr)}.pcd-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}',
     '.pcd-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}.pcd-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}',

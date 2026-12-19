@@ -176,7 +176,10 @@ def _validate_prop(component: str, pname: str, pspec: dict[str, Any], value: Any
     if pspec.get("action"):
         return validate_component_action(value)
     if pspec.get("src"):
-        if not isinstance(value, str) or not value.startswith("/") or value.startswith("//"):
+        # A browser drops tab/newline from a URL before resolving it ("/\t/host/x" -> "//host/x") and reads "\\" as "/",
+        # so a control character or a backslash anywhere is refused, not just a leading "//".
+        if (not isinstance(value, str) or not value.startswith("/") or value.startswith("//") or "\\" in value
+                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)):
             _fail(f"{component}.{pname} must be a same-origin path starting with '/'")
         return value
     if "enum" in pspec:

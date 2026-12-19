@@ -12,6 +12,7 @@ Negative control run for both: a prop removed from the page's ``Stat`` and ``row
 matching test red.
 """
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -30,6 +31,8 @@ DIST = ROOT / "zoe-ui" / "dist"
 def _node():
     node = shutil.which("node") or shutil.which("nodejs")
     if not node:
+        if os.environ.get("CI"):    # a security harness (markup injection, image origin, panel targeting) must not read green
+            pytest.fail("Node.js is not installed on this CI host, so the composed-card security harness cannot run.")
         pytest.skip("Node.js is not installed on this host")
     return node
 

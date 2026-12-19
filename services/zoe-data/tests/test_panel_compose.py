@@ -177,6 +177,40 @@ def test_local_card_details():
     assert pc.compose_local(*CHAT) is None
 
 
+def test_a_signed_number_or_a_fraction_is_never_shown_wrong():
+    """A value after a minus sign, a dash or a slash is never put on a card: no "20 metres" for -20, no "2 cup" for 1/2.
+
+    Negative control run: ``_NUM_RX`` back to ``(?<![\\w.:])`` with no ``(?![/\\d])`` -> the minus, fraction and range rows
+    go red (a card is built with the sign or the numerator lost).
+    """
+    heard = "how far down are the gribble sites"
+    for reply in ("The first site is -20 metres. The second site is 30 metres.",
+                  "The first site is −20 metres. The second site is 30 metres.",
+                  "The first mix needs 1/2 cup of flour. The second mix needs 3/4 cup of flour.",
+                  "The snark walk takes 5-10 minutes. The womble walk takes 20 minutes."):
+        assert pc.compose_local(heard, reply) is None, reply
+    assert pc.compose_local("is the snark bus or the womble train better",
+                            "The snark bus is -3 dollars. The womble train is 4 dollars.") is None
+    # control: the same shape with plain numbers is a card, with the values whole
+    tree = pc.compose_local(heard, "The first site is 20 metres. The second site is 30 metres.")
+    stats = [c for c in tree["children"] if c["component"] == "Grid"][0]["children"]
+    assert [s["value"] for s in stats] == ["20 metres", "30 metres"]
+
+
+def test_an_over_long_reply_field_declines_the_card_instead_of_cutting_it():
+    """The card replaces the answer, so a field over the panel bound means no card, never a sliced instruction.
+
+    Negative control run: ``_fit`` returning ``text[:bound]`` (the earlier slicing) -> red (a two-step card with the end
+    of the long step cut off).
+    """
+    long_step = "Then check every womble socket on the landing, " + "slowly and carefully " * 6 + "ensuring the power stays off."
+    assert len(long_step) > pc.MAX_FIELD_CHARS
+    assert pc.compose_local("how do i check the wombles", "First, switch off the snark mains. " + long_step) is None
+    # control: the same answer with a step inside the bound is a card
+    assert pc.compose_local("how do i check the wombles",
+                            "First, switch off the snark mains. Then check every womble socket on the landing.") is not None
+
+
 # ── panel bounds ─────────────────────────────────────────────────────────────
 
 def _stack(*children):
@@ -198,6 +232,9 @@ def test_fit_panel_refuses_what_the_panel_cannot_hold():
         _stack({"component": "Marquee", "text": "not in the catalogue"}),
         _stack({"component": "Text", "text": "x", "html": "<b>x</b>"}),
         _stack({"component": "Image", "src": "//elsewhere.example/x.png"}),
+        _stack({"component": "Image", "src": "/\t/elsewhere.example/x.png"}),     # the browser drops the tab: "//elsewhere"
+        _stack({"component": "MediaTile", "src": "/\n/elsewhere.example/x.png"}),
+        _stack({"component": "Image", "src": "/\\elsewhere.example/x.png"}),     # a browser reads "\\" as "/"
         {"component": "Text", "text": "a leaf cannot be the root"},
         {"component": ui_catalog.DECLINE},
     ]
