@@ -27,4 +27,4 @@ def test_touch_page_fresh_node_harness():
 def test_the_estate_loads_the_executor_that_acks_navigates():
     """The cache key moved with the ack, so a panel never pairs the new server check with a cached old executor."""
     html = (ROOT / "zoe-ui" / "dist" / "touch" / "home.html").read_text(encoding="utf-8")
-    assert "/js/touch-ui-executor.js?v=estate-15-item-card" in html   # the ack (12), the voice_screen relay (13), the just-added item card (15)
+    assert "/js/touch-ui-executor.js?v=estate-16-panel-card" in html   # the ack (12), the voice_screen relay (13), the just-added item card (15), the composed card (16)
