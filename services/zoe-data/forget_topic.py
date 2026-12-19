@@ -23,6 +23,7 @@ Pure matching (``parse`` / ``topic_groups`` / ``row_matches``) has no I/O; ``for
 from __future__ import annotations
 
 import memory_actor
+import asyncio
 import logging
 import re
 import unicodedata
@@ -90,7 +91,10 @@ _SYNONYMS: tuple = (
     frozenset({"wife", "spouse"}),
     frozenset({"husband", "spouse"}),
     frozenset({"doctor", "gp", "doctors"}),
-    # spellings: the digest writes US English ("favorite") about a member who said "favourite"
+)
+#: spellings: the digest writes US English ("favorite") about a member who said "favourite". Kept apart from main's ``_SYNONYMS``
+#: so the broad-sweep cap (``_too_many``) can count with main's matcher exactly (``topic_groups(..., spellings=False)``)
+_SPELLINGS: tuple = (
     frozenset({"favourite", "favorite", "fave", "fav"}),
     frozenset({"colour", "color"}),
     frozenset({"grey", "gray"}),
@@ -131,14 +135,15 @@ def parse(text: str) -> Optional[str]:
         return None
 
 
-def topic_groups(topic: str) -> list:
+def topic_groups(topic: str, *, spellings: bool = True) -> list:
     """The topic as a list of word GROUPS (a word and its synonyms): a row matches only when every group is present.
-    [] when the topic has no content word (so nothing can match)."""
+    [] when the topic has no content word (so nothing can match). ``spellings=False``: main's groups exactly (no ``_SPELLINGS``)."""
     groups: list = []
+    table = _SYNONYMS + _SPELLINGS if spellings else _SYNONYMS
     for w in _tokens(topic):
         if not w or w in _STOP or len(w) < 2:
             continue
-        syn = next((s for s in _SYNONYMS if w in s), None)
+        syn = next((s for s in table if w in s), None)
         group = frozenset({_stem(x) for x in syn}) if syn else frozenset({w})
         if group not in groups:
             groups.append(group)
@@ -224,24 +229,44 @@ def _preview(text: str) -> str:
     return p if len(p) <= 80 else p[:77].rstrip() + "…"
 
 
-async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = ()) -> list:
+async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = (),
+                      inline_budget: Optional[list] = None) -> list:
     """Every row of the owner's (approved / pending / disputed / superseded) holding the whole topic, or (``also``, a predicate on
     a row's metadata) one named by identity: the memory mirror of a note the forget erases (``_mirrors``). RAISES on a store
-    failure: a forget must never be confirmed from a read that did not happen."""
+    failure: a forget must never be confirmed from a read that did not happen.
+
+    ``values`` (the member's own values for the topic, :func:`value_groups`): each page is tested against every value too, so that
+    page's work (rows x values) runs ON the loop only while it fits what is left of ``inline_budget`` (the forget's one shared
+    ``provenance_answers.new_inline_budget()``, as the history walk and twin scans spend it), else in a worker thread. No ``values``
+    (main's call): main's on-loop scan, unchanged."""
     out, seen = [], set()
+
+    def keep(page: list) -> list:
+        kept = []
+        for r in page:
+            md = getattr(r, "metadata", {}) or {}
+            if getattr(r, "id", "") in seen or (md.get("user_id") or md.get("wing")) != user_id:
+                continue
+            if row_is_topic(groups, values, getattr(r, "text", "") or "", md) or (also is not None and also(md)):
+                seen.add(r.id)
+                kept.append(r)
+        return kept
+
     for status in ("approved", "pending", "disputed", "superseded"):
         offset = 0
         while True:
             page = await svc.list_by_status(user_id=user_id, status=status, limit=1000, offset=offset, strict=True)
             if not page:
                 break
-            for r in page:
-                md = getattr(r, "metadata", {}) or {}
-                if getattr(r, "id", "") in seen or (md.get("user_id") or md.get("wing")) != user_id:
-                    continue
-                if row_is_topic(groups, values, getattr(r, "text", "") or "", md) or (also is not None and also(md)):
-                    seen.add(r.id)
-                    out.append(r)
+            if not values:
+                out.extend(keep(page))
+            else:
+                work = len(page) * len(values)
+                if inline_budget is not None and work <= inline_budget[0]:
+                    inline_budget[0] -= work
+                    out.extend(keep(page))
+                else:
+                    out.extend(await asyncio.to_thread(keep, page))
             if len(page) < 1000:
                 break
             offset += len(page)
@@ -373,15 +398,24 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         # rows found): a row recall serves that names the value but not every topic word is the topic's too.
         evidence = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
         evidence += [getattr(r, "text", "") or "" for r in rows]
-        values = value_groups(groups, evidence)
+        # ONE on-loop allowance for this whole forget (``provenance_answers.new_inline_budget``): the value extraction, the value
+        # search and the history walk below all spend it; past it each runs in a worker thread, so no store size holds the loop
+        import provenance_answers
+
+        inline = provenance_answers.new_inline_budget()
+        if len(evidence) <= inline[0]:
+            inline[0] -= len(evidence)
+            values = value_groups(groups, evidence)
+        else:
+            values = await asyncio.to_thread(value_groups, groups, evidence)
         if values:
-            rows = await _owned_rows(svc, user_id, groups, also, tuple(values))
+            rows = await _owned_rows(svc, user_id, groups, also, tuple(values), inline)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable (%s)", type(exc).__name__)
         res.store_down = True
         return res
     res.found = len(rows)
-    if _too_many(rows, groups, also):
+    if _too_many(rows, topic_groups(topic, spellings=False), also):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
     # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
@@ -399,7 +433,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
         try:
             import memory_space
-            import provenance_answers
 
             have = {r.id for r in rows}
             starts = list(rows)
@@ -415,8 +448,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                 (hidden_history if status in ("archived", "rejected") else rows).append(a)
             # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
             # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
-            # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop
-            inline = provenance_answers.new_inline_budget()
+            # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop (``inline``: the allowance the value search
+            # above already spent from)
             index = await memory_space.history_index(user_id, svc, inline_budget=inline)
             approved = index[1]
             if len(rows) * len(approved) > memory_space.TWIN_WORK_LIMIT:
@@ -612,17 +645,19 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     return res
 
 
-def _too_many(rows: list, groups: list, also: Any = None) -> bool:
+def _too_many(rows: list, base_groups: list, also: Any = None) -> bool:
     """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched. It counts
-    main's topic matches only (``_base_match``): the rows this PR's wider search adds (a value, a ``source_excerpt``) are forgotten ON
-    TOP, so a forget main did is never refused because the search grew."""
-    return sum(1 for r in rows if _base_match(groups, r, also)) > MAX_ROWS
+    main's topic matches only (``_base_match`` with ``base_groups`` = ``topic_groups(topic, spellings=False)``, main's groups): the
+    rows this PR's wider search adds (a spelling, a value, a ``source_excerpt``) are forgotten ON TOP, so a forget main did is never
+    refused because the search grew."""
+    return sum(1 for r in rows if _base_match(base_groups, r, also)) > MAX_ROWS
 
 
-def _base_match(groups: list, row: Any, also: Any = None) -> bool:
-    """main's topic match for a row: its text or its retired quote holds the whole topic, or ``also`` names it by identity."""
+def _base_match(base_groups: list, row: Any, also: Any = None) -> bool:
+    """main's topic match for a row (main's ``_owned_rows`` test, with main's groups): its text or its retired quote holds the whole
+    topic, or ``also`` names it by identity."""
     md = getattr(row, "metadata", {}) or {}
-    return (row_matches(groups, getattr(row, "text", "") or "") or row_matches(groups, str(md.get("retire_quote") or ""))
+    return (row_matches(base_groups, getattr(row, "text", "") or "") or row_matches(base_groups, str(md.get("retire_quote") or ""))
             or (also is not None and bool(also(md))))
 
 
@@ -636,7 +671,7 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
-    return Result(found=len(rows), too_many=True) if _too_many(rows, topic_groups(topic), also) else None
+    return Result(found=len(rows), too_many=True) if _too_many(rows, topic_groups(topic, spellings=False), also) else None
 
 
 def reply(res: Result, topic: str) -> str:

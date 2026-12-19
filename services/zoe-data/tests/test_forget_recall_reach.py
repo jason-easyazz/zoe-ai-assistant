@@ -340,3 +340,72 @@ def test_the_history_and_twin_scans_share_one_inline_allowance_and_run_off_the_l
     assert res.forgotten == 3 and not res.store_down, res
     assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
     assert svc._col.rows["r-filler-000"][1]["status"] == "approved"
+
+
+def test_spelling_alternatives_never_push_a_forget_main_did_over_the_cap(svc):
+    """Review finding: the cap's own matcher used this PR's spelling alternatives, so rows main never matched ("favorite") counted
+    toward ``MAX_ROWS``. One row says "favourite tea"; twelve say only "favorite tea". main matched ONE row and forgot it; the cap
+    counts with main's groups exactly (``topic_groups(..., spellings=False)``), so the forget goes ahead and the "favorite" rows go
+    on top - in the forget and in the notes pre-check (``_refusal``) alike. Control: with the cap on the wider groups both refuse."""
+    _seed(svc, "r-topic", SAID)
+    for i in range(forget_topic.MAX_ROWS):
+        _seed(svc, f"r-us-{i}", f"User's favorite tea for invented occasion {i}.")
+    _seed(svc, "r-control", CONTROL)
+    assert asyncio.run(forget_topic._refusal(svc, A, TOPIC)) is None
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not res.too_many and res.forgotten == forget_topic.MAX_ROWS + 1, res
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_the_cap_groups_are_mains_groups():
+    """``spellings=False`` is main's matcher: the US spelling is not in it; the default (the wider search) still has it."""
+    assert forget_topic.topic_groups(TOPIC, spellings=False) == [frozenset({"favourite"}), frozenset({"tea"})]
+    assert frozenset({"favourite", "favorite", "fave", "fav"}) in forget_topic.topic_groups(TOPIC)
+    assert forget_topic.topic_groups("my mum's heart", spellings=False) == forget_topic.topic_groups("my mum's heart")
+
+
+def _count_on_loop(monkeypatch, name: str, pred=lambda a: True) -> list:
+    import threading
+
+    loop_thread, hits = threading.get_ident(), []
+    real = getattr(forget_topic, name)
+
+    def spy(*a, **k):
+        if threading.get_ident() == loop_thread and pred(a):
+            hits.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(forget_topic, name, spy)
+    return hits
+
+
+def test_the_value_search_spends_the_shared_inline_allowance_then_runs_off_the_loop(svc, monkeypatch):
+    """Review finding: the value search (every row of the store against every value) ran wholly ON the event loop. It now spends
+    the forget's one ``TWIN_INLINE_WORK`` allowance and runs past it in a worker thread; it still forgets the value row.
+    Control: with the value scan kept on the loop this counted 300+ value tests on the loop thread."""
+    import provenance_answers as pa
+
+    for i in range(300):
+        _seed(svc, f"r-filler-{i:03d}", f"User keeps invented note number {i} about the garden shed.")
+    _seed(svc, "r-tea", SAID)
+    _seed(svc, "r-value", "User drinks Earl Grey every morning.")
+    on_loop = _count_on_loop(monkeypatch, "row_is_topic", lambda a: bool(a[1]))
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    assert not res.store_down and res.forgotten == 2, res
+    assert svc._col.rows["r-value"][1]["status"] == "archived"
+    assert svc._col.rows["r-filler-000"][1]["status"] == "approved"
+
+
+def test_a_large_evidence_set_extracts_values_off_the_loop(svc, monkeypatch):
+    """More evidence than the inline allowance: the value extraction runs in a worker thread. (So many topic rows are then refused
+    by main's cap, nothing touched.) Control: with the extraction kept on the loop it ran on the loop thread."""
+    import provenance_answers as pa
+
+    for i in range(pa.TWIN_INLINE_WORK + 6):
+        _seed(svc, f"r-topic-{i:03d}", f"my favourite tea is earl grey, invented note {i}")
+    on_loop = _count_on_loop(monkeypatch, "value_groups")
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert on_loop == [], len(on_loop)
+    assert res.too_many and res.forgotten == 0, res
+    assert {m["status"] for _t, m in svc._col.rows.values()} == {"approved"}
