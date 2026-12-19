@@ -328,8 +328,8 @@ def test_the_late_claim_endpoint_is_gated_and_takes_only_claim_keys(monkeypatch)
 
 def test_apply_claim_fails_closed_and_never_mixes():
     p = {"voice_user_id": "x", "speaker": {"verified": None, "member": "x"}, "speaker_pending": True, "panel_id": "a"}
-    assert mailbox.apply_claim(p, None) == {"panel_id": "a", "speaker": mailbox.UNVERIFIED, "speaker_late": True}
-    assert mailbox.apply_claim(p, {}) == {"panel_id": "a", "speaker_late": True}      # = an inline turn with no verdict
+    assert mailbox.apply_claim(p, None) == {"panel_id": "a", "speaker": mailbox.UNVERIFIED}
+    assert mailbox.apply_claim(p, {}) == {"panel_id": "a"}      # = an inline turn with no verdict
     assert mailbox.apply_claim(p, {"voice_user_id": "y", "voice_score": 0.8})["voice_user_id"] == "y"
 
 
@@ -751,21 +751,23 @@ def test_a_turn_whose_only_claim_is_empty_is_an_unverified_voice(monkeypatch):
     assert len(turns) == 1 and turns[0]["verdict"] is False and turns[0]["user_id"] != MEMBER, turns
 
 
-def test_a_late_claim_marks_the_turn_late_whether_or_not_it_arrived():
-    """``speaker_late`` is what lets voice_command stop a fresh-PIN borrow on an unverified late verdict (test_pin_window_strict)."""
-    assert mailbox.apply_claim({"speaker_pending": True}, None)["speaker_late"] is True
-    assert mailbox.apply_claim({"speaker_pending": True}, {"speaker": {"verified": False}})["speaker_late"] is True
+def test_apply_claim_never_puts_a_late_marker_in_the_payload():
+    """The late path is told to voice_command through ``_SPEAKER_LATE_TURN`` (a context variable), never a payload key."""
+    for fields in (None, {"speaker": {"verified": False}}):
+        out = mailbox.apply_claim({"speaker_pending": True}, fields)
+        assert "speaker_pending" not in out and "speaker_late" not in out and "_speaker_late" not in out, out
 
 
 def _spy_command(monkeypatch):
-    """Every payload ``voice_turn_stream`` hands to ``voice_command`` (the real one still runs)."""
+    """Every payload ``voice_turn_stream`` hands to ``voice_command`` (the real one still runs), with the late-turn context
+    variable as the command's task sees it under ``"<late>"``."""
     import routers.voice_tts as vt
 
     got: list = []
     real = vt.voice_command
 
     async def spy(payload, *a, **k):
-        got.append(dict(payload))
+        got.append({**payload, "<late>": vt._SPEAKER_LATE_TURN.get()})
         return await real(payload, *a, **k)
     monkeypatch.setattr(vt, "voice_command", spy)
     return got
@@ -773,19 +775,27 @@ def _spy_command(monkeypatch):
 
 def test_turn_stream_hands_a_late_unverified_verdict_to_voice_command(monkeypatch):
     """End to end through the real ``voice_turn_stream``: the late claim never comes, so the command it invokes gets the
-    unverified block AND ``_speaker_late`` (what makes voice_command refuse the fresh-PIN borrow)."""
+    unverified block AND runs with ``_SPEAKER_LATE_TURN`` set (what makes voice_command refuse the fresh-PIN borrow), and the
+    variable does not outlive the turn: a second, ordinary turn after it runs with it unset."""
+    import routers.voice_tts as vt
+
     monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", "1")
     monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM_WAIT_S", "0.2")
     got = _spy_command(monkeypatch)
     _window_run(monkeypatch, window="", extra={"speaker_pending": True, "utt_id": UTT})
-    assert got and got[0].get("_speaker_late") is True and got[0]["speaker"]["verified"] is False, got
+    assert got and got[0]["<late>"] is True and got[0]["speaker"]["verified"] is False, got
+    assert "_speaker_late" not in got[0] and "speaker_late" not in got[0], got
+    assert vt._SPEAKER_LATE_TURN.get() is False
+    _window_run(monkeypatch, window="", speaker=_resnet_block(0.55), extra={"utt_id": UTT + "-2"})
+    assert len(got) == 2 and got[1]["<late>"] is False, got
 
 
 @pytest.mark.parametrize("flag", ["1", "0"])
 def test_turn_stream_without_a_late_claim_never_marks_the_command_late(monkeypatch, flag):
-    """No ``speaker_pending`` (flag on), or the flag off (a pending key is then ignored): the key is never set."""
+    """No ``speaker_pending`` (flag on), or the flag off (a pending key is then ignored): the turn is never marked late,
+    and a client's own ``speaker_late`` / ``_speaker_late`` keys are not handed on."""
     monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", flag)
     got = _spy_command(monkeypatch)
     extra = {"utt_id": UTT} if flag == "1" else {"speaker_pending": True, "utt_id": UTT}
-    _window_run(monkeypatch, window="", speaker=_resnet_block(0.55), extra=extra)
-    assert got and "_speaker_late" not in got[0] and "speaker_late" not in got[0], got
+    _window_run(monkeypatch, window="", speaker=_resnet_block(0.55), extra={**extra, "speaker_late": True, "_speaker_late": True})
+    assert got and got[0]["<late>"] is False and "_speaker_late" not in got[0] and "speaker_late" not in got[0], got

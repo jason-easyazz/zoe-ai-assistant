@@ -191,23 +191,47 @@ def test_flag_on_a_refused_voice_corrects_no_stored_note(monkeypatch):
 
 # -- ZOE_SPEAKER_LATE_CLAIM: a late (or missing) claim's UNVERIFIED verdict never borrows the PIN sign-in, strict or not --------
 
-LATE_UNVERIFIED = {"speaker": {"verified": False, "member": None, "score": None}, "_speaker_late": True}
+LATE_UNVERIFIED = {"speaker": {"verified": False, "member": None, "score": None}}
+
+
+async def _late(run, payload, **kw):
+    """Run the turn as voice_turn_stream's late-claim hand-off does: ``_SPEAKER_LATE_TURN`` set for the command's task only."""
+    token = v._SPEAKER_LATE_TURN.set(True)
+    try:
+        task = asyncio.ensure_future(run(payload, **kw))
+    finally:
+        v._SPEAKER_LATE_TURN.reset(token)
+    return await task
 
 
 @pytest.mark.asyncio
 async def test_strict_off_a_late_unverified_voice_does_not_borrow_the_pin_member(monkeypatch):
-    """The late-claim path marks the turn ``_speaker_late``; its unverified verdict is an unidentified voice even with
-    ZOE_PIN_WINDOW_STRICT off. Control: ``test_flag_off_a_refused_voice_keeps_the_pin_members_scope`` (same verdict, not late)
-    keeps casey's scope."""
+    """voice_turn_stream's late-claim path marks the command's task late; its unverified verdict is an unidentified voice
+    even with ZOE_PIN_WINDOW_STRICT off. Control: ``test_flag_off_a_refused_voice_keeps_the_pin_members_scope`` (same
+    verdict, not late) keeps casey's scope."""
     run, rec = _rig(monkeypatch, strict=False)
-    await run(dict(LATE_UNVERIFIED))
+    await _late(run, dict(LATE_UNVERIFIED))
     assert rec["resolver_users"] == ["guest"], rec["resolver_users"]
     assert not _private_cards(rec) and "casey" not in rec["memory_users"]
+    assert v._SPEAKER_LATE_TURN.get() is False
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize("key", ["_speaker_late", "speaker_late"])
+@pytest.mark.asyncio
+async def test_a_late_marker_in_the_request_payload_is_ignored(monkeypatch, flag, key):
+    """A direct /voice/command carrying the late marker with an unverified verdict keeps the fresh PIN member, flag off OR
+    on: only voice_turn_stream's context variable counts. Negative control: before the fix the payload key alone made this
+    turn a guest."""
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", flag)
+    run, rec = _rig(monkeypatch, strict=False)
+    await run({**REFUSED, key: True})
+    assert rec["resolver_users"] == ["casey"], rec["resolver_users"]
 
 
 @pytest.mark.asyncio
 async def test_strict_off_a_late_verified_claim_still_has_the_member(monkeypatch):
     run, rec = _rig(monkeypatch, strict=False)
-    resp = await run({**_claim(), "_speaker_late": True})
+    resp = await _late(run, _claim())
     assert rec["resolver_users"] == ["casey"] and not rec["challenges"]
     assert resp["reply"].startswith("You have 2 events today") and len(_private_cards(rec)) == 1

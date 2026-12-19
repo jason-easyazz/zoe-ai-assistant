@@ -150,12 +150,11 @@ UNVERIFIED = {"verified": False, "member": None, "score": None}
 def apply_claim(payload: dict, fields: Optional[dict]) -> dict:
     """A copy of the turn ``payload`` with the late claim merged in, exactly as if it had ridden inline (a late POST with no
     claim keys = what an inline turn with no verdict sends: nothing) - or, when nothing came at all (``None``), marked
-    unverified (fail closed). Any claim keys the turn itself carried are replaced, never mixed. The copy is marked
-    ``speaker_late`` (the turn's verdict came by this path): an unverified verdict then also stops the borrow of a fresh panel
-    sign-in (``routers.voice_tts.voice_command``), whatever ``ZOE_PIN_WINDOW_STRICT`` says."""
+    unverified (fail closed). Any claim keys the turn itself carried are replaced, never mixed. That the verdict came by this
+    path is NOT marked here: ``routers.voice_tts.voice_turn_stream`` passes it to ``voice_command`` in a context variable
+    (``_SPEAKER_LATE_TURN``) a request body cannot set."""
     out = {k: v for k, v in (payload or {}).items() if k not in CLAIM_KEYS}
     out.pop("speaker_pending", None)
-    out["speaker_late"] = True
     if fields is None:
         out["speaker"] = dict(UNVERIFIED)
         return out

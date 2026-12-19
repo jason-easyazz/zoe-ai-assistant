@@ -73,6 +73,9 @@ _SPLIT_FORGET_EPOCH: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_
 # ...and WHICH part (1-based) of a two-request utterance runs now; None = an ordinary turn. Set only by _two_requests_turn, never read
 # from the request payload (a caller's own ``_split_part`` field must not change what a turn does, least of all with the flag off).
 _SPLIT_PART_N: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_part_n", default=None)
+# ZOE_SPEAKER_LATE_CLAIM: True only inside the voice_command task voice_turn_stream starts after it really waited for a late
+# speaker claim. Never read from a request payload: a caller's own ``_speaker_late`` / ``speaker_late`` key changes nothing.
+_SPEAKER_LATE_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("zoe_voice_speaker_late_turn", default=False)
 
 # Strong references to fire-and-forget background tasks. asyncio only keeps a
 # WEAK reference to tasks created by ensure_future, so a GC mid-flight could
@@ -4432,10 +4435,10 @@ async def voice_command(
         pin_user=_recent_real_user, verdict=_speaker_verified)
     if _pin_borrowed and _speaker_verified is False:
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
-    # ZOE_SPEAKER_LATE_CLAIM (only that path sets ``_speaker_late``; flag off = this key is never there): the late claim's
+    # ZOE_SPEAKER_LATE_CLAIM (only voice_turn_stream's late-claim wait sets _SPEAKER_LATE_TURN; flag off = never set): the late claim's
     # verdict is UNVERIFIED (refused, or nothing arrived) -> an unidentified voice for this turn, whatever ZOE_PIN_WINDOW_STRICT
     # says: it never borrows the panel's fresh member sign-in (the PIN replay and an own session still identify themselves).
-    if ((payload or {}).get("_speaker_late") and _speaker_verified is False
+    if (_SPEAKER_LATE_TURN.get() and _speaker_verified is False
             and not _turn_own_identity(caller, identified_user_id)):
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
 
@@ -7207,6 +7210,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # gates). Nothing arrives -> the turn is an UNVERIFIED voice (fail closed). Never on a speculative turn (the daemon scores
     # those inline). Flag off: the payload key is ignored and nothing waits (an older panel never sends it).
     _late_claim_task = None
+    _late_claimed = False   # set only by _take_late_claim: the turn's verdict came by the late path (or never came)
     if (payload or {}).get("speaker_pending") and not (payload or {}).get("speculative"):
         try:
             from typed_env import flag as _flag_lc
@@ -7221,9 +7225,10 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
 
     async def _take_late_claim() -> None:
         """Merge the late claim into ``payload`` (exactly as if it had ridden inline), or mark the voice unverified."""
-        nonlocal payload, _late_claim_task
+        nonlocal payload, _late_claim_task, _late_claimed
         if _late_claim_task is None:
             return
+        _late_claimed = True
         _t_wait = time.monotonic()
         try:
             _fields = await _late_claim_task
@@ -7650,8 +7655,6 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             command_payload["prev_reply_question"] = True
     if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
         command_payload["utt_id"] = payload["utt_id"]
-    if (payload or {}).get("speaker_late"):                  # ZOE_SPEAKER_LATE_CLAIM: this turn's verdict came late (or never)
-        command_payload["_speaker_late"] = True
 
     # Delegate LLM + per-sentence TTS to the existing streaming pipeline.
     # (voice_command's stream generator records the downstream llm_first_token /
@@ -7664,9 +7667,14 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # B1.1 phase 2: bind the gate for voice_command's task tree so its side
     # effects wait for the verdict (the task copies the context at creation).
     _spec_token = _speculation.bind(_spec_gate) if _spec_gate is not None else None
+    # ZOE_SPEAKER_LATE_CLAIM: this turn's verdict came late (or never) -> tell voice_command through its task's copied context,
+    # never through the payload (a client could send that key). Reset at once so nothing later in this request sees it.
+    _late_token = _SPEAKER_LATE_TURN.set(True) if _late_claimed else None
     try:
         sub_task = asyncio.ensure_future(voice_command(command_payload, caller=caller, stream=True, db=db))
     finally:
+        if _late_token is not None:
+            _SPEAKER_LATE_TURN.reset(_late_token)
         if _spec_token is not None:
             _speculation.unbind(_spec_token)
 
