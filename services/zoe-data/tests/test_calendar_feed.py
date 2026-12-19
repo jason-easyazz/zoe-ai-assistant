@@ -2,13 +2,14 @@
 
 Synthetic feeds only (every title, place, address and person below is invented), fixed dates, SQLite through the compat-DB shape
 with migrations 0052 / 0078 / 0079 applied, the forget ledger on its in-memory backend (``ci_safe``). The tests that parse a feed
-need the ``icalendar`` package (pinned in CI) and skip without it. This stage has no deletes: an absent key is counted, never
-removed. Negative controls: the clamp and the generation fence.
+need the ``icalendar`` package (pinned in CI) and skip without it. One negative control per guard: clamp, mass-delete guard, forget
+shield and the generation fence.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import importlib.util
 import json
 import logging
@@ -206,7 +207,7 @@ def eid(d, title):
     return d.one("SELECT id FROM events WHERE title = ?", (title,))
 
 
-# -- create / unchanged / change -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# -- create / unchanged / change / delete -------------------------------------------------------------------------------------------
 
 @needs_ics
 def test_create_then_unchanged_by_304_and_by_same_body(db, monkeypatch):
@@ -254,17 +255,19 @@ def test_sequence_and_title_changes_update_and_only_they_replace_attendees(db):
 
 
 @needs_ics
-def test_this_stage_leaves_an_absent_event_untouched_and_counts_it(db):
-    """Deletes are not on yet: an event the feed no longer carries stays, counted ``absent``; even an empty feed deletes nothing."""
+def test_a_removed_event_is_deleted_with_its_children_and_offers(db):
     a = account()
     f = Feed(ics(*THREE))
     sync(a, f)
+    gone = eid(db, "Club practice")
+    offer(db, "ann", gone, "off-1")
+    offer(db, "ann", eid(db, "Market day"), "off-2")
     f.body = ics(*THREE[1:])
     r = sync(a, f)
-    assert (r.outcome, r.counts.get("absent"), r.counts.get("deleted", 0)) == ("ok", 1, 0) and "Club practice" in events(db)
-    f.body = ics()
-    r = sync(a, f)
-    assert (r.outcome, r.counts.get("absent")) == ("ok", 3) and db.one("SELECT COUNT(*) FROM events") == 3
+    assert (r.outcome, r.counts.get("deleted"), r.counts.get("unchanged")) == ("ok", 1, 2)
+    assert "Club practice" not in events(db)
+    assert db.one("SELECT COUNT(*) FROM event_attendees") == 0 and db.one("SELECT COUNT(*) FROM event_alarms") == 0
+    assert db.rows("SELECT id FROM pending_suggestions") == [("off-2",)]
 
 
 @needs_ics
@@ -386,8 +389,8 @@ def _overlap(db, monkeypatch, entry):
     v2 = ics(vevent("new@example.test", "Planning (moved room)", seq=1, attendees=[("Pat Example", "pat@example.org")], alarm=True))
     real, paused, resume = feed._stored, asyncio.Event(), asyncio.Event()
 
-    async def stored_then_wait(calendar_id):
-        rows = await real(calendar_id)
+    async def stored_then_wait(*args):
+        rows = await real(*args)
         if not paused.is_set():
             paused.set()
             await resume.wait()
@@ -451,6 +454,98 @@ def test_the_sync_guard_is_released_on_a_timeout_and_on_an_exception(db):
     assert not feed._syncing and sync(a, Feed(ics(*THREE))).counts["created"] == 3
 
 
+@needs_ics
+def test_overrides_are_stored_rows_linked_to_their_master_and_exdate_holds(db):
+    a = account()
+    master = vevent("series@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY",
+                    exdate="20261210T010000Z")
+    moved = vevent("series@example.test", "Weekly swim (moved)", "20261218T030000Z", "20261218T040000Z",
+                   rid="20261217T010000Z")
+    f = Feed(ics(master))
+    sync(a, f)
+    f.body = ics(master, moved)
+    r = sync(a, f)
+    assert (r.counts.get("created"), r.counts.get("unchanged")) == (1, 1)
+    mid = eid(db, "Weekly swim")
+    assert events(db)["Weekly swim (moved)"][3] == mid                              # linked by series_id
+    assert json.loads(db.one("SELECT exdates FROM events WHERE id = ?", (mid,))) == ["2026-12-10T01:00:00Z"]
+
+    async def window():
+        async with db_compat.get_compat_db() as d:
+            return await calendar_read.events_in_window(d, "ann", "2026-12-01", "2026-12-31")
+    occ = [(o["date"], o["title"]) for o in run(window())]
+    assert ("2026-12-10", "Weekly swim") not in occ                                 # EXDATE
+    assert ("2026-12-17", "Weekly swim") not in occ and ("2026-12-18", "Weekly swim (moved)") in occ   # the override replaces
+    f.body = ics(master)
+    r = sync(a, f)
+    assert r.counts.get("deleted") == 1 and "Weekly swim (moved)" not in events(db)
+
+
+@needs_ics
+def test_no_uid_is_skipped_and_a_duplicate_keeps_the_highest_sequence(db):
+    a = account()
+    f = Feed(ics(vevent(None, "No identity"), vevent("dup@example.test", "Older", seq=1),
+                 vevent("dup@example.test", "Newer", seq=2), vevent("dup@example.test", "Oldest", seq=0)))
+    r = sync(a, f)
+    assert r.counts["created"] == 1 and r.skipped == {"no_uid": 1, "duplicate": 2} and r.counts["skipped"] == 3
+    assert set(events(db)) == {"Newer"}
+
+
+@needs_ics
+def test_window_prune_and_unsupported_rules_are_counted(db):
+    a = account()
+    old = vevent("old@example.test", "Long ago", "20200101T010000Z", "20200101T020000Z")
+    odd = vevent("odd@example.test", "Odd yearly", "20260308T010000Z", "20260308T020000Z", rrule="FREQ=YEARLY;BYMONTH=3;BYDAY=2SU")
+    f = Feed(ics(THREE[0], old, odd))
+    r = sync(a, f)
+    assert r.skipped == {"out_of_window": 1} and r.counts["rrule_unsupported"] == 1 and "Odd yearly" in events(db)
+    assert db.rows("SELECT n_rrule_unsupported, n_skipped FROM sync_runs") == [(1, 1)]
+    # two months on, the December event has left the window: it is pruned, not "deleted by the provider"
+    f.body = ics(THREE[0], odd, vevent("feb@example.test", "February thing", "20270210T010000Z", "20270210T020000Z"))
+    r = run(feed.sync_account(a, f, run_mode="on", now=datetime(2027, 2, 1, tzinfo=timezone.utc)))
+    assert (r.counts.get("pruned"), r.counts.get("deleted"), r.counts.get("created")) == (1, 0, 1)
+    assert set(events(db)) == {"Odd yearly", "February thing"}
+
+
+@needs_ics
+def test_an_event_moved_outside_the_window_is_pruned_not_kept_at_its_old_time(db):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    f.body = ics(vevent("u-1@example.test", "Club practice", "20280601T010000Z", "20280601T020000Z", seq=1), *THREE[1:])
+    r = sync(a, f)                                                                 # the provider moved it past the +400 d horizon
+    assert (r.counts.get("pruned"), r.counts.get("deleted"), r.skipped) == (1, 0, {"out_of_window": 1})
+    assert "Club practice" not in events(db)
+
+    async def window():
+        async with db_compat.get_compat_db() as d:
+            return await calendar_read.events_in_window(d, "ann", "2026-12-01", "2026-12-31")
+    assert "Club practice" not in {o["title"] for o in run(window())}              # its stale December time is not served
+
+
+@needs_ics
+def test_moved_outside_the_window_negative_control(db, monkeypatch):
+    """Without the hand-back of out-of-window items, a moved event counts as a provider DELETE (and toward the mass-delete guard)."""
+    real = feed.plan
+    monkeypatch.setattr(feed, "plan", lambda parsed, outside=None, **kw: real(parsed, **kw))
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    f.body = ics(vevent("u-1@example.test", "Club practice", "20280601T010000Z", "20280601T020000Z", seq=1), *THREE[1:])
+    r = sync(a, f)
+    assert (r.counts.get("deleted"), r.counts.get("pruned")) == (1, 0)
+
+
+@needs_ics
+def test_an_attendee_who_is_a_member_is_linked(db):
+    run(mi.add("ben", "email", "Ben.Member@example.org"))
+    a = account()
+    sync(a, Feed(ics(vevent("m@example.test", "Planning", attendees=[("Ben", "ben.member@example.org"),
+                                                                       ("Visitor", "visitor@example.org")]))))
+    assert sorted(db.rows("SELECT email, member_user_id FROM event_attendees")) == [
+        ("ben.member@example.org", "ben"), ("visitor@example.org", None)]
+
+
 # -- the visibility clamp ---------------------------------------------------------------------------------------------------------
 
 @needs_ics
@@ -495,7 +590,547 @@ def test_subscription_is_a_read_only_provider_source():
     assert calendar_read.refusal(row) == "That one comes from a subscribed calendar; change it there."
 
 
+# -- the mass-delete guard --------------------------------------------------------------------------------------------------------
+
+@needs_ics
+def test_an_empty_feed_deletes_nothing_until_it_repeats(db):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    f.body = ics()
+    r = sync(a, f)
+    assert (r.outcome, r.error_class, r.error_code, r.counts.get("deleted", 0)) == ("partial", "provider", "suspect_empty", 0)
+    assert db.one("SELECT COUNT(*) FROM events") == 3
+    assert db.rows("SELECT last_error_code FROM connected_accounts") == [("suspect_empty",)]
+    r = sync(a, f)                                                                  # the same empty body again: confirmed
+    assert (r.outcome, r.counts.get("deleted")) == ("ok", 3) and db.one("SELECT COUNT(*) FROM events") == 0
+
+
+@needs_ics
+def test_a_recovered_feed_clears_the_pending_suspect_so_an_isolated_empty_body_is_held_again(db):
+    """Review thread: A -> empty -> A (a 304 on A's validators) -> empty must NOT delete: the 304 says the provider is back on the
+    accepted feed, so the empty body's pending confirmation is dropped and the next empty body is held again. Confirmation needs
+    two CONSECUTIVE identical suspect bodies. Control: with the suspect kept through a 304 (the reviewed code) all 3 are deleted."""
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    full = f.body
+    f.body = ics()
+    assert sync(a, f).error_code == "suspect_empty"
+    f.body = full
+    r = sync(a, f)
+    assert (r.outcome, f.etags[-1] == f.etag) == ("ok", True)                       # A's validators were kept: a 304
+    f.body = ics()
+    r = sync(a, f)
+    assert (r.outcome, r.error_code, r.counts.get("deleted", 0)) == ("partial", "suspect_empty", 0)
+    assert db.one("SELECT COUNT(*) FROM events") == 3
+    r = sync(a, f)                                                                  # now it repeats: confirmed
+    assert (r.outcome, r.counts.get("deleted")) == ("ok", 3)
+
+
+@needs_ics
+def test_a_big_drop_is_held_and_a_small_one_is_not(db):
+    a = account()
+    many = [vevent(f"m{i}@example.test", f"Fixture {i}", f"202612{10 + i % 15:02d}T010000Z", f"202612{10 + i % 15:02d}T020000Z")
+            for i in range(30)]
+    f = Feed(ics(*many))
+    sync(a, f)
+    f.body = ics(*many[:25])                                                       # 5 of 30: an ordinary delete
+    assert sync(a, f).counts.get("deleted") == 5
+    f.body = ics(*many[:3])                                                        # 22 of 25: held
+    r = sync(a, f)
+    assert (r.outcome, r.error_code) == ("partial", "suspect_empty") and db.one("SELECT COUNT(*) FROM events") == 25
+    f.body = ics(*many[:4])                                                        # a DIFFERENT body is not a confirmation
+    assert sync(a, f).error_code == "suspect_empty" and db.one("SELECT COUNT(*) FROM events") == 25
+    assert sync(a, f).counts.get("deleted") == 21                                  # the same body twice in a row is
+
+
+@needs_ics
+def test_mass_delete_guard_negative_control(db, monkeypatch):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    monkeypatch.setattr(feed, "mass_delete_suspect", lambda *_: False)
+    f.body = ics()
+    assert sync(a, f).counts.get("deleted") == 3 and db.one("SELECT COUNT(*) FROM events") == 0
+
+
+def test_the_guard_rule():
+    assert feed.mass_delete_suspect(0, 3, 3) and not feed.mass_delete_suspect(0, 0, 0)
+    assert feed.mass_delete_suspect(5, 40, 21) and not feed.mass_delete_suspect(5, 50, 21) and not feed.mass_delete_suspect(5, 30, 20)
+
+
+# -- the forget shield ------------------------------------------------------------------------------------------------------------
+
+def _ledger_rows():
+    return list(memory_forgotten.get_backend().rows.values())
+
+
+@needs_ics
+def test_a_forgotten_feed_event_never_comes_back(db):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    target = eid(db, "Club practice")
+    offer(db, "ann", target, "off-1")
+    got = run(feed.forget_feed_event("ann", target))
+    assert (got.done, got.permanent, got.note) == (True, True, "")
+    assert "Club practice" not in events(db) and db.one("SELECT COUNT(*) FROM pending_suggestions") == 0
+    rows = _ledger_rows()
+    assert [r["scope"] for r in rows] == ["feed_item"]
+    assert not any("Club" in str(v) or "u-1" in str(v) for r in rows for v in r.values())    # a hash, never the title or UID
+    f.honour_etag = False
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    r = sync(a, f)
+    assert (r.counts.get("suppressed"), r.counts.get("created")) == (1, 1) and "Club practice" not in events(db)
+    assert run(feed.forget_feed_event("ben", eid(db, "Market day"))).done is False      # not Ben's: nothing happens
+    assert "Market day" in events(db)
+
+
+@needs_ics
+def test_forgetting_a_master_shields_its_whole_series(db):
+    a = account()
+    master = vevent("series@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY")
+    moved = vevent("series@example.test", "Weekly swim (moved)", "20261218T030000Z", "20261218T040000Z", rid="20261217T010000Z")
+    f = Feed(ics(master, moved))
+    sync(a, f)
+    run(feed.forget_feed_event("ann", eid(db, "Weekly swim")))
+    assert events(db) == {}
+    f.honour_etag = False
+    f.body = ics(master, moved, THREE[0])
+    r = sync(a, f)
+    assert r.counts.get("suppressed") == 2 and set(events(db)) == {"Club practice"}
+
+
+@needs_ics
+def test_forget_shield_negative_control(db, monkeypatch):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    run(feed.forget_feed_event("ann", eid(db, "Club practice")))
+    monkeypatch.setattr(feed, "_shielded", lambda *_: False)
+    f.honour_etag = False
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    sync(a, f)
+    assert "Club practice" in events(db)                                           # without the check it is re-imported
+
+
+@needs_ics
+def test_an_unconfigured_ledger_refuses_the_sync(db, monkeypatch):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)                                                                     # control: configured, it syncs
+    monkeypatch.delenv("ZOE_FORGET_LEDGER_SALT")
+    f.calls = 0
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    r = sync(a, f)
+    assert (r.outcome, r.error_class, r.error_code, f.calls) == ("error", "config", "ledger_unavailable", 0)
+    assert "Something new" not in events(db)
+
+
+@needs_ics
+def test_a_ledger_outage_refuses_the_sync(db, monkeypatch):
+    class Down(memory_forgotten.MemoryBackend):
+        async def active_hashes(self, user_id, now_iso):
+            raise ConnectionError("synthetic outage")
+    memory_forgotten.set_backend(Down())
+    r = sync(account(), Feed(ics(*THREE)))
+    assert (r.outcome, r.error_code) == ("error", "ledger_unavailable") and events(db) == {}
+
+
+def _ben_in(db, cal):
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, calendar_id, external_uid, visibility) "
+                    "VALUES ('ben-own', 'ben', 'Ben dentist', '2026-12-13', ?, 'ben-uid@example.test', 'family')", (cal,))
+    db.conn.commit()
+    return _ben_rows(db)
+
+
+class _ReadOnly(memory_forgotten.MemoryBackend):
+    async def upsert(self, *a, **k):
+        raise ConnectionError("synthetic write failure")
+
+
+def _forget_without_ledger(db, monkeypatch, caplog, how):
+    """Ann forgets a feed event while the ledger cannot hold it (``how``: unconfigured / write_failed). Returns the account, the
+    feed, Ben's rows before, and the result."""
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    before = _ben_in(db, db.one("SELECT id FROM calendars WHERE user_id = 'ann'"))
+    if how == "unconfigured":
+        monkeypatch.delenv("ZOE_FORGET_LEDGER_SALT")
+    else:
+        memory_forgotten.set_backend(_ReadOnly())
+    with caplog.at_level(logging.INFO, logger="calendar_feed"):
+        got = run(feed.forget_feed_event("ann", eid(db, "Club practice")))
+    return a, f, before, got
+
+
+def _next_sync_after_recovery(db, monkeypatch, a, f, how):
+    """The ledger is back (salt configured / a fresh process with a working store: nothing in memory) and the feed still carries
+    the forgotten event, plus something new so the body differs."""
+    if how == "unconfigured":
+        monkeypatch.setenv("ZOE_FORGET_LEDGER_SALT", SALT)
+    memory_forgotten.set_backend(memory_forgotten.MemoryBackend())     # a restart: no overlay, no ledger entry
+    f.honour_etag = False
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    return sync(a, f)
+
+
+@needs_ics
+@pytest.mark.parametrize("how", ["unconfigured", "write_failed"])
+def test_a_forget_without_a_durable_ledger_still_deletes_and_stays_gone(db, monkeypatch, caplog, how):
+    """Owner rule: a forget cannot be blocked. With the ledger unconfigured or its write failing the event (and its offers) is
+    deleted anyway, the log says so loudly with no words, the result is honest (not permanent, main's note), Ben's event in the
+    same calendar is untouched, and a later sync with the event still in the feed does NOT bring it back (the local marker).
+    Control: the code before this change raised ``FeedForgetRefused`` here and left the event readable."""
+    a, f, before, got = _forget_without_ledger(db, monkeypatch, caplog, how)
+    assert (got.done, got.permanent, got.note) == (True, False, memory_forgotten.UNCONFIGURED_NOTE)
+    assert "Club practice" not in events(db) and _ben_rows(db) == before
+    loud = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert [r.getMessage() for r in loud] == [f"CALENDAR_FEED forget not permanent: ledger={how}; deleted anyway, local marker kept"]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "Club" not in text and "u-1" not in text
+    cursor = db.one("SELECT sync_cursor FROM calendars WHERE user_id = 'ann'")
+    assert "u-1" not in cursor and "Club" not in cursor                           # a hash, never the UID or the title
+    r = _next_sync_after_recovery(db, monkeypatch, a, f, how)
+    assert r.outcome == "ok" and r.counts.get("suppressed") == 1
+    assert "Club practice" not in events(db) and "Something new" in events(db) and _ben_rows(db) == before
+    f.body = ics(*THREE)                                                           # and again: the marker survived the rewrite
+    assert sync(a, f).outcome == "ok" and "Club practice" not in events(db)
+
+
+@needs_ics
+def test_the_local_marker_negative_control(db, monkeypatch, caplog):
+    """Without the local marker check the forgotten event comes back on the first sync after a restart: the marker is what keeps
+    it gone while the ledger has no entry."""
+    a, f, _before, _got = _forget_without_ledger(db, monkeypatch, caplog, "write_failed")
+    monkeypatch.setattr(feed, "_locally_forgotten", lambda *_: False)
+    _next_sync_after_recovery(db, monkeypatch, a, f, "write_failed")
+    assert "Club practice" in events(db)
+
+
+# -- the fence, the erase gate, disconnect and forget-me ----------------------------------------------------------------------------
+
+@needs_ics
+def test_a_disconnect_during_the_fetch_fences_the_run(db):
+    a = account()
+    f = Feed(ics(*THREE))
+    f.before = lambda: ca.disconnect(a)
+    r = sync(a, f)
+    assert r.outcome == "fenced" and events(db) == {}
+    assert db.rows("SELECT outcome FROM sync_runs") == [("fenced",)]
+
+
+@needs_ics
+def test_a_disconnect_between_batches_stops_the_rest(db, monkeypatch):
+    """BATCH=1: the calendar step and the first event commit; the disconnect lands before the second batch's fence check.
+    Negative control: the same run with no disconnect writes all three."""
+    monkeypatch.setattr(feed, "BATCH", 1)
+    a = account()
+    real, calls = feed._gated, []
+
+    async def gated(run_, step, **kw):
+        calls.append(1)
+        if len(calls) == 3:                                                        # after the calendar step and batch 1
+            await ca.disconnect(run_.account_id)
+        return await real(run_, step, **kw)
+    monkeypatch.setattr(feed, "_gated", gated)
+    r = sync(a, Feed(ics(*THREE)))
+    assert r.outcome == "fenced" and len(events(db)) == 1
+    monkeypatch.setattr(feed, "_gated", real)
+    b = account("ben", "other-subject")
+    assert sync(b, Feed(ics(*THREE))).counts["created"] == 3
+
+
+@needs_ics
+def test_fence_negative_control(db, monkeypatch):
+    """Without the generation check a batch already in flight writes after the disconnect."""
+    a = account()
+    f = Feed(ics(*THREE))
+    f.before = lambda: ca.disconnect(a)
+
+    async def always(*_):
+        return True
+    monkeypatch.setattr(ca, "still_current", always)
+    sync(a, f)
+    assert len(events(db)) == 3
+
+
+@needs_ics
+def test_forget_me_during_the_fetch_leaves_nothing(db):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    offer(db, "ann", eid(db, "Market day"), "off-1")
+
+    async def forget_me():
+        await calendar_forget.forget_user("ann")
+        await ca.forget_user("ann")
+    f.before = forget_me
+    f.honour_etag = False
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    r = sync(a, f)
+    assert r.outcome == "erased"
+    for table in ("events", "event_attendees", "event_alarms", "calendars", "sync_runs", "connected_accounts", "pending_suggestions"):
+        assert db.one(f"SELECT COUNT(*) FROM {table}") == 0, table
+
+
+@needs_ics
+def test_disconnect_leaves_zero_rows_and_zero_offers(db):
+    a = account()
+    b = account("ben", "ben-subject")
+    sync(a, Feed(ics(*THREE)))
+    sync(b, Feed(ics(*THREE)))
+    for i, title in enumerate(("Club practice", "Market day")):
+        offer(db, "ann", db.one("SELECT id FROM events WHERE user_id = 'ann' AND title = ?", (title,)), f"off-{i}")
+    db.conn.execute("INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, offer_phrase, created_at) "
+                    "VALUES ('keep', 'ann', 's', 'list_add', 'x', 'x', 'x')")
+    db.conn.commit()
+    assert run(feed.disconnect_feed(a)) > 0
+    for table in ("events", "event_attendees", "event_alarms", "calendars"):
+        assert {r[0] for r in db.rows(f"SELECT user_id FROM {table}")} == {"ben"}, table
+    assert db.rows("SELECT id FROM pending_suggestions") == [("keep",)]
+    assert db.rows("SELECT status FROM connected_accounts WHERE id = ?", (a,)) == [("revoked",)]
+    r = sync(a, Feed(ics(*THREE)))                                                 # a revoked account syncs nothing
+    assert r.outcome == "fenced" and {r[0] for r in db.rows("SELECT user_id FROM events")} == {"ben"}
+
+
+@needs_ics
+def test_disconnect_removes_only_the_members_own_rows_and_leaves_anothers_identical(db, monkeypatch):
+    """Ben's event (and his own series: a parent and an override) sits in Ann's feed calendar. Ann's disconnect removes Ann's rows
+    and her feed secret; Ben's rows stay identical, field for field (his calendar_id too). The calendar he still uses is therefore
+    NOT deleted: its feed connection is stripped (no account, no source ids, no fetch state, sync off, a plain name), so nothing
+    syncs into it again. Controls: the pre-fix disconnect deleted Ben's rows; the round-3 one cleared their calendar_id."""
+    removed = []
+
+    async def remove(aid):
+        removed.append(aid)
+    monkeypatch.setattr(account_secrets, "remove", remove)
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    cal = db.one("SELECT id FROM calendars WHERE user_id = 'ann'")
+    ins = ("INSERT INTO events (id, user_id, title, start_date, calendar_id, series_id, visibility) "
+           "VALUES (?, 'ben', ?, '2026-12-14', ?, ?, 'family')")
+    db.conn.execute(ins, ("ben-parent", "Ben's swim lesson", cal, None))
+    db.conn.execute(ins, ("ben-override", "Ben's swim lesson (moved)", cal, "ben-parent"))
+    db.conn.execute(ins, ("ben-elsewhere", "Ben's swim lesson (pool B)", None, "ben-parent"))
+    db.conn.commit()
+    before = _ben_rows(db)
+    assert run(feed.disconnect_feed(a)) > 0
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0
+    assert _ben_rows(db) == before                                              # identical, calendar_id included
+    assert removed == [a]                                                       # the feed secret is gone
+    assert db.rows("SELECT id, name, source, source_account_id, source_calendar_id, sync_enabled, sync_cursor, last_synced_at, "
+                   "last_success_at FROM calendars") == [(cal, feed.STRIPPED_CALENDAR_NAME, "local", None, None, 0, None, None,
+                                                          None)]
+    f = Feed(ics(*THREE))
+    r = sync(a, f)                                                              # no further sync
+    assert r.outcome == "fenced"
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0 and _ben_rows(db) == before
+
+
+@needs_ics
+def test_a_disconnected_calendar_nobody_else_uses_is_deleted(db):
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    assert run(feed.disconnect_feed(a)) > 0
+    assert db.one("SELECT COUNT(*) FROM calendars") == 0 and db.one("SELECT COUNT(*) FROM events") == 0
+
+
+def _ben_rows(db):
+    return db.rows("SELECT * FROM events WHERE user_id = 'ben' ORDER BY id")
+
+
+@needs_ics
+def test_a_sync_never_changes_or_deletes_another_members_event_in_the_calendar(db):
+    """Ben's event sits in Ann's feed calendar with an external UID the feed does not carry: the reconcile used to read it as
+    Ann's stored row and delete it as gone. Now a sync (and a re-sync that drops an event) leaves Ben's row exactly as it was.
+    Control: with ``_stored`` unfiltered by owner this test fails (Ben's row deleted)."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    cal = db.one("SELECT id FROM calendars WHERE user_id = 'ann'")
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, calendar_id, external_uid, visibility) "
+                    "VALUES ('ben-1', 'ben', 'Ben''s swim lesson', '2026-12-14', ?, 'ben-uid@example.test', 'family')", (cal,))
+    db.conn.commit()
+    before = _ben_rows(db)
+    f = Feed(ics(*THREE[:2]))                                     # Market day is gone from Ann's feed
+    assert sync(a, f).outcome == "ok"
+    assert "Market day" not in events(db) and len(events(db)) == 2
+    assert _ben_rows(db) == before
+
+
+def _unlinked_only(db, before) -> bool:
+    """Ben's rows now equal ``before`` with ``series_id`` cleared and nothing else changed."""
+    i = [r[1] for r in db.rows("PRAGMA table_info(events)")].index("series_id")
+    want = [tuple(None if k == i else v for k, v in enumerate(r)) for r in before]
+    return _ben_rows(db) == want and before[0][i] is not None
+
+
+def _ben_linked_to(db, master):
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, series_id, visibility) "
+                    "VALUES ('ben-child', 'ben', 'Ben at the market', '2026-12-12', ?, 'family')", (master,))
+    db.conn.commit()
+    return _ben_rows(db)
+
+
+@needs_ics
+@pytest.mark.parametrize("path", ("gone_from_the_feed", "disconnect"))
+def test_another_members_event_linked_to_a_removed_feed_row_is_unlinked_and_the_row_goes(db, path):
+    """Ben's event names Ann's feed event as its series master. When Ann's row is removed (the event left her feed, or she
+    disconnects), the link on Ben's row is cut (``series_id`` only, nothing else of his row changes) and Ann's row is DELETED: her
+    content never stays behind because someone linked to it. Control: the round-2 code kept Ann's row and this test fails."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    master = eid(db, "Market day")
+    before = _ben_linked_to(db, master)
+    if path == "gone_from_the_feed":
+        assert sync(a, Feed(ics(*THREE[:2]))).outcome == "ok"
+    else:
+        run(feed.disconnect_feed(a))
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 0
+    assert _unlinked_only(db, before)
+
+
+@needs_ics
+def test_forgetting_an_event_another_members_event_links_to_severs_the_link_and_deletes_it(db):
+    """Ann forgets her feed event that Ben's event names as its series master: as the member erase does, the link on Ben's row is
+    cut (series_id cleared, nothing else changed), Ann's row is deleted, and the call says True. Control: with the link cut
+    removed from ``_delete_rows`` this fails (a kept row must also say False: the next test pins that)."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    master = eid(db, "Market day")
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, series_id, visibility) "
+                    "VALUES ('ben-child', 'ben', 'Ben at the market', '2026-12-12', ?, 'family')", (master,))
+    db.conn.commit()
+    before = [list(r) for r in _ben_rows(db)]
+    assert run(feed.forget_feed_event("ann", master)).done is True
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (master,)) == 0
+    cols = [r[1] for r in db.rows("PRAGMA table_info(events)")]
+    after = [list(r) for r in _ben_rows(db)]
+    i = cols.index("series_id")
+    assert after[0][i] is None
+    before[0][i] = None
+    assert after == before                                         # only the link went
+
+
+@needs_ics
+def test_a_forget_that_leaves_the_row_says_false(db, monkeypatch):
+    """If any path keeps the member's row, the forget is not reported done."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    target = eid(db, "Market day")
+
+    async def keeps_everything(db_, user_id, ids, **kw):
+        return 0
+    monkeypatch.setattr(feed, "_delete_rows", keeps_everything)
+    assert run(feed.forget_feed_event("ann", target)).done is False
+    assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (target,)) == 1
+
+
+def test_a_member_delete_with_the_feed_off_leaves_no_offer_about_their_events(db, monkeypatch):
+    """Unflagged on purpose: with ``ZOE_CALENDAR_FEED`` off (no feed, plain local events) a member delete withdraws the member's
+    anticipation offers about their events; another member's offers, and the member's offers of another kind, stay. On main the
+    offer outlived the delete. Control: with ``withdraw_event_offers`` stubbed out (main's behaviour) this fails."""
+    monkeypatch.delenv("ZOE_CALENDAR_FEED", raising=False)
+    for eid_, owner in (("ev-ann", "ann"), ("ev-ben", "ben")):
+        db.conn.execute("INSERT INTO events (id, user_id, title, start_date, visibility) VALUES (?, ?, 'Dentist', '2026-12-20', "
+                        "'personal')", (eid_, owner))
+    offer(db, "ann", "ev-ann", "off-ann")
+    offer(db, "ben", "ev-ben", "off-ben")
+    offer(db, "ben", "ev-ann", "off-ben-about-ann")                   # another member's offer: never touched by Ann's delete
+    db.conn.execute("INSERT INTO pending_suggestions (id, user_id, session_id, action_type, description, offer_phrase, created_at) "
+                    "VALUES ('keep', 'ann', 's', 'list_add', 'x', 'x', 'x')")
+    db.conn.commit()
+    run(calendar_forget.forget_user("ann"))
+    assert db.one("SELECT COUNT(*) FROM events WHERE user_id = 'ann'") == 0
+    assert {r[0] for r in db.rows("SELECT id FROM pending_suggestions")} == {"off-ben", "off-ben-about-ann", "keep"}
+
+
+@needs_ics
+def test_forget_me_after_a_sync_reaches_every_feed_row_and_offer(db):
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    offer(db, "ann", eid(db, "Club practice"), "off-1")
+    run(calendar_forget.forget_user("ann"))
+    run(ca.forget_user("ann"))
+    for table in ("events", "event_attendees", "event_alarms", "calendars", "sync_runs", "connected_accounts", "pending_suggestions"):
+        assert db.one(f"SELECT COUNT(*) FROM {table}") == 0, table
+
+
+def test_the_offer_action_is_anticipations():
+    src = (SVC / "anticipation.py").read_text(encoding="utf-8")
+    assert re.search(r'^ACTION = "([a-z_]+)"', src, re.M).group(1) == calendar_forget.OFFER_ACTION
+
+
 # -- the fetch seam ---------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("status,cls,code", [
+    ("unauthorized", "auth", "revoked_link"), ("not_found", "auth", "http_404"), ("too_large", "quota", "too_large"),
+    ("network", "network", None), ("server_error", "provider", None), ("blocked", "config", "ssrf_blocked")])
+def test_fetch_failures_map_to_a_class_and_a_code(db, status, cls, code):
+    a = account()
+    r = sync(a, Feed(status=status))
+    assert (r.outcome, r.error_class, r.error_code) == ("error", cls, code)
+    assert db.rows("SELECT status, last_error_class, last_error_code FROM connected_accounts") == [("error", cls, code)]
+    assert db.rows("SELECT outcome, error_code, backoff_until FROM sync_runs") == [("error", code, "2026-12-01T00:30:00Z")]
+
+
+def test_a_429_waits_out_retry_after_and_failures_back_off(db):
+    r = sync(account(), Feed(status="rate_limited", retry_after_s=7200))
+    assert (r.error_class, r.backoff_until) == ("rate_limited", "2026-12-01T02:00:00Z")
+    assert [feed.backoff_seconds(n) for n in (1, 2, 3, 9)] == [1800, 3600, 7200, 21600]
+
+
+def test_a_feed_that_has_only_ever_failed_still_backs_off_further(db):
+    """No calendar row exists before the first success; the failure count comes from the run log, so it holds across a restart
+    (nothing in the process carries it)."""
+    a = account()
+    assert [sync(a, Feed(status="server_error")).backoff_until for _ in range(3)] == [
+        "2026-12-01T00:30:00Z", "2026-12-01T01:00:00Z", "2026-12-01T02:00:00Z"]
+    assert db.one("SELECT COUNT(*) FROM calendars") == 0
+
+
+def test_failure_count_negative_control(db, monkeypatch):
+    """Counting from the calendar row alone, a feed that never succeeded backs off 30 minutes every time."""
+    async def none(_account_id):
+        return 0
+    monkeypatch.setattr(feed, "_failures_since_success", none)
+    a = account()
+    assert {sync(a, Feed(status="server_error")).backoff_until for _ in range(3)} == {"2026-12-01T00:30:00Z"}
+
+
+@needs_ics
+def test_consecutive_failures_count_on_the_calendar_and_reset_on_success(db):
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    f.status = "server_error"
+    sync(a, f)
+    r = sync(a, f)
+    assert db.one("SELECT consecutive_failures FROM calendars") == 2 and r.backoff_until == "2026-12-01T01:00:00Z"
+    f.status = "ok"
+    sync(a, f)
+    assert db.one("SELECT consecutive_failures FROM calendars") == 0
+
+
+def test_an_oversize_or_non_calendar_body_is_refused_before_any_parse(db, monkeypatch):
+    monkeypatch.setenv("ZOE_CALENDAR_FEED_MAX_BYTES", "64")
+    a = account()
+    r = sync(a, Feed(b"BEGIN:VCALENDAR\r\n" + b"X" * 200))
+    assert (r.error_class, r.error_code, r.n_bytes) == ("quota", "too_large", 217)
+    monkeypatch.delenv("ZOE_CALENDAR_FEED_MAX_BYTES")
+    r = sync(a, Feed(b"<!doctype html><html><body>Sign in</body></html>", content_type="text/html"))
+    assert (r.error_class, r.error_code) == ("provider", "not_calendar")
+    r = sync(a, Feed(b"BEGIN:VCALENDAR\r\n", content_type="text/html; charset=utf-8"))
+    assert r.error_code == "not_calendar" and events(db) == {}
+
+
+@needs_ics
+def test_a_malformed_calendar_is_a_parse_failure(db):
+    r = sync(account(), Feed(b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:not-a-date\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+    assert (r.outcome, r.error_class, r.error_code) == ("error", "provider", "parse_failed")
+
 
 def test_off_does_nothing_and_shadow_writes_only_the_run(db):
     a = account()
@@ -514,6 +1149,26 @@ def test_off_does_nothing_and_shadow_writes_only_the_run(db):
     r = sync(a, f, mode="shadow")                                                  # shadow counts against the stored rows ...
     assert (r.counts.get("updated"), r.counts.get("unchanged"), r.counts.get("created", 0)) == (1, 2, 0)
     assert "Club practice" in events(db) and db.one("SELECT sync_cursor FROM calendars") == cursor   # ... and writes nothing
+
+
+def test_a_sync_fetcher_runs_off_the_loop_and_a_bad_return_is_a_bug(db):
+    a = account()
+    seen = []
+
+    def blocking(req):
+        seen.append((req.account_id, threading.get_ident()))
+        return feed.FetchResult("server_error")
+    loop_thread = threading.get_ident()          # ``sync`` runs the loop on this thread (asyncio.run)
+    assert sync(a, blocking).error_class == "provider" and [s[0] for s in seen] == [a]
+    assert seen[0][1] != loop_thread, "the synchronous fetcher ran on the event-loop thread"
+    with pytest.raises(TypeError):
+        sync(a, lambda req: b"raw bytes are not a result")
+
+
+def test_is_due_honours_the_interval_and_the_backoff(monkeypatch):
+    monkeypatch.delenv("ZOE_CALENDAR_FEED_INTERVAL_MIN", raising=False)
+    assert feed.is_due(None, None, NOW) and not feed.is_due("2026-11-30T23:45:00Z", None, NOW)
+    assert feed.is_due("2026-11-30T23:30:00Z", None, NOW) and not feed.is_due(None, "2026-12-01T01:00:00Z", NOW)
 
 
 def _dump(d) -> str:
@@ -627,6 +1282,113 @@ def test_fetch_bound_negative_control(db, monkeypatch):
         run(asyncio.wait_for(feed.sync_account(a, hang, run_mode="on", now=NOW, fetch_timeout_s=0.05), 0.3))
 
 
+def _stubborn(release, swallowed, outcome):
+    """An async fetcher that SWALLOWS its cancellation and keeps going until ``release`` is set, then ends with ``outcome``."""
+    async def fetch(req):
+        while True:
+            try:
+                await release.wait()
+                break
+            except asyncio.CancelledError:
+                swallowed.append(1)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+    return fetch
+
+
+@needs_ics
+def test_a_fetcher_that_swallows_its_cancellation_is_abandoned_at_the_bound(db, caplog):
+    caplog.set_level(logging.DEBUG)
+    a, b = account(), account("ben", "ben-subject")
+
+    async def scenario():
+        release, swallowed = asyncio.Event(), []
+        try:
+            await steps(release, swallowed)
+        finally:
+            release.set()            # whatever failed above, the stubborn task ends, so the loop's teardown never waits on it
+            for _ in range(100):
+                if not feed._tasks:
+                    break
+                await asyncio.sleep(0.01)
+
+    async def steps(release, swallowed):
+        late = RuntimeError(f"late failure for {SENTINEL}")
+        t0 = time.monotonic()
+        r = await feed.sync_account(a, _stubborn(release, swallowed, late), run_mode="on", now=NOW, fetch_timeout_s=0.05)
+        assert (r.outcome, r.error_class, r.detail) == ("error", "network", "fetch_timeout") and time.monotonic() - t0 < 1
+        for _ in range(50):          # the store calls after the bound need not yield: let the abandoned task see its cancel
+            if swallowed:
+                break
+            await asyncio.sleep(0.01)
+        assert swallowed == [1] and a in feed._outstanding and list(feed._tasks.values()) == [a]   # abandoned, still running
+        calls = []
+        r = await feed.sync_account(a, lambda req: calls.append(1), run_mode="on", now=NOW)
+        assert (r.detail, calls) == ("fetch_outstanding", [])                                       # refused, fetcher not called
+        r = await feed.sync_account(b, Feed(ics(*THREE)), run_mode="on", now=NOW)                  # another feed still syncs
+        assert (r.outcome, r.counts["created"]) == ("ok", 3)
+        release.set()
+        for _ in range(100):
+            if a not in feed._outstanding:
+                break
+            await asyncio.sleep(0.01)
+        assert a not in feed._outstanding and not feed._tasks                                     # the task ended: released
+        r = await feed.sync_account(a, Feed(ics(*THREE)), run_mode="on", now=NOW)
+        assert r.counts["created"] == 3
+    run(scenario())
+    gc.collect()                                                    # an unretrieved task exception is reported on collection
+    text = _logged(caplog)
+    assert "never retrieved" not in text and SENTINEL not in text and "late failure" not in text
+
+
+def test_abandoned_fetches_are_bounded(db, monkeypatch):
+    monkeypatch.setattr(feed, "MAX_ABANDONED_FETCHES", 1)
+    a, b = account(), account("ben", "ben-subject")
+
+    async def scenario():
+        release = asyncio.Event()
+        try:
+            r = await feed.sync_account(a, _stubborn(release, [], feed.FetchResult("server_error")), run_mode="on", now=NOW,
+                                        fetch_timeout_s=0.05)
+            assert r.detail == "fetch_timeout"
+            calls = []
+            r = await feed.sync_account(b, lambda req: calls.append(1), run_mode="on", now=NOW)
+            assert (r.detail, calls) == ("fetch_capacity", [])                                     # at the bound: nothing starts
+        finally:
+            release.set()            # the stubborn task always ends: the loop's teardown never waits on it
+        for _ in range(100):
+            if not feed._tasks:
+                break
+            await asyncio.sleep(0.01)
+        r = await feed.sync_account(b, lambda req: feed.FetchResult("server_error"), run_mode="on", now=NOW)
+        assert (r.error_class, r.detail) == ("provider", None)                                      # below it again: it runs
+    run(scenario())
+
+
+def test_cancellation_swallowing_negative_control(db, monkeypatch):
+    """With the old ``wait_for`` bound, a fetcher that swallows its cancellation holds the sync far past the bound."""
+    async def wait_for_version(awaitable, timeout, account_id):
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except asyncio.TimeoutError:
+            raise feed.FetchTimeout() from None
+    monkeypatch.setattr(feed, "_bounded", wait_for_version)
+    a = account()
+
+    async def scenario():
+        release = asyncio.Event()
+        task = asyncio.ensure_future(feed.sync_account(a, _stubborn(release, [], feed.FetchResult("server_error")),
+                                                       run_mode="on", now=NOW, fetch_timeout_s=0.05))
+        try:
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            return not done
+        finally:
+            release.set()            # lets the held sync finish, so the loop's teardown never waits on it
+            await asyncio.wait({task}, timeout=2)
+    assert run(scenario()) is True                                                                  # still waiting at 10x the bound
+
+
 @needs_ics
 def test_an_oversized_body_is_refused_whatever_its_status_and_nothing_is_written(db, monkeypatch):
     body = ics(*THREE)
@@ -639,3 +1401,46 @@ def test_an_oversized_body_is_refused_whatever_its_status_and_nothing_is_written
         assert db.one(f"SELECT COUNT(*) FROM {table}") == 0, table
     monkeypatch.setenv("ZOE_CALENDAR_FEED_MAX_BYTES", str(len(body)))             # negative control: at the cap it is accepted
     assert sync(a, Feed(body)).counts["created"] == 3
+
+
+# -- the log privacy sweep --------------------------------------------------------------------------------------------------------
+
+PLANTED = ("Quillon Marsh", "Tangerine Lane", "Velma Quist", "velma@example.org", "allergy clinic", "calendar.example",
+           "private-token-abc123")
+
+
+def _leaks(caplog):
+    return [m for m in (r.getMessage() for r in caplog.records) if any(p.lower() in m.lower() for p in PLANTED)]
+
+
+@needs_ics
+def test_no_title_place_person_address_or_body_reaches_a_log_line(db, caplog):
+    caplog.set_level(logging.DEBUG)
+    a = account()
+    planted = vevent("secret-uid@example.test", "Quillon Marsh allergy clinic", location="17 Tangerine Lane",
+                     attendees=[("Velma Quist", "velma@example.org")], description="Bring the private-token-abc123 letter")
+    f = Feed(ics(planted, *THREE))
+    sync(a, f)                                                                     # create
+    f.body = ics(planted.replace("SEQUENCE:0", "SEQUENCE:1"), *THREE)
+    sync(a, f)                                                                     # update
+    f.body = ics()
+    sync(a, f)                                                                     # guard trip
+    f.body = ics(*THREE)
+    sync(a, f)                                                                     # delete
+    f.body = ics(planted, *THREE)
+    sync(a, f)
+    run(feed.forget_feed_event("ann", eid(db, "Quillon Marsh allergy clinic")))    # forget
+    sync(a, f)                                                                     # shield
+
+    async def boom():
+        raise ConnectionError("GET https://calendar.example/private-token-abc123 failed for Quillon Marsh")
+    f.before = boom
+    sync(a, f)                                                                     # a fetcher error carrying a URL
+    f.before = None
+    sync(a, Feed(b"<html>Quillon Marsh</html>", content_type="text/html"))
+    run(feed.disconnect_feed(a))
+    assert any("CALENDAR_FEED" in r.getMessage() for r in caplog.records)
+    assert _leaks(caplog) == []
+    # negative control: the sweep sees a planted title when one IS logged
+    logging.getLogger("calendar_feed").info("CALENDAR_FEED title=%s", "Quillon Marsh allergy clinic")
+    assert _leaks(caplog)

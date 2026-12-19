@@ -47,6 +47,9 @@ NOT_A_PERSON = {
 NOT_A_PERSON_WRITERS = {
     ("calendar_feed.py", "_ensure_calendar"): 1, ("calendar_feed.py", "_link_members"): 1, ("calendar_feed.py", "_mark_success"): 1,
     ("calendar_feed.py", "_sync_once"): 1, ("calendar_feed.py", "_write_items"): 1,
+    ("calendar_feed.py", "_delete_rows"): 8,   # incl. the one series-link cut (any member's event linked to a removed row)                                       # remote deletes, forget and disconnect (behind the guard)
+    ("calendar_feed.py", "forget_feed_event"): 1,  # the local forget marker on the feed calendar's cursor (ledger not durable)
+    ("calendar_feed.py", "disconnect_feed"): 2,    # detach another member's event from the calendar, then delete the calendar
     ("calendar_forget.py", "forget_user"): 7, ("calendar_forget.py", "<module>"): 3,       # the module docstring names two; _UNSERIES (cut a kept occurrence loose)
     # the entity forget's calendar_events step: ONE in-place redaction of the words of the member's own event (nobody is acting)
     ("calendar_forget.py", "redact_entity"): 4,   # the read, the compare-and-swap write, the re-read of a row that changed (and its docstring)
