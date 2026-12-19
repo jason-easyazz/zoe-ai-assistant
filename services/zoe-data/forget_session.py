@@ -15,9 +15,13 @@ old history again - that history is exactly what was forgotten. A member's epoch
 member who has ever forgotten something. Stdlib only; never raises (a write that fails leaves the in-memory epoch, which still holds
 until the next restart).
 
-From an async forget handler use ``await rotate(user_id)``: the epoch is in memory at once and the file is written by ONE dedicated writer
-thread (never on the event loop), awaited, so the forget is durable before it is spoken as done. The writer is handed only the path -
-it writes the whole epoch map, so nothing the member said is ever queued.
+From an async forget handler use ``await rotate(user_id)``: the saved epochs are loaded, the new epoch marked and the file written by ONE
+dedicated writer thread (never on the event loop), awaited, so the forget is durable before it is spoken as done. The writer is handed only
+the member id and the path - it writes the whole epoch map, so nothing the member said is ever queued.
+
+Load BEFORE mark (``_advance``, shared by both paths): on a cold process the saved epoch can be at or ahead of the clock (a clock
+adjustment, rapid earlier forgets); marking first would let the load put the saved value back, and the forget would reuse the very
+session that still holds the forgotten words. Loaded first, the new epoch is ``max(now, saved + 1)`` - strictly past anything saved.
 """
 from __future__ import annotations
 
@@ -101,6 +105,13 @@ def _drop_slots(user_id: Optional[str]) -> None:
         pass
 
 
+def _advance(uid: str, path: "Optional[Path]" = None) -> None:
+    """Load the saved epochs FIRST, then mark (strictly past the saved one), then write the whole map. The one ordering both paths use."""
+    _load()
+    _mark(uid)
+    _save(path)
+
+
 def note_forget(user_id: Optional[str]) -> None:
     """A forget changed this member's stored memory: their brain sessions restart on the next turn. Never raises. SYNCHRONOUS (reads
     and writes the file on the calling thread): from async code use ``rotate``."""
@@ -108,34 +119,28 @@ def note_forget(user_id: Optional[str]) -> None:
         uid = (user_id or "").strip()
         if not uid:
             return
-        _load()
-        _mark(uid)
-        _save()
+        _advance(uid)
     except Exception:  # noqa: BLE001
         pass
     _drop_slots(user_id)
 
 
-def _persist(path: Path) -> None:
-    """On the writer thread: merge the file's epochs (``_load`` keeps the newer of each), then write the whole map."""
-    _load()
-    _save(path)
-
-
 async def rotate(user_id: Optional[str]) -> None:
-    """``note_forget`` for an async forget handler: the epoch is set in memory now (the next turn's ``sidecar_session`` sees it at
-    once), and the file read + write run on the one writer thread, awaited - nothing on the event loop, nothing dropped, durable
-    before the caller says "done". Never raises (a failed write leaves the in-memory epoch, exactly as ``note_forget``)."""
+    """``note_forget`` for an async forget handler: the load, the mark and the write all run on the one writer thread (``_advance``),
+    awaited - nothing on the event loop, nothing dropped, the new epoch in memory and on disk before the caller says "done". Never raises
+    (if the writer fails before marking, the epoch is still marked in memory, which holds until the next restart)."""
     global _WRITER
+    uid = (user_id or "").strip()
+    before = _EPOCH.get(uid)
     try:
-        uid = (user_id or "").strip()
         if uid:
-            _mark(uid)
             if _WRITER is None:
                 _WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="forget-session")
-            await asyncio.wrap_future(_WRITER.submit(_persist, Path(_PATH)))
+            await asyncio.wrap_future(_WRITER.submit(_advance, uid, Path(_PATH)))
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget_session: epoch not persisted (%s) - the alias holds until restart", type(exc).__name__)
+        if _EPOCH.get(uid) == before:
+            _mark(uid)
     _drop_slots(user_id)
 
 

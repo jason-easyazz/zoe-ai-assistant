@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -72,22 +73,82 @@ async def test_the_rotation_writes_off_the_loop_and_is_durable_when_awaited(name
 @pytest.mark.asyncio
 async def test_concurrent_rotations_all_land_and_the_queue_holds_no_words(monkeypatch):
     """Two members' forgets at once: both epochs are in the file (one ordered writer, nothing dropped), and what the writer was
-    handed is only the path."""
+    handed is only the member id and the path."""
     handed = []
-    real_persist = forget_session._persist
+    real_advance = forget_session._advance
 
-    def persist(*args, **kwargs):
+    def advance(*args, **kwargs):
         handed.append((args, kwargs))
-        return real_persist(*args, **kwargs)
+        return real_advance(*args, **kwargs)
 
-    monkeypatch.setattr(forget_session, "_persist", persist)
+    monkeypatch.setattr(forget_session, "_advance", advance)
     await asyncio.gather(forget_session.rotate(MEMBER), forget_session.rotate(OTHER))
     saved = json.loads(Path(forget_session._PATH).read_text())
     assert MEMBER in saved and OTHER in saved
-    assert handed and all(kwargs == {} and len(args) == 1 and isinstance(args[0], Path) for args, kwargs in handed)
+    assert sorted(args[0] for args, _ in handed) == sorted([MEMBER, OTHER])
+    assert all(kwargs == {} and len(args) == 2 and isinstance(args[1], Path) for args, kwargs in handed)
 
 
 @pytest.mark.asyncio
 async def test_an_empty_member_writes_nothing():
     await forget_session.rotate("  ")
     assert not Path(forget_session._PATH).exists() and forget_session._EPOCH == {}
+
+
+# --- cold process with a saved epoch: load BEFORE mark (review blocker on the forget-reach PR) ---------------------------------
+# The conftest gives every test fresh module state (_EPOCH empty, _LOADED False) and a _PATH inside the test's tmp dir.
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _save_on_disk(epoch: int) -> None:
+    Path(forget_session._PATH).write_text(json.dumps({MEMBER: epoch}))
+
+
+@pytest.mark.asyncio
+async def test_a_saved_epoch_ahead_of_the_clock_is_passed_not_reused():
+    ahead = _now_ms() + 10_000_000                               # a clock that stepped back after the last forget
+    _save_on_disk(ahead)
+    await forget_session.rotate(MEMBER)
+    assert forget_session._EPOCH[MEMBER] > ahead                 # a NEW session, not the one holding the forgotten words
+    assert json.loads(Path(forget_session._PATH).read_text())[MEMBER] == forget_session._EPOCH[MEMBER]
+    assert forget_session.sidecar_session(MEMBER, "sess-1") != f"sess-1~f{ahead}"
+
+
+def test_the_sync_path_also_passes_a_saved_epoch_ahead_of_the_clock():
+    ahead = _now_ms() + 10_000_000
+    _save_on_disk(ahead)
+    forget_session.note_forget(MEMBER)
+    assert forget_session._EPOCH[MEMBER] > ahead
+    assert json.loads(Path(forget_session._PATH).read_text())[MEMBER] == forget_session._EPOCH[MEMBER]
+
+
+@pytest.mark.asyncio
+async def test_a_saved_epoch_behind_the_clock_gives_the_clock_value():
+    _save_on_disk(1_000)
+    lo = _now_ms()
+    await forget_session.rotate(MEMBER)
+    hi = _now_ms()
+    assert lo <= forget_session._EPOCH[MEMBER] <= hi
+    assert json.loads(Path(forget_session._PATH).read_text())[MEMBER] == forget_session._EPOCH[MEMBER]
+
+
+@pytest.mark.asyncio
+async def test_two_rapid_rotations_strictly_increase():
+    _save_on_disk(_now_ms() + 10_000_000)
+    await forget_session.rotate(MEMBER)
+    first = forget_session._EPOCH[MEMBER]
+    await forget_session.rotate(MEMBER)
+    second = forget_session._EPOCH[MEMBER]
+    assert second > first
+    assert json.loads(Path(forget_session._PATH).read_text())[MEMBER] == second
+
+
+def test_control_marking_before_loading_reuses_the_saved_epoch():
+    """Negative control: the old ordering (mark in memory, THEN load the file) puts the saved epoch back - the reuse the fix prevents."""
+    ahead = _now_ms() + 10_000_000
+    _save_on_disk(ahead)
+    forget_session._mark(MEMBER)
+    forget_session._load()
+    assert forget_session._EPOCH[MEMBER] == ahead
