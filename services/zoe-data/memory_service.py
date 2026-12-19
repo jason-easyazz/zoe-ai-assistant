@@ -66,6 +66,7 @@ import memory_authority as _auth
 import memory_forgotten as _forgotten
 import own_words as _own_words
 import memory_temporal as _temporal
+import typed_env as _typed_env   # stdlib-only parsers (no zoe-data imports): a flag read in a write path imports nothing
 import erase_watermark as _erase_watermark
 import user_erase_gate as _erase_gate
 from live_store_guard import (
@@ -3829,16 +3830,18 @@ class MemoryService:
             new_meta["reviewed_at"] = new_meta["added_at"]
             if note:
                 new_meta["review_note"] = note[:1024]
-            # Said-later-wins (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on; off is this one flag read): an edit made from a statement the
-            # person said BEFORE the row it would retire (a late-finishing older turn digest) retires nothing and writes nothing.
-            from typed_env import flag as _flag
-            # ...unless the edit's authority STRICTLY outranks the row: "said later wins" sits below authority (the nightly digest
-            # relies on that for a user statement over a later inference), so an earlier but higher-standing statement still edits.
-            # The order test is pure and runs first: an edit carrying no earlier said_at (every flag-off write) never reads the flag.
+            # Said-later-wins (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on): an edit made from a statement the person said BEFORE the row
+            # it would retire (a late-finishing older turn digest) retires nothing and writes nothing ...unless the edit's
+            # authority STRICTLY outranks the row: "said later wins" sits below authority (the nightly digest relies on that for a
+            # user statement over a later inference), so an earlier but higher-standing statement still edits.
+            # Only an edit that CARRIES a said time can be earlier (without one the new row is dated now): such an edit makes
+            # ONE flag read, and the order test runs only with the flag on. Off = main's edit. An edit with no said time (every
+            # flag-off turn digest) reads nothing, so a turn keeps its one read.
             if (new_id != mem_id
+                    and _temporal.SAID_AT in new_meta
+                    and _typed_env.flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
                     and _temporal.said_before(new_meta, current.metadata)
-                    and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)
-                    and _flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")):
+                    and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)):
                 logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=review_edit", user_id, mem_id)
                 return None
             # Write the NEW row FIRST, then mark the old one superseded — the same

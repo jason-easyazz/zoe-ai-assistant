@@ -33,6 +33,7 @@ from llm_json import strip_code_fence
 import memory_authority
 import own_words
 import trait_challenge
+from typed_env import env_bool   # stdlib-only parsers: the nightly flag read imports nothing
 import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
@@ -1539,7 +1540,6 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
         # "said later wins" (a fact whose turn a later statement already changed is dropped) needs the live rows stamped
         # with their turn's time, which only ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` does: unstamped, a same-turn live row reads as
         # "later" and the nightly enrichment of it would be lost. Off: this one flag read, then exactly main's path.
-        from typed_env import env_bool
         later_wins = env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False)
 
         for item in facts:
@@ -1640,20 +1640,32 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             except Exception as exc:
                 logger.debug("memory_digest: contradiction-search failed: %s", _log_redaction.exc_tag(exc))
                 related = []
-            for candidate in related:
+            async def _contradicts(candidate) -> bool:
                 existing_fact = (candidate.text or "").strip()
                 if not existing_fact or existing_fact.lower() == fact.lower():
-                    continue
+                    return False
                 if not await _is_contradiction(fact, existing_fact):
-                    continue
+                    return False
                 from value_correction import drops_value
 
-                if drops_value(existing_fact, fact):
-                    continue        # never replace a row with one that holds less (QA round 10): both stay
-                if later_wins and later_row_wins(getattr(candidate, "metadata", None) or {}, candidate.text or "", turn_said,
-                                                 fact, anchor_for_write, user_id):
-                    stale = True    # the member said the contradicting row AFTER this turn: this fact is already out of date
-                    break
+                return not drops_value(existing_fact, fact)  # never replace a row with one that holds less (QA round 10): both stay
+
+            targets = related   # off: main's walk - the FIRST contradicting row in search order is superseded
+            if later_wins:
+                # said later wins: every contradicting row is weighed before anything is written, whatever order search gave
+                contradicting = [c for c in related if await _contradicts(c)]
+                if any(later_row_wins(getattr(c, "metadata", None) or {}, c.text or "", turn_said, fact, anchor_for_write, user_id)
+                       for c in contradicting):
+                    stale = True    # the member said a contradicting row AFTER this turn: this fact is already out of date
+                    targets = []
+                else:               # supersede only the row said LATEST (said time, then arrival, then id: deterministic)
+                    from memory_temporal import said_order_key
+
+                    targets = [max(contradicting, key=lambda c: said_order_key(getattr(c, "metadata", None) or {}, c.id))
+                               ] if contradicting else []
+            for candidate in targets:
+                if not later_wins and not await _contradicts(candidate):
+                    continue
                 if night_dry_run.skip("digest.supersede"):
                     superseded_any = True       # the real supersede ends this fact's handling: so does the practice one
                     break

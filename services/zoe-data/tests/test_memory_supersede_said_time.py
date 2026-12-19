@@ -397,7 +397,7 @@ def test_a_whole_voice_turn_reads_the_flag_once_through_the_real_digest(monkeypa
       routers/voice_tts.py _mark_voice_turn_at ........ every turn (the one read)
       routers/voice_tts.py _run_voice_memory_passes ... only when nothing marked the turn (outside voice_command)
       memory_digest.run_turn_digest / _implicit_change_cue ... use the passed-down answer (``implicit_on``): no read
-      memory_service.review (edit order guard) ........ only after a pure order test says it would refuse (flag-off writes never)
+      memory_service.review (edit order guard) ........ only for an edit carrying a said time (the flag-off turn digest stamps none)
       memory_digest.run_memory_digest, memory_supersede nightly ... nightly only
     Control: with ``implicit_on`` not passed down the digest reads again (2 reads, off or on). Flag off: an import spy (builtins.__import__)
     sees no import of typed_env / memory_supersede / memory_temporal anywhere in the turn (fails on the code before this fix)."""
@@ -622,6 +622,43 @@ def test_nightly_repeated_statement_is_dated_by_its_latest_turn(monkeypatch, tmp
     assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [(LATER_ID, NIGHT_FACT)]
 
 
+def _said_row(row_id, text, *, after_s, cls=ma.USER_STATED_DERIVED, arrived_after_s=None):
+    """A stored contradicting row of the fact's standing, said ``after_s`` after the nightly turn (negative = before it)."""
+    meta = {"status": "approved", "memory_type": "fact", "authority_class": cls, "said_at": BASE.timestamp() + after_s,
+            "added_ts": BASE.timestamp() + (after_s if arrived_after_s is None else arrived_after_s)}
+    return _DRow(row_id, text, meta)
+
+
+def test_nightly_weighs_every_contradiction_not_the_first_in_search_order(monkeypatch, tmp_path):
+    """Search returns an OLDER contradicting row (said before the turn) ahead of one said AFTER it: the later row makes the fact
+    stale, so nothing is written. Old code: the loop superseded the first (older) row and never looked at the later one.
+    Control (flag off): main's walk, the first contradicting row in search order is superseded."""
+    rows = [_said_row("older-1", "User lives in Perth.", after_s=-3600), _said_row("newer-1", "User lives in Hobart.", after_s=3600)]
+    svc = _NightSvc(list(rows))
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=True)
+    assert svc.reviewed == [] and svc.ingested == [] and result["stale_said_earlier"] == 1
+    off = _NightSvc(list(rows))
+    _night(monkeypatch, tmp_path, off, USER_ITEM, contradiction=True, flag=False)
+    assert [i for i, _kw in off.reviewed] == ["older-1"]
+
+
+def test_nightly_supersedes_the_latest_said_contradiction_once(monkeypatch, tmp_path):
+    """Both contradicting rows were said BEFORE the turn, the older one first in search order: the review runs ONCE, against the
+    row said latest. Same said time: the later arrival, then the higher id (deterministic). Old code: the older row was edited."""
+    svc = _NightSvc([_said_row("older-1", "User lives in Perth.", after_s=-7200),
+                     _said_row("newer-1", "User lives in Hobart.", after_s=-3600)])
+    _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=True)
+    assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [("newer-1", NIGHT_FACT)]
+    tie = _NightSvc([_said_row("b-row", "User lives in Perth.", after_s=-3600, arrived_after_s=-60),
+                     _said_row("a-row", "User lives in Hobart.", after_s=-3600, arrived_after_s=-30)])
+    _night(monkeypatch, tmp_path, tie, USER_ITEM, contradiction=True)
+    assert [i for i, _kw in tie.reviewed] == ["a-row"]                  # same said time: the later arrival wins
+    same = _NightSvc([_said_row("a-row", "User lives in Perth.", after_s=-3600),
+                      _said_row("b-row", "User lives in Hobart.", after_s=-3600)])
+    _night(monkeypatch, tmp_path, same, USER_ITEM, contradiction=True)
+    assert [i for i, _kw in same.reviewed] == ["b-row"]                 # same said and arrival: the id decides
+
+
 # -- the typed chat lane: with the flag off a turn does ONE flag read and nothing else ----------------------------------------------
 
 class _ImportSpy:
@@ -633,7 +670,7 @@ class _ImportSpy:
 
     WATCH = ("typed_env", "memory_supersede", "memory_temporal")
     PR_OWNED = ("_mark_voice_turn_at", "_run_voice_memory_passes", "_mark_turn_at", "_persist_memory_candidates_impl",
-                "run_turn_digest", "_implicit_change_cue")
+                "run_turn_digest", "_implicit_change_cue", "review")
 
     def __init__(self, real):
         self.real, self.seen = real, []
@@ -702,6 +739,37 @@ async def test_a_non_streamed_chat_turn_reads_the_flag_once_and_imports_nothing(
     assert counting.reads == 1, counting.reads
     assert spy.seen == [], spy.seen
     assert (chat._TURN_AT.get() is not None) is flag_on
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_review_edit_reads_the_flag_once_and_orders_only_when_on(monkeypatch, flag_on):
+    """``review(edit)`` carrying an EARLIER said time (the nightly digest's edit of a row said later): ONE flag read, no
+    function-level import, and with the flag off no order test at all - main's edit (the row is retired). On: the order test runs
+    and the edit is refused. An edit carrying no said time (every flag-off turn digest) reads the flag zero times.
+    Control: the old guard imported typed_env inside review and ran ``said_before`` before the flag (both assertions fail on it)."""
+    monkeypatch.setenv(ma.OBSERVATION_GATE_ENV, "off")
+    svc, col = _svc(monkeypatch)
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).timestamp()
+    asked: list[int] = []
+    real_before = mt.said_before
+    monkeypatch.setattr(mt, "said_before", lambda a, b: asked.append(1) or real_before(a, b))
+
+    async def edit(seed, text, **kw):
+        current = await _seed(svc, col, seed, days_ago=2, memory_type="fact")
+        col.rows[current][1].update(authority_class=ma.USER_STATED)      # the same standing: time decides
+        new = await svc.review(current, decision="edit", actor="turn_digest", edits=text, anchor_text=f"I {text[5:-1].replace('lives', 'live').replace('works', 'work')}.", **kw)
+        return current, new
+
+    counting, spy = _count_flag_and_imports(monkeypatch, flag_on)
+    current, new = asyncio.run(edit("User lives in Hobart.", "User lives in Dunedin.", metadata={"said_at": said}))
+    assert counting.reads == 1, counting.reads
+    assert spy.seen == [], spy.seen
+    assert bool(asked) is flag_on                                   # off: the order test never runs
+    assert (new is None) is flag_on                                 # on: refused (said before the row); off: main's edit
+    assert (col.rows[current][1]["status"] == "superseded") is not flag_on
+    counting.reads = 0
+    asyncio.run(edit("User works in Hobart.", "User works in Nelson."))                      # no said time: the new row is dated now, nothing to order
+    assert counting.reads == 0, counting.reads
 
 
 def test_the_chat_arrival_mark_reads_no_clock_with_the_flag_off(monkeypatch):
