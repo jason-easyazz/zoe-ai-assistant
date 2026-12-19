@@ -303,11 +303,15 @@ _SENT_RX = re.compile(r"(?<=[.!?])\s+(?=[\"'(A-Z0-9])")
 _STEP_RX = re.compile(
     r"^(?:first(?:ly)?|second(?:ly)?|third(?:ly)?|then|next|after that|once that is done|finally|lastly|last"
     r"|step \d+|\d+[.)])[,:]?\s+", re.I)
-_CLOCK_RX = re.compile(r"\b(?:\d{1,2}(?::\d{2})?\s?(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2}|noon|midnight)(?![\w])", re.I)
-# A number after a minus sign, a dash or a slash (-20, 5-10, 1/2) is not read at all: the card would show it without its
-# sign or as a denominator, so that sentence stays text (and without two clean values there is no card).
+# A time is read whole or not at all: "7.30am" is one time (never "30am"), and a candidate that starts or ends inside a
+# longer dotted / coloned run ("10:30:15", "12.03.2026", "1.2.3") is no time, so that clause stays text.
+_CLOCK_RX = re.compile(
+    r"(?<![\d.:/\-])\b(?:\d{1,2}(?:[:.]\d{2})?\s?(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2}|noon|midnight)(?![\w]|[:.]\d)", re.I)
+# A number after a minus sign, a dash or a slash (-20, 5-10, 1/2), or inside a dotted / coloned run (7.30.15, 12.03.2026,
+# 10:30, 1.2.3), is not read at all: the card would show part of it, so that sentence stays text (and without two clean
+# values there is no card).
 _NUM_RX = re.compile(
-    r"(?<![\w.:/\-\u2212\u2013])(\$\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)(?![/\d])"
+    r"(?<![\w.:/\-\u2212\u2013])(\$\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?)(?![/\d]|[.:]\d)"
     r"(\s?%|\s?°\s?[CF]?|\s(?:[a-zA-Z]{2,14})(?![\w]))?")
 _CHOICE_RX = re.compile(r"\b(?:or|vs\.?|versus|compare[ds]?|comparison|difference between|better|cheaper|faster)\b", re.I)
 _LEAD_RX = re.compile(
@@ -602,6 +606,21 @@ def note_turn(panel_id: str, turn_key: str) -> None:
             _kick_own_refresh()                 # warm the address cache off the loop before this turn's offer asks
     except Exception as exc:  # noqa: BLE001 - never a reason for a turn to fail
         logger.debug("panel compose note_turn failed (non-fatal): %s", exc)
+
+
+def abandon(panel_id: str) -> None:
+    """A turn reached ``panel_id`` by a path that may answer before ``note_turn`` (a canned fast path, an empty or dropped
+    turn): any card still composing or sending for the previous turn loses, and no card already offered can pass the
+    newest-turn check. Reads no flag: with the feature off nothing was ever recorded here, so there is nothing to do."""
+    try:
+        if panel_id in _latest:
+            _latest[panel_id] = ""              # matches no turn key: a late card for the old turn is stale
+        task = _tasks.pop(panel_id, None) if _tasks else None
+        if task is not None and not task.done():
+            task.cancel()
+            _count("cancelled")
+    except Exception as exc:  # noqa: BLE001 - never a reason for a turn to fail
+        logger.debug("panel compose abandon failed (non-fatal): %s", exc)
 
 
 async def _compose(how: str, heard: str, reply: str) -> Optional[dict]:

@@ -4013,6 +4013,7 @@ async def voice_command(
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
     panel_id = _lane_panel_id(payload, caller, "command")
+    _panel_compose.abandon(panel_id)    # an early return below must not leave the previous turn's card current
     if _pec.enabled():      # the just-added card hears every turn on its panel: any turn that is not a follow-up ends listening
         _pic.note_turn(panel_id, window_turn=(payload or {}).get("window") in ("followup", "conversation"),
                        at=(payload or {}).get("_t_turn_start"),
@@ -6749,6 +6750,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     if not b64:
         raise HTTPException(status_code=400, detail="audio_base64 is required")
     _note_panel_speaker_state(payload, caller, panel_id)
+    _panel_compose.abandon(panel_id)   # a new turn on this panel: an old card loses, whichever path answers it
 
     t_turn_start = time.monotonic()
 
@@ -6917,6 +6919,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     if not b64:
         raise HTTPException(status_code=400, detail="audio_base64 is required")
     _note_panel_speaker_state(payload, caller, panel_id)
+    _panel_compose.abandon(panel_id)   # the canned fast paths below answer before voice_command's note_turn: an old card loses
 
     t_turn_start = time.monotonic()
     try:

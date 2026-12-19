@@ -197,6 +197,30 @@ def test_a_signed_number_or_a_fraction_is_never_shown_wrong():
     assert [s["value"] for s in stats] == ["20 metres", "30 metres"]
 
 
+def test_a_dotted_or_coloned_time_is_read_whole_or_not_at_all():
+    """"7.30am" is one time, never "30am" with "7." left in the title; a value inside a longer dotted / coloned run
+    (10:30:15, 12.03.2026, 1.2.3) is never shown as part of itself.
+
+    Negative control run: ``_CLOCK_RX`` / ``_NUM_RX`` back to the earlier patterns -> red (a "30am" detail, a "7." title,
+    a dated or seconds card built from a fragment).
+    """
+    plan = "plan my saturday in gribbleton"
+    tree = pc.compose_local(plan, "Begin at 7.30am with breakfast. Leave at 8.30am for the station.")
+    rows = [(r["title"], r["detail"]) for r in tree["children"] if r["component"] == "ListRow"]
+    assert rows == [("Begin with breakfast", "7.30am"), ("Leave for the station", "8.30am")]
+    assert pc.compose_local(plan, "Begin at 10:30:15 with breakfast. Leave at 11:45:00 for the station.") is None
+    assert pc.compose_local(plan, "Begin on 12.03.2026 at the market. Then 13.03.2026 at the gallery.") is None
+    heard = "how far down are the gribble sites"
+    assert pc.compose_local(heard, "The first site is 12.03.2026 metres. The second site is 30 metres.") is None
+    tree = pc.compose_local(heard, "Version 1.2.3 has 40 snarks. Version 1.2.4 has 50 snarks.")
+    stats = [c for c in tree["children"] if c["component"] == "Grid"][0]["children"]
+    assert [x["value"] for x in stats] == ["40 snarks", "50 snarks"], "a version is never a value"
+    # control: a plain decimal is still one whole value
+    tree = pc.compose_local(heard, "The first site is 20.5 metres. The second site is 30 metres.")
+    assert [x["value"] for x in [c for c in tree["children"] if c["component"] == "Grid"][0]["children"]] == [
+        "20.5 metres", "30 metres"]
+
+
 def test_an_over_long_reply_field_declines_the_card_instead_of_cutting_it():
     """The card replaces the answer, so a field over the panel bound means no card, never a sliced instruction.
 
@@ -361,6 +385,66 @@ async def test_an_old_card_never_lands_after_a_newer_turn_mid_send(monkeypatch, 
     await _settle()
     assert wire == [("A", "t1"), ("A", "t2"), ("B", "t2")], wire
     assert PANEL not in pc._tasks
+
+
+@pytest.mark.parametrize("phase", ["composing", "sending", "offered"])
+@pytest.mark.asyncio
+async def test_a_turn_answered_before_note_turn_still_beats_the_old_card(monkeypatch, phase):
+    """A canned fast path on /turn_stream (the conversation opener / ender) answers before ``voice_command``'s
+    ``note_turn``. ``abandon`` at every turn-entry seam makes the old card lose wherever it is: still composing, on the
+    wire, or about to be offered.
+
+    Negative controls run: ``abandon`` as a no-op -> every row goes red; the ``/turn_stream`` call removed -> the seam
+    assertion goes red.
+    """
+    monkeypatch.setenv(pc.ENV, "local")
+    wire: list[str] = []
+    gate, mid = asyncio.Event(), asyncio.Event()
+
+    async def slow(_how, heard, reply):
+        if phase == "composing":
+            mid.set()
+            await gate.wait()
+        return pc.compose_local(heard, reply)
+
+    async def send(panel_id, event, data):
+        if phase == "sending":
+            mid.set()
+            await gate.wait()
+        wire.append(data["turn"])
+        return 1
+
+    monkeypatch.setattr(pc, "_compose", slow)
+    monkeypatch.setattr(voice_session, "send_to_panel", send)
+    pc.note_turn(PANEL, "t1")
+    if phase == "offered":
+        pc.abandon(PANEL)                       # the fast-path turn arrives before t1's reply is complete
+        assert _offer(STEPS, turn_key="t1") is None and not wire
+        return
+    task = _offer(STEPS, turn_key="t1")
+    await mid.wait()
+    pc.abandon(PANEL)                           # a new turn reaches the panel by a path that never calls note_turn
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not wire and PANEL not in pc._tasks
+
+
+def test_every_turn_entry_seam_abandons_the_old_card(monkeypatch):
+    from routers import voice_tts
+
+    src = Path(voice_tts.__file__).read_text(encoding="utf-8")
+    for lane in ("turn_stream", "turn", "command"):
+        i = src.index(f'panel_id = _lane_panel_id(payload, caller, "{lane}")')
+        assert "_panel_compose.abandon(panel_id)" in src[i:i + 400], lane
+    # with the feature off nothing was recorded, so abandon does nothing and reads no flag
+    pc.reset()
+
+    reads: list = []
+    monkeypatch.setattr(pc, "flag", lambda name: reads.append(name))
+    pc.abandon(PANEL)
+    assert not reads, "abandon read a flag"
+    assert not pc._latest and not pc._tasks and not pc.STATS
 
 
 @pytest.mark.asyncio
