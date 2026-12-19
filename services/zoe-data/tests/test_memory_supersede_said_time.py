@@ -1,0 +1,720 @@
+"""Supersession orders two statements by when they were SAID, not when they arrived.
+
+The fault (owner rule "memory must be flawless"): ``memory_supersede.conflict_pairs`` sorted the live rows by
+``added_at`` - ARRIVAL. A statement that reached the store late (a pendant recording approved days after it was made,
+a nightly re-read of the morning's turns) was the "newer" row of its pair and retired what the member said AFTER it.
+Invented example: Monday the member says they live in Hobart; Sunday's recording, where they said Dunedin, is approved
+on Tuesday; "Dunedin" arrived last and retired "Hobart".
+
+The fix: ``memory_temporal.said_time`` (a row's ``said_at``, else its arrival) orders every pair
+(``said_order_key``), ``MemoryService.supersede_by`` refuses a successor said before the row it would retire, the
+late writers stamp ``said_at`` (``omi_review_apply.said_at``, the nightly digest's ``turn_said_at``), and the
+authority wall still decides above time. Synthetic rows only; fake collection, no model, no DB, no network.
+
+Negative controls run (break the code, see the named test fail, restore):
+
+* conflict_pairs keyed on ``added_at`` again -> ``test_late_ingested_older_statement_does_not_retire_the_current_fact``
+  and ``test_nightly_pass_keeps_the_current_fact_against_a_late_arrival`` fail (the late row is paired as the retirer).
+* arrival dropped from ``said_order_key`` (said time, then id) -> ``test_equal_said_times_fall_back_to_arrival_then_id``
+  fails (the tie goes to the higher id, not the later arrival).
+* the ``said_before`` refusal deleted from ``_supersede_by_sync`` -> ``test_supersede_by_refuses_a_successor_said_earlier``
+  fails (the late row retires the current one).
+* the same refusal deleted -> ``test_write_time_retire_paths_go_through_the_said_time_gate`` fails (the turn path
+  ``supersede_for_turn`` retires the later-said row; ``retire_by_claims`` uses the same ``supersede_by``).
+* ``memory_authority.may_override`` forced True -> ``test_authority_still_beats_recency`` fails (the later-said inferred
+  row retires the stated one); that control is also run inline in the test.
+* the ``said_at`` pop removed from ``_build_metadata`` -> ``test_build_metadata_stamps_said_at_and_valid_from`` fails
+  (the key lands as ``candidate_said_at`` and ``valid_from`` is the arrival).
+* ``said_after_turn`` inventing an arrival lag -> ``test_nightly_digest_said_after_turn`` fails (a correction 2 minutes after the turn
+  reads as not later).
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import random
+import sys
+
+import pytest
+
+memory_digest = pytest.importorskip("memory_digest")
+import memory_authority as ma  # noqa: E402
+import memory_supersede as ms  # noqa: E402
+import memory_temporal as mt  # noqa: E402
+import omi_review_apply as ora  # noqa: E402
+from memory_service import MemoryRef, MemoryService  # noqa: E402
+from test_memory_implicit_supersede import UID, _flag, _seed, _svc  # noqa: E402
+
+pytestmark = pytest.mark.ci_safe  # fake collection; no DB, no network, no model
+
+BASE = dt.datetime(2026, 9, 30, 12, 0, tzinfo=dt.timezone.utc)
+
+
+def _row(i, text, *, arrived_days_ago, said_days_ago=None, added_ts=True):
+    arrived = BASE - dt.timedelta(days=arrived_days_ago)
+    meta = {"status": "approved", "memory_type": "fact", "added_at": arrived.isoformat().replace("+00:00", "Z")}
+    if added_ts:
+        meta["added_ts"] = arrived.timestamp()
+    if said_days_ago is not None:
+        meta["said_at"] = (BASE - dt.timedelta(days=said_days_ago)).timestamp()
+    return MemoryRef(id=f"r{i}", text=text, metadata=meta)
+
+
+# ── the nightly pairing ───────────────────────────────────────────────────────
+
+def test_late_ingested_older_statement_does_not_retire_the_current_fact():
+    """Monday's "Hobart" (live, no said_at) against Sunday's "Dunedin", which ARRIVED on Tuesday: the current fact is
+    the retirer, the late statement the one retired. Control: key conflict_pairs on added_at and the pair flips."""
+    current = _row(1, "User lives in Hobart.", arrived_days_ago=2)                        # said + learned Monday
+    late = _row(2, "User lives in Dunedin.", arrived_days_ago=1, said_days_ago=3)        # said Sunday, learned Tuesday
+    got = [(n.id, o.id, why) for n, o, why in ms.conflict_pairs([late, current])]
+    assert got == [("r1", "r2", "home")]
+
+
+def test_equal_said_times_fall_back_to_arrival_then_id():
+    """Two rows said at the same instant: the one learned later is the newer; same arrival too: the id decides. The
+    answer never depends on the order the store listed them in."""
+    a = _row(1, "User lives in Hobart.", arrived_days_ago=2, said_days_ago=6)       # learned later, lower id
+    b = _row(2, "User lives in Dunedin.", arrived_days_ago=5, said_days_ago=6)
+    for _ in range(5):
+        rows = [a, b]
+        random.shuffle(rows)
+        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)] == [("r1", "r2")]
+    c = _row(3, "User lives in Hobart.", arrived_days_ago=2, said_days_ago=6)
+    d = _row(4, "User lives in Dunedin.", arrived_days_ago=2, said_days_ago=6)
+    for _ in range(5):
+        rows = [c, d]
+        random.shuffle(rows)
+        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)] == [("r4", "r3")]
+
+
+def test_missing_said_time_orders_exactly_as_arrival_did():
+    """No row carries said_at (every row stored before this): the order is the old ``added_at`` order, so the nightly pass
+    pairs exactly what it paired before - with or without the numeric twin ``added_ts``."""
+    rows = [_row(i, f"User lives in Town{i}.", arrived_days_ago=d, added_ts=bool(i % 2))
+            for i, d in enumerate([7, 3, 11, 1, 5])]
+    old = sorted(rows, key=lambda r: (str(r.metadata.get("added_at") or ""), r.id), reverse=True)
+    new = sorted(rows, key=lambda r: mt.said_order_key(r.metadata, r.id), reverse=True)
+    assert [r.id for r in new] == [r.id for r in old]
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)][0] == ("r3", "r1")
+    # a row with no time at all sorts oldest, never newest
+    bare = MemoryRef(id="r9", text="User lives in Nowhere.", metadata={"status": "approved", "memory_type": "fact"})
+    assert [n.id for n, _o, _w in ms.conflict_pairs([bare, rows[3]])] == ["r3"]
+
+
+# ── the store gate ────────────────────────────────────────────────────────────
+
+async def _late(svc, col, text, *, said_days_ago, arrived_days_ago=0):
+    said = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=said_days_ago)
+    ref = await svc.ingest(text, user_id=UID, source="turn_digest", memory_type="event", confidence=0.82,
+                           status="approved", tags=["turn_digest"], metadata={"said_at": said.timestamp()})
+    if arrived_days_ago:
+        when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=arrived_days_ago)
+        col.rows[ref.id][1].update(added_at=when.isoformat().replace("+00:00", "Z"), added_ts=when.timestamp())
+    svc._recent_auto.pop(UID, None)
+    return ref.id
+
+
+def test_supersede_by_refuses_a_successor_said_earlier(monkeypatch, caplog):
+    """Whoever pairs them, the store never lets an earlier statement retire a later one. Control: delete the
+    ``said_before`` refusal in ``_supersede_by_sync`` and the first call returns True."""
+    svc, col = _svc(monkeypatch)
+    caplog.set_level("INFO")
+
+    async def go():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2)
+        late = await _late(svc, col, "User lives in Dunedin.", said_days_ago=3)        # arrived NOW, said before Monday
+        refused = await svc.supersede_by(UID, current, late, actor="t")
+        allowed = await svc.supersede_by(UID, late, current, actor="t")
+        return current, late, refused, allowed
+
+    current, late, refused, allowed = asyncio.run(go())
+    assert (refused, allowed) == (False, True)
+    assert col.rows[current][1]["status"] == "approved" and col.rows[late][1]["status"] == "superseded"
+    assert "SUPERSEDE_ORDER_REFUSED" in caplog.text and "Dunedin" not in caplog.text
+
+
+def test_nightly_pass_keeps_the_current_fact_against_a_late_arrival(monkeypatch):
+    """End to end through the real nightly pass: the late Sunday statement is retired as history, Monday's stays."""
+    _flag(monkeypatch, True)
+    svc, col = _svc(monkeypatch)
+
+    async def go():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2, memory_type="profile")
+        late = await _late(svc, col, "User lives in Dunedin.", said_days_ago=3)
+        return current, late, await memory_digest._implicit_conflict_pass(UID)
+
+    current, late, out = asyncio.run(go())
+    assert out == dict(pairs=1, superseded=1)
+    assert col.rows[current][1]["status"] == "approved"
+    assert col.rows[late][1]["status"] == "superseded" and col.rows[late][1]["superseded_by_id"] == current
+
+
+def test_authority_still_beats_recency(monkeypatch):
+    """A model's inference said AFTER the member's statement still never retires it: authority is above time. Control
+    (inline): force ``may_override`` True and the same pass retires the stated row."""
+    _flag(monkeypatch, True)
+
+    def run(broken: bool):
+        svc, col = _svc(monkeypatch)
+
+        async def go():
+            inferred = await svc.ingest("User lives in Dunedin.", user_id=UID, source="digest", memory_type="profile",
+                                        confidence=0.6, status="approved", tags=["digest"], authority="inferred")
+            ref = await svc.ingest("User lives in Hobart.", user_id=UID, source="chat_regex", memory_type="profile",
+                                   confidence=0.9, status="approved", user_turn_id="t-1")
+            stated = ref.id
+            assert ma.row_class(col.rows[stated][1]) == ma.USER_STATED
+            when = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)
+            col.rows[stated][1].update(added_at=when.isoformat().replace("+00:00", "Z"), added_ts=when.timestamp())
+            later = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).timestamp()
+            col.rows[inferred.id][1]["said_at"] = later                          # said AFTER the statement
+            return stated, await memory_digest._implicit_conflict_pass(UID)
+
+        with monkeypatch.context() as m:
+            if broken:
+                m.setattr(ma, "may_override", lambda *a, **k: True)
+                m.setattr(ma, "has_standing", lambda *a, **k: True)
+            stated, _out = asyncio.run(go())
+        return col.rows[stated][1]["status"]
+
+    assert run(broken=False) == "approved"
+    assert run(broken=True) == "superseded"       # the control: without the wall, recency alone would have retired it
+
+
+# ── the late writers ──────────────────────────────────────────────────────────
+
+def test_build_metadata_stamps_said_at_and_valid_from():
+    """A late writer's ``said_at`` is stored first-class (never ``candidate_said_at``) and the row became true then; a
+    future or junk value is dropped and the row is ordered by arrival."""
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).timestamp()
+    common = dict(user_id=UID, source="omi_review", session_id=None, user_turn_id=None, memory_type="fact",
+                  confidence=0.9, status="approved", tags=[], entity_type=None, entity_id=None, expires_at=None,
+                  text="User lives in Dunedin.")
+    md = MemoryService._build_metadata(extra_metadata={"said_at": said}, **common)
+    assert md["said_at"] == said and md["valid_from"] == said and "candidate_said_at" not in md
+    assert md["added_ts"] > said + 86400                                     # learned now, said three days ago
+    assert mt.said_time(md) == (said, True)
+    for junk in ("not a time", time_in_future(), -5):
+        md = MemoryService._build_metadata(extra_metadata={"said_at": junk}, **common)
+        assert "said_at" not in md and "candidate_said_at" not in md and md["valid_from"] == md["added_ts"]
+        assert mt.said_time(md) == (md["added_ts"], False)
+
+
+def time_in_future() -> float:
+    return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=2)).timestamp()
+
+
+def test_pendant_candidate_said_at():
+    """The pendant approval dates its row by the recording (day + HH:MM in the recorded zone); unreadable -> None."""
+    c = {"day_local": "2026-09-27", "evidence": [{"at": "07:45", "tz": "Australia/Perth"}]}
+    assert ora.said_at(c) == dt.datetime(2026, 9, 26, 23, 45, tzinfo=dt.timezone.utc).timestamp()
+    assert ora._said(c) == {"said_at": ora.said_at(c)}
+    for bad in ({"day_local": "", "evidence": [{"at": "07:45"}]}, {"day_local": "2026-09-27", "evidence": []},
+                {"day_local": "2026-09-27", "evidence": [{"at": "7 o'clock"}]}):
+        assert ora.said_at(bad) is None and ora._said(bad) == {}
+
+
+def test_nightly_digest_said_after_turn():
+    """The nightly digest's re-read of a morning turn: a row the member said in the afternoon is "said after"; a row with no
+    ``said_at`` is dated by its arrival as is, so a correction made 2 minutes after the turn counts as later (no invented
+    lag); a stamped earlier ``said_at`` does not; unknown times change nothing."""
+    turn = BASE.timestamp()
+    tx = memory_digest.Transcript("I live in Dunedin", turns=(("m-1", "I live in Dunedin"),),
+                                  times=(BASE.isoformat(),))
+    assert memory_digest.turn_said_at(tx, "m-1") == turn
+    assert memory_digest.turn_said_at(tx, "m-2") is None and memory_digest.turn_said_at("plain", "m-1") is None
+    afternoon = {"added_ts": turn + 5 * 3600}
+    same_turn = {"added_ts": turn + 40}
+    stamped_earlier = {"added_ts": turn + 5 * 3600, "said_at": turn - 3600}
+    assert memory_digest.said_after_turn(afternoon, turn) is True
+    assert memory_digest.said_after_turn(same_turn, turn) is True
+    correction = {"added_ts": turn + 120}                 # made 2 minutes later, no said_at: later, not "same turn"
+    assert memory_digest.said_after_turn(correction, turn) is True
+    assert memory_digest.said_after_turn({"added_ts": turn - 60}, turn) is False                       # control: arrived before
+    assert memory_digest.said_after_turn({"added_ts": turn + 120, "said_at": turn - 5}, turn) is False  # control: stamped earlier
+    assert memory_digest.said_after_turn(stamped_earlier, turn) is False
+    assert memory_digest.said_after_turn(afternoon, None) is False and memory_digest.said_after_turn({}, turn) is False
+
+
+def test_same_turn_row_does_not_win_but_a_later_correction_does():
+    """A row the live turn digest stamped with turn T's own time is the SAME turn: the nightly re-read of T still supersedes it. A
+    correction as a separate later turn wins, even 2 seconds later, stamped or unstamped. Control: a row stamped before T never wins."""
+    turn = BASE.timestamp()
+    assert memory_digest.said_after_turn({"said_at": turn, "added_ts": turn + 8}, turn) is False          # same turn
+    assert memory_digest.said_after_turn({"said_at": turn + 2, "added_ts": turn + 2}, turn) is True       # correction 2 s later
+    assert memory_digest.said_after_turn({"said_at": turn + 120, "added_ts": turn + 120}, turn) is True    # stamped, 2 minutes
+    assert memory_digest.said_after_turn({"added_ts": turn + 120}, turn) is True                          # unstamped, 2 minutes
+    assert memory_digest.said_after_turn({"said_at": turn - 60, "added_ts": turn + 120}, turn) is False   # control
+
+
+def test_chat_marks_the_turn_time_only_with_the_flag_on(monkeypatch):
+    """routers/chat.py marks the saved-message time (inherited by the post-turn tasks) only with the flag on. Off: one flag read -
+    ``memory_supersede`` is not imported by the call and the var stays unset. Control: on -> set."""
+    import contextvars
+    import sys
+    from routers import chat
+
+    def run(env):
+        monkeypatch.delenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", raising=False)
+        if env:
+            monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+
+        def go():
+            chat._mark_turn_at()
+            return chat._TURN_AT.get()
+        return contextvars.copy_context().run(go)
+
+    monkeypatch.delitem(sys.modules, "memory_supersede", raising=False)
+    assert run(False) is None and "memory_supersede" not in sys.modules      # off: no import, nothing set
+    assert isinstance(run(True), float)                                       # control: on -> set
+
+
+def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
+    """The voice post-turn digest gets ``turn_at`` (the turn's own time) with the flag on, and the exact old call with it off."""
+    import time
+
+    import memory_digest
+    import memory_extractor
+    import person_extractor
+    import person_extractor_llm
+    import latent_intent_detector
+    import struggle_detector
+    from routers import voice_tts as v
+
+    seen: list[dict] = []
+
+    async def digest(*_a, **kw):
+        seen.append(kw)
+        return {}
+
+    async def quiet(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(memory_digest, "run_turn_digest", digest)
+    monkeypatch.setattr(memory_extractor, "extract_and_ingest", quiet)
+    monkeypatch.setattr(person_extractor, "process_text", quiet)
+    monkeypatch.setattr(person_extractor_llm, "process_text_llm", quiet)
+    monkeypatch.setattr(latent_intent_detector, "detect_and_store", quiet)
+    monkeypatch.setattr(struggle_detector, "observe", lambda *a, **k: False)
+    monkeypatch.setattr(v, "_spawn_bg", lambda coro: asyncio.get_event_loop().create_task(coro))
+
+    async def go():
+        await v._run_voice_memory_passes("I take my coffee black.", "Noted.", UID, "voice-panel-s1")
+        await asyncio.sleep(0)
+
+    import os
+
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+
+    for flag, expect in (("1", True), ("0", False)):
+        seen.clear(); counting.reads = 0
+        monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", flag)
+        counting.reads = 0                                 # setenv itself reads the key
+        arrival = v._ArrivalRow("voice-panel-s1", "I take my coffee black.", UID)
+        assert not hasattr(arrival, "arrived_at"), "the arrival row is exactly main's: no field, flag on or off"
+        t0 = time.time()
+        v._mark_voice_turn_at()                           # the turn's arrival: its ONE flag read
+        marked = v._VOICE_TURN_AT.get()
+        assert counting.reads == 1
+        if expect:
+            assert marked is not None and t0 <= marked <= time.time()
+        else:
+            assert marked is None                         # off: nothing recorded, no clock read kept
+        asyncio.run(go())                                 # the memory pass inherits the turn's answer: no second read
+        assert counting.reads == 1, counting.reads
+        assert len(seen) == 1, seen
+        assert seen[0]["implicit_on"] is expect          # the turn's one answer goes down into the digest
+        if expect:
+            assert seen[0]["turn_at"] == marked           # = the moment the turn's user message was saved, not when the pass began
+        else:
+            assert "turn_at" not in seen[0]
+
+    # outside voice_command nothing marked the turn: the pass reads the flag once itself and stamps "now"
+    v._VOICE_TURN_AT.set(v._TURN_AT_UNSET)
+    seen.clear(); counting.reads = 0
+    monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+    counting.reads = 0                                 # setenv itself reads the key
+    t0 = time.time()
+    asyncio.run(go())
+    assert counting.reads == 1 and t0 <= seen[0]["turn_at"] <= time.time()
+    counting.reads = 0; seen.clear()
+    monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "0")
+    counting.reads = 0                                 # setenv itself reads the key
+    asyncio.run(go())
+    assert counting.reads == 1 and "turn_at" not in seen[0]
+
+
+
+@pytest.mark.parametrize("old_class,retired", [(ma.MODEL_FROM_TRANSCRIPT, True), (ma.USER_STATED, False)])
+def test_review_edit_lets_a_higher_standing_earlier_statement_through(monkeypatch, old_class, retired):
+    """"Said later wins" sits below authority: an edit said BEFORE the row, written from the user's own words, still edits a row
+    that is only an inference (the nightly user statement over a later inference), but not a row of the same standing.
+    Control: dropping the authority exception refuses the first case."""
+    monkeypatch.setenv(ma.OBSERVATION_GATE_ENV, "off")
+    _flag(monkeypatch, True)
+    svc, col = _svc(monkeypatch)
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).timestamp()
+
+    async def go():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2, memory_type="fact")
+        col.rows[current][1].update(authority_class=old_class)
+        new = await svc.review(current, decision="edit", actor="turn_digest", edits="User lives in Dunedin.",
+                               anchor_text="I live in Dunedin.", metadata={"said_at": said})
+        return current, new
+
+    current, new = asyncio.run(go())
+    assert (col.rows[current][1]["status"] == "superseded") is retired and (new is not None) is retired
+
+
+class _CountingEnviron(dict):
+    """os.environ that counts every access of one key, by any path (env_bool, typed_env.flag, os.environ.get, in, [...])."""
+
+    def __init__(self, base, key):
+        super().__init__(base)
+        self.key, self.reads = key, 0
+
+    def get(self, k, *a):
+        self.reads += k == self.key
+        return super().get(k, *a)
+
+    def __getitem__(self, k):
+        self.reads += k == self.key
+        return super().__getitem__(k)
+
+    def __contains__(self, k):
+        self.reads += k == self.key
+        return super().__contains__(k)
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_a_whole_voice_turn_reads_the_flag_once_through_the_real_digest(monkeypatch, flag_on):
+    """The UNSTUBBED path: arrival mark -> voice memory pass -> the real ``run_turn_digest`` (and the service under it). Every
+    read of ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` by ANY path is counted at os.environ: exactly one per turn, flag on or off.
+
+    Reads of the flag a voice turn can reach, by site (the rest are nightly or chat-only):
+      routers/voice_tts.py _mark_voice_turn_at ........ every turn (the one read)
+      routers/voice_tts.py _run_voice_memory_passes ... only when nothing marked the turn (outside voice_command)
+      memory_digest.run_turn_digest / _implicit_change_cue ... use the passed-down answer (``implicit_on``): no read
+      memory_service.review (edit order guard) ........ only after a pure order test says it would refuse (flag-off writes never)
+      memory_digest.run_memory_digest, memory_supersede nightly ... nightly only
+    Control: with ``implicit_on`` not passed down the digest reads again (2 reads, off or on). Flag off: an import spy (builtins.__import__)
+    sees no import of typed_env / memory_supersede / memory_temporal anywhere in the turn (fails on the code before this fix)."""
+    import os
+    import types as _types
+
+    from test_memory_implicit_supersede import RACE_FACTS, SAY, _patch_llm
+    import memory_extractor
+    import person_extractor
+    import person_extractor_llm
+    import latent_intent_detector
+    import struggle_detector
+    from routers import voice_tts as v
+
+    _flag(monkeypatch, flag_on)
+    svc, col = _svc(monkeypatch)
+    _patch_llm(monkeypatch, RACE_FACTS)
+
+    async def quiet(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(memory_extractor, "extract_and_ingest", quiet)
+    monkeypatch.setattr(person_extractor, "process_text", quiet)
+    monkeypatch.setattr(person_extractor_llm, "process_text_llm", quiet)
+    monkeypatch.setattr(latent_intent_detector, "detect_and_store", quiet)
+    monkeypatch.setattr(struggle_detector, "observe", lambda *a, **k: False)
+    monkeypatch.setattr(v, "_spawn_bg", lambda coro: asyncio.get_event_loop().create_task(coro))
+    import builtins
+
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+    spy = _ImportSpy(builtins.__import__)
+    monkeypatch.setattr(builtins, "__import__", spy)
+
+    async def turn():
+        v._mark_voice_turn_at()                                 # the arrival, as voice_command makes it
+        await v._run_voice_memory_passes(SAY, "Noted.", UID, "voice-panel-s1")
+        await asyncio.sleep(0)
+
+    asyncio.run(turn())
+    assert counting.reads == 1, counting.reads
+    if not flag_on:     # off: the arrival mark, the memory pass and the digest import no typed_env / memory_supersede / memory_temporal
+        assert spy.seen == [], spy.seen
+    stamped = [m for _d, m in col.rows.values() if "said_at" in m]
+    assert bool(stamped) is flag_on                             # the flag really took effect on the real digest
+
+
+def test_non_finite_times_are_junk_not_a_time():
+    """A NaN / inf ``said_at`` (number or text) is dropped like any junk value, so it never reaches ``fromtimestamp``.
+    Control: with the finite check removed ``num(float('nan'))`` returned nan."""
+    for junk in (float("nan"), float("inf"), "nan", "inf", "-inf"):
+        assert mt.num(junk) is None
+    assert mt.num(12.5) == 12.5 and mt.num("12.5") == 12.5
+
+
+def test_two_undated_facts_are_still_resolved():
+    """Rows with no time at all are not skipped: the pair is still made (the id decides), and the store gate does not
+    refuse it (unknown is not "earlier")."""
+    a = MemoryRef(id="r1", text="User lives in Hobart.", metadata={"status": "approved", "memory_type": "fact"})
+    b = MemoryRef(id="r2", text="User lives in Dunedin.", metadata={"status": "approved", "memory_type": "fact"})
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([a, b])] == [("r2", "r1")]
+    assert mt.said_before(a.metadata, b.metadata) is False and mt.said_before(b.metadata, a.metadata) is False
+
+
+def test_write_time_retire_paths_go_through_the_said_time_gate(monkeypatch):
+    """The write-time path retires any approved row on the topic and compares no dates itself; it acts only through
+    ``supersede_by``, so a turn row said BEFORE a stored one (a late arrival handed to the turn path) retires nothing.
+    Control: delete the ``said_before`` refusal and the current row is retired."""
+    svc, col = _svc(monkeypatch)
+
+    async def go():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2)
+        late = await _late(svc, col, "User moved to Dunedin.", said_days_ago=3)
+        ref = MemoryRef(id=late, text=col.rows[late][0], metadata=dict(col.rows[late][1]))
+        out = await ms.supersede_for_turn(svc, UID, "moved to", [ref])
+        return current, out
+
+    current, out = asyncio.run(go())
+    assert out["superseded"] == 0 and col.rows[current][1]["status"] == "approved"
+
+
+# ── the nightly digest end to end: "said later wins" sits below authority, and is flag-gated ──────────────────────
+
+from test_memory_digest_dedup import _Row as _DRow, _Svc as _DSvc, _stub_world  # noqa: E402
+
+NIGHT_FACT = "User lives in Dunedin."
+NIGHT_TURN = "I live in Dunedin."
+FILLER = " ".join(["words"] * 30)
+LATER_ID = "later-1"
+
+
+class _NightSvc(_DSvc):
+    def __init__(self, rows=None):
+        super().__init__(rows)
+        self.gets: list[str] = []
+
+    async def get(self, mem_id):
+        self.gets.append(mem_id)
+        return await super().get(mem_id)
+
+
+def _later(cls, *, said=True, after_s=2 * 3600):
+    """A stored contradicting row, said ``after_s`` after the nightly turn; ``said=False`` = an unstamped live row."""
+    when = BASE.timestamp() + after_s
+    meta = {"status": "approved", "memory_type": "fact", "authority_class": cls, "added_ts": when}
+    if said:
+        meta["said_at"] = when
+    return _DRow(LATER_ID, "User lives in Hobart.", meta)
+
+
+def _night(monkeypatch, tmp_path, svc, item, *, contradiction, reconcile=("add", None), flag=True, tx=None):
+    import memory_quality
+    import memory_reject_ledger as led
+
+    monkeypatch.setenv("ZOE_MEMORY_REJECT_LEDGER", str(tmp_path / "ledger.json"))
+    led.reset_for_tests()
+    monkeypatch.setenv(ma.OBSERVATION_GATE_ENV, "off")
+    monkeypatch.delenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", raising=False)
+    if flag:
+        monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+    _stub_world(monkeypatch, svc, [], "- User likes quiet mornings.")
+    tx = tx or memory_digest.Transcript(f"{NIGHT_TURN}\n{FILLER}", turns=(("m-1", NIGHT_TURN), ("m-2", FILLER)),
+                                        times=(BASE.isoformat(), (BASE + dt.timedelta(minutes=1)).isoformat()))
+
+    async def extracted(_chat):
+        return [dict(item)]
+
+    async def messages(*a, **k):
+        return tx
+
+    async def contradicts(*a, **k):
+        return contradiction
+
+    async def no_emotion(*a, **k):
+        return 0
+
+    async def reconciled(*a, **k):
+        return reconcile
+
+    monkeypatch.setattr(memory_digest, "_extract_facts_with_gemma", extracted)
+    monkeypatch.setattr(memory_digest, "_load_todays_messages", messages)
+    monkeypatch.setattr(memory_digest, "_is_contradiction", contradicts)
+    monkeypatch.setattr(memory_digest, "_emotional_memory_pass", no_emotion)
+    monkeypatch.setattr(memory_quality, "reconcile_for_ingest", reconciled)
+    try:
+        return asyncio.run(memory_digest.run_memory_digest(UID))
+    finally:
+        led.reset_for_tests()
+
+
+def _power(item):
+    return ma.resolve_write("digest", item["fact"], anchor_text=memory_digest.fact_anchor(item, NIGHT_TURN)).power
+
+
+USER_ITEM = {"fact": NIGHT_FACT, "type": "fact"}                                              # the member's own words carry it
+INFERRED_ITEM = {"fact": "User is planning to sell the car.", "type": "fact", "quote": NIGHT_TURN}   # a guess at that turn
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_user_statement_reaches_review_over_a_later_inference(monkeypatch, tmp_path, branch):
+    """The reviewer's case: a morning statement in the member's own words, an INFERRED row written that afternoon. The
+    statement is not dropped for being earlier: it reaches ``review``, where the authority wall decides. Old code: dropped
+    as stale (``stale_said_earlier`` 1, nothing reviewed), in both branches."""
+    assert _power(USER_ITEM) > ma.RANK[ma.MODEL_FROM_TRANSCRIPT]                       # precondition: user-backed fact
+    svc = _NightSvc([_later(ma.MODEL_FROM_TRANSCRIPT)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID))
+    assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [(LATER_ID, NIGHT_FACT)]
+    assert "stale_said_earlier" not in result
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_inference_is_dropped_against_a_later_user_statement(monkeypatch, tmp_path, branch):
+    """The mirror: an inference from the morning turn against what the member SAID that afternoon - the inference is
+    stale and dropped before any write (it would also lose at the wall)."""
+    assert _power(INFERRED_ITEM) <= ma.RANK[ma.USER_STATED]
+    svc = _NightSvc([_later(ma.USER_STATED)])
+    result = _night(monkeypatch, tmp_path, svc, INFERRED_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID))
+    assert svc.reviewed == [] and svc.ingested == []
+    assert result["stale_said_earlier"] == 1
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_two_user_statements_the_later_wins(monkeypatch, tmp_path, branch):
+    """Two statements of the same standing: the one said later wins, the morning one is dropped. Control: the same row
+    said BEFORE the turn is superseded."""
+    svc = _NightSvc([_later(ma.USER_STATED_DERIVED)])
+    assert ma.row_rank(svc.rows[0].metadata) == _power(USER_ITEM)                      # precondition: same standing
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID))
+    assert svc.reviewed == [] and svc.ingested == [] and result["stale_said_earlier"] == 1
+    earlier = _NightSvc([_later(ma.USER_STATED_DERIVED, after_s=-3600)])
+    _night(monkeypatch, tmp_path, earlier, USER_ITEM, contradiction=branch == "contradiction", reconcile=("update", LATER_ID))
+    assert [i for i, _kw in earlier.reviewed] == [LATER_ID]
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_flag_off_enriches_a_same_turn_live_row_as_main_did(monkeypatch, tmp_path, branch):
+    """Flag unset: the live turn digest stamps nothing, so its row of this very turn arrived 40 s after it. The nightly
+    re-read of the same turn enriches it as on main (review), and no stored row is even fetched for a time check. Old code:
+    classed stale and dropped. Control: flag on, the same unstamped row counts as later and the fact is dropped."""
+    svc = _NightSvc([_later(ma.USER_STATED_DERIVED, said=False, after_s=40)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID), flag=False)
+    assert [i for i, _kw in svc.reviewed] == [LATER_ID] and "stale_said_earlier" not in result
+    assert svc.gets == []
+    on = _NightSvc([_later(ma.USER_STATED_DERIVED, said=False, after_s=40)])
+    assert _night(monkeypatch, tmp_path, on, USER_ITEM, contradiction=branch == "contradiction",
+                  reconcile=("update", LATER_ID))["stale_said_earlier"] == 1
+
+
+def test_nightly_repeated_statement_is_dated_by_its_latest_turn(monkeypatch, tmp_path):
+    """Dunedin at 12:00, a stored Hobart row said at 14:00, then Dunedin said AGAIN at 16:00: the fact is dated by the 16:00 turn,
+    so the 14:00 row does not drop it and it reaches review. Control: dating by the first matching turn (12:00) dropped it as
+    stale, retaining the wrong current home."""
+    repeated = memory_digest.Transcript(
+        f"{NIGHT_TURN}\n{FILLER}\n{NIGHT_TURN}", turns=(("m-1", NIGHT_TURN), ("m-2", FILLER), ("m-3", NIGHT_TURN)),
+        times=(BASE.isoformat(), (BASE + dt.timedelta(hours=1)).isoformat(), (BASE + dt.timedelta(hours=4)).isoformat()))
+    svc = _NightSvc([_later(ma.USER_STATED_DERIVED, after_s=2 * 3600)])
+    _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=True, reconcile=("update", LATER_ID), tx=repeated)
+    assert [(i, kw["edits"]) for i, kw in svc.reviewed] == [(LATER_ID, NIGHT_FACT)]
+
+
+# -- the typed chat lane: with the flag off a turn does ONE flag read and nothing else ----------------------------------------------
+
+class _ImportSpy:
+    """builtins.__import__ wrapper recording every function-level import of ``typed_env``, ``memory_supersede`` or ``memory_temporal``
+    made from THIS PR's per-turn code while it is installed (a flag-off turn may do ONE flag read and execute no such import): the
+    voice arrival mark and memory pass, the chat arrival mark and memory pass, and the turn digest. Imports made by main's own
+    functions (e.g. ``typed_env`` in ``routers.chat._typed_direct_writes_on``, which already imports it on every chat turn on main,
+    or in ``memory_supersede.enabled``) are not this flag's business and are not watched: only the named PR-owned callers are."""
+
+    WATCH = ("typed_env", "memory_supersede", "memory_temporal")
+    PR_OWNED = ("_mark_voice_turn_at", "_run_voice_memory_passes", "_mark_turn_at", "_persist_memory_candidates_impl",
+                "run_turn_digest", "_implicit_change_cue")
+
+    def __init__(self, real):
+        self.real, self.seen = real, []
+
+    def __call__(self, name, globals=None, locals=None, fromlist=(), level=0):
+        if name in self.WATCH:
+            caller = sys._getframe(1).f_code.co_name
+            if caller in self.PR_OWNED:
+                self.seen.append((name, caller))
+        return self.real(name, globals, locals, fromlist, level)
+
+
+def _count_flag_and_imports(monkeypatch, flag_on):
+    import builtins
+    import os
+
+    _flag(monkeypatch, flag_on)
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+    spy = _ImportSpy(builtins.__import__)
+    monkeypatch.setattr(builtins, "__import__", spy)
+    return counting, spy
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_a_streamed_chat_turn_reads_the_flag_once_and_imports_nothing(monkeypatch, flag_on):
+    """The real ``chat_stream_generator``: the arrival mark is the turn's one read of ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (counted at
+    os.environ, any path) and no ``import typed_env`` runs inside the turn. Control: the old ``_mark_turn_at`` imported typed_env
+    inside the turn and read the flag through ``env_bool`` (this assertion fails on it)."""
+    from routers import chat
+    from test_typed_chat_writes import _INTENTS, _typed_turn
+
+    counting, spy = _count_flag_and_imports(monkeypatch, flag_on)
+    await _typed_turn(monkeypatch, _INTENTS["note"], ui_forms=False, flag=False)
+    assert counting.reads == 1, counting.reads
+    assert spy.seen == [], spy.seen
+    assert (chat._TURN_AT.get() is not None) is flag_on
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_a_non_streamed_chat_turn_reads_the_flag_once_and_imports_nothing(monkeypatch, flag_on):
+    """The same through ``chat(stream=False)`` (answered by its early "capabilities" exit, after the user message is saved)."""
+    from routers import chat
+
+    async def _none(*_a, **_k):
+        return None
+
+    async def _sid(*_a, **_k):
+        return "sess-nonstream-1"
+
+    class _Req:
+        headers: dict = {}
+
+        async def json(self):
+            return {"message": "capabilities", "session_id": "sess-nonstream-1"}
+
+    for name in ("_ensure_user_and_chat_session", "_save_chat_message"):
+        monkeypatch.setattr(chat, name, _none)
+    monkeypatch.setattr(chat, "resolve_session_id", _sid)
+    monkeypatch.setattr(chat.panel_principal, "mark_if_panel", _none)
+    monkeypatch.setattr(chat.panel_principal, "record_turn_home_control", _none)
+    monkeypatch.setattr(chat.traffic_class, "refine_for_session", lambda *a, **k: None)
+    counting, spy = _count_flag_and_imports(monkeypatch, flag_on)
+    out = await chat.chat(_Req(), {"user_id": UID}, stream=False)
+    assert "capabilities" in out.get("response", "").lower(), out
+    assert counting.reads == 1, counting.reads
+    assert spy.seen == [], spy.seen
+    assert (chat._TURN_AT.get() is not None) is flag_on
+
+
+def test_the_chat_arrival_mark_reads_no_clock_with_the_flag_off(monkeypatch):
+    """Off: the answer (``None``) is recorded and the clock is never read; on: the turn's time is recorded."""
+    import types as _types
+
+    from routers import chat
+
+    ticks: list[float] = []
+    monkeypatch.setattr(chat, "time", _types.SimpleNamespace(time=lambda: ticks.append(1.0) or 1.0))
+    for flag_on in (False, True):
+        ticks.clear()
+        _flag(monkeypatch, flag_on)
+        chat._mark_turn_at()
+        assert chat._TURN_AT.get() == (1.0 if flag_on else None)
+        assert len(ticks) == (1 if flag_on else 0)

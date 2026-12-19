@@ -3588,6 +3588,18 @@ class _ArrivalRow:
 #: ONCE (live 2026-10-12: every fast-tier turn carried two identical user rows, which polluted exact-words recall, the digest
 #: and the history) - and writes it itself when the arrival insert did not land. A ContextVar because the exits that save are
 #: plain calls inside the same task; ``voice_command`` resets it at the start of every turn.
+# When this turn's user message was saved, for the memory digest's ``turn_at`` (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on); ``None`` =
+# the flag is off for this turn. Set ONCE per turn, at arrival, by ``_mark_voice_turn_at`` (the turn's only read of the flag);
+# background tasks inherit it. Unset (a memory pass run outside ``voice_command``) = the memory pass reads the flag itself.
+_TURN_AT_UNSET = object()
+_VOICE_TURN_AT: "contextvars.ContextVar" = contextvars.ContextVar("zoe_voice_turn_at", default=_TURN_AT_UNSET)
+
+
+def _mark_voice_turn_at() -> None:
+    """The turn's one read of the flag: on, note when the user's message was saved; off, nothing else (no clock read, no field)."""
+    _VOICE_TURN_AT.set(time.time() if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else None)
+
+
 _USER_TURN_SAVED: "contextvars.ContextVar[Optional[_ArrivalRow]]" = contextvars.ContextVar(
     "voice_user_turn_saved", default=None)
 def _turn_words_rewritten(text: str) -> None:
@@ -3774,6 +3786,15 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
+        # ZOE_MEMORY_IMPLICIT_SUPERSEDE on: stamp the digest with when this turn was said, so the nightly re-read never sees this
+        # turn's own rows as a later statement. Off: one flag read.
+        # The turn's own answer (set at arrival, when the user message was saved, and inherited by this background task): no second
+        # flag read. Outside ``voice_command`` there is no answer, so the pass reads the flag once itself and stamps "now".
+        _marked = _VOICE_TURN_AT.get()
+        if _marked is _TURN_AT_UNSET:
+            _marked = time.time() if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else None
+        # the turn's one answer goes down into the digest, which then reads the flag NOT at all (``implicit_on``)
+        _turn_kw = {"implicit_on": _marked is not None, **({"turn_at": _marked} if _marked is not None else {})}
         import voice_session as _vs_strict
 
         if speaker_verified is False and _vs_strict.pin_window_strict():
@@ -3786,7 +3807,7 @@ async def _run_voice_memory_passes(
             _mi(user_text, reply, user_id=user_id, session_id=session_id,
                 source="voice_regex", auto_approve=True, **_verdict_kw),
             _td(user_id, user_text, reply, session_id=session_id,
-                source="voice_turn_digest", **_verdict_kw),
+                source="voice_turn_digest", **_verdict_kw, **_turn_kw),
             # USER TEXT ONLY — never mine the assistant reply for facts
             # (poisoned-store bug 2026-07-07: Zoe's own sentences were stored
             # as approved user memories; see the matching comment in
@@ -4447,6 +4468,7 @@ async def voice_command(
     # Persist user turn to chat_messages immediately so all downstream paths
     # (nightly digest, _load_voice_history, multi-turn context) have the transcript.
     _USER_TURN_SAVED.set(None)   # a new turn: nothing saved yet (the var outlives one call in a long-lived task)
+    _mark_voice_turn_at()        # this turn's one flag read; the memory pass below uses its answer
     if text and effective_user not in _GUEST_SENTINEL_USERS:
         try:
             from routers.chat import (
