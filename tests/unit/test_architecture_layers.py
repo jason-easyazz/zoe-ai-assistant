@@ -375,8 +375,8 @@ def _args_names(a: ast.arguments) -> set[str]:
 
 def _local_binds(nodes) -> set[str]:
     """Names a scope binds itself (assignment / for / with / except / walrus / match targets, nested def/class names), not
-    descending into nested scopes. Import statements are ignored on purpose: ``from os import environ`` inside a
-    function still binds the real environ. ``global`` / ``nonlocal`` names are not local."""
+    descending into nested scopes. Import statements are ignored here on purpose (``_os_imports`` removes a re-bound
+    os name from the shadow set afterwards). ``global`` / ``nonlocal`` names are not local."""
     names, declared = set(), set()
     stack = list(nodes)
     while stack:
@@ -400,6 +400,27 @@ def _local_binds(nodes) -> set[str]:
     return names - declared
 
 
+def _os_imports(nodes) -> set[str]:
+    """Names a scope (not its nested scopes) re-binds to the real os module / environ / getenv with an import statement.
+    Conservative on purpose: if a scope holds BOTH a shadowing binding and a real import of one name, the name is NOT
+    shadowed there (order is ignored), so a read that is really the os one is never hidden; a false positive beats that."""
+    names, stack = set(), list(nodes)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, _FUNC + (ast.ClassDef, ast.Lambda) + _COMP):
+            continue
+        if isinstance(n, ast.Import):
+            names |= {a.asname or "os" for a in n.names if a.name == "os" or (a.name.startswith("os.") and not a.asname)}
+        elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "os":
+            for a in n.names:
+                if a.name == "*":
+                    names |= {"environ", "environb", "getenv", "getenvb"}
+                elif a.name in ("environ", "environb", "getenv", "getenvb"):
+                    names.add(a.asname or a.name)
+        stack.extend(ast.iter_child_nodes(n))
+    return names
+
+
 def _walk_scoped(node: ast.AST, shadow: frozenset = frozenset(), inherit: frozenset = frozenset()):
     """Yield (node, names shadowed at that node): a parameter, local binding or nested def/class of the same name hides a
     module-level binding inside its scope and every nested function scope (class bodies are not seen by nested functions)."""
@@ -412,13 +433,13 @@ def _walk_scoped(node: ast.AST, shadow: frozenset = frozenset(), inherit: frozen
         for c in outer:
             yield from _walk_scoped(c, shadow, inherit)
         body = node.body if isinstance(node.body, list) else [node.body]
-        inner = frozenset(inherit | _args_names(a) | _local_binds(body))
+        inner = frozenset((inherit | _args_names(a) | _local_binds(body)) - _os_imports(body))
         for c in body:
             yield from _walk_scoped(c, inner, inner)
     elif isinstance(node, ast.ClassDef):
         for c in [*node.bases, *node.keywords, *node.decorator_list]:
             yield from _walk_scoped(c, shadow, inherit)
-        inner = frozenset(shadow | _local_binds(node.body))
+        inner = frozenset((shadow | _local_binds(node.body)) - _os_imports(node.body))
         for c in node.body:
             yield from _walk_scoped(c, inner, inherit)
     elif isinstance(node, _COMP):
@@ -846,6 +867,13 @@ def test_control_environ_membership_copy_and_bare_uses_are_detected(tmp_path):
     ("from os import getenv\ndef f(getenv):\n    return getenv('DB')\n", []),
     ("import os\ndef f(os):\n    return os.environ['DB']\n", []),
     ("import os as o\ndef f():\n    return o.environ['DB']\n", [3]),
+    ("def f(os):\n    import os\n    return os.environ['X']\n", [3]),  # parameter + local import: real read
+    ("def f(environ):\n    from os import environ\n    return environ['X']\n", [3]),
+    ("def f(os):\n    return os.environ['X']\n", []),  # parameter, no import: not counted
+    ("def f(o):\n    import os as o\n    return o.getenv('X')\n", [3]),
+    ("def f(os):\n    import os\n    def g():\n        return os.environ['X']\n    return g\n", [4]),  # nested inherits re-bind
+    ("def f(environ):\n    def g():\n        from os import environ\n        return environ['X']\n    return g\n", [4]),
+    ("def f(os):\n    os = 1\n    import os\n    return os.getenv('X')\n", [4]),  # both: counted (conservative)
     ("from os import environ\nclass C:\n    environ = {}\n    x = environ['DB']\n    def m(self):\n        return environ['K']\n", [6]),
 ])
 def test_control_env_bindings_are_scoped(tmp_path, src, lines):
