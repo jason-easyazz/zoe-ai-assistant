@@ -74,6 +74,33 @@ def birthday_capture_enabled() -> bool:
         in _TEMPORAL_TRUTHY
     )
 
+
+def strict_attach_enabled() -> bool:
+    """``ZOE_PEOPLE_STRICT_ATTACH`` (default OFF, read per call): a person fact or edge is attached to an existing person
+    only when the name is that person's and nobody else's - never to a guess. OFF is byte-identical to before: every
+    strict rule below returns before it reads anything. An unreadable flag is OFF."""
+    try:
+        from typed_env import flag
+
+        return bool(flag("ZOE_PEOPLE_STRICT_ATTACH"))
+    except Exception:  # noqa: BLE001 - a flag read never stops a write
+        return False
+
+class StrictOnce:
+    """``strict_attach_enabled()`` read at most once for one write pass, on first use, then the same answer for the rest of
+    the pass (an edge, a named list and a fact in one turn share it)."""
+
+    __slots__ = ("_v",)
+
+    def __init__(self):
+        self._v: Optional[bool] = None
+
+    def __call__(self) -> bool:
+        if self._v is None:
+            self._v = strict_attach_enabled()
+        return self._v
+
+
 # ── Regex patterns ────────────────────────────────────────────────────────────
 
 # Case-SENSITIVE by construction: every pattern below compiles with re.IGNORECASE,
@@ -238,8 +265,43 @@ def _plausible_name_shape(name: str) -> bool:
     return not any(w.lower() in _NOT_IN_A_NAME for w in words)
 
 
-def pattern_label(fact_type: str) -> str:
-    return re.sub(r"[^a-z_]", "", (fact_type or "").lower())[:20] or "fact"
+#: Fact and relationship kinds the code itself defines; anything else a model supplies is logged as "other" (a model-supplied
+#: kind can carry a household member's words, so the raw string never reaches a log line). A static set: ``log_kind`` imports
+#: nothing and builds nothing. The relationship keys of ``routers.people.RELATIONSHIP_TYPES`` are listed here by hand (that
+#: module is a router: never imported from a log call); ``tests/test_person_extractor_log_kinds.py`` pins the two together.
+_LOGGABLE_KINDS = frozenset({
+    "preference", "meeting", "gift_idea", "gift_given", "bucket", "bucket_list", "birthday", "work", "age", "name",
+    "partner", "spouse", "ex", "parent", "sibling", "grandparent", "aunt_uncle", "cousin", "in_law", "friend", "best_friend",
+    "met_through", "colleague", "boss", "mentor", "client", "pet",
+})
+
+
+class _LogKind:
+    """What ``log_kind`` returns: the label is worked out only when a log line is actually FORMATTED (``str()``), so a line
+    below the logger's level (every ``debug`` in production) costs nothing beyond this object."""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def __str__(self) -> str:
+        v = str(self._raw or "").strip().lower()
+        return v if v in _LOGGABLE_KINDS else "other"
+
+    __repr__ = __str__
+
+    def __eq__(self, other) -> bool:
+        return str(self) == str(other)
+
+    def __hash__(self) -> int:
+        return hash(str(self))
+
+
+def log_kind(value) -> "_LogKind":
+    """The bounded, allowlisted label a log line may carry for a model-supplied fact or relationship kind: the value when the
+    code defines it, else the fixed token ``other``. Never the raw string. Pure; lazy (see ``_LogKind``)."""
+    return _LogKind(value)
 
 
 # ── Month name → int ──────────────────────────────────────────────────────────
@@ -320,6 +382,174 @@ async def _resolve_person_uuid(name: str, user_id: str, db) -> Optional[str]:
     if res.ambiguous:
         logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - not guessed", user_id, res.tier, len(res.matches))
     return res.person_id
+
+
+#: why a UNIQUE name match was still not attached to (``_attach_hold_basis``); stored as the held candidate's ``basis``
+HOLD_PREFIX = "prefix_match"
+HOLD_FIRST_NAME = "first_name_only"
+
+
+async def _attach_hold_basis(res, user_id: str, db, context_text: str = "", *, strict: Optional[bool] = None) -> str:
+    """Why this UNIQUE resolution must be HELD instead of attached to, or ``""`` (attach). ``ZOE_PEOPLE_STRICT_ATTACH``
+    only: with the flag off this is ``""`` before anything is read.
+
+    A PREFIX hit is never an attachment: "Ann" is not "Annabel" because Annabel happens to be the only contact that
+    starts that way (the same-kind reconcile would then replace Annabel's birthday with Ann's). The writer keeps the
+    belief as a pending candidate that names the person it MIGHT be (``_held_extra``), the way a name two people answer
+    to is held.
+
+    A whole-word hit that is not the whole name ("Sam" -> the only Sam on file, "Sam Jones") is attached only with
+    supporting context (``name_context_supports``); otherwise it is held too: the only Sam on file is not every Sam.
+    An EXACT name is that person and attaches at once.
+
+    ``context_text`` is the member's own words the fact was read from - never a model's paraphrase. ``strict``: the flag as
+    the caller already read it (``None`` = read it here)."""
+    if not (strict_attach_enabled() if strict is None else strict):
+        return ""
+    if res is None or not getattr(res, "person_id", None):
+        return ""
+    if res.tier == "prefix":
+        return HOLD_PREFIX
+    if res.tier == "token":
+        # a first name (or any part of a longer stored name): attached only with context the words themselves give
+        try:
+            match = res.matches[0]
+            role = await _role_on_file(db, user_id, match.person_id)
+            if name_context_supports(res.handle, match.name, role, context_text):
+                return ""
+        except Exception as exc:  # noqa: BLE001 - an unreadable context is not support: held, never guessed
+            logger.debug("person_extractor: name context unreadable (%s)", type(exc).__name__)
+        return HOLD_FIRST_NAME
+    return ""
+
+
+async def _role_on_file(db, user_id: str, person_id: str) -> str:
+    """The role this person has to the member (``people.relationship``), "" when blank or unreadable. Read-only."""
+    for sql, args in (
+        ("SELECT relationship FROM people WHERE id=$1 AND user_id=$2", (person_id, user_id)),
+        ("SELECT relationship FROM people WHERE id=? AND user_id=?", (person_id, user_id)),
+    ):
+        try:
+            cur = await db.execute(sql, *args) if "$1" in sql else await db.execute(sql, args)
+            row = await cur.fetchone()
+            return str(row[0] or "").strip() if row else ""
+        except Exception:  # noqa: BLE001 - the other placeholder style
+            continue
+    return ""
+
+
+#: words that turn "Sam ... my nephew" into a denial or a past one ("Sam is not my nephew", "isn't", "is no longer", "never
+#: was", "used to be my", "not really my", "my ex", "my former"): with one of them between or just before the pair, the text
+#: does NOT say the role is Sam's. Any n't contraction counts too.
+_ROLE_NEGATORS = frozenset({"not", "never", "no", "longer", "used", "ex", "former", "formerly", "neither", "nor", "none",
+                            "nobody", "anymore", "hardly", "nothing"})
+_ROLE_NEG_LEAD = 3      # tokens before the earlier of the pair that can still negate it ("not my nephew Sam")
+_ROLE_NEAR = 12         # tokens apart at most for a pair to be one statement
+
+
+def _is_negator(token: str) -> bool:
+    t = token.lower().replace("\u2019", "'")
+    return t in _ROLE_NEGATORS or t.endswith("n't") or t.endswith("nt") and t[:-2] in ("isn", "wasn", "aren", "weren", "don",
+                                                                                        "doesn", "didn")
+
+
+def _role_affirmed(name: str, role: str, text: str) -> bool:
+    """Strict attach: does ``text`` AFFIRM ``role`` for ``name``? At least one sentence must hold the name and the role word
+    near each other with no negation or past-tense disclaimer between them or just before them (``_ROLE_NEGATORS``). Fails
+    closed: a denial anywhere in that span means not affirmed, so the fact is held rather than attached. Pure; no model."""
+    import people_roles as _pr
+
+    variants = {v.lower() for v in _pr._variants(role.lower())}
+    first = (name.split() or [""])[0].lower()
+    for sent in _pr._sentences(text):
+        toks = re.findall(r"[A-Za-z'\u2019]+", sent)
+        low = [t.lower() for t in toks]
+        hits = [i for i, t in enumerate(low) if t == first]
+        roles = [i for i, t in enumerate(low) if t in variants or (t.endswith("s") and t[:-1] in variants)]
+        for h in hits:
+            for r in roles:
+                lo, hi = min(h, r), max(h, r)
+                if hi - lo > _ROLE_NEAR:
+                    continue
+                if not any(_is_negator(t) for t in low[max(0, lo - _ROLE_NEG_LEAD):hi]):
+                    return True
+    return False
+
+
+def _stated_roles(name: str, text: str) -> set:
+    """The role words ``text`` itself puts on ``name`` ("my nephew Sam", "Sam is my nephew", "Sam, my nephew"): the role
+    lexicon plus ``people_roles.role_assignment_supported`` (same sentence, side by side). Pure; no model."""
+    if not (name and text):
+        return set()
+    import people_roles as _pr
+
+    # a role somebody ELSE holds ("Alex's nephew Sam") is not the role Sam has to the member: blank the role word
+    text = re.sub(rf"\b\w+['’]s\s+({_pr._ROLE_ALT})s?\b", "someone", text, flags=re.IGNORECASE)
+    text = re.sub(r"['’]s\b", "", text)     # "my nephew Sam's birthday": the possessive is not part of the name
+    found = {m.group(1).lower() for m in _pr._ROLE_RE.finditer(text)}
+    first = re.escape(name.split()[0])
+    out = set()
+    for r in found:
+        if not _pr.role_assignment_supported(name, r, text) or not _role_affirmed(name, r, text):
+            continue
+        role_alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(r)), key=len, reverse=True))
+        # "Sam has a daughter called Mika": the name OWNS the role, somebody else holds it - not the name's role
+        if re.search(rf"\b{first}\b\s+(?:has|have|had|got|lost|with)\b[^.!?;,]{{0,25}}?\b(?:{role_alt})s?\b", text, re.IGNORECASE):
+            continue
+        out.add(r)
+    return out
+
+
+def _roles_agree(stated, on_file: str, every: bool = False) -> bool:
+    """Is one of the ``stated`` role words the role ``on_file`` (everyday synonyms and kinds count: mum / mother,
+    son / child)? A blank role on file agrees with nothing. ``every``: ALL the stated roles must agree, so one matching
+    role never outweighs a conflicting one in the same words (another Sam)."""
+    import people_roles as _pr
+
+    words = set(re.findall(r"[^\W\d_]+", (on_file or "").lower()))
+
+    def one(said) -> bool:
+        return bool({v.lower() for v in _pr._variants(said)} & words) or \
+            any(said in {v.lower() for v in _pr._variants(w)} for w in words)
+
+    if not stated:
+        return False
+    return all(one(r) for r in stated) if every else any(one(r) for r in stated)
+
+
+def name_context_supports(handle: str, person_name: str, role_on_file: str, text: str) -> bool:
+    """The supporting-context rule of strict attach: may ``handle`` (a name as said, matched to ONE stored person by a
+    whole word of their name) be taken as that person, from ``text`` (the member's own words) alone? Pure; no model.
+
+    Yes only when the words show it:
+      1. ROLE: the text gives ``handle`` the role the person has on file for this member ("my nephew Sam" and Sam Jones
+         is on file as the member's nephew); or
+      2. FULL NAME: the person's whole stored name (two words or more) stands in the text ("Sam Jones is coming. Sam's
+         birthday is 3 June").
+    And never when the text gives ``handle`` a role DIFFERENT from a role on file ("my nephew Sam" and Sam Jones is on file
+    as a coworker): that is a statement that this is somebody else, whatever else the text holds. A bare first name with
+    no role said and no full name near it is not support: the caller holds the belief."""
+    import people_graph as _pg
+
+    stated = _stated_roles(handle, text)
+    if stated and (role_on_file or "").strip():
+        return _roles_agree(stated, role_on_file, every=True)
+    full = _pg.fold_name(person_name)
+    if len(full.split()) < 2:
+        return False
+    # the member's own words ONLY (never the extracted handle glued on), one sentence/clause at a time so a name cannot
+    # be assembled across punctuation ("Jones is visiting. Sam's birthday ...")
+    clauses = re.split(r"[.!?;,\n]+", re.sub(r"['’]s\b", "", text or ""))
+    return any(f" {full} " in f" {_pg.fold_name(c)} " for c in clauses)
+
+
+def _held_extra(res, name: str, **extra) -> dict:
+    """The scalar payload of a held belief: the name as said, and (an id, never a name) the one person it might be."""
+    out = {"ambiguous_name": name, **extra}
+    pid = getattr(res, "person_id", None)
+    if pid:
+        out.update(proposed_person_id=str(pid), match_tier=str(getattr(res, "tier", "") or ""))
+    return out
 
 
 async def _create_partial_person(name: str, user_id: str, db) -> Optional[str]:
@@ -629,6 +859,70 @@ async def _authority_refused_edit(
         return False
 
 
+def _is_person_id(entity_id: Optional[str]) -> bool:
+    """A resolved ``people.id`` (not None, not a pending ``slug:<name>``)."""
+    return bool(entity_id) and not str(entity_id).startswith("slug:")
+
+
+def _has_words(text: str, words: str) -> bool:
+    """``words`` stand in ``text`` as whole words (case and spacing folded): "3 March" is not in "13 March", "age" is not in
+    "marriage". Pure."""
+    w = " ".join(str(words or "").lower().split())
+    return bool(w) and re.search(rf"(?<!\w){re.escape(w)}(?!\w)", " ".join(str(text or "").lower().split())) is not None
+
+
+_MONTH_WORDS = "|".join(sorted(set(_MONTHS) | {"sept"}, key=len, reverse=True))
+_DAY_MONTH_RE = re.compile(rf"(?<![\w])(\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?({_MONTH_WORDS})\.?(?![\w])", re.I)
+_MONTH_DAY_RE = re.compile(rf"(?<![\w])({_MONTH_WORDS})\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?![\w])", re.I)
+
+
+def _dates_in(text: str) -> set:
+    """Every (month, day) ``text`` names with a WHOLE month word ("3 March", "March 3rd", "3rd of Mar"); a number glued to
+    more digits or a word that only starts like a month ("13 March" is not 3 March, "Marchmont" is no month). Pure."""
+    out = set()
+    for m in _DAY_MONTH_RE.finditer(str(text or "")):
+        out.add((_MONTHS[m.group(2).lower()[:3]], int(m.group(1))))
+    for m in _MONTH_DAY_RE.finditer(str(text or "")):
+        out.add((_MONTHS[m.group(1).lower()[:3]], int(m.group(2))))
+    return out
+
+
+def _holds_value(row_text: str, old: str) -> bool:
+    """Does the stored row hold the OLD value a correction names? A date is compared as the date it names (``_dates_in``:
+    "3 March" = "March 3", never "13 March"); anything else must stand in the row as whole words (``_has_words``). Pure."""
+    old_dates = _dates_in(old)
+    if old_dates:
+        return bool(old_dates & _dates_in(row_text))
+    return _has_words(row_text, old)
+
+
+def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -> bool:
+    """Strict attach: is the stored ``slug:<name>`` row about the SAME not-yet-known person as the fact being written?
+    The name alone never says so (two unknown people called Sam share one slug). The words must: the new turn is an
+    explicit correction of this name's value ("actually Sam's birthday is the 4th, not the 3rd", and the row holds the
+    old value when one is given), or both turns give the name the same role ("my nephew Sam ..."). Pure; never raises."""
+    try:
+        excerpt = source_excerpt or ""
+        meta = getattr(row, "metadata", None) or {}
+        row_text = str(getattr(row, "text", "") or "")
+        import value_correction
+
+        corr = value_correction.statement(excerpt)
+        if corr is not None and (not corr.old or _holds_value(row_text, corr.old)):
+            on = value_correction.owner_noun(corr.subject)      # "Sam's birthday" -> ("Sam", "birthday")
+            # the correction must name the attribute this row holds ("Sam is 9 now" says nothing about a birthday row)
+            if on and _has_words(row_text, str(on[1] or "")) and re.sub(r"['’]s$", "", str(on[0] or "")).strip().lower() == person_name.lower():
+                return True
+        new = _stated_roles(person_name, excerpt)
+        old = _stated_roles(person_name, f"{meta.get('source_excerpt') or ''}\n{row_text}")
+        # unambiguous agreement, both ways: one matching role never outweighs a conflicting one in the same words ("my nephew
+        # Sam likes trains. my boss Sam's birthday is ..." names two Sams), as on the known-person and split-slug paths
+        return bool(new and old) and _roles_agree(new, " ".join(sorted(old)), every=True) \
+            and _roles_agree(old, " ".join(sorted(new)), every=True)
+    except Exception:  # noqa: BLE001 - unreadable is not "the same person"
+        return False
+
+
 async def _reconcile_same_kind_entity_row(
     svc,
     text: str,
@@ -640,14 +934,22 @@ async def _reconcile_same_kind_entity_row(
     source_excerpt: Optional[str] = None,
     session_id: Optional[str] = None,
     origin: Optional[str] = None,
+    *,
+    strict: bool,
 ) -> Optional[str]:
     """Supersede/skip against an existing row of the SAME person + SAME kind.
 
     Returns the surviving mem_id when the candidate was handled here (skip or
     supersede), or None to fall through to the text reconcile + plain ingest.
+    ``strict`` is ``ZOE_PEOPLE_STRICT_ATTACH`` as read ONCE by the write's entry point (never re-read here);
+    off = main's behaviour with no new lookup or computation.
     """
     slug = f"slug:{person_name.lower().replace(' ', '_')}"
     entity_ids = [e for e in (entity_id, slug) if e]
+    known = _is_person_id(entity_id) if strict else False
+    if strict and known:
+        # a KNOWN person's own rows only: the slug holds whoever was ever called that name before they were a contact
+        entity_ids = [entity_id]
     rows = await svc.list_by_entity(user_id, entity_ids)
     matches = [
         r for r in rows
@@ -660,7 +962,7 @@ async def _reconcile_same_kind_entity_row(
     for r in matches:
         if _normalized_fact_value(r.text, person_name) == cand_value:
             logger.info(
-                "person_extractor: entity dedup-skip kept=%s kind=%s", r.id, pattern_type
+                "person_extractor: entity dedup-skip kept=%s kind=%s", r.id, log_kind(pattern_type)
             )
             return r.id
     # A row whose value the candidate does not carry is never replaced (QA round 10: "Tobin: next month", filed as a birthday,
@@ -669,10 +971,19 @@ async def _reconcile_same_kind_entity_row(
 
     kept = [r for r in matches if not drops_value(r.text, text)]
     if len(kept) != len(matches):
-        logger.info("PERSON_SUPERSEDE_REFUSED reason=drops_value kind=%s rows=%d", pattern_type, len(matches) - len(kept))
+        logger.info("PERSON_SUPERSEDE_REFUSED reason=drops_value kind=%s rows=%d", log_kind(pattern_type), len(matches) - len(kept))
     if not kept:
         return None
     matches = kept
+    if strict and not known:
+        # nobody by this name is on file: every unknown "Sam" shares this slug, so a different value is another Sam's
+        # unless the words show it is the same one - only those rows may be replaced
+        same = [r for r in matches if _same_unknown_person(r, person_name, source_excerpt)]
+        if len(same) != len(matches):
+            logger.info("PERSON_SUPERSEDE_REFUSED reason=unknown_same_name kind=%s rows=%d", log_kind(pattern_type), len(matches) - len(same))
+        if not same:
+            return None
+        matches = same
     if pattern_type in MULTI_VALUED_KINDS and _correction_on():
         # A multi-valued kind: a different value is ANOTHER fact, never a replacement. Fall
         # through to the text reconcile + plain ingest (which keeps both).
@@ -703,7 +1014,7 @@ async def _reconcile_same_kind_entity_row(
         return None  # supersede failed — fall through to the normal path
     logger.info(
         "person_extractor: entity-superseded %s (kind=%s) with %s",
-        target.id, pattern_type, new_ref.id,
+        target.id, log_kind(pattern_type), new_ref.id,
     )
     try:
         if entity_id and not entity_id.startswith("slug:"):
@@ -759,8 +1070,12 @@ async def _ingest_to_mempalace(
     pattern_type: Optional[str] = None,
     source_excerpt: Optional[str] = None,
     origin: Optional[str] = None,
+    strict: Optional[bool] = None,
 ) -> Optional[str]:
     """Write one fact to MemPalace and return the mem_id.
+
+    ``strict``: ``ZOE_PEOPLE_STRICT_ATTACH`` as the entry point already read it (one read per fact write, passed down to
+    every strict check below); ``None`` = this call reads it once itself.
 
     ``origin`` names the real writer when it is finer than the lane ``source`` (the LLM half
     of the person extractor shares ``source="conversation"`` with the regex half).
@@ -774,6 +1089,8 @@ async def _ingest_to_mempalace(
     parseable attribute for text reconciliation, so same-person + same-kind
     supersession is decided by linkage instead (QA follow-up 2026-07-13).
     """
+    if strict is None:
+        strict = strict_attach_enabled()
     try:
         # Quality gate: this LLM person-extraction path was writing transcript
         # echoes as facts ("Zoe: is being addressed in a conversation"). Drop
@@ -806,7 +1123,7 @@ async def _ingest_to_mempalace(
             try:
                 handled = await _reconcile_same_kind_entity_row(
                     svc, text, user_id, person_name, entity_id, pattern_type, source,
-                    source_excerpt, session_id, origin,
+                    source_excerpt, session_id, origin, strict=strict,
                 )
             except Exception as exc:
                 logger.debug(
@@ -849,6 +1166,11 @@ async def _ingest_to_mempalace(
                     str(meta.get("entity_type") or "") in ("person", "person_pending")
                     and str(meta.get("entity_id") or "") in {e for e in (entity_id, slug) if e}
                 )
+                if acceptable and strict and str(meta.get("entity_id") or "") == slug:
+                    # strict attach: a slug row belongs to whoever was called that name - never folded into a known
+                    # person, and replaced for an unknown one only when the words show it is the same person
+                    acceptable = (not _is_person_id(entity_id)) and (
+                        op == "skip" or _same_unknown_person(target, person_name, source_excerpt))
             except Exception:
                 acceptable = False
             if not acceptable:
@@ -944,7 +1266,7 @@ async def _write_activity(
         logger.warning(
             "person_extractor: _write_activity failed for person=%s user=%s "
             "type=%s — activity NOT stored: %s",
-            person_id, user_id, activity_type, exc)
+            person_id, user_id, log_kind(activity_type), type(exc).__name__)
 
 
 async def _write_date(
@@ -969,7 +1291,7 @@ async def _write_date(
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_date failed for person=%s user=%s "
-            "label=%r — date NOT stored: %s", person_id, user_id, label, exc)
+            "— date NOT stored: %s", person_id, user_id, type(exc).__name__)
 
 
 async def _write_gift(
@@ -993,7 +1315,7 @@ async def _write_gift(
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_gift failed for person=%s user=%s "
-            "— gift idea NOT stored: %s", person_id, user_id, exc)
+            "— gift idea NOT stored: %s", person_id, user_id, type(exc).__name__)
 
 
 async def _write_bucket(
@@ -1017,7 +1339,7 @@ async def _write_bucket(
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_bucket failed for person=%s user=%s "
-            "— bucket-list item NOT stored: %s", person_id, user_id, exc)
+            "— bucket-list item NOT stored: %s", person_id, user_id, type(exc).__name__)
 
 
 async def _current_edge_for_pair(db, user_id: str, pid_a: str, pid_b: str):
@@ -1245,6 +1567,19 @@ async def _hold_fact_belief(user_id: str, name: str, fact_text: str, *, origin: 
         logger.debug("person_extractor: held fact not recorded (%s)", type(exc).__name__)
 
 
+async def _held_edge(res, name: str, user_id: str, name_a: str, name_b: str, rel_type: str, rel_group: str, db,
+                     origin: str, authority: str, context_text: str) -> bool:
+    """Strict attach (``_attach_hold_basis``): True when ``name`` matched ONE person but not surely THAT person - the edge
+    is kept as a pending candidate and nothing is written or minted. Always False with the flag off."""
+    basis = await _attach_hold_basis(res, user_id, db, context_text)
+    if not basis:
+        return False
+    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - edge %s held", user_id, res.tier, basis, log_kind(rel_type))
+    await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority, basis=basis,
+                            extra=_held_extra(res, name, edge_rel_group=rel_group))
+    return True
+
+
 async def _write_relationship(
     user_id: str,
     name_a: str,
@@ -1256,6 +1591,8 @@ async def _write_relationship(
     authority: str = "user_stated",
     origin: str = "person_extractor",
     evidence=None,
+    context_text: str = "",
+    strict: Optional[bool] = None,
 ) -> None:
     """Upsert a relationship edge, creating partial stubs for unknown people.
 
@@ -1269,7 +1606,11 @@ async def _write_relationship(
     guessed - the belief is held as a pending candidate; closing the old edge and opening the new one is one
     transaction under the pair's advisory lock; with the temporal flag OFF a changed relationship is no longer dropped
     silently - it is kept as a pending candidate; ``evidence`` (``people_graph.Evidence``: turn id, quote span, speaker
-    rank) is stored on the edge."""
+    rank) is stored on the edge. ``context_text``: the words the edge was read from, for the strict-attach rule
+    (``_attach_hold_basis``, ``ZOE_PEOPLE_STRICT_ATTACH``); unread with the flag off. ``strict``: the flag as the caller
+    already read it (``None`` = this edge reads it once here)."""
+    if strict is None:
+        strict = strict_attach_enabled()  # the ONE flag read; off = main's behaviour before any attachment check
     import people_graph as _pg
     from routers.people import _WORK_GROUPS
 
@@ -1282,17 +1623,20 @@ async def _write_relationship(
     resolved = [await _resolve_person(n, user_id, db) for n in (name_a, name_b)]
     for res, name in zip(resolved, (name_a, name_b)):
         if res.ambiguous:        # before any stub is minted: a held belief must not leave a half-made person behind
-            logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %r held, not guessed",
-                        user_id, res.tier, len(res.matches), rel_type)
+            logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %s held, not guessed",
+                        user_id, res.tier, len(res.matches), log_kind(rel_type))
             await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                     basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name})
+            return
+    for res, name in zip(resolved, (name_a, name_b)) if strict else ():
+        if await _held_edge(res, name, user_id, name_a, name_b, rel_type, rel_group, db, origin, authority, context_text):
             return
     # Neither name is a person yet and one name stands inside the other ("Sarah Smith is Sarah's sister"): they may be ONE
     # person or two, and minting both would make "Sarah" a second contact for the same Sarah (or link the wrong pair).
     # Ask, don't guess: nothing is minted, the belief is held as a pending candidate.
     if any(r.status == "none" for r in resolved) and _names_overlap(name_a, name_b):
         if _name_key(name_a) != _name_key(name_b):          # "Sam is Sam's ..." is just a self-edge: dropped below
-            logger.info("PERSON_SAME_NAME_PAIR user=%s - edge %r held, one person or two is not guessed", user_id, rel_type)
+            logger.info("PERSON_SAME_NAME_PAIR user=%s - edge %s held, one person or two is not guessed", user_id, log_kind(rel_type))
             await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                     basis="same_name_pair", extra={"edge_rel_group": rel_group})
         return
@@ -1301,17 +1645,20 @@ async def _write_relationship(
     pid_a = resolved[0].person_id or await _mint_stub(db, user_id, name_a, inferred_ctx)
     res_b = resolved[1] if resolved[0].person_id else await _resolve_person(name_b, user_id, db)
     if res_b.ambiguous:
-        logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %r held, not guessed",
-                    user_id, res_b.tier, len(res_b.matches), rel_type)
+        logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - edge %s held, not guessed",
+                    user_id, res_b.tier, len(res_b.matches), log_kind(rel_type))
         await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                 basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name_b})
+        return
+    if strict and res_b is not resolved[1] and await _held_edge(res_b, name_b, user_id, name_a, name_b, rel_type, rel_group, db, origin,
+                                                     authority, context_text):
         return
     pid_b = res_b.person_id or (await _mint_stub(db, user_id, name_b, inferred_ctx) if pid_a else None)
     pids = []
     for pid, name in ((pid_a, name_a), (pid_b, name_b)):
         if not pid:
-            logger.warning("person_extractor: _write_relationship could not resolve %s for user=%s - edge %r NOT stored",
-                           _utag(name), user_id, rel_type)
+            logger.warning("person_extractor: _write_relationship could not resolve %s for user=%s - edge %s NOT stored",
+                           _utag(name), user_id, log_kind(rel_type))
             return
         pids.append(pid)
     pid_a, pid_b = pids
@@ -1341,7 +1688,7 @@ async def _write_relationship(
             expect = str(existing_id)
         change = await _pg.replace_current_edge(db, user_id, pid_a, pid_b, spec, expect_old_id=expect)
         if change.status == "stale":
-            logger.info("person_extractor: edge %r for user=%s changed under the writer - not applied", rel_type, user_id)
+            logger.info("person_extractor: edge %s for user=%s changed under the writer - not applied", log_kind(rel_type), user_id)
             return
         if change.status not in ("inserted", "superseded"):
             return
@@ -1358,12 +1705,12 @@ async def _write_relationship(
                     (inferred_ctx, pid, user_id),
                 )
         await db.commit()
-        logger.debug("_write_relationship: %s -[%s]- %s", _utag(name_a), rel_type, _utag(name_b))
+        logger.debug("_write_relationship: %s -[%s]- %s", _utag(name_a), log_kind(rel_type), _utag(name_b))
     except Exception as exc:
         logger.warning(
             "person_extractor: _write_relationship failed for user=%s "
             "%s -[%s]- %s — edge NOT stored: %s",
-            user_id, _utag(name_a), rel_type, _utag(name_b), type(exc).__name__)
+            user_id, _utag(name_a), log_kind(rel_type), _utag(name_b), type(exc).__name__)
 
 
 async def _post_write_hooks(
@@ -1387,7 +1734,7 @@ async def _post_write_hooks(
         logger.warning(
             "person_extractor: _post_write_hooks contact update failed for "
             "person=%s user=%s — last_contacted_at/notification_count stale: %s",
-            person_id, user_id, exc)
+            person_id, user_id, type(exc).__name__)
 
     try:
         from person_health import recalc_and_save
@@ -1460,7 +1807,7 @@ async def apply_person_fact(
     # household contact that stayed in every recall packet. The regex path has always been gated by ``_looks_like_person_name``;
     # this is the same gate at the one entry the model reaches (QA round 4, open since round 1).
     if not _looks_like_person_name(name) or not _plausible_name_shape(name):
-        logger.info("person_extractor: skipped non-name from the model (%s)", pattern_label(fact_type))
+        logger.info("person_extractor: skipped non-name from the model (%s)", log_kind(fact_type))
         _count_guard_drop("non_name")
         return False
     if await _opted_out(user_id, source, origin):
@@ -1537,9 +1884,17 @@ async def apply_person_fact(
         if res is not None and res.ambiguous:
             # two people answer to this name: held as a pending candidate, never stored as an approved slug-keyed fact
             logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - %s for %s held, not guessed",
-                        user_id, res.tier, len(res.matches), pattern_type, _utag(name))
+                        user_id, res.tier, len(res.matches), log_kind(pattern_type), _utag(name))
             await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis="ambiguous_name",
                                     extra={"ambiguous_name": name, "fact_type": pattern_type})
+            return False
+        _strict = strict_attach_enabled()      # the ONE flag read for this fact write, passed down to the ingest
+        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "") if _strict else ""
+        if _basis:
+            # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
+            logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
+            await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis=_basis,
+                                    extra=_held_extra(res, name, fact_type=pattern_type))
             return False
         person_uuid = res.person_id if res is not None else None
         entity_id = person_uuid
@@ -1555,6 +1910,7 @@ async def apply_person_fact(
             pattern_type=pattern_type,
             source_excerpt=source_excerpt,
             origin=origin,
+            strict=_strict,
         )
 
         if mem_id == AUTHORITY_BLOCKED:
@@ -1691,6 +2047,7 @@ async def process_text(
             tasks.append((name, f"Want to {activity[:150]} with {name}", "bucket"))
 
         # ── Relationships ────────────────────────────────────────────────────
+        _strict_once = StrictOnce()     # ZOE_PEOPLE_STRICT_ATTACH: read at most ONCE per pass (first edge, named list or fact)
         for m in _REL_RE.finditer(text):
             if m.group("role1"):
                 name_a = m.group("a").strip()
@@ -1709,7 +2066,8 @@ async def process_text(
                     edge_authority, edge_rank = _edge_authority_and_rank(source, text)
                     await _write_relationship(user_id, name_a, name_b, rel_type, rel_group, _db,
                                               authority=edge_authority, origin=source,
-                                              evidence=_pg.evidence_for(user_id, original_turn, m.group(0), rank=edge_rank))
+                                              evidence=_pg.evidence_for(user_id, original_turn, m.group(0), rank=edge_rank),
+                                              context_text=text, strict=_strict_once())
                     written += 1
                 except Exception as exc:
                     logger.debug("person_extractor: relationship write failed: %s", exc)
@@ -1725,7 +2083,8 @@ async def process_text(
         from named_relations import apply_named_relations
 
         written += await apply_named_relations(
-            text, user_id=user_id, source=source, session_id=session_id, db=_db, turn_text=original_turn)
+            text, user_id=user_id, source=source, session_id=session_id, db=_db, turn_text=original_turn,
+            strict_once=_strict_once)
 
         if not tasks:
             return written
@@ -1744,6 +2103,7 @@ async def process_text(
             uuid_cache[name] = res_cache[name].person_id if res_cache[name] is not None else None
 
         # Process each task
+        _strict_attach = _strict_once() if tasks else False      # ONE flag read per pass; off = no attachment check
         for name, fact_text, pattern_type in tasks:
             # QA review F2/F4: the pattern branches capture raw regex groups, and
             # with IGNORECASE that minted junk person entities — literally "her"
@@ -1751,7 +2111,7 @@ async def process_text(
             # at the consumption point covers every branch; the pronoun/possessive
             # shapes are handled by memory_extractor's coreference path instead.
             if not _looks_like_person_name(name):
-                logger.debug("person_extractor: skipping non-name %s (%s)", _utag(name), pattern_type)
+                logger.debug("person_extractor: skipping non-name %s (%s)", _utag(name), log_kind(pattern_type))
                 _count_guard_drop("non_name")
                 continue
             person_uuid = uuid_cache.get(name)
@@ -1762,9 +2122,16 @@ async def process_text(
             res = res_cache.get(name)
             if res is not None and res.ambiguous:
                 logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - %s for %s held, not guessed",
-                            user_id, res.tier, len(res.matches), pattern_type, _utag(name))
+                            user_id, res.tier, len(res.matches), log_kind(pattern_type), _utag(name))
                 await _hold_fact_belief(user_id, name, fact_text, origin=source, basis="ambiguous_name",
                                         extra={"ambiguous_name": name, "fact_type": pattern_type})
+                continue
+            _basis = await _attach_hold_basis(res, user_id, _db, text) if _strict_attach else ""
+            if _basis:
+                # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
+                logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
+                await _hold_fact_belief(user_id, name, fact_text, origin=source, basis=_basis,
+                                        extra=_held_extra(res, name, fact_type=pattern_type))
                 continue
 
             # Birthday capture (Phase 3, flag-gated dark): a birthday mentioned for
@@ -1793,6 +2160,7 @@ async def process_text(
                 session_id=session_id,
                 pattern_type=pattern_type,
                 source_excerpt=excerpt,
+                strict=_strict_attach,
             )
             if mem_id == AUTHORITY_BLOCKED:
                 continue  # held back as a candidate: nothing to apply to the structured tables

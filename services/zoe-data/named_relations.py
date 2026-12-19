@@ -387,7 +387,7 @@ async def _ingest_user_fact(fact: str, user_id: str, source: str, session_id, ex
     return ref.id if ref else None
 
 
-async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
+async def _mint_owned_people(db, user_id: str, rel: NamedRelation, strict: bool = False) -> int:
     """A speaker-owned list ("I have two kids, Mika and Sam"): a partial ``people`` row per name,
     owned by the account, ``relationship`` = the role to the speaker. NOT a graph edge.
 
@@ -399,7 +399,9 @@ async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
     and may be only an id. The owner link is therefore the row's own ``user_id`` plus the
     ``relationship`` column, which is also what the contact UI and the people recall read. A
     listed name that already resolves to someone with a different name is left alone (the fact
-    keeps it); an existing row of the same name only gains the role when it has none. Never
+    keeps it); an existing row of the same name only gains the role when it has none (with
+    ``ZOE_PEOPLE_STRICT_ATTACH``: only a row whose WHOLE name is the listed name - a contact
+    matched by one shared word gets no role and no second row is minted). Never
     raises; returns the number of rows created."""
     import uuid
 
@@ -417,6 +419,13 @@ async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
             existing = res.person_id
             if existing:
                 if await _name_clash(db, user_id, name):
+                    continue
+                if res.tier != "exact" and strict:
+                    # ZOE_PEOPLE_STRICT_ATTACH: "my kids are Sam and Mika" is about A Sam - the one contact who shares
+                    # that word ("Sam Jones") is not thereby the member's child. Only the exact name takes the role; the
+                    # list itself is already kept, names and all, as the member's fact.
+                    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=first_name_only - listed role not stamped",
+                                user_id, res.tier)
                     continue
                 await _set_role_if_blank(db, user_id, existing, role)
                 continue
@@ -467,14 +476,16 @@ def _evidence(pe, user_id: str, source: str, turn_text: str, name: str):
 
 
 async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_id, db,
-                     excerpt: str, turn_text: Optional[str] = None) -> int:
+                     excerpt: str, turn_text: Optional[str] = None, strict: bool = False) -> int:
+    """One named list. ``strict``: ZOE_PEOPLE_STRICT_ATTACH as ``apply_named_relations`` read it, ONCE for the whole write,
+    passed to every strict check below (never re-read here)."""
     import person_extractor as pe
 
     fact = rel.fact()
     if not rel.owner:
         wrote = 1 if await _ingest_user_fact(fact, user_id, source, session_id, excerpt) else 0
         if rel.group != "pet":
-            await _mint_owned_people(db, user_id, rel)
+            await _mint_owned_people(db, user_id, rel, strict)
         return wrote
 
     # The fact (names kept) first: it is the record every recall path can read. A refusal by
@@ -489,10 +500,17 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
         await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis="ambiguous_name",
                                    extra={"ambiguous_name": rel.owner, "fact_type": "named_relations"})
         return 0
+    basis = await pe._attach_hold_basis(owner_res, user_id, db, excerpt, strict=strict)
+    if basis:
+        # one person answers to the owner's name, but not surely THIS person (ZOE_PEOPLE_STRICT_ATTACH): held, like the above
+        logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - named relations held", user_id, owner_res.tier, basis)
+        await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis=basis,
+                                   extra=pe._held_extra(owner_res, rel.owner, fact_type="named_relations"))
+        return 0
     owner_id = owner_res.person_id
     mem_id = await pe._ingest_to_mempalace(
         fact, user_id, rel.owner, owner_id, memory_type="person", source=source,
-        session_id=session_id, source_excerpt=excerpt,
+        session_id=session_id, source_excerpt=excerpt, strict=strict,
     )
     if mem_id is not None and mem_id == blocked:
         return 0
@@ -505,7 +523,8 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
             if await _name_clash(db, user_id, name) or await _kept_pet(db, user_id, rel, name):
                 logger.debug("named_relations: edge for a listed name withheld (clash/pet)")
                 continue
-            await pe._write_relationship(user_id, *edge, db, evidence=_evidence(pe, user_id, source, turn_text if turn_text is not None else excerpt, name))
+            await pe._write_relationship(user_id, *edge, db, evidence=_evidence(pe, user_id, source, turn_text if turn_text is not None else excerpt, name),
+                                         context_text=excerpt, strict=strict)
             wrote = 1
         except Exception as exc:  # noqa: BLE001 - one bad name never costs the others
             logger.debug("named_relations: edge write failed (%s)", type(exc).__name__)
@@ -523,7 +542,7 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
 
 
 async def apply_named_relations(text: str, *, user_id: str, source: str = "conversation",
-                                session_id=None, db=None, turn_text: Optional[str] = None) -> int:
+                                session_id=None, db=None, turn_text: Optional[str] = None, strict_once=None) -> int:
     """Store every named list in text; returns how many lists landed. Never raises. ``turn_text`` is the turn as spoken
     when ``text`` is only the owner's own words (reported speech / pasted content removed): evidence pointers locate the
     names in the turn, not in the shortened excerpt. Default: ``text`` is the turn."""
@@ -535,12 +554,17 @@ async def apply_named_relations(text: str, *, user_id: str, source: str = "conve
     if not rels or db is None:
         return 0
     excerpt = " ".join((text or "").split())
+    import person_extractor as pe
+
+    # ZOE_PEOPLE_STRICT_ATTACH: the ONE read for this whole named-list write (shared with the caller's pass when it has one,
+    # ``person_extractor.StrictOnce``)
+    strict = strict_once() if strict_once is not None else pe.strict_attach_enabled()
     landed = 0
     for rel in rels:
         try:
             landed += await _apply_one(rel, user_id=user_id, source=source,
                                        session_id=session_id, db=db, excerpt=excerpt,
-                                       turn_text=turn_text if turn_text is not None else text)
+                                       turn_text=turn_text if turn_text is not None else text, strict=strict)
         except Exception as exc:  # noqa: BLE001
             logger.warning("named_relations: write failed for user=%s (%s)", user_id, type(exc).__name__)
     return landed
