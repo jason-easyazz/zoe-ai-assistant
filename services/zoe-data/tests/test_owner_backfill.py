@@ -1,5 +1,5 @@
 """The one-time owner backfill (``zoe_agent.backfill_owner_user_id``): a wing-only row (no ``user_id`` key) gets ``user_id`` = its
-wing, so the member's own-row lookup (``provenance_answers._own_row`` -> ``list_own_rows_strict``, ``user_id`` only) reaches it and
+wing, so the member's own-row lookup (``provenance_answers._own_row`` -> ``get_own_row_strict``, ``user_id`` only) reaches it and
 "forget it" can reject it. Nothing else is touched. Temp store only (an in-memory Chroma stand-in in a temp data directory),
 invented ids.
 

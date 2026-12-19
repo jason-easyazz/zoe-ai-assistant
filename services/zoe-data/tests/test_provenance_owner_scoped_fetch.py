@@ -1,8 +1,9 @@
-"""provenance_answers reads ONLY the acting member's own rows: a row id taken from a reply record or an explained answer is looked up
-in the owner's scoped listing (``pa._own_row`` -> ``list_own_rows_strict(user_id=...)``), never fetched by a bare id.
+"""provenance_answers reads ONLY the acting member's own rows: a row id taken from a reply record or an explained answer is read
+through the owner-scoped single-row read (``pa._own_row`` -> ``get_own_row_strict(row_id, user_id=...)``: the id AND ``user_id``
+in ONE collection call), never fetched by a bare id.
 
 One spy test per read site (explain's ``evidence_for_row``, the fix's twin lookup, ``_finish_superseded``, ``forget_it``): the
-store's collection records every id it is asked to load, and an id that belongs to another (invented) member must never appear.
+store's collection records every row it RETURNS by id, and a row that belongs to another (invented) member must never appear.
 Each site also has its own-row control (the member's own row is still read and used). Synthetic data only, fake Chroma.
 """
 from __future__ import annotations
@@ -22,22 +23,25 @@ pytestmark = pytest.mark.ci_safe
 
 @pytest.fixture
 def strict():
-    """The steady state (conftest): the one-time owner backfill is done, so the lookup goes straight to the strict listing."""
+    """The steady state (conftest): the one-time owner backfill is done, so the lookup goes straight to the owner-scoped read."""
     import memory_service
     assert memory_service.owner_backfill_done() is True
 
 
 @pytest.fixture
 def by_id(svc):  # noqa: F811 - the imported fixture
-    """Every by-id read at the store's collection boundary, as ``(id, include)``, in order. ``include`` None is Chroma's default
-    (documents AND metadatas)."""
+    """Every row a by-id read at the store's collection boundary RETURNED (its words and/or metadata reached this process), as
+    ``(id, include)``, in order. ``include`` None is Chroma's default (documents AND metadatas). A row the store filtered out (an id
+    asked for together with an owner ``where`` it does not match) is not returned, so it is not here."""
     seen: list = []
     real_get = svc._col.get
 
     def spy_get(*, ids=None, include=None, **kw):
-        for i in ids or ():
-            seen.append((i, tuple(include) if include is not None else None))
-        return real_get(ids=ids, include=include, **kw)
+        out = real_get(ids=ids, include=include, **kw)
+        if ids is not None:
+            for i in out.get("ids") or ():
+                seen.append((i, tuple(include) if include is not None else None))
+        return out
     svc._col.get = spy_get
     return seen
 
@@ -144,32 +148,25 @@ def test_forget_it_never_loads_another_members_row(svc, loaded):  # noqa: F811
     assert svc._col.rows[other.id][1] == before                          # untouched
 
 
-def test_the_own_row_scan_runs_off_the_event_loop():
-    """A member can hold thousands of rows: after the awaited listing, the scan for the id runs in a worker thread, not on the loop."""
-    import threading
+def test_the_own_row_read_is_one_call_for_that_id_and_that_owner_only(svc):  # noqa: F811
+    """A member can hold thousands of rows: the lookup asks the collection for the ONE id together with ``user_id`` == the asker, in
+    a single call, and nothing else is read - not the member's other rows, and not another member's row of that id (the store
+    returns nothing for it: neither its words nor its metadata)."""
+    mine = [put(svc, f"User keeps demo plant {i}", excerpt=SAY_SISTER) for i in range(5)]
+    other = _other_row(svc)
+    calls: list = []
+    real_get = svc._col.get
 
-    loop_thread = threading.get_ident()           # asyncio.run drives the loop on this thread
-    touched: list = []
-
-    class Row:
-        def __init__(self, rid):
-            self._id, self.metadata = rid, {"user_id": UID, "status": "approved"}
-
-        @property
-        def id(self):
-            touched.append(threading.get_ident())
-            return self._id
-
-    rows = [Row(f"demo-scan-{i:04d}") for i in range(200)]
-
-    class Store:
-        async def list_own_rows_strict(self, *, user_id, include_expired=False):
-            return list(rows)
-
-        list_all_rows_strict = list_own_rows_strict
-
-    assert run(pa._own_row(UID, "demo-scan-0199", Store())) is rows[-1]
-    assert touched and loop_thread not in touched, "the scan ran on the event loop thread"
+    def spy_get(**kw):
+        out = real_get(**kw)
+        calls.append((kw.get("ids"), kw.get("where"), list(out.get("ids") or []), list(out.get("metadatas") or [])))
+        return out
+    svc._col.get = spy_get
+    assert run(pa._own_row(UID, mine[2].id, svc)).id == mine[2].id
+    assert [(c[0], c[1], c[2]) for c in calls] == [([mine[2].id], {"user_id": UID}, [mine[2].id])], calls
+    calls.clear()
+    assert run(pa._own_row(UID, other.id, svc)) is None
+    assert [(c[0], c[1], c[2], c[3]) for c in calls] == [([other.id], {"user_id": UID}, [], [])], calls
 
 
 # ── the lookup lists rows by ``user_id`` ONLY: never by ``wing`` ───────────────────────────────────────────────────────────
@@ -189,13 +186,13 @@ def _odd_key_row(svc):  # noqa: F811
 
 @pytest.fixture
 def listed(svc):  # noqa: F811
-    """Every by-``where`` read at the collection boundary: ``(where, ids it returned)``, in order."""
+    """Every read with a ``where`` at the collection boundary (by id or not): ``(where, ids it returned)``, in order."""
     seen: list = []
     real_get = svc._col.get
 
     def spy_get(*, ids=None, where=None, **kw):
         out = real_get(ids=ids, where=where, **kw)
-        if ids is None and where is not None:
+        if where is not None:
             seen.append((where, list(out.get("ids") or [])))
         return out
     svc._col.get = spy_get
@@ -203,8 +200,8 @@ def listed(svc):  # noqa: F811
 
 
 def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loaded, strict):  # noqa: F811
-    """Another member's row stamped with the asker's ``wing``: the lookup's listing asks for ``user_id`` only, so the row is not
-    even among the ids the collection returns (its metadata is never read), and the asker is answered the plain miss."""
+    """Another member's row stamped with the asker's ``wing``: the lookup's read asks for ``user_id`` only, so the row is not
+    among the ids the collection returns (its metadata never reaches this process), and the asker is answered the plain miss."""
     other = _other_row(svc)
     svc._col.rows[other.id][1]["wing"] = UID
     before = dict(svc._col.rows[other.id][1])
@@ -223,7 +220,7 @@ def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loa
 
 
 def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc, strict):  # noqa: F811
-    """After the backfill's marker the listing matches ``user_id`` exactly, so a row filed under another spelling of the asker's key is not found (explain and
+    """After the backfill's marker the read matches ``user_id`` exactly, so a row filed under another spelling of the asker's key is not found (explain and
     forget answer the plain miss, the row is unchanged) even when its ``wing`` is the asker's exact key."""
     ref = _odd_key_row(svc)
     before = dict(svc._col.rows[ref.id][1])
@@ -234,36 +231,43 @@ def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc
 
 @pytest.fixture
 def listings(svc):  # noqa: F811
-    """Every owner key the store's owner listings (wide and strict) are asked for, in order."""
+    """Every owner-scoped read (the single-row read and the owner listing), as ``(method, owner key)``, in order."""
     keys: list = []
-    for name in ("list_own_rows_strict", "list_all_rows_strict"):
+    for name in ("list_all_rows_strict",):
         real = getattr(svc, name)
 
-        async def spy(*, user_id, include_expired=False, _real=real):
-            keys.append(user_id)
+        async def spy(*, user_id, include_expired=False, _real=real, _name=name):
+            keys.append((_name, user_id))
             return await _real(user_id=user_id, include_expired=include_expired)
         setattr(svc, name, spy)
+    real_one = svc.get_own_row_strict
+
+    async def spy_one(row_id, *, user_id):
+        keys.append(("get_own_row_strict", user_id))
+        return await real_one(row_id, user_id=user_id)
+    svc.get_own_row_strict = spy_one
     return keys
 
 
-def test_a_missing_id_costs_exactly_one_listing(svc, listings, loaded):  # noqa: F811
-    """A miss is answered from the one listing: no further listings under other spellings of the asker's key, no words loaded."""
+def test_a_missing_id_costs_exactly_one_read(svc, listings, loaded):  # noqa: F811
+    """A miss is answered from the one owner-scoped read: no listing, no further reads under other spellings of the asker's key,
+    no words loaded."""
     put(svc, ROW_SISTER, excerpt=SAY_SISTER)
     loaded.clear()
     ev = run(pa.evidence_for_row(UID, "demo-no-such-row", svc=svc))
     assert ev.refusal == pa.NOT_FOUND_REPLY
-    assert listings == [UID], listings
+    assert listings == [("get_own_row_strict", UID)], listings
     assert "demo-no-such-row" not in loaded
     listings.clear()
     assert run(pa.forget_it(UID, _explained("demo-no-such-row"), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
-    assert listings == [UID], listings
+    assert listings == [("get_own_row_strict", UID)], listings
 
 
-def test_another_members_row_costs_exactly_one_listing(svc, listings, loaded):  # noqa: F811
+def test_another_members_row_costs_exactly_one_read(svc, listings, loaded):  # noqa: F811
     other = _other_row(svc)
     loaded.clear()
     assert run(pa.evidence_for_row(UID, other.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
-    assert listings == [UID] and other.id not in loaded, (listings, loaded)
+    assert listings == [("get_own_row_strict", UID)] and other.id not in loaded, (listings, loaded)
 
 
 def test_a_forget_that_finds_nothing_is_never_spoken_as_gone(svc):  # noqa: F811
@@ -274,7 +278,7 @@ def test_a_forget_that_finds_nothing_is_never_spoken_as_gone(svc):  # noqa: F811
 # ── a row whose owner key AND wing both differ from the asker's exact key by case / spaces: today's honest outcome ──────────
 
 def _padded_row(svc):  # noqa: F811
-    """The asker's row with ``user_id`` AND ``wing`` both padded and mixed-case: the exact-key listing never returns it."""
+    """The asker's row with ``user_id`` AND ``wing`` both padded and mixed-case: the exact-key read never returns it."""
     ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
     meta = svc._col.rows[ref.id][1]
     meta["user_id"] = meta["wing"] = "  " + UID[:1].upper() + UID[1:].lower() + " "
@@ -283,9 +287,9 @@ def _padded_row(svc):  # noqa: F811
 
 
 def test_a_row_under_a_padded_mixed_case_owner_and_wing_is_a_plain_miss(svc, by_id):  # noqa: F811
-    """Not found by the one owner-scoped listing: explain and forget give the plain miss reply and the row is unchanged. (A forget
+    """Not found by the one owner-scoped read: explain and forget give the plain miss reply and the row is unchanged. (A forget
     of it on main reached ``review``, whose authority check compares the acting member with the EXACT owner key and refuses the
-    reject, so no forget reach is lost; explaining it is.) No by-id read of it is made at all."""
+    reject, so no forget reach is lost; explaining it is.) The collection returns nothing for it by id."""
     ref = _padded_row(svc)
     before = dict(svc._col.rows[ref.id][1])
     by_id.clear()
@@ -297,7 +301,7 @@ def test_a_row_under_a_padded_mixed_case_owner_and_wing_is_a_plain_miss(svc, by_
 
 def test_a_foreign_id_never_reaches_the_stores_get_at_all(svc, by_id):  # noqa: F811
     """Not even its metadata: a row's metadata can carry the owner's verbatim words (``source_excerpt``), so another member's id is
-    never read by id, whatever ``include`` - not through ``svc.get``, not at the collection."""
+    never read by a bare id (``svc.get``) and never returned by the collection, whatever ``include``."""
     other = _other_row(svc)
     before = dict(svc._col.rows[other.id][1])
     gets = []

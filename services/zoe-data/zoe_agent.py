@@ -4483,7 +4483,7 @@ def owner_backfill_marker_stale(data_dir: Optional[str] = None) -> bool:
 
 def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
     """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the
-    member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
+    member-scoped reads that match ``user_id`` (``MemoryService.get_own_row_strict``) reach it. Sync - run it in a thread.
 
     Only the ``user_id`` key is written (``col.update(ids, metadatas=[{"user_id": wing}])``: Chroma merges an update's metadata key
     by key and leaves documents, embeddings and every other key as they are), so wing, words and the rest are never changed. The

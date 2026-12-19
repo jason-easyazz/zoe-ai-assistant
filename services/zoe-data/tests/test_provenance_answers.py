@@ -1304,9 +1304,9 @@ def _spoken_recorder(monkeypatch, *, noise: int):
             calls.append(("svc.get", rid, tuple(sorted(kw.items()))))
             return next((r for r in rows if r.id == rid), None)
 
-        async def list_own_rows_strict(self, **kw):
-            calls.append(("svc.list_own_rows_strict", tuple(sorted(kw.items()))))
-            return [r for r in rows if r.metadata["user_id"] == kw["user_id"]]
+        async def get_own_row_strict(self, rid, **kw):
+            calls.append(("svc.get_own_row_strict", rid, tuple(sorted(kw.items()))))
+            return next((r for r in rows if r.id == rid and r.metadata["user_id"] == kw["user_id"]), None)
 
         async def list_by_status(self, **kw):
             calls.append(("svc.list_by_status", tuple(sorted(kw.items()))))
@@ -1393,8 +1393,8 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     """"forget it" after an answer that named a row (``forget_it``, the row path) over a store with more approved rows than
     ``TWIN_INLINE_WORK``: every store / index / transcript / night / shadow call, in order, equals the sequence DERIVED FROM
     ``origin/main``'s code (``git show origin/main:services/zoe-data/provenance_answers.py``, ``forget_it`` + ``twins_of`` +
-    ``_plan_forget`` + ``_erase_words``) except the row read, which is now the owner's own listing (``list_own_rows_strict``,
-    never a bare ``svc.get`` by id) scanned in a worker thread (``_pick_own_row``); ``twins_of``'s ONE bounded listing ``list_by_status(status="approved",
+    ``_plan_forget`` + ``_erase_words``) except the row read, which is now the owner-scoped single-row read (``get_own_row_strict``:
+    the id AND ``user_id`` in one store call, never a bare ``svc.get`` by id); ``twins_of``'s ONE bounded listing ``list_by_status(status="approved",
     limit=SCAN_LIMIT, strict=True)`` scanned ON the loop (no ``asyncio.to_thread``); ``_plan_forget`` = ``plan_erase(rows=[row,
     twin])`` -> ``words_plan(texts, [turn], night=True)``; ``review(row)`` then ``review(twin)`` (reject, ``forget_explained``);
     no ``erase_rows`` (physical erase off); ``_erase_words`` (``_main_words_steps``); the rows plan's ``ok()``.
@@ -1405,8 +1405,7 @@ def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
     reply = run(pa.forget_it(UID, exp, svc=svc))
     assert reply.startswith("Done - I forgot"), reply
     expected_before = [
-        ("svc.list_own_rows_strict", (("include_expired", True), ("user_id", UID))),   # the owner's rows, not a bare read by id
-        ("asyncio.to_thread", "_pick_own_row"),                                          # ... scanned off the loop
+        ("svc.get_own_row_strict", "demo-sp-ref", (("user_id", UID),)),   # the id AND the owner in one read, not a bare read by id
         ("svc.list_by_status", (("limit", pa.SCAN_LIMIT), ("status", "approved"), ("strict", True), ("user_id", UID))),
         ("os_shadow.plan_erase", "rows", ("demo-sp-ref", "demo-sp-twin")),
         ("exact_words.words_plan", tuple(dict.fromkeys((SPOKEN_QUOTE, SPOKEN_TEXT))), "list", (SPOKEN_TURN,), True),

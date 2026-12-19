@@ -3383,15 +3383,16 @@ class MemoryService:
         except Exception as exc:
             raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
 
-    async def list_own_rows_strict(self, *, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
-        """Every row whose ``user_id`` IS ``user_id`` (exact), whatever its status; a storage failure RAISES. Unlike
-        :meth:`list_all_rows_strict` (``user_id`` OR ``wing``, the screen forget walk's scope) it never matches on ``wing``, so a row
-        another member owns that carries this member's wing is never loaded. A row with no ``user_id`` key is not listed."""
+    async def get_own_row_strict(self, row_id: str, *, user_id: str) -> Optional[MemoryRef]:
+        """The row ``row_id`` only when its ``user_id`` IS ``user_id`` (exact; never ``wing``, so another member's row that carries this member's wing is never returned either), whatever its status
+        or expiry; None when there is no such row of theirs. ONE store call with the id AND the owner filter together (Chroma
+        intersects ``ids`` and ``where`` in the store), so another member's row with that id is never returned - neither its words
+        nor its metadata - and no other row of the member's is loaded. A storage failure RAISES ``MemoryServiceError``."""
         self._require(user_id, "user_id is required")
         try:
-            return list(await self._run_sync(self._list_all_rows_sync, user_id, include_expired, True))
+            return await self._run_sync(self._get_own_row_sync, row_id, user_id)
         except Exception as exc:
-            raise MemoryServiceError(f"list_own_rows_strict failed: {exc}") from exc
+            raise MemoryServiceError(f"get_own_row_strict failed: {exc}") from exc
 
     @staticmethod
     def stamp_owner_on_wing_only_rows_sync(col: Any, pairs: list) -> None:
@@ -5684,13 +5685,11 @@ class MemoryService:
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
         return rows
 
-    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False, owner_only: bool = False) -> list[MemoryRef]:
+    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
         col = self._collection()
         # Metadata FIRST, no documents: a row whose ``wing`` matches while its ``user_id`` names another member is dropped here, so
         # no other member's words are ever fetched into this request. Only the owner's own ids then have their documents read.
-        # ``owner_only`` (``list_own_rows_strict``): match ``user_id`` alone, so no wing-matching row of another member is listed.
-        where = {"user_id": user_id} if owner_only else {"$or": [{"user_id": user_id}, {"wing": user_id}]}
-        head = col.get(where=where, include=["metadatas"])
+        head = col.get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]}, include=["metadatas"])
         own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
                if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -5728,6 +5727,13 @@ class MemoryService:
                                       result.get("metadatas") or [])
             if isinstance(meta, dict) and meta.get("authority_class") in (_auth.OPERATOR, _auth.CURATED)
         ]
+
+    def _get_own_row_sync(self, row_id: str, user_id: str) -> Optional[MemoryRef]:
+        got = self._collection().get(ids=[row_id], where={"user_id": user_id}, include=["documents", "metadatas"])
+        for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+            if rid == row_id:
+                return MemoryRef(id=rid, text=doc or "", metadata=dict(meta) if isinstance(meta, dict) else {})
+        return None
 
     def _get_sync(self, mem_id: str) -> Optional[MemoryRef]:
         col = self._collection()

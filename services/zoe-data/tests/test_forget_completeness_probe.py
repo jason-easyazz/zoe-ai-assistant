@@ -1009,8 +1009,8 @@ def test_a_provenance_quote_is_vetted_on_its_excerpt_not_just_the_row_text(monke
         async def get(self, _id):
             return ref
 
-        async def list_own_rows_strict(self, *, user_id, include_expired=False):   # provenance reads the owner's rows only
-            return [ref] if ref.metadata["user_id"] == user_id else []
+        async def get_own_row_strict(self, row_id, *, user_id):   # provenance reads the owner's own row only
+            return ref if row_id == ref.id and ref.metadata["user_id"] == user_id else None
 
     async def go():
         await _ledger()

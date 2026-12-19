@@ -574,46 +574,35 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     """The member's OWN row ``row_id`` (any status, expired included), or None when it is not one of theirs or no longer exists.
 
     OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
-    member shared, so it is looked up ONLY in the owner's own listing (``list_own_rows_strict(user_id=...)``: ``user_id`` matches exactly, never ``wing``) - a row id that
-    is not theirs is never fetched. RAISES on a store failure or a store without that listing (callers answer "couldn't reach my
-    memory", never "it's gone"). The listing plus the scan share ONE read budget. A listing within :data:`TWIN_INLINE_WORK` rows is
-    scanned in place (no executor hop: a forget with nothing to read stays hop-free); a longer one - a member can hold thousands
-    of rows - is scanned in a worker thread.
-
-    ONE listing per lookup, a miss included (no retries under other spellings): the row is picked from it by :func:`_owns`, exactly
-    the rule every other ownership check here uses. The listing is ALWAYS the strict ``list_own_rows_strict`` (``user_id`` alone), so
-    another member's row that carries the asker's ``wing`` is never loaded, in any phase. Until the one-time owner backfill has
-    finished (``memory_service.owner_backfill_done()``) the lookup waits on it within the same budget; a backfill that failed or did
-    not finish in time raises (store-down reply). A row whose key differs from the asker's by case or spaces is a plain miss."""
+    member shared, so it is read ONLY through the owner-scoped single-row read ``get_own_row_strict(row_id, user_id=...)``: ONE
+    store call with the id AND ``user_id`` matching exactly (never ``wing``), so another member's row with that id - its words and
+    its metadata - is never loaded, and no other row of the member's is read either. The row is then confirmed by :func:`_owns`,
+    the rule every other ownership check here uses. RAISES on a store failure or a store without that read (callers answer
+    "couldn't reach my memory", never "it's gone"). The wait below and the read share ONE read budget. Until the one-time owner
+    backfill has finished (``memory_service.owner_backfill_done()``) the lookup waits on it within the same budget; a backfill
+    that failed or did not finish in time raises (store-down reply). A row whose key differs from the asker's by case or spaces is
+    a plain miss."""
     if not row_id or not user_id:
         return None
     import memory_service as _ms
 
-    lister = getattr(svc, "list_own_rows_strict", None)
-    if lister is None:
-        raise RuntimeError("this memory store cannot list a member's own rows, so the row could not be checked")
+    getter = getattr(svc, "get_own_row_strict", None)
+    if getter is None:
+        raise RuntimeError("this memory store cannot read a member's own row, so the row could not be checked")
 
-    async def scan() -> Optional[Any]:
+    async def read() -> Optional[Any]:
         # The one-time owner backfill must have finished first (until then a legacy wing-only row is not under its owner's
         # user_id): once done this is ONE in-process bool read; before, the lookup WAITS on the shared single-flight chain inside
         # this read budget. Not done (failed, backing off, or the budget ran out) RAISES: the caller answers store-down, never
         # "not found".
         if not _ms.owner_backfill_done() and not await _ms.await_owner_backfill():
             raise RuntimeError("the one-time owner backfill has not finished, so the row could not be checked")
-        rows = await lister(user_id=user_id, include_expired=True)
-        if len(rows) <= TWIN_INLINE_WORK:
-            return _pick_own_row(rows, row_id, user_id)
-        return await asyncio.to_thread(_pick_own_row, rows, row_id, user_id)
+        row = await getter(row_id, user_id=user_id)
+        if row is None or getattr(row, "id", None) != row_id or not _owns(row.metadata or {}, user_id):
+            return None
+        return row
 
-    return await asyncio.wait_for(scan(), READ_BUDGET_S)
-
-
-def _pick_own_row(rows: list, row_id: str, user_id: str) -> Optional[Any]:
-    """:func:`_own_row`'s scan (run off the event loop)."""
-    for r in rows:
-        if r.id == row_id and _owns(r.metadata or {}, user_id):
-            return r
-    return None
+    return await asyncio.wait_for(read(), READ_BUDGET_S)
 
 
 def _row_epoch(meta: dict) -> Optional[float]:

@@ -284,7 +284,7 @@ def read_only_client(client: Any) -> Any:
 MEMORY_READS = frozenset({
     "search", "get", "list_by_status", "list_all_by_status_strict", "list_all_rows_strict", "load_for_prompt", "load_durable_for_hop",
     "recheck_durable", "load_recent_for_prompt", "history", "export_user", "collection_sizes_by_user", "index_health",
-    "scrub_pending_ids", "list_by_entity", "list_own_rows_strict",
+    "scrub_pending_ids", "list_by_entity", "get_own_row_strict",
 })
 _PRIVATE_WRITE = re.compile(r"write|update|upsert|append|delete|erase|archive|tick|mark|clear|record|relink|restore|retire|supersede|"
                             r"flag|sweep|scrub|compact|ingest|store|save|put|set_|undo", re.I)
