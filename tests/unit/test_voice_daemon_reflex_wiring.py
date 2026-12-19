@@ -463,11 +463,13 @@ def test_the_reply_path_never_waits_on_the_reflex_up_to_its_first_pcm_write(daem
     held = threading.Lock()
 
     def locked(real):
+        # the 300 ms hold starts HERE, when the reply path reaches note_reply, not before the turn is built: a timer armed
+        # before the (variable-length) turn setup could expire first on a slow runner and the control would see no wait
+        held.acquire()
+        threading.Timer(0.3, held.release).start()
         with held:
             real()
 
-    held.acquire()
-    threading.Timer(0.3, held.release).start()
     blocked = _first_write_delay_s(daemon, monkeypatch, caplog, bank, "shadow", plant=locked)
     assert blocked >= 0.25, blocked                               # control 2: a held lock in note_reply is visible
 
