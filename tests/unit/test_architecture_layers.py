@@ -363,6 +363,79 @@ def _os_bindings(tree: ast.AST):
     return os_names, environ_names, getenv_names
 
 
+_FUNC = (ast.FunctionDef, ast.AsyncFunctionDef)
+_COMP = (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)
+
+
+def _args_names(a: ast.arguments) -> set[str]:
+    names = {x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs]}
+    names |= {x.arg for x in (a.vararg, a.kwarg) if x}
+    return names
+
+
+def _local_binds(nodes) -> set[str]:
+    """Names a scope binds itself (assignment / for / with / except / walrus / match targets, nested def/class names), not
+    descending into nested scopes. Import statements are ignored on purpose: ``from os import environ`` inside a
+    function still binds the real environ. ``global`` / ``nonlocal`` names are not local."""
+    names, declared = set(), set()
+    stack = list(nodes)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, _FUNC + (ast.ClassDef,)):
+            names.add(n.name)
+            continue  # its body is its own scope
+        if isinstance(n, (ast.Lambda,) + _COMP):
+            continue
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            names.add(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            names.add(n.name)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            declared |= set(n.names)
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            names.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            names.add(n.rest)
+        stack.extend(ast.iter_child_nodes(n))
+    return names - declared
+
+
+def _walk_scoped(node: ast.AST, shadow: frozenset = frozenset(), inherit: frozenset = frozenset()):
+    """Yield (node, names shadowed at that node): a parameter, local binding or nested def/class of the same name hides a
+    module-level binding inside its scope and every nested function scope (class bodies are not seen by nested functions)."""
+    yield node, shadow
+    if isinstance(node, _FUNC + (ast.Lambda,)):
+        a = node.args
+        outer = [*a.defaults, *[d for d in a.kw_defaults if d]]
+        if not isinstance(node, ast.Lambda):
+            outer += [*node.decorator_list, *([node.returns] if node.returns else [])]
+        for c in outer:
+            yield from _walk_scoped(c, shadow, inherit)
+        body = node.body if isinstance(node.body, list) else [node.body]
+        inner = frozenset(inherit | _args_names(a) | _local_binds(body))
+        for c in body:
+            yield from _walk_scoped(c, inner, inner)
+    elif isinstance(node, ast.ClassDef):
+        for c in [*node.bases, *node.keywords, *node.decorator_list]:
+            yield from _walk_scoped(c, shadow, inherit)
+        inner = frozenset(shadow | _local_binds(node.body))
+        for c in node.body:
+            yield from _walk_scoped(c, inner, inherit)
+    elif isinstance(node, _COMP):
+        tg = {t.id for g in node.generators for t in ast.walk(g.target) if isinstance(t, ast.Name)}
+        inner = frozenset(shadow | tg)
+        for i, g in enumerate(node.generators):
+            yield from _walk_scoped(g.iter, shadow if i == 0 else inner, inherit)
+            yield from _walk_scoped(g.target, inner, inherit)
+            for c in g.ifs:
+                yield from _walk_scoped(c, inner, inherit)
+        for c in ([node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]):
+            yield from _walk_scoped(c, inner, inherit)
+    else:
+        for c in ast.iter_child_nodes(node):
+            yield from _walk_scoped(c, shadow, inherit)
+
+
 def _key_arg(call: ast.Call):
     """The key of an env call: the first positional argument, else the ``key=`` keyword (``os.getenv(key="X")``); None only
     when the call truly names no key (then the site is recorded as ``?``)."""
@@ -378,6 +451,7 @@ def find_env_reads(root: Path):
     the environ mapping (``os.environ.copy()``, ``dict(os.environ)``, ``**os.environ``, iterating or passing it on).
 
     Recognises ``import os as x``, ``from os import environ [as y]`` and ``from os import getenv [as z]`` per module.
+    Bindings are scoped: a parameter / local / nested def of the same name hides the module-level one inside that scope.
     """
     out = []
     for rel, p in _py_files(root):
@@ -386,10 +460,10 @@ def find_env_reads(root: Path):
         tree = _parse(p)
         os_names, environ_names, getenv_names = _os_bindings(tree)
 
-        def is_environ(v):
-            return ((isinstance(v, ast.Name) and v.id in environ_names)
+        def is_environ(v, sh):
+            return ((isinstance(v, ast.Name) and v.id in environ_names and v.id not in sh)
                     or (isinstance(v, ast.Attribute) and v.attr in ("environ", "environb")
-                        and isinstance(v.value, ast.Name) and v.value.id in os_names))
+                        and isinstance(v.value, ast.Name) and v.value.id in os_names and v.value.id not in sh))
 
         parent = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
 
@@ -398,13 +472,14 @@ def find_env_reads(root: Path):
                 return  # a literal ZOE_ key is ratcheted by tests/unit/test_flag_registry.py
             out.append((rel, n.lineno, ast.unparse(key) if key is not None else "?"))
 
-        for n in ast.walk(tree):
+        for n, sh in _walk_scoped(tree):
             if isinstance(n, ast.Call):  # os.getenv(k) / getenv(k)
                 f = n.func
                 if ((isinstance(f, ast.Attribute) and f.attr in ("getenv", "getenvb") and isinstance(f.value, ast.Name)
-                     and f.value.id in os_names) or (isinstance(f, ast.Name) and f.id in getenv_names)):
+                     and f.value.id in os_names and f.value.id not in sh)
+                        or (isinstance(f, ast.Name) and f.id in getenv_names and f.id not in sh)):
                     add(n, _key_arg(n))
-            elif is_environ(n):  # EVERY use of the environ mapping itself, classified by how it is used
+            elif is_environ(n, sh):  # EVERY use of the environ mapping itself, classified by how it is used
                 up = parent.get(n)
                 up2 = parent.get(up)
                 if isinstance(up, ast.Subscript) and up.value is n:  # os.environ[k] (read, write or del)
@@ -754,6 +829,40 @@ def test_control_environ_membership_copy_and_bare_uses_are_detected(tmp_path):
                                      "os.environ (whole environment)", "os.environ (whole environment)",
                                      "os.environ (whole environment)", "os.environ.items (whole environment)"]
     assert judge(sites, {}, "env", "FIX")  # none is allowlisted, so each fails the ratchet
+
+
+@pytest.mark.parametrize("src,lines", [
+    ("from os import environ\ndef f(environ):\n    return environ['DB']\n", []),  # parameter
+    ("from os import environ\ndef f():\n    environ = {}\n    return environ['DB']\n", []),  # local assignment
+    ("from os import environ\ndef f(xs):\n    for environ in xs:\n        environ['DB']\n", []),  # for target
+    ("from os import environ\ndef f(p):\n    with p() as environ:\n        environ['DB']\n", []),  # with target
+    ("from os import environ\ndef f(p):\n    try:\n        p()\n    except Exception as environ:\n        environ['DB']\n", []),
+    ("from os import environ\ndef f(xs):\n    return [environ['DB'] for environ in xs]\n", []),  # comprehension
+    ("from os import environ\ndef f():\n    def environ(k):\n        return k\n    return environ['DB']\n", []),  # nested def
+    ("from os import environ\ndef f():\n    environ = 1\n    def g():\n        return environ['DB']\n    return g\n", []),  # nested scope inherits
+    ("from os import environ\ndef f(environ):\n    pass\ndef g():\n    return environ['DB']\n", [5]),  # sibling not shadowed
+    ("from os import environ\ndef f():\n    return environ['DB']\n", [3]),  # non-shadowing function
+    ("from os import environ\ndef f():\n    global environ\n    return environ['DB']\n", [4]),  # global keeps it
+    ("from os import getenv\ndef f(getenv):\n    return getenv('DB')\n", []),
+    ("import os\ndef f(os):\n    return os.environ['DB']\n", []),
+    ("import os as o\ndef f():\n    return o.environ['DB']\n", [3]),
+    ("from os import environ\nclass C:\n    environ = {}\n    x = environ['DB']\n    def m(self):\n        return environ['K']\n", [6]),
+])
+def test_control_env_bindings_are_scoped(tmp_path, src, lines):
+    """Negative control: a parameter / local / nested def named like an os binding must not count as an env read (it did
+    when bindings were collected file-wide); the real module-level bindings must still count."""
+    root = _tree(tmp_path, {"svc.py": src})
+    assert [s[1] for s in find_env_reads(root)] == lines
+
+
+def test_control_skipped_dirs_are_excluded_at_any_depth_and_others_are_scanned(tmp_path):
+    """tests/, alembic/ and __pycache__/ are skipped at any depth (migrations and tests legitimately use their own
+    imports); every other nested directory is scanned."""
+    bad = "import httpx\nimport os\nos.environ['DB']\nfrom routers import a\nfrom fastapi import FastAPI\n"
+    root = _tree(tmp_path, {"pkg/sub/mod.py": bad, "pkg/alembic/mod.py": bad, "pkg/tests/mod.py": bad,
+                            "pkg/__pycache__/mod.py": bad})
+    for finder in (find_upward_imports, find_framework_imports, find_http_imports, find_env_reads):
+        assert {s[0] for s in finder(root)} == {"pkg/sub/mod.py"}, finder.__name__
 
 
 def test_control_http_import_counted_per_name_not_per_statement(tmp_path):
