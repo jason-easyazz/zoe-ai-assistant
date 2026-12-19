@@ -5,7 +5,7 @@
   ``ZOE_BRAIN_SLOT_HOLD_MAX_S``.
 * ``ZOE_BRAIN_SCHEDULER=enforce``: a refused daytime idle call is an ``httpx.ConnectError``, so idle callers that catch only the
   transport errors they treat as "model unreachable, try later" (``night_mind``) take that path instead of failing as unknown.
-* Idle runs are counted (``STATS["idle_runs"]``) (a counter only).
+* Idle runs are counted (``STATS["idle_runs"]``) for the prefix keeper's roster.
 """
 from __future__ import annotations
 

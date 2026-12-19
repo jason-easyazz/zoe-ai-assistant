@@ -1301,7 +1301,13 @@ async def lifespan(app: FastAPI):
     try:
         import brain_prefix_keeper
 
-        if brain_prefix_keeper.enabled():
+        _roster_on = brain_prefix_keeper.roster_enabled()   # ZOE_PREFIX_PREWARM_MEMBERS: the ONE read; off = no import, task or file call
+        if _roster_on:   # the warm memo and the forgotten-member tombstones are loaded now, both on a worker thread
+            import warm_memo as _warm_memo
+
+            asyncio.create_task(asyncio.to_thread(_warm_memo.preload), name="warm_memo_preload")
+            asyncio.create_task(asyncio.to_thread(brain_prefix_keeper.load_tombs_if_state), name="prefix_tombstones_load")
+        if brain_prefix_keeper.enabled() or _roster_on:
             asyncio.create_task(brain_prefix_keeper.run_loop(), name="brain_prefix_keeper")
     except Exception as _pk_exc:
         logger.warning("Brain prefix keeper not started (non-fatal): %s", _pk_exc)

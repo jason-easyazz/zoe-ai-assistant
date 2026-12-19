@@ -26,6 +26,7 @@ import re
 from typing import Any, Callable, Iterable, Optional
 
 import forget_match as fm
+from typed_env import env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,38 @@ def clear_turn_caches(user_id: str) -> int:
     return n + clear_calendar_memo(user_id)
 
 
+ROSTER_ENV = "ZOE_PREFIX_PREWARM_MEMBERS"   # brain_prefix_keeper.ROSTER_ENV, read here so a flag-off caller imports nothing
+
+
+def roster_on() -> bool:
+    """The brain prefix roster's flag: the ONE read a forget or member delete makes when it is off. Callers await
+    ``persist_roster_forget`` only when this is True, so with the flag off there is no import, no await and no file check (as main)."""
+    return env_bool(ROSTER_ENV, default=False)
+
+
+def _roster_purge_now(user_id: str) -> None:
+    import brain_prefix_keeper
+    brain_prefix_keeper.request_purge(user_id, state_known=True)
+    import zoe_flue_client
+    zoe_flue_client.forget_member(user_id)   # a late terminal of a pre-forget turn then has no entry to write a warm memo from
+
+
+async def persist_roster_forget(user_id: str) -> None:
+    """The brain prefix roster's part of a forget or member delete (flag ON: callers check ``roster_on()`` first). Before any await the
+    member is dropped, tombstoned and a slot-0 erase is queued; then the tombstone is on disk and the panel's likely-speaker memo is cleared
+    BEFORE the forget returns, both off the loop. A cache purge, not a redaction, so it runs whatever ZOE_FORGET_REDACT says. Never raises."""
+    try:
+        _roster_purge_now(user_id)
+        import asyncio
+
+        import brain_prefix_keeper
+        await asyncio.to_thread(brain_prefix_keeper._persist_tombs)
+        import warm_speaker
+        await asyncio.to_thread(warm_speaker.forget_user, user_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def clear_calendar_memo(user_id: str) -> int:
     """Typed chat's "No, Friday" memo (``fast_tiers._CALENDAR_READS``: a session id and a date range, no words): dropped, and
     the module is told a forget ran so a calendar read in flight cannot put one back. Also the just-added item card
@@ -198,14 +231,57 @@ def clear_calendar_memo(user_id: str) -> int:
         return n
 
 
+def roster_marked() -> "Optional[bool]":
+    """In-process state: True = the roster warmed slot 0 and nothing has erased it since; False = known clear; None = unknown (the
+    start-up marker check has not finished or failed). ``sys.modules`` only: a process that never loaded the keeper imports nothing
+    (False). No file, no thread. Never raises (an error reads as unknown)."""
+    try:
+        m = sys.modules.get("brain_prefix_keeper")
+        return False if m is None else m.roster_marked()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _marker_present_now() -> bool:
+    import brain_prefix_keeper
+    return brain_prefix_keeper.check_marker_once()
+
+
+async def roster_forget_due() -> bool:
+    """Does a forget or member delete owe the brain prefix roster a purge? Flag on (the one flag read); else the in-process state: True =
+    yes, False = no (one read, nothing else); UNKNOWN (the first flag-off forget after boot, or a failed check) = ONE marker check on a
+    worker thread, cached (so only that forget pays it), and an unreadable marker counts as present (a forget is never skipped)."""
+    if roster_on():
+        return True
+    m = roster_marked()
+    if m is not None:
+        return m
+    try:
+        import asyncio
+        return bool(await asyncio.to_thread(_marker_present_now))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def roster_forget(user_id: str) -> None:
+    """A forget's brain-prefix part: ``persist_roster_forget`` when ``roster_forget_due()``. Never raises."""
+    try:
+        if await roster_forget_due():
+            await persist_roster_forget(user_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
         clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
+        await roster_forget(user_id)        # the brain prefix roster + slot 0 are not a redaction: purged whatever ZOE_FORGET_REDACT says
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
     clear_turn_caches(user_id)
+    await roster_forget(user_id)
     logger.info("FORGET_REDACT user=%s rows=%d spans=%d", user_id, rows, spans)
     return rows, spans
 

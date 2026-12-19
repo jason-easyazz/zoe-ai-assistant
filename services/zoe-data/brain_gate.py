@@ -101,6 +101,8 @@ def _bg(why: str, *, policy: str = WAIT, guarded: bool = False) -> Caller:
 # Every label a brain generation request can carry (the label is brain_scheduler's: a ``declare()`` context, else the calling
 # ``module.function``). A label that starts with ``turn:`` is declared at its call site as part of a person's turn.
 CALLERS: dict[str, Caller] = {
+    "brain_prefix_keeper._spill": _bg("the member roster's one-token spill between prefix warms (ZOE_PREFIX_PREWARM_MEMBERS); "
+                                      "refused rather than queued", policy=SKIP),
     # -- foreground: a person is waiting on this ------------------------------------------------------------------
     "zoe_agent._context_enhance": _fg("legacy agent loop: context for the turn in flight"),
     "zoe_agent._llm_call": _fg("legacy agent loop: the turn's own model round"),
