@@ -134,6 +134,71 @@ def test_supersede_by_refuses_a_successor_said_earlier(monkeypatch, caplog):
     assert "SUPERSEDE_ORDER_REFUSED" in caplog.text and "Dunedin" not in caplog.text
 
 
+def test_supersede_by_lets_a_higher_standing_earlier_statement_through(monkeypatch):
+    """Authority stays above time in ``supersede_by`` too: the member's own statement, said BEFORE an inference that arrived and was
+    said later, still retires that inference (a user-backed turn digest finishing after a later guess). Same standing stays refused
+    (``test_supersede_by_refuses_a_successor_said_earlier``). Control: drop the authority exception and this returns False."""
+    svc, col = _svc(monkeypatch)
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).timestamp()
+
+    async def go():
+        inferred = await svc.ingest("User lives in Hobart.", user_id=UID, source="digest", memory_type="event", confidence=0.6,
+                                    status="approved", tags=["digest"], authority="inferred")
+        svc._recent_auto.pop(UID, None)
+        stated = await svc.ingest("User lives in Dunedin.", user_id=UID, source="chat_regex", memory_type="event", confidence=0.9,
+                                  status="approved", user_turn_id="t-1", metadata={"said_at": said})
+        assert ma.row_power(col.rows[stated.id][1], col.rows[stated.id][0]) > ma.row_rank(col.rows[inferred.id][1])
+        assert mt.said_before(col.rows[stated.id][1], col.rows[inferred.id][1])             # precondition: said earlier
+        return inferred.id, await svc.supersede_by(UID, inferred.id, stated.id, actor="t")
+
+    inferred, ok = asyncio.run(go())
+    assert ok is True and col.rows[inferred][1]["status"] == "superseded"
+
+
+TURN_HASH, OTHER_HASH = "0123456789abcdef", "fedcba9876543210"
+
+
+def test_supersede_by_lets_a_same_turn_row_enrich(monkeypatch):
+    """The turn digest's row is stamped with the turn's time; the regex row of the SAME turn arrived seconds after it. Same turn =
+    said at one moment, so the digest row may retire it. Control: the regex row of a DIFFERENT turn is refused."""
+    def run(old_turn):
+        svc, col = _svc(monkeypatch)
+
+        async def go():
+            regex = await _seed(svc, col, "User lives in Hobart.", days_ago=0)
+            col.rows[regex][1]["user_turn_id"] = f"{old_turn}-0"
+            digest = await _late(svc, col, "User lives in Hobart, near the river.", said_days_ago=0.001)
+            col.rows[digest][1]["user_turn_id"] = f"{TURN_HASH}-td0"
+            assert mt.said_before(col.rows[digest][1], col.rows[regex][1])               # precondition: stamped earlier
+            return await svc.supersede_by(UID, regex, digest, actor="t")
+
+        return asyncio.run(go())
+
+    assert run(TURN_HASH) is True
+    assert run(OTHER_HASH) is False
+
+
+@pytest.mark.parametrize("old_turn,kept", [(TURN_HASH, False), (OTHER_HASH, True)])
+def test_review_edit_enriches_a_same_turn_regex_row(monkeypatch, old_turn, kept):
+    """Flag on: the live turn digest's edit (``said_at`` = the turn's time, ``turn_ref`` ``<hash>-td<i>``) of the regex row the same
+    turn wrote a moment later is NOT refused as "said earlier". Control: a row of another turn said after it is still refused."""
+    monkeypatch.setenv(ma.OBSERVATION_GATE_ENV, "off")
+    _flag(monkeypatch, True)
+    svc, col = _svc(monkeypatch)
+    said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=90)).timestamp()
+
+    async def go():
+        regex = await _seed(svc, col, "User lives in Hobart.", days_ago=0, memory_type="fact")
+        col.rows[regex][1].update(authority_class=ma.USER_STATED, user_turn_id=f"{old_turn}-0")
+        new = await svc.review(regex, decision="edit", actor="turn_digest", edits="User lives in Hobart, near the river.",
+                               anchor_text="I live in Hobart, near the river.", turn_ref=f"{TURN_HASH}-td0",
+                               metadata={"said_at": said})
+        return regex, new
+
+    regex, new = asyncio.run(go())
+    assert (new is None) is kept and (col.rows[regex][1]["status"] == "approved") is kept
+
+
 def test_nightly_pass_keeps_the_current_fact_against_a_late_arrival(monkeypatch):
     """End to end through the real nightly pass: the late Sunday statement is retired as history, Monday's stays."""
     _flag(monkeypatch, True)
@@ -213,6 +278,16 @@ def test_pendant_candidate_said_at():
     for bad in ({"day_local": "", "evidence": [{"at": "07:45"}]}, {"day_local": "2026-09-27", "evidence": []},
                 {"day_local": "2026-09-27", "evidence": [{"at": "7 o'clock"}]}):
         assert ora.said_at(bad) is None and ora._said(bad) == {}
+
+
+def test_pendant_merged_fact_is_dated_by_its_latest_evidence():
+    """A fact heard at 09:00 and again at 15:00 (merged; evidence ordered by confidence, the 09:00 line first) is dated 15:00, so a
+    noon correction does not retire it. An unreadable line is skipped. Control: dating by evidence[0] gives 09:00."""
+    c = {"day_local": "2026-09-27", "evidence": [{"at": "09:00", "tz": "Australia/Perth"}, {"at": "bad"},
+                                                  {"at": "15:00", "tz": "Australia/Perth"}]}
+    assert ora.said_at(c) == dt.datetime(2026, 9, 27, 7, 0, tzinfo=dt.timezone.utc).timestamp()
+    assert ora.said_at({"day_local": "2026-09-27", "evidence": [{"at": "bad"}, {"at": "08:00", "tz": "Australia/Perth"}]}) == \
+        dt.datetime(2026, 9, 27, 0, 0, tzinfo=dt.timezone.utc).timestamp()
 
 
 def test_nightly_digest_said_after_turn():

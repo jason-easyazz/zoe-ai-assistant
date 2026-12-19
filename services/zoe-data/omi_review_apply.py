@@ -81,25 +81,32 @@ def _prov(c: dict, via: str) -> dict:
 
 
 def said_at(c: dict) -> Optional[float]:
-    """When the owner SAID the candidate's words (epoch seconds): the candidate's household-local day plus its first evidence
-    line's ``at`` (HH:MM of the recording, in the zone recorded beside it). The memory row carries it as ``said_at``, so a
-    recording approved days later is ordered by when it was said and never retires what the owner said since
-    (``memory_temporal.said_time``). None when either part is unreadable: the row is then ordered by its arrival, as before."""
-    ev = (c.get("evidence") or [{}])[0] or {}
-    day, at = str(c.get("day_local") or "").strip(), str(ev.get("at") or "").strip()
-    if not day or not at:
+    """When the owner SAID the candidate's words (epoch seconds): the candidate's household-local day plus the LATEST readable
+    evidence line's ``at`` (HH:MM of the recording, in the zone recorded beside it). A fact heard twice (``omi_day_review.merge``
+    keeps both pieces of evidence, ordered by confidence) is dated by its last saying, so a correction made between the two does
+    not retire it. The memory row carries it as ``said_at``, so a recording approved days later is ordered by when it was said
+    and never retires what the owner said since (``memory_temporal.said_time``). None when no evidence line is readable: the
+    row is then ordered by its arrival, as before."""
+    day = str(c.get("day_local") or "").strip()
+    if not day:
         return None
-    try:
-        from zoneinfo import ZoneInfo
+    times = []
+    for ev in c.get("evidence") or ():
+        ev = ev or {}
+        at = str(ev.get("at") or "").strip()
+        if not at:
+            continue
+        try:
+            from zoneinfo import ZoneInfo
 
-        zone = ZoneInfo(str(ev["tz"])) if ev.get("tz") else dr._tz()
-    except Exception:  # noqa: BLE001 - an unknown zone name: the household's
-        zone = dr._tz()
-    try:
-        local = datetime.strptime(f"{day} {at}", "%Y-%m-%d %H:%M").replace(tzinfo=zone)
-    except ValueError:
-        return None
-    return local.timestamp()
+            zone = ZoneInfo(str(ev["tz"])) if ev.get("tz") else dr._tz()
+        except Exception:  # noqa: BLE001 - an unknown zone name: the household's
+            zone = dr._tz()
+        try:
+            times.append(datetime.strptime(f"{day} {at}", "%Y-%m-%d %H:%M").replace(tzinfo=zone).timestamp())
+        except ValueError:
+            continue
+    return max(times) if times else None
 
 
 def _said(c: dict) -> dict:
