@@ -379,6 +379,22 @@ async def test_a_matching_role_beside_a_conflicting_one_does_not_replace_another
     assert pe._same_unknown_person(row, "Sam", "my nephew Sam's birthday is 4 March") is True
 
 
+async def test_a_correction_only_replaces_with_the_value_it_states(db, store, monkeypatch):
+    """Review (Codex P1, #2746): a correction ("actually Sam's birthday is 4 March, not 3 March") supports ONLY the value it
+    states. In the same turn another Sam's birthday ("my nephew Sam's birthday is 9 June") must not ride on that correction
+    and replace the boss's row: it is stored beside it. The correction's own value (4 March) still replaces (control).
+    Negative control: the new-value check removed from ``_same_unknown_person`` -> red (the 9 June fact replaces 3 March)."""
+    excerpt = "actually Sam's birthday is 4 March, not 3 March. my nephew Sam's birthday is 9 June"
+    row = type("Row", (), {"metadata": {"source_excerpt": "my boss Sam's birthday is 3 March"},
+                           "text": "Sam's birthday is 3 March"})()
+    assert pe._same_unknown_person(row, "Sam", excerpt, "Sam's birthday is 4 March") is True
+    assert pe._same_unknown_person(row, "Sam", excerpt, "Sam's birthday is 9 June") is False
+    _set(monkeypatch, True)
+    await pe.process_text("my boss Sam's birthday is 3 March", user_id=U, db=db)
+    await pe._ingest_to_mempalace("Sam's birthday is 9 June", U, "Sam", None, pattern_type="birthday", source_excerpt=excerpt)
+    assert store.current(SLUG) == ["Sam's birthday is 3 March", "Sam's birthday is 9 June"]
+
+
 async def test_a_known_person_never_swallows_the_rows_of_the_unknown_ones(db, store, monkeypatch):
     """A birthday was said for an unknown Sam (slug row). Later a contact "Sam" exists and gets a different birthday:
     the slug row must stay as it was (it may be another Sam's); the contact gets its own row. Flag off: whatever main does today

@@ -896,11 +896,13 @@ def _holds_value(row_text: str, old: str) -> bool:
     return _has_words(row_text, old)
 
 
-def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -> bool:
+def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str], new_text: Optional[str] = None) -> bool:
     """Strict attach: is the stored ``slug:<name>`` row about the SAME not-yet-known person as the fact being written?
     The name alone never says so (two unknown people called Sam share one slug). The words must: the new turn is an
     explicit correction of this name's value ("actually Sam's birthday is the 4th, not the 3rd", and the row holds the
-    old value when one is given), or both turns give the name the same role ("my nephew Sam ..."). Pure; never raises."""
+    old value when one is given, and the fact being written carries the correction's NEW value: a correction said about one
+    value never replaces a row with another value from the same turn), or both turns give the name the same role
+    ("my nephew Sam ..."). Pure; never raises."""
     try:
         excerpt = source_excerpt or ""
         meta = getattr(row, "metadata", None) or {}
@@ -908,7 +910,8 @@ def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -
         import value_correction
 
         corr = value_correction.statement(excerpt)
-        if corr is not None and (not corr.old or _holds_value(row_text, corr.old)):
+        if corr is not None and (not corr.old or _holds_value(row_text, corr.old)) \
+                and (new_text is None or not corr.new or _holds_value(new_text, corr.new)):
             on = value_correction.owner_noun(corr.subject)      # "Sam's birthday" -> ("Sam", "birthday")
             # the correction must name the attribute this row holds ("Sam is 9 now" says nothing about a birthday row)
             if on and _has_words(row_text, str(on[1] or "")) and re.sub(r"['’]s$", "", str(on[0] or "")).strip().lower() == person_name.lower():
@@ -978,7 +981,7 @@ async def _reconcile_same_kind_entity_row(
     if strict and not known:
         # nobody by this name is on file: every unknown "Sam" shares this slug, so a different value is another Sam's
         # unless the words show it is the same one - only those rows may be replaced
-        same = [r for r in matches if _same_unknown_person(r, person_name, source_excerpt)]
+        same = [r for r in matches if _same_unknown_person(r, person_name, source_excerpt, text)]
         if len(same) != len(matches):
             logger.info("PERSON_SUPERSEDE_REFUSED reason=unknown_same_name kind=%s rows=%d", log_kind(pattern_type), len(matches) - len(same))
         if not same:
@@ -1170,7 +1173,7 @@ async def _ingest_to_mempalace(
                     # strict attach: a slug row belongs to whoever was called that name - never folded into a known
                     # person, and replaced for an unknown one only when the words show it is the same person
                     acceptable = (not _is_person_id(entity_id)) and (
-                        op == "skip" or _same_unknown_person(target, person_name, source_excerpt))
+                        op == "skip" or _same_unknown_person(target, person_name, source_excerpt, text))
             except Exception:
                 acceptable = False
             if not acceptable:
