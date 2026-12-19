@@ -1163,7 +1163,8 @@ def test_off_touches_neither_budget_state(daemon, monkeypatch, caplog, bank):
     assert daemon._REFLEX_SHADOW_STATE == {} and daemon._REFLEX_STATE == {}
 
 
-def test_a_vad_read_failure_is_not_observed_silence(daemon):
+def test_a_vad_read_failure_is_not_observed_silence(daemon, monkeypatch):
+    monkeypatch.setattr(daemon, "REFLEX_MODE", "shadow")                       # the skip is reflex-only (off = main's feed)
     t = daemon._PostCloseTalk()
     daemon._turn_close.update(t=100.0)
     t.begin()

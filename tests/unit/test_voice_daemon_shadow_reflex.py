@@ -418,3 +418,47 @@ def test_a_verdict_ready_before_the_close_is_available_not_late(daemon, monkeypa
     assert (early.spk, early.skip) == (on_time.spk, on_time.skip) == (True, "no_bank")
     none = daemon._FirstSound(speculative=False, win="wake")
     assert daemon._reflex_verdict_ms(none) is None                                       # no verdict: still unknown
+
+
+# ── _PostCloseTalk.feed: the VAD-failure skip is reflex-only ─────────────────
+
+def _feed_run(daemon, mode, monkeypatch):
+    monkeypatch.setattr(daemon, "REFLEX_MODE", mode)
+    daemon._turn_close["t"] = 100.0
+    daemon._TALK.begin()
+    daemon._TALK.opened = True
+    cs = daemon._CHUNK_S
+    for i, prob in enumerate((0.0, 0.0, -1.0, -1.0)):    # -1.0 = the VAD could not read the chunk
+        daemon._TALK.feed(prob, 100.0 + 0.01 + i * cs)
+    return daemon._TALK.take(), daemon._TALK.last_end
+
+
+def _main_feed_run(daemon):
+    """main's feed(), verbatim, on the same inputs (no VAD-failure skip)."""
+    t, first, last, chunks = 100.0, None, None, 0
+    cs = daemon._CHUNK_S
+    for i, prob in enumerate((0.0, 0.0, -1.0, -1.0)):
+        cap = 100.0 + 0.01 + i * cs
+        rel = cap - t
+        if rel < 0.0 or rel >= daemon._OBS_MS / 1000.0:
+            continue
+        if first is None:
+            first = cap
+        last = cap + cs
+        if prob >= daemon.VAD_ENDPOINT_THRESHOLD:
+            chunks += 1
+    end = min(last, t + daemon._OBS_MS / 1000.0)
+    return (chunks, 1 if chunks >= daemon._STILL_TALKING_CHUNKS else 0,
+            max(0, int(round((end - max(first, t)) * 1000.0)))), last
+
+
+def test_feed_mode_off_vad_failure_is_mains_obs(daemon, monkeypatch):
+    got, last_end = _feed_run(daemon, "off", monkeypatch)
+    assert (got, last_end) == _main_feed_run(daemon)           # unreadable chunks still advance the window, as on main
+
+
+def test_feed_mode_on_skips_vad_failure(daemon, monkeypatch):
+    for mode in ("shadow", "on"):
+        got, last_end = _feed_run(daemon, mode, monkeypatch)
+        main_got, main_last = _main_feed_run(daemon)
+        assert got[2] < main_got[2] and last_end < main_last   # the two unreadable chunks are not observed

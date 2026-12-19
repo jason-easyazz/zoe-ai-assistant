@@ -4546,7 +4546,17 @@ class _PostCloseTalk:
         t = _turn_close.get("t")
         if not self.armed or self.stopped or t is None:
             return
-        if prob < 0.0:               # the VAD could not read this chunk (-1.0 sentinel): unobserved, never "silence"
+        if REFLEX_MODE == "off":     # main's feed, unchanged: the reflex-only changes below never touch an off turn
+            rel = captured_at - t
+            if rel < 0.0 or rel >= _OBS_MS / 1000.0:
+                return
+            if self.first_cap is None:
+                self.first_cap = captured_at
+            self.last_end = captured_at + _CHUNK_S
+            if prob >= VAD_ENDPOINT_THRESHOLD:
+                self.chunks += 1
+            return
+        if prob < 0.0:               # reflex only: the VAD could not read this chunk (-1.0 sentinel): unobserved, never "silence"
             return
         rel = captured_at - t
         if rel < 0.0 or rel >= _OBS_MS / 1000.0:
