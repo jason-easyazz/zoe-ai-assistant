@@ -33,6 +33,14 @@ logger = logging.getLogger(__name__)
 
 #: A topic forget touching more rows than this is refused (ask which part): a broad word must never sweep a lot.
 MAX_ROWS = 12
+#: (member, topic key) -> the row ids an INCOMPLETE history walk started from (in-process). Those rows are archived by then, so the
+#: member's repeat could not find them again; it walks from them first, so it resumes the walk rather than restarting blind. The
+#: durable half is the parked plan, which an incomplete walk leaves parked.
+_RESUME: dict = {}
+
+
+def _topic_key(groups: list) -> tuple:
+    return tuple(sorted(tuple(sorted(g)) for g in groups))
 
 _OPENER = (r"(?:(?:ok(?:ay)?|no+|nope|oh+|wait|please|actually|yes|yeah|so|and|um+|hey|zoe)\b[\s,.!?;:-]*)*"
            r"(?:(?:forget|scrap|delete)\s+that\b[\s,.!?;:-]*(?:and\s+)?)?(?:please\s+)?")
@@ -82,6 +90,11 @@ _SYNONYMS: tuple = (
     frozenset({"wife", "spouse"}),
     frozenset({"husband", "spouse"}),
     frozenset({"doctor", "gp", "doctors"}),
+    # spellings: the digest writes US English ("favorite") about a member who said "favourite"
+    frozenset({"favourite", "favorite", "fave", "fav"}),
+    frozenset({"colour", "color"}),
+    frozenset({"grey", "gray"}),
+    frozenset({"neighbour", "neighbor"}),
 )
 
 
@@ -140,6 +153,53 @@ def row_matches(groups: list, text: str) -> bool:
     return all(g & have for g in groups)
 
 
+#: a value is at most this many words ("earl grey", "the blue house"): a longer remainder is a sentence, not a value
+MAX_VALUE_WORDS = 3
+_CLAUSE_SPLIT = re.compile(r"[.!?;,\n]+|\b(?:and|but|because|so|although)\b", re.IGNORECASE)
+#: words a remainder carries that are not the value ("my favourite tea IS earl grey", "user's tea of CHOICE")
+_VALUE_STOP = _STOP | frozenset("like love enjoy prefer have got get am do does did go use drink eat want need think feel "
+                                "user user's users is are was were be now currently actually choice kind type sort "
+                                "lot much very also too still usually always often every".split())
+
+
+def value_groups(groups: list, texts) -> list:
+    """The VALUES the member's own words give the topic: in each text, the clause holding the whole topic, minus the topic words,
+    is the value ("my favourite tea is Earl Grey" -> [earl, grey]). A list of word-group lists, each 1..``MAX_VALUE_WORDS`` words
+    of three letters or more; a longer remainder (a sentence, not a value) gives nothing. Why: recall serves a row the fact became
+    that names the value but not every topic word ("User drinks Earl Grey"). Pure."""
+    out: list = []
+    for text in texts or ():
+        for clause in _CLAUSE_SPLIT.split(str(text or "")):
+            if not row_matches(groups, clause):
+                continue
+            words = [w for w in dict.fromkeys(_tokens(clause))
+                     if w not in _VALUE_STOP and len(w) >= 3 and not any(w in g for g in groups)]
+            if 1 <= len(words) <= MAX_VALUE_WORDS:
+                v = topic_groups(" ".join(words))
+                if v and v not in out:
+                    out.append(v)
+    return out
+
+
+def _same_utterance(a: Any, b: Any) -> bool:
+    """Do rows ``a`` and ``b`` come from ONE saved turn (the same ``user_turn_id``, or one ``source_excerpt`` inside the other)? Pure."""
+    ma, mb = getattr(a, "metadata", {}) or {}, getattr(b, "metadata", {}) or {}
+    ta, tb = str(ma.get("user_turn_id") or ""), str(mb.get("user_turn_id") or "")
+    if ta and tb:
+        return ta == tb
+    ea, eb = str(ma.get("source_excerpt") or "").strip().lower(), str(mb.get("source_excerpt") or "").strip().lower()
+    return bool(ea and eb and (ea in eb or eb in ea))
+
+
+def row_is_topic(groups: list, values: list, text: str, md: Any = None) -> bool:
+    """A stored row is the topic's when its text holds the whole topic or one of the member's own ``values`` for it, or its retired
+    quote or the member's own words it was made from (``source_excerpt``) hold the topic: a paraphrase ("User likes a black
+    tea with bergamot") of "my favourite tea is Earl Grey" carries no topic word in its text but the turn it came from does. Pure."""
+    md = md or {}
+    return (row_matches(groups, text or "") or any(row_matches(v, text or "") for v in values or ())
+            or row_matches(groups, str(md.get("retire_quote") or "")) or row_matches(groups, str(md.get("source_excerpt") or "")))
+
+
 @dataclass
 class Result:
     found: int = 0
@@ -154,12 +214,17 @@ class Result:
     finished_earlier: int = 0      # rows an earlier, unconfirmed forget had already hidden, erased by this one (turn_forget.unerased)
 
 
+#: the reply when a forget did what it found but its history walk did not finish (this PR's path): no shield backs "I won't bring it
+#: up meanwhile" here, so it is not said; main's own store-down paths keep main's wording
+UNFINISHED_REPLY = "I couldn't finish forgetting that just now. Ask me again in a minute."
+
+
 def _preview(text: str) -> str:
     p = " ".join((text or "").split())
     return p if len(p) <= 80 else p[:77].rstrip() + "…"
 
 
-async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None) -> list:
+async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = ()) -> list:
     """Every row of the owner's (approved / pending / disputed / superseded) holding the whole topic, or (``also``, a predicate on
     a row's metadata) one named by identity: the memory mirror of a note the forget erases (``_mirrors``). RAISES on a store
     failure: a forget must never be confirmed from a read that did not happen."""
@@ -174,8 +239,7 @@ async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None) ->
                 md = getattr(r, "metadata", {}) or {}
                 if getattr(r, "id", "") in seen or (md.get("user_id") or md.get("wing")) != user_id:
                     continue
-                if (row_matches(groups, getattr(r, "text", "") or "") or row_matches(groups, str(md.get("retire_quote") or ""))
-                        or (also is not None and also(md))):
+                if row_is_topic(groups, values, getattr(r, "text", "") or "", md) or (also is not None and also(md)):
                     seen.add(r.id)
                     out.append(r)
             if len(page) < 1000:
@@ -300,18 +364,81 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         await memory_forget_cascade.retry_pending(user_id)
     except Exception:  # noqa: BLE001 - never raises; a failure leaves the marker for the next healthy pass
         pass
+    import turn_forget
+
     try:
         # main's call exactly when there is no note copy to add (recorded callers and stand-ins take three arguments)
         rows = await (_owned_rows(svc, user_id, groups, also) if also is not None else _owned_rows(svc, user_id, groups))
+        # The member's own VALUES for the topic ("Earl Grey" for "my favourite tea"), from their own words (the recent turns and the
+        # rows found): a row recall serves that names the value but not every topic word is the topic's too.
+        evidence = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
+        evidence += [getattr(r, "text", "") or "" for r in rows]
+        values = value_groups(groups, evidence)
+        if values:
+            rows = await _owned_rows(svc, user_id, groups, also, tuple(values))
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable (%s)", type(exc).__name__)
         res.store_down = True
         return res
     res.found = len(rows)
-    if _too_many(rows):
+    if _too_many(rows, groups, also):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
-    import turn_forget
+    # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
+    # same-utterance TWINS (``provenance_answers.twins_of``): the earlier value a correction superseded, and the paraphrase one
+    # utterance left, are the same fact even when their wording holds no topic word. A twin is kept only when it comes from the SAME
+    # saved turn: the clock-window twin rule would also take "Asha is 5" with "Asha dislikes mushrooms", another fact. A walk that
+    # cannot complete never costs reach: what the topic lookup (and the walk so far) found is still forgotten, and the forget is
+    # then NOT confirmed (``store_down``) so the member's repeat finishes the rest: the parked plan is left parked, and the walk's
+    # starting rows are remembered (``_RESUME``) so the repeat walks from them again instead of restarting blind.
+    reach_incomplete = False
+    hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
+    resume_key = (user_id, _topic_key(groups))
+    anchors = list(_RESUME.get(resume_key) or ())
+    walk_from = [r.id for r in rows]
+    if (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
+        try:
+            import memory_space
+            import provenance_answers
+
+            have = {r.id for r in rows}
+            starts = list(rows)
+            for aid in anchors:                # an earlier, incomplete walk's starting rows (archived by now): resume from them
+                if aid in have:
+                    continue
+                a = await svc.get(aid, strict=True)
+                if a is None:
+                    continue
+                have.add(aid)
+                starts.append(a)
+                status = str((getattr(a, "metadata", {}) or {}).get("status") or "approved").lower()
+                (hidden_history if status in ("archived", "rejected") else rows).append(a)
+            # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
+            # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
+            # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop
+            inline = provenance_answers.new_inline_budget()
+            index = await memory_space.history_index(user_id, svc, inline_budget=inline)
+            approved = index[1]
+            if len(rows) * len(approved) > memory_space.TWIN_WORK_LIMIT:
+                raise memory_space.ChainIncomplete("too many rows to check for twins")
+            for r in starts:
+                chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
+                twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
+                                                                       inline_budget=inline) if _same_utterance(r, t)]
+                for h in [*twins, *chain]:
+                    if h.id in have:
+                        continue
+                    have.add(h.id)
+                    status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
+                    (hidden_history if status in ("archived", "rejected") else rows).append(h)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
+            reach_incomplete = True
+        res.found = len(rows)
+    if reach_incomplete:
+        _RESUME[resume_key] = list(dict.fromkeys([*anchors, *walk_from]))
+    elif (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
+        _RESUME.pop(resume_key, None)
 
     # The Zoe OS list shadow's kernel record of the topic (os_shadow.py) FIRST, before the first step that removes anything (the
     # pending offers, the value registry, the words, the rows): fail closed whenever shadow state exists (a no-op with none),
@@ -350,7 +477,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         return found
 
     try:    # PARK FIRST (os_shadow.plan_erase): the rows, the index turns and the transcript turns this forget will touch, before any step
-        plan = await os_shadow.plan_erase(user_id, rows=[r.id for r in rows], words=_words_plan)
+        plan = await os_shadow.plan_erase(user_id, rows=[r.id for r in rows] + [h.id for h in hidden_history], words=_words_plan)
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("forget_topic: plan not parked (%s)", type(exc).__name__)
         res.store_down = True
@@ -451,7 +578,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         else:
             archived.append(r)
     carried = turn_forget.unerased(user_id)      # rows an earlier, unconfirmed forget of this member already hid
-    erase_ids = [r.id for r in archived] + carried
+    erase_ids = list(dict.fromkeys([r.id for r in archived] + [h.id for h in hidden_history] + carried))
     if erase_ids and hasattr(svc, "erase_rows"):
         try:
             from memory_service import physical_erase_enabled
@@ -472,19 +599,31 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if plan.has_failed and not res.failed:
         res.store_down = True
         return res
-    if not res.failed:
+    if not res.failed and not reach_incomplete:
         await plan.ok()      # every step confirmed: the plan leaves the park (any return above left it for the shadow's replay)
     res.forgotten = len(archived)
     if archived:
         res.preview = _preview(archived[0].text)
+    if reach_incomplete:
+        res.store_down = True      # what was found is forgotten, but linked versions may remain: never "Done"
+        res.walk_incomplete = True     # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
     logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d",
                 user_id, res.found, res.forgotten, res.failed, res.turns_retracted, res.words_erased)
     return res
 
 
-def _too_many(rows: list) -> bool:
-    """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched."""
-    return len(rows) > MAX_ROWS
+def _too_many(rows: list, groups: list, also: Any = None) -> bool:
+    """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched. It counts
+    main's topic matches only (``_base_match``): the rows this PR's wider search adds (a value, a ``source_excerpt``) are forgotten ON
+    TOP, so a forget main did is never refused because the search grew."""
+    return sum(1 for r in rows if _base_match(groups, r, also)) > MAX_ROWS
+
+
+def _base_match(groups: list, row: Any, also: Any = None) -> bool:
+    """main's topic match for a row: its text or its retired quote holds the whole topic, or ``also`` names it by identity."""
+    md = getattr(row, "metadata", {}) or {}
+    return (row_matches(groups, getattr(row, "text", "") or "") or row_matches(groups, str(md.get("retire_quote") or ""))
+            or (also is not None and bool(also(md))))
 
 
 async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Optional[Result]:
@@ -497,11 +636,13 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
-    return Result(found=len(rows), too_many=True) if _too_many(rows) else None
+    return Result(found=len(rows), too_many=True) if _too_many(rows, topic_groups(topic), also) else None
 
 
 def reply(res: Result, topic: str) -> str:
     """The honest sentence for a ``Result``."""
+    if res.store_down and getattr(res, "walk_incomplete", False):
+        return UNFINISHED_REPLY
     if res.store_down:
         return ("I couldn't reach my notes just now, so I can't say that's forgotten. "
                 "I won't bring it up meanwhile - please tell me again in a moment.")
@@ -730,6 +871,8 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
         return (text[0].upper() + text[1:] + ". Nothing else was changed - say it again if you still want it gone." + kept)
     res = await forget(svc, user_id, topic, acting=acting, also=mirrors)
     head = _count(deleted, f"I deleted your note {about}", f"I deleted your {{n}} notes {about}") if deleted else ""
+    if res.store_down and head and getattr(res, "walk_incomplete", False):
+        return head + ". " + UNFINISHED_REPLY + kept
     if res.store_down and head:
         return (head + ", but I couldn't reach my memory just now, so I can't say the rest is forgotten. "
                 "I won't bring it up meanwhile - please tell me again in a moment." + kept)

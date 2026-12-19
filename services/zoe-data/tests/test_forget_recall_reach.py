@@ -1,0 +1,342 @@
+"""A topic forget reaches the rows recall serves the member under other wording.
+
+The live test (2026-12-06, a demo account, invented wording): "forget what I told you about my favourite tea" logged
+``forget_topic found=0``, replied "Done - I've forgotten", and the tea (Earl Grey) was recalled in a fresh session. The topic forget
+matched a row only when its TEXT held every topic word, while recall serves rows that name the fact another way: a digest paraphrase
+in US spelling ("favorite"), a row that names only the VALUE ("User drinks Earl Grey"), a paraphrase whose own words are only in its
+``source_excerpt``,
+and the earlier value a correction superseded.
+
+Every case runs the REAL ``forget_topic.forget`` against a REAL ``MemoryService`` over an in-memory collection, then reads back
+through the real recall reads (the ranked prompt read, the recency read, the durable hop, the semantic search, the served-rows
+read). Invented placeholder data only; no model, no network, no database (``ci_safe``).
+"""
+from __future__ import annotations
+
+import asyncio
+import datetime
+
+import pytest
+
+import forget_topic
+import memory_service
+import memory_tombstones
+import turn_forget
+from memory_service import MemoryService
+from test_memory_authority import _Col
+from test_value_correction_forget import forget_env  # noqa: F401  (a fixture: the topic forget's other stores, in memory)
+
+pytestmark = pytest.mark.ci_safe
+
+A = "member-forget-reach-a"
+B = "member-forget-reach-b"
+TOPIC = "my favourite tea"
+SAID = "my favourite tea is earl grey"
+CONTROL = "User's dog is named Teddy."
+
+
+class _QCol(_Col):
+    """``_Col`` plus deletes and an unranked ``query`` (every row, distance 0): enough for the real semantic-search filter."""
+
+    def delete(self, *, ids):
+        for i in ids:
+            self.rows.pop(i, None)
+
+    def query(self, *, n_results=10, where=None, include=None, **_kw):
+        keys = [k for k in self.rows if where is None or __import__("test_memory_authority")._match(self.rows[k][1], where)]
+        return {"ids": [keys], "documents": [[self.rows[k][0] for k in keys]],
+                "metadatas": [[dict(self.rows[k][1]) for k in keys]], "distances": [[0.0 for _ in keys]]}
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _meta(owner: str, **kw) -> dict:
+    md = {"user_id": owner, "wing": owner, "status": "approved", "memory_type": "fact", "added_at": _now_iso(),
+          "added_ts": datetime.datetime.now(datetime.timezone.utc).timestamp(), "confidence": 0.9,
+          "authority": "user_stated", "origin": "voice_fact", "authority_basis": "explicit_source"}
+    md.update(kw)
+    return md
+
+
+@pytest.fixture
+def svc(monkeypatch, forget_env, tmp_path):  # noqa: F811
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")       # archive hides; the residue case below turns erasure on itself
+    monkeypatch.delenv("ZOE_OS_LIST_SHADOW", raising=False)
+    monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(tmp_path / "no-shadow"))
+    s = MemoryService(data_dir="/nonexistent/zoe-test-forget-recall-reach")
+    col = _QCol()
+    s._collection = lambda: col
+
+    async def no_audit(**_kw):
+        return None
+
+    async def opted_in(_uid):
+        return False
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    s._append_audit = no_audit
+    s._run_sync = inline
+    s._schedule_tick = lambda *a, **k: None
+    monkeypatch.setattr(memory_service, "_user_opted_out", opted_in)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: s)
+    s._col = col
+    forget_topic._RESUME.clear()
+    yield s
+    memory_tombstones.clear_all()
+    forget_topic._RESUME.clear()
+
+
+def _seed(svc, rid: str, text: str, owner: str = A, **kw) -> None:
+    svc._col.rows[rid] = (text, _meta(owner, **kw))
+
+
+def _served(svc, user: str = A) -> dict:
+    """What every recall read hands ``user``, by reader."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return {
+        "load_for_prompt": [r.text for r in asyncio.run(svc.load_for_prompt(user, limit=50))],
+        "load_recent_for_prompt": [r.text for r in asyncio.run(svc.load_recent_for_prompt(user, window_s=86400, limit=50))],
+        "load_durable_for_hop": [r.text for r in asyncio.run(svc.load_durable_for_hop(user))],
+        "semantic_search": [r.text for r in svc._semantic_search(TOPIC, user, 10)],
+        "visible_rows": [r.text for r in svc._visible_rows(user, now)],
+    }
+
+
+def _tea(texts) -> list:
+    return [t for t in texts if any(w in t.lower() for w in ("tea", "earl", "grey", "lapsang", "bergamot"))]
+
+
+# ── the table: every source recall can serve the fact from x the topic forget ─────────────────────────────────────────────────────
+# (row id, row text, extra metadata, what the member SAID before - the evidence their own values come from)
+SOURCES = {
+    "own_verbatim": ("r-verbatim", SAID, {}, ()),
+    "own_digest_us_spelling": ("r-us", "User's favorite tea is Earl Grey.", {"authority": "user_stated_derived"}, ()),
+    "own_value_only": ("r-value", "User drinks Earl Grey every morning.", {}, (SAID,)),
+    "own_excerpt_only": ("r-excerpt", "User likes a black brew with bergamot.", {"source_excerpt": SAID}, ()),
+    "own_pending": ("r-pending", "User's favourite tea is Earl Grey.", {"status": "pending"}, ()),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SOURCES))
+def test_after_a_topic_forget_no_recall_read_serves_the_topic(svc, case):
+    rid, text, extra, said = SOURCES[case]
+    _seed(svc, rid, text, A, **extra)
+    _seed(svc, "r-control", CONTROL)
+    for s in said:
+        turn_forget.note_user_turn(A, s)
+    if extra.get("status") != "pending":         # control: the instrument sees the row before the forget (a pending row is unserved)
+        assert any(_tea(v) for v in _served(svc).values())
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    after = _served(svc)
+    assert not any(_tea(v) for v in after.values()), (case, after)
+    assert all(CONTROL in v for k, v in after.items() if k != "semantic_search" or v), after   # the rest of memory is untouched
+    assert not res.store_down
+    assert res.found == 1 and res.forgotten == 1 and forget_topic.reply(res, TOPIC).startswith("Done")
+    assert svc._col.rows[rid][1]["status"] == "archived"
+
+
+def test_the_corrected_pair_both_values_go_when_the_topic_is_forgotten(svc):
+    """A correction leaves the old value superseded and the new one approved, plus the digest's paraphrase of each: all go."""
+    _seed(svc, "r-old", SAID, status="superseded")
+    _seed(svc, "r-new", "actually my favourite tea is lapsang souchong")
+    _seed(svc, "r-digest-new", "User's favorite tea is Lapsang Souchong.", authority="user_stated_derived")
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.found == 3 and res.forgotten == 3, res
+    assert {svc._col.rows[r][1]["status"] for r in ("r-old", "r-new", "r-digest-new")} == {"archived"}
+    assert not any(_tea(v) for v in _served(svc).values())
+
+
+def test_a_corrected_earlier_value_with_no_topic_word_goes_through_the_history_walk(svc):
+    """"I drink lapsang souchong" was corrected by "actually my favourite tea is earl grey". The old row names no topic word and no
+    value of the new one; only the supersession chain links it: the topic forget takes each found row's history."""
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 2 and not res.store_down, res
+    assert svc._col.rows["r-old"][1]["status"] == "archived"
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_the_history_walk_is_what_takes_the_earlier_value(svc, monkeypatch):
+    """Control for the test above: with the walk not consulted, the corrected earlier value stays."""
+    import memory_space
+
+    async def no_history(*_a, **_k):
+        return []
+
+    monkeypatch.setattr(memory_space, "chain_of", no_history)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert svc._col.rows["r-old"][1]["status"] == "superseded"
+
+
+@pytest.mark.parametrize("where", ("chain_of", "history_index"))
+def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is_not_confirmed(svc, monkeypatch, where):
+    """Forget reach never drops below the topic lookup's: an incomplete walk (a timed-out index, a broken chain) still archives
+    the rows the lookup found, and the forget is NOT confirmed (``store_down``: never "Done"), so the member's repeat finishes it.
+    Control: on the pre-fix code (the walk failing returned before any archive) ``r-new`` stays approved."""
+    import memory_space
+
+    async def broken(*_a, **_k):
+        raise memory_space.ChainIncomplete("could not read")
+
+    monkeypatch.setattr(memory_space, where, broken)
+    _seed(svc, "r-new", SAID)
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert svc._col.rows["r-new"][1]["status"] == "archived", res
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert res.store_down and res.forgotten == 1, res
+    assert forget_topic.reply(res, TOPIC) == "I couldn't finish forgetting that just now. Ask me again in a minute."
+    assert not any(_tea(v) for v in _served(svc).values())
+
+
+def test_value_rows_never_push_a_forget_main_did_over_the_cap(svc):
+    """One row holds the topic and twelve more hold only its value ("Earl Grey"). main's lookup found ONE row and archived it; the
+    cap counts main's topic matches only, so the forget goes ahead and the value rows go on top. Control: with the cap counting
+    every found row (the reviewed code) this is refused and nothing is archived."""
+    _seed(svc, "r-topic", SAID)
+    for i in range(forget_topic.MAX_ROWS):
+        _seed(svc, f"r-value-{i}", f"User drinks Earl Grey with breakfast number {i}.")
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not res.too_many and res.forgotten == forget_topic.MAX_ROWS + 1, res
+    assert {svc._col.rows[r][1]["status"] for r in svc._col.rows if r != "r-control"} == {"archived"}
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_the_cap_still_refuses_what_main_refused(svc):
+    """More than ``MAX_ROWS`` rows hold the topic itself: refused, nothing touched, as on main."""
+    for i in range(forget_topic.MAX_ROWS + 1):
+        _seed(svc, f"r-topic-{i}", f"my favourite tea is earl grey, note {i}")
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.too_many and res.forgotten == 0, res
+    assert {m["status"] for _t, m in svc._col.rows.values()} == {"approved"}
+
+
+def test_a_repeat_after_an_incomplete_walk_resumes_from_where_it_started(svc, monkeypatch):
+    """Review item 2: the first forget's walk fails, so the corrected earlier value (linked only through the found row's history)
+    stays. That found row is archived by then, so the repeat's lookup cannot find it; it must walk from it anyway. Control: on the
+    code that forgot the starting point the earlier value stays superseded after the repeat."""
+    import memory_space
+
+    real, calls = memory_space.chain_of, []
+
+    async def fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise memory_space.ChainIncomplete("could not read")
+        return await real(*a, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", fails_once)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert first.store_down and svc._col.rows["r-new"][1]["status"] == "archived"
+    assert svc._col.rows["r-old"][1]["status"] == "superseded"
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert svc._col.rows["r-old"][1]["status"] == "archived", second
+    assert not second.store_down
+    assert not forget_topic._RESUME                                    # a complete walk drops the starting point
+
+
+def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
+    """The plan is not finished on an incomplete walk (the replay and the repeat still have it); a complete one finishes it."""
+    import memory_space
+    import os_shadow
+
+    oks = []
+
+    class _Plan:
+        has_failed = False
+
+        def failed(self):
+            self.has_failed = True
+
+        def note_erase(self, **_k):
+            pass
+
+        async def ok(self):
+            oks.append(1)
+
+    async def plan_erase(*_a, **_k):
+        return _Plan()
+
+    async def broken(*_a, **_k):
+        raise memory_space.ChainIncomplete("could not read")
+
+    real = memory_space.chain_of
+    monkeypatch.setattr(os_shadow, "plan_erase", plan_erase)
+    monkeypatch.setattr(memory_space, "chain_of", broken)
+    _seed(svc, "r-new", SAID)
+    assert asyncio.run(forget_topic.forget(svc, A, TOPIC)).store_down and oks == []
+    monkeypatch.setattr(memory_space, "chain_of", real)
+    _seed(svc, "r-two", "my favourite tea is earl grey again")
+    asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert oks == [1]
+
+
+def test_mains_own_store_down_reply_is_unchanged():
+    """Only the incomplete-walk path (this PR's) says the new line; a store that could not be reached keeps main's wording."""
+    assert forget_topic.reply(forget_topic.Result(store_down=True), TOPIC).startswith("I couldn't reach my notes just now")
+
+
+def test_another_members_row_is_never_touched(svc):
+    _seed(svc, "r-theirs", "Their favourite tea is Earl Grey.", B)
+    _seed(svc, "r-mine", SAID)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 1 and svc._col.rows["r-theirs"][1]["status"] == "approved"
+
+
+def test_value_groups_takes_only_short_values_from_the_clause_holding_the_topic():
+    g = forget_topic.topic_groups(TOPIC)
+    assert forget_topic.value_groups(g, [SAID]) == [[frozenset({"earl"}), frozenset({"grey", "gray"})]]
+    assert forget_topic.value_groups(g, ["my favourite tea is earl grey, and my dog is called Teddy"]) == \
+        [[frozenset({"earl"}), frozenset({"grey", "gray"})]]
+    assert forget_topic.value_groups(g, ["my favourite tea changes with the weather every single week of the year"]) == []
+    assert forget_topic.value_groups(g, ["I walked the dog"]) == []
+
+
+def test_a_twin_from_another_utterance_is_not_swept_with_the_topic(svc):
+    """A row of the same member, saved a moment apart from a different turn, is another fact and stays."""
+    _seed(svc, "r-tea", SAID, user_turn_id="turn-1")
+    _seed(svc, "r-other", "User's dog is named Teddy.", user_turn_id="turn-2")
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 1 and svc._col.rows["r-other"][1]["status"] == "approved"
+
+
+def test_the_history_and_twin_scans_share_one_inline_allowance_and_run_off_the_loop(svc, monkeypatch):
+    """Review blocker: each found row's twin scan ran ON the event loop over a SCAN_LIMIT listing (up to MAX_ROWS of them). Now the
+    store is indexed once and every twin scan shares ONE ``TWIN_INLINE_WORK`` allowance (``memory_space.history_of``'s rule): past
+    it, the scans run in worker threads. Measured by every ownership check (``_owns``: once per row a scan or the index looks at)
+    made on the loop thread.
+    Control run: with the per-row ``twins_of(..., strict=True)`` (no candidates, no shared allowance) this counted 600+ on the loop."""
+    import threading
+
+    import provenance_answers as pa
+
+    for i in range(200):
+        _seed(svc, f"r-filler-{i:03d}", f"User keeps invented note number {i} about the garden shed.")
+    _seed(svc, "r-tea", SAID, user_turn_id="turn-1")
+    _seed(svc, "r-digest", "User's favorite tea is Earl Grey.", user_turn_id="turn-1", authority="user_stated_derived")
+    _seed(svc, "r-mint", "my favourite tea after dinner is peppermint", user_turn_id="turn-2")
+    loop_thread, on_loop = threading.get_ident(), []
+    real = pa._owns
+
+    def owns(*a, **k):
+        if threading.get_ident() == loop_thread:
+            on_loop.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(pa, "_owns", owns)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 3 and not res.store_down, res
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    assert svc._col.rows["r-filler-000"][1]["status"] == "approved"
