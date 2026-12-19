@@ -4436,6 +4436,21 @@ def owner_backfill_targets(metas_by_id: list) -> list:
     return out
 
 
+def invalidate_owner_backfill_marker(data_dir: Optional[str] = None) -> bool:
+    """Remove v2's done-marker so the next v2 run scans again. True = the marker is now absent (removed, or never there); False =
+    it could not be removed (the caller must not treat the owner backfill as done). Its ABSENCE is the durable record that a v2
+    pass is owed: v1's gate calls this after v1 ran, and a forced v2 pass calls it before it scans, so a crash or a failed pass
+    can never leave an old marker trusted on the next start. Never raises."""
+    try:
+        os.remove(os.path.join(data_dir or _MEMPALACE_DATA, _OWNER_BACKFILL_DONE))
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning("mempalace owner backfill marker not removed (pass stays owed): %s", type(exc).__name__)
+        return False
+    return True
+
+
 def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
     """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the
     member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
@@ -4446,14 +4461,20 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
     written to a 0600 file beside the done-marker BEFORE the update, so the step can be undone. Logs a COUNT only. The done-marker
     is written only after every update succeeded: a failure part-way leaves no marker and the next start retries (rows already
     given a ``user_id`` are then no longer targets). ``force``: run a pass even though the marker exists (v1 has just re-tagged rows
-    this process, which may have made new wing-only rows). Never raises; returns the count, or None when it did not finish. Whether
+    this process, which may have made new wing-only rows); a forced pass first removes the old marker and clears the in-process
+    done-bool, so only a fully confirmed pass leaves a marker (if the marker cannot be removed, it returns None). Never raises; returns the count, or None when it did not finish. Whether
     lookups may rely on it is the start-up chain's call (``main._owner_backfill_chain`` -> ``memory_service`` done-bool)."""
     base = data_dir or _MEMPALACE_DATA
     done = os.path.join(base, _OWNER_BACKFILL_DONE)
     if not force and os.path.exists(done):     # the start-up check (in a thread): already complete
         return 0
     try:
-        from memory_service import MemoryService, collection_op, get_drawers_collection
+        from memory_service import MemoryService, collection_op, get_drawers_collection, mark_owner_backfill_done
+
+        if force:     # the old marker goes BEFORE any scan or write: a pass that fails from here on leaves no marker to trust
+            mark_owner_backfill_done(False)
+            if not invalidate_owner_backfill_marker(base):
+                return None
 
         def scan(c) -> list:
             found: list = []

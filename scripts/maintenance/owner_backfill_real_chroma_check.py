@@ -12,7 +12,9 @@ and deletes it at the end. It never opens the live store. Rows use invented ids.
 Asserts: only the wing-only row and the blank-``user_id`` (``""``) row on a member's wing gain ``user_id``; their documents,
 embeddings and other keys are unchanged; the owned row and the ``"zoe"``-wing ownerless rows are byte-identical; the ids file holds
 only those ids, mode 0600; a second run (marker) and a forced
-pass are no-ops; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status. Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
+pass are no-ops; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status; a forced
+pass that fails part-way leaves no marker, so after a restart the unforced pass scans again and gives the re-tagged row its owner.
+Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
 """
 from __future__ import annotations
 
@@ -114,6 +116,26 @@ def main() -> int:
         mid = snap()["demo-owned"]
         MemoryService.stamp_owner_on_wing_only_rows_sync(col, [("demo-owned", "demo-member")])
         check("a rejected row keeps its status and words", snap()["demo-owned"] == mid)
+        # a FORCED pass (v1 re-tagged a row this start) that fails part-way, then a restart: the old marker went first, so the
+        # next (unforced) start scans again and finishes, instead of trusting a stale marker
+        marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+        col.add(ids=["demo-moved"], documents=["User keeps demo bees"], metadatas=[{"wing": "zoe", "status": "approved"}],
+                embeddings=[[0.1, 0.2, 0.3]])
+        col.update(ids=["demo-moved"], metadatas=[{"wing": "demo-member"}])         # what v1 does: wing only, no user_id
+
+        class _FailingUpdate:                                                         # the real collection, but its update fails
+            def get(self, **kw):
+                return col.get(**kw)
+
+            def update(self, **_kw):
+                raise RuntimeError("store hiccup")
+        check("a failed forced pass does not finish",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=_FailingUpdate(), force=True) is None)
+        check("a failed forced pass leaves no marker", not os.path.exists(marker))
+        check("after a restart the unforced pass scans again and finishes",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1 and os.path.exists(marker))
+        moved = col.get(ids=["demo-moved"], include=["metadatas"])["metadatas"][0]
+        check("the re-tagged row now has its owner", moved.get("user_id") == "demo-member" and moved.get("wing") == "demo-member")
         print("ALL PASS" if all(results) else "SOME FAILED")
         return 0 if all(results) else 1
     finally:

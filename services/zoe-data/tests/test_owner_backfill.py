@@ -250,9 +250,13 @@ def test_a_row_still_unmigrated_after_the_pass_writes_no_marker(svc, store):  # 
 # ── the start-up chain (``main._owner_backfill_chain``): v1's gate, then v2, whatever v1 said ──────────────────────────────
 
 def _chain(backfill):
+    """The chain, then what the single-flight runner (``memory_service.start_owner_backfill``) does with its result."""
     import main
+    import memory_service
 
-    return run(main._owner_backfill_chain(backfill=backfill))
+    done = run(main._owner_backfill_chain(backfill=backfill))
+    memory_service.mark_owner_backfill_done(done)
+    return done
 
 
 @pytest.fixture
@@ -312,3 +316,140 @@ def test_a_failed_forced_pass_keeps_forcing_until_one_completes(fresh_chain, mon
     assert _chain(lambda force=False: forces.append(force) or 0) is True          # the retry still forces
     assert _chain(lambda force=False: forces.append(force) or 0) is True          # then back to normal
     assert forces == [True, True, False]
+
+
+# ── a pass owed is recorded by the ABSENCE of v2's marker, so a failed pass or a crash survives a restart ──────────────────
+
+def _fake_db(flag_rows, inserts):
+    import contextlib
+
+    class _DB:
+        async def execute_fetchall(self, _sql, _params):
+            return flag_rows
+
+        async def execute(self, _sql, params):
+            inserts.append(params)
+
+    @contextlib.asynccontextmanager
+    async def ctx():
+        yield _DB()
+    return ctx
+
+
+def _v1_retag(col, data):
+    """v1 as the gate runs it: wing "zoe" -> the member's wing (``wing`` only, never ``user_id``), then its own flag."""
+    for _doc, meta in col.rows.values():
+        if meta.get("wing") == "zoe":
+            meta["wing"] = UID
+    os.makedirs(data, exist_ok=True)
+    open(os.path.join(data, ".migration_v1_done"), "w").close()
+
+
+def _gate(main, col, data, *, db_flag, report, invalidate=None):
+    inserts = []
+    ok = run(main._run_mempalace_migration_gate(
+        get_db_ctx=_fake_db([("true",)] if db_flag else [], inserts), migrate=lambda: _v1_retag(col, data),
+        flag_path=os.path.join(data, ".migration_v1_done"), report=report, invalidate=invalidate))
+    return ok, inserts
+
+
+def _restart(main, monkeypatch):
+    """A new process on the same store dir: nothing in memory survives (v1-ran fact, done-bool)."""
+    import memory_service
+
+    monkeypatch.setitem(main._OWNER_CHAIN, "v1_ran", False)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+
+
+def _unforced_chain(col, data, forces):
+    return _chain(lambda force=False: forces.append(force) or zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force))
+
+
+def test_a_failed_forced_pass_then_a_restart_scans_again_and_the_row_is_forgettable(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    import memory_service
+
+    col, data = store
+    early = _wing_only(svc, text="User bakes demo bread")
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1          # an earlier start: v2's marker exists
+    marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+    moved = _wing_only(svc, wing="zoe")
+    _v1_retag(col, data)                                                            # v1 ran this start: a new wing-only row
+    _start(fresh_chain, {"ran": True}, monkeypatch)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+    real_update = col.update
+
+    def broken(**_kw):
+        raise RuntimeError("store hiccup")
+    col.update = broken
+    assert _chain(lambda force=False: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force)) is False
+    assert not os.path.exists(marker)                                               # the old marker went first
+    assert memory_service.owner_backfill_done() is False
+    col.update = real_update
+    _restart(fresh_chain, monkeypatch)
+    forces = []
+    assert _unforced_chain(col, data, forces) is True and forces == [False]
+    assert col.rows[moved.id][1]["user_id"] == UID and os.path.exists(marker)
+    ids = open(os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)).read().split()
+    assert early.id in ids and moved.id in ids                                      # appended, earlier ids kept
+    assert run(pa.forget_it(UID, _explained(moved.id), svc=svc)).startswith("Done - I forgot")
+
+
+def test_v1_ran_but_the_process_died_before_v2_started_so_the_next_start_runs_v2(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0          # an earlier start: v2's marker exists
+    moved = _wing_only(svc, wing="zoe")
+    report = {}
+    ok, inserts = _gate(fresh_chain, col, data, db_flag=False, report=report)
+    assert ok is True and report == {"ran": True} and len(inserts) == 1           # v1 ran and its DB flag is set
+    assert not os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))  # ...and v2's marker is gone: a pass is owed
+    # the process dies here, before v2 starts; the next start: the DB flag skips v1, nothing in memory says v1 ran
+    _restart(fresh_chain, monkeypatch)
+    report = {}
+    ok, inserts = _gate(fresh_chain, col, data, db_flag=True, report=report)
+    assert ok is True and report == {} and inserts == []
+    _start(fresh_chain, report, monkeypatch)
+    forces = []
+    assert _unforced_chain(col, data, forces) is True and forces == [False]
+    assert col.rows[moved.id][1]["user_id"] == UID
+    assert run(pa.forget_it(UID, _explained(moved.id), svc=svc)).startswith("Done - I forgot")
+
+
+def test_a_completed_pass_leaves_a_marker_and_the_next_start_does_no_scan(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    _wing_only(svc)
+    _start(fresh_chain, {}, monkeypatch)
+    assert _unforced_chain(col, data, []) is True
+    assert os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
+    _restart(fresh_chain, monkeypatch)
+    ok, _ins = _gate(fresh_chain, col, data, db_flag=True, report={},
+                     invalidate=lambda _d: pytest.fail("v1 did not run: the marker stays"))
+    assert ok is True
+    calls = []
+    col.get = lambda **kw: calls.append(kw)
+    assert _unforced_chain(col, data, []) is True and calls == []
+
+
+def test_a_marker_that_cannot_be_removed_is_never_trusted(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    import memory_service
+
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0
+    marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+    real_remove = os.remove
+
+    def stuck(path, *a, **kw):
+        if os.path.basename(path) == zoe_agent._OWNER_BACKFILL_DONE:
+            raise PermissionError("read-only")
+        return real_remove(path, *a, **kw)
+    monkeypatch.setattr(zoe_agent.os, "remove", stuck)
+    # the forced pass: not done, no scan, the in-process bool cleared
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+    calls = []
+    real_get = col.get
+    col.get = lambda **kw: calls.append(kw) or real_get(**kw)
+    _start(fresh_chain, {"ran": True}, monkeypatch)
+    assert _chain(lambda force=False: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force)) is False
+    assert calls == [] and memory_service.owner_backfill_done() is False and os.path.exists(marker)
+    # v1's gate: the DB flag is deferred, so the next start runs the gate (and the removal) again
+    ok, inserts = _gate(fresh_chain, col, data, db_flag=False, report={})
+    assert ok is False and inserts == []

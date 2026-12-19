@@ -970,7 +970,7 @@ def _start_owner_backfill(v1_report: dict, start=None) -> bool:
         return False
 
 
-async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None, report=None) -> bool:
+async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None, report=None, invalidate=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
     The expensive ChromaDB re-tag only runs on first startup. ``migrate``
@@ -980,7 +980,12 @@ async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path
     permanently skipped on every future restart. Returns True when the DB gate
     flag is (or already was) set. ``report`` (a dict): ``report["ran"] = True``
     when THIS call ran the migration (not merely found the DB flag), so the owner
-    backfill knows v1 may have made new wing-only rows.
+    backfill knows v1 may have made new wing-only rows. Before the DB gate flag is
+    written, v2's done-marker (beside v1's flag) is removed (``invalidate``,
+    default ``zoe_agent.invalidate_owner_backfill_marker``): its absence records
+    durably that a v2 pass is owed, so a process that dies before v2 runs still
+    scans on the next start. If it cannot be removed, the DB flag is deferred
+    (v1 is a no-op next start and the removal is retried).
     """
     if get_db_ctx is None:
         from db_pool import get_db_ctx as get_db_ctx  # noqa: PLW0127
@@ -1000,6 +1005,11 @@ async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path
     await asyncio.get_event_loop().run_in_executor(None, migrate)
     if report is not None:
         report["ran"] = True
+    if invalidate is None:
+        from zoe_agent import invalidate_owner_backfill_marker as invalidate
+    if not invalidate(os.path.dirname(flag_path)):
+        logger.warning("MemPalace migration: owner backfill marker not cleared; deferring DB gate flag so it retries next startup")
+        return False
 
     if not os.path.exists(flag_path):
         logger.warning(
