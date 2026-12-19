@@ -4451,6 +4451,36 @@ def invalidate_owner_backfill_marker(data_dir: Optional[str] = None) -> bool:
     return True
 
 
+def _v1_flag_fingerprint(base: str) -> Optional[str]:
+    """Identity of v1's done-flag (``.migration_v1_done``, beside v2's marker): inode, mtime, ctime and size, or None when it is
+    absent or unreadable. v1 writes that flag only when it is absent and only after its re-tag, so a v1 that ran since a v2 pass
+    shows up as a different fingerprint (a new file), whatever the clock did. Read-only."""
+    try:
+        st = os.stat(os.path.join(base, os.path.basename(_MIGRATION_DONE_FLAG)))
+    except OSError:
+        return None
+    return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_size}"
+
+
+def owner_backfill_marker_stale(data_dir: Optional[str] = None) -> bool:
+    """Can v2's done-marker NOT be trusted because v1 may have re-tagged rows since it was written? True when the v1 flag it
+    recorded differs from the v1 flag now, or the relation cannot be established (the marker records none, either flag is
+    unreadable, or the v1 flag is absent - a v1 that failed part-way leaves rows re-tagged and no flag): the safe direction, a
+    forced pass (idempotent). False when there is no marker (nothing to trust; the pass scans anyway). This is what catches a v1
+    that ran while the provenance answers were off (its gate then leaves the marker alone, exactly as main). Read-only, sync."""
+    base = data_dir or _MEMPALACE_DATA
+    try:
+        with open(os.path.join(base, _OWNER_BACKFILL_DONE)) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    seen = next((ln[3:].strip() for ln in text.splitlines() if ln.startswith("v1 ")), None)
+    now = _v1_flag_fingerprint(base)
+    return seen is None or now is None or seen != now
+
+
 def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
     """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the
     member-scoped reads that match ``user_id`` (``MemoryService.list_own_rows_strict``) reach it. Sync - run it in a thread.
@@ -4462,12 +4492,16 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
     is written only after every update succeeded: a failure part-way leaves no marker and the next start retries (rows already
     given a ``user_id`` are then no longer targets). ``force``: run a pass even though the marker exists (v1 has just re-tagged rows
     this process, which may have made new wing-only rows); a forced pass first removes the old marker and clears the in-process
-    done-bool, so only a fully confirmed pass leaves a marker (if the marker cannot be removed, it returns None). Never raises; returns the count, or None when it did not finish. Whether
+    done-bool, so only a fully confirmed pass leaves a marker (if the marker cannot be removed, it returns None). The marker
+    records v1's flag as seen before the scan; an unforced run whose marker is stale (``owner_backfill_marker_stale``: v1 ran
+    since, e.g. while the provenance answers were off, or that cannot be established) runs forced. Never raises; returns the count, or None when it did not finish. Whether
     lookups may rely on it is the start-up chain's call (``main._owner_backfill_chain`` -> ``memory_service`` done-bool)."""
     base = data_dir or _MEMPALACE_DATA
     done = os.path.join(base, _OWNER_BACKFILL_DONE)
-    if not force and os.path.exists(done):     # the start-up check (in a thread): already complete
-        return 0
+    if not force and os.path.exists(done):     # the start-up check (in a thread): already complete...
+        if not owner_backfill_marker_stale(base):
+            return 0
+        force = True                           # ...unless v1 changed its flag since this marker (or that cannot be told): run forced
     try:
         from memory_service import MemoryService, collection_op, get_drawers_collection, mark_owner_backfill_done
 
@@ -4475,6 +4509,7 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
             mark_owner_backfill_done(False)
             if not invalidate_owner_backfill_marker(base):
                 return None
+        v1_seen = _v1_flag_fingerprint(base)     # BEFORE the scan: the marker vouches only for re-tags v1 finished by now
 
         def scan(c) -> list:
             found: list = []
@@ -4506,7 +4541,7 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
                 raise RuntimeError("a wing-only row is still unmigrated after the pass")
         os.makedirs(base, exist_ok=True)
         with open(done, "w") as fh:
-            fh.write(f"backfilled {len(targets)} rows\n")
+            fh.write(f"backfilled {len(targets)} rows\nv1 {v1_seen or '-'}\n")
         logger.info("mempalace: owner backfill set user_id on %d wing-only rows", len(targets))
         return len(targets)
     except ImportError:

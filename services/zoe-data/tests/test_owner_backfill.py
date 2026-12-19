@@ -48,7 +48,18 @@ def store(svc, tmp_path):  # noqa: F811 - the imported fixture
         hi = None if limit is None else lo + limit
         return {k: v[lo:hi] for k, v in out.items()}
     col.update, col.get = update, get
-    return col, str(tmp_path / "palace")
+    data = str(tmp_path / "palace")
+    _old_v1_flag(data)
+    return col, data
+
+
+def _old_v1_flag(data):
+    """v1's done-flag as an earlier start left it (v1 ran long ago), beside where v2's marker goes."""
+    os.makedirs(data, exist_ok=True)
+    path = os.path.join(data, ".migration_v1_done")
+    with open(path, "w") as fh:
+        fh.write("migrated 0 records\n")
+    os.utime(path, (1_000_000_000, 1_000_000_000))
 
 
 def _wing_only(svc, *, wing=UID, text=ROW_SISTER):  # noqa: F811
@@ -224,6 +235,7 @@ def test_the_backfill_on_a_real_chroma_store_adds_only_user_id(tmp_path):
                 for rid, doc, meta, emb in zip(got["ids"], got["documents"], got["metadatas"], got["embeddings"])}
     before = snapshot()
     data = str(tmp_path / "palace")
+    _old_v1_flag(data)
     assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1
     after = snapshot()
     doc, meta, emb = after["demo-wing-only"]
@@ -267,10 +279,11 @@ def fresh_chain(monkeypatch):
     return main
 
 
-def _start(main, report, monkeypatch, flag="1"):
-    monkeypatch.setenv("ZOE_MEMORY_PROVENANCE_ANSWERS", flag)
+def _start(main, report, monkeypatch):
+    """What ``_run_mempalace_startup`` does after v1 with the provenance answers ON."""
+    monkeypatch.setenv("ZOE_MEMORY_PROVENANCE_ANSWERS", "1")
     started = []
-    assert main._start_owner_backfill(report, start=lambda: started.append(1)) is (flag != "0")
+    assert main._start_owner_backfill(report, start=lambda: started.append(1)) is True
     return started
 
 
@@ -286,11 +299,143 @@ def test_v1_failing_or_false_does_not_block_v2(fresh_chain, svc, store, monkeypa
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")   # strict and available
 
 
-def test_with_the_provenance_answers_off_start_up_starts_no_backfill(fresh_chain, monkeypatch):
+def _spy_startup(main, monkeypatch, flag):
+    """Run ``main._run_mempalace_startup`` with the gate and the v2 start replaced by recorders; returns (gate calls, v2 starts,
+    flag reads, modules newly imported)."""
+    import sys
+
+    monkeypatch.setenv("ZOE_MEMORY_PROVENANCE_ANSWERS", flag)
+    gates, starts, reads = [], [], []
+
+    async def gate(*a, **kw):
+        gates.append((a, kw))
+        return True
+    real_env_bool = main.env_bool
+
+    def env_bool(*a, **kw):
+        reads.append(a)
+        return real_env_bool(*a, **kw)
+    monkeypatch.setattr(main, "_run_mempalace_migration_gate", gate)
+    monkeypatch.setattr(main, "_start_owner_backfill", lambda *a, **kw: starts.append(a) or True)
+    monkeypatch.setattr(main, "env_bool", env_bool)
+    before = set(sys.modules)
+    run(main._run_mempalace_startup())
+    return gates, starts, reads, set(sys.modules) - before
+
+
+def test_with_the_provenance_answers_off_start_up_is_mains_v1_call_exactly(fresh_chain, monkeypatch):
+    """OFF: one lone flag read, then ``_run_mempalace_migration_gate()`` with NO arguments (main's call: no report, so no marker
+    removal and no deferral), no v2 registered or started, nothing imported."""
     import memory_service
 
-    assert _start(fresh_chain, {"ran": True}, monkeypatch, flag="0") == []
-    assert memory_service._OWNER_BACKFILL_RUNNER is fresh_chain._owner_backfill_chain   # registered for a later lookup
+    runner = memory_service._OWNER_BACKFILL_RUNNER
+    gates, starts, reads, imported = _spy_startup(fresh_chain, monkeypatch, "0")
+    assert gates == [((), {})] and starts == [] and imported == set()
+    assert reads == [("ZOE_MEMORY_PROVENANCE_ANSWERS", True)]
+    assert memory_service._OWNER_BACKFILL_RUNNER is runner and fresh_chain._OWNER_CHAIN["v1_ran"] is False
+
+
+def test_with_the_provenance_answers_off_an_error_in_v1_reaches_the_lifespan_handler_as_on_main(fresh_chain, monkeypatch):
+    monkeypatch.setenv("ZOE_MEMORY_PROVENANCE_ANSWERS", "0")
+
+    async def gate(*a, **kw):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(fresh_chain, "_run_mempalace_migration_gate", gate)
+    monkeypatch.setattr(fresh_chain, "_start_owner_backfill", lambda *a, **kw: pytest.fail("v2 started with the flag off"))
+    with pytest.raises(RuntimeError):
+        run(fresh_chain._run_mempalace_startup())
+
+
+def test_with_the_provenance_answers_on_v1_reports_and_v2_starts(fresh_chain, monkeypatch):
+    gates, starts, reads, _imported = _spy_startup(fresh_chain, monkeypatch, "1")
+    assert [kw for _a, kw in gates] == [{"report": {}}] and starts == [({},)]
+    assert reads == [("ZOE_MEMORY_PROVENANCE_ANSWERS", True)]
+
+
+def test_with_the_provenance_answers_off_v1_leaves_the_marker_and_writes_its_db_flag_even_if_removal_would_fail(
+        fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    """Main's gate: v1 runs, v2's marker is NOT touched (even a removal that would fail cannot defer v1's DB flag)."""
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0          # an earlier start: v2's marker exists
+    marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+    real_remove = os.remove
+
+    def stuck(path, *a, **kw):
+        if os.path.basename(path) == zoe_agent._OWNER_BACKFILL_DONE:
+            raise PermissionError("read-only")
+        return real_remove(path, *a, **kw)
+    monkeypatch.setattr(zoe_agent.os, "remove", stuck)
+    ok, inserts = _gate(fresh_chain, col, data, db_flag=False, report=None)
+    assert ok is True and len(inserts) == 1 and os.path.exists(marker)
+
+
+def _lookup_chain(main, col, data, monkeypatch, passes):
+    """A new process with the flag ON: the chain registered on this temp store, not done yet, so the first lookup starts it."""
+    import memory_service
+
+    _restart(main, monkeypatch)
+    real = zoe_agent.backfill_owner_user_id
+
+    def bf(force=False):
+        passes.append(force)
+        return real(data_dir=data, col=col, force=force)
+    memory_service.set_owner_backfill_runner(lambda: main._owner_backfill_chain(backfill=bf))
+
+
+def test_flag_on_after_a_v1_that_ran_with_the_flag_off_the_first_lookup_runs_v2_forced(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0          # flag on once: v2's marker exists
+    marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+    moved = _wing_only(svc, wing="zoe")
+    ok, _ins = _gate(fresh_chain, col, data, db_flag=False, report=None)          # a flag-OFF start: v1 runs, marker untouched
+    assert ok is True and os.path.exists(marker) and "user_id" not in col.rows[moved.id][1]
+    assert zoe_agent.owner_backfill_marker_stale(data) is True
+    passes, scans = [], []
+    _lookup_chain(fresh_chain, col, data, monkeypatch, passes)                    # flag ON next start: DB flag skips v1
+    real_get = col.get
+    col.get = lambda **kw: scans.append(1) or real_get(**kw)
+    assert run(pa.forget_it(UID, _explained(moved.id), svc=svc)).startswith("Done - I forgot")
+    assert passes == [False] and scans                                             # the chain did not know; the marker said stale
+    assert col.rows[moved.id][1]["user_id"] == UID
+    assert zoe_agent.owner_backfill_marker_stale(data) is False                    # the new marker vouches for this v1
+
+
+def test_flag_on_with_a_marker_newer_than_v1_v2_is_not_re_run(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    ref = _wing_only(svc)
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1          # after v1 (long ago): marker newer than v1
+    passes, scans = [], []
+    _lookup_chain(fresh_chain, col, data, monkeypatch, passes)
+    real_get = col.get
+
+    def get(**kw):
+        if kw.get("include") == ["metadatas"] and "where" not in kw and "ids" not in kw:   # v2's metadata-only paged scan
+            scans.append(1)
+        return real_get(**kw)
+    col.get = get
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")
+    assert passes == [False] and scans == []
+
+
+@pytest.mark.parametrize("case", ["no v1 line", "v1 flag absent", "v1 flag replaced"])
+def test_a_marker_whose_relation_to_v1_cannot_be_trusted_is_stale(store, case):
+    _col, data = store
+    marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+    flag = os.path.join(data, ".migration_v1_done")
+    assert zoe_agent.owner_backfill_marker_stale(data) is False                    # no marker: nothing to trust
+    with open(marker, "w") as fh:
+        fh.write(f"backfilled 0 rows\nv1 {zoe_agent._v1_flag_fingerprint(data)}\n")
+    assert zoe_agent.owner_backfill_marker_stale(data) is False
+    if case == "no v1 line":
+        with open(marker, "w") as fh:
+            fh.write("backfilled 0 rows\n")
+    elif case == "v1 flag absent":
+        os.remove(flag)
+    else:
+        os.remove(flag)
+        _old_v1_flag(data)
+        os.utime(flag, (1_000_000_001, 1_000_000_001))
+    assert zoe_agent.owner_backfill_marker_stale(data) is True
 
 
 def test_a_v1_that_ran_this_start_forces_a_v2_pass_despite_its_old_marker(fresh_chain, svc, store, monkeypatch):  # noqa: F811
@@ -342,7 +487,11 @@ def _v1_retag(col, data):
         if meta.get("wing") == "zoe":
             meta["wing"] = UID
     os.makedirs(data, exist_ok=True)
-    open(os.path.join(data, ".migration_v1_done"), "w").close()
+    flag = os.path.join(data, ".migration_v1_done")
+    if os.path.exists(flag):            # v1 runs only when its flag is absent (someone removed it): it writes a NEW one
+        os.remove(flag)
+    with open(flag, "w") as fh:
+        fh.write("migrated 1 records\n")
 
 
 def _gate(main, col, data, *, db_flag, report, invalidate=None):

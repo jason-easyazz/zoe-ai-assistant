@@ -12,7 +12,7 @@ and deletes it at the end. It never opens the live store. Rows use invented ids.
 Asserts: only the wing-only row and the blank-``user_id`` (``""``) row on a member's wing gain ``user_id``; their documents,
 embeddings and other keys are unchanged; the owned row and the ``"zoe"``-wing ownerless rows are byte-identical; the ids file holds
 only those ids, mode 0600; a second run (marker) and a forced
-pass are no-ops; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status; a forced
+pass are no-ops; a v1 flag rewritten since the marker makes it stale and the next run is a forced pass; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status; a forced
 pass that fails part-way leaves no marker, so after a restart the unforced pass scans again and gives the re-tagged row its owner.
 Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
 """
@@ -81,6 +81,11 @@ def main() -> int:
             print(("PASS " if ok else "FAIL ") + check_label)
 
         data = os.path.join(work, "palace")
+        v1_flag = os.path.join(data, ".migration_v1_done")                  # v1 ran at an earlier start (long ago)
+        os.makedirs(data, exist_ok=True)
+        with open(v1_flag, "w") as fh:
+            fh.write("migrated 0 records\n")
+        os.utime(v1_flag, (1_000_000_000, 1_000_000_000))
         before = snap()
         check("first run touches exactly two rows", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 2)
         after = snap()
@@ -101,6 +106,13 @@ def main() -> int:
         check("ids file holds only those ids, mode 0600",
               sorted(open(ids_path).read().split()) == ["demo-empty-owner", "demo-wing-only"] and (os.stat(ids_path).st_mode & 0o777) == 0o600)
         check("second run (marker present) is a no-op", zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0)
+        check("the marker vouches for the v1 flag it saw", zoe_agent.owner_backfill_marker_stale(data) is False)
+        os.remove(v1_flag)                                                    # v1 ran again (flag off: marker left alone)
+        with open(v1_flag, "w") as fh:
+            fh.write("migrated 0 records\n")
+        check("a v1 that ran since the marker makes it stale", zoe_agent.owner_backfill_marker_stale(data) is True)
+        check("the stale marker's run is a forced pass that finds no target",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0 and not zoe_agent.owner_backfill_marker_stale(data))
         check("a forced pass finds no target",
               zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=True) == 0)
         check("store unchanged by the later runs", snap() == after)
