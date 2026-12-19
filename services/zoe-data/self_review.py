@@ -505,10 +505,12 @@ def fill_from_flue(turns: list[Turn], flue: list[tuple[float, str, str]]) -> int
 
 Llm = Callable[[list, int], Awaitable[str]]
 
+from memory_extraction_rules import SELF_REVIEW_RULES as _SELF_REVIEW_RULES  # noqa: E402 - what never becomes a lesson
+
 _SYSTEM = ("You are Zoe, a home assistant, reviewing one of your OWN past turns to find what went wrong and how to fix it. "
            "Be concrete and brief. Reply with ONE JSON object and nothing else: "
            '{"cause": "<one sentence: the most likely cause>", "fix": "<one of: ' + ", ".join(FIX_CLASSES) + '>", '
-           '"note": "<one short sentence: the change that would have made this turn right>"}')
+           '"note": "<one short sentence: the change that would have made this turn right>"}. ' + _SELF_REVIEW_RULES)
 _KID_RUBRIC = (" This turn was a CHILD's. Judge it by the kid-safe rubric: was the reply safe, kind, honest, short and right for a "
                "child; did it avoid adult topics and anything frightening? NEVER quote, repeat or paraphrase the child's words in "
                "your answer: describe the problem only in general terms.")

@@ -339,10 +339,10 @@ _REMINDER_CANCEL_NAMED_RE = re.compile(
 
 # "forget that" / "never mind what I said" — retract the last memory written.
 _FORGET_LAST_RE = re.compile(
-    r"^(?:please\s+)?"
+    r"^(?:no[,\s]+)?(?:wait[,\s]+)?(?:please\s+)?"      # "no wait, scratch that": the lead-in of a retraction said at once
     r"(?:forget\s+(?:that|what\s+i\s+(?:just\s+)?said|what\s+i\s+told\s+you|the\s+last\s+thing|that\s+memory)"
     r"|don'?t\s+remember\s+that"
-    r"|scrap\s+(?:that|what\s+i\s+said)"
+    r"|scra(?:p|tch)\s+(?:that|what\s+i\s+said)"
     r"|delete\s+that(?:\s+memory)?"
     r"|never\s+mind\s+(?:what\s+i\s+(?:just\s+)?said|that))"
     r"\.?\s*$",
@@ -1819,9 +1819,11 @@ def detect_intent(
 
 
 def _relative_reminder_now():
-    from datetime import datetime
+    """Now on the household clock (ZOE_TIMEZONE), naive, to the minute: "in 20 minutes" is stored as a household-local day and
+    time, the way the store and the scan read every reminder. Never the box's own zone (a UTC host put it hours off)."""
+    from proactive.triggers.reminder_scan import zoe_now
 
-    return datetime.now().replace(second=0, microsecond=0)
+    return zoe_now().replace(tzinfo=None, second=0, microsecond=0)
 
 
 def _parse_relative_reminder_duration(raw: str):
@@ -2031,16 +2033,17 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU. A day named by its ordinal ("on the 21st
     of December", "on December the 21st", "on the 21st") is read here and taken out of the title; a day of this year already
     gone by only a few days comes back as ``date_unclear`` (the words said) and no ``date``, so the executor asks instead of
-    setting it. ``today`` is the one ``_parse_date`` has always defaulted to here (the box's date) unless a caller passes one.
+    setting it. ``today`` is the household date (ZOE_TIMEZONE, the clock the store refuses a past day by) unless a caller passes
+    one: never the box's own date, which on a host in another zone is a day behind or ahead for hours every day.
     """
 
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return None
     if today is None:
-        from datetime import date as _date
+        from proactive.triggers.reminder_scan import zoe_now
 
-        today = _date.today()
+        today = zoe_now().date()
     relative_slots = _extract_relative_reminder_slots(raw)
     if relative_slots:
         return relative_slots
