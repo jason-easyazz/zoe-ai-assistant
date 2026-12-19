@@ -1205,3 +1205,83 @@ def test_a_failed_derived_clear_is_not_confirmed_and_saying_it_again_finishes_it
             await probe.teardown()
 
     assert not _names(run(go()), FRIEND)
+
+
+# ── the ORDER of a nameless forget: the derived erase is OWED before the first source goes (PR #2757 review) ─────────────────
+# A crash after the turn's words / the rows are gone and before ``forget_derived`` ran must leave a durable marker (no words), so the
+# next healthy ``retry_pending`` clears the copy although nothing identifies it any more. The crash is a BaseException raised AT the
+# derived step (every ``except Exception`` lets it through, as a dying process would).
+
+class _Crash(BaseException):
+    pass
+
+
+def _offers_unpooled() -> None:
+    """Bind ``pending_suggestions`` to the real (never-initialised) pool BEFORE the probe points ``db_pool.get_db_ctx`` at its SQLite
+    file: a topic forget then finds no offers, as in a lab with no database, whatever test ran before this one."""
+    import pending_suggestions  # noqa: F401
+
+
+async def _drive_crash(path: str, svc, monkeypatch, request, *, owe: bool) -> tuple:
+    _offers_unpooled()
+    probe = OpenLoops()
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    monkeypatch.setattr(memory_forget_cascade, "RETRY_DELAY_S", 0)
+    await probe.setup(monkeypatch, request)
+    try:
+        await probe.seed()
+        real = memory_forget_cascade.forget_derived
+
+        async def crash(*_a, **_k):
+            raise _Crash()
+        monkeypatch.setattr(memory_forget_cascade, "forget_derived", crash)
+        if not owe:                       # the pre-fix order: nothing owed before the sources go
+            async def nothing(*_a, **_k):
+                return None
+            monkeypatch.setattr(memory_forget_cascade, "owe_derived", nothing)
+        with pytest.raises(_Crash):
+            await _nameless_forget(path, SAID["open_loops"], svc)
+        monkeypatch.setattr(memory_forget_cascade, "forget_derived", real)      # the process is back
+        pending = await mf.pending_labels(USER, memory_forget_cascade.DERIVED_LABELS)
+        await memory_forget_cascade.retry_pending(USER)
+        return pending, await mf.pending_labels(USER, memory_forget_cascade.DERIVED_LABELS), await probe.served()
+    finally:
+        await probe.teardown()
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_crash_before_the_derived_erase_leaves_a_marker_the_retry_finishes(path, svc, ledger_env, monkeypatch, request):
+    pending, after, served = run(_drive_crash(path, svc, monkeypatch, request, owe=True))
+    assert set(pending) == set(memory_forget_cascade.DERIVED_LABELS), f"{path}: nothing owed before the sources went: {pending}"
+    assert after == [], f"{path}: the retry left {after}"
+    assert not _names(served, FRIEND), f"{path}: the loop is still served after the retry: {served!r}"
+    assert "weekend" not in " ".join(str(v) for row in ledger_env.rows.values() for v in row.values()).lower()
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_control_a_crash_with_nothing_owed_leaves_the_copy_for_good(path, svc, ledger_env, monkeypatch, request):
+    """Negative control (the pre-fix order): with ``owe_derived`` neutered the crash leaves no marker, the retry does nothing, and the
+    derived loop is still served."""
+    pending, after, served = run(_drive_crash(path, svc, monkeypatch, request, owe=False))
+    assert pending == [] and after == []
+    assert _names(served, FRIEND), f"{path}: {served!r}"
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_clean_nameless_forget_leaves_no_marker_behind(path, svc, ledger_env, monkeypatch, request):
+    """The happy path: owed up front, cleared by the derived erase - nothing pending afterwards, so no later over-forget."""
+    async def go():
+        _offers_unpooled()
+        probe = OpenLoops()
+        monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+        await probe.setup(monkeypatch, request)
+        try:
+            await probe.seed()
+            await _nameless_forget(path, SAID["open_loops"], svc)
+            return await mf.pending_labels(USER, memory_forget_cascade.DERIVED_LABELS), await probe.served()
+        finally:
+            await probe.teardown()
+
+    pending, served = run(go())
+    assert pending == [], f"{path}: {pending}"
+    assert not _names(served, FRIEND) and _names(served, KEEP), served

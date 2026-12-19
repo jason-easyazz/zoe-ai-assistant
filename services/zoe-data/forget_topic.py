@@ -420,6 +420,11 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             pass
         res.store_down = True
         return res
+    # what Zoe DERIVED from those turns and rows is OWED before the first of them goes (durable, no words): an interruption or an
+    # early return below leaves the marker, and the retry clears those stores although the turns that identify the copies are gone
+    import memory_forget_cascade
+
+    await memory_forget_cascade.owe_derived(user_id)
     try:
         # the words before the rows, like every forget: the in-flight capture of those turns cannot land
         res.turns_retracted, res.words_erased = await _erase_words(user_id, groups)
@@ -440,8 +445,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # what Zoe DERIVED from those turns and rows (summaries, loops, queued lines, promises, night notes): a topic forget writes no
     # ledger entry, so nothing walls them at serve time. Before the archive, so the member's repeat still finds the rows; a half
     # that failed has left its own durable marker (memory_forget_cascade.forget_derived).
-    import memory_forget_cascade
-
     if not (await memory_forget_cascade.forget_derived(user_id, turn_texts + row_texts,
                                                        also=lambda text: row_matches(groups, text))).complete:
         plan.failed()

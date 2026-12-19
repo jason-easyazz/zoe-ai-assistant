@@ -30,7 +30,11 @@ A store can be reached by one path and not the other; that asymmetry is what `st
 
 A **nameless** forget (a turn, a topic, a row: `memory_forget_cascade.forget_derived`) writes no ledger entry. A derived step it could
 not clear leaves a wordless `derived_<step>` marker; `retry_pending` (nightly pre-read, next forget) then clears that store for the
-member whole, the safe over-forget, since the forgotten words were never stored.
+member whole, the safe over-forget, since the forgotten words were never stored. The obligation is written FIRST: before the
+forget removes its first source (a turn's words, a row) `owe_derived` marks every `derived_<step>` pending, and `forget_derived`
+clears only the markers that forget set, once their stores are clear. A crash or an early return in between leaves the markers, so
+the retry finishes the erase although nothing identifies the copies any more. A `derived_database` marker stays until both of its
+substeps (open loops, proactive candidates) succeed.
 
 ## Local utterance-text logs (A6)
 

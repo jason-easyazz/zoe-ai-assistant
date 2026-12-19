@@ -4854,6 +4854,10 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("memory_forget_last: plan not parked (%s)", type(exc).__name__)
         return FORGET_STORE_DOWN_REPLY
+    # what Zoe DERIVED from the turn is OWED before the first row or word goes (durable, no words): an interruption or an early
+    # return below leaves the marker, and the retry clears those stores although the words that would identify the copies are gone
+    import memory_forget_cascade
+    await memory_forget_cascade.owe_derived(user_id)
     gone: list = []
     failed = 0
 
@@ -4942,7 +4946,6 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         logger.warning("memory_forget_last: value registry erase failed (%s)", type(exc).__name__)
         failed += 1
     try:    # what Zoe DERIVED from the turn (summaries, loops, queued lines, promises, night notes): no ledger entry walls those
-        import memory_forget_cascade
         if not (await memory_forget_cascade.forget_derived(user_id, [text, *(r.text or "" for r in gone)])).complete:
             plan.failed()
             failed += 1

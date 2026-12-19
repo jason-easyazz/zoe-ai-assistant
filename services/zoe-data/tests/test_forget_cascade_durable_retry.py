@@ -509,3 +509,98 @@ async def test_without_the_derived_marker_nothing_redoes_the_erase_break_the_fix
         assert await _alive(db, "open_loops", UW + " AND resolved IS NOT TRUE") == 2
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_database_retry_keeps_its_marker_while_a_substep_still_fails(ledger_env):
+    """PR #2757 review: ``derived_database`` pending (the connection failed), the retry reaches the database but the open-loops
+    substep fails again. The marker must stay - the connection "succeeding" says nothing about the loops - until a retry clears them.
+    Red before the fix: the marker was cleared and the loops stayed open with no retry owed."""
+    db = await open_forgotten_db()
+    try:
+        await _seed_derived(db)
+        assert await cascade._mark_pending(USER, ["derived_database"])
+        await cascade.retry_pending(USER, db=_FlakyDb(db, "FROM open_loops"))
+        assert await _alive(db, "open_loops", UW + " AND resolved IS NOT TRUE") == 2
+        assert "derived_database" in await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS)
+        await cascade.retry_pending(USER, db=db)
+        assert await _alive(db, "open_loops", UW + " AND resolved IS NOT TRUE") == 0
+        assert await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS) == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_one_substep_clearing_never_clears_the_other_substeps_marker(ledger_env):
+    db = await open_forgotten_db()
+    try:
+        await _seed_derived(db)
+        assert await cascade._mark_pending(USER, ["derived_open_loops", "derived_proactive_candidates"])
+        await cascade.retry_pending(USER, db=_FlakyDb(db, "FROM open_loops"))
+        assert await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS) == ["derived_open_loops"]
+        assert await _alive(db, "proactive_candidates", UW) == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_forget_that_owes_and_succeeds_leaves_no_marker(ledger_env):
+    """The happy path: ``owe_derived`` before the sources, ``forget_derived`` clean -> nothing pending afterwards."""
+    db = await open_forgotten_db()
+    try:
+        await _seed_derived(db)
+        await cascade.owe_derived(USER)
+        assert set(await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS)) == set(cascade.DERIVED_LABELS)
+        assert (await cascade.forget_derived(USER, [_SAID], db=db, night=False)).complete
+        assert await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS) == []
+        assert "dana" not in _backend_text(ledger_env) and "weekend" not in _backend_text(ledger_env)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_owed_step_that_fails_keeps_its_marker_and_the_others_clear(ledger_env):
+    db = await open_forgotten_db()
+    try:
+        await _seed_derived(db)
+        await cascade.owe_derived(USER)
+        assert not (await cascade.forget_derived(USER, [_SAID], db=_FlakyDb(db, "FROM open_loops"), night=False)).complete
+        assert set(await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS)) == {"derived_open_loops", "derived_database"}
+        await cascade.retry_pending(USER, db=db)
+        assert await _alive(db, "open_loops", UW + " AND resolved IS NOT TRUE") == 0
+        assert await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS) == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_forgets_marker_is_not_cleared_by_a_later_success(ledger_env):
+    """A marker already pending when this forget owes is another forget's obligation: this forget's success leaves it."""
+    db = await open_forgotten_db()
+    try:
+        await _seed_derived(db)
+        assert await cascade._mark_pending(USER, ["derived_open_loops"])
+        await cascade.owe_derived(USER)
+        assert (await cascade.forget_derived(USER, ["something else entirely said"], db=db, night=False)).complete
+        assert await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS) == ["derived_open_loops"]
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_crash_after_owing_leaves_markers_the_retry_finishes(ledger_env):
+    """The sources went and the process stopped before ``forget_derived``: the markers owed up front are there, and the next
+    healthy pass clears the member's loops (never another member's) and every marker. Control: without ``owe_derived`` (the pre-fix
+    order) nothing is pending and the retry does nothing - see the completeness probe's crash controls."""
+    db = await open_forgotten_db()
+    try:
+        await _seed_derived(db)
+        await cascade.owe_derived(USER)
+        # ... sources removed, then the crash: forget_derived never runs
+        assert set(await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS)) == set(cascade.DERIVED_LABELS)
+        assert await cascade.retry_pending(USER, db=db) is not None
+        assert await _alive(db, "open_loops", UW + " AND resolved IS NOT TRUE") == 0
+        assert await _alive(db, "open_loops", OW + " AND resolved IS NOT TRUE") == 1
+        assert await memory_forgotten.pending_labels(USER, cascade.DERIVED_LABELS) == []
+    finally:
+        await db.close()
