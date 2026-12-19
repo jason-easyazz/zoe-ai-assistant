@@ -3597,9 +3597,7 @@ _VOICE_TURN_AT: "contextvars.ContextVar" = contextvars.ContextVar("zoe_voice_tur
 
 def _mark_voice_turn_at() -> None:
     """The turn's one read of the flag: on, note when the user's message was saved; off, nothing else (no clock read, no field)."""
-    from typed_env import flag
-
-    _VOICE_TURN_AT.set(time.time() if flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None)
+    _VOICE_TURN_AT.set(time.time() if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else None)
 
 
 _USER_TURN_SAVED: "contextvars.ContextVar[Optional[_ArrivalRow]]" = contextvars.ContextVar(
@@ -3790,12 +3788,11 @@ async def _run_voice_memory_passes(
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
         # ZOE_MEMORY_IMPLICIT_SUPERSEDE on: stamp the digest with when this turn was said, so the nightly re-read never sees this
         # turn's own rows as a later statement. Off: one flag read.
-        from typed_env import flag as _flag
         # The turn's own answer (set at arrival, when the user message was saved, and inherited by this background task): no second
         # flag read. Outside ``voice_command`` there is no answer, so the pass reads the flag once itself and stamps "now".
         _marked = _VOICE_TURN_AT.get()
         if _marked is _TURN_AT_UNSET:
-            _marked = time.time() if _flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None
+            _marked = time.time() if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else None
         # the turn's one answer goes down into the digest, which then reads the flag NOT at all (``implicit_on``)
         _turn_kw = {"implicit_on": _marked is not None, **({"turn_at": _marked} if _marked is not None else {})}
         import voice_session as _vs_strict

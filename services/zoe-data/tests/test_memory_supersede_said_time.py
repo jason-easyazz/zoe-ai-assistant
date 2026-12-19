@@ -303,33 +303,27 @@ def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
         await v._run_voice_memory_passes("I take my coffee black.", "Noted.", UID, "voice-panel-s1")
         await asyncio.sleep(0)
 
-    import typed_env
+    import os
 
-    reads: list[str] = []
-    real_flag = typed_env.flag
-
-    def counting(name, *a, **k):
-        if name == "ZOE_MEMORY_IMPLICIT_SUPERSEDE":
-            reads.append(name)
-        return real_flag(name, *a, **k)
-
-    monkeypatch.setattr(typed_env, "flag", counting)
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
 
     for flag, expect in (("1", True), ("0", False)):
-        seen.clear(); reads.clear()
+        seen.clear(); counting.reads = 0
         monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", flag)
+        counting.reads = 0                                 # setenv itself reads the key
         arrival = v._ArrivalRow("voice-panel-s1", "I take my coffee black.", UID)
         assert not hasattr(arrival, "arrived_at"), "the arrival row is exactly main's: no field, flag on or off"
         t0 = time.time()
         v._mark_voice_turn_at()                           # the turn's arrival: its ONE flag read
         marked = v._VOICE_TURN_AT.get()
-        assert len(reads) == 1
+        assert counting.reads == 1
         if expect:
             assert marked is not None and t0 <= marked <= time.time()
         else:
             assert marked is None                         # off: nothing recorded, no clock read kept
         asyncio.run(go())                                 # the memory pass inherits the turn's answer: no second read
-        assert len(reads) == 1, reads
+        assert counting.reads == 1, counting.reads
         assert len(seen) == 1, seen
         assert seen[0]["implicit_on"] is expect          # the turn's one answer goes down into the digest
         if expect:
@@ -339,15 +333,17 @@ def test_voice_capture_passes_the_turn_time_only_with_the_flag_on(monkeypatch):
 
     # outside voice_command nothing marked the turn: the pass reads the flag once itself and stamps "now"
     v._VOICE_TURN_AT.set(v._TURN_AT_UNSET)
-    seen.clear(); reads.clear()
+    seen.clear(); counting.reads = 0
     monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+    counting.reads = 0                                 # setenv itself reads the key
     t0 = time.time()
     asyncio.run(go())
-    assert len(reads) == 1 and t0 <= seen[0]["turn_at"] <= time.time()
-    reads.clear(); seen.clear()
+    assert counting.reads == 1 and t0 <= seen[0]["turn_at"] <= time.time()
+    counting.reads = 0; seen.clear()
     monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "0")
+    counting.reads = 0                                 # setenv itself reads the key
     asyncio.run(go())
-    assert len(reads) == 1 and "turn_at" not in seen[0]
+    assert counting.reads == 1 and "turn_at" not in seen[0]
 
 
 
@@ -403,7 +399,8 @@ def test_a_whole_voice_turn_reads_the_flag_once_through_the_real_digest(monkeypa
       memory_digest.run_turn_digest / _implicit_change_cue ... use the passed-down answer (``implicit_on``): no read
       memory_service.review (edit order guard) ........ only after a pure order test says it would refuse (flag-off writes never)
       memory_digest.run_memory_digest, memory_supersede nightly ... nightly only
-    Control: with ``implicit_on`` not passed down the digest reads again (2 reads, off or on)."""
+    Control: with ``implicit_on`` not passed down the digest reads again (2 reads, off or on). Flag off: an import spy (builtins.__import__)
+    sees no import of typed_env / memory_supersede / memory_temporal anywhere in the turn (fails on the code before this fix)."""
     import os
     import types as _types
 
@@ -428,8 +425,12 @@ def test_a_whole_voice_turn_reads_the_flag_once_through_the_real_digest(monkeypa
     monkeypatch.setattr(latent_intent_detector, "detect_and_store", quiet)
     monkeypatch.setattr(struggle_detector, "observe", lambda *a, **k: False)
     monkeypatch.setattr(v, "_spawn_bg", lambda coro: asyncio.get_event_loop().create_task(coro))
+    import builtins
+
     counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
     monkeypatch.setattr(os, "environ", counting)
+    spy = _ImportSpy(builtins.__import__)
+    monkeypatch.setattr(builtins, "__import__", spy)
 
     async def turn():
         v._mark_voice_turn_at()                                 # the arrival, as voice_command makes it
@@ -438,6 +439,8 @@ def test_a_whole_voice_turn_reads_the_flag_once_through_the_real_digest(monkeypa
 
     asyncio.run(turn())
     assert counting.reads == 1, counting.reads
+    if not flag_on:     # off: the arrival mark, the memory pass and the digest import no typed_env / memory_supersede / memory_temporal
+        assert spy.seen == [], spy.seen
     stamped = [m for _d, m in col.rows.values() if "said_at" in m]
     assert bool(stamped) is flag_on                             # the flag really took effect on the real digest
 
@@ -622,17 +625,24 @@ def test_nightly_repeated_statement_is_dated_by_its_latest_turn(monkeypatch, tmp
 # -- the typed chat lane: with the flag off a turn does ONE flag read and nothing else ----------------------------------------------
 
 class _ImportSpy:
-    """builtins.__import__ wrapper that records every ``typed_env`` import made from this PR's chat-turn code (``_mark_turn_at`` and the
-    memory pass) while it is installed. (Main's own ``_typed_direct_writes_on`` imports it too: not this flag's business.)"""
+    """builtins.__import__ wrapper recording every function-level import of ``typed_env``, ``memory_supersede`` or ``memory_temporal``
+    made from THIS PR's per-turn code while it is installed (a flag-off turn may do ONE flag read and execute no such import): the
+    voice arrival mark and memory pass, the chat arrival mark and memory pass, and the turn digest. Imports made by main's own
+    functions (e.g. ``typed_env`` in ``routers.chat._typed_direct_writes_on``, which already imports it on every chat turn on main,
+    or in ``memory_supersede.enabled``) are not this flag's business and are not watched: only the named PR-owned callers are."""
+
+    WATCH = ("typed_env", "memory_supersede", "memory_temporal")
+    PR_OWNED = ("_mark_voice_turn_at", "_run_voice_memory_passes", "_mark_turn_at", "_persist_memory_candidates_impl",
+                "run_turn_digest", "_implicit_change_cue")
 
     def __init__(self, real):
         self.real, self.seen = real, []
 
     def __call__(self, name, globals=None, locals=None, fromlist=(), level=0):
-        if name == "typed_env" and (globals or {}).get("__name__") == "routers.chat":
+        if name in self.WATCH:
             caller = sys._getframe(1).f_code.co_name
-            if caller in ("_mark_turn_at", "_persist_memory_candidates_impl"):
-                self.seen.append(caller)
+            if caller in self.PR_OWNED:
+                self.seen.append((name, caller))
         return self.real(name, globals, locals, fromlist, level)
 
 

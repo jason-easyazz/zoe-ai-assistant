@@ -689,6 +689,8 @@ def _implicit_change_cue(user_message: str, enabled: bool | None = None) -> str 
     else None (memory_supersede; off = the turn digest is unchanged). ``enabled`` is the caller's already-read flag
     (the turn digest reads it once); ``None`` = read it here."""
     try:
+        if enabled is False:        # the caller already read the flag: off imports nothing
+            return None
         import memory_supersede
 
         return memory_supersede.utterance_cue(user_message) if (memory_supersede.enabled() if enabled is None else enabled) else None
@@ -1000,8 +1002,12 @@ async def run_turn_digest(
     # When this turn was said (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on): the caller's ``turn_at`` (the moment the user's message was
     # saved), else the moment the digest starts. Every row it writes carries it as ``said_at``, so the nightly re-read never
     # mistakes the row for a later statement. Off: nothing is stamped (the rows are exactly main's).
-    import memory_supersede as _ms
-    implicit = _ms.enabled() if implicit_on is None else bool(implicit_on)       # the turn's one read when the caller made none
+    if implicit_on is None:                         # the turn's one read when the caller made none (the only path that imports)
+        import memory_supersede as _ms
+
+        implicit = _ms.enabled()
+    else:
+        implicit = bool(implicit_on)                # off: no import, no call
     turn_said_meta = ({"said_at": float(turn_at) if turn_at else time.time()} if implicit else {})
 
     # Nobody identified (a guest / an unrecognised voice): nothing durable is filed, for anyone. The words cannot be attributed
