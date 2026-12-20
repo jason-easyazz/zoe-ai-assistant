@@ -766,6 +766,44 @@ def test_nightly_supersedes_the_latest_said_contradiction_once(monkeypatch, tmp_
     assert [i for i, _kw in same.reviewed] == ["b-row"]                 # same said and arrival: the id decides
 
 
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_enriches_the_same_turns_unstamped_regex_row(monkeypatch, tmp_path, branch):
+    """Flag on: the regex capture of the nightly turn stamps no ``said_at`` and arrived 40 s after it, with a turn id minted from
+    the turn's words. It is the same statement, not a later one: the nightly fact reaches ``review`` (enrichment kept), and its
+    ``said_at`` is not earlier than the row's, so the store's order guard does not refuse it either. Control: the same row minted
+    from ANOTHER turn's words is a later statement and the fact is dropped as stale."""
+    base = mt.text_turn_base(NIGHT_TURN)
+
+    def regex_row(turn_base):
+        row = _later(ma.USER_STATED_DERIVED, said=False, after_s=40)
+        row.metadata["user_turn_id"] = f"{turn_base}-0"
+        return row
+
+    svc = _NightSvc([regex_row(base)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction", reconcile=("update", LATER_ID))
+    assert [i for i, _kw in svc.reviewed] == [LATER_ID] and "stale_said_earlier" not in result
+    sent = svc.reviewed[0][1]["metadata"]["said_at"]
+    assert not mt.said_before({"said_at": sent}, svc.rows[0].metadata)        # the store will not read it as said earlier
+    other = _NightSvc([regex_row(mt.text_turn_base("Something else entirely."))])
+    assert _night(monkeypatch, tmp_path, other, USER_ITEM, contradiction=branch == "contradiction",
+                  reconcile=("update", LATER_ID))["stale_said_earlier"] == 1
+
+
+def test_conflict_pairs_order_a_turns_two_rows_by_arrival():
+    """The turn digest's row is stamped with the turn's time and arrived last; the same turn's regex row is unstamped and arrived
+    first. Same turn = said together, so arrival decides, as on main: the digest row is the newer of the pair. Control: without the
+    turn's said time borrowed, the regex row (dated by its arrival, after the stamp) was the newer one."""
+    t = BASE.timestamp()
+    digest = MemoryRef(id="d1", text="User lives in Dunedin.", metadata={
+        "status": "approved", "memory_type": "fact", "said_at": t, "added_ts": t + 30, "turn_ref": "0123456789abcdef-td0"})
+    regex = MemoryRef(id="g1", text="User lives in Hobart.", metadata={
+        "status": "approved", "memory_type": "fact", "added_ts": t + 5, "user_turn_id": "0123456789abcdef-0"})
+    pairs = ms.conflict_pairs([regex, digest])
+    assert [(n.id, o.id) for n, o, _r in pairs] == [("d1", "g1")], pairs
+    regex.metadata["user_turn_id"] = "fedcba9876543210-0"                       # another turn: said (arrived) after the stamp
+    assert [(n.id, o.id) for n, o, _r in ms.conflict_pairs([regex, digest])] == [("g1", "d1")]
+
+
 # -- the typed chat lane: with the flag off a turn does ONE flag read and nothing else ----------------------------------------------
 
 class _ImportSpy:

@@ -31,6 +31,7 @@ future is an intention, not a validity, and is ignored.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import math as _math
 import datetime as _dt
 import re
@@ -450,10 +451,58 @@ def said_time(meta: Mapping[str, Any]) -> tuple[Optional[float], bool]:
     return learned_time(meta), False
 
 
-def said_order_key(meta: Mapping[str, Any], row_id: str = "") -> tuple[float, float, str]:
+#: the metadata keys that name the user turn a live writer read (``memory_extractor`` ``<base>-<i>``, ``run_turn_digest`` ``<base>-td<i>``)
+TURN_KEYS = ("user_turn_id", "turn_ref")
+_HEX = frozenset("0123456789abcdef")
+
+
+def text_turn_base(text: str) -> str:
+    """The base the live writers mint a turn's ids from: the first 16 hex of sha1 of the user's message."""
+    return hashlib.sha1(str(text or "").encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def turn_base(value: Any) -> str:
+    """The user turn a live writer's turn id names (``<16 hex>-<suffix>``), else "" (a chat_messages id, a content id, none)."""
+    base, sep, _ = str(value or "").rpartition("-")
+    return base if sep and len(base) == 16 and set(base) <= _HEX else ""
+
+
+def turn_bases(meta: Mapping[str, Any]) -> frozenset:
+    return frozenset(turn_base(meta.get(k)) for k in TURN_KEYS) - {""}
+
+
+def same_turn(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Were rows ``a`` and ``b`` written from the SAME user turn (their turn ids share the turn's base)? Such rows were said at
+    one moment, whichever arrived first, so neither is "said before" the other. (The base is the message's hash: the same words
+    said again later share it, and an edit between two identical statements is not a correction either.)"""
+    bases = turn_bases(a)
+    return bool(bases) and not bases.isdisjoint(turn_bases(b))
+
+
+def turn_said_times(metas: Iterable[Mapping[str, Any]]) -> dict:
+    """``{turn base: said_at}`` from the rows that carry both (the stamped turn digest rows): an unstamped row of the same turn
+    (its regex row) is dated by it in ``said_order_key``, so two rows of one turn tie on said time and fall back to arrival."""
+    out: dict = {}
+    for meta in metas:
+        said = num((meta or {}).get(SAID_AT))
+        if said is not None:
+            for base in turn_bases(meta or {}):
+                out.setdefault(base, said)
+    return out
+
+
+def said_order_key(meta: Mapping[str, Any], row_id: str = "", turn_said: Optional[Mapping[str, float]] = None
+                   ) -> tuple[float, float, str]:
     """A sort key that puts statements in the order they were SAID: said time, then arrival (two rows said at the
-    same instant: the one learned later is the newer), then the id (deterministic). A row with no time sorts oldest."""
+    same instant: the one learned later is the newer), then the id (deterministic). A row with no time sorts oldest.
+    ``turn_said`` (``turn_said_times`` of the rows being ordered): an unstamped row of a stamped row's turn takes that turn's
+    said time (same turn = said together; arrival decides between them, as it always did)."""
     said, _exact = said_time(meta)
+    if turn_said and num(meta.get(SAID_AT)) is None:
+        for base in turn_bases(meta):
+            if base in turn_said:
+                said = turn_said[base]
+                break
     learned = learned_time(meta)
     return (said if said is not None else float("-inf"), learned if learned is not None else float("-inf"),
             str(row_id or ""))

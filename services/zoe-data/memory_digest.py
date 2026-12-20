@@ -1624,8 +1624,11 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             # ...and when that turn was SAID: tonight's read of a morning turn must not retire what the member said this
             # afternoon (``said_after_turn``), and the row it writes carries the turn's time (``said_at``)
             # a statement repeated after a correction is dated by its LATEST turn (flag on only; flag off is the first turn as before)
-            turn_said = turn_said_at(chat_text, locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else turn_id)
+            date_id = locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else turn_id
+            turn_said = turn_said_at(chat_text, date_id)
             said_meta = {"said_at": turn_said} if turn_said is not None else None
+            # the dating turn's words (flag on): a row the live writers minted from THAT turn is not a later statement
+            turn_text = turn_content(chat_text, date_id) if later_wins else None
 
             # ── Contradiction check ──────────────────────────────────────
             # Pull the top-3 semantically similar existing facts and ask
@@ -1654,14 +1657,16 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             if later_wins:
                 # said later wins: every contradicting row is weighed before anything is written, whatever order search gave
                 contradicting = [c for c in related if await _contradicts(c)]
-                if any(later_row_wins(getattr(c, "metadata", None) or {}, c.text or "", turn_said, fact, anchor_for_write, user_id)
+                if any(later_row_wins(getattr(c, "metadata", None) or {}, c.text or "", turn_said, fact, anchor_for_write, user_id,
+                                      turn_text=turn_text)
                        for c in contradicting):
                     stale = True    # the member said a contradicting row AFTER this turn: this fact is already out of date
                     targets = []
                 else:               # supersede only the row said LATEST (said time, then arrival, then id: deterministic)
-                    from memory_temporal import said_order_key
+                    from memory_temporal import said_order_key, turn_said_times
 
-                    targets = [max(contradicting, key=lambda c: said_order_key(getattr(c, "metadata", None) or {}, c.id))
+                    by_turn = turn_said_times(getattr(c, "metadata", None) or {} for c in contradicting)
+                    targets = [max(contradicting, key=lambda c: said_order_key(getattr(c, "metadata", None) or {}, c.id, by_turn))
                                ] if contradicting else []
             for candidate in targets:
                 if not later_wins and not await _contradicts(candidate):
@@ -1676,7 +1681,7 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                         edits=fact,
                         actor="digest",
                         note="digest contradiction: superseded by newer turn",
-                        metadata=said_meta,
+                        metadata=said_for_row(said_meta, getattr(candidate, "metadata", None) or {}, turn_text),
                         # the day's USER turns (never assistant text): a verbatim user quote
                         # supports the fact, or the digest is an inference and cannot
                         # overrule what the user said
@@ -1735,7 +1740,7 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             if op == "update" and target_id:
                 target = await svc.get(target_id) if later_wins and turn_said is not None else None
                 if target is not None and later_row_wins(getattr(target, "metadata", None) or {}, target.text or "", turn_said,
-                                                         fact, anchor_for_write, user_id):
+                                                         fact, anchor_for_write, user_id, turn_text=turn_text):
                     _count_drop("digest", "said_before_current", gate=False)    # the row it would replace was said later
                     result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
                     continue
@@ -1746,7 +1751,8 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                         edits=fact,
                         actor="digest",
                         note="nightly digest supersede (QA F9)",
-                        metadata=said_meta,
+                        metadata=said_for_row(said_meta, getattr(target, "metadata", None) or {} if target is not None else {},
+                                              turn_text),
                         anchor_text=anchor_for_write,
                         source_excerpt=excerpt,
                         turn_ref=turn_id,
@@ -2293,25 +2299,58 @@ def turn_said_at(chat_text: str, turn_id: str | None) -> float | None:
     return None
 
 
-def said_after_turn(meta: dict, turn_said: float | None) -> bool:
+def turn_content(chat_text: str, turn_id: str | None) -> str | None:
+    """The words of the day's turn ``turn_id`` (``Transcript.turns``), else None."""
+    if not turn_id:
+        return None
+    return next((line for mid, line in getattr(chat_text, "turns", ()) or () if mid == turn_id), None)
+
+
+def same_turn_row(meta: dict, turn_text: str | None) -> bool:
+    """Was the stored row minted by a live writer from the turn whose words are ``turn_text`` (its turn id carries that turn's
+    base, ``memory_temporal.text_turn_base``)? The regex capture of a turn stamps no ``said_at`` and arrives after the turn: it
+    is the same statement, not a later one."""
+    if not turn_text:
+        return False
+    from memory_temporal import text_turn_base, turn_bases
+
+    return text_turn_base(turn_text) in turn_bases(meta or {})
+
+
+def said_for_row(said_meta: dict | None, meta: dict, turn_text: str | None) -> dict | None:
+    """The ``said_at`` the nightly edit of a stored row carries: the turn's time, or - when the row is that turn's own (same
+    turn, ``same_turn_row``) - no earlier than the row's own said time, so ``review(edit)`` never reads the enrichment of a
+    statement as said before it."""
+    if not said_meta or not same_turn_row(meta, turn_text):
+        return said_meta
+    from memory_temporal import said_time
+
+    row_ts, _exact = said_time(meta or {})
+    return {"said_at": max(said_meta["said_at"], row_ts)} if row_ts is not None else said_meta
+
+
+def said_after_turn(meta: dict, turn_said: float | None, turn_text: str | None = None) -> bool:
     """Was the stored row SAID after the turn the nightly digest is reading (``memory_temporal.said_time``)? A row with no
     ``said_at`` is dated by its arrival, taken as is (no invented lag: a correction made minutes after the turn must count as
-    later). False when either time is unknown:
+    later), unless the row is that turn's own (``same_turn_row``). False when either time is unknown:
     the digest then behaves as it always has."""
     from memory_temporal import said_time
 
+    if same_turn_row(meta, turn_text):
+        return False
     ts, _exact = said_time(meta or {})
     if ts is None or turn_said is None:
         return False
     return ts > turn_said
 
 
-def later_row_wins(meta: dict, text: str, turn_said: float | None, fact: str, anchor_text: str, user_id: str) -> bool:
+def later_row_wins(meta: dict, text: str, turn_said: float | None, fact: str, anchor_text: str, user_id: str, *,
+                   turn_text: str | None = None) -> bool:
     """Does a stored row said AFTER the turn (``said_after_turn``) make the nightly ``fact`` stale? Only when the row has at
     least the authority the fact would be written with (the same ``resolve_write`` the digest's ``review(edit)`` applies):
     "said later wins" orders statements of the SAME standing. A later INFERRED row never drops what the member said; the fact
     goes on to ``review``, where the authority wall decides (authority stays above time)."""
-    if not said_after_turn(meta, turn_said):
+    if not said_after_turn(meta, turn_said, turn_text):
         return False
     power = memory_authority.resolve_write("digest", fact, anchor_text=anchor_text, user_id=user_id).power
     return memory_authority.row_rank(meta or {}, text) >= power
@@ -2649,8 +2688,9 @@ async def _resolve_contradictions(svc, user_id: str, max_pairs: int = 50) -> int
     # Sort newest-first so that on contradiction we can always supersede
     # the older row and keep the newer one. "Newer" = SAID later (``said_order_key``: a row's ``said_at``, else its
     # arrival): a pendant statement approved days after it was made is not newer than what the person said since.
-    from memory_temporal import said_order_key
-    approved.sort(key=lambda r: said_order_key(r.metadata or {}, r.id), reverse=True)
+    from memory_temporal import said_order_key, turn_said_times
+    turn_said = turn_said_times(r.metadata or {} for r in approved)     # same-turn rows tie on said time: arrival decides
+    approved.sort(key=lambda r: said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
     for i, newer in enumerate(approved):
         # Re-read newer's status in case an earlier iteration superseded
         # it already.

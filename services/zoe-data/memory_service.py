@@ -442,25 +442,6 @@ _TICK_READ_POLL_S = 0.05
 _PROMPT_READS = [0]   # prompt reads in flight in this process (load_for_prompt / search); counted only while deferring
 
 
-_TURN_KEYS = ("user_turn_id", "turn_ref")
-_HEX = frozenset("0123456789abcdef")
-
-
-def _turn_base(value: Any) -> str:
-    """The user turn a live writer's turn id names: ``<first 16 hex of sha1(user message)>-<suffix>`` (``memory_extractor``
-    ``-<idx>``, ``run_turn_digest`` ``-td<idx>``), else "" (a chat_messages id, a content id, none)."""
-    base, sep, _ = str(value or "").rpartition("-")
-    return base if sep and len(base) == 16 and set(base) <= _HEX else ""
-
-
-def _same_turn(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    """Were rows ``a`` and ``b`` written from the SAME user turn (their turn ids share the turn's base)? Such rows were said at
-    one moment, whichever arrived first, so neither is "said before" the other. (The base is the message's hash: the same words
-    said again later share it, and an edit between two identical statements is not a correction either.)"""
-    bases = {_turn_base(a.get(k)) for k in _TURN_KEYS} - {""}
-    return bool(bases) and not bases.isdisjoint({_turn_base(b.get(k)) for k in _TURN_KEYS})
-
-
 def _tick_defer_s() -> float:
     try:
         from typed_env import flag
@@ -3861,7 +3842,7 @@ class MemoryService:
                     and _typed_env.flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
                     and _temporal.said_before(new_meta, current.metadata)
                     and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)
-                    and not _same_turn(new_meta, current.metadata)):     # same-turn enrichment (a regex row of this turn)
+                    and not _temporal.same_turn(new_meta, current.metadata)):     # same-turn enrichment (a regex row of this turn)
                 logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=review_edit", user_id, mem_id)
                 return None
             # Write the NEW row FIRST, then mark the old one superseded — the same
@@ -3966,7 +3947,7 @@ class MemoryService:
         # Time: a statement the person made BEFORE the old row's never retires it, however late it arrived (a pendant
         # recording approved days later, a restore, an import). Ordered by when each was said (``said_time``). Two
         # exceptions, as in ``review(edit)``: a successor that STRICTLY outranks the row (authority stays above time: a later
-        # inference never shields itself from the member's words), and two rows of the same user turn (``_same_turn``: the
+        # inference never shields itself from the member's words), and two rows of the same user turn (``memory_temporal.same_turn``: the
         # regex row of a turn arrives after the turn's stamped time, but was not said after it).
         # Behind ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (off = main's supersede_by, which has no time veto). Only a successor that
         # CARRIES a said time can be earlier than the row (an unstamped one is dated by its arrival, now): such a call makes ONE
@@ -3975,7 +3956,7 @@ class MemoryService:
                 and _typed_env.flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
                 and _temporal.said_before(new_m, old_m)
                 and not _auth.row_power(new_m, docs.get(new_id, "")) > _auth.row_rank(old_m, docs.get(old_id, ""))
-                and not _same_turn(new_m, old_m)):
+                and not _temporal.same_turn(new_m, old_m)):
             logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=supersede_by", user_id, old_id)
             return False
         # Authority: an INFERRED successor can never retire a row the user said. (The

@@ -622,11 +622,11 @@ def conflict_pairs(rows: list[Any]) -> list[tuple[Any, Any, str]]:
     so a statement that arrived late (a pendant recording approved days later) is never the "newer" of a pair with
     one the person made after it; equal said times fall back to arrival, then the id. An older row appears once
     (paired with its newest retirer). Authority is not decided here: ``supersede_by`` refuses an inferred successor."""
-    from memory_temporal import said_order_key
+    from memory_temporal import said_order_key, turn_said_times
 
-    live = sorted((r for r in rows if str((r.metadata or {}).get("status")) == "approved"),
-                  key=lambda r: said_order_key(r.metadata or {}, r.id),
-                  reverse=True)
+    approved = [r for r in rows if str((r.metadata or {}).get("status")) == "approved"]
+    turn_said = turn_said_times(r.metadata or {} for r in approved)     # same-turn rows tie on said time: arrival decides
+    live = sorted(approved, key=lambda r: said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
     pairs: list[tuple[Any, Any, str]] = []
     retired: set[str] = set()
     for i, newer in enumerate(live):
