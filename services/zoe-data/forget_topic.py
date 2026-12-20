@@ -44,10 +44,16 @@ RESUME_MAX_IDS = 5000
 RESUME_MAX_KEYS = 512
 
 
-def _remember(key: tuple, known: list, walked: set) -> None:
+def _resume_entry(known: list, walked: set) -> dict:
     known = list(dict.fromkeys(known))[-RESUME_MAX_IDS:]
+    return {"known": known, "walked": [i for i in known if i in walked]}
+
+
+def _remember(key: tuple, known: list, walked: set, entry: Optional[dict] = None) -> None:
+    """Store the resume entry (``entry``: a ``_resume_entry`` already built in ``_spend``; else built here). On the loop only."""
+    entry = entry if entry is not None else _resume_entry(known, walked)
     _RESUME.pop(key, None)
-    _RESUME[key] = {"known": known, "walked": [i for i in known if i in walked]}
+    _RESUME[key] = entry
     while len(_RESUME) > RESUME_MAX_KEYS:
         _RESUME.pop(next(iter(_RESUME)))
 
@@ -262,6 +268,49 @@ async def _spend(budget: Optional[list], work: int, fn: Any, *args: Any) -> Any:
     return await asyncio.to_thread(fn, *args)
 
 
+def _evidence_values(groups: list, recent: list, rows: list) -> list:
+    """``value_groups`` over the member's recent turns and the found rows' texts, the texts gathered here (so in ``_spend``). Pure."""
+    return value_groups(groups, list(recent) + [getattr(r, "text", "") or "" for r in rows])
+
+
+def _walk_start(rows: list) -> tuple:
+    """The walk's visited order, its set and the rows by id, from the found rows. Pure (run in ``_spend``)."""
+    order = [r.id for r in rows]
+    return order, set(order), {r.id: r for r in rows}
+
+
+def _frontier(order: list, by_id: dict, walked_ids: set) -> list:
+    return [by_id[i] for i in order if i not in walked_ids]
+
+
+def _admit_found(found: list, have: set, order: list, frontier: list, rows: list, hidden: list) -> None:
+    """The walk's newly found rows (a row's twins and history) join its visited set, its order, its frontier and the rows (or the
+    already-hidden history). Mutates only the walk's own locals (run in ``_spend``, awaited: nothing else touches them meanwhile)."""
+    for h in found:
+        if h.id in have:
+            continue
+        have.add(h.id)
+        order.append(h.id)
+        frontier.append(h)
+        status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
+        (hidden if status in ("archived", "rejected") else rows).append(h)
+
+
+def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: bool, incomplete: bool) -> dict:
+    """Every per-row list the rest of the forget uses, built ONCE (run in ``_spend``): the rows' ids and texts, the name keys of
+    those texts (the pending-offer withdrawal's ``said``), the ids the plan parks, the held set and the resume entry. Pure."""
+    ids = [r.id for r in rows]
+    texts = [getattr(r, "text", "") or "" for r in rows]
+    hold = set(order) if walk_ran and incomplete else set()
+    return {"ids": ids, "texts": texts, "keys": set().union(*(name_keys(t) for t in texts)) if texts else set(),
+            "plan": [i for i in ids + [h.id for h in hidden] if i not in hold], "hold": hold,
+            "resume": _resume_entry(order, walked) if walk_ran else None}
+
+
+def _erase_list(archived: list, hidden: list, hold: set, carried: list) -> list:
+    return list(dict.fromkeys([i for i in [r.id for r in archived] + [h.id for h in hidden] if i not in hold] + list(carried)))
+
+
 async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = (),
                       inline_budget: Optional[list] = None) -> list:
     """Every row of the owner's (approved / pending / disputed / superseded) holding the whole topic, or (``also``, a predicate on
@@ -366,14 +415,16 @@ def name_keys(text: str) -> set:
     return out
 
 
-async def _withdraw_offers(user_id: str, groups: list, forgotten_texts: list, *, plan_only: bool = False) -> int | list[str]:
+async def _withdraw_offers(user_id: str, groups: list, forgotten_texts: list, *, plan_only: bool = False,
+                           keys: frozenset | set = frozenset()) -> int | list[str]:
     """The pending offers about the topic go with it (QA round 9: "forget that I told you about my sister" left "add Bea (your
     sister) as a contact?" pending, and it was offered twice more): an offer holding the topic words, or one whose proposed name
     was said in a forgotten turn / row. RAISES when the offers could not be read or deleted: the forget is then NOT confirmed
-    (``store_down``, the same honest outcome as a failed notes erase) and the member's repeat runs it again."""
+    (``store_down``, the same honest outcome as a failed notes erase) and the member's repeat runs it again. ``keys``: the name
+    keys of further forgotten texts (the found rows'), already built in ``_spend`` (``_row_facts``)."""
     import pending_suggestions
 
-    said = set().union(*(name_keys(t) for t in forgotten_texts)) if forgotten_texts else set()
+    said = set(keys).union(*(name_keys(t) for t in forgotten_texts)) if forgotten_texts else set(keys)
 
     def matches(text: str) -> bool:
         # the proposed name, read from the stored slots as written (JSON-escaped: "Zo\u00eb", "O\"Neil"), compared on ONE fold:
@@ -426,9 +477,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         rows = await _owned_rows(svc, user_id, groups, also, (), inline)
         # The member's own VALUES for the topic ("Earl Grey" for "my favourite tea"), from their own words (the recent turns and the
         # rows found): a row recall serves that names the value but not every topic word is the topic's too.
-        evidence = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
-        evidence += [getattr(r, "text", "") or "" for r in rows]
-        values = await _spend(inline, len(evidence), value_groups, groups, evidence)
+        # (the recent turns: at most ``turn_forget._MAX_TURNS``; the rows' texts are gathered inside ``_spend``, never on the loop
+        # past the allowance)
+        recent = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
+        values = await _spend(inline, len(recent) + len(rows), _evidence_values, groups, recent, rows)
         if values:
             rows = await _owned_rows(svc, user_id, groups, also, tuple(values), inline)
     except Exception as exc:  # noqa: BLE001
@@ -459,14 +511,13 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     known_before = list(state.get("known") or ())
     walked_ids = set(state.get("walked") or ())
     resumed = bool(known_before)
-    order = [r.id for r in rows]       # every row the walk knows (found, resumed or discovered), in order: its visited set
-    have = set(order)
+    order: list = []                   # every row the walk knows (found, resumed or discovered), in order: its visited set
     walk_ran = bool(rows or known_before) and hasattr(svc, "list_all_rows_strict")
     if walk_ran:
         try:
             import memory_space
 
-            by_id = {r.id: r for r in rows}
+            order, have, by_id = await _spend(inline, len(rows), _walk_start, rows)
             for aid in known_before:           # the earlier attempt's rows (archived by now): the walk continues from them
                 if aid in have:
                     continue
@@ -484,13 +535,15 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             # above already spent from)
             index = await memory_space.history_index(user_id, svc, inline_budget=inline)
             approved = index[1]
-            frontier = [by_id[i] for i in order if i not in walked_ids]
+            frontier = await _spend(inline, len(order), _frontier, order, by_id, walked_ids)
             walked = 0
             while frontier:                    # the closure: every known row not yet walked from, oldest first
                 if walked and (walked + 1) * len(approved) > memory_space.TWIN_WORK_LIMIT:
                     reach_incomplete = True    # this attempt's work is spent: the repeat continues from here
                     logger.info("forget_topic: walk paused at the work cap - forgetting what was found, not confirmed")
                     break
+                if walked and walked % memory_space.WALK_YIELD_EVERY == 0:
+                    await asyncio.sleep(0)     # memory_space._walk's rule: many rows to walk never hold the loop (empty listing)
                 r = frontier.pop(0)
                 chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
                 found_twins = await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
@@ -498,23 +551,20 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                 twins = await _spend(inline, len(found_twins), _same_turn_twins, r, found_twins)
                 walked += 1
                 walked_ids.add(r.id)
-                for h in [*twins, *chain]:
-                    if h.id in have:
-                        continue
-                    have.add(h.id)
-                    order.append(h.id)
-                    frontier.append(h)
-                    status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
-                    (hidden_history if status in ("archived", "rejected") else rows).append(h)
+                await _spend(inline, len(twins) + len(chain), _admit_found, [*twins, *chain], have, order, frontier, rows,
+                             hidden_history)
         except Exception as exc:  # noqa: BLE001
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True
         res.found = len(rows)
-    hold_erase: set = set()         # an incomplete walk's rows: archived (hidden from every read), erased only by a complete repeat
+    # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``
+    facts = await _spend(inline, len(order) + len(rows) + len(hidden_history), _row_facts, rows, hidden_history, order, walked_ids,
+                         walk_ran, reach_incomplete)
+    # an incomplete walk's rows (``hold``): archived (hidden from every read), erased only by a complete repeat
+    hold_erase: set = facts["hold"]
+    row_ids, row_texts = facts["ids"], facts["texts"]
     if walk_ran:
-        _remember(resume_key, order, walked_ids)      # dropped only once the whole forget has succeeded (below)
-        if reach_incomplete:
-            hold_erase = set(order)
+        _remember(resume_key, order, walked_ids, facts["resume"])      # dropped only once the whole forget has succeeded (below)
     if reach_incomplete or resumed:
         res.walk_incomplete = True     # with ``store_down`` (any failure from here on): the unfinished reply, never main's wording
 
@@ -554,16 +604,15 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
 
         found["ambient"] = await ambient_forget.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
         ambient_planned.append(list(found["ambient"]))
-        found["offers"] = await _withdraw_offers(user_id, groups, said + indexed + [r.text or "" for r in rows], plan_only=True) or ()
+        found["offers"] = await _withdraw_offers(user_id, groups, said + indexed, plan_only=True, keys=facts["keys"]) or ()
         found["values"] = await memory_value_registry.erase_topic(
-            user_id, row_ids=[r.id for r in rows], name_matches=lambda name: any(row_matches([g], name) for g in groups),
+            user_id, row_ids=row_ids, name_matches=lambda name: any(row_matches([g], name) for g in groups),
             turn_ids=[value_correction.turn_id_of(user_id, t) for t in said + indexed], plan_only=True) or ()
         return found
 
     try:    # PARK FIRST (os_shadow.plan_erase): the rows, the index turns and the transcript turns this forget will touch, before any step
         # an incomplete walk's rows are not parked for erasure: the replay erasing one would lose the repeat's resume point
-        plan = await os_shadow.plan_erase(user_id, rows=[i for i in [r.id for r in rows] + [h.id for h in hidden_history]
-                                                         if i not in hold_erase], words=_words_plan)
+        plan = await os_shadow.plan_erase(user_id, rows=facts["plan"], words=_words_plan)
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("forget_topic: plan not parked (%s)", type(exc).__name__)
         res.store_down = True
@@ -575,7 +624,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         # (after a restart the turn "my sister Bea lives in Hobart" may be nowhere else; QA round 9 review). An unreadable index
         # raises here: not confirmed.
         indexed = list((await _index_hits(user_id, groups)).values())
-        await _withdraw_offers(user_id, groups, said + indexed + [getattr(r, "text", "") or "" for r in rows])
+        await _withdraw_offers(user_id, groups, said + indexed, keys=facts["keys"])
     except Exception as exc:  # noqa: BLE001 - not confirmed: an offer about the topic may still be pending
         plan.failed()
         logger.warning("forget_topic: pending offers not withdrawn (%s) - not confirmed", type(exc).__name__)
@@ -594,7 +643,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # the archive). A destructive step that fails afterwards then leaves nothing correction-shaped behind for its retry to miss.
     # Each clear is guarded on its own: one failing never skips another.
     turn_texts = list(said) + list(indexed)
-    row_texts = [getattr(r, "text", "") or "" for r in rows]
     try:
         import value_correction
     except Exception:  # noqa: BLE001
@@ -618,7 +666,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         import memory_value_registry
         import value_correction
 
-        await memory_value_registry.erase_topic(user_id, row_ids=[r.id for r in rows],
+        await memory_value_registry.erase_topic(user_id, row_ids=row_ids,
                                                 name_matches=lambda name: any(row_matches([g], name) for g in groups),
                                                 turn_ids=[value_correction.turn_id_of(user_id, t) for t in list(said) + list(indexed)])
     except Exception as exc:  # noqa: BLE001
@@ -687,8 +735,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         else:
             archived.append(r)
     carried = turn_forget.unerased(user_id)      # rows an earlier, unconfirmed forget of this member already hid
-    erase_ids = list(dict.fromkeys([i for i in [r.id for r in archived] + [h.id for h in hidden_history] if i not in hold_erase]
-                                   + carried))
+    erase_ids = await _spend(inline, len(archived) + len(hidden_history) + len(carried), _erase_list, archived, hidden_history,
+                             hold_erase, carried)
     if erase_ids and hasattr(svc, "erase_rows"):
         try:
             from memory_service import physical_erase_enabled

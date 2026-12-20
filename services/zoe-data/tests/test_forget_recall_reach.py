@@ -397,6 +397,44 @@ def test_the_value_search_spends_the_shared_inline_allowance_then_runs_off_the_l
     assert svc._col.rows["r-filler-000"][1]["status"] == "approved"
 
 
+def test_a_large_match_set_reads_its_rows_on_the_loop_only_within_the_allowance(svc, monkeypatch):
+    """Review finding: the evidence for the value search (every found row's text) was gathered ON the loop before ``_spend``, and
+    so were the walk's start lists, the offers' name keys and the plan's ids. Every per-row step of the forget now runs inside
+    ``_spend`` under its one allowance: with many more found rows than that allowance, this module reads at most the allowance's
+    worth of row texts on the loop thread; the same rows are forgotten. Control: the evidence gathered on the loop (the reviewed
+    code) read every row's text on the loop thread."""
+    import threading
+    import sys
+    import provenance_answers as pa
+    from memory_service import MemoryRef
+
+    loop_thread, reads = threading.get_ident(), []
+
+    class _Counted(MemoryRef):
+        def __getattribute__(self, name):
+            if (name == "text" and threading.get_ident() == loop_thread
+                    and sys._getframe(1).f_code.co_filename.endswith("forget_topic.py")):
+                reads.append(1)
+            return object.__getattribute__(self, name)
+
+    real_list = svc.list_by_status
+
+    async def counted(**kw):
+        return [_Counted(r.id, r.text, r.metadata, r.score) for r in await real_list(**kw)]
+
+    monkeypatch.setattr(svc, "list_by_status", counted)
+    n = 4 * pa.TWIN_INLINE_WORK
+    _seed(svc, "r-said", SAID)
+    for i in range(n):
+        _seed(svc, f"r-value-{i:03d}", f"User's favorite tea is Earl Grey, invented note {i}.")   # found by the FIRST lookup
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not res.too_many and res.forgotten == n + 1, res
+    assert len(reads) <= pa.TWIN_INLINE_WORK + 2, len(reads)   # (the US spelling is not in main's cap count: not refused)
+    assert svc._col.rows["r-value-000"][1]["status"] == "archived"
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
 def test_a_large_evidence_set_extracts_values_off_the_loop(svc, monkeypatch):
     """More evidence than the inline allowance: the value extraction runs in a worker thread. (So many topic rows are then refused
     by main's cap, nothing touched.) Control: with the extraction kept on the loop it ran on the loop thread."""
