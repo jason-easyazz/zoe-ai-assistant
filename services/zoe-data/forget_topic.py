@@ -532,16 +532,19 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             index = await memory_space.history_index(user_id, svc, inline_budget=inline)
             approved = index[1]
             frontier = await _spend(inline, len(order), _frontier, order, by_id, walked_ids)
-            walked = 0
+            walked = work = 0
+            chained: set = set()               # rows whose whole history one ``chain_of`` walk already returned (this attempt)
             while frontier:                    # the closure: every known row not yet walked from, oldest first
-                if walked and (walked + 1) * len(approved) > memory_space.TWIN_WORK_LIMIT:
+                if walked and work + len(approved) > memory_space.TWIN_WORK_LIMIT:
                     reach_incomplete = True    # this attempt's work is spent: the repeat continues from here
                     logger.info("forget_topic: walk paused at the work cap - forgetting what was found, not confirmed")
                     break
                 if walked and walked % memory_space.WALK_YIELD_EVERY == 0:
                     await asyncio.sleep(0)     # memory_space._walk's rule: many rows to walk never hold the loop (empty listing)
                 r = frontier.popleft()
-                chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
+                # ONE history walk per connected history: chain_of returns r's whole history, so a row already in a returned one
+                # has nothing new there; only its twin scan still runs. The traversal is charged to the attempt's work cap
+                chain = [] if r.id in chained else await memory_space.chain_of(user_id, r, svc=svc, index=index)
                 found_twins = await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
                                                                 inline_budget=inline)
                 twins = await _spend(inline, len(found_twins), _same_turn_twins, r, found_twins)
@@ -551,7 +554,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                     logger.info("forget_topic: walk paused at the known-rows cap - forgetting what was found, not confirmed")
                     break
                 walked += 1
+                work += len(approved) + len(chain)
                 walked_ids.add(r.id)
+                if chain:
+                    await _spend(inline, len(chain), lambda: chained.update([r.id, *(c.id for c in chain)]))
         except Exception as exc:  # noqa: BLE001
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True

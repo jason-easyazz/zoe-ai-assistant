@@ -484,9 +484,10 @@ def test_the_cap_count_spends_the_shared_allowance_and_still_counts_mains_matche
 
 def test_a_walk_bigger_than_the_work_cap_finishes_in_a_bounded_number_of_repeats(svc, monkeypatch):
     """Review finding: every repeat restarted the walk from all its rows with a fresh count, so a closure past ``TWIN_WORK_LIMIT``
-    could never finish. The cap stays FIXED here (two rows per attempt at first), the closure is six rows: each repeat continues
-    where the last stopped, no row is walked twice, and it finishes; unfinished until then. Control: with the walked set not kept
-    (every attempt restarting from every row) it never finished and walked ``r-new`` on every attempt."""
+    could never finish. The cap stays FIXED here (two rows of twin work per attempt; the history walk is charged too, so one row
+    per attempt), the closure is six rows: each repeat continues where the last stopped, no row is walked (twin-scanned) twice,
+    and it finishes; unfinished until then. Control: with the walked set not kept (every attempt restarting from every row) it never
+    finished and walked ``r-new`` on every attempt."""
     import memory_space
 
     _seed(svc, "r-new", SAID, supersedes_id="r-v1", user_turn_id="turn-new")
@@ -497,21 +498,23 @@ def test_a_walk_bigger_than_the_work_cap_finishes_in_a_bounded_number_of_repeats
     _seed(svc, "r-control", CONTROL, user_turn_id="turn-9")
     approved = sum(1 for _t, m in svc._col.rows.values() if m["status"] == "approved")
     monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", 2 * approved)
-    real, walked = memory_space.chain_of, []
+    import provenance_answers
+
+    real, walked = provenance_answers.twins_of, []
 
     async def spy(user_id, ref, **k):
         walked.append(ref.id)
         return await real(user_id, ref, **k)
 
-    monkeypatch.setattr(memory_space, "chain_of", spy)
+    monkeypatch.setattr(provenance_answers, "twins_of", spy)
     replies = []
-    for _attempt in range(6):
+    for _attempt in range(10):
         res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
         replies.append(forget_topic.reply(res, TOPIC))
         if not res.store_down:
             break
     assert not res.store_down, replies
-    assert replies[0] == forget_topic.UNFINISHED_REPLY and len(replies) <= 4, replies
+    assert replies[0] == forget_topic.UNFINISHED_REPLY and len(replies) <= 6, replies
     assert len(walked) == len(set(walked)) == 6, walked
     assert {svc._col.rows[f"r-v{i}"][1]["status"] for i in range(1, 6)} == {"archived"}
     assert svc._col.rows["r-control"][1]["status"] == "approved"
@@ -941,3 +944,58 @@ def test_a_shared_value_alone_never_takes_an_unrelated_row(svc, monkeypatch):
     assert {"r-sis", "r-sis-twin", "r-sis-old"} <= set(erased), erased
     for rid in ["r-asthma", *others]:
         assert rid not in erased and svc._col.rows[rid][1]["status"] == "approved", rid
+
+
+def _seed_long_history(svc, k: int) -> list:
+    """The topic row ``r-a`` and ``k`` earlier versions linked one after another (no topic word in any of them)."""
+    _seed(svc, "r-a", SAID, supersedes_id="r-v0", user_turn_id="turn-a")
+    ids = ["r-a"]
+    for i in range(k):
+        _seed(svc, f"r-v{i}", f"User drinks invented blend {i} every morning.", status="superseded",
+              superseded_by_id="r-a" if i == 0 else f"r-v{i - 1}", user_turn_id=f"turn-v{i}",
+              **({"supersedes_id": f"r-v{i + 1}"} if i + 1 < k else {}))
+        ids.append(f"r-v{i}")
+    _seed(svc, "r-control", CONTROL, user_turn_id="turn-control")
+    return ids
+
+
+def test_one_history_walk_per_connected_history(svc, monkeypatch):
+    """Review: every walked row called ``chain_of``, which walks that row's WHOLE connected history again, so a history of k rows
+    cost about k x k of traversal on the loop. A row already in a returned history skips it (only its twin scan runs): a history of
+    30 versions is walked once, and every version is still forgotten. Control: the old loop walked it 31 times."""
+    import memory_space
+
+    calls: list = []
+    real = memory_space._walk
+
+    async def walk(*a, **k):
+        calls.append(1)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(memory_space, "_walk", walk)
+    ids = _seed_long_history(svc, 30)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not res.store_down and len(calls) == 1, (res, len(calls))
+    assert {svc._col.rows[r][1]["status"] for r in ids} == {"archived"}
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_a_history_walk_is_charged_to_the_attempts_work_cap(svc, monkeypatch):
+    """The history traversal counts toward the attempt's work cap (``TWIN_WORK_LIMIT``), not only the twin scans: a history the
+    twin work alone would let through in one attempt now ends it unfinished, and the repeats finish it with every version
+    forgotten, the unfinished line until then. Control: uncharged, the first attempt walked all 31 rows and said done."""
+    import memory_space
+
+    ids = _seed_long_history(svc, 30)
+    approved = sum(1 for _t, m in svc._col.rows.values() if m["status"] == "approved")
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", 35 * approved)     # 31 rows of twin work fit; plus the history do not
+    replies = []
+    for _attempt in range(10):
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        if not res.store_down:
+            break
+    assert len(replies) > 1 and set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY}, replies
+    assert replies[-1] != forget_topic.UNFINISHED_REPLY, replies
+    assert {svc._col.rows[r][1]["status"] for r in ids} == {"archived"}
+    assert not forget_topic._RESUME
