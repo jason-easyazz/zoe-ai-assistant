@@ -74,6 +74,9 @@ _SPLIT_FORGET_EPOCH: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_
 # ...and WHICH part (1-based) of a two-request utterance runs now; None = an ordinary turn. Set only by _two_requests_turn, never read
 # from the request payload (a caller's own ``_split_part`` field must not change what a turn does, least of all with the flag off).
 _SPLIT_PART_N: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_part_n", default=None)
+# ZOE_SPEAKER_LATE_CLAIM: True only inside the voice_command task voice_turn_stream starts after it really waited for a late
+# speaker claim. Never read from a request payload: a caller's own ``_speaker_late`` / ``speaker_late`` key changes nothing.
+_SPEAKER_LATE_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("zoe_voice_speaker_late_turn", default=False)
 
 # Strong references to fire-and-forget background tasks. asyncio only keeps a
 # WEAK reference to tasks created by ensure_future, so a GC mid-flight could
@@ -2879,6 +2882,7 @@ def _log_voice_stt_sample(
     stt_seconds: float | None = None,
     error: str | None = None,
     epoch: int | None = None,
+    caller: dict | None = None,
 ) -> None:
     try:
         import local_text_logs
@@ -2904,7 +2908,10 @@ def _log_voice_stt_sample(
         if error:
             record["error"] = error[:500]
         local_text_logs.append_line(local_text_logs.VOICE_STT, json.dumps(record, ensure_ascii=False), epoch,
-                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000))
+                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000),
+                                    hold=True,      # ZOE_TEXT_LOG_OWNER_TAG on: waits for the turn's speaker; off: written now
+                                    principal=caller)   # on: the tag if the speaker is never resolved
+
     except Exception as exc:
         logger.debug("voice STT audit log failed: %s", exc)
 
@@ -3146,8 +3153,20 @@ def _hearing_note_kwargs(text: str, payload: Optional[dict], caller: Optional[di
     follow-up / conversation window, not a member's own session) whose few words may be misheard; ``{}`` (every other turn) leaves
     the brain call's arguments exactly as they were. The flag is read FIRST: with it off nothing else runs. Never raises."""
     try:
-        if not unclear_turn.enabled() or not unclear_turn.ready() or (payload or {}).get("window"):
+        if not unclear_turn.enabled() or not unclear_turn.ready():
             return {}           # (not warmed yet: the turn goes unnoted, and nothing below runs or is imported)
+        window = (payload or {}).get("window")
+        if window:
+            # ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP (default OFF): a follow-up / conversation window turn - no wake word - gets the
+            # follow-up variant of the note, unless Zoe's previous reply asked something (a short answer is expected then).
+            if window not in ("followup", "conversation") or (payload or {}).get("prev_reply_question") \
+                    or not unclear_turn.followup_enabled():
+                return {}
+            import device_confirm
+
+            if unclear_turn.noted(text, wake=False, panel=device_confirm.at_the_panel(caller), followup=True):
+                return {"hearing_note": "followup"}
+            return {}
         import device_confirm   # already loaded: the device confirm guard above imported it on this same turn
 
         if unclear_turn.noted(text, wake=True, panel=device_confirm.at_the_panel(caller)):
@@ -3406,6 +3425,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3441,6 +3461,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3456,6 +3477,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3471,6 +3493,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3839,6 +3862,96 @@ async def _run_voice_memory_passes(
 
 
 
+def _flag_is_on(name: str) -> bool:
+    """One typed flag read; an unreadable flag is off (the path stays exactly main's)."""
+    try:
+        from typed_env import flag as _flag_x
+
+        return bool(_flag_x(name))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _advance_play_end(play_end: Optional[float], now: float, seconds: float) -> float:
+    """ZOE_VOICE_SAVE_HEARD: the panel's estimated playback end after one more chunk of ``seconds`` leaves at ``now``. A chunk
+    sent after the queued audio ran out (a gap: a cached acknowledgement, then the answer seconds later) starts playing when it
+    arrives, not when the previous chunk ended - so the gap is never counted as audio already played."""
+    return max(play_end if play_end is not None else now, now) + max(0.0, seconds)
+
+
+def _heard_save_wait_s(payload: Optional[dict], play_end: Optional[float], *, abnormal: bool) -> Optional[float]:
+    """ZOE_VOICE_SAVE_HEARD: how long the reply's save should wait for the panel's played report, or None to save at once as
+    before (flag off, no utt_id from the panel, nothing was sent). The wait is the audio the panel has not played yet (the
+    estimated playback end, gaps included - ``_advance_play_end`` - minus now, +0.3 s) - a reply that plays to its end with no barge sends no report,
+    and its row lands as the playback ends, before the person can have spoken again. That wait has NO fixed cap: saving at a cap
+    while audio is still queued would store words not yet heard, and a later barge could no longer shorten them (the waiter
+    re-arms in slices, ``_HEARD_WAIT_SLICE_S``). A barged turn waits at most ZOE_VOICE_SAVE_HEARD_WAIT_S (the panel posts its
+    report the moment it stops). Never raises."""
+    try:
+        from typed_env import flag as _flag_sh
+
+        if not _flag_sh("ZOE_VOICE_SAVE_HEARD") or play_end is None:
+            return None
+        import voice_turn_mailbox as _mailbox
+
+        if not _mailbox.valid_utt((payload or {}).get("utt_id")):
+            return None
+        remaining = max(0.0, play_end - time.monotonic())
+        cap = float(_flag_sh("ZOE_VOICE_SAVE_HEARD_WAIT_S"))
+        return remaining + 0.3 if not abnormal else min(max(remaining + 0.3, 0.5), cap)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def heard_parts(parts: list[str], chunk_part: dict[int, int], played: Optional[frozenset]) -> list[str]:
+    """The spoken parts the panel PLAYED: those whose audio chunk is in ``played`` (in reply order). ``played`` None (no report)
+    = every part, exactly as before. A part that never got audio (still synthesizing at the barge) was never heard."""
+    if played is None:
+        return [p for p in parts if p and p.strip()]
+    keep = sorted({chunk_part[c] for c in played if c in chunk_part})
+    return [parts[i] for i in keep if 0 <= i < len(parts) and parts[i].strip()]
+
+
+#: ZOE_VOICE_SAVE_HEARD: one wait on the played-report mailbox is at most this long (well inside its slot TTL); a longer playback
+#: re-arms the wait until the estimated playback end.
+_HEARD_WAIT_SLICE_S = 30.0
+
+
+async def _save_heard_reply(*, panel_id: str, utt_id: str, wait_s: float, parts: list[str], chunk_part: dict[int, int],
+                            text: str, session_id: str, user_id: str, speaker_verified: Optional[bool],
+                            interrupted: bool, erase_gen: Optional[int] = None) -> None:
+    """Wait (bounded) for the panel's played report, then save only what was heard (ZOE_VOICE_SAVE_HEARD).
+
+    ``erase_gen`` is the member's erase generation when the turn queued this (the caller snapshots it). A member erased during the
+    wait moves the generation (or is mid-erase): the deferred write then belongs to the world before the erase and is DROPPED, for
+    both the chat save and the memory passes (which would otherwise snapshot the generation AFTER the erase and write anew)."""
+    import voice_turn_mailbox as _mailbox
+
+    if erase_gen is None:
+        erase_gen = _erase_gate.generation(user_id)
+    # Wait in slices so the mailbox slot is re-armed well inside its TTL (a slot older than that is aged out, and a report
+    # posted after it would land in a fresh slot nobody waits on): a long queued reply keeps waiting for the WHOLE playback,
+    # and a barge at any point - however late - still shortens what is saved. Nothing is saved until playback has ended or
+    # the panel reported, so no unheard word is ever stored as heard.
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    played = None
+    while True:
+        left = deadline - time.monotonic()
+        played = await _mailbox.played_reports.wait_for(panel_id, utt_id, max(0.0, min(left, _HEARD_WAIT_SLICE_S)))
+        if played is not None or left <= _HEARD_WAIT_SLICE_S or not _mailbox.valid_utt(utt_id):
+            break
+    if _erase_gate.in_progress(user_id) or _erase_gate.generation(user_id) != erase_gen:
+        logger.info("VOICE_HEARD panel=%s dropped=member_erased_during_wait", panel_id[:40])
+        return
+    kept = heard_parts(parts, chunk_part, played)
+    reply = " ".join(p.strip() for p in kept).strip()
+    logger.info("VOICE_HEARD panel=%s report=%s saved_parts=%d of %d", panel_id[:40], played is not None, len(kept),
+                len([p for p in parts if p.strip()]))
+    if not reply:
+        return
+    await _schedule_voice_chat_save(session_id, "", reply, user_id, speaker_verified=speaker_verified)
+    _spawn_bg(_run_voice_memory_passes(text, reply, user_id, session_id, speaker_verified=speaker_verified,
+                                       interrupted=interrupted or played is not None))
 #: a part ended in one of these = the turn now needs the PERSON (an identity / PIN challenge is open, or could not be opened): the rest
 #: of the utterance does not run. (role_blocked is a plain refusal: the other part still runs.)
 _SPLIT_STOP_STATUSES = frozenset({"awaiting_pin", "auth_unavailable"})
@@ -4076,6 +4189,14 @@ async def voice_command(
     # A turn with no verdict at all (the gate off) stays unlabelled = a legacy clip, exactly as before.
     import voice_clips as _voice_clips
 
+    # ZOE_TEXT_LOG_OWNER_TAG (default off: this one read, nothing else): the turn's text-log lines carry whose words they are.
+    # The speaker is final only further down (a fresh PIN member, a panel binding, a named guest), so every line written before
+    # then (the router lines just below) is held until ``turn_identified`` tags it with them.
+    _text_log_tags = env_str("ZOE_TEXT_LOG_OWNER_TAG", "off").strip().lower() == "on"
+    if _text_log_tags:
+        import local_text_logs as _ltl_owner
+
+        _ltl_owner.open_turn(caller, identified_user_id)   # after the voice / named-guest match: the tag if never resolved
     if identified_user_id:
         _voice_clips.record("member", identified_user_id)
     elif (_clip_guest := _named_guests.current()) is not None:
@@ -4149,7 +4270,8 @@ async def voice_command(
     # dropped on cancel. The write funnels (execute_intent, Skybridge, expert
     # dispatch, _spawn_bg) hold again for anything this misjudges. No-op unless a
     # speculative turn is bound (flag ON + a speculative payload).
-    if _speculation.bound_gate() is not None:
+    _spec_turn = _speculation.bound_gate() is not None      # the lookup main already made here; the screen gates below reuse it
+    if _spec_turn:
         _spec_safe, _spec_why = False, "classify_failed"
         try:
             from intent_router import detect_intent as _detect_spec
@@ -4329,11 +4451,23 @@ async def voice_command(
         pin_user=_recent_real_user, verdict=_speaker_verified)
     if _pin_borrowed and _speaker_verified is False:
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # ZOE_SPEAKER_LATE_CLAIM (only voice_turn_stream's late-claim wait sets _SPEAKER_LATE_TURN; flag off = never set): the late claim's
+    # verdict is UNVERIFIED (refused, or nothing arrived) -> an unidentified voice for this turn, whatever ZOE_PIN_WINDOW_STRICT
+    # says: it never borrows the panel's fresh member sign-in (the PIN replay and an own session still identify themselves).
+    if (_SPEAKER_LATE_TURN.get() and _speaker_verified is False
+            and not _turn_own_identity(caller, identified_user_id)):
+        _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
 
     if _named_guests.current() is not None:
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    if _text_log_tags:
+        import local_text_logs as _ltl_owner
+
+        # the speaker is final: the identity this turn's own writes are attributed to (a fresh PIN member included); the lines
+        # held since the turn opened (the STT line, the router lines) are written now, tagged with them
+        _ltl_owner.turn_identified(effective_user)
     # ZOE_VOICE_SESSION_PER_SPEAKER: the speaker is final here, so the turn is keyed ONCE (it never migrates) and this is the
     # one place a committed utterance touches a conversation's idle clock - its own speaker's, nobody else's.
     _slot_key: Optional[str] = None
@@ -4774,7 +4908,11 @@ async def voice_command(
     try:
         from push import broadcaster as _bc
         _warn_if_panel_deaf(panel_id)
-        await _bc.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": text})
+        _tx = _bc.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": text})
+        if not _spec_turn:
+            await _tx
+        else:
+            _spawn_bg(_tx)   # B1.1: a speculative prefix's words reach the screen only on commit (deferred like history)
     except Exception:
         pass
 
@@ -4860,8 +4998,17 @@ async def voice_command(
 
         _snap_mode = _stt_snap.mode()
         if _snap_mode != "off" and not _stt_snap.expert_may_claim(_router_decision):
-            _snap = _stt_snap.decide(
-                text, context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None).snap
+            _snap_decision = _stt_snap.decide(
+                text, context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None)
+            _snap = _snap_decision.snap
+            try:
+                # the trial's denominators (counts only): every decision's reason, a snap's safety class, the mode
+                from voice_metrics import voice_stt_snap_count
+                voice_stt_snap_count.labels(reason=_snap_decision.reason,
+                                            safety=_snap.safety if _snap is not None else "none",
+                                            mode=_snap_mode).inc()
+            except Exception:  # noqa: BLE001
+                pass
             if _snap is not None:
                 _snap_guest = effective_user in _GUEST_SENTINEL_USERS or _speaker_verified is False
                 if _snap_mode == "on" and _speculation.bound_gate() is not None:
@@ -5553,22 +5700,27 @@ async def voice_command(
                 except Exception as _cal_exc:
                     logger.warning("voice/command calendar_create panel failed: %s", _cal_exc)
         # reminder_cancel is "cancel that" right after a reminder was set (conversation_context); its executor always answers.
-        if _quick_intent and (_quick_intent.name == "reminder_create" or (
+        # reminder_correct ("No, four", detected only with ZOE_REMINDER_CORRECTION on) edits that reminder; it always answers.
+        if _quick_intent and (_quick_intent.name in ("reminder_create", "reminder_correct") or (
                 _quick_intent.name == "reminder_cancel" and (getattr(_quick_intent, "slots", None) or {}).get("after") == "reminder_create")):
             _allow_quick_reminder = True
             try:
                 from voice_scope import classify as _vscope_rem
                 _rem_scope = _vscope_rem(text, _quick_intent)
-                if _rem_scope.scope == "user_scoped" and not _has_scope_identity:
-                    _allow_quick_reminder = False
+                if (_rem_scope.scope == "user_scoped" or _quick_intent.name == "reminder_correct") and not _has_scope_identity:
+                    _allow_quick_reminder = False      # (a correction edits a member's reminder: an identity, as for the create)
             except Exception:
                 pass
             if _allow_quick_reminder:
                 try:
                     from intent_router import execute_intent as _exec_rem
                     _rem_reply = await _exec_rem(_quick_intent, effective_user)
-                    reply_text = _rem_reply or "I set that reminder."
-                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # a WRITE
+                    if _rem_reply:
+                        reply_text = _rem_reply
+                    else:      # no confirmation came back: never claimed as set (nothing was written - see the executor)
+                        from reminder_service import SPOKEN as _rem_spoken
+                        reply_text = _rem_spoken["create_not_saved"]
+                    await _broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)   # durable as on main, whatever the executor answered
                     _rem_audio = await synthesize({"text": reply_text}, caller=caller)
                     await _schedule_voice_chat_save(session_id, text, reply_text, effective_user, speaker_verified=_speaker_verified)
                     _spawn_bg(_run_voice_memory_passes(text, reply_text, effective_user, session_id, speaker_verified=_speaker_verified))
@@ -5987,6 +6139,53 @@ async def voice_command(
                 # panel on "thinking" (PR #1999 review).
                 _card_sent = False
                 _screen_finished = False
+                # ZOE_VOICE_SAVE_HEARD: which spoken part each audio chunk carried (chunk index -> index in full_reply_parts),
+                # and when the panel's playback should end (gaps between chunks included) - so the history row keeps only what was PLAYED.
+                _chunk_part: dict[int, int] = {}
+                _play_end: Optional[float] = None
+
+                _track_heard = _flag_is_on("ZOE_VOICE_SAVE_HEARD")   # the ONE flag read of this feature; off = _note_sent is a no-op
+
+                def _wav_secs(_wav: bytes) -> float:
+                    try:
+                        import io as _io
+                        import wave as _wave
+
+                        with _wave.open(_io.BytesIO(_wav), "rb") as _w:
+                            return _w.getnframes() / float(_w.getframerate() or 1)
+                    except Exception:  # noqa: BLE001 - an unreadable chunk only weakens the play-out estimate
+                        return 0.0
+
+                _lead_folded = 0   # how many of the outer stream's greeting / filler clips are already in _play_end
+
+                def _fold_lead_audio() -> None:
+                    """ZOE_VOICE_SAVE_HEARD: the outer stream's greeting / filler clips play ahead of the answer on the same panel."""
+                    nonlocal _play_end, _lead_folded
+                    _lead = getattr((payload or {}).get("_spacer"), "lead_audio", None)
+                    if not isinstance(_lead, list):
+                        return
+                    while _lead_folded < len(_lead):
+                        _sent_at, _lead_wav = _lead[_lead_folded]
+                        _lead_folded += 1
+                        _play_end = _advance_play_end(_play_end, _sent_at, _wav_secs(_lead_wav))
+
+                def _note_sent(_idx: int, _wav: bytes, _part: Optional[int]) -> None:
+                    nonlocal _play_end
+                    if not _track_heard:
+                        return
+                    _fold_lead_audio()
+                    if _part is not None:
+                        _chunk_part[_idx] = _part
+                    _play_end = _advance_play_end(_play_end, time.monotonic(), _wav_secs(_wav))
+
+                def _ui_allowed() -> bool:
+                    """B1.1: while a speculative turn is undecided (or was dropped), nothing reaches the panel SCREEN either:
+                    the audio is held by the gate, and the words would otherwise show a reply to a prefix that may be
+                    cancelled. No gate bound (every ordinary turn) = always allowed."""
+                    if not _spec_turn:
+                        return True
+                    _g = _speculation.bound_gate()
+                    return _g is None or (_g.resolved and _g.verdict() in _speculation.RELEASED_VERDICTS)
                 # ZOE_VOICE_RESPONDING_NOWAIT (default off): the per-sentence voice:responding text is sent in the background,
                 # in order (each send waits for the one before it), so a slow panel socket never sits in front of synthesis.
                 # The card / voice:done wait (bounded) for the last one, so the panel never gets text after "done".
@@ -6028,6 +6227,15 @@ async def voice_command(
                     _responding_tail[0] = task
                     return None
 
+                _deferred_responding: list[dict] = []   # B1.1: voice:responding texts held while the speculation was undecided
+
+                async def _send_deferred_responding() -> None:
+                    """Release the held voice:responding texts, in order, once the verdict is a commit."""
+                    while _deferred_responding:
+                        _held = _send_responding(_deferred_responding.pop(0))
+                        if _held is not None:
+                            await _held
+
                 async def _finish_panel_screen(reply: str) -> None:
                     """The answer card (FULL text — the estate scrolls, and a card REPLACES the
                     accumulated per-sentence text, so a slice here cut every long reply short),
@@ -6035,6 +6243,17 @@ async def voice_command(
                     nonlocal _card_sent, _screen_finished
                     if _screen_finished:
                         return
+                    if reply and not _card_sent and _spec_turn and not _ui_allowed():
+                        try:
+                            # the answer card is a side effect of a speculative turn: shown on commit, dropped on cancel
+                            await _speculation.await_commit("ui:answer_card")
+                        except _speculation.SpeculativeTurnCancelled:
+                            reply = ""
+                    if _deferred_responding:
+                        if reply and _ui_allowed():
+                            await _send_deferred_responding()   # committed: the per-sentence texts reach the panel before the card
+                        else:
+                            _deferred_responding.clear()   # cancelled / dropped: a reply to a prefix that never happened
                     _pending = [t for t in _responding_live if not t.done()]
                     if _pending:
                         # Wait (bounded) for the queued texts; any still unsent after that are STALE (the card below carries the
@@ -6090,14 +6309,20 @@ async def voice_command(
                         # record=False for the leading tool filler: it's spoken but
                         # must NOT join the persisted/displayed answer (it's an
                         # acknowledgement, not part of what Zoe actually answered).
+                        _part = None
                         if record:
                             full_reply_parts.append(s)
-                        _responding = _send_responding({
-                            "panel_id": panel_id,
-                            "text": s,
-                        })
-                        if _responding is not None:
-                            await _responding
+                            _part = len(full_reply_parts) - 1
+                        if _ui_allowed():
+                            await _send_deferred_responding()
+                            _responding = _send_responding({
+                                "panel_id": panel_id,
+                                "text": s,
+                            })
+                            if _responding is not None:
+                                await _responding
+                        elif _spec_turn:
+                            _deferred_responding.append({"panel_id": panel_id, "text": s})
                         if record and _spoken_limit and _spoken_sentences >= _spoken_limit:
                             # Spoken length limit: this sentence is on the card and in the transcript, not spoken.
                             _spoken_capped = True
@@ -6130,6 +6355,7 @@ async def voice_command(
                                 "text": s[:80],
                                 "provider": _tts_provider,
                             })
+                            _note_sent(chunk_index, wav_bytes, _part)
                             yield (header + "\n").encode()
                             yield base64.b64encode(wav_bytes) + b"\n"
                             chunk_index += 1
@@ -6152,6 +6378,7 @@ async def voice_command(
                             "text": s[:80],
                             "provider": audio_resp.headers.get("X-Zoe-TTS-Provider", "fallback"),
                         })
+                        _note_sent(chunk_index, audio_resp.body, _part)
                         yield (header + "\n").encode()
                         yield base64.b64encode(audio_resp.body) + b"\n"
                         chunk_index += 1
@@ -6159,10 +6386,55 @@ async def voice_command(
                     async def _emit_line(line: dict):
                         yield (_json.dumps(line) + "\n").encode()
 
+                    # ZOE_ACK_CACHED (default OFF): the early acknowledgement. Right after routing - every fast tier, gate and
+                    # PIN check has already passed, so this IS a brain turn - and BEFORE the context is built, a short line is
+                    # played from the pre-rendered bank (voice_ack_bank) when the predicted wait passes the threshold:
+                    # tool-class turns (with ZOE_FIRST_SOUND_TOOL_ACK, the same pools) and, with ZOE_ACK_CHAT, a soft starter
+                    # on a chat turn that is not a disclosure (voice_spacer.SpacerTurn.early_ack). It takes the turn's one
+                    # spacer, so the dispatch ack, the tool filler and the timer filler stay silent; the reply's own audio
+                    # follows on the same stream (the panel plays it gaplessly after this chunk). Never part of the reply.
+                    _early_ack_line = None
+                    _ack_on = _flag_is_on("ZOE_ACK_CACHED")   # the ONE flag read of the early ack / warmth signal; off = main's path
+                    try:
+                        if _ack_on:
+                            import voice_ack_bank as _ack_bank
+
+                            _early = _spacer.early_ack()
+                            if _early is not None:
+                                _ea_line, _ea_kind, _ea_wait = _early
+                                _ea_wav = await _ack_bank.get(_ea_line)
+                                if _ea_wav:
+                                    _note_sent(chunk_index, _ea_wav, None)
+                                    yield (_json.dumps({
+                                        "chunk": chunk_index, "text": _ea_line[:80], "provider": "ack-cache",
+                                        "kind": "tool_ack" if _ea_kind == "tool_ack" else "filler",
+                                    }) + "\n").encode()
+                                    yield base64.b64encode(_ea_wav) + b"\n"
+                                    chunk_index += 1
+                                    _filler_emitted = True
+                                    _early_ack_line = _ea_line
+                                    logger.info("FIRST_SOUND early_ack kind=%s domain=%s predicted_wait_ms=%d turn=%s",
+                                                _ea_kind, _spacer.domain or "-", int(_ea_wait * 1000), _turn_key)
+                                    try:
+                                        from voice_metrics import voice_ack_count
+                                        voice_ack_count.labels(kind=_ea_kind, outcome="spoken").inc()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                else:
+                                    _spacer.ack_not_spoken()
+                                    try:
+                                        from voice_metrics import voice_ack_count
+                                        voice_ack_count.labels(kind=_ea_kind, outcome="miss").inc()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                    except Exception as _ea_exc:  # noqa: BLE001 - an acknowledgement is optional; the turn is not
+                        logger.debug("voice/command early ack failed (non-fatal): %s", _ea_exc)
+
                     try:
                         from voice_presence import processing_ack_event
 
-                        ack_event = processing_ack_event()
+                        # one spacer per turn: after an early acknowledgement the cached processing-ack stays silent
+                        ack_event = processing_ack_event() if _early_ack_line is None else None
                         if ack_event:
                             ack_text = str(ack_event.get("text") or "").strip()
                             if ack_text:
@@ -6195,6 +6467,12 @@ async def voice_command(
                     ) = await _voice_brain_kwargs(session_id, effective_user, text, _router_decision)
                     _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
                     _t_brain_dispatch = time.monotonic()
+                    if _ack_on:
+                        try:
+                            import voice_spacer as _vs_dispatch
+                            _vs_dispatch.note_brain_dispatch(panel_id, _t_brain_dispatch)   # the wait predictor's warmth signal
+                        except Exception:  # noqa: BLE001
+                            pass
                     _v_slot = _voice_turn_timing.slot_snapshot()
                     _ft_trace = _first_text_trace.begin()
                     _brain_stream = brain_streaming(
@@ -6286,13 +6564,15 @@ async def voice_command(
                     await _finish_panel_screen(final_reply)
                     # A composed card for an answer with no built screen (ZOE_PANEL_COMPOSE, default off): offered only
                     # now, with every sentence already synthesized and the panel told the turn is done. It only creates a
-                    # task; the card, if any, arrives later as its own frame.
-                    _panel_compose.offer(
-                        panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
-                        routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
-                        viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope),
-                        degraded=(final_reply == _FALLBACK_PHRASE),
-                    )
+                    # task; the card, if any, arrives later as its own frame. A speculative turn gets one only once its verdict
+                    # released the screen (_finish_panel_screen waited for the commit): never before it, nothing on a cancel.
+                    if _pc_on and _ui_allowed():
+                        _panel_compose.offer(
+                            panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
+                            routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
+                            viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope),
+                            degraded=(final_reply == _FALLBACK_PHRASE),
+                        )
                     try:
                         from voice_metrics import voice_stage_seconds, voice_turn_count
                         if _t_turn_start is None:
@@ -6355,7 +6635,19 @@ async def voice_command(
                     heard_reply = " ".join(
                         part.strip() for part in full_reply_parts if part.strip()
                     ).strip()
-                    if heard_reply:
+                    if _track_heard:
+                        _fold_lead_audio()
+                    _heard_wait = (_heard_save_wait_s(payload, _play_end, abnormal=not _screen_finished)
+                                   if _track_heard else None)
+                    if heard_reply and _heard_wait is not None:
+                        # ZOE_VOICE_SAVE_HEARD: the panel may still be playing (or was barged): save once its played report
+                        # says what was heard - or, with no report by the time the audio would have finished, all of it.
+                        _spawn_bg(_save_heard_reply(
+                            panel_id=panel_id, utt_id=str((payload or {}).get("utt_id") or ""), wait_s=_heard_wait,
+                            parts=list(full_reply_parts), chunk_part=dict(_chunk_part), text=text, session_id=session_id,
+                            user_id=effective_user, speaker_verified=_speaker_verified, interrupted=not _screen_finished,
+                            erase_gen=_erase_gate.generation(effective_user)))
+                    elif heard_reply:
                         # Safe during GeneratorExit unwind: neither call suspends
                         # (_schedule_voice_chat_save only spawns a bg task).
                         await _schedule_voice_chat_save(session_id, "", heard_reply, effective_user, speaker_verified=_speaker_verified)
@@ -6538,8 +6830,23 @@ async def voice_command(
     degraded_reason: Optional[str] = None
     if not reply_text:
         degraded_reason = "llm_timeout" if _llm_timed_out else "llm_empty"
-        reply_text = _FALLBACK_PHRASE
-        audio_b64, content_type = await _make_fallback_audio()
+        # ZOE_TURN_HONEST_FALLBACK (default off): a write that landed this turn is said, never "try again". The flag is read
+        # FIRST: off, this is main's fallback exactly (no import, no replay check, no await beyond main's own).
+        from typed_env import flag as _flag
+
+        _honest_line = None
+        if _flag("ZOE_TURN_HONEST_FALLBACK"):
+            import honest_fallback as _honest_fb
+
+            _honest_line = await _honest_fb.voice_line(
+                effective_user, session_id, _t_brain_dispatch_nc,
+                replay=_suppress_ui_broadcast(panel_id) or bool(_v_brain_kwargs_nc.get("replay_isolation")),
+            )
+        if _honest_line:
+            reply_text = _honest_line           # synthesized by _run_tts below like any reply
+        else:
+            reply_text = _FALLBACK_PHRASE
+            audio_b64, content_type = await _make_fallback_audio()
         logger.warning("voice/command degraded fallback reason=%s panel=%s", degraded_reason, panel_id)
 
     # Fire broadcasts and TTS concurrently — TTS is the slow path (~1-2s).
@@ -6783,6 +7090,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
         t_stt = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
             epoch=stt_epoch,
+            caller=caller,
             route="turn",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -6814,6 +7122,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     transcript = transcript.strip()
     _log_voice_stt_sample(
         epoch=stt_epoch,
+        caller=caller,
         route="turn",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -6864,6 +7173,8 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+        if payload.get("prev_reply_question"):   # Zoe's last reply asked something (the follow-up hearing note's exemption)
+            command_payload["prev_reply_question"] = True
     if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
         command_payload["utt_id"] = payload["utt_id"]
 
@@ -6902,6 +7213,48 @@ def _canned_turn_response(transcript: str, reply: str, audio: Optional[bytes], p
     )
 
 
+#: panel -> monotonic time of its last spoken "Sorry?" repair (ZOE_STT_EMPTY_REPAIR cooldown)
+_EMPTY_REPAIR_LAST: dict[str, float] = {}
+
+
+async def _empty_transcript_repair(payload: Optional[dict], panel_id: str) -> "Optional[tuple[str, bytes]]":
+    """``(line, wav)`` for a spoken "Sorry?" on an empty transcript, or None (flag off, the panel did not offer it - no speech
+    in the recording, a follow-up window, a speculative turn -, inside the per-panel cooldown, or no pre-rendered audio yet:
+    the panel then chimes as today). Never raises."""
+    try:
+        p = payload or {}
+        if not p.get("empty_repair_ok") or p.get("speculative"):
+            return None
+        from typed_env import flag as _flag_er
+
+        if not _flag_er("ZOE_STT_EMPTY_REPAIR"):
+            return None
+        now = time.monotonic()
+        last = _EMPTY_REPAIR_LAST.get(panel_id)
+        if last is not None and now - last < float(_flag_er("ZOE_STT_EMPTY_REPAIR_COOLDOWN_S")):
+            logger.info("STT_EMPTY_REPAIR skip panel=%s reason=cooldown", panel_id[:40])
+            return None
+        import voice_ack_bank
+        import voice_spacer
+
+        line = voice_spacer.repair_line(panel_id)
+        audio = await voice_ack_bank.get(line) if line else None
+        if not audio:
+            logger.info("STT_EMPTY_REPAIR skip panel=%s reason=no_audio", panel_id[:40])
+            return None
+        _EMPTY_REPAIR_LAST[panel_id] = now
+        try:
+            from voice_metrics import voice_turn_count
+            voice_turn_count.labels(outcome="empty_repair", path="turn_stream").inc()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info("STT_EMPTY_REPAIR spoken panel=%s", panel_id[:40])
+        return line, audio
+    except Exception as exc:  # noqa: BLE001 - the chime is the fallback
+        logger.debug("STT_EMPTY_REPAIR failed: %s", exc)
+        return None
+
+
 @router.post("/turn_stream")
 async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice_auth), db=Depends(get_db)):
     """Streaming variant of /turn: STT, then stream brain→sentence→TTS audio
@@ -6920,6 +7273,42 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         raise HTTPException(status_code=400, detail="audio_base64 is required")
     _note_panel_speaker_state(payload, caller, panel_id)
     _panel_compose.abandon(panel_id)   # the canned fast paths below answer before voice_command's note_turn: an old card loses
+    # ZOE_SPEAKER_LATE_CLAIM (default OFF): the panel (SPEAKER_ID_ASYNC) POSTed this turn without waiting for its speaker
+    # embedding; the claim follows on /turn_stream/speaker. Start waiting NOW (it overlaps upload, STT and routing) and take it
+    # before the first identity-dependent step below (the window speaker gate, then voice_command's claim, scope and permission
+    # gates). Nothing arrives -> the turn is an UNVERIFIED voice (fail closed). Never on a speculative turn (the daemon scores
+    # those inline). Flag off: the payload key is ignored and nothing waits (an older panel never sends it).
+    _late_claim_task = None
+    _late_claimed = False   # set only by _take_late_claim: the turn's verdict came by the late path (or never came)
+    if (payload or {}).get("speaker_pending") and not (payload or {}).get("speculative"):
+        try:
+            from typed_env import flag as _flag_lc
+
+            if _flag_lc("ZOE_SPEAKER_LATE_CLAIM"):
+                import voice_turn_mailbox as _mailbox
+
+                _late_claim_task = asyncio.ensure_future(_mailbox.speaker_claims.wait_for(
+                    panel_id, str((payload or {}).get("utt_id") or ""), float(_flag_lc("ZOE_SPEAKER_LATE_CLAIM_WAIT_S"))))
+        except Exception as _lc_exc:  # noqa: BLE001 - the turn runs as before (no claim) when the wait cannot start
+            logger.warning("voice/turn_stream late speaker claim wait not started: %s", _lc_exc)
+
+    async def _take_late_claim() -> None:
+        """Merge the late claim into ``payload`` (exactly as if it had ridden inline), or mark the voice unverified."""
+        nonlocal payload, _late_claim_task, _late_claimed
+        if _late_claim_task is None:
+            return
+        _late_claimed = True
+        _t_wait = time.monotonic()
+        try:
+            _fields = await _late_claim_task
+        except Exception:  # noqa: BLE001
+            _fields = None
+        _late_claim_task = None
+        import voice_turn_mailbox as _mailbox
+
+        payload = _mailbox.apply_claim(payload, _fields)
+        logger.info("SPEAKER_LATE panel=%s arrived=%s waited_ms=%d", panel_id[:40], _fields is not None,
+                    int((time.monotonic() - _t_wait) * 1000))
 
     t_turn_start = time.monotonic()
     try:
@@ -6995,6 +7384,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     transcript = (transcript or "").strip()
     _log_voice_stt_sample(
         epoch=stt_epoch,
+        caller=caller,
         route="turn_stream",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -7036,6 +7426,33 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             return StreamingResponse(
                 _empty_cancelled(), media_type="application/x-zoe-audio-stream", headers={"Cache-Control": "no-cache"}
             )
+        # ZOE_STT_EMPTY_REPAIR (default OFF): the panel says the recording closed on real SPEECH and the turn would chime
+        # (``empty_repair_ok``): a short pre-rendered "Sorry?" asks instead of the machine sound, and the panel's follow-up
+        # window opens for the repeat. One per cooldown per panel (a second empty in a row chimes as today).
+        _repair = await _empty_transcript_repair(payload, panel_id) if (payload or {}).get("empty_repair_ok") else None
+        if _repair is not None:
+            _r_line, _r_audio = _repair
+            # The kiosk's text and its completion transition arrive only as push events, never from the audio stream: the
+            # repair turn broadcasts the answered-turn lifecycle like the other canned answers (an empty heard transcript).
+            try:
+                from push import broadcaster as _bc_rep
+
+                _rep_ch = _panel_channel(panel_id)
+                await _bc_rep.broadcast(_rep_ch, "voice:transcript", {"panel_id": panel_id, "text": ""})
+                await _bc_rep.broadcast(_rep_ch, "voice:responding", {"panel_id": panel_id, "text": _r_line[:200]})
+                await _bc_rep.broadcast(_rep_ch, "voice:done", {"panel_id": panel_id})
+            except Exception as _rep_exc:  # noqa: BLE001 - the UI push never breaks the turn
+                logger.debug("STT_EMPTY_REPAIR UI broadcast failed (non-fatal): %s", _rep_exc)
+
+            async def _repaired():
+                yield (_json.dumps({"transcript": ""}) + "\n").encode()
+                yield (_json.dumps({"chunk": 0, "text": _r_line, "provider": "ack-cache", "kind": "canned"}) + "\n").encode()
+                yield base64.b64encode(_r_audio) + b"\n"
+                yield (_json.dumps({"done": True, "reply": _r_line}) + "\n").encode()
+            return StreamingResponse(
+                _gated(_repaired()), media_type="application/x-zoe-audio-stream", headers={"Cache-Control": "no-cache"}
+            )
+
         async def _empty():
             yield (_json.dumps({"transcript": "", "done": True, "reply": ""}) + "\n").encode()
         _voice_turn_timing.log_exit_timing("empty_transcript", path="turn_stream", stages={
@@ -7077,6 +7494,23 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             return StreamingResponse(
                 _window_cancelled(), media_type="application/x-zoe-audio-stream", headers={"Cache-Control": "no-cache"}
             )
+
+    # ZOE_SPEAKER_LATE_CLAIM: while the claim is still on its way, a WAKE turn's router runs now on the same normalised words
+    # voice_command would route (read-only; handed over below, so it never runs twice). A window turn waits: the speaker gate
+    # may drop it, and a dropped turn must leave no router row.
+    _early_route_task = None
+    _early_route_text = ""
+    if _late_claim_task is not None and _spec_gate is None and not (payload or {}).get("window"):
+        try:
+            import semantic_router as _sr_early
+
+            if _sr_early.is_enabled():
+                _early_route_text = _normalize_voice_command_text(transcript)
+                _early_route_task = asyncio.ensure_future(asyncio.to_thread(_sr_early.route, _early_route_text))
+        except Exception as _er_exc:  # noqa: BLE001 - voice_command routes as always
+            logger.debug("voice/turn_stream early route skipped: %s", _er_exc)
+    if _late_claim_task is not None:
+        await _take_late_claim()
 
     _gate = None
     _t_gate0 = time.monotonic()
@@ -7174,7 +7608,17 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     try:
         from push import broadcaster as _bc_t
         _warn_if_panel_deaf(panel_id)
-        await _bc_t.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": transcript})
+        _tx_push = _bc_t.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": transcript})
+        if _spec_gate is None:
+            await _tx_push
+        else:
+            # B1.1: a speculative turn's transcript is a PREFIX until the verdict: shown on commit, never on cancel (a cancelled
+            # speculative start leaves no trace on the panel either; the full recording's own turn shows its words).
+            _tx_token = _speculation.bind(_spec_gate)
+            try:
+                _spawn_bg(_tx_push)
+            finally:
+                _speculation.unbind(_tx_token)
     except Exception:
         pass
 
@@ -7259,6 +7703,12 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         # The mishear guard already ran the router on this exact (normalised) text: hand it over instead of routing twice.
         command_payload["_router_decision"] = _mc.router
         command_payload["_router_text"] = _mc_text
+    elif _early_route_task is not None:
+        try:
+            command_payload["_router_decision"] = await _early_route_task
+            command_payload["_router_text"] = _early_route_text
+        except Exception as _er_exc:  # noqa: BLE001 - voice_command routes as always
+            logger.debug("voice/turn_stream early route failed: %s", _er_exc)
     if (payload or {}).get("identified_user_id"):
         command_payload["identified_user_id"] = payload["identified_user_id"]
     for _claim_key in ("voice_user_id", "voice_score"):
@@ -7270,6 +7720,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+        if payload.get("prev_reply_question"):   # Zoe's last reply asked something (the follow-up hearing note's exemption)
+            command_payload["prev_reply_question"] = True
     if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
         command_payload["utt_id"] = payload["utt_id"]
 
@@ -7284,9 +7736,14 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # B1.1 phase 2: bind the gate for voice_command's task tree so its side
     # effects wait for the verdict (the task copies the context at creation).
     _spec_token = _speculation.bind(_spec_gate) if _spec_gate is not None else None
+    # ZOE_SPEAKER_LATE_CLAIM: this turn's verdict came late (or never) -> tell voice_command through its task's copied context,
+    # never through the payload (a client could send that key). Reset at once so nothing later in this request sees it.
+    _late_token = _SPEAKER_LATE_TURN.set(True) if _late_claimed else None
     try:
         sub_task = asyncio.ensure_future(voice_command(command_payload, caller=caller, stream=True, db=db))
     finally:
+        if _late_token is not None:
+            _SPEAKER_LATE_TURN.reset(_late_token)
         if _spec_token is not None:
             _speculation.unbind(_spec_token)
 
@@ -7315,6 +7772,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             if _greet:
                 _greet_audio = await _synthesize_kokoro_sidecar(f"{_greet}.")
                 if _greet_audio:
+                    _spacer.lead_audio.append((time.monotonic(), _greet_audio))
                     yield (_json.dumps({"chunk": -2, "text": f"{_greet}.", "provider": "greeting"}) + "\n").encode()
                     yield base64.b64encode(_greet_audio) + b"\n"
         except Exception as _greet_exc:
@@ -7341,6 +7799,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             try:
                 _fill_audio = await _synthesize_kokoro_sidecar(_phrase)
                 if _fill_audio:
+                    _spacer.lead_audio.append((time.monotonic(), _fill_audio))
                     logger.info("voice/turn_stream filler spoken (%r) while brain works", _phrase)
                     return [
                         (_json.dumps({"chunk": -1, "text": _phrase, "provider": "filler"}) + "\n").encode(),
@@ -7595,6 +8054,55 @@ async def voice_stt_stream_chunk(payload: dict, caller: dict = Depends(_require_
     return {"ok": sess.feed(seq, pcm), "samples": sess.samples_fed}
 
 
+def _device_panel_only(caller: Optional[dict], what: str) -> str:
+    """The panel whose DEVICE credential made this call. A late ``what`` is the panel's own report about its own turn: a member's
+    session (accepted by ``_require_voice_auth`` for other voice lanes) must never write into a panel's turn, whatever panel_id it
+    names, so only the device token's own panel is accepted (403 otherwise)."""
+    c = caller or {}
+    own = str(c.get("panel_id") or "").strip()
+    if c.get("source") != "device" or not own:
+        logger.warning("voice %s refused: caller is not a panel device credential (source=%s)", what, c.get("source"))
+        raise HTTPException(status_code=403, detail=f"a {what} is accepted only from the panel's device credential")
+    return own
+
+
+@router.post("/turn_stream/speaker")
+async def voice_turn_stream_speaker(payload: dict, caller: dict = Depends(_require_voice_auth)):
+    """The speaker claim of a turn the panel POSTed without waiting for it (panel ``SPEAKER_ID_ASYNC``, server
+    ``ZOE_SPEAKER_LATE_CLAIM``). Delivered to the waiting turn by (the token's panel, ``utt_id``); only the claim keys a turn
+    payload could carry are taken, and the turn's own gates judge it exactly as an inline claim. 409 with the flag off."""
+    from typed_env import flag as _flag_lc
+
+    if not _flag_lc("ZOE_SPEAKER_LATE_CLAIM"):
+        raise HTTPException(status_code=409, detail="late speaker claims are off (ZOE_SPEAKER_LATE_CLAIM)")
+    import voice_turn_mailbox as _mailbox
+
+    panel_id = _device_panel_only(caller, "speaker claim")
+    utt_id = str((payload or {}).get("utt_id") or "")
+    if not _mailbox.claim_fields(payload or {}):
+        raise HTTPException(status_code=400, detail="no valid speaker claim fields")
+    ok = _mailbox.deliver_claim(panel_id, utt_id, payload or {})
+    return {"ok": ok}
+
+
+@router.post("/turn_stream/played")
+async def voice_turn_stream_played(payload: dict, caller: dict = Depends(_require_voice_auth)):
+    """Which chunks of a barged reply the panel fully PLAYED (panel ``VOICE_PLAYED_REPORT``, server ``ZOE_VOICE_SAVE_HEARD``):
+    the reply's history row keeps only those. 409 with the flag off."""
+    from typed_env import flag as _flag_sh
+
+    if not _flag_sh("ZOE_VOICE_SAVE_HEARD"):
+        raise HTTPException(status_code=409, detail="heard-only history is off (ZOE_VOICE_SAVE_HEARD)")
+    import voice_turn_mailbox as _mailbox
+
+    chunks = _mailbox.played_chunks(payload or {})
+    if chunks is None:
+        raise HTTPException(status_code=400, detail="played_chunks must be a list of chunk indexes")
+    panel_id = _device_panel_only(caller, "played report")
+    ok = _mailbox.played_reports.deliver(panel_id, str((payload or {}).get("utt_id") or ""), chunks)
+    return {"ok": ok}
+
+
 @router.post("/turn_stream/speculation")
 async def voice_turn_stream_speculation(payload: dict, caller: dict = Depends(_require_voice_auth)):
     """B1.1 verdict for a speculative /turn_stream turn (flag-gated, default OFF).
@@ -7772,6 +8280,12 @@ async def _prewarm_brain_for_panel(panel_id: str) -> None:
             "voice/wake brain prewarm panel=%s user=%s warmed=%s kv=%s spawn_ms=%d",
             panel_id, member or "guest", _got.get("worker"), _got.get("kv"), _ms,
         )
+        if _got.get("kv") and _flag_is_on("ZOE_ACK_CACHED"):      # the one flag read; off = no import, no stamp
+            try:
+                import voice_spacer as _vs_warm
+                _vs_warm.note_prewarm(panel_id)   # the early-ack wait predictor's warmth signal
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # never let prewarm affect the wake path
         # debug, not warning: a boot-time race (wake fires before zoe-core is up)
         # would otherwise warn on every turn until the core settles. The INFO

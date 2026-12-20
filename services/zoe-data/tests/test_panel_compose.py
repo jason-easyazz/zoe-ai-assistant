@@ -430,6 +430,22 @@ async def test_a_turn_answered_before_note_turn_still_beats_the_old_card(monkeyp
     assert not wire and PANEL not in pc._tasks
 
 
+def test_a_speculative_turn_offers_a_card_only_after_its_verdict_released_the_screen():
+    """On a speculative turn (ZOE_SPECULATIVE_TURN) the card is offered only after ``_finish_panel_screen`` waited for the
+    commit, and only when the verdict released the screen: no card before a commit, nothing on a cancel. With the compose
+    flag off the offer is not reached at all (the turn's one flag read, ``_pc_on``).
+
+    Negative control run: the ``if _pc_on and _ui_allowed():`` guard removed -> red.
+    """
+    from routers import voice_tts
+
+    src = Path(voice_tts.__file__).read_text(encoding="utf-8")
+    i = src.index("_panel_compose.offer(")
+    guard = src.rfind("if _pc_on and _ui_allowed():", 0, i)
+    assert guard > 0 and i - guard < 120, "the offer sits directly under the verdict guard"
+    assert src.rfind("await _finish_panel_screen(final_reply)", 0, guard) > 0, "after the screen waited for the verdict"
+
+
 def test_every_turn_entry_seam_abandons_the_old_card(monkeypatch):
     from routers import voice_tts
 

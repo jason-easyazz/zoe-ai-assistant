@@ -34,7 +34,7 @@ import traffic_class
 from log_redaction import utterance_tag as _utt_tag
 from list_service import HouseholdListUnavailable, ListRefused, note_item_left, refusal_line, set_item_checked
 from time_utils import today_for_zoe_tz
-from typed_env import env_str
+from typed_env import env_str, flag
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
 import people_service
@@ -339,10 +339,10 @@ _REMINDER_CANCEL_NAMED_RE = re.compile(
 
 # "forget that" / "never mind what I said" — retract the last memory written.
 _FORGET_LAST_RE = re.compile(
-    r"^(?:please\s+)?"
+    r"^(?:no[,\s]+)?(?:wait[,\s]+)?(?:please\s+)?"      # "no wait, scratch that": the lead-in of a retraction said at once
     r"(?:forget\s+(?:that|what\s+i\s+(?:just\s+)?said|what\s+i\s+told\s+you|the\s+last\s+thing|that\s+memory)"
     r"|don'?t\s+remember\s+that"
-    r"|scrap\s+(?:that|what\s+i\s+said)"
+    r"|scra(?:p|tch)\s+(?:that|what\s+i\s+said)"
     r"|delete\s+that(?:\s+memory)?"
     r"|never\s+mind\s+(?:what\s+i\s+(?:just\s+)?said|that))"
     r"\.?\s*$",
@@ -1806,7 +1806,7 @@ def detect_intent(
             # traffic_class (P-2): the weekly review drops the harness's misses
             _ltl.append_line(_ltl.INTENT_MISSES, _json.dumps({"text": _clean, "ts": __import__("time").time(),
                                                               "traffic_class": traffic_class.current()}),
-                            epoch=_miss_epoch)
+                            epoch=_miss_epoch, owner=user_id)
         except Exception:
             pass  # Never let logging break intent routing
         try:
@@ -1819,9 +1819,11 @@ def detect_intent(
 
 
 def _relative_reminder_now():
-    from datetime import datetime
+    """Now on the household clock (ZOE_TIMEZONE), naive, to the minute: "in 20 minutes" is stored as a household-local day and
+    time, the way the store and the scan read every reminder. Never the box's own zone (a UTC host put it hours off)."""
+    from proactive.triggers.reminder_scan import zoe_now
 
-    return datetime.now().replace(second=0, microsecond=0)
+    return zoe_now().replace(tzinfo=None, second=0, microsecond=0)
 
 
 def _parse_relative_reminder_duration(raw: str):
@@ -2031,16 +2033,17 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU. A day named by its ordinal ("on the 21st
     of December", "on December the 21st", "on the 21st") is read here and taken out of the title; a day of this year already
     gone by only a few days comes back as ``date_unclear`` (the words said) and no ``date``, so the executor asks instead of
-    setting it. ``today`` is the one ``_parse_date`` has always defaulted to here (the box's date) unless a caller passes one.
+    setting it. ``today`` is the household date (ZOE_TIMEZONE, the clock the store refuses a past day by) unless a caller passes
+    one: never the box's own date, which on a host in another zone is a day behind or ahead for hours every day.
     """
 
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return None
     if today is None:
-        from datetime import date as _date
+        from proactive.triggers.reminder_scan import zoe_now
 
-        today = _date.today()
+        today = zoe_now().date()
     relative_slots = _extract_relative_reminder_slots(raw)
     if relative_slots:
         return relative_slots
@@ -2609,6 +2612,14 @@ async def detect_and_extract_intent(
     "that" means has moved on); a turn that matches no intent leaves it, as the context's own two minutes always did."""
     conversation = str(session_id or "")
     intent: Optional[Intent] = None
+    _said = _REMINDER_CORRECTION_RE.match(str(text or "").strip())
+    if _said is not None and flag("ZOE_REMINDER_CORRECTION"):      # "No, four": the reminder just set is edited (flag off: main's)
+        import reminder_correction
+
+        intent = await reminder_correction.bind(_said, user_id, context, conversation)
+        if intent is not None:
+            intent.conversation = conversation or intent.conversation
+            return intent
     if _conversation_spoke_of_a_reminder(user_id, conversation):
         from conversation_context import _CANCEL_THAT_RE
 
@@ -2616,6 +2627,8 @@ async def detect_and_extract_intent(
             intent = Intent("reminder_cancel", {"title": "", "after": "reminder_create"})
     if intent is None:
         intent = await _detect_and_extract_intent(text, user_id, context=context, session_id=session_id)
+        if intent is not None and intent.name == "reminder_create" and context is not None:
+            context.reminder_by = user_id      # whose reminder this context is about (a plain store; no flag read, no call)
         return in_conversation(intent, user_id, conversation)
     if conversation:
         intent.conversation = conversation
@@ -2639,7 +2652,7 @@ def in_conversation(intent: Optional[Intent], user_id: str, session_id: Optional
         # one exists is told there is nothing to cancel. The executor files the new reminder's id when it has made it.
         if _conversation_spoke_of_a_reminder(user_id, conversation):
             _note_reminder_just_set(user_id, "", "", conversation)
-    elif intent.name != "reminder_cancel":
+    elif intent.name not in ("reminder_cancel", "reminder_correct"):      # (a correction is about "that" reminder: kept)
         _forget_reminder_just_set(user_id, "", conversation)
     intent.conversation = conversation
     return intent
@@ -2828,7 +2841,12 @@ async def _detect_and_extract_intent(
                     # the executor answers honestly and writes nothing.
                     intent.slots = {"unsupported_recurrence": unsupported}
                     return intent
-            structured = _extract_simple_reminder_slots(intent.slots["raw"])
+            structured = None
+            if _REMINDER_CREATE_TIMES_RE.match(" ".join(str(intent.slots["raw"]).split())) and flag("ZOE_REMINDER_CORRECTION"):
+                from reminder_correction import create_slots     # "... at three, no, four": the last time, saved once
+
+                structured = create_slots(intent.slots["raw"])
+            structured = structured or _extract_simple_reminder_slots(intent.slots["raw"])
             if structured:
                 if recurrence:
                     structured["recurrence"] = recurrence
@@ -3110,10 +3128,56 @@ async def _load_direct_execution_user(db, user_id: str) -> Optional[dict]:
 # Expired notes are removed on every access, and a member's whole map goes with their forget
 # (``forget_redact.clear_turn_caches``, run by ``MemoryService.delete_user`` and the entity forget; ``forget_reach.py`` lists it).
 _JUST_SET_REMINDER: dict = {}          # user id -> {title digest: (reminder id, monotonic time)}
+
+# ZOE_REMINDER_CORRECTION (reminder_correction.py): the sentence shapes, matched BEFORE the flag is read, so an ordinary turn
+# reads no flag and imports nothing. A time as said ("four", "4", "4:30", "four thirty", "4 p.m.", "four o'clock"); a
+# correction cue ("no", "actually", "make it", "change it to"); the whole utterance a time correction; a create whose time is
+# corrected in the same breath ("... Friday at three, no, four") or said as a bare hour.
+_CORRECTION_TIME = (r"(?:\d{1,2}(?::\d{2})?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+                    r"(?:\s+(?:fifteen|thirty|forty[- ]?five))?(?:\s*(?:am|pm|a\.m\.?|p\.m\.?|o'?\s?clock))?")
+_CORRECTION_TIME_RE = re.compile(r"\b" + _CORRECTION_TIME + r"(?!\w)", re.I)
+_CORRECTION_CUE = r"(?:no|nope|nah|actually|sorry|i\s+mean|make\s+(?:it|that)|change\s+(?:it|that)\s+to|move\s+(?:it|that)\s+to)"
+_REMINDER_CORRECTION_RE = re.compile(
+    r"^(?:(?:oh|um|uh|hmm|wait|oops)[\s,.]+)*"
+    rf"(?P<cue>{_CORRECTION_CUE}(?:[\s,.]+{_CORRECTION_CUE})*[\s,.]+)?"
+    rf"(?:at\s+)?(?P<time>{_CORRECTION_TIME})(?:\s+instead)?(?:[\s,]+(?:please|thanks|thank\s+you))?[\s.!]*$", re.I)
+_CORRECTION_DAY = r"today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday"
+_REMINDER_CREATE_TIMES_RE = re.compile(
+    r"^(?:remind me (?:to|about)|remember to|set a reminder (?:to|for|about)|reminder (?:to|for|about))\s+"
+    rf"(?P<title>.+?)(?<!\bnext)(?<!\bthis)(?<!\blast)(?<!\bevery)(?<!\bcoming)[\s,]+(?:(?:on\s+)?(?P<day>{_CORRECTION_DAY})[\s,]+)?at\s+"
+    rf"(?P<times>{_CORRECTION_TIME}(?:[\s,.]+{_CORRECTION_CUE}(?:[\s,.]+{_CORRECTION_CUE})*[\s,.]+(?:at\s+)?{_CORRECTION_TIME})*)"
+    rf"(?:[\s,]+(?:on\s+)?(?P<day2>{_CORRECTION_DAY}))?[\s.!]*$", re.I)
+# "What did we settle on?" from a signed-in member (ZOE_REMINDER_CORRECTION, reminder_correction.settled_reply): answered from
+# THEIR reminder store, never from a transcript. The shape is matched first, so any other message reads no flag.
+_SETTLED_ON_RE = re.compile(
+    r"^(?:(?:so|ok|okay|hey|zoe|um|and)[\s,]+)*(?:what\s+(?:did|have)\s+we\s+(?:settled?|decided?|agreed?)(?:\s+on)?"
+    r"|what\s+time\s+did\s+we\s+(?:say|settle\s+on|decide(?:\s+on)?|agree(?:\s+on)?))(?:\s+again)?[\s?.!]*$", re.I)
 _JUST_SET_WINDOW_S = 120.0
 _JUST_SET_MAX = 256                    # members
 _JUST_SET_PER_MEMBER = 8               # conversations one member can have a just-set reminder in at once
 _JUST_SET_KEY = os.urandom(32)
+
+
+def is_settled_on_question(text: str) -> bool:
+    """Whether ``text`` is shaped like "what did we settle on?" (``_SETTLED_ON_RE``). Pure: no flag, no import, no I/O, so a
+    caller matches it before anything else and any other message pays nothing more."""
+    return bool(_SETTLED_ON_RE.match(str(text or "").strip()))
+
+
+async def settled_on_reply(text: str, user: dict) -> Optional[str]:
+    """The answer to "what did we settle on?" (``_SETTLED_ON_RE``) from the member's own reminder store, or None: any other
+    message (no flag read), the flag off, a guest or panel account, nothing recent, or the store failing. Never raises."""
+    if not is_settled_on_question(text):
+        return None
+    try:
+        if not flag("ZOE_REMINDER_CORRECTION"):
+            return None
+        import reminder_correction
+
+        return await reminder_correction.settled_reply(user)
+    except Exception as exc:  # noqa: BLE001 - main's turn instead
+        logger.warning("settled_on failed: %s", _exc_tag(exc))
+        return None
 
 
 def _exc_tag(exc: BaseException) -> str:
@@ -3193,6 +3257,11 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     # a new create of this request is being attempted: "that" is no longer what the last attempt at it made
     conversation = str(getattr(intent, "conversation", "") or "")
     _forget_reminder_just_set(user_id, str(slots.get("title") or ""), conversation)
+    if conversation and flag("ZOE_REMINDER_CORRECTION"):
+        # A create is being attempted HERE: until it files its reminder's id below, this conversation's note holds NO id, so a
+        # correction ("No, four") after a create that was refused, failed or whose outcome is unknown asks and writes nothing,
+        # never edits another recent reminder of the member (reminder_correction.execute).
+        _note_reminder_just_set(user_id, "", "", conversation)
     if slots.get("unsupported_recurrence"):
         return (
             f"I can't repeat a reminder {slots['unsupported_recurrence']} yet, so I haven't set it. "
@@ -3207,10 +3276,11 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
         return (f"The {_spoken_day_words(slots['date_unclear'])} has just passed, so I haven't set that reminder. "
                 "Did you mean the next one? Say it again with the year and I'll set it.")
     try:
-        from reminder_service import ReminderRefused, create_reminder_record, stamps_now
+        from reminder_service import SPOKEN, ReminderRefused, create_reminder_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
         logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
         return None
+    _reached_the_door = False
     try:
         from database import get_db_ctx
         from models import ReminderCreate
@@ -3230,6 +3300,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 # a retrying brain tool call sends one; a voice/chat turn gets its turn's (reminder_turn_id; None = flag off or no turn identity)
                 request_id=slots.get("request_id") or _turn_request_id(),
             )
+            _reached_the_door = True
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
         if reminder.get("id"):
@@ -3246,7 +3317,9 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
         raise
     except Exception as exc:
         logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
-        return None
+        # Once the create was attempted the reminder may or may not exist (the row can commit before a later step raises):
+        # say so, never None, which a caller would speak as "I set that reminder." Before it: None, nothing was written.
+        return SPOKEN["create_unsure"] if _reached_the_door else None
 
 
 async def _execute_reminder_cancel_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> str:
@@ -4764,7 +4837,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
             import conversation_notes
             import memory_value_registry
 
-            found = await _xw_plan.words_plan(user_id, [text])
+            found = await _xw_plan.words_plan(user_id, [text], night=True)
             found["notes"] = await conversation_notes.erase_for_text(user_id, text, at=ts, plan_only=True) or ()
             found["values"] = await memory_value_registry.erase_for_turn(user_id, text, row_ids=[r.id for r in rows], plan_only=True) or ()
             return found
@@ -4781,6 +4854,10 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("memory_forget_last: plan not parked (%s)", type(exc).__name__)
         return FORGET_STORE_DOWN_REPLY
+    # what Zoe DERIVED from the turn is OWED before the first row or word goes (durable, no words): an interruption or an early
+    # return below leaves the marker, and the retry clears those stores although the words that would identify the copies are gone
+    import memory_forget_cascade
+    await memory_forget_cascade.owe_derived(user_id)
     gone: list = []
     failed = 0
 
@@ -4868,6 +4945,14 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         plan.failed()
         logger.warning("memory_forget_last: value registry erase failed (%s)", type(exc).__name__)
         failed += 1
+    try:    # what Zoe DERIVED from the turn (summaries, loops, queued lines, promises, night notes): no ledger entry walls those
+        if not (await memory_forget_cascade.forget_derived(user_id, [text, *(r.text or "" for r in gone)])).complete:
+            plan.failed()
+            failed += 1
+    except Exception as exc:  # noqa: BLE001
+        plan.failed()
+        logger.warning("memory_forget_last: derived copies not cleared (%s)", type(exc).__name__)
+        failed += 1
     logger.info("memory_forget_last: user=%s rows=%d failed=%d", user_id, len(gone), failed)
     if failed:
         # some of it is still saved: say so, and keep the target so "forget that" again finishes the same turn
@@ -4889,12 +4974,13 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
-def _note_forget_session(user_id: str) -> None:
+async def _note_forget_session(user_id: str) -> None:
     """A forget is about to run: the brain's own session history of this conversation still holds what is being forgotten, so the
-    member's next brain turn starts a fresh sidecar session (forget_session; QA round 7). Never raises."""
+    member's next brain turn starts a fresh sidecar session (forget_session; QA round 7). The epoch file is written on
+    forget_session's writer thread, never on the event loop. Never raises."""
     try:
         import forget_session
-        forget_session.note_forget(user_id)
+        await forget_session.rotate(user_id)
     except Exception:  # noqa: BLE001
         pass
 
@@ -5070,13 +5156,13 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
     # capture runs minutes behind a chat, so the newest write is usually another turn's (QA round 3b, 2026-11-07: a
     # "forget that" after a remark about the kitchen erased an unrelated, important row). No turn to bind to -> ask.
     if intent.name == "memory_forget_last":
-        _note_forget_session(user_id)
+        await _note_forget_session(user_id)
         return await _execute_forget_last(user_id, acting=acting)
 
     if intent.name == "memory_forget_entity" and intent.slots.get("topic"):
         # "forget what I told you about my mum's heart": rows holding the whole topic, never a fuzzy sweep (forget_topic)
         import forget_topic
-        _note_forget_session(user_id)
+        await _note_forget_session(user_id)
         return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
                                           note=bool(intent.slots.get("note")), many=bool(intent.slots.get("many")))
 
@@ -5110,7 +5196,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         name = str(intent.slots.get("name", "")).strip()
         if not name:
             return "Who should I forget about? Give me the name and I'll do it."
-        _note_forget_session(user_id)
+        await _note_forget_session(user_id)
         # an alias the owner CONFIRMED ("Did you also mean ...?" -> yes) takes this same path once; it never sweeps for aliases of an alias
         alias_confirmed = bool(intent.slots.get("alias_confirmed"))
         try:
@@ -6059,6 +6145,10 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
 
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("after") == "reminder_create":
         return await _execute_reminder_cancel_direct(intent, user_id, stamps_at=stamps_at)       # (after a timer: as it always was, below)
+    if intent.name == "reminder_correct":            # only ever detected with ZOE_REMINDER_CORRECTION on ("No, four")
+        import reminder_correction
+
+        return await reminder_correction.execute(intent, user_id, stamps_at=stamps_at)
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("named"):
         return await _execute_reminder_cancel_named(intent, user_id, stamps_at=stamps_at)        # "cancel my reminder to <thing>"
 

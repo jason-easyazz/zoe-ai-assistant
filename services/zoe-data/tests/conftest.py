@@ -56,6 +56,8 @@ os.environ["ZOE_MEMORY_REJECT_LEDGER"] = os.path.join(ZOE_TEST_STORE_DIR, "memor
 # turns it on with a stubbed client (test_structural_verifier.py, test_structural_claims_digest.py). No other test may reach it.
 # Running timers are snapshotted to ~/.zoe/timers.json by default: a test must never touch the operator's own.
 os.environ["ZOE_TIMER_STORE"] = os.path.join(ZOE_TEST_STORE_DIR, "timers.json")
+# The pre-rendered acknowledgement bank (voice_ack_bank) keeps WAVs under ~/.zoe/voice-ack-cache by default.
+os.environ["ZOE_ACK_CACHE_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "voice-ack-cache")
 os.environ["ZOE_STRUCTURAL_VERIFIER"] = "off"
 # The post-turn 4B callers wait out a hot conversation (brain_slot_guard). A test that drives a brain turn and then a
 # background pass in one process would sleep for the quiet window: off for the suite, on in test_brain_slot_guard.py.
@@ -116,6 +118,9 @@ _STATE_PINS = (
     ("ZOE_MULTICA_KILL_SWITCH", "multica_kill_switch"),
     ("ZOE_BLUETOOTH_AUDIT_PATH", "bluetooth-audit.jsonl"),
     ("ZOE_VAPID_KEY_PATH", "vapid_keys.json"),
+    # ytmusic_signin reads this AT IMPORT. Unpinned, 20 tests of the sign-in flow reached _clear_viewer_token() and removed the real
+    # ~/.zoe-ytmusic/viewer-token, the live LAN viewer's per-session secret (found 2026-11-14 by the home-write guard).
+    ("ZOE_YTMUSIC_SECRET_DIR", "ytmusic-secrets"),
 )
 for _var, _leaf in _STATE_PINS:
     os.environ[_var] = os.path.join(ZOE_TEST_STORE_DIR, _leaf)
@@ -135,6 +140,51 @@ _forget_session._PATH = type(_forget_session._PATH)(ZOE_TEST_STORE_DIR) / "forge
 
 
 import pytest  # noqa: E402
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+def _load_home_write_guard():
+    """tools/ci/home_write_guard.py, loaded by path (one module however many lanes' conftests load it)."""
+    import importlib.util
+    name = "zoe_home_write_guard"
+    src = os.path.join(_REPO_ROOT, "tools", "ci", "home_write_guard.py")
+    if name not in sys.modules:
+        if not os.path.isfile(src):
+            return None          # a copy of this conftest outside the repo (the isolation tests copy it into a bare tree): no guard
+        spec = importlib.util.spec_from_file_location(name, src)
+        sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sys.modules[name])
+    return sys.modules[name]
+
+
+_home_write_guard = _load_home_write_guard()
+if _home_write_guard is not None:
+    _home_write_guard.install(checkout=_REPO_ROOT)
+
+
+@pytest.fixture(autouse=True)
+def _no_writes_under_the_real_home_or_the_checkout(request):
+    """The pins above cover the state paths somebody already found. This is the guard for the next one: a ``ci_safe`` test that writes
+    under the real home directory or into the checkout fails, naming the path (tools/ci/home_write_guard.py; an unmarked test is
+    not enforced - it runs only on the device, where its writes were never measured)."""
+    if _home_write_guard is None:
+        yield
+        return
+    yield from _home_write_guard.fixture_body(enforce=request.node.get_closest_marker("ci_safe") is not None, request=request)
+
+
+@pytest.fixture(autouse=True)
+def _music_prefs_are_per_test(tmp_path, monkeypatch):
+    """``music_service`` remembers the household's default speaker in ``data/music_prefs.json`` BESIDE THE MODULE, so a test of a
+    targeted play or transfer wrote the checkout it ran from (found 2026-11-14 by the home-write guard: ``test_ma_ondemand.py`` and
+    ``test_music_bridge.py``; in the live checkout that file is the household's real default speaker), and the next test read it."""
+    try:
+        import music_service
+    except Exception:  # noqa: BLE001 - not importable in this lane: nothing to isolate
+        yield
+        return
+    monkeypatch.setattr(music_service, "_PREFS_PATH", tmp_path / "music_prefs.json")
+    yield
 
 # Collection-time pin precedes every service import; the fixture then isolates
 # each test, including tests that inherit extra reach enabled from the shell.
