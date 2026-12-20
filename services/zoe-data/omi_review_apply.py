@@ -49,6 +49,7 @@ from typing import Any, Optional
 import omi_day_review as dr
 import user_erase_gate as erase_gate
 import people_service
+from typed_env import env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,10 @@ def said_at(c: dict) -> Optional[float]:
 
 
 def _said(c: dict) -> dict:
+    """``{"said_at": ...}`` for the approved row with ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on (one read per approval); off = main's
+    row, unstamped."""
+    if not env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
+        return {}
     when = said_at(c)
     return {"said_at": when} if when is not None else {}
 

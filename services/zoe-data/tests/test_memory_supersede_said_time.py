@@ -67,7 +67,7 @@ def test_late_ingested_older_statement_does_not_retire_the_current_fact():
     the retirer, the late statement the one retired. Control: key conflict_pairs on added_at and the pair flips."""
     current = _row(1, "User lives in Hobart.", arrived_days_ago=2)                        # said + learned Monday
     late = _row(2, "User lives in Dunedin.", arrived_days_ago=1, said_days_ago=3)        # said Sunday, learned Tuesday
-    got = [(n.id, o.id, why) for n, o, why in ms.conflict_pairs([late, current])]
+    got = [(n.id, o.id, why) for n, o, why in ms.conflict_pairs([late, current], said_order=True)]
     assert got == [("r1", "r2", "home")]
 
 
@@ -79,13 +79,13 @@ def test_equal_said_times_fall_back_to_arrival_then_id():
     for _ in range(5):
         rows = [a, b]
         random.shuffle(rows)
-        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)] == [("r1", "r2")]
+        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows, said_order=True)] == [("r1", "r2")]
     c = _row(3, "User lives in Hobart.", arrived_days_ago=2, said_days_ago=6)
     d = _row(4, "User lives in Dunedin.", arrived_days_ago=2, said_days_ago=6)
     for _ in range(5):
         rows = [c, d]
         random.shuffle(rows)
-        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)] == [("r4", "r3")]
+        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows, said_order=True)] == [("r4", "r3")]
 
 
 def test_missing_said_time_orders_exactly_as_arrival_did():
@@ -96,10 +96,74 @@ def test_missing_said_time_orders_exactly_as_arrival_did():
     old = sorted(rows, key=lambda r: (str(r.metadata.get("added_at") or ""), r.id), reverse=True)
     new = sorted(rows, key=lambda r: mt.said_order_key(r.metadata, r.id), reverse=True)
     assert [r.id for r in new] == [r.id for r in old]
-    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)][0] == ("r3", "r1")
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows, said_order=True)][0] == ("r3", "r1")
     # a row with no time at all sorts oldest, never newest
     bare = MemoryRef(id="r9", text="User lives in Nowhere.", metadata={"status": "approved", "memory_type": "fact"})
-    assert [n.id for n, _o, _w in ms.conflict_pairs([bare, rows[3]])] == ["r3"]
+    assert [n.id for n, _o, _w in ms.conflict_pairs([bare, rows[3]], said_order=True)] == ["r3"]
+
+
+def test_flag_off_conflict_pairs_is_mains_order(monkeypatch):
+    """With ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` off the nightly pairing is main's, row for row: newest by ``added_at`` text then id,
+    ``said_at`` ignored (the late arrival retires the current fact, as on main), with ONE flag read per call. On: said order.
+    Control: the unflagged said-time sort pairs the other way with the flag off."""
+    import os
+
+    current = _row(1, "User lives in Hobart.", arrived_days_ago=2)
+    late = _row(2, "User lives in Dunedin.", arrived_days_ago=1, said_days_ago=3)
+    rows = [_row(i, f"User lives in Town{i}.", arrived_days_ago=d, said_days_ago=s_)
+            for i, (d, s_) in enumerate([(7, 1), (3, 9), (11, 2), (1, 12), (5, 4)], start=3)] + [current, late]
+
+    def main_pairs(rows_):   # main's conflict_pairs order, verbatim: (added_at text, id), newest first
+        live = sorted((r for r in rows_ if str((r.metadata or {}).get("status")) == "approved"),
+                      key=lambda r: (str((r.metadata or {}).get("added_at") or ""), r.id), reverse=True)
+        return [r.id for r in live]
+
+    _flag(monkeypatch, False)
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+    for _ in range(3):
+        random.shuffle(rows)
+        counting.reads = 0
+        got = ms.conflict_pairs(rows)
+        assert counting.reads == 1, counting.reads
+        order = main_pairs(rows)
+        assert all(order.index(n.id) < order.index(o.id) for n, o, _w in got), got          # newer = later added_at
+        newest = list(dict.fromkeys(n.id for n, _o, _w in got))
+        assert newest == [i for i in order if i in newest]                                    # retirers in main's order
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([late, current])] == [("r2", "r1")]     # main: arrival
+    _flag(monkeypatch, True)
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([late, current])] == [("r1", "r2")]     # on: said order
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_weekly_contradiction_pass_orders_as_main_with_the_flag_off(monkeypatch, flag_on):
+    """The weekly contradiction pass asks the judge about (newer, older) pairs. Off: newer = later ``added_at`` (main), so the
+    late-arriving older statement is the "newer" one; on: the one said later. One flag read per run either way."""
+    import os
+
+    current = _row(1, "User lives in Hobart.", arrived_days_ago=2)
+    late = _row(2, "User lives in Dunedin.", arrived_days_ago=1, said_days_ago=3)
+    asked: list[tuple[str, str]] = []
+
+    class _Svc:
+        async def list_by_status(self, **_k):
+            return [current, late]
+
+        async def get(self, mem_id):
+            return next(r for r in (current, late) if r.id == mem_id)
+
+    async def judge(a, b):
+        asked.append((a, b))
+        return False
+
+    monkeypatch.setattr(memory_digest, "_is_contradiction", judge)
+    _flag(monkeypatch, flag_on)
+    counting = _CountingEnviron(os.environ, "ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    monkeypatch.setattr(os, "environ", counting)
+    asyncio.run(memory_digest._resolve_contradictions(_Svc(), UID))
+    assert counting.reads == 1, counting.reads
+    newer = current.text if flag_on else late.text
+    assert asked and asked[0][0] == newer, asked
 
 
 # ── the store gate ────────────────────────────────────────────────────────────
@@ -301,8 +365,12 @@ def time_in_future() -> float:
     return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=2)).timestamp()
 
 
-def test_pendant_candidate_said_at():
-    """The pendant approval dates its row by the recording (day + HH:MM in the recorded zone); unreadable -> None."""
+def test_pendant_candidate_said_at(monkeypatch):
+    """The pendant approval dates its row by the recording (day + HH:MM in the recorded zone); unreadable -> None. The stamp is
+    the flag's: off, the approved row is main's (unstamped)."""
+    _flag(monkeypatch, False)
+    assert ora._said({"day_local": "2026-09-27", "evidence": [{"at": "07:45", "tz": "Australia/Perth"}]}) == {}
+    _flag(monkeypatch, True)
     c = {"day_local": "2026-09-27", "evidence": [{"at": "07:45", "tz": "Australia/Perth"}]}
     assert ora.said_at(c) == dt.datetime(2026, 9, 26, 23, 45, tzinfo=dt.timezone.utc).timestamp()
     assert ora._said(c) == {"said_at": ora.said_at(c)}
@@ -564,7 +632,7 @@ def test_two_undated_facts_are_still_resolved():
     refuse it (unknown is not "earlier")."""
     a = MemoryRef(id="r1", text="User lives in Hobart.", metadata={"status": "approved", "memory_type": "fact"})
     b = MemoryRef(id="r2", text="User lives in Dunedin.", metadata={"status": "approved", "memory_type": "fact"})
-    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([a, b])] == [("r2", "r1")]
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([a, b], said_order=True)] == [("r2", "r1")]
     assert mt.said_before(a.metadata, b.metadata) is False and mt.said_before(b.metadata, a.metadata) is False
 
 
@@ -712,6 +780,7 @@ def test_nightly_flag_off_enriches_a_same_turn_live_row_as_main_did(monkeypatch,
                     reconcile=("update", LATER_ID), flag=False)
     assert [i for i, _kw in svc.reviewed] == [LATER_ID] and "stale_said_earlier" not in result
     assert svc.gets == []
+    assert svc.reviewed[0][1]["metadata"] is None                   # off: nothing dated or stamped (main's nightly edit)
     on = _NightSvc([_later(ma.USER_STATED_DERIVED, said=False, after_s=40)])
     assert _night(monkeypatch, tmp_path, on, USER_ITEM, contradiction=branch == "contradiction",
                   reconcile=("update", LATER_ID))["stale_said_earlier"] == 1
@@ -798,10 +867,10 @@ def test_conflict_pairs_order_a_turns_two_rows_by_arrival():
         "status": "approved", "memory_type": "fact", "said_at": t, "added_ts": t + 30, "turn_ref": "0123456789abcdef-td0"})
     regex = MemoryRef(id="g1", text="User lives in Hobart.", metadata={
         "status": "approved", "memory_type": "fact", "added_ts": t + 5, "user_turn_id": "0123456789abcdef-0"})
-    pairs = ms.conflict_pairs([regex, digest])
+    pairs = ms.conflict_pairs([regex, digest], said_order=True)
     assert [(n.id, o.id) for n, o, _r in pairs] == [("d1", "g1")], pairs
     regex.metadata["user_turn_id"] = "fedcba9876543210-0"                       # another turn: said (arrived) after the stamp
-    assert [(n.id, o.id) for n, o, _r in ms.conflict_pairs([regex, digest])] == [("g1", "d1")]
+    assert [(n.id, o.id) for n, o, _r in ms.conflict_pairs([regex, digest], said_order=True)] == [("g1", "d1")]
 
 
 # -- the typed chat lane: with the flag off a turn does ONE flag read and nothing else ----------------------------------------------

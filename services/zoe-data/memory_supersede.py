@@ -39,6 +39,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
+import memory_temporal
+from typed_env import env_bool
+
 logger = logging.getLogger(__name__)
 
 from user_model_card import ALLOWED_TYPES, STATE_CHANGE
@@ -615,18 +618,21 @@ async def supersede_for_turn(svc, user_id: str, cue: str, written: Iterable[Any]
 
 # ── Nightly ─────────────────────────────────────────────────────────────────────
 
-def conflict_pairs(rows: list[Any]) -> list[tuple[Any, Any, str]]:
+def conflict_pairs(rows: list[Any], said_order: Optional[bool] = None) -> list[tuple[Any, Any, str]]:
     """Pure: ``(newer, older, reason)`` for every approved pair where the newer row
     carries a change cue on the older row's topic, or asserts a different home.
     Newest first, by when each was SAID (``memory_temporal.said_order_key``: a row's ``said_at``, else its arrival),
     so a statement that arrived late (a pendant recording approved days later) is never the "newer" of a pair with
     one the person made after it; equal said times fall back to arrival, then the id. An older row appears once
-    (paired with its newest retirer). Authority is not decided here: ``supersede_by`` refuses an inferred successor."""
-    from memory_temporal import said_order_key, turn_said_times
-
+    (paired with its newest retirer). Authority is not decided here: ``supersede_by`` refuses an inferred successor.
+    The said-time order is ``ZOE_MEMORY_IMPLICIT_SUPERSEDE``'s (``said_order``: the caller's answer, ``None`` = read it here,
+    once): off is main's order exactly (``added_at`` text, then the id)."""
     approved = [r for r in rows if str((r.metadata or {}).get("status")) == "approved"]
-    turn_said = turn_said_times(r.metadata or {} for r in approved)     # same-turn rows tie on said time: arrival decides
-    live = sorted(approved, key=lambda r: said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
+    if not (env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) if said_order is None else said_order):
+        live = sorted(approved, key=lambda r: (str((r.metadata or {}).get("added_at") or ""), r.id), reverse=True)
+    else:
+        turn_said = memory_temporal.turn_said_times(r.metadata or {} for r in approved)   # same-turn rows tie: arrival decides
+        live = sorted(approved, key=lambda r: memory_temporal.said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
     pairs: list[tuple[Any, Any, str]] = []
     retired: set[str] = set()
     for i, newer in enumerate(live):

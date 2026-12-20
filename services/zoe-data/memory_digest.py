@@ -34,6 +34,7 @@ import memory_authority
 import own_words
 import trait_challenge
 from typed_env import env_bool   # stdlib-only parsers: the nightly flag read imports nothing
+import memory_temporal
 import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
@@ -1624,8 +1625,9 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             # ...and when that turn was SAID: tonight's read of a morning turn must not retire what the member said this
             # afternoon (``said_after_turn``), and the row it writes carries the turn's time (``said_at``)
             # a statement repeated after a correction is dated by its LATEST turn (flag on only; flag off is the first turn as before)
-            date_id = locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else turn_id
-            turn_said = turn_said_at(chat_text, date_id)
+            # (flag on only: off, nothing is dated or stamped - main's nightly write)
+            date_id = locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else None
+            turn_said = turn_said_at(chat_text, date_id) if later_wins else None
             said_meta = {"said_at": turn_said} if turn_said is not None else None
             # the dating turn's words (flag on): a row the live writers minted from THAT turn is not a later statement
             turn_text = turn_content(chat_text, date_id) if later_wins else None
@@ -2686,11 +2688,14 @@ async def _resolve_contradictions(svc, user_id: str, max_pairs: int = 50) -> int
     resolved = 0
     pairs_checked = 0
     # Sort newest-first so that on contradiction we can always supersede
-    # the older row and keep the newer one. "Newer" = SAID later (``said_order_key``: a row's ``said_at``, else its
-    # arrival): a pendant statement approved days after it was made is not newer than what the person said since.
-    from memory_temporal import said_order_key, turn_said_times
-    turn_said = turn_said_times(r.metadata or {} for r in approved)     # same-turn rows tie on said time: arrival decides
-    approved.sort(key=lambda r: said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
+    # the older row and keep the newer one. With ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on (this job's one read), "newer" =
+    # SAID later (``said_order_key``: a row's ``said_at``, else its arrival): a pendant statement approved days after it was
+    # made is not newer than what the person said since. Off: main's order (``added_at``).
+    if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
+        turn_said = memory_temporal.turn_said_times(r.metadata or {} for r in approved)   # same-turn rows tie: arrival decides
+        approved.sort(key=lambda r: memory_temporal.said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
+    else:
+        approved.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
     for i, newer in enumerate(approved):
         # Re-read newer's status in case an earlier iteration superseded
         # it already.
