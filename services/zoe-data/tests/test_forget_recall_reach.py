@@ -728,6 +728,30 @@ def test_many_rows_go_downstream_one_batch_per_attempt(svc, monkeypatch):
     assert not forget_topic._RESUME
 
 
+def test_mains_own_match_goes_in_the_first_batch(svc, monkeypatch):
+    """Review: the batch took the first ``STEP_ROWS`` rows in lookup order, so 256 wider (spelling-only) matches listed first pushed
+    the one row main's own matcher finds out of the first attempt. Main's matches now lead the batch: it is archived in attempt 1,
+    the rest finish in attempt 2, every row archived once. Control: the batch in lookup order left ``r-main`` approved after
+    attempt 1."""
+    archived: list = []
+    real_review = svc.review
+
+    async def review(rid, **k):
+        archived.append(rid)
+        return await real_review(rid, **k)
+
+    monkeypatch.setattr(svc, "review", review)
+    for i in range(256):
+        _seed(svc, f"r-us-{i:03d}", f"User's favorite tea is Earl Grey, invented pot {i}.")
+    _seed(svc, "r-main", SAID, added_at="2020-01-01T00:00:00+00:00")     # the oldest: the lookup (newest first) lists it last
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert forget_topic.reply(first, TOPIC) == forget_topic.UNFINISHED_REPLY, first
+    assert svc._col.rows["r-main"][1]["status"] == "archived"
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not second.store_down, second
+    assert sorted(archived) == sorted(["r-main"] + [f"r-us-{i:03d}" for i in range(256)])
+
+
 def _seed_ladder(svc, pairs: int) -> list:
     """A closure the walk can only take one row at a time: the topic row ``r-a`` supersedes ``r-p0``; each ``r-p{i}`` (superseded) has
     a same-turn approved twin ``r-q{i}``, which supersedes ``r-p{i+1}``. No row but ``r-a`` holds a topic word or value."""

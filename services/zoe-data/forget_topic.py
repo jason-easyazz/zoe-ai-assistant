@@ -308,17 +308,24 @@ def _admit_found(found: list, have: set, order: list, frontier: list, rows: list
 
 
 def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: bool, incomplete: bool,
-               step: int = 0, looked_up: int = 0) -> dict:
+               step: int = 0, looked_up: int = 0, base_groups: Optional[list] = None, also: Any = None) -> dict:
     """Every per-row list the rest of the forget uses, built ONCE (run in ``_spend``): THIS attempt's batch (the first ``step`` rows,
     ``STEP_ROWS``; ``more``: rows are left for the repeat), its ids and texts, the name keys of those texts (the pending-offer
     withdrawal's ``said``), the ids the plan parks, the held set and the resume entry. ``looked_up``: how many of ``rows`` (a prefix)
     came from the topic lookup. HELD (archived, never erased) are only the rows not yet walked from: a walked row's finds are all
-    known, so erasing it loses no resume point, and its leaving is what lets the known set shrink. Pure."""
+    known, so erasing it loses no resume point, and its leaving is what lets the known set shrink. The batch takes MAIN's matches
+    first (``_base_match`` with ``base_groups``, main's groups: at most ``MAX_ROWS`` by main's cap), then the wider ones, each in
+    its existing order, so a forget main did is never starved out of the first attempt by the wider search. Pure."""
+    looked = {r.id for r in rows[:looked_up]}
+    if base_groups is not None:
+        main_first = [r for r in rows if _base_match(base_groups, r, also)]
+        firsts = {id(r) for r in main_first}
+        rows = main_first + [r for r in rows if id(r) not in firsts]
     batch = rows[:step] if step else list(rows)
     ids = [r.id for r in batch]
     texts = [getattr(r, "text", "") or "" for r in batch]
     hold = set(order) - set(walked) if walk_ran and incomplete else set()
-    again = {r.id for r in rows[len(batch):looked_up]}       # live topic matches outside the batch: the repeat's lookup finds them
+    again = looked - {r.id for r in batch}       # live topic matches outside the batch: the repeat's lookup finds them
     return {"batch": batch, "more": len(rows) > len(batch), "ids": ids, "texts": texts,
             "keys": set().union(*(name_keys(t) for t in texts)) if texts else set(),
             "plan": [i for i in ids + [h.id for h in hidden] if i not in hold], "hold": hold,
@@ -583,7 +590,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         res.found = len(rows)
     # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``
     facts = await _spend(inline, len(order) + len(rows) + len(hidden_history), _row_facts, rows, hidden_history, order, walked_ids,
-                         walk_ran, reach_incomplete, STEP_ROWS, looked_up)
+                         walk_ran, reach_incomplete, STEP_ROWS, looked_up, topic_groups(topic, spellings=False), also)
     # THIS attempt's batch (``STEP_ROWS``): only these rows go downstream (the correction clears, the value registry, the derived
     # copies, the archive and the erase), each step in its usual order; the rest are left for the repeat (unfinished until then)
     rows, more_rows = facts["batch"], facts["more"]
