@@ -843,6 +843,9 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             if not r["due_all"]:   # a member-only pass: keep the final occupant owed (members done), or nothing retries it after retry_at
                 r["due_all"] = "final_retry"
                 r["pass_done"].update(r["members"])
+    elif complete and not r["due_all"]:   # a person arrived during the last spill: the final warm was never tried, so it stays owed (no backoff)
+        r["due_all"] = "final_retry"
+        r["pass_done"].update(r["members"])
     logger.info("PREFIX_KEEPER roster reason=%s members=%d warmed=%d complete=%d outcomes=%s",
                 reason, len(todo), warmed, int(complete), ",".join(o.replace(" ", "_") for o in outcomes) or "-")
     return f"roster:{reason}"

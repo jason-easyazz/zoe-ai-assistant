@@ -1479,6 +1479,37 @@ def test_a_skipped_final_warm_of_a_member_only_pass_stays_owed_without_backoff(e
     assert k._roster["due_all"] == ""
 
 
+def test_a_person_arriving_during_the_last_spill_of_a_member_only_pass_keeps_the_final_warm_owed(env, monkeypatch):
+    """Thread brain_prefix_keeper.py:823: someone arriving during the last spill kept the final warm from being tried, and a
+    member_changed pass owed nothing after that."""
+    st, clk = env
+    _tick()                                                    # first pass: everything warmed
+    st["calls"].clear()
+    busy = {"on": False}
+    real_waiting = k._person_waiting
+    monkeypatch.setattr(k, "_person_waiting", lambda: busy["on"] or real_waiting())
+
+    async def _spill():
+        st["calls"].append(("spill",))
+        busy["on"] = True                                      # a person arrives during the last spill
+        return True
+
+    monkeypatch.setattr(k, "_spill", _spill)
+    st["keys"]["adult_b"] = "k-adult_b-newcard"
+    clk.t += k.ROSTER_CHECK_S + 1
+    assert _tick() == "roster:member_changed"
+    assert _warms(st) == ["adult_b"]                           # the final warm was not tried
+    assert k._roster["due_all"] == "final_retry"               # but it is owed
+    assert k._roster["retry_at"] <= clk.t                      # no backoff
+    busy["on"] = False
+    monkeypatch.setattr(k, "_spill", lambda: asyncio.sleep(0, result=True))
+    st["calls"].clear()
+    clk.t += k.POLL_S
+    _tick()
+    assert _warms(st) == [""]                                  # the next poll warms only the final occupant
+    assert k._roster["due_all"] == ""
+
+
 def test_a_warm_whose_envelope_changed_during_it_is_not_recorded_under_the_new_key(env, monkeypatch):
     """Thread brain_prefix_keeper.py:794: the key recorded for a member is the one read before the warm, so a card that changed while
     it ran leaves the member due again instead of looking up to date."""
