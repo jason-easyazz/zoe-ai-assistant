@@ -130,6 +130,9 @@ The Pi-as-brain path and the services it depends on. These are real and load-bea
   (`ZOE_OMI_NIGHT_ASR` / `ZOE_OMI_NIGHT_DIAR`, declared in `omi_repass.BACKENDS`): the model choice here is NOT a rock and may
   be replaced by a later winner without touching this file's rocks. Code default off (`ZOE_OMI_NIGHT_REPASS=off|shadow|on`; a daytime
   rehearsal must pass before shadow); `shadow` live as of 2026-11-13, with `omi_repass` `ok` in the night reports. Spec: [`knowledge/omi-night-repass.md`](knowledge/omi-night-repass.md).
+- **The night model (the night window's, not the rock)** — the night window (`scripts/night/night_window.py`) loads the Gemma 4 **12B** QAT
+  while Zoe sleeps, today. A `26b-tuned` profile (Gemma 4 26B-A4B) exists behind `ZOE_NIGHT_MODEL_PROFILE` (default `12b`), with same-night
+  fallbacks to the 12B; it is not switched on. Spec: [`knowledge/night-window.md`](knowledge/night-window.md) sections 24-26.
 
 ## 🧩 Live modules (don't mistake these for dead)
 

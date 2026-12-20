@@ -188,6 +188,8 @@ class NightProfile:
                                          # night dreaming runs its weekly phases (``dreaming_weekly_night``), off otherwise
     job_order: tuple = ()                # the order the jobs run in (unlisted ones after, in the unit's order); () = the unit's order
     retry_cpu_moe_step: int = 0          # the LAST load attempt raises --n-cpu-moe by this (more experts on the CPU) instead of dropping GPU layers; 0 = drop GPU layers
+    scale_caps: bool = False             # the job wall caps and struggle's bounds x ``cap_speed_factor``, the measured rates exported to the jobs, ``--think-tokens`` passed
+                                         # (``scale_jobs``); False = the caps exactly as written (the 12b)
 
     def timeout_scale(self) -> float:
         """The factor the proxy adds to every job's model-call timeout (1.0 without a proxy)."""
@@ -246,7 +248,8 @@ NIGHT_PROFILES = {
                               # the jobs with NO fallback (night mind, self-review) before dreaming, which the 4B re-runs after the restore; the digest stays first (dreaming
                               # consolidates the facts it extracts) and the day review last (it takes whatever time is left)
                               job_order=("digest", "extract_prepass", "night_mind", "self_review", "struggle_proposals", "dreaming", "omi_cleanread", "omi_day_review"),
-                              retry_cpu_moe_step=5),           # 25 -> 30: every expert layer on the CPU (loaded in the 12-08 lab windows); --ngl 99 -> 93 was a no-op
+                              retry_cpu_moe_step=5,            # 25 -> 30: every expert layer on the CPU (loaded in the 12-08 lab windows); --ngl 99 -> 93 was a no-op
+                              scale_caps=True),                # slower than the 12B the caps were sized on, and thinking: the caps follow its measured speed
 }
 #: GGML tensor type id -> (elements per block, bytes per block): gguf-py ``GGMLQuantizationType`` / ``GGML_QUANT_SIZES`` (llama.cpp gguf-py/gguf/constants.py, QK_K = 256).
 #: A tensor's bytes = elements / block x bytes per block (ggml_nbytes); an id not listed here is a file this probe cannot vouch for, so it is malformed.
@@ -693,6 +696,27 @@ def digest_timeout_scale(decode_tps: "Optional[float]") -> int:
     return int(min(20, max(1, math.ceil(1.5 * 11.4 / decode_tps))))
 
 
+#: the steady decode rate (tok/s) the fixed job wall caps (``NightCfg.job_timeout_s``) and struggle proposals' 90 s / 240 s bounds were sized on: the 12B's measured night
+#: speed (``PLAN_DECODE_TPS``, a test pins them equal). Its ``digest_timeout_scale`` (3) is the reference the cap factor divides by.
+CAP_REF_DECODE_TPS = 6.24
+#: struggle proposals' own model bounds (``struggle_proposals.summarise``'s per-call default and the CLI's --budget-s default): scaled only by a ``scale_caps`` profile
+STRUGGLE_PER_CALL_S, STRUGGLE_BUDGET_S = 90.0, 240.0
+#: the jobs whose CLI takes ``--think-tokens`` (a thinking model's room in their chunk / time planning): night mind, self-review, day review
+THINK_TOKEN_JOBS = ("night_mind", "self_review", "omi_day_review")
+
+
+#: ``--rehearse-night`` never starts inside this span (minutes after midnight): 01:50 (ten minutes before the window's timer) to 07:00 (the window, the 04:00-04:55
+#: voice gate and the morning voice-test slot); and never when its cap would still run at 01:50
+REHEARSE_NIGHT_QUIET = (110, 420)
+
+
+def cap_speed_factor(decode_tps: "Optional[float]") -> float:
+    """THE one factor a ``scale_caps`` profile's job wall caps and struggle bounds are multiplied by: the speed scale the proxy's upstream deadlines already use
+    (``digest_timeout_scale`` of the same steady decode measurement), relative to the speed the fixed caps were sized on, never below 1. A 12B-speed model gets 1.0
+    (the caps as written); a slower one proportionally more. ``exec_job`` still clips every job to the time the window's cap has left, so the night never overruns its end."""
+    return max(1.0, digest_timeout_scale(decode_tps) / digest_timeout_scale(CAP_REF_DECODE_TPS))
+
+
 class FloorBreach(Exception):
     """A sweep config took the box under the MemAvailable floor: that config is stopped and recorded; the sweep goes on."""
 
@@ -823,6 +847,10 @@ class NightCfg(bk.Cfg):
     rehearse: bool = False
     #: ``--repass-only``: the REAL pendant re-pass by day (honours ZOE_OMI_NIGHT_REPASS, writes what that mode writes): the night's stops / compaction / restore order and the omi_repass pre-job, NO 12B load and no 12B jobs.
     repass_only: bool = False
+    #: ``--rehearse-night``: the DAYTIME REHEARSAL of the WHOLE night (owner rule 2026-11-09) through this program's own path: preflight, the stops, the night model's load with its
+    #: fallbacks, the speed probe, every job in its practice mode (``REHEARSAL_ARGS``: --dry-run / shadow, nothing written to a live store), the restore and a report marked as a
+    #: rehearsal (mode ``rehearse-night``: never "tonight's window already ran"). No 4B fallbacks, post-jobs or after-stages; the breaker file and the morning ALARM are left alone.
+    rehearse_night: bool = False
     night_busy_script: Path = REPO / "scripts" / "landing" / "night_busy.sh"
     #: minutes the pre-jobs must leave for everything after them (the 12B load + probe, the 12B jobs, a margin). 12 by default - the 12B jobs used 7 of the 28 minutes once reserved on
     #: 2026-11-08 - and ``configure`` replaces it with ``measured_keep_min`` (the last 7 nights' job wall times, floor 10) unless ``NIGHT_PRE_KEEP_MIN`` is a number.
@@ -1162,7 +1190,53 @@ def build_jobs(cfg: NightCfg, ctx_tokens: int = 16384, decode_tps: "Optional[flo
     jobs["omi_day_review"] = JobSpec("omi_day_review", odr if cfg.omi_day_review_script.exists() else [], t.get("omi_day_review", 2400.0),
                                      best_effort=True, budget_flag="--budget-s",
                                      skip_reason="" if cfg.omi_day_review_script.exists() else f"{cfg.omi_day_review_script.name} not found")
-    return [jobs[j] for j in cfg.jobs if j in jobs]
+    out = [jobs[j] for j in cfg.jobs if j in jobs]
+    return [practice_job(j) for j in out] if cfg.rehearse_night else out
+
+
+#: ``--rehearse-night``: each job's PRACTICE arguments (its own no-write mode: services/zoe-data/night_dry_run.py for the digest, dreaming and the clean read; each other CLI's
+#: --dry-run, which writes nothing). The night mind's explicit ``--mode`` wins over its --dry-run, so its mode becomes ``shadow`` (every call and check, nothing written).
+#: A job not listed here has no proven practice mode: the rehearsal SKIPS it (a clear line), it never runs it for real. Pinned by tests/unit/test_night_rehearsal.py.
+REHEARSAL_ARGS: "dict[str, tuple]" = {j: ("--dry-run",) for j in ("digest", "dreaming", "extract_prepass", "night_mind", "struggle_proposals", "self_review", "omi_cleanread",
+                                                                  "omi_day_review")}
+
+
+def practice_job(job: "JobSpec") -> "JobSpec":
+    """``job`` in its practice mode (``REHEARSAL_ARGS``); an unrunnable job (no argv) keeps its own skip reason; a job with no practice mode is skipped, never run."""
+    if not job.argv:
+        return job
+    if job.name not in REHEARSAL_ARGS:
+        return dataclasses.replace(job, argv=[], skip_reason="no practice (no-write) mode: not run in a rehearsal", fallback_4b=False)
+    argv = list(job.argv)
+    if job.name == "night_mind":
+        if "--mode" in argv:
+            argv[argv.index("--mode") + 1] = "shadow"
+        else:
+            argv += ["--mode", "shadow"]
+    return dataclasses.replace(job, argv=argv + list(REHEARSAL_ARGS[job.name]), fallback_4b=False)
+
+
+def scale_jobs(jobs: "list[JobSpec]", profile: "NightProfile", decode_tps: "Optional[float]", now: float) -> "list[JobSpec]":
+    """A ``scale_caps`` profile's jobs (the 26B): every wall cap x ``cap_speed_factor`` (exec_job still clips it to the time left), struggle proposals' per-call and total
+    model bounds the same (plus, on a night its calls think, the thinking room's decode time at the measured rate), and ``--think-tokens`` (the proxy's thinking room) for
+    each job whose CLI plans with it and that thinks tonight. Any other profile: ``jobs`` itself, untouched (the 12b's caps are exactly ``NightCfg.job_timeout_s``)."""
+    if not profile.scale_caps:
+        return jobs
+    f = cap_speed_factor(decode_tps)
+    pp = nlp.PROFILES[profile.proxy] if profile.proxy else {}
+    room = nlp.think_room(pp) if pp else 0
+    rate = decode_tps if decode_tps and decode_tps > 0 else float(pp.get("decode_tps_floor") or 4.0)       # no measurement: the proxy's own slowest expected rate
+    out = []
+    for j in jobs:
+        argv = list(j.argv)
+        thinks = bool(room) and profile.thinks(j.name, now)
+        if argv and thinks and j.name in THINK_TOKEN_JOBS:
+            argv += ["--think-tokens", str(room)]
+        if argv and j.name == "struggle_proposals":
+            think_s = room / rate if thinks else 0.0
+            argv += ["--per-call-s", f"{STRUGGLE_PER_CALL_S * f + think_s:.0f}", "--budget-s", f"{STRUGGLE_BUDGET_S * f:.0f}"]
+        out.append(dataclasses.replace(j, argv=argv, timeout_s=j.timeout_s * f))
+    return out
 
 
 def presleep_path(cfg: NightCfg, host: "bk.Host") -> Path:
@@ -1354,10 +1428,10 @@ def build_pre_jobs(cfg: NightCfg) -> "list[JobSpec]":
     recordings since the last pass, CPU, in its own capped scope. Best effort (unfinished recordings carry to the next night), budgeted (``--budget-s``: the pass plans
     inside its own kill time) and clipped so the 12B stage keeps ``cfg.pre_keep_min``. A no-op while ``ZOE_OMI_NIGHT_REPASS`` is off."""
     t = cfg.job_timeout_s
-    rh = cfg.rehearse
+    rh = cfg.rehearse or cfg.rehearse_night            # the night rehearsal's pre-job is the re-pass's own rehearsal (ONE recording, writing nothing)
     ro = cfg.repass_only
     specs = {"omi_repass": JobSpec("omi_repass", ([cfg.py, str(cfg.omi_repass_script)] + (["--rehearse"] if rh else [])) if cfg.omi_repass_script.exists() else [], t.get("omi_repass", 2400.0),
-                                   best_effort=not (rh or ro), keep_s=0.0 if (rh or ro) else cfg.pre_keep_min * 60.0, budget_flag="--budget-s",
+                                   best_effort=not (cfg.rehearse or ro), keep_s=0.0 if (cfg.rehearse or ro) else cfg.pre_keep_min * 60.0, budget_flag="--budget-s",
                                    skip_reason="" if cfg.omi_repass_script.exists() else f"{cfg.omi_repass_script.name} not found")}
     return [specs[j] for j in cfg.pre_jobs if j in specs]
 
@@ -1838,6 +1912,7 @@ class NightWindow(bk.Window):
         self.test_lane_fd: "Optional[int]" = None
         self.cfg: NightCfg = cfg
         self.mode = mode
+        self.job_extra_env: "dict[str, str]" = {}     # a scale_caps profile's measured rates for ITS jobs only (``run_jobs``); empty = main's job env
         self.cap_min = cfg.cap_min
         self.end_by_epoch: "Optional[float]" = None     # the absolute --end-by deadline, set once per preflight (``end_by_deadline``)
         self.floor_armed = False
@@ -2096,10 +2171,27 @@ class NightWindow(bk.Window):
         return bool(r.rc == 0 and HEALTH[unit].ok(r.out))
 
     # ── preflight ──
+    def rehearsal_gate(self, nm: int) -> None:
+        """``--rehearse-night`` refuses BEFORE anything is stopped (the lock below is then taken like the night's, so a lander cannot start a probe mid-rehearsal): from 01:50
+        to 07:00 (the night window, the voice gate and the morning voice-test slot), when the rehearsal's own cap would still be running at 01:50, and whenever
+        ``night_busy.sh voice`` or ``night_busy.sh test`` says that work must pause (a voice landing / probe, the window or the backup)."""
+        cfg = self.cfg
+        if REHEARSE_NIGHT_QUIET[0] <= nm < REHEARSE_NIGHT_QUIET[1]:
+            self.refuse(f"it is {nm // 60:02d}:{nm % 60:02d}: a night rehearsal never runs 01:50-07:00 (the night window, the voice gate and the voice-test slot own that time). Nothing was stopped.")
+        to_quiet = (REHEARSE_NIGHT_QUIET[0] - nm) % 1440
+        if to_quiet < cfg.cap_min:
+            self.refuse(f"a night rehearsal can hold the brain for {cfg.cap_min:.0f} min and only {to_quiet} min remain before 01:50: start it earlier, or pass a smaller --cap-min. Nothing was stopped.")
+        for kind in ("voice", "test"):
+            if self.host.run([str(cfg.night_busy_script), kind], mutating=False).rc == 0:
+                self.refuse(f"night_busy.sh {kind} says that work must pause now (a voice landing or probe, the night window or the backup): a night rehearsal waits for it. "
+                            "Nothing was stopped.")
+
     def preflight(self) -> None:
         cfg, host = self.cfg, self.host
         now = dt.datetime.fromtimestamp(host.now())
         nm = now.hour * 60 + now.minute
+        if cfg.rehearse_night:
+            self.rehearsal_gate(nm)
         if cfg.exploratory:        # a rehearsal, --trial / --cells-only or --speed-sweep: every hand-run model load is gated like a landing (2026-11-12: they collided with landings and the night)
             kind = "rehearsal" if cfg.rehearse else "repass-only run" if cfg.repass_only else "trial / sweep"
             if (cfg.rehearse or cfg.repass_only) and 110 <= nm < 295:       # trial / sweep keep their own 03:00-digest refusal; night_busy.sh below follows tonight's real window for them
@@ -2572,6 +2664,9 @@ class NightWindow(bk.Window):
         if self.dry:
             return
         self.load_recorded = True                      # this run is in load_failures.json exactly once (``load_12b_with_retry`` records only if nothing did)
+        if self.cfg.rehearse_night:                    # a daytime rehearsal never moves tonight's breaker: its load result is in its own report only
+            self.rec.setdefault("rehearsal_load", []).append({"ok": ok, "profile": self.profile_name, "why": why[:300]})
+            return
         try:
             self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
             if ok and self.profile.proxy:
@@ -2809,6 +2904,7 @@ class NightWindow(bk.Window):
         env.update({"GEMMA_SERVER_URL": f"http://127.0.0.1:{backend_port}/v1", "ZOE_DIGEST_LLM_TIMEOUT_SCALE": str(scale), "MALLOC_ARENA_MAX": "2", "PYTHONDONTWRITEBYTECODE": "1"})
         if model_name:
             env["MEMORY_DIGEST_MODEL"] = model_name
+        env.update(self.job_extra_env)               # empty except while a scale_caps profile's jobs run (its measured decode / prefill rates)
         return env
 
     def metrics(self, port: int) -> "dict[str, float]":
@@ -2992,7 +3088,13 @@ class NightWindow(bk.Window):
             jscale = math.ceil(scale * px.timeout_scale * 10) / 10            # the measured decode speed times the proxy's thinking room + one retry
             self.event(f"night proxy ({prof.proxy}) on port {px.port} in front of the model; model-call timeouts scaled x{jscale} (x{scale} for {self.speed.get('decode_tps')} tok/s, "
                        f"x{px.timeout_scale} for the thinking room and one retry)")
-            rest = prof.ordered(build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps"), model_port=px.port))
+            dtps, ptps = self.speed.get("decode_tps"), self.speed.get("prefill_tps")
+            rest = prof.ordered(scale_jobs(build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, dtps, ptps, model_port=px.port), prof, dtps, self.host.now()))
+            if prof.scale_caps:
+                # the measured rates reach the jobs through their env (the digest's rate-derived timeouts read them; unmeasured = its own defaults), for THIS model's jobs only
+                self.job_extra_env = {k: v for k, v in (("ZOE_DIGEST_DECODE_TOK_S", f"{dtps:.2f}" if dtps else ""), ("ZOE_DIGEST_PREFILL_TOK_S", f"{ptps:.1f}" if ptps else "")) if v}
+                self.event(f"job wall caps x{cap_speed_factor(dtps):.2f} for {prof.name}'s measured decode speed ({dtps} tok/s; the caps were sized on {CAP_REF_DECODE_TPS} tok/s), "
+                           f"each still clipped to the time the window has left")
             while rest:
                 self.guard()
                 if not self.model_answers():          # the night model died or hung between jobs: the rest of the night goes to the 12b (``mid_night_fallback``)
@@ -3000,6 +3102,7 @@ class NightWindow(bk.Window):
                 px.job_thinking = prof.thinks(rest[0].name, self.host.now())
                 self.exec_noted(rest.pop(0), px.port, model_name, jscale, px)
         finally:                          # EVERY way out (a job's abort, the floor guard, the cap): the proxy stops and its counts reach the report
+            self.job_extra_env = {}       # the 12b after a mid-night switch, and the 4B fallbacks after the restore, get main's job env
             px.stop()
             self.rec["proxy"] = {**px.stats(), "stats_file": str(stats)}
             self.event("night proxy stopped: " + ", ".join(f"{k} {v}" for k, v in self.rec["proxy"].items() if isinstance(v, int) and v))
@@ -3701,6 +3804,9 @@ class NightWindow(bk.Window):
         (the restore ran); what is lost is the night's work on the 12B. Appended to an existing ALARM (a failed restore) rather than replacing it. Never raises."""
         if not self.night_lost or self.dry:
             return
+        if self.cfg.rehearse_night:                    # a daytime rehearsal's failed load is in ITS report; the morning ALARM belongs to real nights
+            self.rec["night_lost"] = self.night_lost[:300]
+            return
         lines = ["*** NIGHT LOST: the 12B did not load ***", f"run {self.run_id} ({self.started_iso}): {self.night_lost[:300]}",
                  "Nothing ran on the 12B tonight (the 4B fallbacks in the report may have covered the digest / dreaming).",
                  f"Why and what to try: docs/knowledge/night-window.md 'when the 12B will not load'; the run log ~/.zoe/night-window/run-*.log; if RAM is fragmented: {bk.operator_compact_command(self.cfg.drop_caches)}",
@@ -3884,7 +3990,7 @@ class NightWindow(bk.Window):
             self.restore_ok = False
             return False
         if not self.dry:
-            for stale in (cfg.marker, cfg.report_dir / "ALARM"):
+            for stale in ((cfg.marker,) if cfg.rehearse_night else (cfg.marker, cfg.report_dir / "ALARM")):      # a rehearsal never clears a real night's ALARM
                 self.attempt(f"removing {stale.name}", self.remove_file, stale)
         self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
         self.restore_ok = True
@@ -4164,6 +4270,9 @@ class NightWindow(bk.Window):
         r = self.rec
         L = [f"# Night window {self.started_iso[:10]} ({self.mode}{', ' + self.cfg.trial_mode if self.cfg.trial else ''})", "",
              f"**Outcome: {self.outcome}** · exit {rc} · started {self.started_iso[11:]} · {self.elapsed_min():.1f} min of a {self.cap_min:.0f}-minute cap · restore: {getattr(self, 'restore_status', 'not needed')}", ""]
+        if self.cfg.rehearse_night:            # never mistaken for a real night: the mode in the title and the JSON, and this line
+            L += ["**REHEARSAL, NOT A NIGHT:** every job ran in its practice mode (--dry-run / shadow): nothing was written to a live store; the breaker and the morning ALARM were "
+                  "left alone; tonight's window still runs.", ""]
         for e in self.cfg.dream_errors:        # a rejected household setting is loud, and the defaults that replaced it are named
             L += [f"**ALERT (dreaming window):** {e[:240]} (using the defaults)", ""]
         if self.cfg.dream_window:
@@ -4279,7 +4388,7 @@ class NightWindow(bk.Window):
         try:
             self.cfg.report_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(self.cfg.report_dir, 0o700)
-            base = self.cfg.report_dir / (self.started_iso[:10] + ("-cells" if self.cfg.cells_only else "-trial" if self.cfg.trial else "-sweep" if self.cfg.sweep else "-rehearse" if self.cfg.rehearse else "-repass-only" if self.cfg.repass_only else ""))
+            base = self.cfg.report_dir / (self.started_iso[:10] + ("-cells" if self.cfg.cells_only else "-trial" if self.cfg.trial else "-sweep" if self.cfg.sweep else "-rehearse" if self.cfg.rehearse else "-rehearse-night" if self.cfg.rehearse_night else "-repass-only" if self.cfg.repass_only else ""))
             if base.with_suffix(".md").exists():
                 base = Path(str(base) + "-" + self.started_iso[11:16].replace(":", ""))
             md, js = Path(str(base) + ".md"), Path(str(base) + ".json")
@@ -4443,6 +4552,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--presleep", action="store_true", help="run the pre-sleep phase only (backup, then memory export, sequenced; idempotent per day) and exit 0; the unit's ExecStartPre=-")
     ap.add_argument("--repass-only", action="store_true", help="DAYTIME REAL re-pass: the night's stops / compaction / restore order and the real omi_repass pre-job (ZOE_OMI_NIGHT_REPASS=shadow|on, writes what that mode writes), cap ~25 min, NO 12B load and no 12B jobs (refuses 01:50-04:55 and while night_busy.sh voice/deploy/test is busy)")
     ap.add_argument("--rehearse-repass", action="store_true", help="DAYTIME REHEARSAL of the pendant re-pass: the real stops / compaction / restore order and the real omi_repass job on ONE recording, writing nothing (refuses 01:50-04:55 and while night_busy.sh voice is busy)")
+    ap.add_argument("--rehearse-night", action="store_true", help="DAYTIME REHEARSAL of the WHOLE night for --night-profile: the real preflight, stops, model load (with its fallbacks), speed probe, "
+                    "every job in its practice mode (writing nothing), restore and a report marked as a rehearsal; never counts as tonight's window. Refuses 01:50-07:00, when its cap "
+                    "would reach 01:50, and while night_busy.sh voice or test is busy; holds the brain-window lock like the night")
     ap.add_argument("--pre-jobs", default=None, help="comma list of jobs that run after the stops and BEFORE the 12B loads (omi_repass; default none)")
     ap.add_argument("--after-stages", default=None, help="comma list of POST stages run AFTER the restore, in flow order, until the flow's end (router_finish, voice_regression, serena_restart, offbox_backup, backup_verify; default none)")
     ap.add_argument("--router-selftrain", default="off", help="ZOE_ROUTER_SELFTRAIN as the unit expands it from its EnvironmentFile (--router-selftrain=${ZOE_ROUTER_SELFTRAIN}); the flag registry's bool rule, "
@@ -4505,7 +4617,7 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
     except ValueError as exc:
         raise Refused(str(exc))
     cfg.sweep_fresh = bool(args.sweep_fresh)
-    cfg.night_only = not (args.anytime or cfg.trial or args.speed_sweep or args.rehearse_repass or args.repass_only)
+    cfg.night_only = not (args.anytime or cfg.trial or args.speed_sweep or args.rehearse_repass or args.repass_only or args.rehearse_night)
     cfg.stop_zoe_data = not args.keep_zoe_data
     cfg.model_choice = args.model
     cfg.ctx_choice = args.ctx if args.ctx is not None else cfg.ctx_choice          # an absent flag keeps the measured default (ctx 8192, KV q8_0)
@@ -4558,7 +4670,15 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
         cfg.jobs = ()
     if args.night_mind_cmd is not None:
         cfg.night_mind_cmd = args.night_mind_cmd
-    cfg.fallback_4b = not args.no_fallback and not cfg.exploratory
+    if args.rehearse_night:
+        if args.rehearse_repass or args.repass_only or cfg.trial or cfg.sweep:
+            raise Refused("--rehearse-night is its own run: not with --rehearse-repass, --repass-only, --trial or --speed-sweep")
+        if cfg.night_mind_cmd.strip():
+            raise Refused("--rehearse-night cannot prove a custom --night-mind-cmd / NIGHT_MIND_CMD writes nothing: unset it for the rehearsal")
+        cfg.rehearse_night = True
+        load_unit_env(cfg.unit_env_file)             # the unit's EnvironmentFile (names only, never printed): the rehearsal must reproduce the night
+        cfg.post_jobs, cfg.after_stages = (), ()     # the router stages write a candidate and deploy: never in a rehearsal
+    cfg.fallback_4b = not args.no_fallback and not cfg.exploratory and not cfg.rehearse_night
     cfg.night_mind_mode = args.night_mind_mode or cfg.night_mind_mode
     cfg.binary = args.binary or cfg.binary
     cfg.fit_off = (cfg.fit_off or args.fit_off) and not args.fit_default
@@ -4581,6 +4701,12 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
     if unknown:
         raise Refused(f"unknown job(s) {', '.join(unknown)} (digest, extract_prepass, dreaming, night_mind, struggle_proposals, self_review, omi_cleanread, omi_day_review)")
     return cfg
+
+
+def run_mode(cfg: NightCfg, restore_only: bool = False) -> str:
+    """The run's ``mode`` (the report's title and JSON ``mode``): ONLY ``night`` counts as tonight's window (``night_report_state``); every rehearsal, trial or sweep is named."""
+    return ("restore" if restore_only else "trial" if cfg.trial else "sweep" if cfg.sweep else "rehearse" if cfg.rehearse else "rehearse-night" if cfg.rehearse_night
+            else "repass-only" if cfg.repass_only else "night")
 
 
 def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[Callable], bk.Host]]" = None, cfg: "Optional[NightCfg]" = None) -> int:
@@ -4620,7 +4746,7 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
             note_retry_skip(cfg, os.environ.get("INVOCATION_ID", ""), why)
             return EXIT_OK
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    mode = "restore" if args.restore_only else "trial" if cfg.trial else "sweep" if cfg.sweep else "rehearse" if cfg.rehearse else "repass-only" if cfg.repass_only else "night"
+    mode = run_mode(cfg, args.restore_only)
     if not args.dry_run:
         cfg.night_dir.mkdir(parents=True, exist_ok=True)
     log = bk.Logger(None if args.dry_run else cfg.night_dir / f"{'restore' if args.restore_only else 'run'}-{stamp}.log")
