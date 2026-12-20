@@ -719,7 +719,7 @@ async def _resolve_person_link(
     ``person_extractor._ingest_to_mempalace``'s convention exactly.
     """
     person_uuid = await _resolve_unique_person_uuid(name, user_id, db)
-    if person_uuid and await _strict_link_refused(
+    if person_uuid and strict is not False and await _strict_link_refused(
         name, str(person_uuid), user_id, db, context_text, strict
     ):
         logger.info("PERSON_NOT_GUESSED user=%s basis=first_name_only - fact kept person_pending", user_id)

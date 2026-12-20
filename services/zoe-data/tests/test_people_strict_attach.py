@@ -713,3 +713,67 @@ async def test_a_turn_reads_the_strict_flag_once_however_many_people_it_names(mo
         reads.clear()
         await me.extract_and_ingest("Ana, Bo and Cy.", "", user_id=U, prev_user_message="", speaker_verified=False)
         assert len(reads) == 1, (on, len(reads))
+
+
+CALLED: list = []
+
+
+def _boom_all(monkeypatch, with_me=True):
+    """Every function this PR added raises when CALLED (so an await of one is caught even if it would return early)."""
+    import memory_extractor as me
+
+    def boom(name):
+        def f(*a, **k):
+            CALLED.append(name)         # recorded too: a writer that swallows errors must not hide the call
+            raise AssertionError(f"{name} was called with the flag off")
+        return f
+
+    for n in ("_attach_hold_basis", "_held_edge", "_held_extra", "_same_unknown_person", "name_context_supports",
+              "_stated_roles", "_role_binds"):
+        monkeypatch.setattr(pe, n, boom(n))
+    if with_me:
+        for n in ("_strict_link_refused", "_person_name_and_role"):
+            monkeypatch.setattr(me, n, boom(n))
+
+
+async def test_flag_off_a_three_person_turn_calls_none_of_the_strict_functions(db, store, monkeypatch):
+    """Owner flag rule: flag off = one read, then main. A turn naming three people through the template writer, and a named
+    list, never create or await any function this PR added (a plain ``if strict`` at each call site, not an early return).
+    Control (same test): flag on -> the guarded function IS reached (the boom fires).
+    Negative control: the ``strict is not False`` guard removed from ``_resolve_person_link`` (and the ``if strict`` from
+    ``named_relations._apply_one``) -> red (``_strict_link_refused`` / ``_attach_hold_basis`` was called)."""
+    import memory_extractor as me
+    import named_relations as nr
+
+    for n in ("Ana", "Bo", "Cy"):
+        await _person(db, f"p-{n.lower()}", f"{n} Jones")
+    d = _Dollar(db)
+    _boom_all(monkeypatch)
+    CALLED.clear()
+    _set(monkeypatch, False)
+    for n in ("Ana", "Bo", "Cy"):
+        assert await me._resolve_person_link(n, U, d, f"{n} likes tea", False) == ("person", f"p-{n.lower()}")
+    assert await nr.apply_named_relations("Ann has two kids, Mika and Juno.", user_id=U, db=db) in (0, 1)
+    assert CALLED == []
+    _set(monkeypatch, True)
+    with pytest.raises(AssertionError, match="_strict_link_refused"):
+        await me._resolve_person_link("Ana", U, d, "Ana likes tea", True)
+
+
+@pytest.mark.parametrize("text", [
+    "Sam is my nephew", "my nephew is Sam", "Sam's my nephew", "my nephew Sam", "Sam, my nephew, likes trains",
+    "my nephew called Sam",
+])
+def test_a_role_binds_to_the_name_only_when_the_sentence_says_the_name_is_that_role(text):
+    """Review (Codex P1, #2746): "Sam met my nephew" is not "Sam is my nephew". Copula or apposition, either order, binds."""
+    assert pe._stated_roles("Sam", text) == {"nephew"}
+
+
+@pytest.mark.parametrize("text", [
+    "Sam met my nephew", "my nephew met Sam", "Sam saw my nephew", "Sam likes my nephew", "my nephew likes Sam",
+    "Sam called my nephew", "Sam went with my nephew", "Sam is not my nephew",
+])
+def test_a_role_does_not_bind_through_another_verb(text):
+    """The role there is somebody else's (or denied): unsure is no, so nothing attaches on it.
+    Negative control: the ``_role_binds`` check removed from ``_stated_roles`` -> red (each says {'nephew'})."""
+    assert pe._stated_roles("Sam", text) == set()

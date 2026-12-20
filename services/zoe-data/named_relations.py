@@ -500,7 +500,7 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
         await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis="ambiguous_name",
                                    extra={"ambiguous_name": rel.owner, "fact_type": "named_relations"})
         return 0
-    basis = await pe._attach_hold_basis(owner_res, user_id, db, excerpt, strict=strict)
+    basis = await pe._attach_hold_basis(owner_res, user_id, db, excerpt, strict=strict) if strict else ""
     if basis:
         # one person answers to the owner's name, but not surely THIS person (ZOE_PEOPLE_STRICT_ATTACH): held, like the above
         logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - named relations held", user_id, owner_res.tier, basis)

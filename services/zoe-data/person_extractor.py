@@ -476,6 +476,28 @@ def _role_affirmed(name: str, role: str, text: str) -> bool:
     return False
 
 
+def _role_binds(name: str, role: str, text: str) -> bool:
+    """Strict attach: does one sentence of ``text`` say ``name`` IS ``role`` - by apposition ("my nephew Sam", "Sam, my
+    nephew") or a copula ("Sam is my nephew", "Sam's my nephew", "my nephew is Sam", "my nephew, called Sam")? Never through
+    another verb between the two ("Sam met my nephew", "Sam likes my nephew"): the role there is somebody else's. Unsure is
+    no. Pure."""
+    import people_roles as _pr
+
+    alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(role.lower())), key=len, reverse=True))
+    n = re.escape((name.split() or [""])[0])
+    poss = r"(?:my|our|his|her|their)"
+    cop = r"(?:is|was|are|were|['\u2019]s)"
+    role_np = rf"(?:(?:{poss}|the|a|an)\s+(?:[\w'\u2019-]+\s+)?)?(?:{alt})s?"
+    pats = (
+        rf"\b{poss}\s+(?:{alt})s?\s*,?\s*{n}\b",                                  # my nephew Sam
+        rf"\b{n}\b\s*,?\s*(?:who\s+(?:is|was)\s+)?{poss}\s+(?:[\w'\u2019-]+\s+)?(?:{alt})s?\b",   # Sam, my nephew
+        rf"\b{n}\s*{cop}\s+(?:(?:also|now|actually)\s+)?{role_np}\b",              # Sam is my nephew
+        rf"\b{poss}\s+(?:{alt})s?\s+{cop}\s+{n}\b",                                # my nephew is Sam
+        rf"\b{poss}\s+(?:{alt})s?\s*,?\s*(?:called|named)\s+{n}\b",               # my nephew called Sam
+    )
+    return any(re.search(p, sent, re.IGNORECASE) for sent in _pr._sentences(text) for p in pats)
+
+
 def _stated_roles(name: str, text: str) -> set:
     """The role words ``text`` itself puts on ``name`` ("my nephew Sam", "Sam is my nephew", "Sam, my nephew"): the role
     lexicon plus ``people_roles.role_assignment_supported`` (same sentence, side by side). Pure; no model."""
@@ -490,7 +512,8 @@ def _stated_roles(name: str, text: str) -> set:
     first = re.escape(name.split()[0])
     out = set()
     for r in found:
-        if not _pr.role_assignment_supported(name, r, text) or not _role_affirmed(name, r, text):
+        if not _pr.role_assignment_supported(name, r, text) or not _role_binds(name, r, text) \
+                or not _role_affirmed(name, r, text):
             continue
         role_alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(r)), key=len, reverse=True))
         # "Sam has a daughter called Mika": the name OWNS the role, somebody else holds it - not the name's role
@@ -1574,7 +1597,7 @@ async def _held_edge(res, name: str, user_id: str, name_a: str, name_b: str, rel
                      origin: str, authority: str, context_text: str) -> bool:
     """Strict attach (``_attach_hold_basis``): True when ``name`` matched ONE person but not surely THAT person - the edge
     is kept as a pending candidate and nothing is written or minted. Always False with the flag off."""
-    basis = await _attach_hold_basis(res, user_id, db, context_text)
+    basis = await _attach_hold_basis(res, user_id, db, context_text, strict=True)    # callers call this only under strict
     if not basis:
         return False
     logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - edge %s held", user_id, res.tier, basis, log_kind(rel_type))

@@ -12,7 +12,7 @@ from test_person_extractor_relationship_precision import _open_db
 
 USER = "demo_flagoff_user"
 _HELPERS = ("_attach_hold_basis", "_held_edge", "_held_extra", "_is_person_id", "_same_unknown_person",
-            "name_context_supports", "_role_on_file", "_stated_roles")
+            "name_context_supports", "_role_on_file", "_stated_roles", "_role_binds")
 
 
 @pytest.fixture
