@@ -128,7 +128,10 @@ def test_a_blank_user_id_row_on_the_members_wing_is_missed_until_the_backfill_an
     metas = [(rid, dict(m)) for rid, (_d, m) in col.rows.items()]
     assert ref.id not in [rid for rid, _w in _old_targets(metas)]                     # negative control: the old predicate misses it
     assert zoe_agent.owner_backfill_targets(metas) == [(ref.id, UID, None)]
-    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
+    if blank == "":     # exactly "": the owner read's blank-owner arm reaches it even before the backfill
+        assert run(svc.get_own_row_strict(ref.id, user_id=UID)).id == ref.id
+    else:               # whitespace-only: only the backfill makes it reachable
+        assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
     assert col.rows[ref.id][1]["status"] == "approved"
     before = {rid: (doc, dict(meta)) for rid, (doc, meta) in col.rows.items()}
     assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1
@@ -848,3 +851,54 @@ def test_a_marker_with_the_canon_line_means_done_with_no_users_read(fresh_chain,
     _restart(fresh_chain, monkeypatch)
     col.get = lambda **kw: scans.append(kw)
     assert _unforced_chain(col, data, []) is True and reads == [] and scans == []
+
+
+# ── a stale full-metadata write after the stamp: the blank owner ("") comes back, the widened owner read still reaches it ───
+
+def test_a_tick_that_writes_back_a_blank_owner_after_the_stamp_and_marker_leaves_the_row_forgettable(svc, store):  # noqa: F811
+    """The reviewer's interleaving: a metadata writer (the consolidation tick) reads the row's FULL metadata, the backfill then
+    stamps ``user_id`` and writes its done marker, and the writer puts its stale dict back (``user_id`` = "" again). The owner
+    read's second arm (wing = the asker, ``user_id`` exactly "") still returns it, so "forget it" reaches it."""
+    col, data = store
+    ref = _owner_spelled(svc, "")
+    real_get = col.get
+    state = {"stamped": False}
+
+    def get(**kw):
+        out = real_get(**kw)
+        if not state["stamped"] and kw.get("ids") == [ref.id] and kw.get("include") == ["metadatas"]:
+            state["stamped"] = True               # the tick has READ; now the backfill stamps and finishes before it writes
+            assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=MEMBERS) == 1
+            assert col.rows[ref.id][1]["user_id"] == UID
+        return out
+    col.get = get
+    svc._tick_consolidation_sync(UID, [ref.id])
+    col.get = real_get
+    meta = col.rows[ref.id][1]
+    assert state["stamped"] and meta["user_id"] == "" and meta["consolidation_count"] == 1      # the stale write undid the stamp
+    assert os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
+    assert run(svc.get_own_row_strict(ref.id, user_id=UID)).id == ref.id
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    assert col.rows[ref.id][1]["status"] == "rejected"
+
+
+def test_the_owner_read_returns_a_blank_owner_row_only_to_its_wing_and_never_another_members_row(svc, store):  # noqa: F811
+    col, _data = store
+    blank_mine = _owner_spelled(svc, "", text="User keeps demo moths")                       # wing UID, user_id ""
+    blank_other = _owner_spelled(svc, "", wing=OTHER, text="User keeps demo crickets")       # wing OTHER, user_id ""
+    blank_shared = _owner_spelled(svc, "", wing="zoe", text="User keeps demo beetles")       # the shared wing
+    spaces_mine = _owner_spelled(svc, "  ", text="User keeps demo wasps")                    # whitespace-only: not the "" arm
+    foreign_my_wing = put(svc, "User keeps demo ants", user=OTHER, excerpt="I keep demo ants")
+    col.rows[foreign_my_wing.id][1]["wing"] = UID                                           # another member's row on my wing
+    foreign = put(svc, "User keeps demo bees", user=OTHER, excerpt="I keep demo bees")
+
+    def got(rid, who):
+        row = run(svc.get_own_row_strict(rid, user_id=who))
+        return None if row is None else row.id
+    assert got(blank_mine.id, UID) == blank_mine.id and got(blank_mine.id, OTHER) is None
+    assert got(blank_other.id, UID) is None and got(blank_other.id, OTHER) == blank_other.id
+    assert got(blank_shared.id, UID) is None and got(blank_shared.id, OTHER) is None
+    assert got(spaces_mine.id, UID) is None                                                  # left to the backfill, as stated
+    assert got(foreign_my_wing.id, UID) is None and got(foreign.id, UID) is None
+    assert got(foreign_my_wing.id, OTHER) == foreign_my_wing.id

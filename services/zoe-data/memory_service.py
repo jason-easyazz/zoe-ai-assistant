@@ -407,6 +407,16 @@ def _wait_for_maintenance_gate(timeout: float | None = None) -> None:
 _OWNER_BACKFILL_DONE = False
 
 
+def own_row_where(user_id: str) -> dict:
+    """The owner-scoped single-row read's filter (``get_own_row_strict``): the row is the asker's by its exact ``user_id``, OR it
+    has a BLANK owner (``user_id`` exactly ``""``) and the asker's exact ``wing`` - the row ``_owns`` already gives the asker (a
+    blank ``user_id`` falls back to ``wing``). Both arms are exact equality (Chroma's ``$or`` / ``$and`` of ``$eq``: a key must be
+    present and equal), so another member's row - always its own non-empty ``user_id`` - never matches, and the shared ``"zoe"``
+    wing matches only an asker whose id is ``"zoe"``, exactly as ``_owns`` would. It keeps a blank-owner row reachable even if a
+    stale full-metadata write puts ``""`` back after the owner backfill stamped it."""
+    return {"$or": [{"user_id": user_id}, {"$and": [{"wing": user_id}, {"user_id": ""}]}]}
+
+
 def owner_backfill_done() -> bool:
     return _OWNER_BACKFILL_DONE
 
@@ -3461,7 +3471,9 @@ class MemoryService:
             raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
 
     async def get_own_row_strict(self, row_id: str, *, user_id: str) -> Optional[MemoryRef]:
-        """The row ``row_id`` only when its ``user_id`` IS ``user_id`` (exact; never ``wing``, so another member's row that carries this member's wing is never returned either), whatever its status
+        """The row ``row_id`` only when it is ``user_id``'s by ``own_row_where``: its ``user_id`` IS ``user_id`` (exact), or its
+        ``user_id`` is exactly ``""`` and its ``wing`` IS ``user_id`` (a blank owner falls back to wing, as ``_owns``); another
+        member's row - its own non-empty ``user_id`` - is never returned, whatever wing it carries. Whatever its status
         or expiry; None when there is no such row of theirs. ONE store call with the id AND the owner filter together (Chroma
         intersects ``ids`` and ``where`` in the store), so another member's row with that id is never returned - neither its words
         nor its metadata - and no other row of the member's is loaded. A storage failure RAISES ``MemoryServiceError``."""
@@ -5811,7 +5823,7 @@ class MemoryService:
         ]
 
     def _get_own_row_sync(self, row_id: str, user_id: str) -> Optional[MemoryRef]:
-        got = self._collection().get(ids=[row_id], where={"user_id": user_id}, include=["documents", "metadatas"])
+        got = self._collection().get(ids=[row_id], where=own_row_where(user_id), include=["documents", "metadatas"])
         for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
             if rid == row_id:
                 return MemoryRef(id=rid, text=doc or "", metadata=dict(meta) if isinstance(meta, dict) else {})
