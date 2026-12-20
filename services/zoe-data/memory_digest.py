@@ -33,6 +33,8 @@ from llm_json import strip_code_fence
 import memory_authority
 import own_words
 import trait_challenge
+from typed_env import env_bool   # stdlib-only parsers: the nightly flag read imports nothing
+import memory_temporal
 import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
@@ -684,13 +686,16 @@ def log_row(lane: str, user_id: str, ref, outcome: str) -> None:
         pass
 
 
-def _implicit_change_cue(user_message: str) -> str | None:
+def _implicit_change_cue(user_message: str, enabled: bool | None = None) -> str | None:
     """The utterance's change-of-state cue when ZOE_MEMORY_IMPLICIT_SUPERSEDE is on,
-    else None (memory_supersede; off = the turn digest is unchanged)."""
+    else None (memory_supersede; off = the turn digest is unchanged). ``enabled`` is the caller's already-read flag
+    (the turn digest reads it once); ``None`` = read it here."""
     try:
+        if enabled is False:        # the caller already read the flag: off imports nothing
+            return None
         import memory_supersede
 
-        return memory_supersede.utterance_cue(user_message) if memory_supersede.enabled() else None
+        return memory_supersede.utterance_cue(user_message) if (memory_supersede.enabled() if enabled is None else enabled) else None
     except Exception:
         return None
 
@@ -953,10 +958,12 @@ def _then_quote_retire(fn):
     (``user_erase_gate.scheduled_here``): the post-turn task's own snapshot, taken when the turn's work was queued, when it has one."""
     @functools.wraps(fn)
     async def wrapper(user_id, user_message, assistant_response="", *, session_id=None, source="turn_digest",
-                      speaker_verified=None):
+                      speaker_verified=None, turn_at=None, implicit_on=None):
         with erase_gate.scheduled_here(user_id):
+            # ``turn_at`` / ``implicit_on`` only when the caller passed one: every other turn calls the digest exactly as before
             result = await fn(user_id, user_message, assistant_response, session_id=session_id, source=source,
-                              speaker_verified=speaker_verified)
+                              speaker_verified=speaker_verified, **({"turn_at": turn_at} if turn_at is not None else {}),
+                              **({"implicit_on": implicit_on} if implicit_on is not None else {}))
             return await _quote_retire_pass(result, user_id, user_message, source, speaker_verified)
     return wrapper
 
@@ -980,8 +987,13 @@ async def run_turn_digest(
     session_id: str | None = None,
     source: str = "turn_digest",
     speaker_verified: bool | None = None,
+    turn_at: float | None = None,
+    implicit_on: bool | None = None,
 ) -> dict:
     """LLM fact extraction on a single conversation exchange.
+
+    ``implicit_on`` is the caller's already-read answer for ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (the voice lane reads the flag ONCE at
+    arrival and passes it down); ``None`` = the caller did not read it, so the digest reads it itself, once.
 
     Runs in the background after every chat/voice turn. Catches nuanced facts
     that regex patterns miss without waiting for the nightly batch digest.
@@ -989,6 +1001,16 @@ async def run_turn_digest(
     Returns a summary dict: {"new": N, "skipped_duplicates": N, "error": ...}
     """
     result: dict = {"user_id": user_id, "new": 0, "skipped_duplicates": 0, "skipped_low_quality": 0}
+    # When this turn was said (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on): the caller's ``turn_at`` (the moment the user's message was
+    # saved), else the moment the digest starts. Every row it writes carries it as ``said_at``, so the nightly re-read never
+    # mistakes the row for a later statement. Off: nothing is stamped (the rows are exactly main's).
+    if implicit_on is None:                         # the turn's one read when the caller made none (the only path that imports)
+        import memory_supersede as _ms
+
+        implicit = _ms.enabled()
+    else:
+        implicit = bool(implicit_on)                # off: no import, no call
+    turn_said_meta = ({"said_at": float(turn_at) if turn_at else time.time()} if implicit else {})
 
     # Nobody identified (a guest / an unrecognised voice): nothing durable is filed, for anyone. The words cannot be attributed
     # to a member later without proof, and the shared guest bucket is not a person's memory (DISCARD; the model call is saved too).
@@ -1150,7 +1172,7 @@ async def run_turn_digest(
         turn_excerpt = " ".join(user_message.split())
         # Implicit supersede (gap #4, flag-dark ZOE_MEMORY_IMPLICIT_SUPERSEDE): None
         # unless the flag is on AND the user's own words carry a change-of-state cue.
-        change_cue = _implicit_change_cue(user_message)
+        change_cue = _implicit_change_cue(user_message, implicit)
         changed_refs: list = []
         fresh_candidates: list = []
         existing_rows = None  # approved rows, read once, only for a cue turn
@@ -1354,7 +1376,7 @@ async def run_turn_digest(
                         # feeling is carried onto a superseded neutral fact, and
                         # a neutral update clears the old one ("" overrides the
                         # value the edit would otherwise carry forward).
-                        metadata={"affect": fact_affect},
+                        metadata={"affect": fact_affect, **turn_said_meta},
                         source_excerpt=fact_excerpt,
                         # authority: the user's OWN turn is the anchor; the new row is THIS
                         # writer's (session/turn), never the superseded row's
@@ -1389,7 +1411,7 @@ async def run_turn_digest(
                     confidence=0.82,
                     status="approved",
                     tags=fact_tags,
-                    metadata={"affect": fact_affect} if fact_affect else None,
+                    metadata=({**({"affect": fact_affect} if fact_affect else {}), **turn_said_meta} or None),
                     source_excerpt=fact_excerpt,
                     anchor_text=fact_anchor_text,
                     prompt_text=prompt_text or None,
@@ -1516,6 +1538,11 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
         else:
             existing_text = ""
 
+        # "said later wins" (a fact whose turn a later statement already changed is dropped) needs the live rows stamped
+        # with their turn's time, which only ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` does: unstamped, a same-turn live row reads as
+        # "later" and the nightly enrichment of it would be lost. Off: this one flag read, then exactly main's path.
+        later_wins = env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False)
+
         for item in facts:
             fact = (item.get("fact") or "").strip()
             if not fact or len(fact) < 10:
@@ -1595,6 +1622,15 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
 
             # which of the user's turns the fact came from (ZMB A3): its words and its chat_messages id
             excerpt, turn_id = locate_turn(item, fact, chat_text)
+            # ...and when that turn was SAID: tonight's read of a morning turn must not retire what the member said this
+            # afternoon (``said_after_turn``), and the row it writes carries the turn's time (``said_at``)
+            # a statement repeated after a correction is dated by its LATEST turn (flag on only; flag off is the first turn as before)
+            # (flag on only: off, nothing is dated or stamped - main's nightly write)
+            date_id = locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else None
+            turn_said = turn_said_at(chat_text, date_id) if later_wins else None
+            said_meta = {"said_at": turn_said} if turn_said is not None else None
+            # the dating turn's words (flag on): a row the live writers minted from THAT turn is not a later statement
+            turn_text = turn_content(chat_text, date_id) if later_wins else None
 
             # ── Contradiction check ──────────────────────────────────────
             # Pull the top-3 semantically similar existing facts and ask
@@ -1603,21 +1639,40 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             # writes the new fact and links it to the old row via
             # supersedes_id / superseded_by_id.
             superseded_any = False
+            stale = False
             try:
                 related = await svc.search(fact, user_id=user_id, limit=3, timeout_s=1.5)
             except Exception as exc:
                 logger.debug("memory_digest: contradiction-search failed: %s", _log_redaction.exc_tag(exc))
                 related = []
-            for candidate in related:
+            async def _contradicts(candidate) -> bool:
                 existing_fact = (candidate.text or "").strip()
                 if not existing_fact or existing_fact.lower() == fact.lower():
-                    continue
+                    return False
                 if not await _is_contradiction(fact, existing_fact):
-                    continue
+                    return False
                 from value_correction import drops_value
 
-                if drops_value(existing_fact, fact):
-                    continue        # never replace a row with one that holds less (QA round 10): both stay
+                return not drops_value(existing_fact, fact)  # never replace a row with one that holds less (QA round 10): both stay
+
+            targets = related   # off: main's walk - the FIRST contradicting row in search order is superseded
+            if later_wins:
+                # said later wins: every contradicting row is weighed before anything is written, whatever order search gave
+                contradicting = [c for c in related if await _contradicts(c)]
+                if any(later_row_wins(getattr(c, "metadata", None) or {}, c.text or "", turn_said, fact, anchor_for_write, user_id,
+                                      turn_text=turn_text)
+                       for c in contradicting):
+                    stale = True    # the member said a contradicting row AFTER this turn: this fact is already out of date
+                    targets = []
+                else:               # supersede only the CURRENT row: highest authority, then said latest (deterministic)
+                    from memory_supersede import survivor_key
+                    from memory_temporal import turn_said_times
+
+                    by_turn = turn_said_times(getattr(c, "metadata", None) or {} for c in contradicting)
+                    targets = [max(contradicting, key=lambda c: survivor_key(c, by_turn))] if contradicting else []
+            for candidate in targets:
+                if not later_wins and not await _contradicts(candidate):
+                    continue
                 if night_dry_run.skip("digest.supersede"):
                     superseded_any = True       # the real supersede ends this fact's handling: so does the practice one
                     break
@@ -1628,6 +1683,7 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                         edits=fact,
                         actor="digest",
                         note="digest contradiction: superseded by newer turn",
+                        metadata=said_for_row(said_meta, getattr(candidate, "metadata", None) or {}, turn_text),
                         # the day's USER turns (never assistant text): a verbatim user quote
                         # supports the fact, or the digest is an inference and cannot
                         # overrule what the user said
@@ -1654,6 +1710,11 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                     break
             if superseded_any:
                 continue
+            if stale:
+                _count_drop("digest", "said_before_current", gate=False)
+                result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
+                logger.info("memory_digest: dropped a fact the member changed later the same day: %s", _log_redaction.utterance_tag(fact))
+                continue
 
             tags = ["digest", item.get("type", "unknown")]
             if not _passes_quality_gate(fact):
@@ -1679,6 +1740,12 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             if op == "update" and target_id and night_dry_run.skip("digest.reconcile_supersede"):
                 continue
             if op == "update" and target_id:
+                target = await svc.get(target_id) if later_wins and turn_said is not None else None
+                if target is not None and later_row_wins(getattr(target, "metadata", None) or {}, target.text or "", turn_said,
+                                                         fact, anchor_for_write, user_id, turn_text=turn_text):
+                    _count_drop("digest", "said_before_current", gate=False)    # the row it would replace was said later
+                    result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
+                    continue
                 try:
                     new_ref = await svc.review(
                         target_id,
@@ -1686,6 +1753,8 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                         edits=fact,
                         actor="digest",
                         note="nightly digest supersede (QA F9)",
+                        metadata=said_for_row(said_meta, getattr(target, "metadata", None) or {} if target is not None else {},
+                                              turn_text),
                         anchor_text=anchor_for_write,
                         source_excerpt=excerpt,
                         turn_ref=turn_id,
@@ -1712,6 +1781,7 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                     anchor_text=anchor_for_write,
                     source_excerpt=excerpt,
                     user_turn_id=turn_id,
+                    metadata=said_meta,
                     acting=memory_actor.AUTOMATIC,
                 )
             except MemoryServiceError as exc:
@@ -2187,14 +2257,17 @@ def fact_anchor(item: dict, user_text: str) -> str | None:
     return None
 
 
-def locate_turn(item: dict, fact: str, user_text: str) -> tuple[str | None, str | None]:
+def locate_turn(item: dict, fact: str, user_text: str, *, latest: bool = False) -> tuple[str | None, str | None]:
     """``(source_excerpt, user_turn_id)`` of the user turn a transcript-mined fact came from (ZMB A3).
 
     The excerpt is the user's own verbatim words: the model's ``quote`` when it is a verbatim span of one turn
     (``fact_anchor``), else the sentence that entails the fact (``memory_authority.supporting_span``). The id is
     the ``chat_messages`` id of the turn that holds it when the loader recorded it (``Transcript.turns``), else
     ``None`` and ``MemoryService.ingest`` stamps a content-addressed id of the excerpt. ``(None, None)`` when no
-    user turn holds the words: a fact no user sentence backs has no turn to point at."""
+    user turn holds the words: a fact no user sentence backs has no turn to point at.
+
+    When several turns hold the words the FIRST is the source turn; ``latest=True`` picks the LAST instead, which is the turn
+    to DATE the fact by (a statement repeated after a correction was said again, at the later time)."""
     anchor = fact_anchor(item, user_text)
     if anchor is None:
         return None, None
@@ -2204,10 +2277,85 @@ def locate_turn(item: dict, fact: str, user_text: str) -> tuple[str | None, str 
         return None, None
     squash = lambda t: re.sub(r"\s+", " ", str(t or "")).strip().lower()  # noqa: E731
     want = squash(span)
-    for message_id, content in getattr(user_text, "turns", ()) or ():
+    turns = getattr(user_text, "turns", ()) or ()
+    for message_id, content in (reversed(turns) if latest else turns):
         if want in squash(content):
             return span, (message_id or None)
     return span, None
+
+
+def turn_said_at(chat_text: str, turn_id: str | None) -> float | None:
+    """When the day's turn ``turn_id`` was said (epoch seconds), from the loader's ``Transcript.times``; None when the
+    loader kept no times or the turn is not one of the day's (a bare ``str`` transcript, a content-addressed id)."""
+    if not turn_id:
+        return None
+    turns, times = getattr(chat_text, "turns", ()), getattr(chat_text, "times", ())
+    if not turns or len(times) != len(turns):
+        return None
+    for (mid, _line), when in zip(turns, times):
+        if mid == turn_id and when:
+            try:
+                return _as_instant(when).timestamp()
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def turn_content(chat_text: str, turn_id: str | None) -> str | None:
+    """The words of the day's turn ``turn_id`` (``Transcript.turns``), else None."""
+    if not turn_id:
+        return None
+    return next((line for mid, line in getattr(chat_text, "turns", ()) or () if mid == turn_id), None)
+
+
+def same_turn_row(meta: dict, turn_text: str | None) -> bool:
+    """Was the stored row minted by a live writer from the turn whose words are ``turn_text`` (its turn id carries that turn's
+    base, ``memory_temporal.text_turn_base``)? The regex capture of a turn stamps no ``said_at`` and arrives after the turn: it
+    is the same statement, not a later one."""
+    if not turn_text:
+        return False
+    from memory_temporal import text_turn_base, turn_bases
+
+    return text_turn_base(turn_text) in turn_bases(meta or {})
+
+
+def said_for_row(said_meta: dict | None, meta: dict, turn_text: str | None) -> dict | None:
+    """The ``said_at`` the nightly edit of a stored row carries: the turn's time, or - when the row is that turn's own (same
+    turn, ``same_turn_row``) - no earlier than the row's own said time, so ``review(edit)`` never reads the enrichment of a
+    statement as said before it."""
+    if not said_meta or not same_turn_row(meta, turn_text):
+        return said_meta
+    from memory_temporal import said_time
+
+    row_ts, _exact = said_time(meta or {})
+    return {"said_at": max(said_meta["said_at"], row_ts)} if row_ts is not None else said_meta
+
+
+def said_after_turn(meta: dict, turn_said: float | None, turn_text: str | None = None) -> bool:
+    """Was the stored row SAID after the turn the nightly digest is reading (``memory_temporal.said_time``)? A row with no
+    ``said_at`` is dated by its arrival, taken as is (no invented lag: a correction made minutes after the turn must count as
+    later), unless the row is that turn's own (``same_turn_row``). False when either time is unknown:
+    the digest then behaves as it always has."""
+    from memory_temporal import said_time
+
+    if same_turn_row(meta, turn_text):
+        return False
+    ts, _exact = said_time(meta or {})
+    if ts is None or turn_said is None:
+        return False
+    return ts > turn_said
+
+
+def later_row_wins(meta: dict, text: str, turn_said: float | None, fact: str, anchor_text: str, user_id: str, *,
+                   turn_text: str | None = None) -> bool:
+    """Does a stored row said AFTER the turn (``said_after_turn``) make the nightly ``fact`` stale? Only when the row has at
+    least the authority the fact would be written with (the same ``resolve_write`` the digest's ``review(edit)`` applies):
+    "said later wins" orders statements of the SAME standing. A later INFERRED row never drops what the member said; the fact
+    goes on to ``review``, where the authority wall decides (authority stays above time)."""
+    if not said_after_turn(meta, turn_said, turn_text):
+        return False
+    power = memory_authority.resolve_write("digest", fact, anchor_text=anchor_text, user_id=user_id).power
+    return memory_authority.row_rank(meta or {}, text) >= power
 
 
 class ExtractorError(RuntimeError):
@@ -2540,8 +2688,17 @@ async def _resolve_contradictions(svc, user_id: str, max_pairs: int = 50) -> int
     resolved = 0
     pairs_checked = 0
     # Sort newest-first so that on contradiction we can always supersede
-    # the older row and keep the newer one.
-    approved.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
+    # the older row and keep the newer one. With ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on (this job's one read), "newer" =
+    # the survivor (``memory_supersede.survivor_key``): higher authority first, then SAID later (a row's ``said_at``, else its
+    # arrival): a pendant statement approved days after it was made is not newer than what the person said since, and an
+    # inference said later never edits the owner's words away. Off: main's order (``added_at``).
+    if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
+        from memory_supersede import survivor_key
+
+        turn_said = memory_temporal.turn_said_times(r.metadata or {} for r in approved)   # same-turn rows tie: arrival decides
+        approved.sort(key=lambda r: survivor_key(r, turn_said), reverse=True)
+    else:
+        approved.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
     for i, newer in enumerate(approved):
         # Re-read newer's status in case an earlier iteration superseded
         # it already.

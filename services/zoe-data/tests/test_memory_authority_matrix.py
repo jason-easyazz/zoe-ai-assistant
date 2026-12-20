@@ -207,13 +207,13 @@ def test_ingest_matrix(svc, monkeypatch, actor, wcls, target):
 def test_supersede_by_matrix(svc, monkeypatch, new_cls, target):
     """W11 (write-time) and W12 (nightly) implicit supersede: the SUCCESSOR's class decides."""
     old = seed(svc, target, tag="old")
+    other = seed(svc, target, tag="old2")   # seeded BEFORE the successor: a statement said before the old row never retires it
     new = seed(svc, new_cls, text="User's dog is named Rex.", tag="new")
     done = asyncio.run(svc.supersede_by(UID, old, new, actor="implicit_supersede"))
     assert done is allowed(new_cls, target), (new_cls, target)
     assert status(svc, old) == ("superseded" if done else "approved")
     # negative control
     monkeypatch.setenv("ZOE_MEMORY_AUTHORITY", "off")
-    other = seed(svc, target, tag="old2")
     assert asyncio.run(svc.supersede_by(UID, other, new, actor="implicit_supersede")) is True
 
 

@@ -48,6 +48,7 @@ CONTROLS = {
     "gate": "the write-quality gate removed - questions, meta-rambling and transcript echoes are stored",
     "reader": "a reader that always answers from the nearest row instead of declining",
     "supersede": "ZOE_MEMORY_IMPLICIT_SUPERSEDE=off - the nightly implicit-conflict pass retires nothing (a changed fact never replaces the old one)",
+    "said_order": "a pair is ordered by ARRIVAL, the old wrong rule: a statement that arrived late (said earlier) counts as the newer one, and ``said_at`` is ignored",
     "invalidate": "a superseded row is DELETED instead of invalidated (no history is kept)",
     "retrieval": "search ignores the query and returns the newest rows (the ranking / owner filter is broken)",
     "provenance": "the write boundary drops source_excerpt and user_turn_id (a row no longer says which turn it came from)",
@@ -492,6 +493,9 @@ def controls_off(features: "frozenset[str] | set[str]", svc: types.SimpleNamespa
             undo.append(lambda: READER.__setitem__("sycophantic", old_mode))
         if "supersede" in features:
             setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "off")
+        if "said_order" in features:
+            mt = svc.memory_temporal       # both the nightly pair order (said_order_key) and the write-time gate (said_before) read said_time
+            patch(mt, "said_time", lambda meta: (mt.learned_time(meta), False))
         if "invalidate" in features:
             ms = svc.memory_service.MemoryService
             real_write_row, real_sup = ms._write_row, ms._supersede_by_sync

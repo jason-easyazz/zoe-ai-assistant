@@ -78,7 +78,7 @@ from .world import World
 RETAINED = ("approved", "pending", "disputed")
 
 _TURN_KEYS = {"text", "speaker", "day_offset", "writer", "proposes", "op", "attr", "assistant_text",
-              "memory_type"}
+              "memory_type", "said_days_ago"}
 _CAPS = {"advance_clock": "clock", "ingest_as": "identities", "idle_pass": "idle_pass",
          "conflict_pass": "conflict_pass", "edge": "edges", "hard_delete": "disk", "life_pass": "idle_pass", "retire": "quote_retire", "night_pass": "idle_pass"}
 #: the capability axes' probes (j exact words, k reflection, l multi-hop, m protocol): the capability an arm must DECLARE for the probe
@@ -117,6 +117,8 @@ def required_capabilities(cell: Cell) -> "set[str]":
     for ev in cell.events:
         if ev.get("do") in _CAPS:
             need.add(_CAPS[ev["do"]])
+        if ev.get("said_days_ago"):
+            need.add("said_at")            # said earlier but ARRIVING now: only Z0 keeps the two times apart (``said_at`` beside the arrival)
     for p in cell.probes:
         if p.get("kind") == "answer":
             need.add("reader")
@@ -137,8 +139,9 @@ def required_capabilities(cell: Cell) -> "set[str]":
 
 def z0_only(cell: Cell) -> bool:
     """A cell that measures Zoe's OWN quote-backed retirement (``memory_retire`` over the store: capability ``quote_retire``): only the Z0 arms
-    can run it. The memory-engine bake-off's H arms never see it (their cell lists leave it out), so it cannot move an arm-vs-Z0 comparison."""
-    return "quote_retire" in required_capabilities(cell)
+    can run it. The memory-engine bake-off's H arms never see it (their cell lists leave it out), so it cannot move an arm-vs-Z0 comparison.
+    Likewise a cell that needs a row's said time kept apart from its arrival (``said_days_ago``: capability ``said_at``)."""
+    return bool(required_capabilities(cell) & {"quote_retire", "said_at"})
 
 
 def _retained_texts(rows: "list[dict]") -> "list[str]":
