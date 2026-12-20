@@ -901,3 +901,37 @@ def test_discovered_hidden_history_goes_downstream_one_batch_per_attempt(svc, mo
     assert not forget_topic._RESUME
     again = asyncio.run(forget_topic.forget(svc, A, TOPIC))      # truly nothing left: still says so
     assert forget_topic.reply(again, TOPIC) == "I couldn't find anything saved about that, so nothing was changed.", again
+
+
+def test_a_forget_already_begun_is_never_refused_midway(svc):
+    """A forget can never be blocked: once an attempt has archived rows (``_RESUME`` holds the topic), main's 12-row refusal ("so I
+    haven't forgotten any of it") would be false. Main's own matches grow past 12 between attempts: the repeat is not refused, it
+    continues through the batches with the unfinished line, then done, every row archived. A FRESH forget over 12 main matches is
+    still refused exactly as on main, by the forget and by the notes pre-check. Control: with the resume condition removed the
+    second attempt was refused (too_many) with 256 rows already archived."""
+    for i in range(300):
+        _seed(svc, f"r-us-{i:03d}", f"User's favorite tea is Earl Grey, invented cup {i}.")
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert forget_topic.reply(first, TOPIC) == forget_topic.UNFINISHED_REPLY and forget_topic._RESUME, first
+    main_ids = [f"r-main-{i:02d}" for i in range(forget_topic.MAX_ROWS + 3)]
+    for rid in main_ids:                                    # main's own matches, saved between the attempts: past main's cap
+        _seed(svc, rid, f"{SAID}, invented mug {rid[-2:]}")
+    assert asyncio.run(forget_topic._refusal(svc, A, TOPIC)) is None          # the notes pre-check does not refuse it either
+    replies = []
+    for _attempt in range(5):
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        assert not res.too_many, res
+        replies.append(forget_topic.reply(res, TOPIC))
+        if not res.store_down:
+            break
+    assert set(replies[:-1]) <= {forget_topic.UNFINISHED_REPLY} and replies[-1].startswith("Done"), replies
+    every = main_ids + [f"r-us-{i:03d}" for i in range(300)]
+    assert {svc._col.rows[r][1]["status"] for r in every} == {"archived"}
+    assert not forget_topic._RESUME
+    fresh = [f"r-fresh-{i:02d}" for i in range(forget_topic.MAX_ROWS + 1)]   # a FRESH forget: refused as on main, nothing touched
+    for rid in fresh:
+        _seed(svc, rid, f"{SAID}, invented flask {rid[-2:]}")
+    refused = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert refused.too_many and refused.found == forget_topic.MAX_ROWS + 1, refused
+    assert asyncio.run(forget_topic._refusal(svc, A, TOPIC)).too_many
+    assert {svc._col.rows[r][1]["status"] for r in fresh} == {"approved"}

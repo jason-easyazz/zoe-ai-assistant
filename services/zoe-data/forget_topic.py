@@ -514,7 +514,9 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         res.store_down = True
         return res
     res.found = len(rows)
-    if await _too_many(rows, topic_groups(topic, spellings=False), also, inline):
+    # the 12-row refusal is for a FRESH forget only (main's rule): one already begun (``_RESUME``) has archived rows, so it is never
+    # refused midway - it continues through the batches
+    if (user_id, _topic_key(groups)) not in _RESUME and await _too_many(rows, topic_groups(topic, spellings=False), also, inline):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
     # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
@@ -847,6 +849,8 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
+    if (user_id, _topic_key(topic_groups(topic))) in _RESUME:      # a forget already begun is never refused midway (``_forget``)
+        return None
     return Result(found=len(rows), too_many=True) if await _too_many(rows, topic_groups(topic, spellings=False), also, inline) else None
 
 
