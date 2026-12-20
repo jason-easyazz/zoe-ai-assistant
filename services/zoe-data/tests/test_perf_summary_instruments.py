@@ -763,3 +763,29 @@ def test_search_embed_emitter_never_logs_the_query_or_the_notes(monkeypatch, cap
     clk.t += ps.SUMMARY_EVERY_S
     ms._SEARCH_EMBED_SUMMARY.tick()
     _assert_summary_lines_are_strict(caplog, "MEMORY_SEARCH_EMBED", SEARCH_RE)
+
+
+def test_a_blocked_worker_cannot_grow_the_backlog_past_the_cap(monkeypatch, caplog):
+    """A worker that EXISTS but is stuck (the old cap applied only with no worker): push cap+N items and the backlog never
+    exceeds the cap, the newest are kept, and exactly N were dropped. Negative control run: the cap check restored to
+    ``_worker is None and ...`` -> the backlog test fails (it grows to cap+N)."""
+    import queue
+
+    cap, extra = 50, 7
+    fresh = queue.SimpleQueue()
+    monkeypatch.setattr(ps, "_q", fresh)
+    monkeypatch.setattr(ps, "_MAX_BACKLOG", cap)
+    monkeypatch.setattr(ps, "_dropped", 0)
+    monkeypatch.setattr(ps, "_worker", threading.Thread(target=lambda: None))   # present, and never draining
+    for i in range(cap + extra):
+        ps._put(("log", logging.getLogger("x"), "n=%d", (i,)))
+        assert fresh.qsize() <= cap
+    assert fresh.qsize() == cap and ps._dropped == extra
+    kept = []
+    while not fresh.empty():
+        kept.append(fresh.get_nowait()[0][3][0])
+    assert kept == list(range(extra, cap + extra))                  # the oldest went, the newest stayed, in order
+    caplog.set_level(logging.INFO, logger="perf_summary")
+    monkeypatch.setattr(ps, "_reported", 0)
+    ps._report_drops()                                              # the worker's numbers-only report, once the backlog is empty
+    assert [r.getMessage() for r in caplog.records if "DROPPED" in r.getMessage()] == [f"PERF_SUMMARY_DROPPED total={extra}"]

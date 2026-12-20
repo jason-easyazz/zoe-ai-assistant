@@ -36,8 +36,8 @@ LEN_BUCKETS = (1, 2, 4, 8, 16, 32)              # upper edges, texts per batch; 
 # Every line is QUEUED (``put_nowait`` on a SimpleQueue: no lock a caller can wait on) as a format string plus codes and counts, and
 # one background thread writes it. The thread is started by ``start_worker()`` from a non-loop context: app startup
 # (``main.lifespan``) or the first off-loop emit/observe/flush. A line queued on the loop before it exists simply waits.
-# Importing this module starts nothing. The queue is drained at interpreter exit. With no worker yet, the backlog is capped
-# (``_MAX_BACKLOG``, checked with ``qsize()``: no lock) so a loop that never sees the worker start cannot grow memory per call.
+# Importing this module starts nothing. The queue is drained at interpreter exit. The backlog is capped
+# (``_MAX_BACKLOG``, checked with ``qsize()``: no lock, whatever the worker's state; past it the oldest item is dropped and counted).
 _q: "queue.SimpleQueue" = queue.SimpleQueue()
 _worker: Optional[threading.Thread] = None
 _worker_lock = threading.Lock()
@@ -62,10 +62,26 @@ def _on_loop() -> bool:
         return False
 
 
+_EMPTY = object()
+_dropped = 0        # items discarded to hold the cap (a plain integer: a lost increment under a race only under-counts)
+_reported = 0       # the part of ``_dropped`` the worker has already written
+
+
 def _put(item) -> None:
-    """The ONLY thing a caller does with the queue: a lock-free ``put_nowait`` (dropped past the cap while no worker exists)."""
-    if _worker is None and _q.qsize() >= _MAX_BACKLOG:
-        return
+    """The ONLY thing a caller does with the queue: a lock-free ``put_nowait``. The backlog is capped whatever the worker's state (a
+    stopped or blocked worker would otherwise let it grow without bound): past the cap the OLDEST item is discarded (``get_nowait``:
+    no lock a caller waits on) and counted, so the newest are kept."""
+    global _dropped
+    if _q.qsize() >= _MAX_BACKLOG:
+        try:
+            old = _q.get_nowait()
+        except queue.Empty:
+            old = _EMPTY
+        _dropped += 1
+        if old is None:                  # never swallow the stop marker
+            _q.put_nowait(None)
+        elif isinstance(old, threading.Event):
+            old.set()                    # a flush() marker must never leave its waiter hanging
     _q.put_nowait((item, _tc_var.get() if _tc_var is not None else None))
 
 
@@ -82,9 +98,19 @@ def _drain() -> None:
             return
         try:
             _handle(item)
+            _report_drops()
         except Exception:  # noqa: BLE001 - an instrument never breaks anything
             pass
         item = None   # hold nothing while idle: a queued item (a log line's args) must not outlive its write
+
+
+def _report_drops() -> None:
+    """Worker only, once the backlog is drained: one numbers-only line saying how many items the cap discarded since the last."""
+    global _reported
+    n = _dropped
+    if n != _reported and _q.empty():
+        _reported = n
+        logger.info("PERF_SUMMARY_DROPPED total=%d", n)
 
 
 def _handle(item) -> None:
