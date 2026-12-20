@@ -479,8 +479,9 @@ def _role_affirmed(name: str, role: str, text: str) -> bool:
 def _role_binds(name: str, role: str, text: str) -> bool:
     """Strict attach: does one sentence of ``text`` say ``name`` IS ``role`` - by apposition ("my nephew Sam", "Sam, my
     nephew") or a copula ("Sam is my nephew", "Sam's my nephew", "my nephew is Sam", "my nephew, called Sam")? Never through
-    another verb between the two ("Sam met my nephew", "Sam likes my nephew"): the role there is somebody else's. Unsure is
-    no. Pure."""
+    another verb between the two ("Sam met my nephew", "Sam likes my nephew"): the role there is somebody else's. A naming
+    verb binds only in a form that cannot be an action ("my nephew is called Sam", ", called Sam", "named Sam", "'s name is
+    Sam"); a bare "my nephew called Sam" is also "my nephew phoned Sam". Unsure is no. Pure."""
     import people_roles as _pr
 
     alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(role.lower())), key=len, reverse=True))
@@ -493,7 +494,8 @@ def _role_binds(name: str, role: str, text: str) -> bool:
         rf"\b{n}\b\s*,?\s*(?:who\s+(?:is|was)\s+)?{poss}\s+(?:[\w'\u2019-]+\s+)?(?:{alt})s?\b",   # Sam, my nephew
         rf"\b{n}\s*{cop}\s+(?:(?:also|now|actually)\s+)?{role_np}\b",              # Sam is my nephew
         rf"\b{poss}\s+(?:{alt})s?\s+{cop}\s+{n}\b",                                # my nephew is Sam
-        rf"\b{poss}\s+(?:{alt})s?\s*,?\s*(?:called|named)\s+{n}\b",               # my nephew called Sam
+        rf"\b{poss}\s+(?:{alt})s?\s*(?:,\s*(?:called|named)|\bis\s+(?:called|named)|\bnamed)\s+{n}\b",   # my nephew is called Sam
+        rf"\b{poss}\s+(?:{alt})s?(?:['\u2019]s)?\s+name\s+(?:is|was)\s+{n}\b",        # my nephew's name is Sam
     )
     return any(re.search(p, sent, re.IGNORECASE) for sent in _pr._sentences(text) for p in pats)
 

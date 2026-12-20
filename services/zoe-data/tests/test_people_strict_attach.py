@@ -762,7 +762,8 @@ async def test_flag_off_a_three_person_turn_calls_none_of_the_strict_functions(d
 
 @pytest.mark.parametrize("text", [
     "Sam is my nephew", "my nephew is Sam", "Sam's my nephew", "my nephew Sam", "Sam, my nephew, likes trains",
-    "my nephew called Sam",
+    "my nephew is called Sam", "my nephew, called Sam, is six", "my nephew named Sam", "my nephew is named Sam",
+    "my nephew's name is Sam",
 ])
 def test_a_role_binds_to_the_name_only_when_the_sentence_says_the_name_is_that_role(text):
     """Review (Codex P1, #2746): "Sam met my nephew" is not "Sam is my nephew". Copula or apposition, either order, binds."""
@@ -771,7 +772,7 @@ def test_a_role_binds_to_the_name_only_when_the_sentence_says_the_name_is_that_r
 
 @pytest.mark.parametrize("text", [
     "Sam met my nephew", "my nephew met Sam", "Sam saw my nephew", "Sam likes my nephew", "my nephew likes Sam",
-    "Sam called my nephew", "Sam went with my nephew", "Sam is not my nephew",
+    "Sam called my nephew", "Sam went with my nephew", "Sam is not my nephew", "my nephew called Sam",
 ])
 def test_a_role_does_not_bind_through_another_verb(text):
     """The role there is somebody else's (or denied): unsure is no, so nothing attaches on it.
