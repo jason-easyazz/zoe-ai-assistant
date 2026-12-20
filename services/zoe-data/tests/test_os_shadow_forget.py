@@ -1203,6 +1203,12 @@ def callers(kernel, monkeypatch):
             # the screen forget's complete history read (``memory_space._retired_index``): every row of the member, any status
             return [r for r in self.rows.values() if r.metadata["user_id"] == user_id]
 
+        async def get_own_row_strict(self, row_id, *, user_id):
+            # provenance's own-row lookup (``provenance_answers._own_row``): the id only when its ``user_id`` is the member, never by wing
+            r = self.rows.get(row_id)
+            m = r.metadata if r is not None else {}
+            return r if r is not None and (m.get("user_id") == user_id or (m.get("user_id") == "" and m.get("wing") == user_id)) else None
+
         async def review(self, rid, *, decision, **kwargs):
             self.reviews.append(rid)
             self.rows[rid].metadata.update(status="rejected" if decision == "reject" else "archived", review_note=kwargs.get("note"))
@@ -2326,6 +2332,8 @@ PLANNED_ERASERS = {
     "memory_value_registry.erase_for_turn": "memory_value_registry.erase_ids",
     "memory_value_registry.erase_topic": "memory_value_registry.erase_ids",
     "pending_suggestions.withdraw_matching": "pending_suggestions.erase_ids",
+    "ambient_forget.erase_topic": "ambient_forget.erase_ids",
+    "ambient_forget.erase_ids": "ambient_forget.erase_ids",        # the topic forget's erase of the ids its shadow plan parked
     "person_extractor.erase_for_rows": "memory_service.erase_rows",     # the per-person lines beside a row: inside the row eraser
 }
 # Run after the parked erase and repeated by the member's own repeat of the forget; the replay reaches it again through

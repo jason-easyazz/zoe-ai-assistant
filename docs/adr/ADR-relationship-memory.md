@@ -139,6 +139,40 @@ gate, verify on a demo user, and roll back with the flags (a `0015` downgrade is
    pointer - no words) and `speaker_rank` (`memory_authority.RANK`); the regex extractor, named relations, the pet
    correction and the REST paths fill them. NULL on older rows.
 
+### Strict attach (`ZOE_PEOPLE_STRICT_ATTACH`, default OFF; person-merge audit 2026-11-28)
+
+Invariant 1 says a write attaches only to a `unique` result. Unique is not the same as *sure*: the only contact a short
+form happens to be a prefix of is unique too. With the flag ON the person writers go further (OFF is byte-identical; every
+rule returns before it reads anything). Each held belief is a `pending` candidate (`_hold_fact_belief` /
+`_hold_edge_belief`) whose metadata names the name as said (`ambiguous_name`), the one person it might be
+(`proposed_person_id`, an id) and the tier that matched (`match_tier`); it is listed in `GET /api/memories/review`.
+**Nothing asks the member about it by voice or chat yet** (`memory_disputes` only asks about `disputed` rows that
+contradict a stored row), and approving one makes it an approved memory row, not a link to the proposed person: a held
+belief is safe from a wrong merge but is a silent loss until that ask exists. That gap is why the flag ships off.
+
+- **A prefix is never an attachment** (`person_extractor._attach_hold_basis`, basis `prefix_match`): the regex and model
+  fact writers (`process_text`, `apply_person_fact`), the edge writer (`_write_relationship`, either name, and the second
+  name re-resolved after a mint) and the named owner of a list (`named_relations._apply_one`) hold a prefix hit. The
+  resolver itself is unchanged and still reports `tier="prefix"`: readers and offers that only LOOK may use it.
+- **The only Sam on file is not every Sam** (basis `first_name_only`). An EXACT name attaches at once. A whole-word hit
+  that is not the whole name ("Sam" -> "Sam Jones") attaches only with supporting context the member's own words give
+  (`person_extractor.name_context_supports`; regex and the role lexicon, no model): (1) the words give that name the
+  role the matched person has on file (`people.relationship`; synonyms and kinds count), or (2) the person's full
+  stored name stands in the same words; and never when the words give the name a role that DIFFERS from a role on file.
+  Anything else is held. Same rule in `memory_extractor._resolve_person_link` (the template writer), where "held"
+  is that writer's existing not-sure outcome: the fact stays `person_pending`.
+- **Unknown people of one name are not one person.** Every not-yet-known "Sam" is filed under `slug:sam`. The
+  same-kind reconcile (`_reconcile_same_kind_entity_row`, and the text reconcile's linkage guard) no longer reads slug
+  rows for a KNOWN person id, and replaces a slug row for an unknown one only when the words show the same person
+  (`_same_unknown_person`: an explicit correction of that name's value, or the same role said in both turns); otherwise
+  both values stay. The idle relinker (`memory_digest._resolve_pending_person_links`, itself behind
+  `ZOE_MEMORY_LINK_RESOLVER_ENABLED`) re-keys a pending row only with the same supporting context read from the row and
+  its excerpt; a slug that visibly holds two people (two values of a one-per-person kind) is never relinked on a name.
+  There is no confirmed link to read today: a bare one-word pending name stays pending (still recalled as a fact).
+- **A list stamps a role only on the exact name** (`named_relations._mint_owned_people`): "my kids are Sam and Mika"
+  no longer makes the contact "Sam Jones" the member's child because he shares one word; no second Sam is minted
+  either, and the list is kept as the member's fact as before.
+
 Still open (ledger): event time vs capture time (`valid_from` is when Zoe learned it; no "since 2015" parsing), the
 `(A,B)`/`(B,A)` direction duplicate, a DB exclusion constraint over history, `memory_forget_cascade` setting
 `close_reason='forgotten'`, and the operator backfill in `docs/knowledge/people-graph-invariants.md`.

@@ -21,6 +21,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 import alarm_music
+import alarm_ring_lateness
 import alarms
 from database import get_db
 from panel_principal import is_member, require_member_or_panel
@@ -66,7 +67,14 @@ async def list_alarms(request: Request, user: dict = Depends(require_member_or_p
 @router.get("/ringing")
 async def ringing_now(request: Request, user: dict = Depends(require_member_or_panel), db=Depends(get_db)):
     v, now = viewer_of(user), time.time()
-    live = [a for a in await alarms.ringing(db) if alarms.can_silence(a, v)]
+    # ALARM_RING_SEEN: take the marker BEFORE reading, so a change landing mid-read is credited to the next read, not this one
+    marker = alarm_ring_lateness.begin_read() if v.panel else None
+    try:
+        live = [a for a in await alarms.ringing(db) if alarms.can_silence(a, v)]
+    except BaseException:
+        alarm_ring_lateness.abandon_read(marker)
+        raise
+    alarm_ring_lateness.finish_read(marker)
 
     def shown(a: dict) -> dict:
         """The ring screen needs the time, snooze and which tone to play - not what a PERSONAL alarm is called or which music it wakes
