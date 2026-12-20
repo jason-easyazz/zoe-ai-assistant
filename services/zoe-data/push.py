@@ -40,7 +40,7 @@ def panel_channel(panel_id: Optional[str]) -> str:
     panel A showed panel B's transcripts and answers, and every signed-in desktop socket on ``"all"`` received them too.
     The turn's panel id is server-decided (``voice_tts._lane_panel_id``: a device token acts for its own panel), and only
     that panel's own socket subscribes to ``panel_<id>``. A blank / unknown id gets ``NO_PANEL_CHANNEL`` (nobody), never
-    a fan-out. Unlike ``broadcast_to_panel`` there is no fallback to ``"all"``. Household-wide events (announcements,
+    a fan-out, and ``broadcast_to_panel`` sends through here too. Household-wide events (announcements,
     notifications) keep using ``"all"`` and are not routed through here."""
     pid = str(panel_id or "").strip()
     if pid.lower() in _NO_PANEL_IDS:
@@ -84,6 +84,9 @@ class PushBroadcaster:
         # ONE send at a time per socket: a websocket rejects overlapping sends, and the alarm beat, an alarm change, a voice
         # broadcast and the loop's pong can all target the same panel socket at once. Every sender goes through ``send_to``.
         self._send_locks: Dict[WebSocket, asyncio.Lock] = {}
+        # panel socket -> the id it CONNECTED as, when that differs from the channel it joined (a generated alias resolved
+        # to its registered panel, main._resolve_subscribable_panel). Read only by broadcast_to_panel(transient=True).
+        self._ws_aliases: Dict[WebSocket, str] = {}
 
     def _lock(self, ws: WebSocket) -> asyncio.Lock:
         lock = self._send_locks.get(ws)
@@ -125,8 +128,9 @@ class PushBroadcaster:
             "sequence": self._sequence
         })
 
-    async def connect_panel(self, websocket: WebSocket, panel_id: str):
-        """Subscribe a panel WebSocket to both 'all' (global) and its own panel channel."""
+    async def connect_panel(self, websocket: WebSocket, panel_id: str, alias: Optional[str] = None):
+        """Subscribe a panel WebSocket to both 'all' (global) and its own panel channel. ``alias`` = the id the socket
+        connected as, when it resolved to another (registered) panel id: a transient push to the alias still finds it."""
         panel_channel = f"panel_{panel_id}"
         await websocket.accept()
         for ch in ("all", panel_channel):
@@ -134,6 +138,9 @@ class PushBroadcaster:
                 self._connections[ch] = set()
             self._connections[ch].add(websocket)
         self._ws_panels[websocket] = panel_id
+        alias_id = str(alias or "").strip()
+        if alias_id and alias_id != panel_id:
+            self._ws_aliases[websocket] = alias_id
         self._panel_connected_at[panel_id] = time.time()
         self._deaf_turns.pop(panel_id, None)
         self._deaf_errored_at.pop(panel_id, None)
@@ -150,6 +157,7 @@ class PushBroadcaster:
             self._connections[channel].discard(websocket)
         # Also clean up panel channel if this was a panel connection.
         panel_id = self._ws_panels.pop(websocket, None)
+        self._ws_aliases.pop(websocket, None)
         if panel_id:
             self._panel_disconnected_at[panel_id] = time.time()
             pc = f"panel_{panel_id}"
@@ -234,21 +242,32 @@ class PushBroadcaster:
                 delivered += 1
         return delivered, len(targets)
 
-    async def broadcast_to_panel(self, panel_id: str, event_type: str, data: dict) -> int:
-        """Send an event to the named panel's dedicated channel.
+    async def broadcast_to_panel(self, panel_id: str, event_type: str, data: dict, *, transient: bool = False) -> int:
+        """Send an event to the named panel's own channel ONLY; returns the sockets reached there (0 = nobody).
 
-        Returns only confirmed delivery to the panel-specific channel. A legacy
-        fallback still broadcasts to all so older clients can opportunistically
-        receive the event, but that fallback is not proof the target panel saw it.
-        """
-        panel_channel = f"panel_{panel_id}"
-        if panel_channel in self._connections and self._connections[panel_channel]:
-            return await self.broadcast(panel_channel, event_type, data)
+        A panel with no live subscriber gets nothing over push: its durable action queue (``ui_orchestrator``) or the
+        page's own poll picks the work up. The send is never widened to ``"all"``.
 
-        # Fallback: broadcast to all with panel_id in data so clients can filter,
-        # but report zero dedicated panel deliveries for durable queue semantics.
-        await self.broadcast("all", event_type, data)
-        return 0
+        ``transient=True`` (a PIN challenge: a prompt for whoever is AT that screen, no member data) also
+        reaches a socket that CONNECTED as ``panel_id`` but joined its registered panel's channel (``connect_panel`` alias),
+        when the named channel itself has nobody. Only that socket, on its own channel: never ``"all"``, never another
+        panel. Scoped payloads (the default) never take this route."""
+        delivered = await self.broadcast(panel_channel(panel_id), event_type, data)
+        pid = str(panel_id or "").strip()
+        if delivered or not transient or not pid:
+            return delivered
+        for ws in [w for w, a in list(self._ws_aliases.items()) if a == pid]:
+            joined = self._ws_panels.get(ws)
+            if not joined:
+                continue
+            self._sequence += 1
+            try:
+                await self.send_to(ws, {"type": event_type, "channel": f"panel_{joined}", "data": data,
+                                        "sequence": self._sequence})
+                delivered += 1
+            except Exception:
+                self.disconnect(ws, f"panel_{joined}")
+        return delivered
 
     def panel_subscriber_count(self, panel_id: str) -> int:
         """Live sockets subscribed to this panel's dedicated channel."""

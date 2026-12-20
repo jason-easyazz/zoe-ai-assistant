@@ -992,15 +992,58 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
         import write_receipts
 
         if write_claim_guard.mode() == "off":
-            return inner
+            return _honest_guarded(inner, user_id, None, session_id)
         started = write_receipts.begin()
         # The post-turn capture queued for this turn (it makes a memory claim honest) is noted INSIDE the stream, after its
         # off-loop warm-up: noting it here read the guard's lexicon on the event loop when a turn beat the start-up warm-up.
-        return _ftt.tap(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
-                                                       session_id=session_id, note_capture=True), "claim_guard")
+        return _honest_guarded(_ftt.tap(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
+                                                                       session_id=session_id, note_capture=True), "claim_guard"),
+                               user_id, started, session_id)
     except Exception:  # noqa: BLE001 - bookkeeping must never stop a turn
         logger.warning("write-claim guard unavailable - reply not checked", exc_info=True)
         return inner
+
+
+def _honest_on() -> bool:
+    """``ZOE_TURN_HONEST_FALLBACK``, read BEFORE ``honest_fallback`` is imported: off, no turn loads the module (a synchronous
+    import on the event loop) or awaits anything of it. Unreadable = off (main's behaviour)."""
+    try:
+        from typed_env import flag
+
+        return bool(flag("ZOE_TURN_HONEST_FALLBACK"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _honest_guarded(inner: AsyncIterator[str], user_id: str, started: Optional[float], session_id: str) -> AsyncIterator[str]:
+    """``honest_fallback.guard_stream`` (``ZOE_TURN_HONEST_FALLBACK``, default off: ``inner`` itself is returned): a reply that
+    ends empty or as the brain-unreachable sentinel, after this turn wrote, says what was done instead of "try again"."""
+    if not _honest_on():
+        return inner
+    try:
+        import honest_fallback
+
+        if started is None:
+            import write_receipts
+
+            started = write_receipts.begin()
+        return honest_fallback.guard_stream(inner, user_id, started, session_id)
+    except Exception:  # noqa: BLE001 - never stop a turn
+        logger.warning("honest fallback unavailable - reply not checked", exc_info=True)
+        return inner
+
+
+async def _honest_text(reply: str, user_id: str, started: float, kwargs: dict[str, Any], session_id: str) -> str:
+    """The one-shot form of ``_honest_guarded`` (same flag, same replay exemption). Callers check ``_honest_on()`` first, so
+    with the flag off it is never awaited."""
+    if kwargs.get("replay_isolation"):
+        return reply
+    try:
+        import honest_fallback
+
+        return await honest_fallback.guard_reply(reply, user_id, started, session_id)
+    except Exception:  # noqa: BLE001
+        return reply
 
 
 def _contraction_repaired(inner: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -1312,11 +1355,15 @@ async def brain_oneshot(message: str, session_id: str, user_id: str = "", **kwar
             else:
                 reply = await _flue_oneshot_labeled(message, session_id, user_id, **kwargs)
             reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
+            if _honest_on():      # off: main's one-shot (no import, no await)
+                reply = await _honest_text(reply, user_id, started, kwargs, session_id)
             return await _honest_promise_text(reply, started, user_id, kwargs, message)
         lane = _fallback_lane()
         _log_lane(attempted=lane, served=lane, outcome="dispatched", session_id=session_id)
         reply = await _fallback_oneshot(message, session_id, user_id, **kwargs)
         reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
+        if _honest_on():
+            reply = await _honest_text(reply, user_id, started, kwargs, session_id)
         return await _honest_promise_text(reply, started, user_id, kwargs, message)
     finally:
         _provenance_commit(user_id, reply, message, session_id, token, replay=bool(kwargs.get("replay_isolation")))

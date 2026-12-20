@@ -130,6 +130,7 @@ SITES = {
 NOT_THE_SERVICE = {
     ('evolution_inbox.py', '_failed_turn_cards', 'review'): 1,   # turn_outcomes
     ('exact_words.py', 'delete_user', 'delete_user'): 1,   # get_backend()
+    ('memory_forget_cascade.py', '_derived_pass.night_', 'delete_user'): 1,   # night_mind (a derived-step retry: that member's night rows)
     ('memory_service.py', 'delete_user', 'delete_user'): 3,   # exact_words, night_mind, struggle_detector
     ('night_mind.py', 'delete_user', 'delete_user'): 1,   # night_store.get_backend()
     ('routers/struggles.py', 'failed_turns', 'review'): 1,   # turn_outcomes

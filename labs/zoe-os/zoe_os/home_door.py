@@ -158,4 +158,13 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     return Decision(True) if restricted_may(verb, None if panel else actor, target, level) else Decision(False, ADULTS_ONLY)
 
 
-AREA = Area("home", VERBS, decide, target="entity", sees_target=True)
+#: A STOP ALWAYS WORKS, even on a target the kernel is unsure of (``Area.unfenced``): the acts of production's never-held-up
+#: quiet stops (``QUIET_FREE``: off, quieter; a media player's pause and stop are ``media.off``), on every kind, except one that
+#: could open the house (``opens``: a lock or a cover); and a COVER's stop. The table has no stop act: production sends
+#: ``stop_cover`` as ``cover.close`` (``home_opening.CLOSING``), so ``COVER_STOP`` is the one closing act exempted by name
+#: (it is in ``CLOSE_FREE``, open to everyone). Locking stays fenced, and so does every other open, set, on or off of a cover.
+STOP_ACTS = frozenset(v.partition(".")[2] for v in QUIET_FREE)
+COVER_STOP = "cover.close"
+UNFENCED = tuple(v for v in VERBS if (v.split(".")[1] in STOP_ACTS and not opens(v)) or v.rpartition(".")[0] == COVER_STOP)
+AREA = Area("home", VERBS, decide, target="entity", sees_target=True, fenced=True, unfenced=UNFENCED, guarded=tuple(
+    v for v in VERBS if v.partition(".")[0] in SECURE_KINDS or v.startswith(SET_DEVICE + ".")))   # nobody-started work: never these

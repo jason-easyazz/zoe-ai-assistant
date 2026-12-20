@@ -923,6 +923,18 @@ def _active_playback() -> "tuple[subprocess.Popen, float] | None":
         return None
     return proc, started
 
+def _playback_busy_nowait() -> "bool | None":
+    """Whether a player is running, WITHOUT waiting: called from the recording thread at the close, which must never
+    stall behind the speech lock. None (unknown) when the lock is held right now."""
+    if not _tts_process_lock.acquire(blocking=False):
+        return None
+    try:
+        proc, started = _tts_process, _tts_started_at
+    finally:
+        _tts_process_lock.release()
+    return not (proc is None or started is None or proc.poll() is not None)
+
+
 # ── Resemblyzer singleton (cached to avoid ~60s reload per call on Pi) ───────
 _voice_encoder = None
 _voice_encoder_lock = threading.Lock()
@@ -3950,6 +3962,7 @@ class _SpeakerJob:
         self.claim: object = _CLAIM_UNSET
         self.deferred_utt: "str | None" = None
         self.posted = False
+        self.done_at: "float | None" = None
         self._t0 = time.monotonic()
         self._thread = threading.Thread(target=self._run, args=(wav,), daemon=True, name="speaker-async")
         self._thread.start()
@@ -3963,6 +3976,8 @@ class _SpeakerJob:
             claim = None
         with self._lock:
             self.claim = claim
+            if REFLEX_MODE != "off":   # reflex-only: with REFLEX_MODE off the scorer is main's (no clock read under the lock)
+                self.done_at = time.monotonic()   # when the claim was ready (read by the reflex shadow only)
             self._done.set()
             utt = self.deferred_utt
         if utt:
@@ -4405,8 +4420,21 @@ def _media_at_close(now: float) -> "tuple[bool | None, int]":
 #     reflex_wait_ms=0 server_first_ms=.. server_kind=<enum> gap_ms=-1 still_talking=<0|1> talk_chunks=..
 #     chunks=.. underrun_max_ms=.. underrun_sum_ms=.. obs_ms=.. win=<wake|followup|conversation|barge> quiet_ms=..
 #     fall=<clean|hesitating|none> muted_ms=.. first_end_ms=.. media=<1|0|-1> media_age_ms=<n|-1>
+#     [spk=<1|0|-1> spk_ms=<n|-1>]   (the bracketed pair only with REFLEX_MODE shadow / on)
+# skip= is the SHADOW reflex decision (see _shadow_reflex_skip), REFLEX_MODE shadow / on only (off: skip=- and no spk pair,
+# the line byte-equal to the pre-reflex line): what decide() would have said; nothing ever plays.
 # The reflex fields are constants until a reflex exists, so a parser written now never changes. -1 = unknown.
 _turn_close: dict = {}
+try:  # the reflex's pure logic, used ONLY for the shadow decide() below (stdlib-only; shipped by panel_care.py)
+    import zoe_voice_reflex as _reflex
+except Exception:  # noqa: BLE001  # not deployed: the shadow decision is simply not made (skip=-)
+    _reflex = None
+# ONE switch, read at import: REFLEX_MODE = off (default; anything else is off) | shadow | on. With ``off`` NOTHING reflex-
+# related runs on a turn: no decide(), no pre-roll RMS, and ``skip=-`` on the line (pinned by
+# tests/unit/test_voice_daemon_shadow_reflex.py). ``shadow`` (and, until a player exists, ``on``) makes the post-hoc decision.
+REFLEX_MODE = (os.environ.get("REFLEX_MODE") or "off").strip().lower()
+if REFLEX_MODE not in ("off", "shadow", "on"):
+    REFLEX_MODE = "off"
 _CLOSE_RULES = ("deep", "quiet", "clean", "hesitation", "no_speech")
 _SPEECH_CLOSE_RULES = ("deep", "quiet", "clean", "hesitation")  # the recording closed after real speech
 _SERVER_KINDS = ("content", "filler", "tool_ack", "greeting", "canned")
@@ -4420,6 +4448,34 @@ def _fs_now() -> float:
     return time.monotonic()
 
 
+def _close_hour() -> "int | None":
+    """The local hour at the close, for the reflex only: REFLEX_MODE off reads no clock, and a clock that cannot be read is None
+    (the decision then uses its midday default) - the close itself never fails on it."""
+    if REFLEX_MODE == "off":
+        return None
+    try:
+        return int(time.localtime().tm_hour)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _stamp_reflex_inputs(t: float, endpointer: "_Endpointer", stop_reason: str, t_close: "float | None") -> None:
+    """The extra close-time inputs the shadow reflex decision needs (REFLEX_MODE shadow / on only): committed, another
+    player at the close (a non-blocking lock try and a poll(); unknown when the lock is held), the speech length, the idle time since the previous close, whether the
+    previous reply asked a question, the local hour. Never raises into the close."""
+    prev_t = _turn_close.get("t")
+    try:
+        busy = _playback_busy_nowait()
+    except Exception:  # noqa: BLE001
+        busy = None
+    speech = getattr(endpointer, "_speech_chunks", None)
+    _turn_close.update(committed=t_close is not None and stop_reason == "silence", busy=busy,
+                       speech_ms=int(round(int(speech) * CHUNK_SIZE * 1000.0 / SAMPLE_RATE))
+                       if isinstance(speech, int) and not isinstance(speech, bool) else None,
+                       idle_s=(t - prev_t) if isinstance(prev_t, (int, float)) else None,
+                       prev_q=bool(_prev_reply_asked), hour=_close_hour())
+
+
 def _stamp_close(t_close: "float | None", endpointer: "_Endpointer", stop_reason: str, frames: "list | None" = None,
                  skip: int = 0) -> None:
     """The recording just closed: remember when, by which rule, the endpointer's own quiet run and fall type at the
@@ -4431,6 +4487,8 @@ def _stamp_close(t_close: "float | None", endpointer: "_Endpointer", stop_reason
     closed = rule in _CLOSE_RULES
     t = _fs_now() if t_close is None else t_close
     media, media_age = _media_at_close(t)  # a READ of the watcher's cached snapshot: no pactl at the close
+    if REFLEX_MODE != "off":
+        _stamp_reflex_inputs(t, endpointer, stop_reason, t_close)  # reflex-only: with REFLEX_MODE off the close is main's
     _turn_close.update(t=t, rule=rule, media=media, media_age_ms=int(media_age),
                        ms=int(endpointer.close_ms) if closed else 0,
                        quiet_ms=int(round(int(endpointer._quiet) * CHUNK_SIZE * 1000.0 / SAMPLE_RATE)) if closed else -1,
@@ -4537,6 +4595,37 @@ class _FirstSound:
         self.first_end: "float | None" = None
         self.last_write: "float | None" = None
         self.gap_max = 0
+        self.spk: "bool | None" = None       # the at-close speaker verdict (_spk_verdict), None = not scored
+        self.spk_at: "float | None" = None   # when it was ready (monotonic)
+        self.spk_guest: "bool | None" = None  # who the speaker is (_spk_guest): False member, True guest, None unknown
+        self.spk_user: "str | None" = None   # the claimed member id: used ONLY to match REFLEX_SILENT_MEMBERS, never logged
+        self.skip = "-"                       # the SHADOW reflex decision's skip (never acted on)
+        self.speaker_job = None               # SPEAKER_ID_ASYNC: the turn's scorer, read at the turn's end (shadow only)
+
+    def speaker(self, claim: object, at: "float | None") -> None:
+        """The turn's speaker claim came back at ``at`` (None = the claim was not scored on this turn)."""
+        # A claim carried in from an earlier step (``at`` None) was not scored this turn: its verdict stays UNKNOWN (-1), never
+        # accepted or refused, and the reflex decision treats unknown as silence (decide(): speaker_accept is not True).
+        self.spk = _spk_verdict(claim) if at is not None else None
+        self.spk_at = at if self.spk is not None else None
+        self.spk_guest = _spk_guest(claim)
+        self.spk_user = claim[0] if self.spk_guest is False and isinstance(claim[0], str) else None
+
+    def shadow_reflex(self) -> None:
+        """Fill ``skip`` from a SHADOW decide() on this turn's real inputs (REFLEX_MODE shadow / on). Log-only: plays
+        nothing, loads no bank. REFLEX_MODE off: nothing runs and ``skip`` stays ``-``."""
+        if REFLEX_MODE == "off":
+            self.skip = "-"
+            return
+        job = self.speaker_job
+        if job is not None and self.spk is None:
+            # the async scorer's claim, timed when it was READY; not ready by the turn's end = unknown (silence)
+            done_at = getattr(job, "done_at", None)
+            if done_at is not None:
+                self.speaker(job.claim, done_at)
+        if self._close is None and self._speculative:
+            self._take_close()   # a speculative stream started before its recording closed: take that close now, as the log line does
+        self.skip = _shadow_reflex_skip(self)
 
     def _take_close(self) -> None:
         c = dict(_turn_close)
@@ -4620,16 +4709,20 @@ class _FirstSound:
             c = self._close
         rule = c["rule"] if c is not None and c.get("rule") in _CLOSE_RULES + ("cap", "other") else "none"
         kind = self.kind if self.kind in _SERVER_KINDS + ("unknown", "none") else "unknown"
-        return ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1 "
+        skip = self.skip if _reflex is not None and self.skip in _reflex.SKIPS else "-"
+        spk_ms = self.rel_ms(self.spk_at) if self.spk is not None else -1
+        return ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=%s reflex_at_ms=-1 reflex_dur_ms=-1 "
                 "reflex_cut=0 reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 still_talking=%d "
                 "talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s quiet_ms=%d fall=%s "
                 "muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d") % (
-            rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), self.rel_ms(self.first_at),
+            rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), skip, self.rel_ms(self.first_at),
             kind, int(talk[1]), int(talk[0]), self.writes, self.underrun_max, self.underrun_sum, int(talk[2]),
             self.win, int(c.get("quiet_ms", -1)) if c is not None else -1,
             c["fall"] if c is not None and c.get("fall") in ("clean", "hesitating") else "none",
             self._muted(c), self.rel_ms(self.first_end), self._media(c),
-            int(c.get("media_age_ms", -1)) if c is not None else -1)
+            int(c.get("media_age_ms", -1)) if c is not None else -1) + (
+            "" if REFLEX_MODE == "off" else  # off: the line is byte-equal to the pre-reflex line (no speaker pair)
+            " spk=%d spk_ms=%d" % (1 if self.spk is True else 0 if self.spk is False else -1, spk_ms if spk_ms >= 0 else -1))
 
     def ab_line(self, talk: "tuple[int, int, int]") -> str:
         """The patient-tail A/B row (VAD_TAIL_AB), or "" when the recording behind this turn had no arm.
@@ -4657,6 +4750,134 @@ class _FirstSound:
         """1 / 0 for a stated media snapshot at the close, -1 for unknown (no watcher, stale, dead, or no close)."""
         v = None if c is None else c.get("media")
         return 1 if v is True else 0 if v is False else -1
+
+
+def _spk_verdict(claim: object) -> "bool | None":
+    """The speaker model's OWN accept for this turn's claim at the STRICTER window bar (FAR 0.1 %: 0.309 for 2 s or less,
+    0.351 longer; an env override can only raise it), the reflex's speaker input. True = a household member cleared it and
+    no named guest is closer; False = scored and not accepted (under the bar, a scored no-match, a closer guest); None = not
+    scored here (shadow mode, no claim, encoder missing, an unknown model). Never raises."""
+    try:
+        if claim is _CLAIM_UNSET or claim is None or not isinstance(claim, tuple):
+            return None
+        if not claim:
+            return False                          # SCORED_NO_MATCH: the gate ran and nobody matched
+        if _rn34 is None or getattr(claim, "model_id", None) != _rn34.MODEL_ID or len(claim) != 2:
+            return None
+        score = float(claim[1])
+        if not math.isfinite(score):
+            return None
+        group = _rn34.length_group(getattr(claim, "speech_s", None))
+        bar = max(float(_rn34.THRESHOLDS["far01"][group]), float(_rn34.threshold_for(group, "far01")))
+        if score < bar:
+            return False
+        guest = getattr(claim, "guest", None)
+        if guest and float(guest[1]) > score:
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _spk_guest(claim: object) -> "bool | None":
+    """WHO is speaking, apart from whether the model accepted them (``_spk_verdict``): False = a household member's claim
+    scored by the trusted model (accepted OR under the bar: an under-bar member is ``low_confidence``, not a guest); True = a
+    guest (a named guest is closer, or the gate ran and matched nobody); None = not scored here (unknown = silent on the
+    guest guard). Never raises."""
+    try:
+        if claim is _CLAIM_UNSET or claim is None or not isinstance(claim, tuple):
+            return None
+        if not claim:
+            return True                           # SCORED_NO_MATCH: nobody in the household matched
+        if _rn34 is None or getattr(claim, "model_id", None) != _rn34.MODEL_ID or len(claim) != 2:
+            return None
+        score = float(claim[1])
+        if not math.isfinite(score):
+            return None
+        guest = getattr(claim, "guest", None)
+        if guest and float(guest[1]) > score:
+            return True                           # a named guest is closer than the member
+        return False
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reflex_silent_members() -> "frozenset[str]":
+    """Members the reflex never plays for (``REFLEX_SILENT_MEMBERS``, comma-separated ids in the panel's .env.voice, e.g. the
+    children): treated as a guest, so silent - and the shadow counts them as ``guest``. The panel has no age or role for a
+    member; this is the owner's explicit list."""
+    raw = os.environ.get("REFLEX_SILENT_MEMBERS") or ""
+    return frozenset(x.strip() for x in raw.split(",") if x.strip())
+
+
+def _reflex_guest(fs: "_FirstSound") -> "bool | None":
+    """The reflex's ``guest`` input: a listed silent member is a guest; otherwise ``_spk_guest``."""
+    if fs.spk_user is not None and fs.spk_user in _reflex_silent_members():
+        return True
+    return fs.spk_guest
+
+
+def _rms_dbfs(frames: "list | None", n: int) -> "float | None":
+    """RMS of the first ``n`` frames (the pre-roll / lookback before the recording proper) in dBFS; None when there are none."""
+    try:
+        if not frames or n <= 0:
+            return None
+        a = np.frombuffer(b"".join(frames[:n]), dtype=np.int16).astype(np.float64)
+        if a.size == 0:
+            return None
+        rms = float(np.sqrt(np.mean(a * a)))
+        return max(-120.0, min(0.0, 20.0 * math.log10(max(rms, 1e-9) / 32768.0)))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reflex_verdict_ms(fs: "_FirstSound") -> "int | None":
+    """When the speaker verdict was ready, relative to the close. Ready BEFORE the close (a speculative wake scored early)
+    is available at once: 0, never "late". None only when there is no verdict, no ready time or no close to measure from."""
+    if fs.spk is None or fs.spk_at is None:
+        return None
+    rel = fs.rel_ms(fs.spk_at)          # takes the committed close first when a speculative turn has not yet
+    if fs._close is None:
+        return None
+    return max(0, rel)
+
+
+def _shadow_reflex_skip(fs: "_FirstSound") -> str:
+    """What the reflex WOULD have decided for this turn: decide() over the real close-time inputs, with the master switch
+    forced on IN THIS CALL ONLY so every other guard is evaluated. Returns a skip reason (or "-"). It plays nothing, loads no
+    bank (no bank = takes () = ``no_bank`` once every other guard passes, i.e. "would have played"), and runs at the turn's
+    end, after the stream, never on the audio path. An input the daemon cannot state maps to the SILENT side: unknown speech
+    length -> 0 (short), unknown mute -> 80 ms (muted), unknown pre-roll level -> 0 dBFS (noisy), unknown idle -> 1000 h.
+    OPEN (docs/knowledge/voice-reflex-noise-input.md): the pre-roll holds the wake word, so ``noisy`` will dominate."""
+    if _reflex is None:
+        return "-"
+    try:
+        import dataclasses
+        c = fs._close
+        if c is None:
+            return "not_committed"
+        rule = c.get("rule")
+        rule = "max_duration" if rule == "cap" else rule if rule in _reflex.RULES else "other"
+        muted = fs._muted(c)
+        noise = _rms_dbfs(c.get("frames"), int(c.get("skip", 0) or 0))
+        idle_s = c.get("idle_s")
+        speech_ms = c.get("speech_ms")
+        hour = c.get("hour")
+        ctx = _reflex.Ctx(
+            rule=rule, speech_ms=speech_ms if isinstance(speech_ms, int) and speech_ms >= 0 else 0,
+            muted_ms=muted if muted >= 0 else 80, turn_kind=fs.win, capped=c.get("rule") == "cap",
+            other_player=c.get("busy"), noise_dbfs=noise if noise is not None else 0.0,
+            local_hour=hour if isinstance(hour, int) and 0 <= hour <= 23 else 12,
+            since_last_s=None, idle_h=(idle_s / 3600.0) if isinstance(idle_s, (int, float)) and idle_s >= 0 else 1000.0,
+            prev_question=bool(c.get("prev_q")), chain_turns_since=None, bank_voice=None, current_voice=None, takes=(),
+            committed=c.get("committed") is True, media_active=c.get("media"),
+            guest=_reflex_guest(fs),
+            speaker_accept=fs.spk, speaker_model=_rn34.MODEL_ID if (fs.spk is not None and _rn34 is not None) else None,
+            verdict_ms=_reflex_verdict_ms(fs))
+        d = _reflex.decide(ctx, None, s=dataclasses.replace(_reflex.settings(), enabled=True))
+        return d.skip if d.skip in _reflex.SKIPS else "-"
+    except Exception:  # noqa: BLE001  # the instrument never costs the line
+        return "-"
 
 
 def _fs_note_write(t_start: float, t_end: float, dur_s: float) -> None:
@@ -4856,6 +5077,11 @@ def _do_single_turn_stream(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: 
                             can_continue=can_continue, continued=continued, wake_turn=wake_turn)
     finally:
         _fs_local.turn = prev
+        if REFLEX_MODE != "off":
+            try:
+                fs.shadow_reflex()  # after the stream: a shadow decide(), logged as skip=, never acted on
+            except Exception:  # noqa: BLE001
+                pass
         _talk_box: list = []
 
         def _talk() -> "tuple[int, int, int]":
@@ -4889,6 +5115,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     # call that actually returned replaces it. In shadow mode the call returns
     # None at once and the background scorer it started owns this turn's one
     # row, so that None is final too — the fallback must not score again.
+    scored_here = voice_claim is _CLAIM_UNSET  # reflex instrument only: a claim carried in has no verdict time
     if voice_claim is _CLAIM_UNSET and _speaker_async_ok(speculation):
         # SPEAKER_ID_ASYNC: the embedding (~115-230 ms on the Pi) no longer holds the POST.
         try:
@@ -4907,6 +5134,14 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
             if voice_claim:
                 log.info("Speaker claim: %s (%.3f)", voice_claim[0], voice_claim[1])
         except Exception:
+            pass
+    if REFLEX_MODE != "off":
+        try:  # reflex instrument: the at-close speaker verdict and when it was ready (a claim carried in has no time)
+            if speaker_job is not None:
+                fs.speaker_job = speaker_job   # SPEAKER_ID_ASYNC: read at the turn's end (_FirstSound.shadow_reflex)
+            else:
+                fs.speaker(voice_claim, _fs_now() if scored_here else None)
+        except Exception:  # noqa: BLE001
             pass
     if speculation is not None:
         speculation.voice_claim = voice_claim

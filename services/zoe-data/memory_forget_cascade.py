@@ -56,6 +56,12 @@ failed steps against the ledger's own hashes (``memory_forgotten.LedgerPattern``
 text without the word ever having been stored, then deletes the markers. So the member never has to say the forget again, and the
 name still exists nowhere but in the turn that spoke it. Without the ledger secret there is no marker and no retry: saying it again
 is the only redo (the caller's answer says so).
+A NAMELESS forget (``forget_derived``: a turn, a topic, a row) has no ledger words to match with, so its failed step leaves a
+``derived_<step>`` marker and the retry clears that one derived store for the member whole (the safe over-forget; derived lines are
+rebuilt from what remains, open loops are resolved and kept as history). ORDER: such a forget calls ``owe_derived`` BEFORE it removes
+its first source (a turn's words, a row), which marks every ``derived_<step>`` pending; ``forget_derived`` clears the markers this
+forget set once their stores are clear. A crash or an early return in between leaves them, and the retry finishes the erase although
+the sources that would have identified the derived copies are gone.
 
 UNDO: the people soft-delete and the edge closes are recorded in-process for ``UNDO_WINDOW_S`` so
 "keep the contact" (``restore_contacts``) can put exactly those rows back. It restores the contact, not the
@@ -65,6 +71,7 @@ forgotten memories, and not past a restart (the People panel can re-add the cont
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -90,6 +97,11 @@ ALL_LABELS = ("database", "portrait", "card", "open_loops", "proactive_candidate
 #: a TOPIC forget whose registry erase failed (``forget_topic``): the retracted turns' ids cannot be stored in the ledger (hashes of
 #: fixed labels only), so the retry over-forgets the member's whole superseded-value registry (a 7-day shadow cache: the safe error)
 VALUE_REGISTRY_TOPIC = "value_registry_topic"
+#: a NAMELESS forget's derived step that failed (``forget_derived``): marker label = this prefix + the step label. Kept apart from
+#: ``ALL_LABELS`` (whose retry matches the ledger's names): the forgotten words were never stored, so the retry over-forgets that store
+DERIVED_PREFIX = "derived_"
+DERIVED_LABELS = tuple(DERIVED_PREFIX + label for label in ("portrait", "card", "now_card", "database", "open_loops",
+                                                            "proactive_candidates", "commitments", "night_mind"))
 
 # {user_id: (recorded_at_monotonic, [person ids], closed_at_iso)}
 _last_cascade: dict[str, tuple[float, list[str], str]] = {}
@@ -399,8 +411,16 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
         pass
     try:
         import memory_forgotten
+        derived = [label for label in await memory_forgotten.pending_labels(user_id, DERIVED_LABELS) if label in DERIVED_LABELS]
+        if derived:
+            try:
+                await _retry_derived(user_id, derived, db=db)
+            except Exception as exc:  # noqa: BLE001 - the markers stay for the next healthy pass
+                logger.error("FORGET_DERIVED_RETRY user=%s NOT finished (%s)", user_id, type(exc).__name__)
         labels = await memory_forgotten.pending_labels(user_id, ALL_LABELS)
         if not labels:
+            if derived:
+                return CascadeResult()
             return None
         if VALUE_REGISTRY_TOPIC in labels:
             # needs no forgotten name (the ledger pattern may be empty: a topic forget writes no name): drain it on its own
@@ -454,6 +474,218 @@ async def retry_pending(user_id: str, *, db=None) -> Optional[CascadeResult]:
     except Exception as exc:  # noqa: BLE001 - a retry pass never breaks the pass that called it
         logger.error("FORGET_CASCADE_RETRY failed user=%s (%s)", user_id, type(exc).__name__)
         return None
+
+
+# ── a forget with no name: a turn, a topic, a row ────────────────────────────────────────────────────────────────────────────────────
+
+class WordsPattern:
+    """``.search(text)`` for the by-pattern erasers above, built from forgotten WORDS instead of a name: true for a derived line
+    that restates them - one of the forgotten texts sits inside it (or it inside one), or at least two of its content words and
+    ``SHARE`` of them are a forgotten text's (stemmed: ``exact_words.content_tokens``), or ``also`` says so (a topic forget's own
+    "holds the whole topic" rule). A looser paraphrase is not matched."""
+
+    SHARE = 0.6
+
+    def __init__(self, texts, also=None) -> None:
+        from exact_words import content_tokens
+
+        self._tokens, self._also = content_tokens, also
+        self._flat = [f for f in dict.fromkeys(" ".join(str(t or "").lower().split()) for t in texts) if len(f.split()) >= 2]
+        self._words = [frozenset(content_tokens(f)) for f in self._flat]
+
+    def search(self, text: Any) -> bool:
+        flat = " ".join(str(text or "").lower().split())
+        if not flat:
+            return False
+        if self._also is not None and self._also(str(text)):
+            return True
+        if any(f in flat or (len(flat.split()) >= 2 and flat in f) for f in self._flat):
+            return True
+        mine = frozenset(self._tokens(flat))
+        return any(len(mine & w) >= 2 and len(mine & w) >= self.SHARE * len(mine) for w in self._words)
+
+
+async def _with_db(db, fn):
+    if db is not None:
+        return await fn(db)
+    from db_pool import get_db_ctx  # type: ignore[import]
+    async with get_db_ctx() as conn:
+        return await fn(conn)
+
+
+#: (user_id, the ``derived_<step>`` markers THIS forget set in ``owe_derived``) for the running task, until ``forget_derived`` settles
+#: them. Per task (a contextvar): a concurrent forget in another request never clears what this one owes.
+_OWED: "contextvars.ContextVar[Optional[tuple[str, frozenset]]]" = contextvars.ContextVar("forget_derived_owed", default=None)
+_DB_SUBSTEPS = frozenset(("open_loops", "proactive_candidates"))
+
+
+def _derived_still_pending(step: str, failed: set) -> bool:
+    """True when the derived ``step`` was NOT cleared by a pass that failed ``failed``: its own label failed, or (``database`` is
+    the connection AND both of its substeps) any of the three did."""
+    if step in failed:
+        return True
+    if step == "database":
+        return bool(failed & _DB_SUBSTEPS)
+    return step in _DB_SUBSTEPS and "database" in failed
+
+
+async def owe_derived(user_id: str, *, join: bool = False) -> None:
+    """A nameless forget is about to remove its first SOURCE (a turn's words, a row): durably mark every derived store pending
+    FIRST (``DERIVED_LABELS``: fixed words, never the texts), so a crash or an early return before ``forget_derived`` has cleared
+    them leaves a marker ``retry_pending`` finishes - the sources that would identify the copies may be gone by then. Remembers
+    (for this task) which markers it set; ``forget_derived`` clears exactly those once their stores are clear. A marker already
+    pending (an earlier forget's) is never claimed, so this forget's success never clears another's obligation. ``join``: keep a
+    hold this task already took for ``user_id`` (a row forget's shared erase step, inside a forget that owed before its reject).
+    Never raises and never blocks the forget: with no ledger (unconfigured) there is nothing durable to write, exactly as before."""
+    if not user_id:
+        return
+    held = _OWED.get()
+    if join and held is not None and held[0] == user_id:
+        return
+    _OWED.set(None)
+    try:
+        import memory_forgotten
+
+        if not memory_forgotten.configured():
+            return
+        already = set(await memory_forgotten.pending_labels(user_id, DERIVED_LABELS))
+        new = frozenset(label for label in DERIVED_LABELS if label not in already)
+        if new:
+            await memory_forgotten.mark_pending(user_id, new)
+        _OWED.set((user_id, new))
+    except Exception as exc:  # noqa: BLE001 - nothing claimed: a marker that did land stays for the retry (the safe over-forget)
+        logger.error("FORGET_DERIVED_OWED_NOT_RECORDED user=%s (%s)", user_id, type(exc).__name__)
+
+
+async def drop_owed(user_id: str) -> None:
+    """The forget stopped before it removed any source (its first reject was refused): what it owed is void. Never raises."""
+    await _settle_owed(user_id, set())
+
+
+async def _settle_owed(user_id: str, failed: set) -> None:
+    """Clear the markers this task's ``owe_derived`` set whose stores are now clear; a step still failing keeps its marker."""
+    held = _OWED.get()
+    if held is None or held[0] != user_id:
+        return
+    _OWED.set(None)
+    done = [label for label in held[1] if not _derived_still_pending(label[len(DERIVED_PREFIX):], failed)]
+    if not done:
+        return
+    try:
+        import memory_forgotten
+
+        await memory_forgotten.clear_pending(user_id, done)
+    except Exception as exc:  # noqa: BLE001 - the markers stay: the retry over-forgets (the safe side)
+        logger.warning("FORGET_DERIVED_OWED_NOT_CLEARED user=%s (%s)", user_id, type(exc).__name__)
+
+
+async def forget_derived(user_id: str, texts, *, db=None, night: bool = True, also=None) -> CascadeResult:
+    """A forget with NO NAME ran - a TURN ("forget that"), a TOPIC, or a ROW ("forget it" after an explanation, the Memories
+    page): clear what Zoe DERIVED from the forgotten ``texts`` (the member's words and the rows written from them). Such a forget
+    writes no ledger entry, so no serve-time wall can withhold a derived copy; the copies themselves go:
+
+      * the member's portrait, model card and now card are DELETED whole - they are rebuilt from what remains (absent, never stale);
+      * open loops (resolved), proactive candidates and commitments that restate the words (``WordsPattern``) are removed;
+      * ``night``: the night mind's observations of those words (``night_mind.erase_words``; a caller that erased them itself passes False).
+
+    ``also(text) -> bool`` widens the match (a topic forget: any derived line that holds the whole topic).
+
+    Never raises. A step that could not be cleared is in ``CascadeResult.failed`` and the caller must then NOT say "forgotten"; the
+    member repeats the forget to finish it. A failed step also leaves a DURABLE marker (``DERIVED_PREFIX`` + its label, a fixed
+    word: never the texts), so ``retry_pending`` finishes it on the next healthy pass even if the member never repeats it."""
+    res = CascadeResult()
+    texts = [t for t in dict.fromkeys(str(t or "").strip() for t in texts) if t]
+    if not user_id or not (texts or also):
+        await _settle_owed(user_id, set())          # nothing was derived from nothing: what this forget owed is paid
+        return res
+    await _derived_pass(user_id, WordsPattern(texts, also), res, db=db, night_texts=texts if night else ())
+    try:    # the in-process correction memory of those words (never raises)
+        import value_correction
+
+        value_correction.forget_in_texts(user_id, texts)
+    except Exception:  # noqa: BLE001
+        pass
+    if res.failed:
+        logger.error("FORGET_DERIVED_INCOMPLETE user=%s steps=%s - the forget is not confirmed", user_id, ",".join(res.failed))
+        await _mark_pending(user_id, [DERIVED_PREFIX + label for label in res.failed])
+    await _settle_owed(user_id, set(res.failed))
+    return res
+
+
+class _Everything:
+    """The derived retry's matcher: the forgotten words were never stored, so a pending derived step clears every line of that
+    store for the member (the safe over-forget, as ``VALUE_REGISTRY_TOPIC``). Derived lines only: they are rebuilt from what remains."""
+
+    @staticmethod
+    def search(text: Any) -> bool:
+        return bool(str(text or "").strip())
+
+
+async def _derived_pass(user_id: str, rx, res: CascadeResult, *, db=None, night_texts=(), only: Optional[frozenset] = None,
+                        night_all: bool = False) -> None:
+    """The derived stores of a nameless forget (or just the labels in ``only``: the retry). ``night_all``: the retry, which has no
+    words, drops the member's night-mind rows whole."""
+    def want(label: str) -> bool:
+        return only is None or label in only
+
+    async def portrait(conn) -> int:
+        await conn.execute("DELETE FROM user_portraits WHERE user_id = ?", (user_id,))
+        await conn.commit()
+        return 1
+
+    async def card(conn) -> int:
+        await conn.execute("DELETE FROM user_model_cards WHERE user_id = ?", (user_id,))
+        await conn.commit()
+        return 1
+
+    async def now_card_() -> int:
+        import now_card
+
+        return await now_card.forget_user(user_id)
+
+    async def commitments_() -> int:
+        import commitments
+
+        return await commitments.erase_entity(user_id, rx, strict=True)
+
+    if want("portrait"):
+        res.portrait = await _step("portrait", lambda: _with_db(db, portrait), res)
+    if want("card"):
+        res.card = await _step("card", lambda: _with_db(db, card), res)
+    if want("now_card"):
+        await _step("now_card", now_card_, res)
+    db_only = frozenset(("open_loops", "proactive_candidates"))
+    if only is not None and "database" not in only:
+        db_only = db_only.intersection(only)
+    if db_only:
+        await _step("database", lambda: _with_db(db, lambda conn: _run(conn, user_id, rx, res, only=db_only)), res)
+    if want("commitments"):
+        await _step("commitments", commitments_, res)
+    if want("night_mind") and (night_texts or night_all):
+        async def night_() -> int:
+            import night_mind
+
+            if night_all:
+                return await night_mind.delete_user(user_id)
+            return await night_mind.erase_words(user_id, "", *night_texts)
+        await _step("night_mind", night_, res)
+
+
+async def _retry_derived(user_id: str, labels, db=None) -> None:
+    """Finish the derived steps a nameless forget left pending (``forget_derived``): no words were kept, so each pending store is
+    cleared for the member whole (``_Everything``). Clears the markers of the steps that succeeded; the others stay."""
+    import memory_forgotten
+
+    steps = frozenset(label[len(DERIVED_PREFIX):] for label in labels)
+    res = CascadeResult()
+    await _derived_pass(user_id, _Everything(), res, db=db, only=steps, night_all=True)
+    failed = set(res.failed)
+    # a substep's failure keeps the ``database`` marker too: the connection step "succeeding" says nothing about open loops
+    done = [DERIVED_PREFIX + s for s in steps if not _derived_still_pending(s, failed)]
+    if done:
+        await memory_forgotten.clear_pending(user_id, done)
+    logger.info("FORGET_DERIVED_RETRY user=%s pending=%s still_pending=%s", user_id, ",".join(sorted(steps)),
+                ",".join(sorted(failed)))
 
 
 async def _run(db, user_id: str, rx, res: CascadeResult, *, only: Optional[frozenset] = None,

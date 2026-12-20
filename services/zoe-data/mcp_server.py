@@ -774,11 +774,15 @@ TOOLS = [
     },
     {
         "name": "panel_announce",
-        "description": "Play a TTS announcement on a panel (or all panels).",
+        "description": (
+            "Play a TTS announcement on a panel (or all panels). `message` is announced only on the panel where the "
+            "acting member is signed in; anywhere else only `guest_safe_message` (text anyone in the house may hear) is."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "message": {"type": "string", "description": "Text to speak aloud"},
+                "guest_safe_message": {"type": "string", "description": "Household-safe text: no private detail about anyone"},
                 "panel_id": {"type": "string", "description": "Target panel ID, or 'all' for all panels"},
             },
             "required": ["message"],
@@ -1164,8 +1168,11 @@ _LIST_TYPE_ALIASES = {
 }
 
 
-async def _resolve_panel_owner(db, panel_id, fallback_user_id: str):
-    """Map panel_id to the user_id bound in ui_panel_sessions so /api/ui/actions/pending matches the kiosk."""
+async def _resolve_panel_owner(db, panel_id, fallback_user_id: str, *, exact: bool = False):
+    """Map panel_id to the user_id bound in ui_panel_sessions so /api/ui/actions/pending matches the kiosk.
+
+    ``exact=True``: a NAMED panel resolves to itself or to ``None`` (no session there), never to another foreground
+    panel, so a delivery addressed to one screen can not land on a different screen or person."""
     if panel_id and str(panel_id) != "all":
         cur = await db.execute(
             "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY updated_at DESC LIMIT 1",
@@ -1174,6 +1181,8 @@ async def _resolve_panel_owner(db, panel_id, fallback_user_id: str):
         row = await cur.fetchone()
         if row:
             return row["user_id"], str(panel_id)
+        if exact:
+            return None
     cur2 = await db.execute(
         """SELECT user_id, panel_id FROM ui_panel_sessions
            WHERE is_foreground = 1 ORDER BY updated_at DESC LIMIT 1"""
@@ -1184,8 +1193,28 @@ async def _resolve_panel_owner(db, panel_id, fallback_user_id: str):
     return fallback_user_id, panel_id
 
 
-async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_type: str, payload: dict):
-    """Queue a touch-panel action in ui_actions (and WS push) for the touch-ui-executor poll loop."""
+async def _announce_text_for(user_id: str, panel_id, message: str, guest_safe_message: str) -> str | None:
+    """What ``panel_announce`` may put on ``panel_id`` for the acting ``user_id``: ``proactive.presence.message_for_tier``.
+
+    Owner tier counts only for the panel the member's own session is on, and never for an unidentified actor; every
+    other target (another panel, ``all``, a guest-held panel) is the guest tier. None = announce nothing."""
+    import proactive.presence as presence
+    from user_filters import is_unidentified
+
+    tier = presence.TIER_BOUND_GUEST
+    if not is_unidentified(user_id) and str(panel_id or "") not in ("", "all"):
+        # the TARGET panel's own session for this member (a fresher session on another panel must not hide it)
+        seen_tier, seen_panel = await presence.panel_presence_tier(user_id, panel_id=str(panel_id))
+        if seen_tier == presence.TIER_OWNER and str(seen_panel or "") == str(panel_id):
+            tier = presence.TIER_OWNER
+    return presence.message_for_tier(tier, message, guest_safe_message or None)
+
+
+async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_type: str, payload: dict,
+                              exact: bool = False):
+    """Queue a touch-panel action in ui_actions (and WS push) for the touch-ui-executor poll loop.
+
+    ``exact=True``: a named panel with no session queues nothing and returns ``None`` (see ``_resolve_panel_owner``)."""
     from ui_orchestrator import enqueue_ui_action
 
     if panel_id == "all":
@@ -1214,7 +1243,10 @@ async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_typ
                 panel_id=r["panel_id"],
             )
         return last
-    uid, pid = await _resolve_panel_owner(db, panel_id, user_id_fallback)
+    resolved = await _resolve_panel_owner(db, panel_id, user_id_fallback, exact=exact)
+    if resolved is None:
+        return None
+    uid, pid = resolved
     return await enqueue_ui_action(
         db,
         user_id=uid,
@@ -2459,14 +2491,24 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         cursor = await db.execute("SELECT id FROM reminders WHERE id=? AND user_id=? AND deleted=0", (rid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Reminder {rid} not found"}
-        from reminder_service import tool_update_reminder_record      # the one writer of the reminders table
+        # The ONE edit (the screen's, reminder_service.update_reminder_record): the old job is cancelled, the schedule generation
+        # bumped (an old job already claimed voids itself) and the new time rescheduled. Own rows only, as this tool always was.
+        from fastapi import HTTPException
+        from reminder_service import TOOL_EDIT_FIELDS, update_reminder_record
 
+        fields = {k: args[k] for k in TOOL_EDIT_FIELDS if k in args}
+        if not fields:
+            return {"error": "No fields to update"}
         try:
-            if not await tool_update_reminder_record(db, user_id=user_id, reminder_id=rid, fields=args, stamps_at=stamps_at):
-                return {"error": "No fields to update"}
+            await update_reminder_record(db, actor, rid, fields, own_only=True, stamps_at=stamps_at)
         except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_REMINDERS=kernel): nothing was changed
             return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
-        await _notify_ui("reminders", "reminder_updated", {"id": rid})
+        except HTTPException as exc:            # not found, a past time, an unreadable time, a role without edit: nothing was changed
+            if exc.status_code == 404:
+                return {"error": f"Reminder {rid} not found"}
+            return {"error": str(exc.detail), "status": "failed" if exc.status_code >= 500 else "refused"}
+        if _STDIO_WORKER:      # the store's broadcast reaches panels only in the zoe-data process (as for reminder_snooze)
+            await _notify_ui("reminders", "reminder_updated", {"id": rid})
         return {"id": rid, "status": "updated"}
 
     elif name == "reminder_delete":
@@ -2854,6 +2896,18 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         if not message:
             return {"error": "message is required"}
         panel_id = args.get("panel_id") or "all"
+        # The spoken brief's rule (proactive.presence): the full text only where the acting member's own fresh session
+        # is; any other screen gets only the caller's household-safe line, or nothing.
+        full_message, guest_safe = message, str(args.get("guest_safe_message") or "").strip()
+        message = await _announce_text_for(user_id, panel_id, message, guest_safe)
+        _announce_payload = {"message": message}
+        if message == full_message and message != guest_safe:
+            # the member's own text: scoped to them, so the panel poll re-checks they are still there at DELIVERY
+            # (routers/ui_actions._scoped_announce_ok) - gone, it falls back to the household-safe line or nothing
+            _announce_payload.update(scope_member=user_id, **({"guest_safe_message": guest_safe} if guest_safe else {}))
+        if not message:
+            return {"ok": False, "action": "panel_announce", "panel_id": panel_id, "error": "not_announced",
+                    "reason": "the member is not signed in at that panel; pass guest_safe_message for a household-safe line"}
         try:      # ZOE_OS_MESSAGES=kernel: a member's words on the house's panels ask first (off: nothing)
             asked = await message_door.ask(message_door.PANEL, user_id, stamps_at=stamps_at)
         except kernel_door.Refused as exc:
@@ -2864,11 +2918,16 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                 user_id_fallback=user_id,
                 panel_id=panel_id,
                 action_type="panel_announce",
-                payload={"message": message},
+                payload=_announce_payload,
+                exact=True,       # addressed to one panel: that panel or nobody, never another foreground screen
             )
         except BaseException:
             message_door.sent(asked, False)
             raise
+        if msg is None:
+            message_door.sent(asked, False)
+            return {"ok": False, "action": "panel_announce", "panel_id": panel_id, "error": "panel_unavailable",
+                    "reason": "that panel is not connected; nothing was announced anywhere else"}
         message_door.sent(asked, True)
         return {"ok": True, "action": "panel_announce", "panel_id": panel_id, "message": message, "queued": msg}
 

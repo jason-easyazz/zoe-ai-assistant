@@ -119,7 +119,8 @@ FROM_FORGET_REACH: tuple[TextStore, ...] = (
     _pg("alarms", "alarm labels", "alarms.py"),
     _pg("ui_actions", "UI action payloads (e.g. a typed list item)", "ui_orchestrator.py"),
     _pg("openclaw_approvals", "old OpenClaw request text (retired, no writer)", "none (retired; read by routers/chat.py)"),
-    _pg("openclaw_run_state", "old OpenClaw request/response text (retired)", "routers/chat.py (retired lane)"),
+    _pg("openclaw_run_state", "old chat request/reply text (no writer since 2026-11-29)", "none (dropped by alembic 0088)",
+        "kept until alembic 0088 drops the table"),
     TextStore("palace_sqlite", "~/.mempalace/**/chroma.sqlite3", "the memory palace: every remembered fact", KEPT, "memory_service.py"),
     TextStore("zoe_os_shadow_kernel", "$ZOE_OS_SHADOW_DIR (~/.zoe/os-shadow/kernel/zoe-os.db)",
               "the Zoe OS shadow kernel's spine: an event and a receipt per shadowed write (the item, note or "
@@ -275,6 +276,7 @@ NOT_HOUSEHOLD: dict[str, str] = {
     "scripts/maintenance/mtp_draft_vocab_trim.py::*": "token ids",
     "scripts/maintenance/zoe_cheap_pr_agent.py::*": "edits a repo file",
     "services/zoe-data/self_model.py::<module>": "the self-model snapshot (capability facts from code; --snapshot only)",
+    "scripts/setup/render_reflex_bank.py::render": "WAVs of Zoe's own fixed reflex sounds (neutral hums from a built-in list); no household words",
     "scripts/setup/zoe_voice_daemon.py::*": "in-memory or temporary WAVs (chimes, warm-up; deleted); recorded speech goes to the server",
     "scripts/utilities/*::*": "legacy 2025 one-off utilities: their own logs and benchmark results",
 }
