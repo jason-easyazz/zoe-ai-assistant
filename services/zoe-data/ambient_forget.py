@@ -81,12 +81,22 @@ def _new_budget() -> list:
     return pa.new_inline_budget()
 
 
+#: characters of transcript that count as ONE row of the inline allowance (``new_inline_budget`` counts rows): a page of a few very
+#: long transcripts is charged by its text, so it goes to the worker thread like a page of many short ones
+ROW_CHARS = 2000
+
+
+def _row_cost(text) -> int:
+    return 1 + len(str(text or "")) // ROW_CHARS
+
+
 async def _match(page: list, matches: Callable[[str], bool], budget: list) -> list:
     def scan(rows: list) -> list:
         return [r[0] for r in rows if matches(str(r[1] or ""))]
 
-    if len(page) <= budget[0]:                    # decided from the length alone: a small store makes no executor hop
-        budget[0] -= len(page)
+    cost = sum(_row_cost(r[1]) for r in page)
+    if cost <= budget[0]:                         # decided from the text lengths alone: a small store makes no executor hop
+        budget[0] -= cost
         return scan(page)
     return await asyncio.to_thread(scan, page)
 

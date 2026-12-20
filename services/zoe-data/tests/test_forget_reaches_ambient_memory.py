@@ -554,3 +554,35 @@ async def test_a_slow_serve_check_returns_an_error_and_no_rows_within_the_limit(
         assert len(calls) < 3                                                            # 3 rows; the worker stopped early
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_small_page_of_very_long_transcripts_is_matched_off_the_loop(monkeypatch):
+    """The inline allowance is charged by text (``ambient_forget.ROW_CHARS`` characters = one row), not rows alone: a handful of very
+    long transcripts is matched in the worker thread, and every matching row is still erased."""
+    import threading
+
+    import memory_forgotten
+
+    db = await _ambient(monkeypatch)
+    try:
+        filler = "and then the kettle went on again " * 6000                             # ~200k characters
+        for i in range(3):
+            await db.execute("INSERT INTO ambient_memory (transcript, user_id) VALUES (?, ?)", (f"{filler} {FRIEND} rang {i}", USER))
+        await db.execute("INSERT INTO ambient_memory (transcript, user_id) VALUES (?, ?)", (filler, USER))
+        await db.commit()
+        loop_thread = threading.get_ident()
+        seen = []
+        rx = memory_forgotten.name_pattern(FRIEND)
+
+        def matches(text):
+            seen.append(threading.get_ident())
+            return bool(rx.search(text))
+
+        n = await ambient_forget._erase_matching(USER, matches, strict=True)
+        assert n == 4                                                                    # the 3 long rows + MINE_NAME
+        assert len(seen) == 7 and loop_thread not in seen                                # 7 rows (well under 64), none on the loop
+        assert not any(FRIEND in t for t in await _raw(db, USER))
+        assert len(await _raw(db, USER)) == 3 and await _raw(db, OTHER) == [THEIRS]
+    finally:
+        await db.close()
