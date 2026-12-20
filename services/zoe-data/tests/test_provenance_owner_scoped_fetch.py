@@ -404,7 +404,9 @@ def test_concurrent_requests_share_one_backfill(svc, pending, listed):  # noqa: 
     assert pending["runs"] == 1, pending
     assert all(not ev.refusal and ev.wording == ROW_SISTER for ev in evs), evs
     own = _owner_listings(listed)
-    assert len(own) == 5 and all(w == {"user_id": UID} for w, _ids in own), listed
+    # each request: the strict read first (a miss: the row is not under its owner yet), the shared wait, then one more read (a hit)
+    assert len(own) == 10 and all(w == {"user_id": UID} for w, _ids in own), listed
+    assert sum(1 for _w, ids in own if ids == [ref.id]) == 5 and sum(1 for _w, ids in own if ids == []) == 5, listed
 
 
 def test_a_backfill_that_outlasts_the_budget_is_store_down_and_is_not_cancelled(svc, pending, monkeypatch):  # noqa: F811
