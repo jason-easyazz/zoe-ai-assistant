@@ -328,8 +328,11 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
         )
         ids = results.get("ids") or []
         metas = results.get("metadatas") or []
-        docs = dict(zip(ids, results.get("documents") or []))
-        split = _split_slugs(metas, results.get("documents") or []) if strict else frozenset()
+        docs = split = None         # strict only: the flag-off pass computes nothing beyond the metadata scan
+        if strict:
+            documents = results.get("documents") or []
+            docs = dict(zip(ids, documents))
+            split = _split_slugs(metas, documents)
         for mem_id, meta in zip(ids, metas):
             meta = dict(meta) if meta else {}
             result["scanned"] += 1

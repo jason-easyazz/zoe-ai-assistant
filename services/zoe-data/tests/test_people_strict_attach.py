@@ -778,3 +778,53 @@ def test_a_role_does_not_bind_through_another_verb(text):
     """The role there is somebody else's (or denied): unsure is no, so nothing attaches on it.
     Negative control: the ``_role_binds`` check removed from ``_stated_roles`` -> red (each says {'nephew'})."""
     assert pe._stated_roles("Sam", text) == set()
+
+
+async def test_flag_off_the_relinker_asks_the_store_for_main_keys_and_runs_no_helper(db, monkeypatch):
+    """Owner flag rule: flag off = one read, then main's work. The idle relinker asks the store for ONLY ``metadatas`` (main's
+    ``include``), never reads the ``documents`` key, and none of the PR's helpers (``_relink_supported``, ``_split_slugs``)
+    runs. Flag on: it asks for documents too (control, same test).
+    Negative control: the strict work moved back outside ``if strict:`` (documents read / ``_split_slugs`` called) -> red."""
+    import memory_digest as md
+    from test_memory_linkage_hygiene import _DB, _FakeCollection, _FakeCollectionSvc, _patch_memory_service
+
+    asked, called = [], []
+
+    class Col(_FakeCollection):
+        def get(self, where=None, include=None, ids=None):
+            asked.append(tuple(include or ()))
+            out = super().get(where=where, include=include, ids=ids)
+            return _Spy(out, called)
+
+    class _Spy(dict):
+        def __init__(self, d, log):
+            super().__init__(d)
+            self._log = log
+
+        def get(self, key, default=None):
+            self._log.append(("read", key))
+            return super().get(key, default)
+
+    def boom(name):
+        def f(*a, **k):
+            called.append(name)
+            raise AssertionError(name)
+        return f
+
+    await _person(db, "p-sam", "Sam Jones", relationship="nephew")
+    rows = [_pending("m1", "Sam's birthday is 3 March", "Sam's birthday is 3 March")]
+    for strict_on in (False, True):
+        asked.clear(); called.clear()
+        svc = _FakeCollectionSvc(Col([(mid, meta) for mid, meta, _t in rows]))
+        _patch_memory_service(monkeypatch, svc)
+        monkeypatch.setenv("ZOE_MEMORY_LINK_RESOLVER_ENABLED", "1")
+        _set(monkeypatch, strict_on)
+        if not strict_on:
+            monkeypatch.setattr(md, "_split_slugs", boom("_split_slugs"))
+            monkeypatch.setattr(md, "_relink_supported", boom("_relink_supported"))
+        await md._resolve_pending_person_links(U, db=_DB(db))
+        if strict_on:
+            assert asked == [("metadatas", "documents")]
+        else:
+            assert asked == [("metadatas",)]
+            assert ("read", "documents") not in called and not [c for c in called if isinstance(c, str)]

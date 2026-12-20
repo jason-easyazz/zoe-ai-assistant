@@ -554,11 +554,14 @@ async def apply_named_relations(text: str, *, user_id: str, source: str = "conve
     if not rels or db is None:
         return 0
     excerpt = " ".join((text or "").split())
-    import person_extractor as pe
-
     # ZOE_PEOPLE_STRICT_ATTACH: the ONE read for this whole named-list write (shared with the caller's pass when it has one,
     # ``person_extractor.StrictOnce``)
-    strict = strict_once() if strict_once is not None else pe.strict_attach_enabled()
+    if strict_once is not None:
+        strict = strict_once()
+    else:
+        import person_extractor as pe
+
+        strict = pe.strict_attach_enabled()
     landed = 0
     for rel in rels:
         try:

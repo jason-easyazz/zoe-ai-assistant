@@ -1917,7 +1917,7 @@ async def apply_person_fact(
                                     extra={"ambiguous_name": name, "fact_type": pattern_type})
             return False
         _strict = strict_attach_enabled()      # the ONE flag read for this fact write, passed down to the ingest
-        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "") if _strict else ""
+        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "", strict=True) if _strict else ""
         if _basis:
             # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
             logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
@@ -2154,7 +2154,7 @@ async def process_text(
                 await _hold_fact_belief(user_id, name, fact_text, origin=source, basis="ambiguous_name",
                                         extra={"ambiguous_name": name, "fact_type": pattern_type})
                 continue
-            _basis = await _attach_hold_basis(res, user_id, _db, text) if _strict_attach else ""
+            _basis = await _attach_hold_basis(res, user_id, _db, text, strict=True) if _strict_attach else ""
             if _basis:
                 # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
                 logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, log_kind(pattern_type))
