@@ -45,6 +45,7 @@ UNIQUE_METHODS = frozenset({
     "archive_by_entity", "sweep_soft_archive",
     "retire_with_quote", "erase_rows", "relink_entity", "scrub_residue", "compact_index", "edit_outranked",
     "tick_access", "tick_consolidation", "flag_challenged", "set_curated_standing",
+    "stamp_owner_on_wing_only_rows_sync",
 })
 # Generic names: only counted on a recognised MemoryService receiver.
 GENERIC_METHODS = frozenset({"review", "delete_user"})

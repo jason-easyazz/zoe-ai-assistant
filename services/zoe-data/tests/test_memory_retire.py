@@ -541,7 +541,7 @@ def test_the_per_turn_digest_is_the_same_function_with_one_more_step_after_it():
     fn = memory_digest.run_turn_digest
     assert fn.__name__ == "run_turn_digest" and fn.__wrapped__.__name__ == "run_turn_digest"
     assert "memory_disputes.queue_questions" in inspect.getsource(fn)
-    assert list(inspect.signature(fn).parameters) == ["user_id", "user_message", "assistant_response", "session_id", "source", "speaker_verified"]
+    assert list(inspect.signature(fn).parameters) == ["user_id", "user_message", "assistant_response", "session_id", "source", "speaker_verified", "turn_at", "implicit_on"]
 
 
 # ── the CHAT lane's deterministic judge: the same digest, no tool call needed (the S10 live fix) ───────

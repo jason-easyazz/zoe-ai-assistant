@@ -114,6 +114,27 @@ Paths: `--crash-log`, `--night-reports`, `--backup-log`, `--backup-state`, `--he
 
 Percentiles interpolate linearly between closest ranks.
 
+### INSTRUMENTS (printed last: the before/after number of a change)
+
+One row per log-only instrument (owner rule 2026-11-13: no change without a before/after number). Long window, narrowed
+to the retained app logs exactly like the two app-log ALERTS rows. A window with NO line of the row's marker prints
+`unmeasured` with what that can mean (an instrument not deployed, or switched off, is not a zero). A line with the marker
+but not the exact format the emitter's test pins makes the row `unmeasured` ("malformed marker"). A line whose timestamp
+is impossible (month 13, hour 25) is dropped by `parse_ts`, never counted. To read a before/after, run the scorecard
+twice with `--long-since/--until` on each side of the deploy.
+
+| key | marker (writer) | reads |
+|---|---|---|
+| `inst_loop_block` | `EVENT_LOOP_BLOCK ms=` (`loop_block_stacks._emit`, #2473; `_TOP`/`_FRAMES` not counted) | episodes per day over the span from the last start at or before the first episode; worst day; ms p50/p90/max; episodes that ENDED < 60 s after the latest process start (start = `FORGET_LEDGER state=`, the first line of `main.lifespan`) |
+| `inst_forget_ledger` | `FORGET_LEDGER state=configured\|unconfigured [reason=module_error]` (`memory_forgotten.log_startup_state`, #2462) | starts by state, and the state at the last start |
+| `inst_flue_prepost` | `FLUE_PREPOST sid=<10 hex> total_ms= blocks_ms= other_ms= awaited=` (PR #2484, not on main yet) | household turns: total_ms and blocks_ms p50/p90 |
+| `inst_forget_held` | `FORGET_CORRECTION_HELD path= held= live=` (`value_correction.log_held_after_forget`) | household forgets with a correction still held in process (> 0 before #2487, 0 after), by path |
+| `inst_sql_memo` | `SQL_ADAPT_MEMO_SUMMARY` (`db_pool`, A5) | memo hits / (hits + misses), summed over lines; all traffic |
+| `inst_search_embed` | `MEMORY_SEARCH_EMBED_SUMMARY` (`memory_service._semantic_search`, A4) | query embeds per search (1.00 = A4 working; up to 2 without it); all traffic |
+| `inst_palace_embed` | `PALACE_EMBED_SUMMARY` (`palace_embed`, #2460) | embed-call ms p50/p90 as fixed-bucket bounds, mean ms, texts per call, fallbacks; all traffic |
+| `inst_alarm_seen` | `ALARM_RING_SEEN event= ms= changes=` (`alarm_ring_lateness`, called by `alarms._emit` and the panel's `GET /api/alarms/ringing`) | ring-set change committed to the first panel re-read, server clock: p50/p90/max for a ring starting and for every change; `ms=-1` = no panel read within 10 min. Before #2472 this is the 2 s poll, after it the push. Not ring-to-screen: the response trip and the paint are not in it |
+| `inst_self_heal_fix` | `labs/self-heal` `audit.jsonl` `step=result` rows (`--self-heal-audit`, default `~/.zoe/self-heal/audit.jsonl`) | `fix_s` on `healed_local` / `healed`: detect run that ticketed the fault to the passing reproduction, p50/p90/max; results by (allowlisted) outcome; unreadable or impossible-timestamp lines skipped and counted. `e2e_scratch.py` prints `fault_to_fix_s` (fault injected to proof) for the synthetic run |
+
 ## Sample output (real run, 2026-11-12 09:21 local, default windows)
 
 ```text

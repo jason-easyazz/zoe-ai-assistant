@@ -10,6 +10,7 @@ Tiered architecture (Jetson + Pi):
 """
 import asyncio
 import concurrent.futures
+import contextvars
 import json
 import logging
 import re
@@ -1120,6 +1121,19 @@ def _capture_words(user_message: str) -> str:
     return words
 
 
+# The moment this turn's user message was saved (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on), or ``None`` = the flag is off for this turn.
+# Set ONCE per turn by ``_mark_turn_at`` (the turn's only read of the flag); tasks scheduled from the turn inherit it, and the turn
+# digest stamps its rows with it (``run_turn_digest(turn_at=, implicit_on=)``). Unset (a memory pass run outside a chat turn) = the
+# memory pass reads the flag itself, once.
+_TURN_AT_UNSET = object()
+_TURN_AT: contextvars.ContextVar = contextvars.ContextVar("zoe_chat_turn_at", default=_TURN_AT_UNSET)
+
+
+def _mark_turn_at() -> None:
+    """The turn's one flag read: on, note when the user's message was saved; off, record the answer and nothing else (no clock read)."""
+    _TURN_AT.set(time.time() if _typed_flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None)
+
+
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
                                           assistant_response: str, *, calendar_reask: bool = False) -> bool:
     """True when every memory pass ran cleanly (or there was nothing to capture);
@@ -1201,6 +1215,13 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
         from person_extractor_llm import process_text_llm as _person_extract_llm
         from latent_intent_detector import detect_and_store as _detect_suggestions
 
+        # The turn's own answer (set at arrival, inherited by this task): no second flag read. Outside a chat turn nothing marked it,
+        # so the pass reads the flag once itself and stamps "now".
+        _marked = _TURN_AT.get()
+        if _marked is _TURN_AT_UNSET:
+            _marked = time.time() if _typed_flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE") else None
+        _turn_kw = {"implicit_on": _marked is not None, **({"turn_at": _marked} if _marked is not None else {})}
+
         _mx_results = await asyncio.gather(
             extract_and_ingest(
                 user_message,
@@ -1216,6 +1237,8 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
                 assistant_response,
                 session_id=session_id,
                 source="turn_digest",
+                # the turn's one answer goes down: the digest reads the flag NOT at all; off adds only ``implicit_on=False``
+                **_turn_kw,
             ),
             # USER MESSAGE ONLY — never mine the assistant reply for facts.
             # Feeding f"{user_message}\n{assistant_response}" here stored Zoe's
@@ -1648,6 +1671,7 @@ async def chat_stream_generator(
     _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
+    _mark_turn_at()
     await _save_chat_message(session_id, "user", message, user_id=user_id)
     # Frustration signal detection (non-blocking, session-scoped)
     _check_frustration(session_id, user_id, message)
@@ -2615,6 +2639,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             # nightly digest would see an empty chat_messages table for any
             # voice / CLI clients that opt out of SSE.
             if message:
+                _mark_turn_at()
                 await _save_chat_message(session_id, "user", message, user_id=user_id)
             if approval_token:
                 approved = await _resolve_approval(user_id, approval_token)
