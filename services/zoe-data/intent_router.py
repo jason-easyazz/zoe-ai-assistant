@@ -37,8 +37,8 @@ from time_utils import today_for_zoe_tz
 from typed_env import env_str, flag
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
-import last_device
 import people_service
+from conversation_context import device_climate_unit as _device_climate_unit, device_followup_slots as _device_followup_slots
 
 if TYPE_CHECKING:
     from conversation_context import ConversationContext
@@ -1375,7 +1375,7 @@ def detect_intent(
     # the Skybridge parser's own whole-utterance shapes, run by the same resolver, sender and home-control gate as "turn on the
     # air con". Only turns that say a climate word get here (_CLIMATE_HINT_RE).
     if _CLIMATE_HINT_RE.search(t) and not command_shapes.delayed_command(t):
-        climate = _climate_intent(text, unit=last_device.climate_unit())
+        climate = _climate_intent(text, unit=_device_climate_unit())
         if climate is not None:
             return climate
 
@@ -1639,9 +1639,9 @@ def detect_intent(
         direction = "set" if _level is not None else ("up" if _is_up else "down")
         return Intent("set_volume", {"direction": direction, "level": _level})
 
-    # "turn it off" in typed chat: the device last CONTROLLED for this person in this conversation (owner, #3035; ``last_device``).
+    # "turn it off" in typed chat: the device last CONTROLLED for this person in this conversation (owner, #3035; ``conversation_context.recall_device``).
     # A turn whose person has no such device pays one dict lookup here and parses nothing.
-    _it_slots = last_device.followup_slots(t)
+    _it_slots = _device_followup_slots(t)
     if _it_slots is not None:
         return Intent("smart_home", _it_slots, confidence=0.85)
 
@@ -7604,7 +7604,7 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
 
 def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:
     """The ``smart_home`` intent for a climate setting / question the Skybridge parser reads from ``text`` (None when it reads
-    none). ``unit``: the climate unit "it" is for this person in this conversation (``last_device``, #3035), for words that name
+    none). ``unit``: the climate unit "it" is for this person in this conversation (``conversation_context``, #3035), for words that name
     none ("make it cooler")."""
     try:
         import skybridge_service as _sky_home
@@ -7685,7 +7685,7 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         i.action = "set_brightness" if action in ("dim", "brighten") else action
         i.query = query
         if slots.get("entity_ids"):
-            # "turn it off": exactly the devices last controlled for this person in this conversation (``last_device``), by id
+            # "turn it off": exactly the devices last controlled for this person in this conversation (``conversation_context``), by id
             i.entity_ids, i.query = tuple(str(e) for e in slots["entity_ids"]), ""
         i.duration_seconds = 25 if action == "dim" else (100 if action == "brighten" else 0)
 

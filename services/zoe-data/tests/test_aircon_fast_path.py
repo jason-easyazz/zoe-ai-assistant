@@ -24,8 +24,8 @@ import expert_dispatch
 import fast_tiers
 import home_control
 import intent_router
+import conversation_context
 import kernel_door
-import last_device
 import panel_principal
 import semantic_router
 import skybridge_service
@@ -171,11 +171,11 @@ def chat_route(monkeypatch):
     monkeypatch.setattr(chat_router, "_brain_oneshot", _brain)
     monkeypatch.setattr(chat_router, "_persist_memory_candidates", _noop)
     chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
-    last_device._BY_PERSON.clear()
+    conversation_context._DEVICE_BY_PERSON.clear()
     yield lambda message, session="t-ac-session", user=USER: asyncio.run(chat_router.chat(
         _Req({"message": message, "session_id": session, "stream": False}), user={"user_id": user}, stream=False))
     chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
-    last_device._BY_PERSON.clear()
+    conversation_context._DEVICE_BY_PERSON.clear()
 
 
 def test_turn_it_off_right_after_turn_on_on_the_typed_route(monkeypatch, chat_route):
@@ -226,7 +226,7 @@ def test_no_person_no_it(monkeypatch, chat_route, who):
     chat_route("turn on the air con", user=who)
     assert chat_route("turn it off", user=who)["response"] == "BRAIN"
     assert [p["action"] for p in house.sent] == ["turn_on"]
-    assert last_device._BY_PERSON == {}
+    assert conversation_context._DEVICE_BY_PERSON == {}
 
 
 def test_a_second_device_controlled_is_it_now(monkeypatch, chat_route):
@@ -280,13 +280,58 @@ def test_nothing_confirmed_records_nothing(monkeypatch, chat_route, case):
         _refused_sender(monkeypatch)
     first = chat_route("turn on the air con")["response"]
     assert first != "Turned Study Air Conditioner on.", case
-    assert last_device._BY_PERSON == {}, case
+    assert conversation_context._DEVICE_BY_PERSON == {}, case
     # the house can be driven again: "turn it off" still has nothing to switch
     monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": False)
     monkeypatch.setattr(home_control, "send", real_send)
     house = _House(monkeypatch, ONE)
     assert chat_route("turn it off")["response"] == "BRAIN", case
     assert house.sent == [], case
+
+
+# ── no remembered "it": Zoe asks only when there is a real choice (review-side refinement of #3035) ──────────────────────────
+def test_one_unit_make_it_cooler_acts_and_the_unit_becomes_it(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    out = chat_route("make it cooler", session="t-ac-fresh")
+    assert out["response"] == "Set Study Air Conditioner to 23 degrees."
+    assert house.sent == [{"entity_id": STUDY, "action": "set_temperature", "data": {"temperature": 23.0}}]
+    assert chat_route("turn it off", session="t-ac-fresh")["response"] == "Turned Study Air Conditioner off."
+    assert house.sent[-1] == {"entity_id": STUDY, "action": "turn_off"}
+
+
+def test_two_units_make_it_cooler_asks_changes_and_records_nothing(monkeypatch, chat_route):
+    house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner"), _unit(LOFT, "Loft Air Conditioner")])
+    out = chat_route("make it cooler", session="t-ac-fresh")
+    assert out["response"] == "Which room — the study or the loft?"
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}
+
+
+def test_a_limited_speaker_changes_nothing_with_one_unit_and_nothing_is_recorded(monkeypatch, chat_route):
+    """No home control on the turn: "make it cooler" names no device (``device_unverified``), and a guess about a device is never
+    answered with a refusal (``resolve_smart_home``): the fast path does not take it, the brain (with its own gate) does, as on
+    main. Nothing is sent, nothing becomes "it"."""
+    house = _House(monkeypatch, ONE)
+    monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": True)
+    assert chat_route("make it cooler", session="t-ac-fresh")["response"] == "BRAIN"
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}
+
+
+def test_a_speaker_the_unit_refuses_hears_the_refusal_with_one_unit_and_nothing_is_recorded(monkeypatch, chat_route):
+    """The unit's who-may-use setting refuses this speaker (the one sender): the refusal is said, nothing becomes "it"."""
+    _House(monkeypatch, ONE, real_post=True)
+
+    async def refusing_send(url, path, payload, **kw):
+        raise kernel_door.Refused("adults_only")
+
+    monkeypatch.setattr(home_control, "send", refusing_send)
+    assert chat_route("make it cooler", session="t-ac-fresh")["response"] == kernel_door.Refused("adults_only").line()
+    assert conversation_context._DEVICE_BY_PERSON == {}
+
+
+def test_the_one_device_shortcut_is_climate_only_a_bare_turn_it_off_is_never_guessed(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    assert chat_route("turn it off", session="t-ac-fresh")["response"] == "BRAIN"
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}
 
 
 def test_it_with_nothing_just_controlled_changes_nothing(monkeypatch, chat_route):

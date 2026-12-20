@@ -36,7 +36,7 @@ from intent_router import is_settled_on_question as _is_settled_on_question
 from typed_env import flag as _typed_flag
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
-import last_device
+from conversation_context import bind_turn as _bind_device_turn
 
 # Bounded via _bounded_lru_set below: these module-level maps are keyed by
 # session_id with no other eviction (sessions are pruned WITHIN a session but
@@ -1645,7 +1645,7 @@ async def chat_stream_generator(
     # ui_forms: the client renders the create forms (_client_renders_forms) - only then is "confirm it on the form" an answer
     user_id = user["user_id"]
     _bind_reminder_turn(user_id, session_id, client_msg_id)
-    last_device.bind(user_id, session_id)       # "it" = the device last controlled for this person in THIS chat (#3035)
+    _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -2607,7 +2607,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
         try:
             approval_token, message_for_processing = _extract_approval_token(message)
             _bind_reminder_turn(user_id, session_id, _client_msg_id)
-            last_device.bind(user_id, session_id)       # "it" = the device last controlled for this person in THIS chat (#3035)
+            _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
             # Persist the user turn on the non-stream path as well. The stream
             # path does this inside chat_stream_generator; without this the
             # nightly digest would see an empty chat_messages table for any
