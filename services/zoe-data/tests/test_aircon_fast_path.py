@@ -20,11 +20,14 @@ import asyncio
 import pytest
 
 import brain_dispatch
+import expert_dispatch
 import fast_tiers
 import home_control
 import intent_router
 import kernel_door
+import last_device
 import panel_principal
+import semantic_router
 import skybridge_service
 import smart_home_service
 import tool_text_guard
@@ -159,15 +162,20 @@ def chat_route(monkeypatch):
     monkeypatch.setattr(chat_router, "_INTENT_FAST_PATH_ENABLED", True, raising=False)
     monkeypatch.setattr(chat_router, "classify_query", lambda m: "chat")
     monkeypatch.setattr(chat_router, "_run_chat_pi_hybrid_lane", _not_accepted)
-    monkeypatch.setattr(fast_tiers, "resolve", _noop)
+    # the REAL fast tiers (fast_tiers.resolve): Tier-0 answers "what time is it" and returns before the keyword lane, as live
+    monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: True)
+    monkeypatch.setattr(semantic_router, "is_enabled", lambda: False)    # past the deterministic tiers nothing answers
+    monkeypatch.setattr(fast_tiers, "_WARM", True)
     monkeypatch.setattr(chat_router, "_USE_LOCAL_BRAIN", True, raising=False)
     monkeypatch.setattr(chat_router, "_safe_load_portrait", _noop)
     monkeypatch.setattr(chat_router, "_brain_oneshot", _brain)
     monkeypatch.setattr(chat_router, "_persist_memory_candidates", _noop)
     chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
-    yield lambda message: asyncio.run(chat_router.chat(
-        _Req({"message": message, "session_id": "t-ac-session", "stream": False}), user={"user_id": USER}, stream=False))
+    last_device._BY_PERSON.clear()
+    yield lambda message, session="t-ac-session", user=USER: asyncio.run(chat_router.chat(
+        _Req({"message": message, "session_id": session, "stream": False}), user={"user_id": user}, stream=False))
     chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
+    last_device._BY_PERSON.clear()
 
 
 def test_turn_it_off_right_after_turn_on_on_the_typed_route(monkeypatch, chat_route):
@@ -186,12 +194,99 @@ def test_make_it_cooler_right_after_the_unit_was_switched(monkeypatch, chat_rout
     assert out["response"] == "Set Study Air Conditioner to 23 degrees."
 
 
-def test_turn_it_off_after_another_command_is_not_the_unit(monkeypatch, chat_route):
+# ── "it" = the last device Zoe CONTROLLED for that person, while the same conversation carries on (owner, #3035) ───────────────
+def test_a_question_in_between_answered_by_the_fast_tier_keeps_it(monkeypatch, chat_route):
     house = _House(monkeypatch, ONE)
     chat_route("turn on the air con")
-    chat_route("what time is it")
+    asked = chat_route("what time is it")
+    assert asked["response"] != "BRAIN" and house.sent == [{"entity_id": STUDY, "action": "turn_on"}]   # the fast tier answered
+    assert chat_route("turn it off")["response"] == "Turned Study Air Conditioner off."
+    assert house.sent == [{"entity_id": STUDY, "action": "turn_on"}, {"entity_id": STUDY, "action": "turn_off"}]
+
+
+def test_a_new_conversation_has_no_it(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn on the air con")
+    assert chat_route("turn it off", session="t-ac-session-2")["response"] == "BRAIN"
+    assert chat_route("turn it off")["response"] == "BRAIN"          # the first conversation's "it" ended with the new one
+    assert [p["action"] for p in house.sent] == ["turn_on"]
+
+
+def test_another_person_in_the_same_conversation_never_inherits_it(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn on the air con")
+    assert chat_route("turn it off", user="member-ac-other")["response"] == "BRAIN"
+    assert [p["action"] for p in house.sent] == ["turn_on"]
+    assert chat_route("turn it off")["response"] == "Turned Study Air Conditioner off."    # still the first person's
+
+
+@pytest.mark.parametrize("who", ["guest", "voice-guest", "__household__"])
+def test_no_person_no_it(monkeypatch, chat_route, who):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn on the air con", user=who)
+    assert chat_route("turn it off", user=who)["response"] == "BRAIN"
+    assert [p["action"] for p in house.sent] == ["turn_on"]
+    assert last_device._BY_PERSON == {}
+
+
+def test_a_second_device_controlled_is_it_now(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn on the air con")
+    chat_route("turn on the desk lamp")
+    assert chat_route("turn it off")["response"] == "Turned Desk Lamp off."
+    assert house.sent[-1] == {"entity_id": LAMP["entity_id"], "action": "turn_off"}
+
+
+def test_a_setting_makes_the_unit_it_and_a_status_read_does_not(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("is the air con on?")                                   # a read: nothing controlled, nothing remembered
+    assert chat_route("turn it off")["response"] == "BRAIN" and house.sent == []
+    chat_route("set the air con to 23")
+    assert chat_route("turn it off")["response"] == "Turned Study Air Conditioner off."
+    assert house.sent[-1] == {"entity_id": STUDY, "action": "turn_off"}
+
+
+def test_a_forget_drops_it(monkeypatch, chat_route):
+    import forget_redact
+
+    house = _House(monkeypatch, ONE)
+    chat_route("turn on the air con")
+    forget_redact.clear_turn_caches(USER)
     assert chat_route("turn it off")["response"] == "BRAIN"
     assert [p["action"] for p in house.sent] == ["turn_on"]
+
+
+# ── "it" is recorded ONLY after the bridge confirmed the device was controlled ──────────────────────────────────────────────
+def _refused_level(monkeypatch):
+    monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": True)
+
+
+def _refused_sender(monkeypatch):
+    async def refusing_send(url, path, payload, **kw):
+        raise kernel_door.Refused("adults_only")
+
+    monkeypatch.setattr(home_control, "send", refusing_send)
+
+
+@pytest.mark.parametrize("case", ["refused_level", "refused_sender", "failed", "unavailable", "ambiguous"])
+def test_nothing_confirmed_records_nothing(monkeypatch, chat_route, case):
+    units = {"unavailable": [_unit(STUDY, "Study Air Conditioner", state="unavailable", on=False, available=False)],
+             "ambiguous": [_unit(STUDY, "Study Air Conditioner"), _unit(LOFT, "Loft Air Conditioner")]}.get(case, ONE)
+    real_send = home_control.send
+    _House(monkeypatch, units, send_ok=case != "failed", real_post=case == "refused_sender")
+    if case == "refused_level":
+        _refused_level(monkeypatch)
+    elif case == "refused_sender":
+        _refused_sender(monkeypatch)
+    first = chat_route("turn on the air con")["response"]
+    assert first != "Turned Study Air Conditioner on.", case
+    assert last_device._BY_PERSON == {}, case
+    # the house can be driven again: "turn it off" still has nothing to switch
+    monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": False)
+    monkeypatch.setattr(home_control, "send", real_send)
+    house = _House(monkeypatch, ONE)
+    assert chat_route("turn it off")["response"] == "BRAIN", case
+    assert house.sent == [], case
 
 
 def test_it_with_nothing_just_controlled_changes_nothing(monkeypatch, chat_route):

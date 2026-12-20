@@ -3,6 +3,8 @@ import re, time
 from dataclasses import dataclass, field
 from typing import ClassVar, Optional
 
+import last_device
+
 # Note: no trailing \b after % — "%" is non-word so \b never matches after it at end-of-string.
 _PERCENTAGE_RE   = re.compile(r'\b(\d{1,3})\s*(?:percent\b|%)|(?:^|\s)(\d{1,3})(?:\s|$)', re.I)
 _DIRECTION_RE    = re.compile(r'\b(up|louder|higher|down|quieter|lower|softer)\b', re.I)
@@ -68,15 +70,10 @@ class ConversationContext:
         # ── Smart home ("turn it back on again" after "turn the light off") ───────────────────────────────────────────────
         # The words are the lexicon's (conversation_cues); the window is tighter than the context's own (a light someone
         # just switched is "it" for about a minute, not two).
-        if self.last_intent == "smart_home" and self.last_slots.get("entity") == "climate" and self.last_slots.get("query"):
-            # "turn it off" right after "set the air con to 23": that unit, switched as "turn off the air con" is
-            from conversation_cues import smart_home_followup, smart_home_followup_ttl_s
-            if time.time() - self.updated_at <= smart_home_followup_ttl_s():
-                verdict = smart_home_followup(text)
-                if verdict in ("on", "off"):
-                    return "smart_home", {"action": f"turn_{verdict}", "entity": "device", "room": None,
-                                          "query": self.last_slots["query"]}
-        if self.last_intent == "smart_home" and self.last_slots.get("action") in ("turn_on", "turn_off"):
+        # Typed chat follows the owner's rule instead (#3035, ``last_device``: the device REALLY controlled for this person, this
+        # conversation), so this time-window note never answers there.
+        if (self.last_intent == "smart_home" and self.last_slots.get("action") in ("turn_on", "turn_off")
+                and not last_device.bound()):
             from conversation_cues import smart_home_followup, smart_home_followup_ttl_s
             if time.time() - self.updated_at <= smart_home_followup_ttl_s():
                 verdict = smart_home_followup(text)

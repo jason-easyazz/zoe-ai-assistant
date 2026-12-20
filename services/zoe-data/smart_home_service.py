@@ -1205,10 +1205,13 @@ def record_device_receipt(user_id: Any, result: Any, source: str = "smart_home")
         controlled = (result or {}).get("controlled_entities") if isinstance(result, dict) else None
         if not controlled:
             return
+        import last_device
         import write_receipts
 
         for eid in controlled:
             write_receipts.record(str(user_id or ""), "device", str(eid), source)
+        # typed chat's "it" (#3035): the devices REALLY controlled for this person, in this conversation (no-op off that path)
+        last_device.remember(user_id, controlled, ((result.get("intent") or {}).get("action") or ""))
     except Exception:  # noqa: BLE001 - bookkeeping never fails the switch that already happened
         return
 

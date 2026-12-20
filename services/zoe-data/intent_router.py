@@ -37,6 +37,7 @@ from time_utils import today_for_zoe_tz
 from typed_env import env_str, flag
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
+import last_device
 import people_service
 
 if TYPE_CHECKING:
@@ -1374,7 +1375,7 @@ def detect_intent(
     # the Skybridge parser's own whole-utterance shapes, run by the same resolver, sender and home-control gate as "turn on the
     # air con". Only turns that say a climate word get here (_CLIMATE_HINT_RE).
     if _CLIMATE_HINT_RE.search(t) and not command_shapes.delayed_command(t):
-        climate = _climate_intent(text, query=_climate_just_controlled(context))
+        climate = _climate_intent(text, unit=last_device.climate_unit())
         if climate is not None:
             return climate
 
@@ -1637,6 +1638,12 @@ def detect_intent(
         _is_up = bool(re.search(r'\b(up|louder|raise|increase|higher|more\s+loudly)\b', t, re.IGNORECASE))
         direction = "set" if _level is not None else ("up" if _is_up else "down")
         return Intent("set_volume", {"direction": direction, "level": _level})
+
+    # "turn it off" in typed chat: the device last CONTROLLED for this person in this conversation (owner, #3035; ``last_device``).
+    # A turn whose person has no such device pays one dict lookup here and parses nothing.
+    _it_slots = last_device.followup_slots(t)
+    if _it_slots is not None:
+        return Intent("smart_home", _it_slots, confidence=0.85)
 
     # Coreference before generic volume gap-fill — "turn it down a bit" / "a bit quieter"
     # after a set_volume command should stay set_volume, not fall through to music_control.
@@ -7595,25 +7602,10 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     return " ".join(said) or None
 
 
-def _climate_just_controlled(context: "Optional[ConversationContext]") -> str:
-    """The climate unit this conversation just controlled (its ``smart_home`` words, inside the same short follow-up window a
-    "turn it back on" uses), or "". The context's own note, no other store."""
-    try:
-        if context is None or not context.is_fresh() or context.last_intent != "smart_home":
-            return ""
-        from conversation_cues import smart_home_followup_ttl_s
-
-        query = str((context.last_slots or {}).get("query") or "")
-        if time.time() - context.updated_at > smart_home_followup_ttl_s() or not _CLIMATE_HINT_RE.search(query):
-            return ""
-        return query
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def _climate_intent(text: str, query: str = "") -> Optional[Intent]:
+def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:
     """The ``smart_home`` intent for a climate setting / question the Skybridge parser reads from ``text`` (None when it reads
-    none). ``query``: the unit just controlled in this conversation, for words that name none ("make it cooler")."""
+    none). ``unit``: the climate unit "it" is for this person in this conversation (``last_device``, #3035), for words that name
+    none ("make it cooler")."""
     try:
         import skybridge_service as _sky_home
 
@@ -7624,12 +7616,12 @@ def _climate_intent(text: str, query: str = "") -> Optional[Intent]:
     if home is None or home.domain != "smart_home" or home.action not in _CLIMATE_INTENT_ACTIONS or home.entity_id:
         return None
     unverified = bool(home.device_unverified)
-    q = home.query
-    if query and not q:
-        q, unverified = query, False             # "make it cooler" right after the unit was switched: that unit
-    return Intent("smart_home", {"action": home.action, "entity": "climate", "room": None, "query": q, "climate": {
+    eid = ""
+    if unit and not home.query:
+        eid, unverified = unit, False            # "make it cooler" right after the unit was controlled: that unit, by its id
+    return Intent("smart_home", {"action": home.action, "entity": "climate", "room": None, "query": home.query, "climate": {
         "degrees": getattr(home, "degrees", None), "delta": getattr(home, "delta", None), "setting": getattr(home, "setting", ""),
-        "unverified": unverified, "temp_named": bool(getattr(home, "temp_named", False))}})
+        "unverified": unverified, "temp_named": bool(getattr(home, "temp_named", False)), "entity_id": eid}})
 
 
 async def _execute_parsed_climate(slots: dict, user_id: str) -> Optional[str]:
@@ -7641,7 +7633,7 @@ async def _execute_parsed_climate(slots: dict, user_id: str) -> Optional[str]:
 
     c = slots.get("climate") or {}
     i = ClimateIntent(domain="smart_home", action=str(slots.get("action") or ""), query=str(slots.get("query") or ""),
-                      device_unverified=bool(c.get("unverified")), degrees=c.get("degrees"), delta=c.get("delta"),
+                      entity_id=str(c.get("entity_id") or ""), device_unverified=bool(c.get("unverified")), degrees=c.get("degrees"), delta=c.get("delta"),
                       setting=str(c.get("setting") or ""), temp_named=bool(c.get("temp_named")))
     result = await resolve_smart_home(i)
     record_device_receipt(user_id, result, "intent_router")
@@ -7692,6 +7684,9 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         i = _I()
         i.action = "set_brightness" if action in ("dim", "brighten") else action
         i.query = query
+        if slots.get("entity_ids"):
+            # "turn it off": exactly the devices last controlled for this person in this conversation (``last_device``), by id
+            i.entity_ids, i.query = tuple(str(e) for e in slots["entity_ids"]), ""
         i.duration_seconds = 25 if action == "dim" else (100 if action == "brighten" else 0)
 
         result = await resolve_smart_home(i)

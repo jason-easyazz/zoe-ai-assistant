@@ -318,6 +318,11 @@ OTHER: tuple[Store, ...] = (
           "every write and read, used for one turn, lost on restart; delete_user and the entity forget drop the member's whole map, and an "
           "erase during an in-flight read stops the memo being installed.",
           member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_CALENDAR_READS",)),
+    Store("chat_last_device", "memory", METADATA, REACHED, "last_device._BY_PERSON: in process only, member id -> (the chat session id "
+          "it belongs to, the entity ids the bridge confirmed were controlled, the last on/off), NO words: typed chat's \"turn it off\" "
+          "(owner, #3035). One record per member, replaced by the next controlled device, dropped when that member's next turn is in "
+          "another conversation, capped, lost on restart; delete_user and the entity forget drop it.",
+          member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_BY_PERSON",)),
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),

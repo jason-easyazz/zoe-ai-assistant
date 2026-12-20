@@ -36,6 +36,7 @@ from intent_router import is_settled_on_question as _is_settled_on_question
 from typed_env import flag as _typed_flag
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
+import last_device
 
 # Bounded via _bounded_lru_set below: these module-level maps are keyed by
 # session_id with no other eviction (sessions are pruned WITHIN a session but
@@ -1644,6 +1645,7 @@ async def chat_stream_generator(
     # ui_forms: the client renders the create forms (_client_renders_forms) - only then is "confirm it on the form" an answer
     user_id = user["user_id"]
     _bind_reminder_turn(user_id, session_id, client_msg_id)
+    last_device.bind(user_id, session_id)       # "it" = the device last controlled for this person in THIS chat (#3035)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -2605,6 +2607,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
         try:
             approval_token, message_for_processing = _extract_approval_token(message)
             _bind_reminder_turn(user_id, session_id, _client_msg_id)
+            last_device.bind(user_id, session_id)       # "it" = the device last controlled for this person in THIS chat (#3035)
             # Persist the user turn on the non-stream path as well. The stream
             # path does this inside chat_stream_generator; without this the
             # nightly digest would see an empty chat_messages table for any
@@ -2712,23 +2715,13 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                         },
                     }
 
-            # The conversation's note of the device just controlled (the stream route's own ``_CHAT_CONTEXTS``): "turn it off"
-            # right after "turn on the air con" is that unit here too. Only a home command writes the note on this route.
-            _ns_ctx = _CHAT_CONTEXTS.get(session_id) if use_intent_fast_path else None
-            intent = await detect_and_extract_intent(message_for_processing, user_id, context=_ns_ctx,
-                                                     session_id=session_id) if use_intent_fast_path else None
+            intent = await detect_and_extract_intent(message_for_processing, user_id, session_id=session_id) if use_intent_fast_path else None
             # The router head is the authority over a keyword claim (INTENT_GATE) —
             # Samantha bar S1 was answered here by the "who is <X>" contacts lookup.
             if intent is not None:
                 import fast_tiers as _ft_gate
                 if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat"):
                     intent = None
-            if intent is not None and intent.name == "smart_home" and use_intent_fast_path:
-                _ns_ctx = _ns_ctx or _CC()
-                _ns_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
-                _bounded_lru_set(_CHAT_CONTEXTS, session_id, _ns_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
-            elif intent is not None and _ns_ctx is not None:
-                _ns_ctx.invalidate()        # another command came between: "it" is no longer the device (the stream route's rule)
             # Save original message before appending voice suffix; run_zoe_agent needs the
             # clean text so _check_fast_response (greetings/acks) still matches correctly.
             _original_message_for_agent = message_for_processing
