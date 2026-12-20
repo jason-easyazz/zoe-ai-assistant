@@ -1,6 +1,8 @@
 from __future__ import annotations
 import re, time
 from dataclasses import dataclass, field
+import contextvars
+from collections import OrderedDict
 from typing import ClassVar, Optional
 
 # Note: no trailing \b after % — "%" is non-word so \b never matches after it at end-of-string.
@@ -68,7 +70,10 @@ class ConversationContext:
         # ── Smart home ("turn it back on again" after "turn the light off") ───────────────────────────────────────────────
         # The words are the lexicon's (conversation_cues); the window is tighter than the context's own (a light someone
         # just switched is "it" for about a minute, not two).
-        if self.last_intent == "smart_home" and self.last_slots.get("action") in ("turn_on", "turn_off"):
+        # Typed chat follows the owner's rule instead (#3035, ``recall_device`` below: the device REALLY controlled for this person, this
+        # conversation), so this time-window note never answers there.
+        if (self.last_intent == "smart_home" and self.last_slots.get("action") in ("turn_on", "turn_off")
+                and not turn_bound()):
             from conversation_cues import smart_home_followup, smart_home_followup_ttl_s
             if time.time() - self.updated_at <= smart_home_followup_ttl_s():
                 verdict = smart_home_followup(text)
@@ -147,3 +152,168 @@ class ConversationContext:
                 return "list_get_items", {"list_name": self.last_slots.get("list_name", "shopping")}
 
         return None, None
+
+
+# ── "it" in typed chat (owner decision, issue #3035) ──────────────────────────────────────────────────────────────────────────────
+# "It" is the last device Zoe CONTROLLED for THAT PERSON, for as long as the SAME conversation carries on; in a new conversation
+# there is no "it" (she asks which one).
+#   * per person AND per conversation: one small record per person, carrying the conversation it belongs to. Another person's turn
+#     never sees it; the same person's turn in another conversation drops it (that conversation has ended).
+#   * written ONLY when the bridge confirmed the device was controlled (``smart_home_service.record_device_receipt``: the ids
+#     ``set_device`` confirmed). A refusal, a failure, an unavailable device, a "which one?" question or a status read writes nothing.
+#   * a turn about something else (the time, the weather, a list) leaves it alone; only another controlled device replaces it.
+#   * no person (a guest sentinel, the shared panel viewer, an unknown voice) = no "it".
+#   * entity ids and the last on/off only, never words; a forget / member delete drops it (``forget_redact.clear_turn_caches``).
+# THE CONVERSATION is typed chat's ``session_id`` (``session_continuity.resolve_session_id``), bound once per turn by ``bind_turn``
+# in both chat routes. A path that never binds (the voice lane, a brain tool's separate dispatch request) neither writes nor reads
+# it and keeps its own rule. Nothing here raises.
+#: ids that name nobody (``user_filters.GUEST_USERS``, the panel's household viewer / actor, the household owner account)
+_DEVICE_NOBODY = frozenset({"", "guest", "anonymous", "voice-guest", "voice-daemon", "family-admin", "__household__", "panel"})
+_DEVICE_CAP = 512                       # people held at once (one record each); the least recently used goes first
+_DEVICE_IDS_CAP = 512                   # ids in one record: a memory guard only, far above any house's switch-everything turn
+
+#: person -> (conversation, entity ids controlled, the last on/off: "turn_on" | "turn_off" | "")
+_DEVICE_BY_PERSON: "OrderedDict[str, tuple[str, tuple[str, ...], str]]" = OrderedDict()
+#: person -> (conversation, the on/off asked about, turns left): Zoe asked "Which device?" for a bare "turn it off" (no words kept)
+_WHICH_BY_PERSON: "OrderedDict[str, tuple[str, str, int]]" = OrderedDict()
+#: this turn's (person, conversation); None = this path does not use the rule
+_DEVICE_TURN: "contextvars.ContextVar[Optional[tuple[str, str]]]" = contextvars.ContextVar("zoe_conversation_device_turn", default=None)
+
+
+def _device_person(user_id: object) -> str:
+    uid = str(user_id or "").strip()
+    return "" if uid.lower() in _DEVICE_NOBODY or uid.lower().startswith("guest-") else uid
+
+
+def bind_turn(user_id: object, conversation: object) -> None:
+    """A typed-chat turn starts: it belongs to ``user_id`` in ``conversation``. The person's record from ANOTHER conversation is
+    dropped here (a new conversation ends "it"). One dict lookup."""
+    try:
+        who, conv = _device_person(user_id), str(conversation or "")
+        _DEVICE_TURN.set((who, conv) if who and conv else ("", ""))
+        rec = _DEVICE_BY_PERSON.get(who) if who else None
+        if rec is not None and rec[0] != conv:
+            _DEVICE_BY_PERSON.pop(who, None)
+        ask = _WHICH_BY_PERSON.get(who) if (who and _WHICH_BY_PERSON) else None
+        if ask is not None:      # "Which device?" is answered on the VERY NEXT turn of the same conversation, or never
+            if ask[0] != conv or ask[2] <= 0:
+                _WHICH_BY_PERSON.pop(who, None)
+            else:
+                _WHICH_BY_PERSON[who] = (ask[0], ask[1], ask[2] - 1)
+    except Exception:  # noqa: BLE001
+        return
+
+
+def turn_bound() -> bool:
+    """Does this turn's path use the rule (typed chat)? Then the older time-window "it" notes must not answer for it."""
+    return _DEVICE_TURN.get() is not None
+
+
+def remember_device(user_id: object, entity_ids: object, action: object = "") -> None:
+    """The bridge CONFIRMED these devices were controlled for ``user_id`` on this turn: they are "it" now - ALL of them ("turn all the
+    heaters on" then "turn them off" reaches every heater). Never a partial set: past ``_DEVICE_IDS_CAP`` ids (a memory guard no real
+    turn reaches) the person has no "it" at all, so "turn them off" asks which device instead of switching only some of them."""
+    try:
+        turn = _DEVICE_TURN.get()
+        who = _device_person(user_id)
+        if not turn or not turn[0] or turn[0] != who:
+            return
+        ids = tuple(dict.fromkeys(str(e) for e in (entity_ids or ()) if e))
+        if not ids:
+            return
+        if len(ids) > _DEVICE_IDS_CAP:
+            _DEVICE_BY_PERSON.pop(who, None)     # the full set or none: the previous "it" is not "it" any more either
+            return
+        last = str(action or "")
+        _DEVICE_BY_PERSON.pop(who, None)
+        _DEVICE_BY_PERSON[who] = (turn[1], ids, last if last in ("turn_on", "turn_off") else "")
+        while len(_DEVICE_BY_PERSON) > _DEVICE_CAP:
+            _DEVICE_BY_PERSON.popitem(last=False)
+    except Exception:  # noqa: BLE001
+        return
+
+
+def recall_device() -> tuple[tuple[str, ...], str]:
+    """(entity ids, last on/off) of "it" for this turn's person in this conversation; ((), "") when there is none."""
+    try:
+        turn = _DEVICE_TURN.get()
+        if not turn or not turn[0]:
+            return (), ""
+        rec = _DEVICE_BY_PERSON.get(turn[0])
+        if rec is None or rec[0] != turn[1]:
+            return (), ""
+        return rec[1], rec[2]
+    except Exception:  # noqa: BLE001
+        return (), ""
+
+
+def device_followup_slots(text: str) -> Optional[dict]:
+    """The ``smart_home`` slots for a bare pronoun command ("turn it off", "switch it back on", "turn it back") about "it", or
+    None. Only a turn whose person has an "it" in this conversation parses the words at all."""
+    ids, last = recall_device()
+    if not ids:
+        return None
+    try:
+        from conversation_cues import smart_home_followup
+
+        verdict = smart_home_followup(text)
+    except Exception:  # noqa: BLE001
+        return None
+    if verdict == "on":
+        action = "turn_on"
+    elif verdict == "off":
+        action = "turn_off"
+    elif verdict == "reverse" and last:
+        action = "turn_off" if last == "turn_on" else "turn_on"
+    else:
+        return None
+    return {"action": action, "entity": "device", "room": None, "query": "", "entity_ids": list(ids)}
+
+
+def device_climate_unit() -> str:
+    """The climate unit "it" is in this conversation ("make it cooler" right after it was switched or set), or ""."""
+    ids, _ = recall_device()
+    return next((i for i in ids if i.startswith("climate.")), "")
+
+
+def may_ask_which() -> bool:
+    """A bare "turn it off" with no "it": may Zoe ask which device? Only on a typed-chat turn of a PERSON (a guest / the shared panel
+    has no conversation to carry the answer) who has no device controlled in this conversation."""
+    try:
+        turn = _DEVICE_TURN.get()
+        return bool(turn and turn[0]) and not recall_device()[0]
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ask_which(user_id: object, action: object) -> bool:
+    """Zoe is asking "Which device?" for this turn's person: their next turn in this conversation may answer it. Nothing is sent
+    and no device is remembered; only the on/off asked about is kept, for one turn."""
+    try:
+        turn = _DEVICE_TURN.get()
+        who = _device_person(user_id)
+        act = str(action or "")
+        if not turn or not turn[0] or turn[0] != who or act not in ("turn_on", "turn_off"):
+            return False
+        _WHICH_BY_PERSON.pop(who, None)
+        _WHICH_BY_PERSON[who] = (turn[1], act, 1)
+        while len(_WHICH_BY_PERSON) > _DEVICE_CAP:
+            _WHICH_BY_PERSON.popitem(last=False)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def take_which() -> str:
+    """The on/off Zoe asked "Which device?" about on this person's previous turn in this conversation ("" = none). Read, not
+    removed (one turn reads the words several times: the fast tiers, the detector, the gate); the next turn's ``bind_turn`` ends it."""
+    try:
+        if not _WHICH_BY_PERSON:
+            return ""
+        turn = _DEVICE_TURN.get()
+        if not turn or not turn[0]:
+            return ""
+        ask = _WHICH_BY_PERSON.get(turn[0])
+        return ask[1] if ask is not None and ask[0] == turn[1] and ask[2] == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""

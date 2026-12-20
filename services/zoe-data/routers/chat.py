@@ -37,6 +37,7 @@ from intent_router import is_settled_on_question as _is_settled_on_question
 from typed_env import flag as _typed_flag
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
+from conversation_context import bind_turn as _bind_device_turn
 
 # Bounded via _bounded_lru_set below: these module-level maps are keyed by
 # session_id with no other eviction (sessions are pruned WITHIN a session but
@@ -1667,6 +1668,7 @@ async def chat_stream_generator(
     # ui_forms: the client renders the create forms (_client_renders_forms) - only then is "confirm it on the form" an answer
     user_id = user["user_id"]
     _bind_reminder_turn(user_id, session_id, client_msg_id)
+    _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     _mark_turn_at()
@@ -1925,7 +1927,9 @@ async def chat_stream_generator(
 
         # Tier 0.5: LLM classifier for short missed utterances
         _tier05_hint: Optional[Intent] = None
-        if intent is None and not _intent_vetoed and use_intent_fast_path and len(message_for_processing.split()) <= 20:
+        # "Which device?" for a bare "turn it off" is the LAST claim: the classifier below still gets the turn first, as on main
+        _asks_which = intent is not None and bool((getattr(intent, "slots", None) or {}).get("ask_which"))
+        if (intent is None or _asks_which) and not _intent_vetoed and use_intent_fast_path and len(message_for_processing.split()) <= 20:
             try:
                 from intent_classifier_llm import (
                     classify_intent_with_context as _classify,
@@ -1940,7 +1944,7 @@ async def chat_stream_generator(
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
-                elif _classified and _classified.confidence >= CONFIDENCE_HINT_THRESHOLD:
+                elif _classified and _classified.confidence >= CONFIDENCE_HINT_THRESHOLD and not _asks_which:
                     _tier05_hint = _classified
                     logger.info("Tier 0.5 hint: %s confidence=%.2f", _classified.name, _classified.confidence)
             except Exception as _e:
@@ -2629,6 +2633,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
         try:
             approval_token, message_for_processing = _extract_approval_token(message)
             _bind_reminder_turn(user_id, session_id, _client_msg_id)
+            _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
             # Persist the user turn on the non-stream path as well. The stream
             # path does this inside chat_stream_generator; without this the
             # nightly digest would see an empty chat_messages table for any
