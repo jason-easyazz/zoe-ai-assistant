@@ -1812,6 +1812,41 @@ async def _names_forgotten(user_id: str, text: str, source: str) -> bool:
     return False
 
 
+#: the per-person tables whose rows carry the ``mem_id`` of the memory row they were written beside
+SATELLITES = ("person_activities", "person_important_dates", "person_gift_ideas", "person_bucket_list")
+
+
+async def erase_for_rows(user_id: str, row_ids, *, db=None) -> int:
+    """The row erase (``MemoryService.erase_rows``) follows each memory id into ``SATELLITES``: the activity, date, gift idea or
+    bucket-list line written beside a forgotten row goes with it. RAISES on a store failure (the erase is then not done and is
+    retried); a table that is not migrated, or a process that never had a database, holds nothing to clear. Returns rows removed."""
+    ids = [str(i) for i in dict.fromkeys(row_ids or ()) if i]
+    if not ids or not (user_id or "").strip():
+        return 0
+    from memory_forget_cascade import _store_missing, _with_db
+
+    async def go(conn) -> int:
+        n = 0
+        for table in SATELLITES:
+            try:
+                cur = await conn.execute(f"DELETE FROM {table} WHERE user_id = ? AND mem_id IN ({', '.join('?' for _ in ids)})",
+                                         (user_id, *ids))
+            except Exception as exc:  # noqa: BLE001
+                if _store_missing(exc):
+                    continue
+                raise
+            n += max(0, int(getattr(cur, "rowcount", 0) or 0))
+        await conn.commit()
+        return n
+
+    try:
+        return await _with_db(db, go)
+    except Exception as exc:  # noqa: BLE001
+        if _store_missing(exc):
+            return 0
+        raise
+
+
 async def _opted_out(user_id: str, source: str, origin: str | None = None) -> bool:
     """True when ``user_id`` opted out of automatic memory capture AND this writer is automatic (``user_prefs.MEMORY_OPT_OUT_SOURCES``).
     The people / relationship / birthday / activity / gift rows are written here BEFORE any MemoryService ingest (whose chokepoint

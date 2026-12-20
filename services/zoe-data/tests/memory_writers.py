@@ -12,9 +12,11 @@ MUTATING = ("ingest", "delete_user", "sweep_soft_archive", "review", "supersede_
 
 #: the methods that also change the rows (by the same rule) but take no ``acting``: counters on rows (``tick_access``: access
 #: count and last read; ``tick_consolidation``), a superseded row put back (``restore_superseded``, called only by a maintenance
-#: script), the index rebuilt from its stored rows (``compact_index``) and the residue scrub (``scrub_residue``). Their calls are
-#: in ``WITHOUT_ACTING_SITES``.
-WITHOUT_ACTING = ("tick_access", "tick_consolidation", "restore_superseded", "compact_index", "scrub_residue")
+#: script), the index rebuilt from its stored rows (``compact_index``), the residue scrub (``scrub_residue``) and the one-time
+#: owner backfill's ``user_id`` stamp on wing-only rows (``stamp_owner_on_wing_only_rows_sync``, a start-up migration). Their
+#: calls are in ``WITHOUT_ACTING_SITES``.
+WITHOUT_ACTING = ("tick_access", "tick_consolidation", "restore_superseded", "compact_index", "scrub_residue",
+                  "stamp_owner_on_wing_only_rows_sync")
 #: the reads whose ONLY write is the access tick of the rows they returned (``MemoryService._schedule_tick`` starting
 #: ``tick_access``): their calls are not listed (the tick is the service's own bookkeeping and ``search`` is also every regex's
 #: method name); the derivation checks that cutting the tick leaves them writing nothing.
@@ -26,6 +28,7 @@ WITHOUT_ACTING_SITES = {
     ('memory_service.py', '_schedule_tick', 'tick_access'): ('automatic', 1),   # the access tick of a read
     ('routers/memories.py', 'memory_compact_index_endpoint', 'compact_index'): ('automatic', 1),   # internal token, operator
     ('routers/memories.py', 'memory_scrub_residue_endpoint', 'scrub_residue'): ('automatic', 1),   # internal token, operator
+    ('zoe_agent.py', 'backfill_owner_user_id', 'stamp_owner_on_wing_only_rows_sync'): ('automatic', 1),   # start-up migration
 }
 
 #: (module, function, method) -> (who is acting, how many calls)
@@ -130,6 +133,7 @@ SITES = {
 NOT_THE_SERVICE = {
     ('evolution_inbox.py', '_failed_turn_cards', 'review'): 1,   # turn_outcomes
     ('exact_words.py', 'delete_user', 'delete_user'): 1,   # get_backend()
+    ('memory_forget_cascade.py', '_derived_pass.night_', 'delete_user'): 1,   # night_mind (a derived-step retry: that member's night rows)
     ('memory_service.py', 'delete_user', 'delete_user'): 3,   # exact_words, night_mind, struggle_detector
     ('night_mind.py', 'delete_user', 'delete_user'): 1,   # night_store.get_backend()
     ('routers/struggles.py', 'failed_turns', 'review'): 1,   # turn_outcomes

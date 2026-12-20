@@ -234,8 +234,6 @@ BASELINE: dict[tuple[str, str, str], str] = {
     ("docs/knowledge/open-problems.md", "ZOE_HARNESS_BASE_URL", "unknown"): PLANNED,
     ("docs/knowledge/open-problems.md", "ZOE_HARNESS_POSTGRES_URL", "unknown"): PLANNED,
     ("docs/knowledge/open-problems.md", "ZOE_MULTICA_TRIAGE_JUDGE", "unknown"): HISTORY,
-    ("docs/knowledge/voice-feel-switch-on.md", "ZOE_ACK_CACHED", "unknown"): PLANNED,
-    ("docs/knowledge/voice-feel-switch-on.md", "ZOE_ACK_CHAT", "unknown"): PLANNED,
     ("docs/knowledge/voice-feel-switch-on.md", "ZOE_KOKORO_STYLE_PIN", "unknown"): PLANNED,
     ("docs/knowledge/voice-feel-switch-on.md", "ZOE_KOKORO_STYLE_PIN_LEN", "unknown"): PLANNED,
 }
