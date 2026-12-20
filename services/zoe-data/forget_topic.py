@@ -422,19 +422,23 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # same-utterance TWINS (``provenance_answers.twins_of``): the earlier value a correction superseded, and the paraphrase one
     # utterance left, are the same fact even when their wording holds no topic word. A twin is kept only when it comes from the SAME
     # saved turn: the clock-window twin rule would also take "Asha is 5" with "Asha dislikes mushrooms", another fact. A walk that
-    # cannot complete never costs reach: what the topic lookup (and the walk so far) found is still forgotten, and the forget is
-    # then NOT confirmed (``store_down``) so the member's repeat finishes the rest: the parked plan is left parked, and the walk's
-    # starting rows are remembered (``_RESUME``) so the repeat walks from them again instead of restarting blind.
+    # cannot complete never costs reach: what the topic lookup (and the walk so far) found is still forgotten (archived), and the
+    # forget is then NOT confirmed (``store_down``) so the member's repeat finishes the rest: the parked plan is left parked, every
+    # row the walk knew is remembered (``_RESUME``) so the repeat walks from them again instead of restarting blind, and none of
+    # them is physically erased until a repeat's walk from it completes (an erased row could not be walked from).
+    # The walk is a CLOSURE: a row it discovers (a twin, an earlier version) is walked from in turn - a twin's own history, a
+    # history row's own twin - until nothing new is found; the work cap (``TWIN_WORK_LIMIT``) counts every row walked from, and a
+    # walk past it is the incomplete path above.
     reach_incomplete = False
     hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
     resume_key = (user_id, _topic_key(groups))
     anchors = list(_RESUME.get(resume_key) or ())
     walk_from = [r.id for r in rows]
+    have = {r.id for r in rows}        # every row the walk knows (found, resumed or discovered): its visited set
     if (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
         try:
             import memory_space
 
-            have = {r.id for r in rows}
             starts = list(rows)
             for aid in anchors:                # an earlier, incomplete walk's starting rows (archived by now): resume from them
                 if aid in have:
@@ -452,24 +456,32 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             # above already spent from)
             index = await memory_space.history_index(user_id, svc, inline_budget=inline)
             approved = index[1]
-            if len(rows) * len(approved) > memory_space.TWIN_WORK_LIMIT:
-                raise memory_space.ChainIncomplete("too many rows to check for twins")
-            for r in starts:
-                chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
-                twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
-                                                                       inline_budget=inline) if _same_utterance(r, t)]
-                for h in [*twins, *chain]:
-                    if h.id in have:
-                        continue
-                    have.add(h.id)
-                    status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
-                    (hidden_history if status in ("archived", "rejected") else rows).append(h)
+            frontier, walked = starts, 0
+            while frontier:                    # the closure: each round walks from the rows the last round discovered
+                walked += len(frontier)
+                if walked * len(approved) > memory_space.TWIN_WORK_LIMIT:
+                    raise memory_space.ChainIncomplete("too many rows to check for twins")
+                discovered: list = []
+                for r in frontier:
+                    chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
+                    twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
+                                                                           inline_budget=inline) if _same_utterance(r, t)]
+                    for h in [*twins, *chain]:
+                        if h.id in have:
+                            continue
+                        have.add(h.id)
+                        discovered.append(h)
+                        status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
+                        (hidden_history if status in ("archived", "rejected") else rows).append(h)
+                frontier = discovered
         except Exception as exc:  # noqa: BLE001
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True
         res.found = len(rows)
+    hold_erase: set = set()         # an incomplete walk's rows: archived (hidden from every read), erased only by a complete repeat
     if reach_incomplete:
-        _RESUME[resume_key] = list(dict.fromkeys([*anchors, *walk_from]))
+        _RESUME[resume_key] = list(dict.fromkeys([*anchors, *walk_from, *have]))
+        hold_erase = set(_RESUME[resume_key])
     elif (rows or anchors) and hasattr(svc, "list_all_rows_strict"):
         _RESUME.pop(resume_key, None)
 
@@ -510,7 +522,9 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         return found
 
     try:    # PARK FIRST (os_shadow.plan_erase): the rows, the index turns and the transcript turns this forget will touch, before any step
-        plan = await os_shadow.plan_erase(user_id, rows=[r.id for r in rows] + [h.id for h in hidden_history], words=_words_plan)
+        # an incomplete walk's rows are not parked for erasure: the replay erasing one would lose the repeat's resume point
+        plan = await os_shadow.plan_erase(user_id, rows=[i for i in [r.id for r in rows] + [h.id for h in hidden_history]
+                                                         if i not in hold_erase], words=_words_plan)
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("forget_topic: plan not parked (%s)", type(exc).__name__)
         res.store_down = True
@@ -624,7 +638,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         else:
             archived.append(r)
     carried = turn_forget.unerased(user_id)      # rows an earlier, unconfirmed forget of this member already hid
-    erase_ids = list(dict.fromkeys([r.id for r in archived] + [h.id for h in hidden_history] + carried))
+    erase_ids = list(dict.fromkeys([i for i in [r.id for r in archived] + [h.id for h in hidden_history] if i not in hold_erase]
+                                   + carried))
     if erase_ids and hasattr(svc, "erase_rows"):
         try:
             from memory_service import physical_erase_enabled

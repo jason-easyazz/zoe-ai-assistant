@@ -409,3 +409,56 @@ def test_a_large_evidence_set_extracts_values_off_the_loop(svc, monkeypatch):
     assert on_loop == [], len(on_loop)
     assert res.too_many and res.forgotten == 0, res
     assert {m["status"] for _t, m in svc._col.rows.values()} == {"approved"}
+
+
+def _seed_twin_history(svc) -> None:
+    """A topic row whose earlier version (linked only by the correction) has a same-turn twin: the twin is reachable only by
+    walking from a row the walk itself discovered (the earlier version)."""
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new",
+          user_turn_id="turn-0")
+    _seed(svc, "r-old-twin", "User drinks lapsang souchong each morning.", user_turn_id="turn-0")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old", user_turn_id="turn-1")
+    _seed(svc, "r-control", CONTROL, user_turn_id="turn-9")
+
+
+def test_the_walk_reaches_a_twin_of_a_row_it_discovered(svc):
+    """The walk is a closure: the earlier version's own twin goes too. Control: walking only from the first rows found (the
+    reviewed code) left ``r-old-twin`` approved."""
+    _seed_twin_history(svc)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not res.store_down, res
+    assert {svc._col.rows[r][1]["status"] for r in ("r-new", "r-old", "r-old-twin")} == {"archived"}
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_an_incomplete_walk_with_erase_on_keeps_its_resume_point_and_the_repeat_finishes(svc, monkeypatch):
+    """Physical erase ON and the walk's work cap hit mid-walk (after the first round, before the discovered row is walked from):
+    the found rows are archived but NOT erased, the reply is the unfinished one, and the repeat walks from them and reaches the
+    rest; only then is it done, with every version erased. Control: erasing on the incomplete walk (the reviewed code) erased the
+    resume point, so the repeat found nothing, said nothing was left, and ``r-old-twin`` stayed approved."""
+    import memory_space
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    erased: list = []
+
+    async def erase_rows(user_id, ids, **_kw):        # the store's eraser, in memory: the rows leave the collection
+        erased.append(list(ids))
+        svc._col.delete(ids=list(ids))
+        return {"physical": {"ok": True}}
+
+    monkeypatch.setattr(svc, "erase_rows", erase_rows)
+    _seed_twin_history(svc)
+    approved = sum(1 for _t, m in svc._col.rows.values() if m["status"] == "approved")
+    real_limit = memory_space.TWIN_WORK_LIMIT
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", approved)       # round one (1 row) fits; round two (2 rows) does not
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert first.store_down and forget_topic.reply(first, TOPIC) == forget_topic.UNFINISHED_REPLY, first
+    assert {svc._col.rows[r][1]["status"] for r in ("r-new", "r-old")} == {"archived"}        # hidden, still there to walk from
+    assert svc._col.rows["r-old-twin"][1]["status"] == "approved"
+    assert not {"r-new", "r-old"} & {i for batch in erased for i in batch}, erased
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", real_limit)
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not second.store_down and forget_topic.reply(second, TOPIC) != forget_topic.UNFINISHED_REPLY, second
+    assert not {"r-new", "r-old", "r-old-twin"} & set(svc._col.rows), sorted(svc._col.rows)
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert not forget_topic._RESUME
