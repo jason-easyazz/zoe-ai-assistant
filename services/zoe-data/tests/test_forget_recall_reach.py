@@ -115,7 +115,6 @@ def _tea(texts) -> list:
 SOURCES = {
     "own_verbatim": ("r-verbatim", SAID, {}, ()),
     "own_digest_us_spelling": ("r-us", "User's favorite tea is Earl Grey.", {"authority": "user_stated_derived"}, ()),
-    "own_value_only": ("r-value", "User drinks Earl Grey every morning.", {}, (SAID,)),
     "own_excerpt_only": ("r-excerpt", "User likes a black brew with bergamot.", {"source_excerpt": SAID}, ()),
     "own_pending": ("r-pending", "User's favourite tea is Earl Grey.", {"status": "pending"}, ()),
 }
@@ -196,20 +195,6 @@ def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is
     assert res.store_down and res.forgotten == 1, res
     assert forget_topic.reply(res, TOPIC) == "I couldn't finish forgetting that just now. Ask me again in a minute."
     assert not any(_tea(v) for v in _served(svc).values())
-
-
-def test_value_rows_never_push_a_forget_main_did_over_the_cap(svc):
-    """One row holds the topic and twelve more hold only its value ("Earl Grey"). main's lookup found ONE row and archived it; the
-    cap counts main's topic matches only, so the forget goes ahead and the value rows go on top. Control: with the cap counting
-    every found row (the reviewed code) this is refused and nothing is archived."""
-    _seed(svc, "r-topic", SAID)
-    for i in range(forget_topic.MAX_ROWS):
-        _seed(svc, f"r-value-{i}", f"User drinks Earl Grey with breakfast number {i}.")
-    _seed(svc, "r-control", CONTROL)
-    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
-    assert not res.too_many and res.forgotten == forget_topic.MAX_ROWS + 1, res
-    assert {svc._col.rows[r][1]["status"] for r in svc._col.rows if r != "r-control"} == {"archived"}
-    assert svc._col.rows["r-control"][1]["status"] == "approved"
 
 
 def test_the_cap_still_refuses_what_main_refused(svc):
@@ -295,15 +280,6 @@ def test_another_members_row_is_never_touched(svc):
     assert res.forgotten == 1 and svc._col.rows["r-theirs"][1]["status"] == "approved"
 
 
-def test_value_groups_takes_only_short_values_from_the_clause_holding_the_topic():
-    g = forget_topic.topic_groups(TOPIC)
-    assert forget_topic.value_groups(g, [SAID]) == [[frozenset({"earl"}), frozenset({"grey", "gray"})]]
-    assert forget_topic.value_groups(g, ["my favourite tea is earl grey, and my dog is called Teddy"]) == \
-        [[frozenset({"earl"}), frozenset({"grey", "gray"})]]
-    assert forget_topic.value_groups(g, ["my favourite tea changes with the weather every single week of the year"]) == []
-    assert forget_topic.value_groups(g, ["I walked the dog"]) == []
-
-
 def test_a_twin_from_another_utterance_is_not_swept_with_the_topic(svc):
     """A row of the same member, saved a moment apart from a different turn, is another fact and stays."""
     _seed(svc, "r-tea", SAID, user_turn_id="turn-1")
@@ -379,24 +355,6 @@ def _count_on_loop(monkeypatch, name: str, pred=lambda a: True) -> list:
     return hits
 
 
-def test_the_value_search_spends_the_shared_inline_allowance_then_runs_off_the_loop(svc, monkeypatch):
-    """Review finding: the value search (every row of the store against every value) ran wholly ON the event loop. It now spends
-    the forget's one ``TWIN_INLINE_WORK`` allowance and runs past it in a worker thread; it still forgets the value row.
-    Control: with the value scan kept on the loop this counted 300+ value tests on the loop thread."""
-    import provenance_answers as pa
-
-    for i in range(300):
-        _seed(svc, f"r-filler-{i:03d}", f"User keeps invented note number {i} about the garden shed.")
-    _seed(svc, "r-tea", SAID)
-    _seed(svc, "r-value", "User drinks Earl Grey every morning.")
-    on_loop = _count_on_loop(monkeypatch, "row_is_topic", lambda a: bool(a[1]))
-    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
-    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
-    assert not res.store_down and res.forgotten == 2, res
-    assert svc._col.rows["r-value"][1]["status"] == "archived"
-    assert svc._col.rows["r-filler-000"][1]["status"] == "approved"
-
-
 def test_a_large_match_set_reads_its_rows_on_the_loop_only_within_the_allowance(svc, monkeypatch):
     """Review finding: the evidence for the value search (every found row's text) was gathered ON the loop before ``_spend``, and
     so were the walk's start lists, the offers' name keys and the plan's ids. Every per-row step of the forget now runs inside
@@ -433,20 +391,6 @@ def test_a_large_match_set_reads_its_rows_on_the_loop_only_within_the_allowance(
     assert len(reads) <= pa.TWIN_INLINE_WORK + 2, len(reads)   # (the US spelling is not in main's cap count: not refused)
     assert svc._col.rows["r-value-000"][1]["status"] == "archived"
     assert svc._col.rows["r-control"][1]["status"] == "approved"
-
-
-def test_a_large_evidence_set_extracts_values_off_the_loop(svc, monkeypatch):
-    """More evidence than the inline allowance: the value extraction runs in a worker thread. (So many topic rows are then refused
-    by main's cap, nothing touched.) Control: with the extraction kept on the loop it ran on the loop thread."""
-    import provenance_answers as pa
-
-    for i in range(pa.TWIN_INLINE_WORK + 6):
-        _seed(svc, f"r-topic-{i:03d}", f"my favourite tea is earl grey, invented note {i}")
-    on_loop = _count_on_loop(monkeypatch, "value_groups")
-    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
-    assert on_loop == [], len(on_loop)
-    assert res.too_many and res.forgotten == 0, res
-    assert {m["status"] for _t, m in svc._col.rows.values()} == {"approved"}
 
 
 def _seed_twin_history(svc) -> None:
@@ -820,35 +764,6 @@ def test_the_resume_state_is_bounded():
     forget_topic._RESUME.clear()
 
 
-def test_value_only_matches_beyond_the_first_batch_are_reached_after_their_source_is_erased(svc, monkeypatch):
-    """Review: rows found by the lookup but outside the batch were dropped from the resume entry, on the assumption that the
-    repeat's lookup finds them again. A VALUE-ONLY match is found only through the value its source (the topic row and the turn)
-    gives; once batch one erased that source the repeat could not re-derive the value, missed the rest and said done while recall
-    still served them. Every found id is now kept: the repeat works from the remembered ids. Control: with the out-of-batch drop
-    restored, the second attempt said done with 45 value-only rows still approved."""
-    erased = _physical_erase(svc, monkeypatch)
-    _seed(svc, "r-source", SAID)
-    turn_forget.note_user_turn(A, SAID)
-    n = 300
-    value_ids = [f"r-value-{i:03d}" for i in range(n)]
-    for rid in value_ids:
-        _seed(svc, rid, f"User drinks Earl Grey with invented biscuit {rid[-3:]}.")
-    _seed(svc, "r-control", CONTROL)
-    replies = []
-    for _attempt in range(6):
-        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
-        replies.append(forget_topic.reply(res, TOPIC))
-        left = [r for r in value_ids if r in svc._col.rows and svc._col.rows[r][1]["status"] == "approved"]
-        if not res.store_down:
-            assert not left, (len(replies), len(left))          # "done" only once no value-only row is left
-            break
-    assert len(replies) > 1 and set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY}, replies
-    assert replies[-1].startswith("Done"), replies
-    assert set(value_ids) | {"r-source"} <= set(erased)
-    assert svc._col.rows["r-control"][1]["status"] == "approved"
-    assert not forget_topic._RESUME
-
-
 def test_discovered_hidden_history_goes_downstream_one_batch_per_attempt(svc, monkeypatch):
     """Review: every discovered archived or rejected history row went into the parked plan and the physical erase list with no
     ``STEP_ROWS`` cap. One cap now covers every row an attempt hands downstream (main's matches first, then the wider rows, then the
@@ -1003,3 +918,26 @@ def test_rows_carried_from_an_earlier_forget_share_the_one_batch(svc, monkeypatc
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     # the held-row filter applies to carried rows too: a row the walk has not walked from is never erased early
     assert forget_topic._erase_list([], [], {"r-held"}, ["r-held", "r-free"]) == ["r-free"]
+
+
+def test_a_shared_value_alone_never_takes_an_unrelated_row(svc, monkeypatch):
+    """Review (PRRT_kwDOPZpkks7Gr0Ko): a row found only through a value extracted from the topic's own words had no proof it was
+    about the topic: forgetting "my sister" took the value "doctor" from "my sister is a doctor" and archived and erased "My doctor
+    treats my asthma", and such rows were not counted by the 12-row cap. The value-widened lookup is removed: a row goes when it
+    holds the topic's words (text, retired quote, source excerpt) or is in a found row's history or saved turn (the walk). Here the
+    same-turn paraphrase and the earlier version still go; the unrelated doctor rows (more than ``MAX_ROWS``) stay, untouched and
+    not erased, and the forget is not refused. Control: the value-widened lookup archived and erased ``r-asthma``."""
+    erased = _physical_erase(svc, monkeypatch)
+    _seed(svc, "r-sis", "my sister is a doctor", user_turn_id="turn-s", supersedes_id="r-sis-old")
+    _seed(svc, "r-sis-twin", "User's sibling works as a doctor.", user_turn_id="turn-s")
+    _seed(svc, "r-sis-old", "User's sibling is a nurse.", status="superseded", superseded_by_id="r-sis", user_turn_id="turn-o")
+    _seed(svc, "r-asthma", "My doctor treats my asthma.", user_turn_id="turn-a")
+    others = [f"r-doc-{i:02d}" for i in range(forget_topic.MAX_ROWS + 1)]
+    for i, rid in enumerate(others):
+        _seed(svc, rid, f"User saw the doctor about invented errand {i}.", user_turn_id=f"turn-d{i}")
+    res = asyncio.run(forget_topic.forget(svc, A, "my sister"))
+    assert not res.too_many and not res.store_down, res
+    assert forget_topic.reply(res, "my sister").startswith("Done"), res
+    assert {"r-sis", "r-sis-twin", "r-sis-old"} <= set(erased), erased
+    for rid in ["r-asthma", *others]:
+        assert rid not in erased and svc._col.rows[rid][1]["status"] == "approved", rid

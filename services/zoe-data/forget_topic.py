@@ -51,8 +51,7 @@ RESUME_MAX_KEYS = 512
 
 def _resume_entry(known: list, walked: set) -> dict:
     """The entry ``_remember`` stores: every known id, in or out of this attempt's batch (never truncated or dropped: an id dropped
-    here would be a version the repeat never walks, or a value-only match the repeat cannot find again once the row or turn its
-    value came from is erased). Its growth is bounded by the walk's admission rule (``_admit_found``: ``RESUME_MAX_IDS``)."""
+    here would be a version or twin the repeat can no longer reach once the row it was found from is erased). Its growth is bounded by the walk's admission rule (``_admit_found``: ``RESUME_MAX_IDS``)."""
     known = list(dict.fromkeys(known))
     return {"known": known, "walked": [i for i in known if i in walked]}
 
@@ -194,34 +193,6 @@ def row_matches(groups: list, text: str) -> bool:
     return all(g & have for g in groups)
 
 
-#: a value is at most this many words ("earl grey", "the blue house"): a longer remainder is a sentence, not a value
-MAX_VALUE_WORDS = 3
-_CLAUSE_SPLIT = re.compile(r"[.!?;,\n]+|\b(?:and|but|because|so|although)\b", re.IGNORECASE)
-#: words a remainder carries that are not the value ("my favourite tea IS earl grey", "user's tea of CHOICE")
-_VALUE_STOP = _STOP | frozenset("like love enjoy prefer have got get am do does did go use drink eat want need think feel "
-                                "user user's users is are was were be now currently actually choice kind type sort "
-                                "lot much very also too still usually always often every".split())
-
-
-def value_groups(groups: list, texts) -> list:
-    """The VALUES the member's own words give the topic: in each text, the clause holding the whole topic, minus the topic words,
-    is the value ("my favourite tea is Earl Grey" -> [earl, grey]). A list of word-group lists, each 1..``MAX_VALUE_WORDS`` words
-    of three letters or more; a longer remainder (a sentence, not a value) gives nothing. Why: recall serves a row the fact became
-    that names the value but not every topic word ("User drinks Earl Grey"). Pure."""
-    out: list = []
-    for text in texts or ():
-        for clause in _CLAUSE_SPLIT.split(str(text or "")):
-            if not row_matches(groups, clause):
-                continue
-            words = [w for w in dict.fromkeys(_tokens(clause))
-                     if w not in _VALUE_STOP and len(w) >= 3 and not any(w in g for g in groups)]
-            if 1 <= len(words) <= MAX_VALUE_WORDS:
-                v = topic_groups(" ".join(words))
-                if v and v not in out:
-                    out.append(v)
-    return out
-
-
 def _same_utterance(a: Any, b: Any) -> bool:
     """Do rows ``a`` and ``b`` come from ONE saved turn (the same ``user_turn_id``, or one ``source_excerpt`` inside the other)? Pure."""
     ma, mb = getattr(a, "metadata", {}) or {}, getattr(b, "metadata", {}) or {}
@@ -232,13 +203,14 @@ def _same_utterance(a: Any, b: Any) -> bool:
     return bool(ea and eb and (ea in eb or eb in ea))
 
 
-def row_is_topic(groups: list, values: list, text: str, md: Any = None) -> bool:
-    """A stored row is the topic's when its text holds the whole topic or one of the member's own ``values`` for it, or its retired
-    quote or the member's own words it was made from (``source_excerpt``) hold the topic: a paraphrase ("User likes a black
-    tea with bergamot") of "my favourite tea is Earl Grey" carries no topic word in its text but the turn it came from does. Pure."""
+def row_is_topic(groups: list, text: str, md: Any = None) -> bool:
+    """A stored row is the topic's when its text, its retired quote or the member's own words it was made from (``source_excerpt``)
+    hold the whole topic: a paraphrase ("User likes a black tea with bergamot") of "my favourite tea is Earl Grey" carries no topic
+    word in its text but the turn it came from does. A row that only shares a VALUE with the topic ("User drinks Earl Grey") is
+    never the topic's on that alone: it goes only when it is in the topic row's history or from its saved turn (the walk). Pure."""
     md = md or {}
-    return (row_matches(groups, text or "") or any(row_matches(v, text or "") for v in values or ())
-            or row_matches(groups, str(md.get("retire_quote") or "")) or row_matches(groups, str(md.get("source_excerpt") or "")))
+    return (row_matches(groups, text or "") or row_matches(groups, str(md.get("retire_quote") or ""))
+            or row_matches(groups, str(md.get("source_excerpt") or "")))
 
 
 @dataclass
@@ -274,11 +246,6 @@ async def _spend(budget: Optional[list], work: int, fn: Any, *args: Any) -> Any:
         budget[0] -= work
         return fn(*args)
     return await asyncio.to_thread(fn, *args)
-
-
-def _evidence_values(groups: list, recent: list, rows: list) -> list:
-    """``value_groups`` over the member's recent turns and the found rows' texts, the texts gathered here (so in ``_spend``). Pure."""
-    return value_groups(groups, list(recent) + [getattr(r, "text", "") or "" for r in rows])
 
 
 def _walk_start(rows: list) -> tuple:
@@ -354,14 +321,12 @@ def _erase_list(archived: list, hidden: list, hold: set, carried: list) -> list:
     return list(dict.fromkeys(i for i in [*(r.id for r in archived), *(h.id for h in hidden), *carried] if i not in hold))
 
 
-async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = (),
-                      inline_budget: Optional[list] = None) -> list:
+async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, inline_budget: Optional[list] = None) -> list:
     """Every row of the owner's (approved / pending / disputed / superseded) holding the whole topic, or (``also``, a predicate on
     a row's metadata) one named by identity: the memory mirror of a note the forget erases (``_mirrors``). RAISES on a store
     failure: a forget must never be confirmed from a read that did not happen.
 
-    ``values`` (the member's own values for the topic, :func:`value_groups`): each page is tested against every value too.
-    Each page's work (rows x (1 + values)) runs ON the loop only while it fits what is left of ``inline_budget`` (the forget's one
+    Each page's work runs ON the loop only while it fits what is left of ``inline_budget`` (the forget's one
     shared ``provenance_answers.new_inline_budget()``, as the history walk and twin scans spend it), else in a worker thread
     (:func:`_spend`); no ``inline_budget``: always in a worker thread."""
     out, seen = [], set()
@@ -372,7 +337,7 @@ async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, va
             md = getattr(r, "metadata", {}) or {}
             if getattr(r, "id", "") in seen or (md.get("user_id") or md.get("wing")) != user_id:
                 continue
-            if row_is_topic(groups, values, getattr(r, "text", "") or "", md) or (also is not None and also(md)):
+            if row_is_topic(groups, getattr(r, "text", "") or "", md) or (also is not None and also(md)):
                 seen.add(r.id)
                 kept.append(r)
         return kept
@@ -383,7 +348,7 @@ async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, va
             page = await svc.list_by_status(user_id=user_id, status=status, limit=1000, offset=offset, strict=True)
             if not page:
                 break
-            out.extend(await _spend(inline_budget, len(page) * (1 + len(values)), keep, page))
+            out.extend(await _spend(inline_budget, len(page), keep, page))
             if len(page) < 1000:
                 break
             offset += len(page)
@@ -511,21 +476,13 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     import turn_forget
 
     try:
-        # ONE on-loop allowance for this whole forget (``provenance_answers.new_inline_budget``): the lookup, the value extraction,
-        # the value search, the cap count and the history walk below all spend it; past it each runs in a worker thread (``_spend``),
+        # ONE on-loop allowance for this whole forget (``provenance_answers.new_inline_budget``): the lookup, the cap count and the
+        # history walk below all spend it; past it each runs in a worker thread (``_spend``),
         # so no store size holds the loop
         import provenance_answers
 
         inline = provenance_answers.new_inline_budget()
-        rows = await _owned_rows(svc, user_id, groups, also, (), inline)
-        # The member's own VALUES for the topic ("Earl Grey" for "my favourite tea"), from their own words (the recent turns and the
-        # rows found): a row recall serves that names the value but not every topic word is the topic's too.
-        # (the recent turns: at most ``turn_forget._MAX_TURNS``; the rows' texts are gathered inside ``_spend``, never on the loop
-        # past the allowance)
-        recent = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
-        values = await _spend(inline, len(recent) + len(rows), _evidence_values, groups, recent, rows)
-        if values:
-            rows = await _owned_rows(svc, user_id, groups, also, tuple(values), inline)
+        rows = await _owned_rows(svc, user_id, groups, also, inline)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable (%s)", type(exc).__name__)
         res.store_down = True
@@ -570,7 +527,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             await _spend(inline, len(fetched), _admit_resumed, fetched, have, order, by_id, rows, hidden_history)
             # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
             # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
-            # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop (``inline``: the allowance the value search
+            # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop (``inline``: the allowance the lookup
             # above already spent from)
             index = await memory_space.history_index(user_id, svc, inline_budget=inline)
             approved = index[1]
@@ -834,7 +791,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
 async def _too_many(rows: list, base_groups: list, also: Any = None, budget: Optional[list] = None) -> bool:
     """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched. It counts
     main's topic matches only (``_base_match`` with ``base_groups`` = ``topic_groups(topic, spellings=False)``, main's groups): the
-    rows this PR's wider search adds (a spelling, a value, a ``source_excerpt``) are forgotten ON TOP, so a forget main did is never
+    rows this PR's wider search adds (a spelling or a ``source_excerpt``: each holds the topic's own words) are forgotten ON TOP, so a forget main did is never
     refused because the search grew. The count (a tokenising test per row) spends ``budget`` like the lookup (``_spend``)."""
     return await _spend(budget, len(rows), _base_count, rows, base_groups, also) > MAX_ROWS
 
@@ -859,7 +816,7 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
         import provenance_answers
 
         inline = provenance_answers.new_inline_budget()    # this dry check's own allowance (it runs before the forget, which has its own)
-        rows = await _owned_rows(svc, user_id, topic_groups(topic), also, (), inline)
+        rows = await _owned_rows(svc, user_id, topic_groups(topic), also, inline)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
