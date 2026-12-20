@@ -39,6 +39,7 @@ from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
 import kernel_door
 import people_service
 from conversation_context import device_climate_unit as _device_climate_unit, device_followup_slots as _device_followup_slots
+from conversation_context import may_ask_which as _may_ask_which, take_which as _take_which, ask_which as _ask_which
 
 if TYPE_CHECKING:
     from conversation_context import ConversationContext
@@ -535,6 +536,14 @@ _CLIMATE_HINT_RE = re.compile(
 #: the climate actions the Skybridge parser reads from the words (a setting, or a question about the unit)
 _CLIMATE_INTENT_ACTIONS = frozenset({"set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "set_swing_mode",
                                      "climate_status"})
+#: a bare pronoun on/off ("turn it off", "switch them back on"): with no "it" in this conversation Zoe asks which device
+_BARE_IT_ONOFF_RE = re.compile(
+    r"^(?:(?:please|zoe|hey|ok|okay|can you|could you|would you|will you)[,\s]+)*(?:turn|switch)\s+(?:it|them|that)\s+(?:back\s+)?(on|off)"
+    r"(?:\s+(?:please|now|for me))*\s*[.!]?$", re.IGNORECASE)
+#: the pronouns the switch parser reads as a device "query" ("switch it off" -> query "it"): never a device name
+_PRONOUN_QUERIES = frozenset({"it", "them", "that", "this", "those", "these"})
+#: what Zoe asks for a bare "turn it off" when nothing was controlled in this conversation
+WHICH_DEVICE = "Which device?"
 
 _SMART_HOME_QUESTION_RE = re.compile(
     r"^(?:please\s+)?(?:are|is|were|was|which|what|why|when|who|how|should|shall|could\s+i|can\s+i|do|does|did"
@@ -1353,6 +1362,19 @@ def detect_intent(
         )
         room = _room_m.group(1).replace(" ", "_") if _room_m else None
         return Intent("smart_home", {"action": action, "entity": "light", "room": room})
+    # The answer to "Which device?" (asked on this person's previous turn in this conversation): "the air con" is "turn off the
+    # air con", detected and run like any command (the one resolver, the one sender, the home-control gate). Only on the very next
+    # turn; an answer that is not a short device name is read as usual (and the question ends with that turn).
+    _asked = _take_which() if _filler_retry else ""
+    if _asked:
+        _ans = re.sub(r"[.!?,;:]+$", "", t.strip())
+        if 0 < len(_ans.split()) <= 5 and not re.match(r"^(?:turn|switch|set|make|put|what|who|when|where|why|how|is|are|can|could|no|never)\b", _ans, re.I):
+            _hit = detect_intent(("turn on " if _asked == "turn_on" else "turn off ") + _ans, log_miss=False, user_id=user_id,
+                                 _filler_retry=False)
+            if (_hit is not None and _hit.name == "smart_home" and (_hit.slots or {}).get("action") == _asked
+                    and not (_hit.slots or {}).get("ask_which")):
+                _hit.slots = {**(_hit.slots or {}), "which_answer": True}
+                return _hit
     # Every other household device the Skybridge parser knows how to switch ("turn the heater on", "switch off the lamp"): the lights
     # pattern above is one sample of it. Same parser, so the two matchers cannot disagree; a device whose noun Zoe has no word for
     # (device_unverified) is Skybridge's, which can check the house's own device list.
@@ -1368,7 +1390,11 @@ def detect_intent(
         except Exception:  # noqa: BLE001 - never break intent detection over a device parse
             _home = None
         if (_home is not None and _home.domain == "smart_home" and _home.action in ("turn_on", "turn_off")
-                and not _home.device_unverified and not _home.entity_id and _home.query):
+                and not _home.device_unverified and not _home.entity_id and _home.query
+                and not (_home.query.strip().lower() in _PRONOUN_QUERIES and _BARE_IT_ONOFF_RE.match(t)
+                         and (_may_ask_which() or _device_followup_slots(t) is not None))):
+            # (a bare "switch it off" in a typed chat of a person is "it" below - the device they controlled, or "which one?" -
+            # never a device whose name happens to be "it"; elsewhere it parses as on main)
             _act = "delayed" if command_shapes.delayed_command(t) else _home.action
             return Intent("smart_home", {"action": _act, "entity": "device", "room": None, "query": _home.query})
     # A climate SETTING or QUESTION ("set the air con to 23", "turn the AC down a bit", "make it cooler", "is the air con on?"):
@@ -1816,6 +1842,14 @@ def detect_intent(
                                 user_id=user_id, _filler_retry=False)
             if hit is not None:
                 return hit
+
+    # A bare "turn it off" that NOTHING above claimed (no alarm / timer / music / volume / context reading, no "it" in this
+    # conversation): in a person's typed chat Zoe asks which device (``_execute_smart_home_intent``) instead of handing it to a brain
+    # that cannot act on "it". Ringing / playing things are checked there and leave the turn to the brain, as on main.
+    _bare_it = _BARE_IT_ONOFF_RE.match(t)
+    if _bare_it and _may_ask_which():
+        return Intent("smart_home", {"action": "turn_on" if _bare_it.group(1).lower() == "on" else "turn_off", "entity": "device",
+                                     "room": None, "query": "", "ask_which": True}, confidence=0.8)
 
     if log_miss:
         logger.info("intent_miss: %s", _utt_tag(text))
@@ -7624,6 +7658,42 @@ def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:
         "unverified": unverified, "temp_named": bool(getattr(home, "temp_named", False)), "entity_id": eid}})
 
 
+async def _something_running_now(user_id: str) -> bool:
+    """Is something RINGING or PLAYING that a bare "turn it off" may mean (a ringing timer, a ringing / snoozed alarm, music)? Then
+    the turn is the brain's, as on main. Unknown (a check failed or was slow) counts as yes: when in doubt, main's behaviour."""
+    try:
+        import skybridge_service as _sky
+
+        live = await asyncio.to_thread(_sky._timers.all_live)
+        if any(float(t.get("expires_at") or 0) <= time.time() for t in live):
+            return True
+        import alarms as _alarms
+
+        if _alarms.enabled():
+            from db_pool import get_db_ctx
+
+            async def _ringing() -> bool:
+                async with get_db_ctx() as db:
+                    return bool(await _alarms.active(db))
+
+            if await asyncio.wait_for(_ringing(), timeout=1.5):
+                return True
+        import music_service as _music
+
+        np = await asyncio.wait_for(_music.now_playing(), timeout=1.5)
+        return bool(np) and str(np.get("state") or "") == "playing"
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def _ask_which_device(action: str, user_id: str) -> Optional[str]:
+    """A bare "turn it off" with no "it" in this conversation (``detect_intent``): Zoe asks which device. Nothing is sent, no device
+    is remembered; the next turn may answer ("the air con"). Something ringing or playing = the brain's turn, as on main (None)."""
+    if await _something_running_now(user_id):
+        return None
+    return WHICH_DEVICE if _ask_which(user_id, action) else None
+
+
 async def _execute_parsed_climate(slots: dict, user_id: str) -> Optional[str]:
     """A climate setting / question parsed from the person's own words (``_climate_intent``): the one resolver, the one sender
     (``home_control.send``: the adults-only check and the kernel's door decide before anything leaves). The reply is the
@@ -7663,6 +7733,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         from smart_home_service import record_device_receipt, resolve_smart_home
 
         slots = intent.slots or {}
+        if slots.get("ask_which"):
+            return await _ask_which_device(str(slots.get("action") or ""), user_id)
         if slots.get("entity") == "climate" and isinstance(slots.get("climate"), dict):
             return await _execute_parsed_climate(slots, user_id)        # parsed from the person's words (_climate_intent)
         if any(slots.get(k) not in (None, "") for k in _CLIMATE_SLOTS):

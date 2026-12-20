@@ -1903,7 +1903,9 @@ async def chat_stream_generator(
 
         # Tier 0.5: LLM classifier for short missed utterances
         _tier05_hint: Optional[Intent] = None
-        if intent is None and not _intent_vetoed and use_intent_fast_path and len(message_for_processing.split()) <= 20:
+        # "Which device?" for a bare "turn it off" is the LAST claim: the classifier below still gets the turn first, as on main
+        _asks_which = intent is not None and bool((getattr(intent, "slots", None) or {}).get("ask_which"))
+        if (intent is None or _asks_which) and not _intent_vetoed and use_intent_fast_path and len(message_for_processing.split()) <= 20:
             try:
                 from intent_classifier_llm import (
                     classify_intent_with_context as _classify,
@@ -1918,7 +1920,7 @@ async def chat_stream_generator(
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
-                elif _classified and _classified.confidence >= CONFIDENCE_HINT_THRESHOLD:
+                elif _classified and _classified.confidence >= CONFIDENCE_HINT_THRESHOLD and not _asks_which:
                     _tier05_hint = _classified
                     logger.info("Tier 0.5 hint: %s confidence=%.2f", _classified.name, _classified.confidence)
             except Exception as _e:

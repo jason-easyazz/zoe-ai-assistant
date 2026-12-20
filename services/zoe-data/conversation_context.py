@@ -173,6 +173,8 @@ _DEVICE_CAP = 512                       # people held at once (one record each);
 
 #: person -> (conversation, entity ids controlled, the last on/off: "turn_on" | "turn_off" | "")
 _DEVICE_BY_PERSON: "OrderedDict[str, tuple[str, tuple[str, ...], str]]" = OrderedDict()
+#: person -> (conversation, the on/off asked about, turns left): Zoe asked "Which device?" for a bare "turn it off" (no words kept)
+_WHICH_BY_PERSON: "OrderedDict[str, tuple[str, str, int]]" = OrderedDict()
 #: this turn's (person, conversation); None = this path does not use the rule
 _DEVICE_TURN: "contextvars.ContextVar[Optional[tuple[str, str]]]" = contextvars.ContextVar("zoe_conversation_device_turn", default=None)
 
@@ -191,6 +193,12 @@ def bind_turn(user_id: object, conversation: object) -> None:
         rec = _DEVICE_BY_PERSON.get(who) if who else None
         if rec is not None and rec[0] != conv:
             _DEVICE_BY_PERSON.pop(who, None)
+        ask = _WHICH_BY_PERSON.get(who) if (who and _WHICH_BY_PERSON) else None
+        if ask is not None:      # "Which device?" is answered on the VERY NEXT turn of the same conversation, or never
+            if ask[0] != conv or ask[2] <= 0:
+                _WHICH_BY_PERSON.pop(who, None)
+            else:
+                _WHICH_BY_PERSON[who] = (ask[0], ask[1], ask[2] - 1)
     except Exception:  # noqa: BLE001
         return
 
@@ -260,3 +268,46 @@ def device_climate_unit() -> str:
     """The climate unit "it" is in this conversation ("make it cooler" right after it was switched or set), or ""."""
     ids, _ = recall_device()
     return next((i for i in ids if i.startswith("climate.")), "")
+
+
+def may_ask_which() -> bool:
+    """A bare "turn it off" with no "it": may Zoe ask which device? Only on a typed-chat turn of a PERSON (a guest / the shared panel
+    has no conversation to carry the answer) who has no device controlled in this conversation."""
+    try:
+        turn = _DEVICE_TURN.get()
+        return bool(turn and turn[0]) and not recall_device()[0]
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ask_which(user_id: object, action: object) -> bool:
+    """Zoe is asking "Which device?" for this turn's person: their next turn in this conversation may answer it. Nothing is sent
+    and no device is remembered; only the on/off asked about is kept, for one turn."""
+    try:
+        turn = _DEVICE_TURN.get()
+        who = _device_person(user_id)
+        act = str(action or "")
+        if not turn or not turn[0] or turn[0] != who or act not in ("turn_on", "turn_off"):
+            return False
+        _WHICH_BY_PERSON.pop(who, None)
+        _WHICH_BY_PERSON[who] = (turn[1], act, 1)
+        while len(_WHICH_BY_PERSON) > _DEVICE_CAP:
+            _WHICH_BY_PERSON.popitem(last=False)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def take_which() -> str:
+    """The on/off Zoe asked "Which device?" about on this person's previous turn in this conversation ("" = none). Read, not
+    removed (one turn reads the words several times: the fast tiers, the detector, the gate); the next turn's ``bind_turn`` ends it."""
+    try:
+        if not _WHICH_BY_PERSON:
+            return ""
+        turn = _DEVICE_TURN.get()
+        if not turn or not turn[0]:
+            return ""
+        ask = _WHICH_BY_PERSON.get(turn[0])
+        return ask[1] if ask is not None and ask[0] == turn[1] and ask[2] == 0 else ""
+    except Exception:  # noqa: BLE001
+        return ""

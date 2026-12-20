@@ -384,6 +384,17 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
             # 2026-12-20): explicit command syntax, like "forget that"; the head's bare-word guess has nothing to add
             logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=named_climate_device", lane, intent_name)
             return True
+        if intent_name == "smart_home" and slots.get("entity_ids"):
+            # "turn it off" where "it" RESOLVED to the device this person controlled in this conversation (only
+            # ``conversation_context.device_followup_slots`` sets entity_ids, and only from that record): the head sees two bare
+            # words and cannot know what "it" is; the record does
+            logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=remembered_device", lane, intent_name)
+            return True
+        if intent_name == "smart_home" and slots.get("which_answer"):
+            # "the air con" answering Zoe's own "Which device?" for this person in this conversation (``conversation_context.take_which``):
+            # the same kind of record-resolved command; bare, the words "the air con" tell the head nothing
+            logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=which_device_answer", lane, intent_name)
+            return True
         return intent_gate(intent_name, text, lane=lane)
     except Exception as exc:
         logger.warning("fast_tiers keyword_intent_allowed failed (non-fatal, allow): %s", exc)

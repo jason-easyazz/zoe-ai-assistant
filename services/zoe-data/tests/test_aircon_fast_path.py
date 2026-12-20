@@ -205,10 +205,17 @@ def chat_route(monkeypatch):
     monkeypatch.setattr(chat_router, "_persist_memory_candidates", _noop)
     chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
     conversation_context._DEVICE_BY_PERSON.clear()
+    conversation_context._WHICH_BY_PERSON.clear()
+
+    async def _nothing_running(user_id):
+        return False                # no ringing timer / alarm, no music (the real check has its own tests below)
+
+    monkeypatch.setattr(intent_router, "_something_running_now", _nothing_running)
     yield lambda message, session="t-ac-session", user=USER: asyncio.run(chat_router.chat(
         _Req({"message": message, "session_id": session, "stream": False}), user={"user_id": user}, stream=False))
     chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
     conversation_context._DEVICE_BY_PERSON.clear()
+    conversation_context._WHICH_BY_PERSON.clear()
 
 
 def test_turn_it_off_right_after_turn_on_on_the_typed_route(monkeypatch, chat_route):
@@ -240,15 +247,15 @@ def test_a_question_in_between_answered_by_the_fast_tier_keeps_it(monkeypatch, c
 def test_a_new_conversation_has_no_it(monkeypatch, chat_route):
     house = _House(monkeypatch, ONE)
     chat_route("turn on the air con")
-    assert chat_route("turn it off", session="t-ac-session-2")["response"] == "BRAIN"
-    assert chat_route("turn it off")["response"] == "BRAIN"          # the first conversation's "it" ended with the new one
+    assert chat_route("turn it off", session="t-ac-session-2")["response"] == intent_router.WHICH_DEVICE
+    assert chat_route("turn it off")["response"] == intent_router.WHICH_DEVICE   # the first conversation's "it" ended with the new one
     assert [p["action"] for p in house.sent] == ["turn_on"]
 
 
 def test_another_person_in_the_same_conversation_never_inherits_it(monkeypatch, chat_route):
     house = _House(monkeypatch, ONE)
     chat_route("turn on the air con")
-    assert chat_route("turn it off", user="member-ac-other")["response"] == "BRAIN"
+    assert chat_route("turn it off", user="member-ac-other")["response"] == intent_router.WHICH_DEVICE
     assert [p["action"] for p in house.sent] == ["turn_on"]
     assert chat_route("turn it off")["response"] == "Turned Study Air Conditioner off."    # still the first person's
 
@@ -273,7 +280,7 @@ def test_a_second_device_controlled_is_it_now(monkeypatch, chat_route):
 def test_a_setting_makes_the_unit_it_and_a_status_read_does_not(monkeypatch, chat_route):
     house = _House(monkeypatch, ONE)
     chat_route("is the air con on?")                                   # a read: nothing controlled, nothing remembered
-    assert chat_route("turn it off")["response"] == "BRAIN" and house.sent == []
+    assert chat_route("turn it off")["response"] == intent_router.WHICH_DEVICE and house.sent == []
     chat_route("set the air con to 23")
     assert chat_route("turn it off")["response"] == "Turned Study Air Conditioner off."
     assert house.sent[-1] == {"entity_id": STUDY, "action": "turn_off"}
@@ -285,7 +292,7 @@ def test_a_forget_drops_it(monkeypatch, chat_route):
     house = _House(monkeypatch, ONE)
     chat_route("turn on the air con")
     forget_redact.clear_turn_caches(USER)
-    assert chat_route("turn it off")["response"] == "BRAIN"
+    assert chat_route("turn it off")["response"] == intent_router.WHICH_DEVICE
     assert [p["action"] for p in house.sent] == ["turn_on"]
 
 
@@ -318,7 +325,7 @@ def test_nothing_confirmed_records_nothing(monkeypatch, chat_route, case):
     monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": False)
     monkeypatch.setattr(home_control, "send", real_send)
     house = _House(monkeypatch, ONE)
-    assert chat_route("turn it off")["response"] == "BRAIN", case
+    assert chat_route("turn it off")["response"] == intent_router.WHICH_DEVICE, case
     assert house.sent == [], case
 
 
@@ -363,16 +370,16 @@ def test_a_speaker_the_unit_refuses_hears_the_refusal_with_one_unit_and_nothing_
 
 def test_the_one_device_shortcut_is_climate_only_a_bare_turn_it_off_is_never_guessed(monkeypatch, chat_route):
     house = _House(monkeypatch, ONE)
-    assert chat_route("turn it off", session="t-ac-fresh")["response"] == "BRAIN"
+    assert chat_route("turn it off", session="t-ac-fresh")["response"] == intent_router.WHICH_DEVICE   # asked, never guessed
     assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}
 
 
 def test_it_with_nothing_just_controlled_changes_nothing(monkeypatch, chat_route):
-    """Two units and no note of either: ONE short question, nothing sent. "turn it off" alone is not the fast path's at all."""
+    """Two units and no note of either: ONE short question, nothing sent; "turn it off" alone is asked about, never guessed."""
     house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner"), _unit(LOFT, "Loft Air Conditioner")])
     out = chat_route("make it cooler")
     assert out["response"] == "Which room — the study or the loft?"
-    assert chat_route("turn it off")["response"] == "BRAIN"
+    assert chat_route("turn it off")["response"] == intent_router.WHICH_DEVICE
     assert house.sent == []
 
 
@@ -550,3 +557,172 @@ def test_the_brain_lane_wraps_every_reply_with_the_echo_net(fresh_it):
 
 async def _collect(agen):
     return [d async for d in agen]
+
+
+# ── the router head cannot veto a "turn it off" whose "it" RESOLVED (review of #3040) ─────────────────────────────────────────
+def _head_vetoes_turn_it_off(monkeypatch):
+    monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "on")
+    monkeypatch.setattr(fast_tiers, "intent_gate", lambda name, text, lane="": text not in ("turn it off", "switch it off"))
+
+
+@pytest.mark.parametrize("said", ["turn it off", "switch it off"])
+def test_gate_on_a_remembered_it_acts(monkeypatch, chat_route, said):
+    house = _House(monkeypatch, ONE)
+    _head_vetoes_turn_it_off(monkeypatch)
+    assert chat_route("turn on the air con")["response"] == "Turned Study Air Conditioner on."
+    assert chat_route(said)["response"] == "Turned Study Air Conditioner off."
+    assert house.sent[-1] == {"entity_id": STUDY, "action": "turn_off"}
+
+
+@pytest.mark.parametrize("said", ["turn it off", "switch it off"])
+def test_gate_on_nothing_remembered_the_head_decides_as_on_main(monkeypatch, chat_route, said):
+    house = _House(monkeypatch, ONE)
+    _head_vetoes_turn_it_off(monkeypatch)
+    assert chat_route(said)["response"] == "BRAIN"                       # vetoed: the brain, as on main; nothing asked
+    assert house.sent == [] and conversation_context._WHICH_BY_PERSON == {}
+
+
+def test_gate_exemption_needs_the_record_to_resolve(monkeypatch):
+    _head_vetoes_turn_it_off(monkeypatch)
+
+    def check(remembered):
+        conversation_context.bind_turn(USER, "t-gate-session")
+        if remembered:
+            conversation_context.remember_device(USER, [STUDY], "turn_on")
+        return fast_tiers.keyword_intent_allowed("smart_home", "switch it off", lane="chat")
+
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", type(conversation_context._DEVICE_BY_PERSON)())
+    assert contextvars.copy_context().run(check, True) is True
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", type(conversation_context._DEVICE_BY_PERSON)())
+    assert contextvars.copy_context().run(check, False) is False
+
+
+# ── a bare "turn it off" with nothing remembered: "Which device?" only when nothing else would take it (review of #3040) ──────
+@pytest.mark.parametrize("said", ["turn it off", "turn it on", "switch it off", "could you turn it off please"])
+def test_nothing_active_nothing_remembered_asks_which_device(monkeypatch, chat_route, said):
+    house = _House(monkeypatch, ONE)
+    assert chat_route(said, session="t-ac-which")["response"] == intent_router.WHICH_DEVICE
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}
+
+
+@pytest.mark.parametrize("said, answer, action", [("turn it off", "the air con", "turn_off"), ("turn it on", "the AC", "turn_on"),
+                                                  ("switch it off", "the desk lamp", "turn_off")])
+def test_the_answer_acts_through_the_normal_path(monkeypatch, chat_route, said, answer, action):
+    house = _House(monkeypatch, ONE)
+    chat_route(said, session="t-ac-which")
+    chat_route(answer, session="t-ac-which")
+    eid = LAMP["entity_id"] if "lamp" in answer else STUDY
+    assert house.sent == [{"entity_id": eid, "action": action}]
+    chat_route(answer, session="t-ac-which")                    # the question was answered: the same words again do nothing
+    assert house.sent == [{"entity_id": eid, "action": action}] and conversation_context._WHICH_BY_PERSON == {}
+
+
+def test_the_answer_goes_through_the_home_control_gate(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    assert chat_route("turn it off", session="t-ac-which")["response"] == intent_router.WHICH_DEVICE
+    _refused_level(monkeypatch)
+    out = chat_route("the air con", session="t-ac-which")["response"]
+    assert out != "Turned Study Air Conditioner off." and house.sent == []
+    assert conversation_context._DEVICE_BY_PERSON == {}
+
+
+def test_gate_on_the_answer_is_not_vetoed(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "on")
+    monkeypatch.setattr(fast_tiers, "intent_gate", lambda name, text, lane="": text != "the air con")
+    assert chat_route("turn it off", session="t-ac-which")["response"] == intent_router.WHICH_DEVICE
+    assert chat_route("the air con", session="t-ac-which")["response"] == "Turned Study Air Conditioner off."
+    assert house.sent == [{"entity_id": STUDY, "action": "turn_off"}]
+
+
+def test_the_question_lasts_one_turn(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn it off", session="t-ac-which")
+    chat_route("what time is it", session="t-ac-which")
+    chat_route("the air con", session="t-ac-which")
+    assert house.sent == [] and conversation_context._WHICH_BY_PERSON == {}
+
+
+def test_the_question_belongs_to_its_conversation_and_person(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn it off", session="t-ac-which")
+    assert chat_route("the air con", session="t-ac-which-2")["response"] == "BRAIN"
+    chat_route("turn it off", session="t-ac-which")
+    assert chat_route("the air con", session="t-ac-which", user="member-ac-other")["response"] == "BRAIN"
+    assert house.sent == []
+
+
+def test_a_voice_or_unbound_turn_keeps_mains_reading():
+    """No typed-chat turn bound (the voice lane): "turn it off" is not claimed here, exactly as on main."""
+    assert contextvars.copy_context().run(lambda: intent_router.detect_intent("turn it off", log_miss=False)) is None
+
+
+def test_the_volume_reading_of_turn_it_down_still_wins(chat_route):
+    def run():
+        conversation_context.bind_turn(USER, "t-ac-which")
+        return intent_router.detect_intent("turn it down", log_miss=False, user_id=USER)
+
+    intent = contextvars.copy_context().run(run)
+    assert intent is not None and intent.name == "music_control"
+
+
+# what is RINGING or PLAYING keeps the turn for the brain, as on main (the real check, its sources faked)
+class _Db:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def _real_running(monkeypatch, *, timer=False, alarm=False, music="idle"):
+    import alarms
+    import db_pool
+    import music_service
+    import time as _time
+
+    monkeypatch.setattr(intent_router, "_something_running_now", _REAL_RUNNING)
+    monkeypatch.setattr(skybridge_service._timers, "all_live",
+                        lambda: [{"expires_at": _time.time() + (-1 if timer else 300), "label": "test"}])
+    monkeypatch.setattr(alarms, "enabled", lambda: True)
+
+    async def active(db):
+        return [{"id": "alarm-test-1"}] if alarm else []
+
+    async def now_playing(player_id=""):
+        return {"state": music}
+
+    monkeypatch.setattr(alarms, "active", active)
+    monkeypatch.setattr(db_pool, "get_db_ctx", lambda: _Db())
+    monkeypatch.setattr(music_service, "now_playing", now_playing)
+
+
+_REAL_RUNNING = intent_router._something_running_now
+
+
+@pytest.mark.parametrize("what", [{"alarm": True}, {"timer": True}, {"music": "playing"}])
+def test_something_ringing_or_playing_leaves_turn_it_off_to_the_brain(monkeypatch, chat_route, what):
+    house = _House(monkeypatch, ONE)
+    _real_running(monkeypatch, **what)
+    assert chat_route("turn it off", session="t-ac-which")["response"] == "BRAIN", what
+    assert house.sent == [] and conversation_context._WHICH_BY_PERSON == {}
+
+
+def test_nothing_ringing_or_playing_asks(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    _real_running(monkeypatch, music="paused")
+    assert chat_route("turn it off", session="t-ac-which")["response"] == intent_router.WHICH_DEVICE
+    assert house.sent == []
+
+
+def test_an_unknown_state_leaves_it_to_the_brain(monkeypatch, chat_route):
+    import music_service
+
+    _House(monkeypatch, ONE)
+    _real_running(monkeypatch)
+
+    async def broken(player_id=""):
+        raise RuntimeError("music server unreachable")
+
+    monkeypatch.setattr(music_service, "now_playing", broken)
+    assert chat_route("turn it off", session="t-ac-which")["response"] == "BRAIN"
