@@ -7671,8 +7671,8 @@ async def _something_running_now(user_id: str) -> bool:
     try:
         import skybridge_service as _sky
 
-        live = await asyncio.to_thread(_sky._timers.all_live)
-        if any(float(t.get("expires_at") or 0) <= time.time() for t in live):
+        # the timer store's own public read (what the wall panel shows): a finished, unacknowledged timer is "ringing"
+        if any(str(t.get("status") or "") == "ringing" for t in await asyncio.to_thread(_sky.all_active_timers)):
             return True
         import alarms as _alarms
 

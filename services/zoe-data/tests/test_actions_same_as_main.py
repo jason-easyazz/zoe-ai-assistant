@@ -128,6 +128,7 @@ MUSIC_NOT_RECORDED = {
                                                "music_playlists", "music_recently_played", "music_recommendations", "music_search")},
     (_ROUTER, "_music_assistant_now_playing", _MUSIC): _READ, (_ROUTER, "_execute_music_setup", _MUSIC): _READ,
     ("routers/panel_config.py", "_known_player_ids", _MUSIC): _READ, ("routers/voice_tts.py", "_media_playing", _MUSIC): _READ,
+    (_ROUTER, "_something_running_now", _MUSIC): _READ,      # is music playing? (a bare "turn it off" is then the brain's, #3040)
     ("routers/music_setup.py", "setup_catalogue", _MUSIC): _READ, ("routers/music_setup.py", "setup_form", _MUSIC): _SETUP,
     ("routers/music_setup.py", "setup_save", _MUSIC): _SETUP, ("routers/music_setup.py", "setup_start", _MUSIC): _SETUP,
     ("routers/handoff.py", "handoff_start", _MUSIC): _SETUP,

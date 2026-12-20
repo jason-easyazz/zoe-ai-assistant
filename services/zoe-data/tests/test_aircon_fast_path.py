@@ -679,11 +679,10 @@ def _real_running(monkeypatch, *, timer=False, alarm=False, music="idle"):
     import alarms
     import db_pool
     import music_service
-    import time as _time
 
     monkeypatch.setattr(intent_router, "_something_running_now", _REAL_RUNNING)
-    monkeypatch.setattr(skybridge_service._timers, "all_live",
-                        lambda: [{"expires_at": _time.time() + (-1 if timer else 300), "label": "test"}])
+    monkeypatch.setattr(skybridge_service, "all_active_timers",
+                        lambda: [{"status": "ringing" if timer else "running", "label": "test"}])
     monkeypatch.setattr(alarms, "enabled", lambda: True)
 
     async def active(db):
