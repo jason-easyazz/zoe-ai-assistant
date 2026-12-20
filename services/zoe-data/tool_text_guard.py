@@ -15,9 +15,15 @@ one-shot output are identical. Tool sentinels (``__TOOL__:`` / ``__THINKING__:``
 
 A second net, same place (2026-12-20): a reply that only READS BACK a device command ("Turn on the Bedroom Air Conditioner.",
 "Make it cooler.") to someone who just gave one. The brain did nothing (no tool ran) and answered with an instruction; the
-person heard their own request as if it were the answer. Such a reply becomes ``ECHO_LINE``. Only when the person's words were
-a device command and the reply is ONE short imperative sentence naming a device (or "it"), and no tool ran this turn; a question
-back ("Turn it on?") and every other reply pass untouched. When the person's words were not such a command nothing is held.
+person heard their own request as if it were the answer. Such a reply becomes ``ECHO_LINE`` only when BOTH hold, and no tool ran:
+  1. the person's turn was a DEVICE command: it opens with a command verb and, after the verb, names a device / climate unit
+     ("turn off the AC", "set the air con to 23"), or says "it"/"them" while "it" is a device this person really controlled in
+     this conversation (``conversation_context.recall_device``; looked up only for a verb-led "it" turn);
+  2. the reply reads it back: ONE short imperative sentence with a command verb that names a device after the verb, or says
+     "it"/"them" with an on/off / warmer / cooler / degrees change ("Turn it off.", "Make it cooler.").
+Anything else passes untouched: "Make it rhyme." after "turn it into a poem", a question back ("Turn it on?"), a device named
+in a reply to a turn that was not about one. When in doubt nothing is replaced (the write-claim guard still stops a false "I did
+it"). An ordinary chat turn pays one anchored regex match on the person's words and is never held.
 
 Stdlib only; never raises into a turn.
 """
@@ -46,9 +52,13 @@ _FENCE_LINE_RE = re.compile(r"^\s*```[A-Za-z]*\s*$")
 ECHO_LINE = "I couldn't do that, so nothing has changed."
 _ECHO_VERBS = ("turn", "switch", "set", "make", "put", "dim", "brighten")
 _ECHO_VERB = r"(?:turn|switch|set|make|put|dim|brighten)"
+#: a device / climate unit named (after the command verb, so the verb "switch" is never its own device)
 _ECHO_DEVICE_RE = re.compile(
-    r"\b(?:lights?|lamps?|switch(?:es)?|plugs?|fans?|heaters?|heating|cooling|air[\s-]?con\w*|thermostat|temperature|degrees?"
-    r"|warmer|cooler|hotter|colder|it|them)\b|(?<![a-z0-9])a[./]?c(?![a-z0-9])", re.IGNORECASE)
+    r"\b(?:lights?|lamps?|switch(?:es)?|plugs?|fans?|heaters?|heating|cooling|air[\s-]?con\w*|thermostat|temperature)\b"
+    r"|(?<![a-z0-9])a[./]?c(?![a-z0-9])", re.IGNORECASE)
+_ECHO_PRONOUN_RE = re.compile(r"\b(?:it|them)\b", re.IGNORECASE)
+#: what a device command read back with "it" changes ("Turn it off.", "Make it cooler.")
+_ECHO_CHANGE_RE = re.compile(r"\b(?:on|off|warmer|cooler|hotter|colder|degrees?)\b", re.IGNORECASE)
 _ECHO_USER_RE = re.compile(
     r"^\s*(?:(?:please|zoe|hey|ok|okay|can you|could you|would you|will you)[,\s]+)*" + _ECHO_VERB + r"\b", re.IGNORECASE)
 #: one short imperative sentence: a command verb, no other sentence, no question mark
@@ -56,14 +66,41 @@ _ECHO_REPLY_RE = re.compile(r"^\s*(?:please\s+)?" + _ECHO_VERB + r"\b[^.!?\n]{0,
 _ECHO_LEAD_RE = re.compile(r"^\s*(?:please\s*)?([a-z]*)$", re.IGNORECASE)
 
 
+def _remembered_device() -> bool:
+    """Is "it" a device this turn's person really controlled in this conversation (``conversation_context``)? Never raises."""
+    try:
+        import conversation_context     # already loaded by the chat route / intent router; asked only on a verb-led "it" turn
+
+        return bool(conversation_context.recall_device()[0])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def user_gave_device_command(user_text: str) -> bool:
-    """Were the person's words a device command ("turn off the AC", "make it cooler")? Pure."""
-    return bool(user_text and _ECHO_USER_RE.match(user_text) and _ECHO_DEVICE_RE.search(user_text))
+    """Were the person's words a device command ("turn off the AC"; "make it cooler" while "it" is a device)? Pure but for the
+    one "it" lookup, which only a verb-led turn saying "it"/"them" and naming no device makes."""
+    m = _ECHO_USER_RE.match(user_text or "")
+    if not m:
+        return False
+    rest = user_text[m.end():]
+    if _ECHO_DEVICE_RE.search(rest):
+        return True
+    return bool(_ECHO_PRONOUN_RE.search(rest)) and _remembered_device()
+
+
+def _reply_reads_back(reply: str) -> bool:
+    """Is ``reply`` one short imperative naming a device ("Turn on the Study Air Conditioner.") or "it" with an on/off /
+    temperature change ("Turn it off.", "Make it cooler.")? Pure."""
+    m = _ECHO_REPLY_RE.match(reply or "")
+    if not m:
+        return False
+    rest = re.sub(r"^\s*(?:please\s+)?[a-z]+", "", reply, count=1, flags=re.IGNORECASE)
+    return bool(_ECHO_DEVICE_RE.search(rest) or (_ECHO_PRONOUN_RE.search(rest) and _ECHO_CHANGE_RE.search(rest)))
 
 
 def is_command_echo(reply: str, user_text: str) -> bool:
-    """Is ``reply`` only a device command read back to someone who gave one? Pure."""
-    return bool(user_gave_device_command(user_text) and _ECHO_REPLY_RE.match(reply or "") and _ECHO_DEVICE_RE.search(reply or ""))
+    """Is ``reply`` only a device command read back to someone who gave one?"""
+    return bool(_reply_reads_back(reply) and user_gave_device_command(user_text))
 
 
 def _could_still_echo(text: str) -> bool:
@@ -112,7 +149,7 @@ async def _echo_stream(inner: AsyncIterator[str]) -> AsyncIterator[str]:
                 held.clear()
         if held:
             text = "".join(held)
-            if _ECHO_REPLY_RE.match(text) and _ECHO_DEVICE_RE.search(text):
+            if _reply_reads_back(text):
                 logger.warning("COMMAND_ECHO_BLOCKED replaced=True")
                 yield ECHO_LINE
             else:

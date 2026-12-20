@@ -16,6 +16,7 @@ Every device, entity id, room and person here is invented.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 
 import pytest
 
@@ -466,23 +467,44 @@ def test_the_head_cannot_veto_a_named_climate_command(monkeypatch):
 
 
 # ── (d) never a command read back as the reply ───────────────────────────────────────────────────────────────────────────────
-ECHOES = [("turn off the AC", "Turn on the Study Air Conditioner."), ("turn it off", "Turn off the Study Air Conditioner."),
-          ("make it cooler", "Make it cooler."), ("set the air con to 23", "Set the air conditioner to 23 degrees.")]
-NOT_ECHOES = [("turn off the AC", "Turn it on?"),                                 # a question back is fine
-              ("turn off the AC", "I can't control that one yet, so nothing has changed."),
-              ("how do I reset my router", "Turn it off, wait ten seconds, then turn it on again."),
-              ("what should I do before bed", "Turn off the lights."),            # not a command from the person
-              ("turn off the AC", "Turn on the Study Air Conditioner. Then tell me if it's cold.")]
+# (said, reply, "it" is the study unit for this person in this conversation)
+ECHOES = [("turn off the AC", "Turn on the Study Air Conditioner.", False),        # named unit, the wrong direction read back
+          ("turn it off", "Turn off the Study Air Conditioner.", True),
+          ("make it cooler", "Make it cooler.", True),
+          ("set the air con to 23", "Set the air conditioner to 23 degrees.", False)]
+NOT_ECHOES = [("turn off the AC", "Turn it on?", False),                           # a question back is fine
+              ("turn off the AC", "I can't control that one yet, so nothing has changed.", False),
+              ("how do I reset my router", "Turn it off, wait ten seconds, then turn it on again.", False),
+              ("what should I do before bed", "Turn off the lights.", False),       # not a command from the person
+              ("turn off the AC", "Turn on the Study Air Conditioner. Then tell me if it's cold.", False),
+              ("turn it off", "Turn off the Study Air Conditioner.", False),        # no "it" in this conversation: not device-shaped
+              ("make it cooler", "Make it cooler.", False)]
 
 
-@pytest.mark.parametrize("said, reply", ECHOES)
-def test_a_command_read_back_becomes_the_honest_line(said, reply):
-    assert tool_text_guard.guard_echo_text(reply, said) == tool_text_guard.ECHO_LINE
+def _in_turn(remembered, fn):
+    """Run ``fn`` inside one typed-chat turn of USER (its own context: the turn binding never leaks into another test)."""
+    def run():
+        conversation_context.bind_turn(USER, "t-echo-session")
+        if remembered:
+            conversation_context.remember_device(USER, [STUDY], "turn_on")
+        return fn()
+
+    return contextvars.copy_context().run(run)
 
 
-@pytest.mark.parametrize("said, reply", NOT_ECHOES)
-def test_other_replies_are_untouched(said, reply):
-    assert tool_text_guard.guard_echo_text(reply, said) == reply
+@pytest.fixture
+def fresh_it(monkeypatch):
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", type(conversation_context._DEVICE_BY_PERSON)())
+
+
+@pytest.mark.parametrize("said, reply, remembered", ECHOES)
+def test_a_command_read_back_becomes_the_honest_line(said, reply, remembered, fresh_it):
+    assert _in_turn(remembered, lambda: tool_text_guard.guard_echo_text(reply, said)) == tool_text_guard.ECHO_LINE
+
+
+@pytest.mark.parametrize("said, reply, remembered", NOT_ECHOES)
+def test_other_replies_are_untouched(said, reply, remembered, fresh_it):
+    assert _in_turn(remembered, lambda: tool_text_guard.guard_echo_text(reply, said)) == reply
 
 
 def test_a_tool_that_ran_keeps_its_reply():
@@ -498,12 +520,12 @@ async def _stream(chunks, said):
     return "".join([d async for d in tool_text_guard.guard_stream(gen(), said)])
 
 
-@pytest.mark.parametrize("said, reply", ECHOES + NOT_ECHOES)
-def test_stream_equals_one_shot_at_every_cut(said, reply):
-    want = tool_text_guard.guard_echo_text(reply, said)
+@pytest.mark.parametrize("said, reply, remembered", ECHOES + NOT_ECHOES)
+def test_stream_equals_one_shot_at_every_cut(said, reply, remembered, fresh_it):
+    want = _in_turn(remembered, lambda: tool_text_guard.guard_echo_text(reply, said))
     for cut in range(1, len(reply)):
-        assert asyncio.run(_stream([reply[:cut], reply[cut:]], said)) == want, (reply, cut)
-    assert asyncio.run(_stream(list(reply), said)) == want
+        assert _in_turn(remembered, lambda: asyncio.run(_stream([reply[:cut], reply[cut:]], said))) == want, (reply, cut)
+    assert _in_turn(remembered, lambda: asyncio.run(_stream(list(reply), said))) == want
 
 
 def test_a_tool_sentinel_in_the_stream_releases_the_reply():
@@ -511,7 +533,7 @@ def test_a_tool_sentinel_in_the_stream_releases_the_reply():
     assert got == "__TOOL__:homeTurn on the Study Air Conditioner."
 
 
-def test_the_brain_lane_wraps_every_reply_with_the_echo_net():
+def test_the_brain_lane_wraps_every_reply_with_the_echo_net(fresh_it):
     """The one place every brain turn ends (``brain_dispatch``): the one-shot form replaces an echo when nothing was written."""
     import write_receipts
 
@@ -522,7 +544,7 @@ def test_the_brain_lane_wraps_every_reply_with_the_echo_net():
     async def gen():
         yield "Make it cooler."
 
-    streamed = "".join(asyncio.run(_collect(brain_dispatch._claim_guarded(gen(), "make it cooler", USER, {}))))
+    streamed = _in_turn(True, lambda: "".join(asyncio.run(_collect(brain_dispatch._claim_guarded(gen(), "make it cooler", USER, {})))))
     assert streamed == tool_text_guard.ECHO_LINE
 
 

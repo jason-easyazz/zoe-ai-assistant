@@ -1113,7 +1113,7 @@ def _claim_guarded_text(reply: str, message: str, user_id: str, started: float, 
         import tool_text_guard
         import write_receipts
 
-        reply = tool_text_guard.guard_echo_text(reply, message, acted=write_receipts.has(user_id, started))
+        reply = tool_text_guard.guard_echo_text(reply, message, acted=bool(write_receipts.since(user_id, started)))  # ANY receipt, a device switch included
     except Exception:  # noqa: BLE001
         pass
     try:
