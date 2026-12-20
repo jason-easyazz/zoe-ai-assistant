@@ -86,4 +86,25 @@ Deep dive over 72 household voice turns (2026-11-17 .. 12-04): 13 `released_max`
 | `ZOE_BRAIN_SLOT_HOLD_WHILE_HOT` (+ `ZOE_BRAIN_SLOT_HOLD_MAX_S`, default 1800) | `max_defer_s` never releases a post-turn helper while the conversation is hot | 13 `released_max` bursts swapping the conversation out mid-pause |
 | `ZOE_BRAIN_SCHEDULER=enforce` (existing) | a refused daytime idle call is now an `httpx.ConnectError`, so `night_mind` / `omi_day_review` take their "model unreachable, retry" path | enforce was unsafe for transport-only `except` clauses |
 
-`brain_scheduler.STATS["idle_runs"]` also counts idle calls that reach the slot (a counter only; the per-member roster that reads it is a separate PR).
+`brain_scheduler.STATS["idle_runs"]` also counts idle calls that reach the slot (the per-member roster below reads it).
+
+## Addendum 2026-12-05, part 2: member roster, warm memo, fixed voice tool set (all flags default OFF)
+
+Deep dive over 72 household voice turns (2026-11-17 .. 12-04): 39/72 re-prefilled >= 200 tokens, 17/72 >= 1000, 62 s of avoidable
+prefill (0.86 s per turn) plus 8.7 s queued behind cold warms. Live prefill rate is 640-700 tok/s (1,142 tok = 1.78 s; 6,250 = 9.06 s).
+
+| flag | what it does | cause it removes |
+|---|---|---|
+| `ZOE_PREFIX_PREWARM_MEMBERS` | `brain_prefix_keeper` warms one prefix-only `--cache-ram` entry per enrolled adult (consented acting-model voice profile + `manner_block.is_adult`, max 4) with a one-token spill after each (llama-server saves the slot only when the next task would lose most of it or the cache holds a better start: server-slot-sched.cpp ~411-416, 454), then leaves the likely speaker or the guest in the slot. Runs after a brain restart (`/slots` `id_task` went backwards or never ran), after an idle brain job (the 21:00 composer, night passes; `brain_scheduler.STATS["idle_runs"]`), when a member's envelope key changes (checked every 10 min) and after a member's own conversation consumed their entry. Also persists the warm memo (`warm_memo.py`, `~/.zoe/warm-memo.json`: size + card version + a digest of two envelope lines, no words) so a zoe-data restart does not repeat the first warm. Flag off, every entry point it adds (wake warm, turn, forget and member delete, start-up, keeper tick) makes ONE flag read and nothing more (no import, await, stat or lookup); files a flag-on run left (tombstones, warmed marker, warm memo; ids and numbers, no words) are not touched while it is off, except that a member delete removes that member's warm-memo row on its existing worker-thread hop (the owner's forget rules, 2026-12-16). `brain_slot_guard.background_slot` does one integer compare when off. A failed member warm or spill backs the roster off for `ROSTER_MEMBER_GAP_S`. | 11/26 first turns warmed as a guest (12 h memo cap): 31.5 s + 8.7 s queued; 162/183 warm repeats |
+| `ZOE_BRAIN_VOICE_TOOLSET` (sidecar) | timers, lists, reminders, home, media always disclosed, in that order, after the core | 6 first-turn tool unlocks (0.57 s avg) + 9 mid-session growths (1.07 s avg) |
+
+Memory: an entry at ~4.6k tokens is ~49 MiB (Gemma 4 E4B: 24 own-KV layers, 4 global x 8,704 B/token kept in full + 20 SWA x 1,088
+B/token for the last 512 positions only, q8_0 K/V); 4 members + guest ~245 MiB inside the existing `--cache-ram 512`. Watch
+`journalctl --user -u llama-server | grep -c "removing oldest entry"` (0 since 11-21 before this).
+
+The recurring 388/488/466-token chain with no `BRAIN_SCHED` line was the nightly `self-hosted-tests.yml` run reaching the live brain
+from tests (all 6 occurrences 22-38 min after the job started). `services/zoe-data/tests/live_brain_guard.py` (installed by the
+suite's conftest) now refuses any real generation request to loopback :11434 from a test and names the test in the run summary.
+
+The restore cliff itself (saved states keep only 512 SWA positions under `--swa-full`) is a llama.cpp patch:
+`scripts/setup/llama-patches/` (separate PR, brain-window gated).
