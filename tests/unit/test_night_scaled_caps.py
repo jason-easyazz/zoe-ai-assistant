@@ -4,6 +4,8 @@ FakeHost, the profile tests' FakeProxy): no model, no server, no network.
 """
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -12,6 +14,7 @@ import pytest
 pytestmark = pytest.mark.ci_safe
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services" / "zoe-data"))
 import test_night_profiles as P  # noqa: E402
 from test_night_profiles import _fresh_proxies  # noqa: E402,F401 - autouse: a fresh FakeProxy list
 from test_night_window import _private_locks  # noqa: E402,F401 - autouse: private lock paths
@@ -131,14 +134,106 @@ def test_after_the_26b_jobs_the_extra_env_is_cleared_for_the_12b_and_the_4b(tmp_
     assert w.job_extra_env == {} and "ZOE_DIGEST_DECODE_TOK_S" not in w.job_env(cfg.live_health_port, "", 1)
 
 
-@pytest.mark.parametrize("cli", ["zoe-night-mind.py", "zoe-self-review.py", "zoe-omi-day-review.py"])
-def test_each_thinking_job_cli_takes_think_tokens_and_hands_it_to_its_planner(cli):
-    src = (P.REPO / "scripts" / "maintenance" / cli).read_text()
-    assert '"--think-tokens", type=int, default=0' in src and "think_tokens=" in src and "args.think_tokens" in src
+def _cli(name):
+    spec = importlib.util.spec_from_file_location("cli_" + name.replace("-", "_"), P.REPO / "scripts" / "maintenance" / (name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def test_struggle_proposals_takes_its_per_call_bound_from_the_window():
-    src = (P.REPO / "scripts" / "maintenance" / "zoe-struggle-proposals.py").read_text()
-    assert '"--per-call-s", type=float, default=90.0' in src and "per_call_s" in src
-    mod = (P.REPO / "services" / "zoe-data" / "struggle_proposals.py").read_text()
-    assert "summarise(items, llm, budget_s=budget_s, per_call_s=per_call_s)" in mod and "per_call_s: float = 90.0" in mod
+async def _noop(*_a, **_k):
+    return None
+
+
+def _no_db(monkeypatch):
+    """The pool is the far edge of the CLIs below: replaced by a no-op (nothing connects)."""
+    import db_pool
+
+    monkeypatch.setattr(db_pool, "init_pool", _noop)
+    monkeypatch.setattr(db_pool, "close_pool", _noop)
+
+
+THINK = 777        # not the default (0), not the window's 816: only a real pass-through can deliver it
+
+
+def test_night_mind_hands_think_tokens_to_its_planner(monkeypatch):
+    import night_mind as nm
+
+    seen = []
+
+    async def probe(cfg):                      # the far edge: the planner's own Config, as the model probe receives it
+        seen.append(cfg)
+        return False, "stop here"
+    monkeypatch.setattr(nm, "probe_model", probe)
+    cli = _cli("zoe-night-mind")
+    base = ["--model-url", "http://127.0.0.1:9", "--user", "demo_member", "--ctx-tokens", "3000"]      # a small slot, so the room is what binds the chunk
+    for extra in ([], ["--think-tokens", str(THINK)]):
+        code, summary = asyncio.run(cli.amain(base + extra))
+        assert code == 2 and summary["status"] == "llm_unreachable"
+    plain, thinking = seen
+    assert plain.think_tokens == 0 and thinking.think_tokens == THINK
+    assert thinking.chunk_budget < plain.chunk_budget        # the room comes off each chunk's share, so a thinking night plans smaller chunks
+
+
+def test_self_review_hands_think_tokens_to_its_budget(monkeypatch):
+    import self_review as sr
+
+    _no_db(monkeypatch)
+    seen = []
+
+    async def run_night(inp, *, llm, budget, **_kw):
+        seen.append(budget)
+        return {"status": "ok", "turns_household": 1}
+
+    async def rows(*_a, **_k):
+        return []
+    monkeypatch.setattr(sr, "run_night", run_night)
+    monkeypatch.setattr(sr, "load_chat_rows", rows)
+    monkeypatch.setattr(sr, "load_struggles", rows)
+    monkeypatch.setattr(sr, "flue_replies", lambda *_a, **_k: [])
+    monkeypatch.setattr(sr, "read_log_segments", lambda *_a, **_k: [])
+    cli = _cli("zoe-self-review")
+    for extra in ([], ["--think-tokens", str(THINK)]):
+        code, _s = asyncio.run(cli.amain(["--no-model", "--dry-run"] + extra))
+        assert code == 0
+    plain, thinking = seen
+    assert plain.think_tokens == 0 and thinking.think_tokens == THINK
+    assert thinking.estimate_s(0, 100) > plain.estimate_s(0, 100)     # and each call's time estimate carries it
+
+
+def test_day_review_hands_think_tokens_to_its_planner(monkeypatch):
+    import omi_day_review as dr
+
+    _no_db(monkeypatch)
+    seen = []
+
+    async def review_member(uid, cfg, **_kw):
+        seen.append(cfg)
+        return []
+    monkeypatch.setattr(dr, "review_member", review_member)
+    cli = _cli("zoe-omi-day-review")
+    for extra in ([], ["--think-tokens", str(THINK)]):
+        code, _s = asyncio.run(cli.amain(["--model-url", "http://127.0.0.1:9", "--user", "demo_member", "--dry-run", "--ctx-tokens", "3000"] + extra))
+        assert code == 0
+    plain, thinking = seen
+    assert plain.think_tokens == 0 and thinking.think_tokens == THINK
+    assert thinking.chunk_tokens < plain.chunk_tokens                  # the room comes off each chunk's share of the slot
+
+
+def test_struggle_proposals_hands_its_per_call_and_total_bounds_to_the_pass(monkeypatch):
+    import struggle_proposals as sp
+
+    _no_db(monkeypatch)
+    seen = []
+
+    async def run_pass(**kw):
+        seen.append(kw)
+        return {"status": "ok"}
+    monkeypatch.setattr(sp, "run_pass", run_pass)
+    cli = _cli("zoe-struggle-proposals")
+    base = ["--no-model", "--model-url", "http://127.0.0.1:9"]
+    for extra in ([], ["--per-call-s", "333", "--budget-s", "444"]):
+        assert asyncio.run(cli.amain(base + extra))[0] == 0
+    plain, scaled = seen
+    assert plain["budget_s"] == 240.0 and plain.get("per_call_s", 90.0) == 90.0           # main's bounds, untouched without the window's arguments
+    assert scaled["budget_s"] == 444.0 and scaled["per_call_s"] == 333.0
