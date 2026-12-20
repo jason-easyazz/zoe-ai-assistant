@@ -324,9 +324,9 @@ async def _measure(member: str, wait_s: float | None, gap_s: float) -> dict:
     envelope: dict = {}
     orig_note = zfc._note_turn_envelope
 
-    def _note(uid, session_id, outbound):
+    def _note(uid, session_id, outbound, *args, **kwargs):   # the turn path passes more than these three (start epoch, memo generation): forward them all
         envelope.update(zfc._leading_envelope_lines(outbound))
-        return orig_note(uid, session_id, outbound)
+        return orig_note(uid, session_id, outbound, *args, **kwargs)
 
     zfc._note_turn_envelope = _note
     zfc._log_prompt_cache = _spy
