@@ -497,30 +497,122 @@ async def test_a_turn_answered_before_note_turn_still_beats_the_old_card(monkeyp
     assert not wire and PANEL not in pc._tasks
 
 
-def test_a_speculative_turn_offers_a_card_only_after_its_verdict_released_the_screen():
-    """On a speculative turn (ZOE_SPECULATIVE_TURN) the card is offered only after ``_finish_panel_screen`` waited for the
-    commit, and only when the verdict released the screen: no card before a commit, nothing on a cancel. With the compose
-    flag off the offer is not reached at all (the turn's one flag read, ``_pc_on``).
+def _real_turn_harness(monkeypatch, tmp_path):
+    """test_voice_human_feel's harness: the REAL voice_turn_stream -> voice_command -> chat-tier body, only STT / TTS / push
+    / the brain faked (its module fixture's resets done here, since a fixture does not travel with an import)."""
+    import test_voice_human_feel as hf
+    import voice_ack_bank
+    import voice_spacer
+    import voice_turn_mailbox as mailbox
 
-    Negative control run: the ``if _pc_on and _ui_allowed():`` guard removed -> red.
+    monkeypatch.setenv("ZOE_ACK_CACHE_DIR", str(tmp_path / "acks"))
+    voice_spacer.reset()
+    voice_ack_bank.reset()
+    mailbox.speaker_claims.reset()
+    mailbox.played_reports.reset()
+    return hf
+
+
+@pytest.mark.parametrize("action", ["cancel", "commit"])
+def test_a_speculative_turn_offers_a_card_only_after_its_verdict_released_the_screen(monkeypatch, tmp_path, action):
+    """A REAL speculative turn (ZOE_SPECULATIVE_TURN) through voice_turn_stream -> voice_command's chat body, driven by
+    test_voice_human_feel's harness (only STT / TTS / push / the brain are faked), the verdict arriving after the brain
+    finished: no offer and no card before the verdict; on a cancel no card is ever offered or sent for the turn;
+    on a commit the card is offered after the verdict released the screen and goes out as one ``panel_card`` frame.
+
+    Negative controls run: the ``_ui_allowed()`` half of the offer guard removed -> the cancel row goes red (offered and
+    sent on a cancelled turn); the offer moved above ``await _finish_panel_screen(final_reply)`` (guard reduced to
+    ``_pc_on``) -> both rows go red (offered before the verdict).
     """
-    from routers import voice_tts
+    import voice_speculation as vs
 
-    src = Path(voice_tts.__file__).read_text(encoding="utf-8")
-    i = src.index("_panel_compose.offer(")
-    guard = src.rfind("if _pc_on and _ui_allowed():", 0, i)
-    assert guard > 0 and i - guard < 120, "the offer sits directly under the verdict guard"
-    assert src.rfind("await _finish_panel_screen(final_reply)", 0, guard) > 0, "after the screen waited for the verdict"
+    hf = _real_turn_harness(monkeypatch, tmp_path)
+    monkeypatch.setenv("ZOE_SPECULATIVE_TURN", "1")
+    monkeypatch.setenv(pc.ENV, "local")
+    marks: list = []
+    real_offer = pc.offer
+
+    def spy_offer(**kw):
+        marks.append("offer")
+        return real_offer(**kw)
+
+    monkeypatch.setattr(pc, "offer", spy_offer)
+    sent = _Sent(monkeypatch)
+    turn_id = "spec0fedcba98765"
+
+    def verdict():
+        gate = vs.get_gate(turn_id)
+        if gate is not None:
+            marks.append(action)
+            gate.resolve(action)
+
+    def brain_started():   # the verdict is timed from the brain's start, so a cold first turn cannot reorder it
+        marks.append("brain")
+        asyncio.get_running_loop().call_later(0.6, verdict)
+
+    seen: list = []
+    app = hf._app(monkeypatch, seen, recorder=hf._Recorder(), text=STEPS[0],
+                  brain_lines=("First, crease the sheet in half.", "Then fold both corners to the middle.",
+                               "Finally, tuck the tail under."), brain_hook=brain_started)
+    import brain_dispatch
+    faked = brain_dispatch.brain_streaming
+
+    async def brain(*a, **k):
+        async for piece in faked(*a, **k):
+            yield piece
+        marks.append("reply")                    # the whole answer is in hand: an offer could be made from here on
+    monkeypatch.setattr(brain_dispatch, "brain_streaming", brain)
+    hf._post(app, speculative=True, turn_id=turn_id)
+    assert marks[:3] == ["brain", "reply", action], f"the reply was complete before the verdict arrived: {marks}"
+    cards = [f for f in sent.frames if f[1] == pc.FRAME]
+    if action == "cancel":
+        assert "offer" not in marks and cards == [], (marks, sent.frames)
+        assert not pc._tasks
+    else:
+        assert marks == ["brain", "reply", "commit", "offer"], "offered once, and only after the verdict released the screen"
+        assert len(cards) == 1 and cards[0][0] == "hall-panel", sent.frames
+        assert cards[0][2]["tree"], cards
+
+
+class _PendingCard:
+    """Stands in for the previous turn's compose task (abandon only asks ``done()`` and calls ``cancel()``)."""
+    cancelled = False
+
+    def done(self):
+        return False
+
+    def cancel(self):
+        self.cancelled = True
+
+
+def test_a_turn_stream_turn_abandons_the_old_card_before_anything_answers(monkeypatch, tmp_path):
+    """Behaviour of the /turn_stream seam, through the real route: a new turn whose transcript is empty answers before
+    ``voice_command`` (so before ``note_turn``) - the previous turn's card still loses: its task is cancelled and its turn
+    is no longer the panel's latest, so a card already past the compose is stale.
+
+    Negative control run: the ``_panel_compose.abandon(panel_id)`` line in ``voice_turn_stream`` removed -> red.
+    """
+    hf = _real_turn_harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(pc.ENV, "local")
+    monkeypatch.delenv("ZOE_STT_EMPTY_REPAIR", raising=False)
+    old = _PendingCard()
+    pc._latest["hall-panel"], pc._tasks["hall-panel"] = "t-old", old
+    seen: list = []
+    frames = hf._post(hf._app(monkeypatch, seen, text=""))
+    assert frames == [{"transcript": "", "done": True, "reply": ""}], "the turn answered without reaching voice_command"
+    assert old.cancelled and "hall-panel" not in pc._tasks
+    assert pc._latest["hall-panel"] != "t-old"
 
 
 def test_every_turn_entry_seam_abandons_the_old_card(monkeypatch):
+    """Structural pin for the /turn and /command seams (the /turn_stream seam is driven behaviourally above), plus the
+    flag-off property: with nothing recorded, abandon does nothing and reads no flag (behaviourally, below)."""
     from routers import voice_tts
 
     src = Path(voice_tts.__file__).read_text(encoding="utf-8")
     for lane in ("turn_stream", "turn", "command"):
         i = src.index(f'panel_id = _lane_panel_id(payload, caller, "{lane}")')
         assert "_panel_compose.abandon(panel_id)" in src[i:i + 400], lane
-    # with the feature off nothing was recorded, so abandon does nothing and reads no flag
     pc.reset()
 
     reads: list = []
@@ -851,9 +943,51 @@ def test_a_fresh_pin_alone_is_not_a_verified_viewer():
     assert voice_tts._compose_viewer_verified(True, None, a) is False
     assert voice_tts._compose_viewer_verified(True, "guest", "guest") is False
     assert voice_tts._compose_viewer_verified(True, "", "") is False
-    src = Path(voice_tts.__file__).read_text(encoding="utf-8")
-    assert "viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope)" in src
-    assert "_voice_member = _claimed" in src, "the viewer's voice is the member the speaker gate accepted this turn"
+
+
+@pytest.mark.parametrize("speaker, pin, expected", [
+    ("verified_member", False, True),
+    ("unverified_voice", False, False),
+    ("guest", False, False),
+    ("none", True, False),
+])
+def test_the_real_turn_hands_offer_the_speaker_gates_viewer(monkeypatch, tmp_path, speaker, pin, expected):
+    """The wiring, driven through the real /turn_stream route (test_voice_stream_speaker_verdict's three speakers): the
+    ``viewer_verified`` the offer receives is True only for the member whose voice claim passed the gate THIS turn. An
+    unverified voice, a guest, and a recent panel PIN session with no voice verdict at all are not.
+
+    Negative control run: the offer's ``viewer_verified=`` passed as ``bool(_ident_for_scope)`` -> the PIN row goes red.
+    """
+    import test_voice_stream_speaker_verdict as sv
+    import routers.voice_tts as vt
+
+    hf = _real_turn_harness(monkeypatch, tmp_path)
+    monkeypatch.setenv(pc.ENV, "local")
+    got: list = []
+    real_offer = pc.offer
+
+    def spy_offer(**kw):
+        got.append(kw["viewer_verified"])
+        return real_offer(**kw)
+
+    monkeypatch.setattr(pc, "offer", spy_offer)
+    _Sent(monkeypatch)
+    seen: list = []
+    app = hf._app(monkeypatch, seen, text=LIST[0], brain_lines=(LIST[1],))
+    if not sv.SPEAKERS.get(speaker, (None, False))[1]:
+        async def refused(*_a, **_k):
+            return None
+        monkeypatch.setattr(vt, "_accepted_voice_claim", refused)
+    if pin:
+        async def pin_member(*_a, **_k):
+            return sv.MEMBER
+        monkeypatch.setattr(vt, "_resolve_fresh_panel_member", pin_member)
+    extras = sv.SPEAKERS[speaker][0] if speaker in sv.SPEAKERS else {}
+    hf._post(app, **extras)
+    assert got == [expected], got
+    if pin:
+        brain_users = [x["user_id"] for x in seen if isinstance(x, dict)]
+        assert brain_users == [sv.MEMBER], f"the PIN session scoped the turn to the member: {seen}"
 
 
 # ── the decline root ─────────────────────────────────────────────────────────
