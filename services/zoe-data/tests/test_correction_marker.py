@@ -336,7 +336,7 @@ async def test_topic_forget_clears_markers_after_its_body_flagged_the_transcript
 
     seen = []
 
-    async def rows(svc, user_id, groups):                     # inside the body, before the transcript rows are flagged
+    async def rows(svc, user_id, groups, *_a):                # inside the body, before the transcript rows are flagged
         seen.append(len(cm.pending(user_id)))
         raise RuntimeError("store down")
     monkeypatch.setattr(forget_topic, "_owned_rows", rows)

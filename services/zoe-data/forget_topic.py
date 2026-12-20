@@ -229,16 +229,26 @@ def _preview(text: str) -> str:
     return p if len(p) <= 80 else p[:77].rstrip() + "…"
 
 
+async def _spend(budget: Optional[list], work: int, fn: Any, *args: Any) -> Any:
+    """``fn(*args)`` (pure CPU) ON the event loop while ``work`` fits what is left of ``budget`` (a forget's one
+    ``provenance_answers.new_inline_budget()``: it is spent), else in a worker thread - ``provenance_answers.twins_of``'s rule. Decided
+    from the size alone, so nothing is copied or scanned on the loop first."""
+    if budget is not None and work <= budget[0]:
+        budget[0] -= work
+        return fn(*args)
+    return await asyncio.to_thread(fn, *args)
+
+
 async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = (),
                       inline_budget: Optional[list] = None) -> list:
     """Every row of the owner's (approved / pending / disputed / superseded) holding the whole topic, or (``also``, a predicate on
     a row's metadata) one named by identity: the memory mirror of a note the forget erases (``_mirrors``). RAISES on a store
     failure: a forget must never be confirmed from a read that did not happen.
 
-    ``values`` (the member's own values for the topic, :func:`value_groups`): each page is tested against every value too, so that
-    page's work (rows x values) runs ON the loop only while it fits what is left of ``inline_budget`` (the forget's one shared
-    ``provenance_answers.new_inline_budget()``, as the history walk and twin scans spend it), else in a worker thread. No ``values``
-    (main's call): main's on-loop scan, unchanged."""
+    ``values`` (the member's own values for the topic, :func:`value_groups`): each page is tested against every value too.
+    Each page's work (rows x (1 + values)) runs ON the loop only while it fits what is left of ``inline_budget`` (the forget's one
+    shared ``provenance_answers.new_inline_budget()``, as the history walk and twin scans spend it), else in a worker thread
+    (:func:`_spend`); no ``inline_budget``: always in a worker thread."""
     out, seen = [], set()
 
     def keep(page: list) -> list:
@@ -258,15 +268,7 @@ async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, va
             page = await svc.list_by_status(user_id=user_id, status=status, limit=1000, offset=offset, strict=True)
             if not page:
                 break
-            if not values:
-                out.extend(keep(page))
-            else:
-                work = len(page) * len(values)
-                if inline_budget is not None and work <= inline_budget[0]:
-                    inline_budget[0] -= work
-                    out.extend(keep(page))
-                else:
-                    out.extend(await asyncio.to_thread(keep, page))
+            out.extend(await _spend(inline_budget, len(page) * (1 + len(values)), keep, page))
             if len(page) < 1000:
                 break
             offset += len(page)
@@ -392,22 +394,18 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     import turn_forget
 
     try:
-        # main's call exactly when there is no note copy to add (recorded callers and stand-ins take three arguments)
-        rows = await (_owned_rows(svc, user_id, groups, also) if also is not None else _owned_rows(svc, user_id, groups))
+        # ONE on-loop allowance for this whole forget (``provenance_answers.new_inline_budget``): the lookup, the value extraction,
+        # the value search, the cap count and the history walk below all spend it; past it each runs in a worker thread (``_spend``),
+        # so no store size holds the loop
+        import provenance_answers
+
+        inline = provenance_answers.new_inline_budget()
+        rows = await _owned_rows(svc, user_id, groups, also, (), inline)
         # The member's own VALUES for the topic ("Earl Grey" for "my favourite tea"), from their own words (the recent turns and the
         # rows found): a row recall serves that names the value but not every topic word is the topic's too.
         evidence = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
         evidence += [getattr(r, "text", "") or "" for r in rows]
-        # ONE on-loop allowance for this whole forget (``provenance_answers.new_inline_budget``): the value extraction, the value
-        # search and the history walk below all spend it; past it each runs in a worker thread, so no store size holds the loop
-        import provenance_answers
-
-        inline = provenance_answers.new_inline_budget()
-        if len(evidence) <= inline[0]:
-            inline[0] -= len(evidence)
-            values = value_groups(groups, evidence)
-        else:
-            values = await asyncio.to_thread(value_groups, groups, evidence)
+        values = await _spend(inline, len(evidence), value_groups, groups, evidence)
         if values:
             rows = await _owned_rows(svc, user_id, groups, also, tuple(values), inline)
     except Exception as exc:  # noqa: BLE001
@@ -415,7 +413,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         res.store_down = True
         return res
     res.found = len(rows)
-    if _too_many(rows, topic_groups(topic, spellings=False), also):
+    if await _too_many(rows, topic_groups(topic, spellings=False), also, inline):
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
     # Each found row's HISTORY (``memory_space.chain_of``, the walk the screen / guardian / "forget it" forgets take) and its
@@ -673,12 +671,16 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     return res
 
 
-def _too_many(rows: list, base_groups: list, also: Any = None) -> bool:
+async def _too_many(rows: list, base_groups: list, also: Any = None, budget: Optional[list] = None) -> bool:
     """THE broad-sweep rule (``MAX_ROWS``): ``_forget`` refuses on it, and ``_refusal`` asks it before a note is touched. It counts
     main's topic matches only (``_base_match`` with ``base_groups`` = ``topic_groups(topic, spellings=False)``, main's groups): the
     rows this PR's wider search adds (a spelling, a value, a ``source_excerpt``) are forgotten ON TOP, so a forget main did is never
-    refused because the search grew."""
-    return sum(1 for r in rows if _base_match(base_groups, r, also)) > MAX_ROWS
+    refused because the search grew. The count (a tokenising test per row) spends ``budget`` like the lookup (``_spend``)."""
+    return await _spend(budget, len(rows), _base_count, rows, base_groups, also) > MAX_ROWS
+
+
+def _base_count(rows: list, base_groups: list, also: Any = None) -> int:
+    return sum(1 for r in rows if _base_match(base_groups, r, also))
 
 
 def _base_match(base_groups: list, row: Any, also: Any = None) -> bool:
@@ -694,12 +696,14 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     rule (``_too_many``), changing nothing: run BEFORE a note is deleted, so a refused forget has touched no note. The Result the
     refusal would give, else None. Costs one more read of the member's memory rows (the forget reads them again)."""
     try:
-        rows = await (_owned_rows(svc, user_id, topic_groups(topic), also) if also is not None
-                      else _owned_rows(svc, user_id, topic_groups(topic)))
+        import provenance_answers
+
+        inline = provenance_answers.new_inline_budget()    # this dry check's own allowance (it runs before the forget, which has its own)
+        rows = await _owned_rows(svc, user_id, topic_groups(topic), also, (), inline)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
-    return Result(found=len(rows), too_many=True) if _too_many(rows, topic_groups(topic, spellings=False), also) else None
+    return Result(found=len(rows), too_many=True) if await _too_many(rows, topic_groups(topic, spellings=False), also, inline) else None
 
 
 def reply(res: Result, topic: str) -> str:

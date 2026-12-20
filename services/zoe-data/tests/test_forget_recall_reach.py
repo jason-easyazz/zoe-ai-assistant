@@ -462,3 +462,38 @@ def test_an_incomplete_walk_with_erase_on_keeps_its_resume_point_and_the_repeat_
     assert not {"r-new", "r-old", "r-old-twin"} & set(svc._col.rows), sorted(svc._col.rows)
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     assert not forget_topic._RESUME
+
+
+def test_the_lookup_and_its_dry_check_spend_the_shared_allowance_then_run_off_the_loop(svc, monkeypatch):
+    """Review finding: the first lookup tested every row of every page (now also its ``source_excerpt``) ON the event loop, in the
+    forget and in the notes pre-check (``_refusal``). Every row test now spends the one allowance and runs past it in a worker thread;
+    the result is unchanged. Control: with ``_spend`` always on the loop this counted 300+ row tests on the loop thread."""
+    import provenance_answers as pa
+
+    for i in range(300):
+        _seed(svc, f"r-filler-{i:03d}", f"User keeps invented note number {i} about the garden shed.")
+    _seed(svc, "r-tea", SAID)
+    on_loop = _count_on_loop(monkeypatch, "row_is_topic")
+    assert asyncio.run(forget_topic._refusal(svc, A, TOPIC)) is None
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    on_loop.clear()
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    assert not res.store_down and res.forgotten == 1, res
+    assert svc._col.rows["r-filler-000"][1]["status"] == "approved"
+
+
+def test_the_cap_count_spends_the_shared_allowance_and_still_counts_mains_matches(svc, monkeypatch):
+    """Review finding: the cap count tokenised every wider-search match ON the loop (main's was ``len(rows)``). It now spends the
+    allowance and runs past it in a worker thread, and still counts main's matches only: one topic row plus a hundred value rows is
+    not refused, and every row goes. Control: with ``_spend`` always on the loop every row's count ran on the loop thread."""
+    import provenance_answers as pa
+
+    _seed(svc, "r-topic", SAID)
+    for i in range(100):
+        _seed(svc, f"r-value-{i:03d}", f"User drinks Earl Grey with invented meal {i}.")
+    on_loop = _count_on_loop(monkeypatch, "_base_match")
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    assert not res.too_many and res.forgotten == 101, res
+    assert {m["status"] for _t, m in svc._col.rows.values()} == {"archived"}
