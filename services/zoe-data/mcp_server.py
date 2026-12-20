@@ -3188,6 +3188,11 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                 }
                 for r in rows
             ]
+            # forgotten means forever AT THE POINT OF SERVING: a row naming something this member forgot is never returned, even
+            # one an erase has not reached yet (a pending retry) or one filed after the forget. A ledger outage serves nothing.
+            import ambient_forget
+
+            results = await ambient_forget.unforgotten(user_id, results)
             return {"results": results, "count": len(results), "query": query}
         except Exception as exc:
             return {"error": f"ambient_search failed: {exc}"}

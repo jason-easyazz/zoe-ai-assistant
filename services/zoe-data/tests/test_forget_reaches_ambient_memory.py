@@ -7,6 +7,8 @@ point and the read-back is the REAL ``ambient_search`` tool (``mcp_server._execu
   * member erase   ``MemoryService.delete_user``                      -> every row of the member goes; another member's stays
   * entity forget  ``memory_forget_entity`` -> the cascade's step      -> the member's rows naming the name go; durable retry
   * topic forget   ``forget_topic.execute``                           -> the member's rows holding the whole topic go
+  * serving        ``ambient_search`` drops a row naming something the member forgot (``ambient_forget.unforgotten``): a pending
+                   retry's row and a segment filed after the forget are never served; a ledger outage serves nothing
 
 The store is SQLite (the 0001 + 0017 shape). Postgres's keyword index is ``search_vector``, a GENERATED column of the same row
 (alembic 0002), so it goes with the row; ``_RawConn`` stands in for the tool's Postgres connection and answers its
@@ -83,6 +85,11 @@ class _ActorRoleDb:
             async def fetchone(self):
                 return None
         return _C()
+
+
+async def _raw(db, user: str) -> list:
+    cur = await db.execute("SELECT transcript FROM ambient_memory WHERE user_id = ? ORDER BY id", (user,))
+    return [r[0] for r in await cur.fetchall()]
 
 
 async def _search(db, user: str, query: str) -> list:
@@ -171,7 +178,9 @@ async def test_entity_forget_failure_is_owed_and_the_retry_finishes_it(svc, monk
         import memory_forgotten
 
         assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == ["ambient_memory"]
-        assert await _search(db, USER, FRIEND) == [MINE_NAME]                           # not yet: owed
+        assert await _raw(db, USER) == [MINE_NAME, MINE_TOPIC, MINE_OTHER]              # the row is still stored: owed ...
+        assert await _search(db, USER, FRIEND) == []                                    # ... and never served meanwhile
+        assert await _search(db, USER, "bins") == [MINE_OTHER]
         monkeypatch.setattr(ambient_forget, "erase_entity", real)
         await cascade.retry_pending(USER, db=store)
         assert await _search(db, USER, FRIEND) == []
@@ -180,6 +189,50 @@ async def test_entity_forget_failure_is_owed_and_the_retry_finishes_it(svc, monk
     finally:
         await db.close()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_segment_filed_after_the_forget_is_never_served(svc, monkeypatch, no_offers):
+    """A segment still being transcribed when the forget ran lands AFTER it (the write path does not re-check). The search withholds
+    it at the point of serving; another member's matching row (they forgot nothing) is still served."""
+    store = await open_forgotten_db()
+    db = await _ambient(monkeypatch)
+    try:
+        use_db(monkeypatch, store)
+        await _teach(svc)
+        await _forget()
+        late = f"later on {FRIEND} rang about the boat trip"
+        await db.execute("INSERT INTO ambient_memory (transcript, user_id) VALUES (?, ?)", (late, USER))
+        await db.commit()
+        assert late in await _raw(db, USER)                                              # it is stored ...
+        assert await _search(db, USER, FRIEND) == [] and await _search(db, USER, "rang") == []   # ... and never served
+        assert await _search(db, OTHER, FRIEND) == [THEIRS]
+    finally:
+        await db.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_ledger_outage_serves_nothing(monkeypatch):
+    import memory_forgotten
+
+    db = await _ambient(monkeypatch)
+    try:
+        async def down(*_a, **_k):
+            raise memory_forgotten.LedgerUnavailable("ledger down")
+
+        monkeypatch.setattr(memory_forgotten, "active_hashes", down)
+        import mcp_server
+
+        @contextlib.asynccontextmanager
+        async def raw():
+            yield _RawConn(db)
+
+        monkeypatch.setattr(db_pool, "get_db_ctx", raw)
+        out = await mcp_server._execute_tool(db=_ActorRoleDb(), name="ambient_search", args={"_user_id": USER, "query": "bins"})
+        assert "results" not in out and "error" in out
+    finally:
+        await db.close()
 
 
 # ── topic forget ("forget what I told you about the shed roof") ──────────────────────────────────────────────────────

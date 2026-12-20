@@ -99,7 +99,7 @@ LAYERS: dict[str, Layer] = {l.name: l for l in (
           "named_guests.accept + brain_block (the guest's name and their own past exchanges) + sync_entries (the panel feed)"),
     Layer("conversation_notes", True, "conversation_notes.erase_entity (cascade step conversation_notes)",
           "conversation_notes.block_for (the start-of-conversation note block)"),
-    Layer("ambient_memory", False, "ambient_forget.erase_entity (cascade step ambient_memory)",
+    Layer("ambient_memory", True, "ambient_forget.erase_entity (cascade step ambient_memory)",
           "mcp_server ambient_search (the brain's tool over the ambient keyword index)"),
 )}
 
@@ -905,8 +905,8 @@ class ConversationNotes(Probe):
 
 class AmbientMemory(Probe):
     """Ambient room speech (``ambient_memory``): two rows of USER's, one naming FRIEND and one KEEP. Served = the real ``ambient_search``
-    tool (its Postgres connection answered over the same SQLite rows, ``test_forget_reaches_ambient_memory._search``). No serve wall:
-    the cascade's erase is the only one."""
+    tool (its Postgres connection answered over the same SQLite rows, ``test_forget_reaches_ambient_memory._search``). The erase is the
+    cascade's real step; the serve wall is the strict ledger filter (``ambient_forget.unforgotten``)."""
 
     async def setup(self, monkeypatch, request):
         import ambient_forget
@@ -935,7 +935,9 @@ class AmbientMemory(Probe):
         return " | ".join(await _search(self.db, USER, "weekend trip"))
 
     def disable(self, monkeypatch):
-        pass
+        async def keep_all(_uid, rows, **_k):
+            return list(rows), 0
+        monkeypatch.setattr(mf, "keep_unforgotten", keep_all)
 
     async def teardown(self):
         await self.db.close()

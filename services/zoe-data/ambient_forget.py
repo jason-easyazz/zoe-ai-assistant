@@ -14,15 +14,22 @@ returns it (it always filters on the caller's ``user_id``).
   * ``erase_topic``  - "forget what I told you about <topic>" (``forget_topic.forget``): rows holding the whole topic, by the topic
                        forget's own matcher; parked by id beside the other stores when the Zoe OS shadow is on (``erase_ids``).
 
+Serving (``unforgotten``): ``ambient_search`` drops every row that names something the member has forgotten, by the forget
+ledger's own check (``memory_forgotten.keep_unforgotten``, strict, the conversation-notes serve rule) and the live tombstones. So a row
+an erase has not reached yet (a pending retry) or a segment filed just after a forget is never served. The write path is unchanged.
+
 No feature flag: forget runs whatever ambient capture is set to.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Callable
 
 logger = logging.getLogger(__name__)
+
+LEDGER_BUDGET_S = 0.6     # the serve paths' bound on the ledger lookup (conversation_notes._LEDGER_BUDGET_S)
 
 
 def _db():
@@ -112,3 +119,17 @@ async def erase_ids(user_id: str, ids) -> int:
         if _no_store(exc):
             return 0
         raise
+
+
+async def unforgotten(user_id: str, rows: list, *, text_of=lambda r: r["transcript"]) -> list:
+    """The rows ``ambient_search`` may serve ``user_id``: none that names a forgotten entity (the ledger, near spellings included)
+    or a live tombstone. RAISES on a ledger outage or a slow lookup (the caller serves nothing). An unconfigured ledger holds no
+    forget to check, so the rows pass as they did before (the tombstones still apply)."""
+    if not rows:
+        return rows
+    import memory_forgotten as mf
+    from memory_tombstones import matching_tombstone
+
+    kept, _dropped = await asyncio.wait_for(mf.keep_unforgotten(user_id, rows, text_of=lambda r: text_of(r) or "", strict=True),
+                                            LEDGER_BUDGET_S)
+    return [r for r in kept if not matching_tombstone(user_id, text_of(r) or "")]
