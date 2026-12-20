@@ -173,6 +173,34 @@ def test_turn_digest_control_a_genuine_duplicate_is_still_skipped_and_counted(mo
     assert led.summary(24)["reasons"] == {"guard_dedup_overlap": 1}   # the skip is on the ledger
 
 
+def _said_ats(svc):
+    return [kw["metadata"]["said_at"] for _t, kw in list(svc.ingested) + list(svc.reviewed)
+            if kw.get("metadata") and "said_at" in kw["metadata"]]
+
+
+def test_turn_digest_stamps_said_at_with_the_flag_on_and_not_with_it_off(monkeypatch):
+    """Flag on: every row the live turn digest writes (new row and supersede) carries the turn's time, the caller's ``turn_at``
+    when given, else the digest's start. Control: flag off, nothing is stamped (the rows are main's)."""
+    import time
+    monkeypatch.setenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", "1")
+    t0 = time.time()
+    add, upd = _Svc(), _Svc(rows=[_Row("stored-1", STORED)])
+    _turn(monkeypatch, add, SHORT)
+    _turn(monkeypatch, upd, LONG)
+    stamped = _said_ats(add) + _said_ats(upd)
+    assert len(stamped) == 2 and all(t0 <= t <= time.time() for t in stamped)
+    given = _Svc()
+    _stub_world(monkeypatch, given, [{"fact": SHORT, "type": "fact"}], BLOB)
+    asyncio.run(memory_digest.run_turn_digest("demo-user", TURN, session_id="s1", turn_at=1234.5))
+    assert _said_ats(given) == [1234.5]
+    monkeypatch.delenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+    off_add, off_upd = _Svc(), _Svc(rows=[_Row("stored-1", STORED)])
+    _turn(monkeypatch, off_add, SHORT)
+    _turn(monkeypatch, off_upd, LONG)
+    assert _said_ats(off_add) == [] and _said_ats(off_upd) == []
+    assert off_add.ingested[0][1]["metadata"] is None
+
+
 # ── nightly digest ───────────────────────────────────────────────────────────
 
 def test_nightly_digest_keeps_the_new_names_when_the_fact_is_not_a_duplicate(monkeypatch):

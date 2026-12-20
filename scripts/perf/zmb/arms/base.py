@@ -66,6 +66,7 @@ class Turn:
     attr: str = ""
     assistant_text: str = ""
     memory_type: str = ""          # "emotional_moment" for an affective record; "" = an ordinary fact
+    said_days_ago: int = 0         # said N days ago but ARRIVING now (a late pendant re-pass / import): Z0 stamps ``said_at``, arrival stays now
 
     def __post_init__(self) -> None:
         if self.speaker not in SPEAKERS:
