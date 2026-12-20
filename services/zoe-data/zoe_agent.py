@@ -4436,6 +4436,30 @@ def owner_backfill_targets(metas_by_id: list) -> list:
     return out
 
 
+#: the only metadata keys the owner backfill's scan keeps from a row (with its id); everything else is dropped inside the page
+_OWNER_SCAN_KEYS = ("user_id", "wing")
+
+
+def _owner_backfill_scan(c: Any) -> list:
+    """The backfill's paged, metadata-only read of the WHOLE collection (Chroma 1.5.9's ``get`` cannot filter a missing key nor
+    return a subset of metadata keys, so every row's metadata is read). A one-time background step in a worker thread, never part
+    of a request. Each page is reduced at once to ``(id, {"user_id", "wing"})`` and the page itself dropped, so no other field - a
+    ``source_excerpt``, any key of another member's row - is held beyond its page, returned, or logged; what leaves is
+    ``owner_backfill_targets``' ``[(id, wing)]`` only. A waiting lookup gets nothing from here (it is told done / not done)."""
+    found: list = []
+    offset = 0
+    while True:
+        page = c.get(include=["metadatas"], limit=_OWNER_BACKFILL_PAGE, offset=offset)
+        ids = list(page.get("ids") or [])
+        owners = [{k: m.get(k) for k in _OWNER_SCAN_KEYS if k in m} if isinstance(m, dict) else None
+                  for m in (page.get("metadatas") or [])]
+        del page
+        found.extend(owner_backfill_targets(list(zip(ids, owners))))
+        if len(ids) < _OWNER_BACKFILL_PAGE:
+            return found
+        offset += len(ids)
+
+
 def invalidate_owner_backfill_marker(data_dir: Optional[str] = None) -> bool:
     """Remove v2's done-marker so the next v2 run scans again. True = the marker is now absent (removed, or never there); False =
     it could not be removed (the caller must not treat the owner backfill as done). Its ABSENCE is the durable record that a v2
@@ -4511,20 +4535,9 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
                 return None
         v1_seen = _v1_flag_fingerprint(base)     # BEFORE the scan: the marker vouches only for re-tags v1 finished by now
 
-        def scan(c) -> list:
-            found: list = []
-            offset = 0
-            while True:
-                page = c.get(include=["metadatas"], limit=_OWNER_BACKFILL_PAGE, offset=offset)
-                ids = page.get("ids") or []
-                found.extend(owner_backfill_targets(list(zip(ids, page.get("metadatas") or []))))
-                if len(ids) < _OWNER_BACKFILL_PAGE:
-                    return found
-                offset += len(ids)
-
         with collection_op():
             c = col if col is not None else get_drawers_collection(base)
-            targets = scan(c)
+            targets = _owner_backfill_scan(c)
             if targets:
                 os.makedirs(base, exist_ok=True)
                 ids_path = os.path.join(base, _OWNER_BACKFILL_IDS)
@@ -4537,7 +4550,7 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
                     MemoryService.stamp_owner_on_wing_only_rows_sync(c, chunk)
             # offset paging is not a snapshot (a delete between pages can shift an unscanned row past the next offset): the marker
             # is written only when a FULL confirming scan finds no target left; otherwise the next start runs again
-            if scan(c):
+            if _owner_backfill_scan(c):
                 raise RuntimeError("a wing-only row is still unmigrated after the pass")
         os.makedirs(base, exist_ok=True)
         with open(done, "w") as fh:

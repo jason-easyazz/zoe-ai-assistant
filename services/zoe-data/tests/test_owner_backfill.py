@@ -602,3 +602,47 @@ def test_a_marker_that_cannot_be_removed_is_never_trusted(fresh_chain, svc, stor
     # v1's gate: the DB flag is deferred, so the next start runs the gate (and the removal) again
     ok, inserts = _gate(fresh_chain, col, data, db_flag=False, report={})
     assert ok is False and inserts == []
+
+
+# ── the scan reads every row's metadata (Chroma cannot filter a missing key): only id, user_id and wing ever leave a page ──────
+
+def test_the_real_backfill_scan_lets_only_id_user_id_and_wing_out_and_the_waiting_lookup_gets_none_of_it(
+        fresh_chain, svc, store, monkeypatch, caplog):  # noqa: F811
+    import main
+    import memory_service
+
+    col, data = store
+    mine = _wing_only(svc)                                                  # carries the member's excerpt in its metadata
+    other = put(svc, "User collects demo stamps", user=OTHER, excerpt="I collect demo stamps", scope="shared")
+    col.rows[other.id][1]["demo_extra"] = "a field of another member's row"
+    assert col.rows[mine.id][1].get("source_excerpt") == SAY_SISTER
+    seen_in, seen_out = [], []
+    real_targets = zoe_agent.owner_backfill_targets
+
+    def spy_targets(pairs):
+        seen_in.extend(pairs)
+        out = real_targets(pairs)
+        seen_out.extend(out)
+        return out
+    monkeypatch.setattr(zoe_agent, "owner_backfill_targets", spy_targets)
+    results = []
+
+    async def runner():
+        done = await main._owner_backfill_chain(
+            backfill=lambda force=False: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force))
+        results.append(done)
+        return done
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+    memory_service.set_owner_backfill_runner(runner)
+    with caplog.at_level(logging.DEBUG):
+        reply = run(pa.forget_it(UID, _explained(mine.id), svc=svc))          # the lookup waits on the real backfill
+    assert reply.startswith("Done - I forgot"), reply
+    # what left each page: (id, {user_id, wing}) only - never an excerpt or any other key, of anyone's row
+    assert {rid for rid, _m in seen_in} >= {mine.id, other.id}
+    assert all(m is None or set(m) <= {"user_id", "wing"} for _rid, m in seen_in), seen_in
+    assert seen_out == [(mine.id, UID)]
+    # the waiting lookup was handed a bare done-bool, nothing from the scan; and nothing of the rows was logged
+    assert results == [True] and all(type(r) is bool for r in results)
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert SAY_SISTER not in logged and "demo stamps" not in logged and "another member" not in logged
+    assert other.id not in logged and mine.id not in logged
