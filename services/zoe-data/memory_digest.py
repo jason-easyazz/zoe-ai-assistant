@@ -240,6 +240,53 @@ async def _store_upsert(svc: Any, user_id: str, col: Any, *, ids: list, document
         await _under_owner_lock(svc, owner, _write)
 
 
+def _strict_links() -> bool:
+    """``ZOE_PEOPLE_STRICT_ATTACH`` (``person_extractor.strict_attach_enabled``); False when unreadable."""
+    try:
+        from person_extractor import strict_attach_enabled
+
+        return strict_attach_enabled()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _split_slugs(metas, docs) -> frozenset:
+    """The pending slugs that visibly hold MORE than one person: two different values of a kind a person has one of
+    (two birthdays for ``slug:sam``). Pure."""
+    import person_extractor as pe
+
+    seen: dict = {}
+    for meta, doc in zip(metas or (), docs or ()):
+        meta = meta or {}
+        slug = str(meta.get("entity_id") or "")
+        kind = str(meta.get("pattern_type") or meta.get("candidate_pattern_type") or "").strip().lower()
+        if not slug or not kind or kind in pe.MULTI_VALUED_KINDS:
+            continue
+        seen.setdefault((slug, kind), set()).add(pe._normalized_fact_value(str(doc or ""), _name_from_pending_slug(slug)))
+    return frozenset(slug for (slug, _kind), values in seen.items() if len(values) > 1)
+
+
+async def _relink_supported(name: str, person_uuid: str, user_id: str, db, meta: dict, doc: str, split: bool) -> bool:
+    """Strict attach, the idle relinker: may this pending row be re-keyed to the ONE contact its slug name now matches?
+
+    A pending slug is a NAME, not a person: every unknown "Sam" was filed under ``slug:sam``, and whoever becomes a
+    contact first would otherwise collect them all. There is no confirmed link to read (nothing records that the member
+    said "that Sam is this contact"), so the row's own words must carry it - the same rule the writers use
+    (``person_extractor.name_context_supports`` over the fact and the turn it was read from): the words give the name the
+    role the contact has on file, or hold the contact's full name (two words or more). A slug that visibly holds two
+    people (``_split_slugs``) is never relinked on the full name alone. Anything else stays pending."""
+    import person_extractor as pe
+    from memory_extractor import _person_name_and_role
+
+    stored, role = await _person_name_and_role(person_uuid, user_id, db)
+    if not stored:
+        return False
+    words = f"{doc}\n{meta.get('source_excerpt') or ''}"
+    if split:
+        return bool(role) and pe._roles_agree(pe._stated_roles(name, words), role, every=True)   # one matching role never outweighs a conflicting one
+    return pe.name_context_supports(name, stored, role, words)
+
+
 async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
     """Idle pass: re-link ``person_pending`` facts to a real ``people.id``.
 
@@ -271,6 +318,7 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
     try:
         svc = get_memory_service()
         col = leased_drawers(svc)   # per-call lease: never a handle across an await
+        strict = _strict_links()    # ZOE_PEOPLE_STRICT_ATTACH, read ONCE per pass (never per row)
         # Owner + status scoped scan: only THIS user's still-pending person facts.
         results = await _store(
             col.get,
@@ -278,10 +326,15 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
                 {"user_id": {"$eq": user_id}},
                 {"entity_type": {"$eq": "person_pending"}},
             ]},
-            include=["metadatas"],
+            include=["metadatas", "documents"] if strict else ["metadatas"],
         )
         ids = results.get("ids") or []
         metas = results.get("metadatas") or []
+        docs = split = None         # strict only: the flag-off pass computes nothing beyond the metadata scan
+        if strict:
+            documents = results.get("documents") or []
+            docs = dict(zip(ids, documents))
+            split = _split_slugs(metas, documents)
         for mem_id, meta in zip(ids, metas):
             meta = dict(meta) if meta else {}
             result["scanned"] += 1
@@ -292,6 +345,11 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
             # permanently rewrite the fact to the wrong person.
             person_uuid = await _resolve_unique_person_uuid(name, user_id, _db)
             if not person_uuid:
+                continue
+            if strict and not await _relink_supported(
+                    name, str(person_uuid), user_id, _db, meta, str(docs.get(mem_id) or ""),
+                    str(meta.get("entity_id") or "") in split):
+                logger.info("link_resolver: %s kept pending - the name alone is not a link user=%s", mem_id, user_id)
                 continue
             # Relink through the memory service so the metadata-only rewrite runs
             # under the SAME per-user lock as tick_access (no lost-update race).
