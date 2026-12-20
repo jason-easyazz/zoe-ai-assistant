@@ -49,6 +49,7 @@ from typing import Any, Optional
 import omi_day_review as dr
 import user_erase_gate as erase_gate
 import people_service
+from typed_env import env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,44 @@ def _now() -> datetime:
 def _prov(c: dict, via: str) -> dict:
     return {"source": dr.PROVENANCE, "writer": dr.WRITER, "candidate_id": c["id"], "day": c["day_local"],
             "recording_ids": c.get("recording_ids") or [], "approved_via": via}
+
+
+def said_at(c: dict) -> Optional[float]:
+    """When the owner SAID the candidate's words (epoch seconds): the candidate's household-local day plus the LATEST readable
+    evidence line's ``at`` (HH:MM of the recording, in the zone recorded beside it). A fact heard twice (``omi_day_review.merge``
+    keeps both pieces of evidence, ordered by confidence) is dated by its last saying, so a correction made between the two does
+    not retire it. The memory row carries it as ``said_at``, so a recording approved days later is ordered by when it was said
+    and never retires what the owner said since (``memory_temporal.said_time``). None when no evidence line is readable: the
+    row is then ordered by its arrival, as before."""
+    day = str(c.get("day_local") or "").strip()
+    if not day:
+        return None
+    times = []
+    for ev in c.get("evidence") or ():
+        ev = ev or {}
+        at = str(ev.get("at") or "").strip()
+        if not at:
+            continue
+        try:
+            from zoneinfo import ZoneInfo
+
+            zone = ZoneInfo(str(ev["tz"])) if ev.get("tz") else dr._tz()
+        except Exception:  # noqa: BLE001 - an unknown zone name: the household's
+            zone = dr._tz()
+        try:
+            times.append(datetime.strptime(f"{day} {at}", "%Y-%m-%d %H:%M").replace(tzinfo=zone).timestamp())
+        except ValueError:
+            continue
+    return max(times) if times else None
+
+
+def _said(c: dict) -> dict:
+    """``{"said_at": ...}`` for the approved row with ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on (one read per approval); off = main's
+    row, unstamped."""
+    if not env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
+        return {}
+    when = said_at(c)
+    return {"said_at": when} if when is not None else {}
 
 
 def apply_edits(kind: str, payload: dict, fields: Optional[dict]) -> dict:
@@ -241,7 +280,7 @@ async def write_owner_fact(user_id: str, c: dict, via: str) -> str:
         c["payload"]["fact"], user_id=user_id, source=dr.WRITER, origin=dr.WRITER, memory_type="fact",
         confidence=0.9, source_excerpt=ev.get("quote") or None, anchor_text=ev.get("quote") or None,
         turn_ref=f"omi_recording:{ev.get('recording_id', '')}", authority="user_confirmed",
-        metadata={"provenance": dr.PROVENANCE, **_prov(c, via)}, acting=acting)
+        metadata={"provenance": dr.PROVENANCE, **_prov(c, via), **_said(c)}, acting=acting)
     if ref is None:                                # the forget shield, an opt-out, a dedup: NOT written, and the owner is told
         raise ApplyError("not_stored")
     return f"memory:{ref.id}"
@@ -294,7 +333,7 @@ async def write_person_fact(user_id: str, c: dict, via: str) -> str:
         source_excerpt=ev.get("quote") or None, anchor_text=ev.get("quote") or None,
         turn_ref=dr.turn_ref_for(segs, str(ev.get("recording_id") or "")), authority="user_confirmed",
         entity_type="person", entity_id=person["id"], tags=["person", "pendant"],
-        metadata={"provenance": dr.PROVENANCE, **_prov(c, via), "stated_by": p.get("stated_by") or dr.OWNER_STATED,
+        metadata={"provenance": dr.PROVENANCE, **_prov(c, via), **_said(c), "stated_by": p.get("stated_by") or dr.OWNER_STATED,
                   "person_id": person["id"], "segment_ids": segs, "edited_by_owner": bool(p.get("edited_by_owner"))}, acting=acting)
     if ref is None:                            # the forget shield, an opt-out, a dedup: NOT written, and the owner is told
         raise ApplyError("not_stored")

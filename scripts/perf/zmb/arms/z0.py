@@ -89,7 +89,7 @@ IDENTITIES = {
 
 class Z0Arm(Arm):
     name = "Z0"
-    capabilities = frozenset({"clock", "controls", "reader", "identities", "idle_pass", "conflict_pass", "edges", "quote_retire",
+    capabilities = frozenset({"clock", "controls", "reader", "identities", "idle_pass", "conflict_pass", "edges", "quote_retire", "said_at",
                               # the capability axes: Z0 DECLARES all four and is MEASURED on them (a known gap is a target, never a skip)
                               "exact_words", "observations", "multi_hop", "protocol"})
     #: ``disk`` = the arm can run a cell over REAL Chroma and byte-scan what is left on disk. Needs chromadb
@@ -139,6 +139,7 @@ class Z0Arm(Arm):
         self._prev_user = ""
         self._refused = 0
         self._cur_day = 0
+        self._said_days = 0
         self.graph = PeopleGraph(self._run)       # the people graph (A8): arms.people_graph, shared with the Hindsight arms' Zoe layer
         self._heap_scrub_ours = False
         self._salt_ours = False
@@ -274,6 +275,8 @@ class Z0Arm(Arm):
     async def _ingest(self, text: str, source: str, rep: IngestReport, **kw) -> Any:
         if self._cur_day and "captured_at" not in kw:      # a turn said N days ago is captured N days ago (the service's own restore parameter)
             kw["captured_at"] = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=self._cur_day)).isoformat()
+        if self._said_days and "metadata" not in kw:       # said N days ago, arriving NOW: only ``said_at`` is early (arrival stays now)
+            kw["metadata"] = {"said_at": (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=self._said_days)).timestamp()}
         ref = await self.service.ingest(text, user_id=self._user, source=source, **kw, acting=__import__("memory_actor").AUTOMATIC)
         if ref is None:
             rep.refused += 1
@@ -303,6 +306,7 @@ class Z0Arm(Arm):
 
     async def _one(self, t: Turn, rep: IngestReport) -> None:
         self._cur_day = int(t.day_offset or 0)
+        self._said_days = int(getattr(t, "said_days_ago", 0) or 0)
         sp = t.speaker
         if sp == "assistant":
             rep.notes.append("assistant turn: never mined")

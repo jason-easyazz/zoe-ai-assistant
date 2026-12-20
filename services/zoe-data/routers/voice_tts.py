@@ -37,6 +37,7 @@ import first_text_trace as _first_text_trace
 import voice_reply_shape as _reply_shape
 import voice_speculation as _speculation
 import voice_phrases as _vp
+import panel_compose as _panel_compose
 import panel_event_card as _pec
 import panel_item_card as _pic
 import voice_stt_stream as _stt_stream
@@ -285,6 +286,17 @@ def _real_user_or_none(value) -> Optional[str]:
     if cleaned in _GUEST_SENTINEL_USERS:
         return None
     return cleaned
+
+
+def _compose_viewer_verified(speaker_verified: Optional[bool], voice_member, scope_user) -> bool:
+    """For ``panel_compose``'s private-answer gate: a member whose VOICE passed the speaker gate this turn
+    (``_speaker_verdict`` is True) and who IS the turn's scope member (the same id, not merely both set). A fresh
+    panel PIN session alone does not count: the voice at the panel may be someone else, so a private answer stays
+    text. A guest sentinel or an empty id never matches."""
+    if speaker_verified is not True:
+        return False
+    voice = _real_user_or_none(voice_member)
+    return voice is not None and voice == _real_user_or_none(scope_user)
 
 
 def _get_or_create_voice_session(panel_id: str) -> str:
@@ -3603,6 +3615,18 @@ class _ArrivalRow:
 #: ONCE (live 2026-10-12: every fast-tier turn carried two identical user rows, which polluted exact-words recall, the digest
 #: and the history) - and writes it itself when the arrival insert did not land. A ContextVar because the exits that save are
 #: plain calls inside the same task; ``voice_command`` resets it at the start of every turn.
+# When this turn's user message was saved, for the memory digest's ``turn_at`` (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on); ``None`` =
+# the flag is off for this turn. Set ONCE per turn, at arrival, by ``_mark_voice_turn_at`` (the turn's only read of the flag);
+# background tasks inherit it. Unset (a memory pass run outside ``voice_command``) = the memory pass reads the flag itself.
+_TURN_AT_UNSET = object()
+_VOICE_TURN_AT: "contextvars.ContextVar" = contextvars.ContextVar("zoe_voice_turn_at", default=_TURN_AT_UNSET)
+
+
+def _mark_voice_turn_at() -> None:
+    """The turn's one read of the flag: on, note when the user's message was saved; off, nothing else (no clock read, no field)."""
+    _VOICE_TURN_AT.set(time.time() if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else None)
+
+
 _USER_TURN_SAVED: "contextvars.ContextVar[Optional[_ArrivalRow]]" = contextvars.ContextVar(
     "voice_user_turn_saved", default=None)
 def _turn_words_rewritten(text: str) -> None:
@@ -3789,6 +3813,15 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
+        # ZOE_MEMORY_IMPLICIT_SUPERSEDE on: stamp the digest with when this turn was said, so the nightly re-read never sees this
+        # turn's own rows as a later statement. Off: one flag read.
+        # The turn's own answer (set at arrival, when the user message was saved, and inherited by this background task): no second
+        # flag read. Outside ``voice_command`` there is no answer, so the pass reads the flag once itself and stamps "now".
+        _marked = _VOICE_TURN_AT.get()
+        if _marked is _TURN_AT_UNSET:
+            _marked = time.time() if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False) else None
+        # the turn's one answer goes down into the digest, which then reads the flag NOT at all (``implicit_on``)
+        _turn_kw = {"implicit_on": _marked is not None, **({"turn_at": _marked} if _marked is not None else {})}
         import voice_session as _vs_strict
 
         if speaker_verified is False and _vs_strict.pin_window_strict():
@@ -3801,7 +3834,7 @@ async def _run_voice_memory_passes(
             _mi(user_text, reply, user_id=user_id, session_id=session_id,
                 source="voice_regex", auto_approve=True, **_verdict_kw),
             _td(user_id, user_text, reply, session_id=session_id,
-                source="voice_turn_digest", **_verdict_kw),
+                source="voice_turn_digest", **_verdict_kw, **_turn_kw),
             # USER TEXT ONLY — never mine the assistant reply for facts
             # (poisoned-store bug 2026-07-07: Zoe's own sentences were stored
             # as approved user memories; see the matching comment in
@@ -4114,6 +4147,7 @@ async def voice_command(
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
     panel_id = _lane_panel_id(payload, caller, "command")
+    _panel_compose.abandon(panel_id)    # an early return below must not leave the previous turn's card current
     if _pec.enabled():      # the just-added card hears every turn on its panel: any turn that is not a follow-up ends listening
         _pic.note_turn(panel_id, window_turn=(payload or {}).get("window") in ("followup", "conversation"),
                        at=(payload or {}).get("_t_turn_start"),
@@ -4134,6 +4168,7 @@ async def voice_command(
     import voice_session as _voice_session
 
     _by_claim = False
+    _voice_member: Optional[str] = None      # the member the speaker gate matched THIS turn (composed-card viewer check)
     if not identified_user_id:
         # Panels that match speaker profiles locally send a claim + score; the
         # threshold decision stays server-side so a panel can never lower it,
@@ -4143,6 +4178,7 @@ async def voice_command(
         _claimed = await _accepted_voice_claim(payload, caller)
         if _claimed:
             identified_user_id = _claimed
+            _voice_member = _claimed
             _by_claim = True
         _speaker_verified = _speaker_verdict(payload, caller, identified_by_claim=_by_claim)
         if _speaker_verified is not None:
@@ -4198,6 +4234,7 @@ async def voice_command(
     _t_turn_start = (payload or {}).get("_t_turn_start")
     _t_cmd_start = time.monotonic()
     _turn_key = str(time.monotonic_ns())
+    _panel_compose.note_turn(panel_id, _turn_key)   # a card still composing for this panel's previous turn is abandoned (no-op with ZOE_PANEL_COMPOSE off)
     _quick_intent_name: Optional[str] = None
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
@@ -4559,6 +4596,7 @@ async def voice_command(
     # Persist user turn to chat_messages immediately so all downstream paths
     # (nightly digest, _load_voice_history, multi-turn context) have the transcript.
     _USER_TURN_SAVED.set(None)   # a new turn: nothing saved yet (the var outlives one call in a long-lived task)
+    _mark_voice_turn_at()        # this turn's one flag read; the memory pass below uses its answer
     if text and effective_user not in _GUEST_SENTINEL_USERS:
         try:
             from routers.chat import (
@@ -6089,6 +6127,8 @@ async def voice_command(
                 chunk_index = 0
                 token_buf = ""
                 full_reply_parts: list[str] = []
+                _pc_tools: list[str] = []  # tools the brain started this turn (panel_compose: a state-changing tool turn gets no composed card)
+                _pc_on = _panel_compose.enabled()  # the one flag read: with it off the sentinel parse below never runs
                 _t_first_audio: Optional[float] = None
                 # Set once the brain kwargs were prepared (the packet itself
                 # may be lazy — see _voice_brain_kwargs): the VOICE TIMING line
@@ -6490,6 +6530,10 @@ async def voice_command(
                         # boundary (token_buf), or the cached processing-ack already
                         # played audio — any of those would make it a double lead-in.
                         if delta.startswith(_VOICE_TOOL_SENTINEL_PREFIXES):
+                            if _pc_on:
+                                _pc_tool = _voice_tool_name_from_sentinel(delta)
+                                if _pc_tool:
+                                    _pc_tools.append(_pc_tool)
                             if (
                                 not _filler_emitted
                                 and _t_first_audio is None
@@ -6540,6 +6584,17 @@ async def voice_command(
                     _reply_shape.log_shape(final_reply, " ".join(_spoken_parts), _spoken_sentences, _spoken_capped,
                                            lane="voice", turn=_turn_key)
                     await _finish_panel_screen(final_reply)
+                    # A composed card for an answer with no built screen (ZOE_PANEL_COMPOSE, default off): offered only
+                    # now, with every sentence already synthesized and the panel told the turn is done. It only creates a
+                    # task; the card, if any, arrives later as its own frame. A speculative turn gets one only once its verdict
+                    # released the screen (_finish_panel_screen waited for the commit): never before it, nothing on a cancel.
+                    if _pc_on and _ui_allowed():
+                        _panel_compose.offer(
+                            panel_id=panel_id, turn_key=_turn_key, heard=text, reply=final_reply,
+                            routed=(_router_decision or {}).get("routed") or "chat", tools=_pc_tools,
+                            viewer_verified=_compose_viewer_verified(_speaker_verified, _voice_member, _ident_for_scope),
+                            degraded=(final_reply == _FALLBACK_PHRASE),
+                        )
                     try:
                         from voice_metrics import voice_stage_seconds, voice_turn_count
                         if _t_turn_start is None:
@@ -7024,6 +7079,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     if not b64:
         raise HTTPException(status_code=400, detail="audio_base64 is required")
     _note_panel_speaker_state(payload, caller, panel_id)
+    _panel_compose.abandon(panel_id)   # a new turn on this panel: an old card loses, whichever path answers it
 
     t_turn_start = time.monotonic()
 
@@ -7238,6 +7294,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     if not b64:
         raise HTTPException(status_code=400, detail="audio_base64 is required")
     _note_panel_speaker_state(payload, caller, panel_id)
+    _panel_compose.abandon(panel_id)   # the canned fast paths below answer before voice_command's note_turn: an old card loses
     # ZOE_SPEAKER_LATE_CLAIM (default OFF): the panel (SPEAKER_ID_ASYNC) POSTed this turn without waiting for its speaker
     # embedding; the claim follows on /turn_stream/speaker. Start waiting NOW (it overlaps upload, STT and routing) and take it
     # before the first identity-dependent step below (the window speaker gate, then voice_command's claim, scope and permission

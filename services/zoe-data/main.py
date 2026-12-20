@@ -1223,6 +1223,13 @@ async def lifespan(app: FastAPI):
                 os_shadow.door_start_done)   # nothing awaits it: a failed start is logged, never lost
     except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
         logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
+    try:  # the instrument-log writer thread starts HERE, before serving, so no emit() on the event loop ever starts a thread or waits on a lock
+        import perf_summary
+
+        # in a thread: the hook takes a lock and calls Thread.start, neither of which may run on the loop (lifespan is on it)
+        await asyncio.to_thread(perf_summary.start_worker_if_needed)   # only when an instrument can emit (perf_summary.INSTRUMENTS)
+    except Exception:  # noqa: BLE001 - never raises into lifespan; an off-loop emit/flush starts it later
+        logger.warning("perf_summary log worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
     try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
         import startup_warmups
