@@ -2062,7 +2062,8 @@ class NightWindow(bk.Window):
         if self.end_by_epoch is None:
             now_e = self.host.now()
             now = dt.datetime.fromtimestamp(now_e)
-            to_end = self.cfg.end_by - (now.hour * 60 + now.minute + now.second / 60.0)
+            end_min = REHEARSE_NIGHT_QUIET[0] if self.cfg.rehearse_night else self.cfg.end_by       # a rehearsal's ONE end: the next 01:50, never the night's 03:55
+            to_end = end_min - (now.hour * 60 + now.minute + now.second / 60.0)
             if to_end <= 0:
                 to_end += 1440.0
             self.end_by_epoch = now_e + to_end * 60.0
@@ -2293,6 +2294,9 @@ class NightWindow(bk.Window):
             clash = self.blackout_conflict()
             if clash:
                 raise Refused(f"not clear after taking the lock: {clash}")
+            if cfg.rehearse_night:            # the waits above took time: the gate again, on the clock as it is NOW, immediately before anything is stopped
+                t_now = dt.datetime.fromtimestamp(host.now())
+                self.rehearsal_gate(t_now.hour * 60 + t_now.minute)
         self.event(f"preflight ok: lock {'free (dry-run: not taken)' if self.dry else 'held'}, MemAvailable {m:.0f} MB, cap {self.cap_min:.0f} min, "
                    f"will stop {', '.join(self.stop_set)}" + (f"; NOT idle right now ({waiting})" if waiting else ""))
 

@@ -41,7 +41,9 @@ def gate(host, busy=()):
     host.run = run
 
 
-def rehearsal(tmp_path, profile="26b-tuned", *, start=None, busy=(), argv=(), **hkw):
+def rehearsal(tmp_path, profile="26b-tuned", *, start=None, busy=(), argv=(), busy_units=(), **hkw):
+    if busy_units:
+        hkw["busy"] = busy_units
     w, host, cfg = P.night(tmp_path, profile, argv=list(ARGV) + list(argv), cfg_kw=kw(tmp_path), job_s=60.0, start=start or at(11, 0), **hkw)
     w.mode = w.rec["mode"] = nw.run_mode(cfg)                        # what main() hands the window
     gate(host, busy)
@@ -176,3 +178,47 @@ def test_an_afternoon_rehearsal_is_allowed_control(tmp_path):
     w, host, cfg = rehearsal(tmp_path, start=at(14, 0))
     assert w.run() == nw.EXIT_OK, w.outcome
     assert any(a[0].endswith("night_busy.sh") and a[1] == k for a, _m in host.cmds for k in ("voice", "test"))
+
+
+# ── ONE fixed end for a rehearsal, through the preflight's waits (Codex P1 on #3084) ──
+
+from test_night_window import _waits_then_clears  # noqa: E402
+
+
+def test_a_rehearsal_that_waits_into_the_01_50_bound_is_refused_after_the_wait_before_anything_stops(tmp_path):
+    """00:10 passes the gate (100 min to 01:50 >= the 95-min cap); a 15-min quiet-box wait then leaves 85: refused at 00:25, nothing stopped, a refused rehearsal report."""
+    w, host, cfg = rehearsal(tmp_path, start=at(0, 10), busy_units=("zoe-backup.service",))
+    cfg.busy_wait_max_min = 60.0
+    _waits_then_clears(host, 15)
+    assert w.run() == nw.EXIT_REFUSED and "01:50" in w.outcome and "Nothing was stopped" in w.outcome
+    assert stopped_nothing(host) and host.jobs_run == [] and host.t < at(1, 50)
+    js = json.loads(next(cfg.report_dir.glob("*-rehearse-night.json")).read_text())
+    assert js["mode"] == "rehearse-night" and js["outcome"].startswith("refused")
+
+
+def test_a_wait_that_would_cross_into_the_quiet_span_refuses_before_anything_stops(tmp_path):
+    w, host, cfg = rehearsal(tmp_path, start=at(0, 10), argv=["--cap-min", "40"], busy_units=("zoe-backup.service",))
+    cfg.busy_wait_max_min = 300.0
+    _waits_then_clears(host, 110)                                   # quiet only at 02:00, inside the span
+    assert w.run() == nw.EXIT_REFUSED
+    assert stopped_nothing(host) and host.jobs_run == [] and host.t < at(1, 50)
+
+
+def test_a_rehearsals_end_is_the_next_01_50_and_the_nights_is_untouched(tmp_path):
+    w, host, cfg = rehearsal(tmp_path, start=at(0, 30), argv=["--cap-min", "60"], busy_units=("zoe-backup.service",))
+    cfg.busy_wait_max_min = 60.0
+    _waits_then_clears(host, 5)
+    w.preflight()
+    assert w.end_by_epoch == at(1, 50) and w.t0_epoch + w.cap_min * 60.0 <= at(1, 50) + 1e-6
+    (tmp_path / "n").mkdir()
+    w2, host2, cfg2 = P.night(tmp_path / "n", "26b-tuned", argv=["--anytime", "--cap-min", "60"], cfg_kw=kw(tmp_path / "n"), start=at(0, 30))
+    w2.preflight()
+    assert w2.end_by_epoch == at(3, 55)                             # the real night keeps its own 03:55 bound
+
+
+def test_a_daytime_rehearsal_that_waits_keeps_its_full_cap(tmp_path):
+    w, host, cfg = rehearsal(tmp_path, start=at(11, 0), busy_units=("zoe-backup.service",))
+    cfg.busy_wait_max_min = 60.0
+    _waits_then_clears(host, 15)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert w.cap_min == cfg.cap_min == 95.0
