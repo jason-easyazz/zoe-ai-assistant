@@ -468,13 +468,13 @@ def test_the_lookup_and_its_dry_check_spend_the_shared_allowance_then_run_off_th
 
 def test_the_cap_count_spends_the_shared_allowance_and_still_counts_mains_matches(svc, monkeypatch):
     """Review finding: the cap count tokenised every wider-search match ON the loop (main's was ``len(rows)``). It now spends the
-    allowance and runs past it in a worker thread, and still counts main's matches only: one topic row plus a hundred value rows is
-    not refused, and every row goes. Control: with ``_spend`` always on the loop every row's count ran on the loop thread."""
+    allowance and runs past it in a worker thread, and still counts main's matches only: one topic row plus a hundred rows in the
+    other spelling ("favorite") is not refused, and every row goes. Control: with ``_spend`` always on the loop every row's count ran on the loop thread."""
     import provenance_answers as pa
 
     _seed(svc, "r-topic", SAID)
     for i in range(100):
-        _seed(svc, f"r-value-{i:03d}", f"User drinks Earl Grey with invented meal {i}.")
+        _seed(svc, f"r-us-{i:03d}", f"User's favorite tea is Earl Grey, invented meal {i}.")
     on_loop = _count_on_loop(monkeypatch, "_base_match")
     res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
