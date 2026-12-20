@@ -73,7 +73,7 @@ Generated from `household_text.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: household_text.py -->
 
-104 stores: a per-subject forget reaches 50, delete-my-data reaches 51, both 43, neither 46.
+104 stores: a per-subject forget reaches 51, delete-my-data reaches 52, both 44, neither 45.
 
 | store | class | location (pattern) | text | forget reaches | delete-my-data reaches | status | retention | owner | evidence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -127,7 +127,7 @@ Generated from `household_text.py`; do not edit by hand.
 | `person_bucket_list` | primary | `pg:person_bucket_list` | a person's bucket list | - | - | gap | no age limit: kept until deleted | person_extractor.py, routers/people.py | - |
 | `person_gift_ideas` | primary | `pg:person_gift_ideas` | gift ideas for a person | - | - | gap | no age limit: kept until deleted | person_extractor.py, routers/people.py | - |
 | `calendars` | primary | `pg:calendars` | calendar names and descriptions | - | `calendar_forget.forget_user` | reached | no age limit: kept until deleted | skybridge_service.py, calendar_forget.py | - |
-| `ambient_memory` | primary | `pg:ambient_memory` | ambient captured text | - | - | gap | no age limit: kept until deleted | routers/voice_tts.py | - |
+| `ambient_memory` | primary | `pg:ambient_memory` | ambient captured text | `ambient_forget.erase_entity` | `ambient_forget.forget_user` | reached | no age limit: kept until deleted | routers/voice_tts.py | - |
 | `notifications` | primary | `pg:notifications` | notification text | `notifications_store.erase_entity` | `notifications_store.forget_user` | reached | no age limit: kept until deleted | notifications_store.py (distress_handoff.py, omi_recordings.py, ...) | - |
 | `proactive_deliveries` | primary | `pg:proactive_deliveries` | delivery ledger (keys; text is in the candidate) | - | `member_derived_forget.forget_user` | reached | no age limit: kept until deleted | proactive/ledger.py | - |
 | `proactive_outcome_edges` | primary | `pg:proactive_outcome_edges` | outcome edges (opaque ids) | - | `outcome_edges.erase_user` | reached | no age limit: kept until deleted | proactive/outcome_edges.py | - |
