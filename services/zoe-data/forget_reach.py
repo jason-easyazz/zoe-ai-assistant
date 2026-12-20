@@ -11,9 +11,11 @@ caller - that ``tests/test_forget_reach_inventory.py`` holds the code to:
   * an ``out_of_scope`` store says why in one line; a ``gap`` store is a KNOWN hole, must appear in the "forget-reach gaps" entry of
     ``docs/knowledge/open-problems.md``, and goes away from ``GAPS`` the day it is closed (the test fails on a stale gap entry).
 
-Two forget paths exist and a store can be reached by either or both:
-  MEMBER  ``MemoryService.delete_user`` (admin ``/api/users/{id}/forget``): the right to be forgotten for a whole member.
-  ENTITY  ``memory_forget_entity`` / ``memory_forget_cascade``: "forget Dana" - everything derived from one name.
+Three forget paths exist and a store can be reached by any of them:
+  MEMBER    ``MemoryService.delete_user`` (admin ``/api/users/{id}/forget``): the right to be forgotten for a whole member.
+  ENTITY    ``memory_forget_entity`` / ``memory_forget_cascade``: "forget Dana" - everything derived from one name.
+  NAMELESS  a TURN ("forget that"), a TOPIC, or a ROW ("forget it" after an explanation, the Memories page): no name, so no ledger
+            entry and no serve-time wall - the copies themselves go (the shared word erasers + ``memory_forget_cascade.forget_derived``).
 
 BACKUP POLICY (decided 2026-10-18; ``BACKUP_MAX_AGE_DAYS``). Forget cannot rewrite a tarball or a Postgres dump, so the rule is:
 backups AGE OUT, and nothing is restored without re-applying the forget. Automated backups are bounded at 35 days (Postgres:
@@ -49,10 +51,15 @@ class Store:
     member: Optional[str] = None      # "module.function" run by MemoryService.delete_user
     entity: Optional[str] = None      # "module.function" (or cascade step label) run by the entity forget
     markers: tuple[str, ...] = ()     # strings that identify a non-table store in code (file names, collection names, paths)
+    nameless: Optional[str] = None    # "module.function" run by a turn / topic / row forget; None = that path does not reach the store
 
 
-def _t(key, holds, status, why="", member=None, entity=None):
-    return Store(key, "pg_table", holds, status, why, member, entity)
+def _t(key, holds, status, why="", member=None, entity=None, nameless=None):
+    return Store(key, "pg_table", holds, status, why, member, entity, nameless=nameless)
+
+
+_DERIVED_N = "memory_forget_cascade.forget_derived"   # what a turn / topic / row forget clears of Zoe's derived copies
+_PERSON_N = "person_extractor.erase_for_rows"         # the per-person lines written beside a forgotten row (by memory id)
 
 
 # -- Postgres tables ---------------------------------------------------------------------------------------------------------------
@@ -67,18 +74,18 @@ _NOWORDS = "No words and no biometrics: ids, flags, times or counters only."
 
 TABLES: tuple[Store, ...] = (
     # --- words / derived text the forget path reaches ---
-    _t("exact_turns", WORDS, REACHED, member="exact_words.delete_user", entity="exact_words.erase_entity"),
-    _t("night_observations", WORDS, REACHED, member="night_mind.delete_user", entity="night_mind.erase_entity"),
-    _t("night_threads", WORDS, REACHED, member="night_mind.delete_user", entity="night_mind.erase_entity"),
+    _t("exact_turns", WORDS, REACHED, member="exact_words.delete_user", entity="exact_words.erase_entity", nameless="exact_words.erase_text"),
+    _t("night_observations", WORDS, REACHED, member="night_mind.delete_user", entity="night_mind.erase_entity", nameless="night_mind.erase_words"),
+    _t("night_threads", WORDS, REACHED, member="night_mind.delete_user", entity="night_mind.erase_entity", nameless="night_mind.erase_words"),
     _t("night_runs", METADATA, REACHED, member="night_mind.delete_user"),
-    _t("now_cards", DERIVED, REACHED, member="now_card.forget_user", entity="now_card.erase_entity"),
+    _t("now_cards", DERIVED, REACHED, member="now_card.forget_user", entity="now_card.erase_entity", nameless=_DERIVED_N),
     _t("struggle_events", DERIVED, REACHED, member="struggle_detector.delete_user", entity="struggle_detector.erase_entity"),
     _t("struggle_proposal_events", DERIVED, REACHED, member="struggle_detector.delete_user", entity="struggle_detector.erase_entity"),   # via struggle_proposals.forget_user / forget_events
     _t("turn_outcomes", DERIVED, REACHED, member="struggle_detector.delete_user", entity="struggle_detector.erase_entity"),   # failure capture (#2141): _delete_user_locked + _erase_outcomes, whatever the flag says
     _t("restraint_mutes", DERIVED, REACHED, member="restraint.erase_user", entity="restraint.erase_entity"),
     _t("restraint_classes", DERIVED, REACHED, member="restraint.erase_user", entity="restraint.erase_entity"),
     _t("reply_sources", DERIVED, REACHED, member="reply_ledger.forget_user"),
-    _t("commitments", WORDS, REACHED, member="commitments.forget_user", entity="commitments.erase_entity"),
+    _t("commitments", WORDS, REACHED, member="commitments.forget_user", entity="commitments.erase_entity", nameless=_DERIVED_N),
     _t("omi_recordings", WORDS, REACHED, member=_OMI_M, entity="omi_recordings.erase_entity"),
     _t("omi_segments", WORDS, REACHED, member=_OMI_M, entity="omi_recordings.erase_entity"),
     _t("omi_segment_embeddings", BIOMETRIC, REACHED, member=_OMI_M),
@@ -92,7 +99,8 @@ TABLES: tuple[Store, ...] = (
     _t("omi_device_health", METADATA, REACHED, member=_OMI_M),         # omi_health.forget_user, called from omi_recordings.forget_user
     _t("omi_day_reviews", WORDS, REACHED, member="omi_day_review.forget_user", entity="omi_day_review.erase_entity"),
     _t("omi_day_candidates", WORDS, REACHED, member="omi_day_review.forget_user", entity="omi_day_review.erase_entity"),
-    _t("conversation_notes", WORDS, REACHED, member="conversation_notes.forget_user", entity="conversation_notes.erase_entity"),
+    _t("conversation_notes", WORDS, REACHED, member="conversation_notes.forget_user", entity="conversation_notes.erase_entity",
+       nameless="conversation_notes.erase_for_text"),
     # routines (0081, routines_store.py): checklists can hold health words (a medicine step), so they are REACHED from day one
     _t("routines", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
     _t("routine_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
@@ -104,7 +112,8 @@ TABLES: tuple[Store, ...] = (
        "(routines_store._carer_still_known) and no erase writes here, as main's member erase is unchanged"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
-    _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),
+    _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity",
+       nameless="memory_value_registry.erase_for_turn"),
     _t("contact_fields", WORDS, REACHED, member=_CONTACTS_M, entity="contacts_store.forget_entity"),
     _t("contact_sources", METADATA, REACHED, member=_CONTACTS_M, entity="contacts_store.forget_entity"),
     _t("source_contacts", WORDS, REACHED, member=_CONTACTS_M, entity="contacts_store.forget_entity"),
@@ -113,20 +122,22 @@ TABLES: tuple[Store, ...] = (
     _t("learned_voiceprints", BIOMETRIC, REACHED, member=_CONTACTS_M, entity="contacts_store.forget_voiceprints"),
     _t("learned_voiceprint_segments", BIOMETRIC, REACHED, member=_OMI_M, entity="contacts_store.forget_voiceprints"),
     _t("named_guest_turns", WORDS, REACHED, member=_CONTACTS_M, entity="contacts_store.forget_voiceprints"),   # via omi_voices.purge_people
-    _t("panel_voice_clusters", BIOMETRIC, GAP,
-       "Passive named guests (0073): unknown panel voices held for the household owner. Erased by expiry (14 days, hourly sweep), by "
-       "naming (the voice becomes a guest's print), and by the owner's DELETE /api/voice/unknown-voices; a member erase does not "
-       "reach them and they hold no name an entity forget could match. Never in the dumps (BIOMETRIC_TABLES)."),
-    _t("panel_voice_samples", BIOMETRIC, GAP,
-       "The embeddings behind panel_voice_clusters (never audio), erased with their voice. Never in the dumps (BIOMETRIC_TABLES)."),
+    _t("panel_voice_clusters", BIOMETRIC, REACHED,
+       "Passive named guests (0073): unknown panel voices held for the household owner. Erased with that member "
+       "(named_guest_learning.forget_user), by expiry (14 days, hourly sweep), by naming (the voice becomes a guest's print) and by "
+       "the owner's DELETE /api/voice/unknown-voices. They hold no name an entity forget could match. Never in the dumps "
+       "(BIOMETRIC_TABLES).", member=_CONTACTS_M),
+    _t("panel_voice_samples", BIOMETRIC, REACHED,
+       "The embeddings behind panel_voice_clusters (never audio), erased with their voice. Never in the dumps (BIOMETRIC_TABLES).",
+       member=_CONTACTS_M),
     _t("learned_voiceprints_0071", METADATA, OUT_OF_SCOPE,
        "Not a store: the SQLite-only (lab / unit test) rebuild table of migration 0071, renamed to learned_voiceprints inside the "
        "same migration; it never exists on the Postgres box the dumps read."),
     # --- rows Zoe DERIVES about the member: delete_user removes all of them, the entity forget the ones naming the entity ---
-    _t("user_portraits", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),
-    _t("user_model_cards", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),
-    _t("open_loops", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),          # the entity forget resolves the loop instead
-    _t("proactive_candidates", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),
+    _t("user_portraits", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run", nameless=_DERIVED_N),
+    _t("user_model_cards", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run", nameless=_DERIVED_N),
+    _t("open_loops", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run", nameless=_DERIVED_N),          # the entity forget resolves the loop instead
+    _t("proactive_candidates", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run", nameless=_DERIVED_N),
     _t("people", WORDS, GAP, "Entity forget soft-deletes the person row (kept with deleted=1); delete_user does not touch people.",
        entity="memory_forget_cascade._run"),
     _t("person_relationships", DERIVED, GAP, "Entity forget closes the edges (valid_to); delete_user does not.",
@@ -144,14 +155,15 @@ TABLES: tuple[Store, ...] = (
        "The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a "
        "time). It must survive a forget to keep the forget enforced."),
     # --- the verbatim transcript ---
-    _t("chat_sessions", WORDS, GAP, "Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions.",
+    _t("chat_sessions", WORDS, GAP, "Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions. A title is made from the "
+       "person's own words and a turn / topic / row forget does not reach it.",
        entity="forget_redact.on_forget"),
     _t("chat_messages", WORDS, GAP, "Entity forget redacts the span in place (forget_redact.on_forget); delete_user does not delete messages "
        "(owner decision pending), but every background transcript miner skips the member's turns at or before their erase watermark (erase_watermark.keep_after).",
-       entity="forget_redact.on_forget"),
+       entity="forget_redact.on_forget", nameless="exact_words.forget_transcript"),      # turn/topic/row: flagged off the record, kept
     _t("chat_feedback", WORDS, GAP, "Holds a corrected_response (words); neither path reaches it."),
     _t("background_tasks", WORDS, GAP, "Holds the task text and its result; neither path reaches it."),
-    _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
+    _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run", nameless="forget_topic._withdraw_offers"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
     # --- member-owned product data: the member's own lists, notes, calendar, journal, money ---
     _t("notes", WORDS, GAP, _OWN + " Holds free text. A topic forget that NAMES a note (\"forget the note about X\") deletes and "
        "erases (title, body, tags blanked, category reset; only the exact revision matched; its memory mirror forgotten by entity_id) the member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is "
@@ -161,13 +173,14 @@ TABLES: tuple[Store, ...] = (
     _t("lists", WORDS, GAP, _OWN + " List items name people and places."),
     _t("list_items", WORDS, GAP, _OWN + " The items themselves; the household shopping list etc."),
     _t("people_field_values", WORDS, GAP, "Per-person custom field values (routers/people.py); the entity cascade soft-deletes the person row only."),
-    _t("chat_ag_ui_runs", WORDS, GAP, "Persisted AG-UI event streams of a chat run (the reply text); neither path reaches them."),
+    _t("chat_ag_ui_runs", WORDS, GAP, "Persisted AG-UI event streams of a chat run: the person's REQUEST words and the reply text; no forget path reaches them."),
     _t("reminders", WORDS, GAP, _OWN),
     _t("transactions", WORDS, GAP, _OWN + " Descriptions can name people."),
-    _t("person_activities", WORDS, GAP, "Per-person activity text; not reached by the entity cascade (only the people row is)."),
-    _t("person_bucket_list", WORDS, GAP, "Per-person text; not reached by the entity cascade."),
-    _t("person_gift_ideas", WORDS, GAP, "Per-person text; not reached by the entity cascade."),
-    _t("person_important_dates", METADATA, GAP, "Dates and labels for a person; not reached by the entity cascade."),
+    _t("person_activities", WORDS, GAP, "Per-person activity text; not reached by the entity cascade (only the people row is). A row "
+       "forget takes the lines written beside the forgotten row.", nameless=_PERSON_N),
+    _t("person_bucket_list", WORDS, GAP, "Per-person text; not reached by the entity cascade.", nameless=_PERSON_N),
+    _t("person_gift_ideas", WORDS, GAP, "Per-person text; not reached by the entity cascade.", nameless=_PERSON_N),
+    _t("person_important_dates", METADATA, GAP, "Dates and labels for a person; not reached by the entity cascade.", nameless=_PERSON_N),
     _t("calendars", WORDS, REACHED, member="calendar_forget.forget_user"),   # name, description, sync cursor, account reference
     # --- the feed spine (0078): connected accounts, their sync log, the member's own addresses and numbers ---
     _t("connected_accounts", METADATA, REACHED, member="connected_accounts.forget_user"),   # provider, label, subject hash, status
@@ -214,7 +227,7 @@ TABLES: tuple[Store, ...] = (
     _t("ui_action_ledger", METADATA, OUT_OF_SCOPE, "Event ledger for UI actions: type and ids."),
     _t("engineering_tasks", METADATA, OUT_OF_SCOPE, "The household's engineering pipeline (tickets about the code, owner-authored), not member memory."),
     _t("openclaw_approvals", WORDS, GAP, "Dead since OpenClaw was retired but may hold old request text; goes with the table drop in the OpenClaw removal PR."),
-    _t("openclaw_run_state", WORDS, GAP, "Dead since OpenClaw was retired but may hold old request/response text; goes with the table drop in the OpenClaw removal PR."),
+    _t("openclaw_run_state", WORDS, GAP, "Old chat request/reply text: chat wrote it every turn until 2026-11-29 and nothing writes or reads it now; alembic 0088 drops the table and its rows, and until that is applied neither forget path reaches them."),
 )
 
 # -- everything that is not a Postgres table -----------------------------------------------------------------------------------------
@@ -226,7 +239,8 @@ OTHER: tuple[Store, ...] = (
           "then physically erased and verified.", member="memory_service._delete_ids", entity="memory_residue.scrub_sqlite",
           markers=("mempalace_drawers", "mempalace_audit", "memory_service.py")),   # the last is the ONE module allowed to open a collection
     Store("router_shadow_log", "file", WORDS, REACHED, "Utterance text ages out after ZOE_TEXT_LOG_RETENTION_DAYS (default 30), a record naming a forgotten "
-          "entity is dropped (cascade step text_logs), a member erase clears the text layer. Hash-only rows hold no words.",
+          "entity is dropped (cascade step text_logs), a member erase clears the text layer (with ZOE_TEXT_LOG_OWNER_TAG=on: drops that member's tagged lines "
+          "and clears every line that cannot tell whose it is - untagged, @unknown, generic @guest; another member's and a named guest's lines stay). Hash-only untagged rows hold no words.",
           member="local_text_logs.erase_all_text", entity="local_text_logs.erase_entity", markers=("router_head_shadow.jsonl",)),
     Store("intent_miss_log", "file", WORDS, REACHED, "Same module and rules as the router shadow log (records are dropped, not stripped).",
           member="local_text_logs.erase_all_text", entity="local_text_logs.erase_entity", markers=("intent-misses.jsonl",)),
@@ -238,7 +252,7 @@ OTHER: tuple[Store, ...] = (
     Store("production_feedback_log", "file", WORDS, OUT_OF_SCOPE, "Stopped at the source: no longer written unless ZOE_TRAINING_FEEDBACK_LOG=1 (default off): it held the message and "
           "Zoe's reply verbatim with no retention. Nothing reads it; an opt-in copy would be outside the cascade, so do not opt in.", markers=("production-feedback.jsonl",)),
     Store("voice_stt_log", "file", WORDS, GAP, "ZOE_VOICE_STT_LOG (~/.zoe-voice/voice_stt.jsonl): the Moonshine transcript of each utterance, "
-          "no user id, outside the cascade by default; rotated by size. With ZOE_FORGET_REACH_EXTRA=on (default off) local_text_logs takes it into "
+          "no user id unless ZOE_TEXT_LOG_OWNER_TAG=on (then an owner tag), outside the cascade by default; rotated by size. With ZOE_FORGET_REACH_EXTRA=on (default off) local_text_logs takes it into "
           "retention, the entity forget (step text_logs) and the member erase: a gap until the owner turns that on.", markers=("voice_stt.jsonl",)),
     Store("flue_session_log", "file", WORDS, GAP, "The Flue brain sidecar's append-only event log (labs/flue-zoe-brain-2x/data/zoe-brain.db): its own session history, "
           "which keeps the words (off the record included). Zoe only READS it (mode=ro) for the guest-notes backfill, and the notes made from it are erased by the forget "
@@ -433,7 +447,8 @@ BEGIN, END = "<!-- BEGIN GENERATED: forget_reach.py -->", "<!-- END GENERATED --
 
 def render_markdown() -> str:
     def row(s: Store) -> str:
-        by = " / ".join(x for x in (f"member: `{s.member}`" if s.member else "", f"entity: `{s.entity}`" if s.entity else "") if x) or "-"
+        by = " / ".join(x for x in (f"member: `{s.member}`" if s.member else "", f"entity: `{s.entity}`" if s.entity else "",
+                                    f"turn/topic/row: `{s.nameless}`" if s.nameless else "") if x) or "-"
         return f"| `{s.key}` | {s.kind} | {s.holds} | {s.status} | {by} | {s.why.replace('|', '/') or '-'} |"
 
     head = "| store | kind | holds | status | erased by | note |\n|---|---|---|---|---|---|"

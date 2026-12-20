@@ -379,7 +379,7 @@ async def _typed_turn(monkeypatch, intent, *, ui_forms, flag):
         executed.append((it.name, user_id))
         return "Saved your note." if it.name == "note_create" else "Done for real."
 
-    for name in ("_ensure_user_and_chat_session", "_record_run_state", "_persist_ag_ui_run", "_persist_memory_candidates",
+    for name in ("_ensure_user_and_chat_session", "_persist_ag_ui_run", "_persist_memory_candidates",
                  "_save_chat_message"):
         monkeypatch.setattr(chat, name, _none)
     monkeypatch.setattr(chat, "_check_frustration", lambda *a, **k: None)
@@ -694,8 +694,10 @@ def test_the_real_parser_resolves_todays_ordinal_to_today_and_it_counts_as_said(
     day (no "when?"); a reminder with no day at all still asks."""
     import routers.chat as chat
 
+    from proactive.triggers.reminder_scan import zoe_now
+
     monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
-    said = f"remind me to pay rent on the {_ordinal(date.today().day)}"
+    said = f"remind me to pay rent on the {_ordinal(zoe_now().day)}"      # the HOUSEHOLD's today, the parser's clock
     slots = intent_router._extract_simple_reminder_slots(said)
     assert slots and slots.get("date") == chat._today_iso() and not slots.get("time"), slots
     assert chat._form_needs("reminder_create", slots, said) == ""

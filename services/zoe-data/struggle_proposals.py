@@ -430,6 +430,9 @@ def template_summary(kind: str, key: str, domain: str, label: str, stats: dict, 
 SUMMARY_MAX = 240
 
 
+from memory_extraction_rules import SELF_REVIEW_RULES as _SELF_REVIEW_RULES  # noqa: E402 - what never becomes a lesson
+
+
 def messages_for(facts: dict) -> list[dict]:
     return [
         {"role": "system", "content": (
@@ -437,7 +440,8 @@ def messages_for(facts: dict) -> list[dict]:
             "problem the assistant had. Use ONLY the facts in the JSON the user sends. Do not quote anyone, and do not add any detail, "
             "name or cause that is not in the facts. NEVER write a digit: write every count as a placeholder that the program fills in - "
             "{episodes}, {days}, {people}, and {n:NAME} for the count of the signal NAME listed in \"signals\" (for example: "
-            "'Weather questions were asked again {n:RE_ASK} times over {episodes} episodes.'). Reply with the sentence only.")},
+            "'Weather questions were asked again {n:RE_ASK} times over {episodes} episodes.'). " + _SELF_REVIEW_RULES
+            + " Reply with the sentence only.")},
         {"role": "user", "content": json.dumps(facts, sort_keys=True)},
     ]
 

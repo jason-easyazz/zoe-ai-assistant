@@ -56,6 +56,9 @@ with its own README/RUNBOOK and is self-contained.
   stdlib process that records every real list add beside the live path in its OWN store under `~/.zoe/os-shadow/`; never authoritative, owner
   opt-in, never auto-installed or auto-enabled, and inert until `ZOE_OS_LIST_SHADOW=shadow` is also set for zoe-data. zoe-data reaches it ONLY over
   its Unix socket (`services/zoe-data/os_shadow.py`, no import from `labs/`); contract `docs/knowledge/zoe-os-list-shadow.md`).
+  `speed-loop/` -> `labs/speed-loop/speed-loop.{service,timer}` (the guarded response-speed lab window; user-unit templates kept under the
+  lab, never installed by any script, owner opt-in and never auto-enabled; the timer only proposes weekday windows mirrored from `windows.json`,
+  and the service runs `run_window.sh` once per window under the declared limits in `labs/speed-loop/AGENTS.md`).
   No other lab may ship a unit without amending this contract.)
 - ⚠ **`labs/flue-zoe-brain-2x/` AND `labs/flue-zoe-telegram-2x/` ARE AUTO-DEPLOYED.** They
   are the two labs where "it's only a lab directory" is false. `.github/workflows/deploy.yml`
@@ -105,6 +108,13 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
 
 ## Child DOX Index
 
+- `anticipation/` - **the anticipation lab** (`docs/knowledge/anticipation.md`): 35 invented household-days (two adults, a child, a guest;
+  placeholder names), hand-labelled with the offers a thoughtful human assistant would make (`days.py`; `DEV` 18 / `HELD` 17,
+  the held-out ones labelled before the harness first ran), and `run_lab.py`, which runs the engine's PURE modules
+  (`services/zoe-data/anticipation_situations.py` / `_rules.py` / `_learning.py`, imported read-only) and prints precision and
+  recall against the labels, privacy violations from a checker that does not use the engine's clamp (must be 0; non-zero exits
+  1), offers per person per day, and precision / recall after 30 / 90 / 180 simulated days of yes / no feedback. No database, no
+  model, no network; deterministic. Hand-run under the light pre-check lock; never CI-wired. README is the record.
 - `dock-pins-mockup/` — design spec + reproducible mockup for **user-pinned dock
   controls** on the touch panel (`SPEC-dock-pinned-controls.md`, `dock-mockup.html`,
   `shoot.js`). Research only; nothing here is wired to production. Verified against
@@ -120,6 +130,9 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   through the live Kokoro sidecar after deploying an augmented voices bin. Not
   wired anywhere; deployment (augmented voices bin + env flip) is a documented
   operator step gated on the voice replay harness — see its README.
+- `calendar-fetcher/` — the calendar subscription fetcher behind `calendar_feed`'s seam (stdlib; SSRF policy after
+  resolution, pinned connect, capped redirects / body / time), written to be hosted by the credential broker after P0;
+  unwired. Owns a local regression net (`tests/`) and a loopback lab; see its `AGENTS.md`.
 - `presence/` — the presence-fusion lab: synthetic multi-day household traces with ground truth (`household.py`,
   placeholder people), a harness that runs `services/zoe-data/presence_fusion.py` over them and prints the numbers per
   sensor set (`harness.py`; chunk with `--seed N --save f.jsonl`, then `--report f.jsonl`), and its own checks
@@ -160,6 +173,18 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   pins the omnigent session-id shell guard (`assertSafeSessionId` — the third call
   site of the docker-exec kick, agreeing with `omnigent_issue_executor.py` and
   `cross_review.sh`) with a behavioural negative control.
+  **Errand lane, first slice (lab only, offline only):** one household errand
+  kind, "research a purchase", as a ticket type on this same executor (a queue
+  row with `context.kind = 'errand'` and lane `errand:cloud`; no second queue or
+  executor). Shared code takes a per-kind worker profile (`src/profiles.ts`,
+  consulted by `src/tick.ts`, `failOrRequeue` and the reaper); the errand code is
+  `src/errand/` and its acceptance tests are `src/errand.acceptance.test.ts` in
+  the same unit lane, with a fake web, a scripted worker and an in-memory queue.
+  Record of what is and is NOT proven, and the prerequisites for anything beyond
+  read-only (vendor-terms check, kernel approval record, vault):
+  [`flue-executor/ERRANDS.md`](flue-executor/ERRANDS.md). Forbidden in that
+  slice: a real cloud worker run, a real web fetch, any errand runner registered
+  in `live-runner.ts`, and real names or places in its fixtures (public repo).
 - `flue-zoe-brain-2x/` — **THE LIVE BRAIN.** Flue 2.1.1-hosted Pi `Agent` on the
   local Gemma brain (the `flue` lane behind the `run_zoe_core` seam, per
   `docs/architecture/zoe-flue-integration.md`), cut over 2026-08-09 from the
@@ -536,6 +561,14 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   (01:35-04:55 refused, `MemAvailable` >= 1500 MB, `flock /tmp/zoe-test-lane.lock`,
   asserts its own teardown). Host cgroup namespace (systemd will not boot otherwise),
   not `--privileged`. 47/47 on 2026-10-18; README is the record.
+- `p0-2-root-paths/` — **P0-2 root-path lab** (`docs/architecture/p0-deroot.md` section 8): each root route that
+  survives removing sudo and docker (config-load, bind-source swap incl. a crash-triggered restart and a file
+  bind, set-uid plant from an unprivileged root container, a root unit running a writable file, a dormant
+  container definition) shown open, closed by the shipped `scripts/setup/p0-deroot/p0-2/` deliverables with a
+  negative control each, and still working; plus the omnigent exec helper (B4). A runtime stand-in, no Docker
+  inside; one container, no network, no host mount, not `--privileged`, only `SYS_ADMIN` added. Hand-run via
+  `run.sh` (01:00-05:00 refused, no voice probe, `MemAvailable` >= 2000 MiB, the test-lane lock, asserts its
+  teardown). Unit net: `tests/unit/test_p0_2_paths.py`, `test_omnigent_exec_routing.py`. README is the record.
 - `credential-vault/` — **phases V0 + V1 of the credential vault** (`docs/architecture/credential-vault.md`
   section 16): an internal Docker network (no route out, cell H1) with Vaultwarden 1.37.4 (digest-pinned, non-root,
   256 MB), the test sites + witness (96 MB) and a client (768 MB) holding the official `bw` CLI 2026.9.1 (sha256-pinned
@@ -559,11 +592,26 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   reads the diff) requires the supervised gate (one sandboxed process per base node, verdict = exit
   status + token; its in-process residual is in the README). Has its
   own AGENTS.md with the Forbidden list. Local net: `python3 -m pytest labs/self-heal/tests` (fake
-  engine, throwaway repos); `e2e_scratch.py` is the synthetic end-to-end proof.
+  engine, throwaway repos; run it in parts); `e2e_scratch.py` is the synthetic end-to-end proof. v4 (lab,
+  fake engine only): the `propose(fault_packet) -> patch` engine protocol, landing with no GitHub
+  (proof on the merged tree, health window, ledger, rollback, kill recovery) and the loop driver
+  (`loop_scratch.py` prints the result JSON with the measures).
 - `memory-claims-lab/` - **the memory-correction golden set's baseline runner** (2026-11-14): `run_baseline.py` scores TODAY'S
   `value_correction` / `memory_quality` / emergency-filing code against `services/zoe-data/tests/fixtures/memory_claims_golden.json`
   on in-memory doubles (no database, no model, no network) as a REPORT (PASS / FAIL / NOT_RUNNABLE), never a gate.
   `baseline-today.json` is the committed score; `test_memory_claims_golden.py` pins it. Synthetic data only.
+- `web-lookup/` - **the privacy-first web lookup's lab proof** (2026-11-14): `run_lab.py` drives a FROZEN 40-question
+  corpus (`corpus.json`, synthetic household, scripted provider responses) through zoe-data's `web_lookup_scrub` ->
+  `web_lookup_provider` (FakeProvider) -> `web_lookup_answer`, called as a library - no network, no model, no database -
+  and reports answered with a source / refused / unavailable / withheld, privacy leaks (must be 0) and injected
+  instructions followed (must be 0); `--negative-control` proves both counters can go red. `report.json` is the
+  committed result; `services/zoe-data/tests/test_web_lookup_lab.py` pins it. README is the record; operator doc
+  `docs/knowledge/web-lookup.md`.
+- `plan-loop/` - **the plan loop lab** (2026-11-14): `corpus.json` is 56 frozen synthetic multi-part asks (reminders, lists, calendar, timers,
+  memory, tool faults, and the adversarial set: child / guest / unrecognised voice / list deletion / repeated tool / planted
+  instructions); `harness.py` runs them through the real `services/zoe-data/plan_loop*.py` with a scripted planner and in-memory
+  tool fakes and prints the numbers (false claims must be 0; ground truth is the fake world). No database, model or network.
+  Local net: `python3 -m pytest labs/plan-loop/test_harness.py`. Record: `docs/knowledge/plan-loop.md`.
 - `first-boot/` - **the first-boot simulator** (2026-11-14; design `docs/architecture/first-boot.md`): drives
   `services/zoe-data/first_boot.py` (the ordered setup checklist), `first_boot_probe.py` (reads it from the real tables) and the
   flow script (`lexicons_data/first_boot.json` + `first_boot_en.json`) against a throwaway SQLite store with scripted synthetic
@@ -589,3 +637,6 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `shadow_daemon.py` is the one long-running entry point: the kernel + the lab list, reminder and alarm drivers (plus its own `list.remove` over the list rows) for zoe-data's SHADOW of list add / list remove / reminder create / alarm create (`docs/knowledge/zoe-os-list-shadow.md`, `docs/knowledge/zoe-os-integration.md`),
   started only by the owner-installed `zoe-os-shadow-kernel.service` (see Forbidden); `services/zoe-data/tests/test_os_shadow_contract.py` runs the zoe-data client against it
   and is skipped with a named reason when this lab is absent.
+- [speed-loop/AGENTS.md](speed-loop/AGENTS.md) — unwired single-knob response-speed
+  search with a numeric ledger, declared windows, safe surface loader, fake backend
+  and refusing replay stub. Local net: `test_speed_loop.py` (no ci_safe marker).

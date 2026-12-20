@@ -188,7 +188,7 @@ Settings > Bluetooth devices ([bluetooth-settings.md](knowledge/bluetooth-settin
 - 💡 **The router: measure it honestly, then decide what its second stage is for** (router study, 2026-11-30; report `router-deep-dive-2026-11-30.md`, to move into `docs/research/`). Found in the code: only the AREA the router picks is acted on; the tool name is used in two small places and the arguments the small model writes have no consumer and are not logged. So the 0.4 s second stage may be buying little. A timeout or an unreadable answer looks like "chat", so a degraded router shows no error. Its test set is 81 invented cases from July, only 8 of them chat. Four of the brain's tools have no router label (alarm, memory retire, web search, activate abilities) and routines, lookups and messages are not router classes. Its confidence is not monotone (more right at 0.75-0.80 than at 0.80-0.90). In order: (1) a much larger honest test set from the pretend-household generator; (2) stage 1 alone against the full pipeline at area level: if they match, drop the second-stage decode and save its time; (3) retrain both stages on the current tool list; (4) top-3 with calibrated probabilities; (5) the skills plan's "router picks the one skill the brain sees". None of these needs the runtime update, whose gain for the router is unproven and probably small; its test is strict equality of the chosen tool on a fixed set. Make a degraded router visible (count timeouts and parse failures apart from "chat").
 
 ### A bounded multi-step problem loop ("move my dentist reminder to Friday and add floss to the list") — 💡 pinned
-- **Core:** run a multi-step ask as at most 6 tool steps / 90 s, each step judged by the household authority table first, a step done only when a receipt proves it, ending in a "here's what I tried, here's what I need from you" card. Built 2026-11-05 as `problem_loop.py` but never wired to a turn; deleted in the 2026-11-13 gap audit (git history keeps it; the authority table stays, see [authority-table.md](knowledge/authority-table.md)).
+- **Core:** run a multi-step ask as at most 6 tool steps / 90 s, each step judged by the household authority table first, a step done only when a receipt proves it. Built 2026-11-05 as `problem_loop.py`, never wired, deleted in the 2026-11-13 gap audit. **Rebuilt 2026-11-14 as the bounded plan-act-verify loop**, flag-dark `ZOE_PLAN_LOOP` (off by default, not wired to a turn): frozen plan, whole-plan gate, receipt-proven steps, an uncertain write never retried or claimed, reply rendered from receipts, 56-ask lab. Record, acceptance list, wiring note and owner decisions: [plan-loop.md](knowledge/plan-loop.md). Still missing for the headline ask: a tool that MOVES or CANCELS a reminder / calendar entry (the registry has create and list only).
 
 ### Presence, feeds and self-evolution pieces from the 2026-11-14 design work — 💡 pinned
 - **Source:** the voice, calendar and self-evolution design notes behind [ROADMAP.md](ROADMAP.md) Now 2-5 (working notes, not in the repo). Not built; each needs its own number before and after.
@@ -248,3 +248,23 @@ Commercial assistants that watch a mailbox and surface useful things unprompted 
   about 4 GB and the ports Zoe already uses); a separate small box. Start as a silent test: events into Home Assistant, Zoe says nothing.
   Open: it imitates Ubiquiti hardware (a Protect update can break it), it is a week old, and naming faces is a household privacy decision.
   Needs its own host (the Home Assistant add-on route does not apply to every install).
+
+### Small ideas pinned 2026-12-05 — 💡 pinned
+- 💡 **A spoken wake greeting instead of silence** ("Yes?", "Hi!", "Morning!"), only when the person pauses after the wake word, pre-recorded and short. **Waiting on hardware:** the panel's speakerphone mutes its own mic while it plays anything (why the wake chime was removed, [first-turn.md](knowledge/first-turn.md)), so any wake sound can cut the first words. Revisit with a full-duplex speakerphone + software echo cancellation (owner 2026-12-05: pin until the hardware changes).
+- 💡 **"Undo that" for the last home device action** within about a minute: one phrase reverses the last light, switch or climate change. Source: the OS1 60-second undo pattern, from the 2026-12-05 GitHub scan review ([`strategy/zoe-github-awesome-scan-2026-12-05.md`](strategy/zoe-github-awesome-scan-2026-12-05.md)). Owner's call.
+- 💡 **Reward points for children's routine steps**, a parent approves the rewards; pairs with the routines child card. Source: the-burrow, same scan.
+- 💡 **Browser web push for reminders** ("also send to this browser"). Closed PR #2512 holds the code; owner 2026-12-05: not now.
+- 💡 **A lower temperature for tool-choosing rounds than for chat**, as a lab comparison on the router and tool suites against the current 0.7. Source: [`strategy/zoe-replicate-muse-abilities-and-optimisation-2026-12-05.md`](strategy/zoe-replicate-muse-abilities-and-optimisation-2026-12-05.md) item 9.12.
+- 💡 **A test that the file paths named in AGENTS.md files exist** (a ratchet, so the navigation docs cannot rot). Source: the same scan.
+- 💡 **Listen pace**: how long Zoe waits before deciding you have finished speaking, adjustable per person. The closed stack #2599 / #2603 / #2604 holds the code; roadmap Later, "Sound human, step 3" (owner 2026-12-05).
+
+### Set aside in the backlog clear-out (2026-12-14) — 💡 pinned
+Eight pull requests idle since mid-November were closed so the open list is workable (owner, 2026-12-14). Each branch is kept; reopen or rebuild on current main when the idea is next wanted.
+- 💡 **The router learning loop as a lab** (no cloud subscription needed). Closed PR #2475.
+- 💡 **"Too many / too much" of a medicine gets the poisoning floor**, in shadow. Closed PR #2568.
+- 💡 **A typed turn from a signed-in member counts as a confirmed speaker.** Closed PR #2600.
+- 💡 **An adult's fact is not changed by a child's correction.** Closed PR #2601.
+- 💡 **An A/B instrument for the brain's prompt cache.** Closed PR #2605.
+- 💡 **Child safety follow-ups**: a sentence split over two turns, other-language words, misspellings. Closed PR #2615.
+- 💡 **A test that keeps the README, quick-start and installer in step with CANONICAL.** Closed PR #2626.
+- 💡 **Telegram link: durable single use, one holder per account.** Closed PR #2652.

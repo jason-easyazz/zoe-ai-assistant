@@ -747,6 +747,9 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     if status != "rejected":      # approved, or a retired version the page still showed (a correction landed after it loaded)
         if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space", acting=acting) is None:
             await plan.drop()
+            import memory_forget_cascade
+
+            await memory_forget_cascade.drop_owed(user_id)      # nothing was removed: nothing derived is owed
             raise RuntimeError("memory store refused the forget")
     gone = [ref.id]
     for tw in twins:
