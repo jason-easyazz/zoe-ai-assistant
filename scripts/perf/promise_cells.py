@@ -132,8 +132,12 @@ def _migrate(path: str, *names: str) -> None:
 
 
 class _Store:
-    """The memory store, stubbed: one approved row owned by USER whose ``source_excerpt`` is the owner's own sentence."""
+    """The memory store, stubbed: one approved row owned by USER whose ``source_excerpt`` is the owner's own sentence. Provenance
+    reads a row only through the owner-scoped single-row read (``provenance_answers._own_row``), never a bare get by id."""
 
+    async def get_own_row_strict(self, row_id: str, *, user_id: str):
+        r = await self.get(row_id)
+        return r if r is not None and r.metadata["user_id"] == user_id else None
     async def get(self, row_id: str):
         if row_id != "row-sister":
             return None
@@ -238,9 +242,11 @@ def rig(env: dict):
 
 async def _flow_s32() -> tuple:
     import memory_provenance as mp
+    import memory_service
     import provenance_answers as pa
     import reply_ledger
 
+    memory_service.mark_owner_backfill_done()     # the service's steady state: the one-time owner backfill has finished
     store = _Store()
     mp.note_user_turn(USER, ASK_SISTER, "chat-1")
     token = mp.begin_turn(USER)
