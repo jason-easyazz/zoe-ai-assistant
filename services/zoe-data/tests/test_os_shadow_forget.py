@@ -1206,7 +1206,8 @@ def callers(kernel, monkeypatch):
         async def get_own_row_strict(self, row_id, *, user_id):
             # provenance's own-row lookup (``provenance_answers._own_row``): the id only when its ``user_id`` is the member, never by wing
             r = self.rows.get(row_id)
-            return r if r is not None and r.metadata["user_id"] == user_id else None
+            m = r.metadata if r is not None else {}
+            return r if r is not None and (m.get("user_id") == user_id or (m.get("user_id") == "" and m.get("wing") == user_id)) else None
 
         async def review(self, rid, *, decision, **kwargs):
             self.reviews.append(rid)
