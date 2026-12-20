@@ -99,6 +99,8 @@ LAYERS: dict[str, Layer] = {l.name: l for l in (
           "named_guests.accept + brain_block (the guest's name and their own past exchanges) + sync_entries (the panel feed)"),
     Layer("conversation_notes", True, "conversation_notes.erase_entity (cascade step conversation_notes)",
           "conversation_notes.block_for (the start-of-conversation note block)"),
+    Layer("ambient_memory", False, "ambient_forget.erase_entity (cascade step ambient_memory)",
+          "mcp_server ambient_search (the brain's tool over the ambient keyword index)"),
 )}
 
 #: Derived layers the probe cannot drive in-process. Each key must appear in the open-problems "forget-completeness" entry.
@@ -901,13 +903,51 @@ class ConversationNotes(Probe):
         self.cn.reset_state()
 
 
+class AmbientMemory(Probe):
+    """Ambient room speech (``ambient_memory``): two rows of USER's, one naming FRIEND and one KEEP. Served = the real ``ambient_search``
+    tool (its Postgres connection answered over the same SQLite rows, ``test_forget_reaches_ambient_memory._search``). No serve wall:
+    the cascade's erase is the only one."""
+
+    async def setup(self, monkeypatch, request):
+        import ambient_forget
+        from test_forget_reaches_ambient_memory import DDL
+
+        self.af = ambient_forget
+        self.db = await aiosqlite.connect(":memory:")
+        await self.db.execute(DDL)
+
+        @contextlib.asynccontextmanager
+        async def ctx():
+            yield self.db
+        monkeypatch.setattr(ambient_forget, "_db", ctx)
+
+    async def seed(self):
+        for who in (FRIEND, KEEP):
+            await self.db.execute("INSERT INTO ambient_memory (transcript, user_id) VALUES (?, ?)", (f"a weekend trip with {who}", USER))
+        await self.db.commit()
+
+    async def erase(self):
+        await self.af.erase_entity(USER, mf.name_pattern(FRIEND), strict=True)
+
+    async def served(self):
+        from test_forget_reaches_ambient_memory import _search
+
+        return " | ".join(await _search(self.db, USER, "weekend trip"))
+
+    def disable(self, monkeypatch):
+        pass
+
+    async def teardown(self):
+        await self.db.close()
+
+
 PROBES: dict[str, Callable[[], Probe]] = {
     "exact_words": ExactWords, "night_mind": NightMind, "digest_transcript": DigestTranscript, "memories_wall": MemoriesWall,
     "palace_reads": PalaceReads, "recall_packet": RecallPacket, "person_profile": PersonProfile,
     "relationship_graph": RelationshipGraph, "user_model_card": UserModelCard, "portrait": Portrait, "open_loops": OpenLoops,
     "proactive_candidates": ProactiveCandidates, "contact_offers": ContactOffers, "day_review": DayReview,
     "self_review": SelfReview, "night_extract": NightExtract, "now_card": NowCard, "member_register": MemberRegister,
-    "named_guest_turns": NamedGuests, "conversation_notes": ConversationNotes,
+    "named_guest_turns": NamedGuests, "conversation_notes": ConversationNotes, "ambient_memory": AmbientMemory,
 }
 
 

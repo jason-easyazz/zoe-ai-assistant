@@ -27,6 +27,8 @@ stored anywhere new):
                               member's layer (guests' included) whose text names the entity is deleted
   * ``value_registry``      - the superseded-value registry (alembic 0080, ``memory_value_registry.erase_entity``): the entries whose
                               subject is a person the name names (by person id, live or soft-deleted) are DELETED
+  * ``ambient_memory``      - room speech filed under the member (``ambient_forget.erase_entity``): a row whose transcript names the
+                              entity is DELETED, and its keyword index entry with it (a generated column of the same row)
   * ``os_shadow``           - the Zoe OS list shadow's kernel record (``os_shadow.erase_entity``): the kernel erases the member's events
                               naming the entity and shields the name; a no-op unless a kernel was installed; the retry forgets the whole member
   * ``night_extract``       - the shadow night pre-pass's proposed facts (``~/.zoe/night-extract/``, ``night_extract.erase_entity``): a fact of the
@@ -86,7 +88,7 @@ DB_LABELS = DB_STEPS.union(("database",))
 ALL_LABELS = ("database", "portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
               "calendar_attendees", "calendar_events", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
               "self_review", "night_extract", "conversation_notes", "value_registry", "value_registry_topic", "routines",
-              "notifications", "os_shadow")
+              "notifications", "ambient_memory", "os_shadow")
 #: a TOPIC forget whose registry erase failed (``forget_topic``): the retracted turns' ids cannot be stored in the ledger (hashes of
 #: fixed labels only), so the retry over-forgets the member's whole superseded-value registry (a 7-day shadow cache: the safe error)
 VALUE_REGISTRY_TOPIC = "value_registry_topic"
@@ -286,8 +288,16 @@ async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: 
         # the notification centre: a row of the member (any writer, e.g. a missed-reminder notice) whose title or words name the entity
         return await notifications_store.erase_entity(user_id, rx, strict=True)
 
+    async def ambient_() -> int:
+        import ambient_forget
+
+        # room speech filed under the member (ambient_memory, read by the brain's ambient_search): a row naming the entity is deleted
+        return await ambient_forget.erase_entity(user_id, rx, strict=True)
+
     if want("notifications"):
         await _step("notifications", notifications_, res)
+    if want("ambient_memory"):
+        await _step("ambient_memory", ambient_, res)
     if want("restraint_mutes"):
         await _step("restraint_mutes", mutes, res)
     if want("commitments"):

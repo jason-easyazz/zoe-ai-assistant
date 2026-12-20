@@ -2324,6 +2324,7 @@ PLANNED_ERASERS = {
     "memory_value_registry.erase_for_turn": "memory_value_registry.erase_ids",
     "memory_value_registry.erase_topic": "memory_value_registry.erase_ids",
     "pending_suggestions.withdraw_matching": "pending_suggestions.erase_ids",
+    "ambient_forget.erase_topic": "ambient_forget.erase_ids",
 }
 # These erase no durable words: the kernel is already confirmed before replay; the rest is process-local.
 PLAN_PROCESS_STEPS = {"os_shadow.forget_for_erase", "os_shadow.erase_topic", "turn_forget.retract",

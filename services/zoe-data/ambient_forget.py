@@ -1,0 +1,114 @@
+"""Forget reaches ``ambient_memory``: room speech a panel heard, filed under its OWN speaker (``POST /api/voice/ambient``, alembic
+0017) and read back by the brain's ``ambient_search`` tool (``mcp_server.py``).
+
+The keyword index is the Postgres ``search_vector`` column (alembic 0002): ``GENERATED ALWAYS AS (to_tsvector(transcript)) STORED``
+on the same row, with a GIN index over it. It is not a second copy: deleting the row removes its index entry in the same statement,
+so every eraser here deletes ROWS and there is nothing else to clean.
+
+Scope: only the forgetting member's rows (``user_id``). A row with no owner (written before alembic 0017; the write path has refused
+ownerless audio since 2026-10-14) is never touched, as in every other member-keyed table the forget reaches, and the search never
+returns it (it always filters on the caller's ``user_id``).
+
+  * ``forget_user``  - the member erase (``MemoryService.delete_user``): every row of the member. RAISES (the delete is retried).
+  * ``erase_entity`` - "forget Dana" (the forget cascade's ``ambient_memory`` step, durable retry by the ledger's own pattern).
+  * ``erase_topic``  - "forget what I told you about <topic>" (``forget_topic.forget``): rows holding the whole topic, by the topic
+                       forget's own matcher; parked by id beside the other stores when the Zoe OS shadow is on (``erase_ids``).
+
+No feature flag: forget runs whatever ambient capture is set to.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from typing import Callable
+
+logger = logging.getLogger(__name__)
+
+
+def _db():
+    from db_compat import get_compat_db
+
+    return get_compat_db()
+
+
+def _no_store(exc: BaseException) -> bool:
+    """"There is no ambient store to clear": the table is not migrated here, or this process NEVER had a database pool (a lab, a bare
+    unit run). A pool that was lost is a failure: the rows may still be there."""
+    s = str(exc).lower()
+    if type(exc).__name__ == "UndefinedTableError" or ("ambient_memory" in s and ("no such table" in s or "does not exist" in s)):
+        return True
+    if isinstance(exc, RuntimeError) and re.match(r"(?:db[_ ])?pool not initialised", str(exc)):
+        from db_pool import pool_ever_initialised
+
+        return not pool_ever_initialised()
+    return False
+
+
+async def forget_user(user_id: str) -> int:
+    """The member erase: every ambient row of the member (and so its keyword index entries). RAISES on a failure."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    try:
+        async with _db() as db:
+            cur = await db.execute("DELETE FROM ambient_memory WHERE user_id = ?", (uid,))
+            await db.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
+    except Exception as exc:  # noqa: BLE001
+        if _no_store(exc):
+            return 0
+        logger.error("ambient_forget: rows NOT erased for a forgotten member (%s)", type(exc).__name__)
+        raise
+
+
+async def _erase_matching(user_id: str, matches: Callable[[str], bool], *, strict: bool, plan_only: bool = False) -> int | list[str]:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return [] if plan_only else 0
+    try:
+        async with _db() as db:
+            cur = await db.execute("SELECT id, transcript FROM ambient_memory WHERE user_id = ?", (uid,))
+            doomed = [r[0] for r in await cur.fetchall() if matches(str(r[1] or ""))]
+            if plan_only:
+                return [str(rid) for rid in doomed]
+            for rid in doomed:
+                await db.execute("DELETE FROM ambient_memory WHERE id = ? AND user_id = ?", (rid, uid))
+            if doomed:
+                await db.commit()
+            return len(doomed)
+    except Exception as exc:  # noqa: BLE001
+        if _no_store(exc):
+            return [] if plan_only else 0
+        if strict:
+            raise
+        logger.warning("ambient_forget: erase failed (%s): rows NOT erased", type(exc).__name__)
+        return 0
+
+
+async def erase_entity(user_id: str, rx, *, strict: bool = False) -> int:
+    """"Forget Dana": the member's rows whose transcript the cascade's name pattern (or the retry's ledger pattern) finds."""
+    return await _erase_matching(user_id, lambda text: bool(rx.search(text)), strict=strict)
+
+
+async def erase_topic(user_id: str, matches: Callable[[str], bool], *, plan_only: bool = False) -> int | list[str]:
+    """"Forget what I told you about <topic>": the member's rows ``matches`` (``forget_topic.row_matches``) accepts. RAISES.
+    ``plan_only``: their ids, nothing deleted (the Zoe OS shadow parks them; ``erase_ids`` finishes them)."""
+    return await _erase_matching(user_id, matches, strict=True, plan_only=plan_only)
+
+
+async def erase_ids(user_id: str, ids) -> int:
+    """Finish a parked erase (``turn_forget.finish_parked``): the member's rows by id. RAISES (the park is kept for the next job)."""
+    uid = str(user_id or "").strip()
+    keys = [int(i) for i in ids if str(i).strip().isdigit()]
+    if not uid or not keys:
+        return 0
+    try:
+        async with _db() as db:
+            for rid in keys:
+                await db.execute("DELETE FROM ambient_memory WHERE id = ? AND user_id = ?", (rid, uid))
+            await db.commit()
+        return len(keys)
+    except Exception as exc:  # noqa: BLE001
+        if _no_store(exc):
+            return 0
+        raise

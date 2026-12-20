@@ -170,7 +170,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: forget_reach.py -->
 
-145 stores: 80 reached, 31 out of scope, 34 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
+145 stores: 81 reached, 31 out of scope, 33 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
@@ -248,7 +248,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `sync_runs` | pg_table | metadata | reached | member: `connected_accounts.forget_user` | - |
 | `member_identities` | pg_table | metadata | reached | member: `member_identities.forget_user` | - |
 | `event_alarms` | pg_table | metadata | out_of_scope | - | No words and no biometrics: ids, flags, times or counters only. |
-| `ambient_memory` | pg_table | words | gap | - | Ambient captured memory text; neither path reaches it. |
+| `ambient_memory` | pg_table | words | reached | member: `ambient_forget.forget_user` / entity: `ambient_forget.erase_entity` | Room speech filed under its own speaker, read by the brain's ambient_search. delete_user removes every row of the member; the entity forget (cascade step ambient_memory) and the topic forget (forget_topic) delete the member's rows naming it. Its keyword index (search_vector) is a generated column of the row, so it goes with the row. "Forget that" and a memory-card delete do not reach it: no column links a row to a turn or a memory. Ownerless rows (before alembic 0017) are not touched and are never searched. |
 | `notifications` | pg_table | words | reached | member: `notifications_store.forget_user` / entity: `notifications_store.erase_entity` | - |
 | `music_listening_events` | pg_table | metadata | out_of_scope | - | Listening history: titles/artists, no household words; the music journal has its own controls. |
 | `proactive_deliveries` | pg_table | derived | reached | member: `member_derived_forget.forget_user` | - |
