@@ -56,14 +56,14 @@
     }
   },
   "intent_router": {
-    "total": {"correct": 482, "forbidden": 0, "miss": 2786, "n": 3279, "wrong": 11, "wrong_write": 3},
+    "total": {"correct": 495, "forbidden": 0, "miss": 2773, "n": 3279, "wrong": 11, "wrong_write": 3},
     "labels": {
       "HassBroadcast": {"correct": 0, "forbidden": 0, "miss": 1, "n": 1, "wrong": 0, "wrong_write": 0},
       "HassCancelAllTimers": {"correct": 0, "forbidden": 0, "miss": 34, "n": 34, "wrong": 0, "wrong_write": 0},
       "HassCancelTimer": {"correct": 0, "forbidden": 0, "miss": 43, "n": 43, "wrong": 0, "wrong_write": 0},
       "HassClimateGetTemperature": {"correct": 0, "forbidden": 0, "miss": 42, "n": 42, "wrong": 0, "wrong_write": 0},
       "HassClimateSetFanMode": {"correct": 0, "forbidden": 0, "miss": 43, "n": 44, "wrong": 1, "wrong_write": 1},
-      "HassClimateSetTemperature": {"correct": 0, "forbidden": 0, "miss": 41, "n": 41, "wrong": 0, "wrong_write": 0},
+      "HassClimateSetTemperature": {"correct": 13, "forbidden": 0, "miss": 28, "n": 41, "wrong": 0, "wrong_write": 0},
       "HassDecreaseTimer": {"correct": 0, "forbidden": 0, "miss": 130, "n": 130, "wrong": 0, "wrong_write": 0},
       "HassFanSetSpeed": {"correct": 0, "forbidden": 0, "miss": 48, "n": 48, "wrong": 0, "wrong_write": 0},
       "HassGetCurrentDate": {"correct": 13, "forbidden": 0, "miss": 7, "n": 20, "wrong": 0, "wrong_write": 0},

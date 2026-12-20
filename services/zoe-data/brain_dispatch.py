@@ -986,7 +986,7 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
     import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
 
     inner = _ftt.tap(_contraction_repaired(inner), "contraction")    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
-    inner = _ftt.tap(_tool_text_guarded(inner), "tool_text")    # call SYNTAX is never shown or spoken (tool_text_guard)
+    inner = _ftt.tap(_tool_text_guarded(inner, message), "tool_text")    # call SYNTAX / a command read back is never the reply (tool_text_guard)
     try:
         import write_claim_guard
         import write_receipts
@@ -1057,12 +1057,13 @@ def _contraction_repaired(inner: AsyncIterator[str]) -> AsyncIterator[str]:
         return inner
 
 
-def _tool_text_guarded(inner: AsyncIterator[str]) -> AsyncIterator[str]:
-    """``tool_text_guard.guard_stream``: a reply that is tool-call syntax is never shown or spoken. Fail-open."""
+def _tool_text_guarded(inner: AsyncIterator[str], message: str = "") -> AsyncIterator[str]:
+    """``tool_text_guard.guard_stream``: a reply that is tool-call syntax, or only the person's device command read back to them,
+    is never shown or spoken. Fail-open."""
     try:
         import tool_text_guard
 
-        return tool_text_guard.guard_stream(inner)
+        return tool_text_guard.guard_stream(inner, message)
     except Exception:  # noqa: BLE001 - a guard must never stop a turn
         logger.warning("tool-text guard unavailable - reply not checked", exc_info=True)
         return inner
@@ -1108,6 +1109,13 @@ def _claim_guarded_text(reply: str, message: str, user_id: str, started: float, 
     except Exception:  # noqa: BLE001
         pass
     reply = _tool_text_guarded_text(reply)
+    try:
+        import tool_text_guard
+        import write_receipts
+
+        reply = tool_text_guard.guard_echo_text(reply, message, acted=bool(write_receipts.since(user_id, started)))  # ANY receipt, a device switch included
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import write_claim_guard
 

@@ -11,6 +11,9 @@
 ANOTHER member's event that sits in a calendar the forgotten member owns is never deleted: it is DETACHED (``calendar_id`` set to
 NULL, so it stays that member's own event with its attendees and alarms) before the calendar row goes.
 
+The anticipation offers (``pending_suggestions``, ``action_type`` ``anticipation``) that point at an erased event are withdrawn with it
+(``withdraw_event_offers``, shared with ``calendar_feed``'s remote delete, forget and disconnect steps).
+
 ``redact_entity`` is the ENTITY forget's calendar step ("forget about X", run by ``memory_forget_cascade._run`` as the
 ``calendar_events`` step, with the cascade's own matcher): every event of the forgetting member (soft-deleted ones too, synced
 copies too) whose title, place, description, links or metadata name X keeps its date, time, owner, visibility, attendees and
@@ -23,7 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Iterable
 
 import user_erase_gate as erase_gate
 from connected_accounts import _no_store
@@ -41,6 +44,36 @@ _DETACH = ("UPDATE events SET calendar_id = NULL WHERE user_id <> ? "
            "AND calendar_id IN (SELECT id FROM calendars WHERE user_id = ?)")
 
 
+#: ``anticipation.ACTION``: the offers that carry an ``event_id`` in their slots (a test pins the two together)
+OFFER_ACTION = "anticipation"
+
+
+async def withdraw_event_offers(db, user_id: str, event_ids: Iterable[str]) -> int:
+    """Delete the member's anticipation offers whose ``event_id`` slot is one of ``event_ids`` (answered or not: the event is gone).
+    Runs on the caller's connection, inside its transaction. A store without the table has nothing to withdraw."""
+    gone = {str(e) for e in event_ids if e}
+    if not gone:
+        return 0
+    try:
+        cur = await db.execute("SELECT id, pre_filled_slots FROM pending_suggestions WHERE user_id = ? AND action_type = ?",
+                               (user_id, OFFER_ACTION))
+        rows = await cur.fetchall()
+    except Exception as exc:  # noqa: BLE001
+        if _no_store(exc):
+            return 0
+        raise
+    n = 0
+    for row in rows:
+        try:
+            slots = json.loads(row[1] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(slots, dict) and str(slots.get("event_id") or "") in gone:
+            await db.execute("DELETE FROM pending_suggestions WHERE id = ? AND user_id = ?", (row[0], user_id))
+            n += 1
+    return n
+
+
 async def forget_user(user_id: str) -> int:
     """Rows removed. Raises on any failure but "nothing stored" (a database without 0052, or no pool ever): the caller fails closed."""
     uid = str(user_id or "").strip()
@@ -52,6 +85,12 @@ async def forget_user(user_id: str) -> int:
             from db_compat import get_compat_db
             async with get_compat_db() as db:
                 async with db.transaction():
+                    cur = await db.execute(_EVENTS, (uid, uid))
+                    # UNFLAGGED on purpose (not behind ZOE_CALENDAR_FEED): forget completeness - an anticipation offer about one of
+                    # the member's events otherwise outlives their delete. Cost: one read of the member's OWN offers per member
+                    # delete that has events (none when they have none), never per turn; the event id is only inside the offer's
+                    # JSON slots, so the read is narrowed by member and action type in SQL and by event id in Python.
+                    n += await withdraw_event_offers(db, uid, [r[0] for r in await cur.fetchall()])
                     # ``events.series_id`` references ``events(id) ON DELETE CASCADE`` and nothing makes a series' parent and
                     # children share an owner or a visibility: every occurrence that is KEPT (another member's, or a shared
                     # one of mine) is cut loose first, so deleting a parent row can never cascade onto a kept event.

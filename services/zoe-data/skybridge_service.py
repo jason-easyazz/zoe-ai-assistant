@@ -2871,6 +2871,11 @@ def skybridge_router_gate(
         return "allow", "no_router_class", router_domain, conf
     if agrees:
         return "allow", "router_agrees", router_domain, conf
+    if intent.domain == "smart_home" and not intent.device_unverified and (
+            isinstance(intent, ClimateIntent) or intent.action == "climate_status"):
+        # a whole-utterance climate setting / question that NAMES the unit ("set the air con to 23", head memory @ 0.52 on
+        # 2026-12-20): the parse is explicit command syntax and the head's bare-word guess has nothing to add
+        return "allow", "named_climate_device", router_domain, conf
     if device_mishear_guard_enabled() and _device_switch_not_a_list(message, intent, router_domain):
         # A device switch command the router head filed under lists ("<turn on> the <light>" heard as a fused verb + "lot",
         # head lists @ 0.98, live 2026-11-06): no list word, no list noun, and a switch verb with its on/off particle. A
@@ -3497,8 +3502,10 @@ def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, 
 # device. A control verb ("turn on") is only treated as smart_home when paired
 # with one of these, so "turn on charm" / "turn off the news" never steal it.
 _HOME_DEVICE_NOUN = re.compile(
-    r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air\s?con(?:ditioner)?s?|diffusers?|humidifiers?"
-    r"|dehumidifiers?|lanterns?|fairy\s+lights?)\b")
+    r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air[\s-]?con(?:ditioner)?s?|diffusers?|humidifiers?"
+    r"|dehumidifiers?|lanterns?|fairy\s+lights?)\b"
+    # "the AC", "the A/C", "the a.c.": an air conditioner's short names, as whole words only ("ac" inside "back" never is)
+    r"|(?<![a-z0-9])a[./]?c(?![a-z0-9])")
 _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|colou?r|humidity|mode)\b")
 
 
@@ -3590,6 +3597,9 @@ def _repair_light_mishear(value: str) -> str:
     return _LIGHT_MISHEAR_AFTER_EXT_RE.sub(_fix, _LIGHT_MISHEAR_EXT_RE.sub(_fix, value))
 
 
+_AC_DOTTED_RE = re.compile(r"(?<![a-z0-9])a\.c\.?(?![a-z0-9])", re.IGNORECASE)
+
+
 def _classify_home(raw_message: str, text: str) -> "SkybridgeIntent | None":
     """The smart-home parse, with two live-failure repairs on top of ``_classify_home_parse``: the device noun after a
     switch verb is repaired when Moonshine misheard it, and a control command that swallowed the sentences spoken AFTER it
@@ -3597,6 +3607,8 @@ def _classify_home(raw_message: str, text: str) -> "SkybridgeIntent | None":
     from the sentence that holds the command."""
     raw_message = _repair_light_mishear(raw_message)
     text = _repair_light_mishear(text)
+    if "a.c" in text:      # "the a.c." is "the ac": its dots must not read as sentence ends below
+        raw_message, text = (_AC_DOTTED_RE.sub("ac", v) for v in (raw_message, text))
     intent = _classify_home_parse(raw_message, text)
     if intent is not None and intent.action in _CONTROL_ACTIONS and re.search(r"[.!?]", intent.query or ""):
         sentences = _SENTENCE_SPLIT_RE.split(raw_message.strip())
@@ -3638,7 +3650,7 @@ _NEGATED_OR_REPORTED_SWITCH_RE = re.compile(
 _CLIMATE_LEAD = r"^\s*(?:(?:please|kindly|just|hey|ok|okay|zoe|zoey|can you|could you|would you|will you)[,\s]+)*"
 _CLIMATE_VERB = r"(?:set|turn|put|switch|change|make)\s+(?:the\s+|my\s+|our\s+)?"
 #: a climate device by its NOUN: an air conditioner (every way of saying it), the heating, a heat pump
-_CLIMATE_NOUN = r"(?:air[\s-]?con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating|cooling)"
+_CLIMATE_NOUN = r"(?:air[\s-]?con(?:ditioner|ditioning)?|(?<![a-z0-9])a[./]?c(?![a-z0-9])|heat(?:ing)?\s+pump|heating|cooling)"
 _AIRCON_PHRASE = rf"(?:[a-z']+\s+){{0,3}}?{_CLIMATE_NOUN}"
 _CLIMATE_TAIL = r"(?:\s+please)?\s*[.!?]*\s*$"
 _CLIMATE_TEMP_RE = re.compile(
@@ -3660,6 +3672,16 @@ _CLIMATE_PRESET_RE = re.compile(
 _CLIMATE_SWING_RE = re.compile(
     _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+swing\s+(?:to|on)\s+"
     r"(?P<swing>off|on|vertical|horizontal|both|auto)" + _CLIMATE_TAIL)
+# A QUESTION about a climate unit: "is the air con on?", "what's the AC set to?", "what temperature is the heating on?". The
+# whole utterance, naming the unit by its noun; answered from the unit's own state (``smart_home_service``, ``climate_status``).
+_CLIMATE_STATUS_RES = (
+    re.compile(_CLIMATE_LEAD + r"(?:is|are)\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})"
+               + r"(?:\s+still)?\s+(?:on|off|running|going|working)" + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"what(?:'s|\s+is)\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})"
+               + r"\s+(?:set\s+(?:to|at|on)|on|at|doing)" + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"what\s+(?:temperature|temp)\s+is\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})"
+               + r"(?:\s+(?:set\s+(?:to|at|on)|on|at))?" + _CLIMATE_TAIL),
+)
 _HVAC_MODE_OF = {"cool": "cool", "cooling": "cool", "heat": "heat", "heating": "heat", "dry": "dry", "fan": "fan_only",
                  "fan only": "fan_only", "auto": "auto", "automatic": "auto"}
 _FAN_MODE_OF = {"quiet": "quiet", "low": "low", "medium": "medium", "mid": "medium", "high": "high", "auto": "auto",
@@ -3755,7 +3777,7 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
             continue
         room = m.group("room") or ""
         if room and (_NOT_A_ROOM.search(room) or re.search(_CLIMATE_NOUN + r"|\b(?:temperature|thermostat)\b", room)):
-            return None
+            continue                        # not a room ("make it 21 degrees" is the next shape's, not a room called "it")
         if not room and not m.group("unit"):
             return None
         return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(room),
@@ -3764,6 +3786,10 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
 
 
 def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
+    for rx in _CLIMATE_STATUS_RES:
+        m = rx.match(text)
+        if m:
+            return SkybridgeIntent(domain="smart_home", action="climate_status", query=_clean_device(m.group("dev")))
     m = _CLIMATE_SWING_RE.match(text)
     if m:
         return ClimateIntent(domain="smart_home", action="set_swing_mode", query=_clean_device(m.group("dev")),

@@ -166,21 +166,22 @@ labels:
     accept: ["sky:smart_home/turn_off", "ir:smart_home/turn_off"]
     forbid: ["sky:music/*", "ir:music_*"]
   HassGetState:
-    accept: ["sky:smart_home/status"]
+    accept: ["sky:smart_home/status", "sky:smart_home/climate_status", "ir:smart_home/climate_status"]
   HassLightSet:
     # Brightness only; colour / colour temperature is not something Zoe sets yet.
     accept: ["sky:smart_home/set_brightness", "ir:smart_home/dim", "ir:smart_home/brighten"]
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateGetTemperature:
-    # The INDOOR thermostat. The outdoor weather is a wrong fact.
-    accept: []
+    # The INDOOR thermostat. The outdoor weather is a wrong fact. A named unit's own state answers it (2026-12-20).
+    accept: ["sky:smart_home/climate_status", "ir:smart_home/climate_status"]
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateSetTemperature:
     # Supported since 2026-12-01 (the climate resolver: a unit's range clamps what is asked, the reply says so).
-    accept: ["sky:smart_home/set_temperature"]
+    # Typed chat reaches the same parse and resolver since 2026-12-20 (intent_router._climate_intent).
+    accept: ["sky:smart_home/set_temperature", "ir:smart_home/set_temperature"]
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateSetFanMode:
-    accept: ["sky:smart_home/set_fan_mode"]
+    accept: ["sky:smart_home/set_fan_mode", "ir:smart_home/set_fan_mode"]
   HassFanSetSpeed:
     accept: []
     unsupported: true
