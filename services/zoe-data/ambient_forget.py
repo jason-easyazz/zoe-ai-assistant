@@ -15,7 +15,7 @@ returns it (it always filters on the caller's ``user_id``).
                        forget's own matcher; parked by id beside the other stores when the Zoe OS shadow is on (``erase_ids``).
 
 Serving (``unforgotten``): ``ambient_search`` drops every row that names something the member has forgotten, by the forget
-ledger's own check (``memory_forgotten.keep_unforgotten``, strict, the conversation-notes serve rule) and the live tombstones. So a row
+ledger's own check (``memory_forgotten.keep_unforgotten``'s rule, strict, matched in a worker thread) and the live tombstones. So a row
 an erase has not reached yet (a pending retry) or a segment filed just after a forget is never served. The write path is unchanged.
 
 No feature flag: forget runs whatever ambient capture is set to.
@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import threading
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -160,15 +161,49 @@ async def erase_ids(user_id: str, ids) -> int:
         raise
 
 
+class _Abandoned(Exception):
+    """The serve check timed out: its worker stops at the next row and its verdicts are never used."""
+
+
 async def unforgotten(user_id: str, rows: list, *, text_of=lambda r: r["transcript"]) -> list:
     """The rows ``ambient_search`` may serve ``user_id``: none that names a forgotten entity (the ledger, near spellings included)
-    or a live tombstone. RAISES on a ledger outage or a slow lookup (the caller serves nothing). An unconfigured ledger holds no
-    forget to check, so the rows pass as they did before (the tombstones still apply)."""
+    or a live tombstone. RAISES on a ledger outage or when the whole check outlasts ``LEDGER_BUDGET_S`` (the caller serves nothing).
+    An unconfigured ledger holds no forget to check, so the rows pass as they did before (the tombstones still apply).
+
+    ``memory_forgotten.keep_unforgotten``'s rule, with the transcript matching (unbounded text, up to the search's 50 rows) in a
+    worker thread: a ``wait_for`` cannot interrupt synchronous work on the loop. The ledger read and the tombstone snapshot stay
+    on the loop. A timed-out worker stops at its next row, and only this call's own return can deliver rows, so it never does."""
     if not rows:
         return rows
     import memory_forgotten as mf
-    from memory_tombstones import matching_tombstone
+    import memory_tombstones as mt
 
-    kept, _dropped = await asyncio.wait_for(mf.keep_unforgotten(user_id, rows, text_of=lambda r: text_of(r) or "", strict=True),
-                                            LEDGER_BUDGET_S)
-    return [r for r in kept if not matching_tombstone(user_id, text_of(r) or "")]
+    texts = [str(text_of(r) or "") for r in rows]
+    stop = threading.Event()
+
+    def verdicts(wanted: frozenset, tombs: tuple) -> list:
+        out = []
+        for t in texts:
+            if stop.is_set():
+                raise _Abandoned()
+            exact, near = mf.spans_in(user_id, t, wanted, near=True) if wanted else ([], [])
+            out.append((bool(exact) or bool(mt.name_in(tombs, t)), near))
+        return out
+
+    async def check() -> list:
+        wanted = frozenset()
+        if mf.configured() and user_id:
+            wanted = await mf.active_hashes(user_id, strict=True)
+        found = await asyncio.to_thread(verdicts, wanted, mt.live_names(user_id))
+        kept = []
+        for r, t, (named, near) in zip(rows, texts, found):
+            if near:
+                await mf._ask_about(user_id, t, near)    # keep_unforgotten's "did you also mean ...?" (best effort)
+            if not (named or near):
+                kept.append(r)
+        return kept
+
+    try:
+        return await asyncio.wait_for(check(), LEDGER_BUDGET_S)
+    finally:
+        stop.set()

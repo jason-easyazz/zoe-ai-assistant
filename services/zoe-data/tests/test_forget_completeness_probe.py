@@ -935,9 +935,9 @@ class AmbientMemory(Probe):
         return " | ".join(await _search(self.db, USER, "weekend trip"))
 
     def disable(self, monkeypatch):
-        async def keep_all(_uid, rows, **_k):
-            return list(rows), 0
-        monkeypatch.setattr(mf, "keep_unforgotten", keep_all)
+        async def serve_all(_uid, rows, **_k):     # the serve wall itself (it matches off the loop, not via keep_unforgotten)
+            return list(rows)
+        monkeypatch.setattr(self.af, "unforgotten", serve_all)
 
     async def teardown(self):
         await self.db.close()

@@ -459,3 +459,98 @@ async def test_a_shadow_planned_topic_forget_scans_once_and_erases_the_planned_i
         assert await _raw(db, USER) == [MINE_NAME, MINE_OTHER] and await _raw(db, OTHER) == [THEIRS]
     finally:
         await db.close()
+
+
+# ── the serve-time check never runs the transcript matching on the event loop ────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_the_serve_check_matches_transcripts_off_the_loop(svc, monkeypatch, no_offers):
+    """``ambient_search`` matches every row in a worker thread (a ``wait_for`` cannot interrupt synchronous work on the loop), and
+    still withholds the forgotten row while serving the rest."""
+    import threading
+
+    import memory_forgotten
+    import memory_tombstones
+
+    store = await open_forgotten_db()
+    db = await _ambient(monkeypatch)
+    try:
+        use_db(monkeypatch, store)
+        await _teach(svc)
+        await _forget()
+        loop_thread = threading.get_ident()
+        seen = []
+        real_spans, real_name_in = memory_forgotten.spans_in, memory_tombstones.name_in
+
+        def spy_spans(*a, **k):
+            seen.append(("ledger", threading.get_ident()))
+            return real_spans(*a, **k)
+
+        def spy_name_in(*a, **k):
+            seen.append(("tombstone", threading.get_ident()))
+            return real_name_in(*a, **k)
+
+        monkeypatch.setattr(memory_forgotten, "spans_in", spy_spans)
+        monkeypatch.setattr(memory_tombstones, "name_in", spy_name_in)
+        late = f"later on {FRIEND} rang about the boat trip"                            # filed after the forget: the serve check drops it
+        await db.execute("INSERT INTO ambient_memory (transcript, user_id) VALUES (?, ?)", (late, USER))
+        await db.commit()
+        assert await _search(db, USER, "the") == [MINE_TOPIC, MINE_OTHER]
+        assert [k for k, _t in seen].count("ledger") == 3                               # every row was matched ...
+        assert [k for k, _t in seen].count("tombstone") == 2                            # (the ledger already caught the late row)
+        assert loop_thread not in {t for _k, t in seen}                                 # ... and none of it on the loop
+    finally:
+        await db.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_serve_check_returns_an_error_and_no_rows_within_the_limit(monkeypatch):
+    """A matcher slower than the budget: the tool answers with an error and NO rows inside the limit, the loop keeps running, and
+    the abandoned worker stops at its next row (it can never hand rows back later)."""
+    import asyncio
+    import time
+
+    import mcp_server
+    import memory_forgotten
+
+    db = await _ambient(monkeypatch)
+    try:
+        calls = []
+
+        async def wanted(*_a, **_k):
+            return frozenset({"a-forgotten-hash"})
+
+        def slow(*_a, **_k):
+            calls.append(1)
+            time.sleep(0.4)
+            return [], []
+
+        monkeypatch.setattr(memory_forgotten, "configured", lambda: True)
+        monkeypatch.setattr(memory_forgotten, "active_hashes", wanted)
+        monkeypatch.setattr(memory_forgotten, "spans_in", slow)
+
+        @contextlib.asynccontextmanager
+        async def raw():
+            yield _RawConn(db)
+
+        monkeypatch.setattr(db_pool, "get_db_ctx", raw)
+        ticks = []
+
+        async def ticker():
+            while True:
+                ticks.append(1)
+                await asyncio.sleep(0.05)
+
+        beat = asyncio.ensure_future(ticker())
+        t0 = time.monotonic()
+        out = await mcp_server._execute_tool(db=_ActorRoleDb(), name="ambient_search", args={"_user_id": USER, "query": "the"})
+        took = time.monotonic() - t0
+        beat.cancel()
+        assert "results" not in out and "error" in out
+        assert took < ambient_forget.LEDGER_BUDGET_S + 0.25
+        assert len(ticks) >= 5                                                           # the loop was never held
+        await asyncio.sleep(0.6)
+        assert len(calls) < 3                                                            # 3 rows; the worker stopped early
+    finally:
+        await db.close()
