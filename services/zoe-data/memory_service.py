@@ -66,6 +66,7 @@ import memory_authority as _auth
 import memory_forgotten as _forgotten
 import own_words as _own_words
 import memory_temporal as _temporal
+import typed_env as _typed_env   # stdlib-only parsers (no zoe-data imports): a flag read in a write path imports nothing
 import erase_watermark as _erase_watermark
 import user_erase_gate as _erase_gate
 from live_store_guard import (
@@ -74,7 +75,7 @@ from live_store_guard import (
     assert_write_allowed,
     guard_collection,
 )
-from memory_captured_at import parse_captured_at, value_shape
+from memory_captured_at import FUTURE_SKEW, parse_captured_at, value_shape
 from memory_importance import score_importance
 from user_filters import is_unidentified as _is_unidentified
 
@@ -3943,6 +3944,21 @@ class MemoryService:
             new_meta["reviewed_at"] = new_meta["added_at"]
             if note:
                 new_meta["review_note"] = note[:1024]
+            # Said-later-wins (``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on): an edit made from a statement the person said BEFORE the row
+            # it would retire (a late-finishing older turn digest) retires nothing and writes nothing ...unless the edit's
+            # authority STRICTLY outranks the row: "said later wins" sits below authority (the nightly digest relies on that for a
+            # user statement over a later inference), so an earlier but higher-standing statement still edits.
+            # Only an edit that CARRIES a said time can be earlier (without one the new row is dated now): such an edit makes
+            # ONE flag read, and the order test runs only with the flag on. Off = main's edit. An edit with no said time (every
+            # flag-off turn digest) reads nothing, so a turn keeps its one read.
+            if (new_id != mem_id
+                    and _temporal.SAID_AT in new_meta
+                    and _typed_env.flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+                    and _temporal.said_before(new_meta, current.metadata)
+                    and not _auth.row_power(new_meta, scrubbed) > _auth.row_rank(current.metadata, current.text)
+                    and not _temporal.same_turn(new_meta, current.metadata)):     # same-turn enrichment (a regex row of this turn)
+                logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=review_edit", user_id, mem_id)
+                return None
             # Write the NEW row FIRST, then mark the old one superseded — the same
             # safe order expert_dispatch._maybe_supersede uses. "superseded" is in
             # _BLOCKED_READ_STATUSES (instantly invisible on read); marking the old
@@ -4042,6 +4058,21 @@ class MemoryService:
         if _kind_flips(docs.get(new_id, ""), docs.get(old_id, "")):
             logger.info("KIND_FLIP_REFUSED user=%s kept=%s op=supersede_by", user_id, old_id)
             return False            # a successor that re-types the old row's subject never retires it
+        # Time: a statement the person made BEFORE the old row's never retires it, however late it arrived (a pendant
+        # recording approved days later, a restore, an import). Ordered by when each was said (``said_time``). Two
+        # exceptions, as in ``review(edit)``: a successor that STRICTLY outranks the row (authority stays above time: a later
+        # inference never shields itself from the member's words), and two rows of the same user turn (``memory_temporal.same_turn``: the
+        # regex row of a turn arrives after the turn's stamped time, but was not said after it).
+        # Behind ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (off = main's supersede_by, which has no time veto). Only a successor that
+        # CARRIES a said time can be earlier than the row (an unstamped one is dated by its arrival, now): such a call makes ONE
+        # flag read, and the order test runs only with the flag on. A flag-off turn stamps nothing, so its supersedes read nothing.
+        if (_temporal.SAID_AT in new_m
+                and _typed_env.flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+                and _temporal.said_before(new_m, old_m)
+                and not _auth.row_power(new_m, docs.get(new_id, "")) > _auth.row_rank(old_m, docs.get(old_id, ""))
+                and not _temporal.same_turn(new_m, old_m)):
+            logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=supersede_by", user_id, old_id)
+            return False
         # Authority: an INFERRED successor can never retire a row the user said. (The
         # implicit-supersede passes pick pairs by topic; they have no user turn in hand
         # when they run nightly, so the rows' own authority decides.)
@@ -5170,6 +5201,15 @@ class MemoryService:
                 )
         now = _now_dt.isoformat() + "Z"
         extra = dict(extra_metadata or {})
+        # When the person SAID it (``memory_temporal.said_time``), from a writer whose words arrive late (a pendant
+        # recording, a nightly re-read of the day). Epoch seconds or ISO-8601; unreadable or in the future -> dropped with a
+        # WARNING naming its shape, and the row is ordered by its arrival as before.
+        said_raw = extra.pop(_temporal.SAID_AT, None)
+        said_ts = _temporal.num(said_raw) if said_raw not in (None, "") else None
+        if said_raw not in (None, "") and (said_ts is None or said_ts <= 0
+                                           or said_ts > time.time() + FUTURE_SKEW.total_seconds()):
+            logger.warning("memory_service: said_at ignored, row ordered by arrival: %s", value_shape(said_raw))
+            said_ts = None
         event_scope = _event_scope(scope, extra)
         visibility = _scope_visibility(event_scope)
         md: dict[str, Any] = {
@@ -5202,8 +5242,13 @@ class MemoryService:
         }
         # Validity interval (audit P2.1), unconditional: valid_from = the event time the person stated, else the
         # capture time (learned_at = added_ts). invalid_at is written when the row is superseded or archived.
-        stated = _temporal.parse_validity(validity_span or "", text, now=_now_dt) if validity_span else _temporal.Validity()
-        md.update(_temporal.stamp(stated, md["added_ts"]))
+        # A late writer's row became true when it was said, not when it arrived; "last March" is read from that day.
+        said_dt = (datetime.datetime.fromtimestamp(said_ts, datetime.timezone.utc).replace(tzinfo=None)
+                   if said_ts is not None else _now_dt)
+        stated = _temporal.parse_validity(validity_span or "", text, now=said_dt) if validity_span else _temporal.Validity()
+        md.update(_temporal.stamp(stated, said_ts if said_ts is not None else md["added_ts"]))
+        if said_ts is not None:
+            md[_temporal.SAID_AT] = said_ts
         if session_id:
             md["session_id"] = session_id
         if user_turn_id:
