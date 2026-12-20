@@ -17,7 +17,7 @@ pytestmark = pytest.mark.ci_safe
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_night_profiles as P  # noqa: E402
 from test_night_profiles import _fresh_proxies  # noqa: E402,F401 - autouse: a fresh FakeProxy list
-from test_night_window import _private_locks, at, stopped_nothing, wake_order  # noqa: E402,F401
+from test_night_window import _private_locks, at, make, stopped_nothing, wake_order  # noqa: E402,F401
 
 nw = P.nw
 ARGV = ["--rehearse-night"]
@@ -148,6 +148,69 @@ def test_red_control_a_real_nights_failed_restore_still_writes_the_alarm(tmp_pat
     assert w.run() == nw.EXIT_RESTORE_FAILED
     alarm = (cfg.report_dir / "ALARM").read_text()
     assert alarm.startswith("*** NIGHT WINDOW RESTORE FAILED ***") and nw.KOKORO in alarm and w.run_id in alarm
+    assert not (cfg.report_dir / "ALARM-rehearsal").exists()
+
+
+REAL_ALARM = b"*** NIGHT WINDOW RESTORE FAILED ***\nrun night-0001: still down or unhealthy: example-unit\n"
+
+
+def trap_recovery(tmp_path, host):
+    """What the wrapper's EXIT trap (and the retry timer) runs: ``--restore-only`` with NO ``--rehearse-night``, a fresh process with the default config, on the same dirs."""
+    _w, _h, rcfg = make(tmp_path, argv=["--restore-only"])
+    assert not rcfg.rehearse_night
+    return nw.main(["--restore-only", "--night-dir", str(rcfg.night_dir)], host_factory=lambda lg: host, cfg=rcfg), rcfg
+
+
+def left_behind(tmp_path, w, host, cfg):
+    """A rehearsal (or a night) whose restore failed: the marker stays for the trap, and a real night's ALARM with known bytes is already there."""
+    cfg.report_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.report_dir / "ALARM").write_bytes(REAL_ALARM)
+    assert w.run() == nw.EXIT_RESTORE_FAILED and cfg.marker.exists()
+    (cfg.report_dir / "ALARM-rehearsal").unlink(missing_ok=True)
+    host.cmds.clear()
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_the_traps_restore_only_after_a_rehearsal_touches_only_the_rehearsal_alarm(tmp_path, recovers):
+    """Codex P1 on #3084: the trap's --restore-only defaulted to a real night and overwrote (failed) or deleted (succeeded) the real night's ALARM."""
+    w, host, cfg = rehearsal(tmp_path, unhealthy=(nw.KOKORO,))
+    left_behind(tmp_path, w, host, cfg)
+    assert json.loads(cfg.marker.read_text())["mode"] == "rehearse-night"
+    if recovers:
+        (cfg.report_dir / "ALARM-rehearsal").write_text("an earlier rehearsal alarm\n")
+        host.unhealthy.discard(nw.KOKORO)
+    rc, rcfg = trap_recovery(tmp_path, host)
+    assert wake_order(host) == [nw.KOKORO]                                                   # the recovery really ran the restore
+    assert (cfg.report_dir / "ALARM").read_bytes() == REAL_ALARM                              # the real night's evidence, byte for byte
+    if recovers:
+        assert rc == nw.EXIT_OK and not cfg.marker.exists() and not (cfg.report_dir / "ALARM-rehearsal").exists()
+    else:
+        assert rc == nw.EXIT_RESTORE_FAILED and nw.KOKORO in (cfg.report_dir / "ALARM-rehearsal").read_text()
+        assert json.loads(cfg.marker.read_text())["mode"] == "rehearse-night"                 # the rewritten marker keeps the run's identity for the NEXT recovery
+        (cfg.report_dir / "ALARM-rehearsal").unlink()
+        host.unhealthy.discard(nw.KOKORO)
+        rc2, _ = trap_recovery(tmp_path, host)
+        assert rc2 == nw.EXIT_OK and (cfg.report_dir / "ALARM").read_bytes() == REAL_ALARM
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("recovers", [True, False])
+def test_red_control_the_traps_restore_only_after_a_night_or_a_marker_without_a_mode_still_owns_the_real_alarm(tmp_path, recovers, legacy):
+    w, host, cfg = P.night(tmp_path, "26b-tuned", cfg_kw=kw(tmp_path), job_s=60.0, unhealthy=(nw.KOKORO,))
+    left_behind(tmp_path, w, host, cfg)
+    if legacy:                                                                               # written by the older build: no "mode" field = a real night, as before
+        data = json.loads(cfg.marker.read_text())
+        del data["mode"]
+        cfg.marker.write_text(json.dumps(data))
+    if recovers:
+        host.unhealthy.discard(nw.KOKORO)
+    rc, _ = trap_recovery(tmp_path, host)
+    assert wake_order(host) == [nw.KOKORO]
+    if recovers:
+        assert rc == nw.EXIT_OK and not (cfg.report_dir / "ALARM").exists() and not cfg.marker.exists()
+    else:
+        alarm = (cfg.report_dir / "ALARM").read_bytes()
+        assert rc == nw.EXIT_RESTORE_FAILED and alarm != REAL_ALARM and nw.KOKORO.encode() in alarm
     assert not (cfg.report_dir / "ALARM-rehearsal").exists()
 
 

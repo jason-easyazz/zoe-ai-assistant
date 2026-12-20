@@ -2052,7 +2052,7 @@ class NightWindow(bk.Window):
             starttime, boot_id = None, ""
         # ``state``: "open" while this window still owes (and will do) the restore; "restore_failed" once its restore gave up (``mark_restore_failed``). A retry may treat
         # ONLY an "open" marker of a proven-live owner as "nothing to do": after a failed restore the owner is still alive for a moment (it writes its report) but owes nothing more.
-        write_atomic(self.cfg.marker, json.dumps({"pid": os.getpid(), "starttime": starttime, "boot_id": boot_id, "state": self.marker_state, "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
+        write_atomic(self.cfg.marker, json.dumps({"pid": os.getpid(), "starttime": starttime, "boot_id": boot_id, "state": self.marker_state, "run_id": self.run_id, "mode": "rehearse-night" if self.cfg.rehearse_night else self.mode, "started": self.started_iso,
                                                "stopped": list(self.stopped), "transients": sorted(NIGHT_UNITS.values())}))
 
     # ── time ──
@@ -3785,6 +3785,10 @@ class NightWindow(bk.Window):
         self.marker_owner_proven = bool(self.marker_owner_alive and data.get("state") == "open" and isinstance(want, int) and boot
                                         and self.host.read(BOOT_ID_PATH).strip() == boot and proc_starttime(self.host.read(f"/proc/{pid}/stat")) == want)
         self.stopped = [u for u in RESTORE_ORDER if u in (data.get("stopped") or [])]
+        # The RUN's identity comes from the marker, never from this process's defaults: the wrapper's trap and the retry timer call --restore-only without --rehearse-night,
+        # and a rehearsal's recovery must still write and clear only ALARM-rehearsal (and keep the mode if it rewrites the marker). No "mode" (an older build) = a real night.
+        if data.get("mode") == "rehearse-night":
+            self.cfg.rehearse_night = True
         self.opened = True
         return True
 
@@ -3999,7 +4003,7 @@ class NightWindow(bk.Window):
             self.restore_ok = False
             return False
         if not self.dry:
-            for stale in ((cfg.marker,) if cfg.rehearse_night else (cfg.marker, cfg.report_dir / "ALARM")):      # a rehearsal never clears a real night's ALARM
+            for stale in (cfg.marker, cfg.report_dir / self.alarm_name()):      # a rehearsal clears only its own ALARM-rehearsal, never a real night's ALARM
                 self.attempt(f"removing {stale.name}", self.remove_file, stale)
         self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
         self.restore_ok = True
