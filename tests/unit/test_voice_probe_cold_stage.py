@@ -210,7 +210,7 @@ def _fake_service(monkeypatch, *, prompt_n, cache_n, chunks=("hello",), delay=0.
         assert kw.get("replay_isolation") is True
         assert os.environ.get("ZOE_FLUE_STREAM_ENABLED") == "1", "the stage must measure the streaming path the panel uses"
         order.append("turn")
-        zf._note_turn_envelope(user_id, session_id, "wire")
+        zf._note_turn_envelope(user_id, session_id, "wire", *getattr(zf, "note_extra", ()))   # three arguments unless a test sets more
         zf._log_prompt_cache("s", {"prompt_cache": [{"prompt_n": prompt_n, "cache_n": cache_n}]})
         for c in chunks:
             await asyncio.sleep(delay)
@@ -238,6 +238,21 @@ def test_child_sequence_and_arithmetic(monkeypatch):
     assert order == ["pool_open", "evict", "warm:jason", "turn", "log", "pool_close"]
     assert r["status"] == "ok" and r["cache_frac"] == 0.75 and r["warm"] == "warmed" and r["ttft_ms"] >= 0
     assert _judge(r)["status"] == "fail"                              # 75% < the 80% floor, end to end
+
+
+@pytest.mark.parametrize("extra", [(), (7, 3)])
+def test_the_probe_note_wrapper_forwards_whatever_the_turn_passes(monkeypatch, extra):
+    """The probe wraps the service's note hook. A caller passing more than three arguments (a widened hook) crashed the cold
+    first turn with "_note() takes 3 positional arguments but 5 were given"; today's three-argument call must behave the same."""
+    _fake_service(monkeypatch, prompt_n=100, cache_n=300)
+    zf = sys.modules["zoe_flue_client"]
+    seen: list = []
+    zf._note_turn_envelope = lambda uid, sid, outbound, *a, **k: seen.append((uid, sid, outbound, a, k))
+    zf.note_extra = extra
+    r = asyncio.run(mcf.measure("jason", 0.0, 0.0))
+    assert r["status"] == "ok", r
+    assert len(seen) == 1 and seen[0][3] == extra and seen[0][4] == {}   # the original hook got every argument intact
+    assert r["cache_frac"] == 0.75                                        # and the probe still recorded what it records today
 
 
 def test_child_missing_counts_are_not_zeroed(monkeypatch):
