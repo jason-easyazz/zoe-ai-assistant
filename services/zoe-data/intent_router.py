@@ -339,10 +339,10 @@ _REMINDER_CANCEL_NAMED_RE = re.compile(
 
 # "forget that" / "never mind what I said" — retract the last memory written.
 _FORGET_LAST_RE = re.compile(
-    r"^(?:please\s+)?"
+    r"^(?:no[,\s]+)?(?:wait[,\s]+)?(?:please\s+)?"      # "no wait, scratch that": the lead-in of a retraction said at once
     r"(?:forget\s+(?:that|what\s+i\s+(?:just\s+)?said|what\s+i\s+told\s+you|the\s+last\s+thing|that\s+memory)"
     r"|don'?t\s+remember\s+that"
-    r"|scrap\s+(?:that|what\s+i\s+said)"
+    r"|scra(?:p|tch)\s+(?:that|what\s+i\s+said)"
     r"|delete\s+that(?:\s+memory)?"
     r"|never\s+mind\s+(?:what\s+i\s+(?:just\s+)?said|that))"
     r"\.?\s*$",
@@ -1819,9 +1819,11 @@ def detect_intent(
 
 
 def _relative_reminder_now():
-    from datetime import datetime
+    """Now on the household clock (ZOE_TIMEZONE), naive, to the minute: "in 20 minutes" is stored as a household-local day and
+    time, the way the store and the scan read every reminder. Never the box's own zone (a UTC host put it hours off)."""
+    from proactive.triggers.reminder_scan import zoe_now
 
-    return datetime.now().replace(second=0, microsecond=0)
+    return zoe_now().replace(tzinfo=None, second=0, microsecond=0)
 
 
 def _parse_relative_reminder_duration(raw: str):
@@ -2031,16 +2033,17 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU. A day named by its ordinal ("on the 21st
     of December", "on December the 21st", "on the 21st") is read here and taken out of the title; a day of this year already
     gone by only a few days comes back as ``date_unclear`` (the words said) and no ``date``, so the executor asks instead of
-    setting it. ``today`` is the one ``_parse_date`` has always defaulted to here (the box's date) unless a caller passes one.
+    setting it. ``today`` is the household date (ZOE_TIMEZONE, the clock the store refuses a past day by) unless a caller passes
+    one: never the box's own date, which on a host in another zone is a day behind or ahead for hours every day.
     """
 
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return None
     if today is None:
-        from datetime import date as _date
+        from proactive.triggers.reminder_scan import zoe_now
 
-        today = _date.today()
+        today = zoe_now().date()
     relative_slots = _extract_relative_reminder_slots(raw)
     if relative_slots:
         return relative_slots
@@ -4834,7 +4837,7 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
             import conversation_notes
             import memory_value_registry
 
-            found = await _xw_plan.words_plan(user_id, [text])
+            found = await _xw_plan.words_plan(user_id, [text], night=True)
             found["notes"] = await conversation_notes.erase_for_text(user_id, text, at=ts, plan_only=True) or ()
             found["values"] = await memory_value_registry.erase_for_turn(user_id, text, row_ids=[r.id for r in rows], plan_only=True) or ()
             return found
@@ -4851,6 +4854,10 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("memory_forget_last: plan not parked (%s)", type(exc).__name__)
         return FORGET_STORE_DOWN_REPLY
+    # what Zoe DERIVED from the turn is OWED before the first row or word goes (durable, no words): an interruption or an early
+    # return below leaves the marker, and the retry clears those stores although the words that would identify the copies are gone
+    import memory_forget_cascade
+    await memory_forget_cascade.owe_derived(user_id)
     gone: list = []
     failed = 0
 
@@ -4938,6 +4945,14 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         plan.failed()
         logger.warning("memory_forget_last: value registry erase failed (%s)", type(exc).__name__)
         failed += 1
+    try:    # what Zoe DERIVED from the turn (summaries, loops, queued lines, promises, night notes): no ledger entry walls those
+        if not (await memory_forget_cascade.forget_derived(user_id, [text, *(r.text or "" for r in gone)])).complete:
+            plan.failed()
+            failed += 1
+    except Exception as exc:  # noqa: BLE001
+        plan.failed()
+        logger.warning("memory_forget_last: derived copies not cleared (%s)", type(exc).__name__)
+        failed += 1
     logger.info("memory_forget_last: user=%s rows=%d failed=%d", user_id, len(gone), failed)
     if failed:
         # some of it is still saved: say so, and keep the target so "forget that" again finishes the same turn
@@ -4959,12 +4974,13 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
     return f"Done — I won't keep what you just said (\"{_forget_preview(text)}\")."
 
 
-def _note_forget_session(user_id: str) -> None:
+async def _note_forget_session(user_id: str) -> None:
     """A forget is about to run: the brain's own session history of this conversation still holds what is being forgotten, so the
-    member's next brain turn starts a fresh sidecar session (forget_session; QA round 7). Never raises."""
+    member's next brain turn starts a fresh sidecar session (forget_session; QA round 7). The epoch file is written on
+    forget_session's writer thread, never on the event loop. Never raises."""
     try:
         import forget_session
-        forget_session.note_forget(user_id)
+        await forget_session.rotate(user_id)
     except Exception:  # noqa: BLE001
         pass
 
@@ -5140,13 +5156,13 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
     # capture runs minutes behind a chat, so the newest write is usually another turn's (QA round 3b, 2026-11-07: a
     # "forget that" after a remark about the kitchen erased an unrelated, important row). No turn to bind to -> ask.
     if intent.name == "memory_forget_last":
-        _note_forget_session(user_id)
+        await _note_forget_session(user_id)
         return await _execute_forget_last(user_id, acting=acting)
 
     if intent.name == "memory_forget_entity" and intent.slots.get("topic"):
         # "forget what I told you about my mum's heart": rows holding the whole topic, never a fuzzy sweep (forget_topic)
         import forget_topic
-        _note_forget_session(user_id)
+        await _note_forget_session(user_id)
         return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
                                           note=bool(intent.slots.get("note")), many=bool(intent.slots.get("many")))
 
@@ -5180,7 +5196,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         name = str(intent.slots.get("name", "")).strip()
         if not name:
             return "Who should I forget about? Give me the name and I'll do it."
-        _note_forget_session(user_id)
+        await _note_forget_session(user_id)
         # an alias the owner CONFIRMED ("Did you also mean ...?" -> yes) takes this same path once; it never sweeps for aliases of an alias
         alias_confirmed = bool(intent.slots.get("alias_confirmed"))
         try:

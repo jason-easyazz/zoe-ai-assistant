@@ -56,6 +56,8 @@ os.environ["ZOE_MEMORY_REJECT_LEDGER"] = os.path.join(ZOE_TEST_STORE_DIR, "memor
 # turns it on with a stubbed client (test_structural_verifier.py, test_structural_claims_digest.py). No other test may reach it.
 # Running timers are snapshotted to ~/.zoe/timers.json by default: a test must never touch the operator's own.
 os.environ["ZOE_TIMER_STORE"] = os.path.join(ZOE_TEST_STORE_DIR, "timers.json")
+# The pre-rendered acknowledgement bank (voice_ack_bank) keeps WAVs under ~/.zoe/voice-ack-cache by default.
+os.environ["ZOE_ACK_CACHE_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "voice-ack-cache")
 os.environ["ZOE_STRUCTURAL_VERIFIER"] = "off"
 # The post-turn 4B callers wait out a hot conversation (brain_slot_guard). A test that drives a brain turn and then a
 # background pass in one process would sleep for the quiet window: off for the suite, on in test_brain_slot_guard.py.

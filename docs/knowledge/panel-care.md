@@ -1,7 +1,7 @@
 ---
 type: Runbook
 title: Panel care - deploy that reverts itself, drift check, settings backup and restore
-description: How the operator updates the wall panel's voice daemon with scripts/setup/panel_care.py (stage, parse-check with the panel's own interpreter, backup, swap, restart, verify, automatic revert), checks what the panel runs against the repo, rolls back by hand, backs up and restores the panel's settings outside the repo, compares env NAMES with the example, reads panel health, and the one-time setup. Lists what was not verified on the real panel.
+description: How the operator updates the wall panel's voice daemon with scripts/setup/panel_care.py (stage, parse-check with the panel's own interpreter, backup, swap, restart, verify, automatic revert), checks what the panel runs against the repo, rolls back by hand, backs up and restores the panel's settings outside the repo, compares env NAMES with the example, reads panel health, ships a rendered reflex sound bank (reflex-bank), and the one-time setup. Lists what was not verified on the real panel.
 tags: [panel, deploy, rollback, backup, settings, runbook, voice-daemon]
 timestamp: 2026-12-03T12:00:00+08:00
 ---
@@ -168,6 +168,19 @@ part-way through the files, a failed `daemon-reload`, a hung restart, Ctrl-C) fi
 rename job gone, then puts the pre-restore copies back the same way, removes files the restore created,
 reloads, restarts and verifies (exit 4), or exits 5 naming the pre-restore copy (lock kept if a job could not
 be confirmed stopped). Kiosk files apply at the next kiosk start; nothing restarts the kiosk.
+
+## Ship a reflex sound bank
+
+    python3 scripts/setup/panel_care.py reflex-bank --dry-run <bank-root>
+    python3 scripts/setup/panel_care.py reflex-bank <bank-root>
+
+The reflex bank (`<voice>/<sha8>/{manifest.json,mm_NN.wav}`, rendered by the owner, never committed) is not a
+shipped file: this sends it to `<daemon-dir>/reflex/` on its own. Before anything is sent the panel's own
+loader (`zoe_voice_reflex.load_bank_dir`, from this repo) must pass every bank, and each bank directory's
+entries must be exactly the manifest plus its takes; anything else is refused (exit 3, counts and kinds only).
+Each file is sha256-checked on the panel before its rename, the manifest last (a cut run leaves a bank the
+loader never uses; re-run to finish). Nothing is deleted and nothing restarts: the daemon loads the bank at its
+next start. Record and switch-on steps: [voice-reflex.md](voice-reflex.md).
 
 ## Read panel health
 

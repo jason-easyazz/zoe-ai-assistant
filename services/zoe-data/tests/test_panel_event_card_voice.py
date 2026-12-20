@@ -140,7 +140,7 @@ def test_flag_on_saves_at_once_says_added_and_shows_the_card(card_world, monkeyp
     assert out["reply"].startswith("Added: Quiz night") and card_world.forms == [] and panel_form_state.get_active_form(PANEL) is None
     assert _ops(card_world) == ["open"] and "Quiz" not in repr(card_world.sent)
     card = core.get(card_world.sent[0]["payload"]["card_id"])
-    assert card.listening and card.owner == OWNER and card.deadline - card.last_at == core.LISTEN_IDLE_S
+    assert card.listening and card.owner == OWNER and card.deadline - card.last_at == pytest.approx(core.LISTEN_IDLE_S)
 
 
 def test_the_daemons_retry_of_one_utterance_is_one_save(card_world, monkeypatch):

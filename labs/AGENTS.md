@@ -173,6 +173,18 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   pins the omnigent session-id shell guard (`assertSafeSessionId` — the third call
   site of the docker-exec kick, agreeing with `omnigent_issue_executor.py` and
   `cross_review.sh`) with a behavioural negative control.
+  **Errand lane, first slice (lab only, offline only):** one household errand
+  kind, "research a purchase", as a ticket type on this same executor (a queue
+  row with `context.kind = 'errand'` and lane `errand:cloud`; no second queue or
+  executor). Shared code takes a per-kind worker profile (`src/profiles.ts`,
+  consulted by `src/tick.ts`, `failOrRequeue` and the reaper); the errand code is
+  `src/errand/` and its acceptance tests are `src/errand.acceptance.test.ts` in
+  the same unit lane, with a fake web, a scripted worker and an in-memory queue.
+  Record of what is and is NOT proven, and the prerequisites for anything beyond
+  read-only (vendor-terms check, kernel approval record, vault):
+  [`flue-executor/ERRANDS.md`](flue-executor/ERRANDS.md). Forbidden in that
+  slice: a real cloud worker run, a real web fetch, any errand runner registered
+  in `live-runner.ts`, and real names or places in its fixtures (public repo).
 - `flue-zoe-brain-2x/` — **THE LIVE BRAIN.** Flue 2.1.1-hosted Pi `Agent` on the
   local Gemma brain (the `flue` lane behind the `run_zoe_core` seam, per
   `docs/architecture/zoe-flue-integration.md`), cut over 2026-08-09 from the
@@ -528,6 +540,7 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   rebuild from survivors, FTS optimize), a fail-closed serve wall, and a salted re-ingest ledger. Seeded property tests with a
   lineage-less negative control (hand-run, never CI-wired, scratch temp-dir data only) + `bench.py` (forget latency, fan-out,
   on-disk residue per strategy). README is the record, including a writer-lineage table read from `services/zoe-data`.
+- `voice-reflex-sim/` - **voice reflex projection** (`docs/knowledge/voice-reflex.md`): `sim.py` runs the REAL `scripts/setup/zoe_voice_reflex.py` `decide()` over per-turn (timestamp, close ms, TTFA) rows from the felt scorecard's allowlisted panel extract (or a saved file, or invented turns) and reports per-rule skips and the first-sound distribution with the reflex on versus today's; rules the log cannot state are explicit `Assumptions` (default = the ceiling) with a sensitivity grid. `--decisions` summarises the panel's `REFLEX_DECISION` shadow lines and `--markers` counts would-play turns near a server safety marker (timestamps and three marker names only). Reads no audio, loads no model, writes nothing; self-check `tests/unit/test_voice_reflex_sim.py` (CI).
 - `felt-scorecard/` - **felt scorecard** (`docs/research/samantha-frontier-2026-11-11.md`
   section 4, P1): one read-only script, `scorecard.py`, that prints (table or `--json`) whether
   the memory circuit is closed on real household turns, from live log-marker counts, aggregate
@@ -549,6 +562,14 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   (01:35-04:55 refused, `MemAvailable` >= 1500 MB, `flock /tmp/zoe-test-lane.lock`,
   asserts its own teardown). Host cgroup namespace (systemd will not boot otherwise),
   not `--privileged`. 47/47 on 2026-10-18; README is the record.
+- `p0-2-root-paths/` — **P0-2 root-path lab** (`docs/architecture/p0-deroot.md` section 8): each root route that
+  survives removing sudo and docker (config-load, bind-source swap incl. a crash-triggered restart and a file
+  bind, set-uid plant from an unprivileged root container, a root unit running a writable file, a dormant
+  container definition) shown open, closed by the shipped `scripts/setup/p0-deroot/p0-2/` deliverables with a
+  negative control each, and still working; plus the omnigent exec helper (B4). A runtime stand-in, no Docker
+  inside; one container, no network, no host mount, not `--privileged`, only `SYS_ADMIN` added. Hand-run via
+  `run.sh` (01:00-05:00 refused, no voice probe, `MemAvailable` >= 2000 MiB, the test-lane lock, asserts its
+  teardown). Unit net: `tests/unit/test_p0_2_paths.py`, `test_omnigent_exec_routing.py`. README is the record.
 - `credential-vault/` — **phases V0 + V1 of the credential vault** (`docs/architecture/credential-vault.md`
   section 16): an internal Docker network (no route out, cell H1) with Vaultwarden 1.37.4 (digest-pinned, non-root,
   256 MB), the test sites + witness (96 MB) and a client (768 MB) holding the official `bw` CLI 2026.9.1 (sha256-pinned
