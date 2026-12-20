@@ -4418,21 +4418,48 @@ _SHARED_WING = "zoe"
 _OWNER_BACKFILL_PAGE = 500
 
 
-def owner_backfill_targets(metas_by_id: list) -> list:
-    """``[(id, wing)]`` of the rows the backfill may touch: a BLANK owner (no ``user_id`` key, or ``None``, ``""`` or whitespace-only -
-    ownership and ``review()`` fall back to ``wing`` for these, so the strict lookup must reach them too), and a ``wing`` that is a
-    non-empty string and not the shared ``"zoe"`` wing. A row with a real (non-blank) ``user_id`` is never a target. Pure; the ONE
-    target definition for the pass, its confirming scan (hence the done-marker) and the forced pass after v1."""
+def _owner_key(value: Any) -> str:
+    """The owner-normalised form main's ``_owns`` compares (surrounding whitespace stripped, case folded)."""
+    return value.strip().casefold() if isinstance(value, str) else ""
+
+
+def owner_canon_map(member_ids: Any) -> tuple:
+    """``({normalised key: canonical member id}, ambiguous key count)`` from the KNOWN member ids (the ``users`` table, read by
+    ``main._known_member_ids``; never derived from the memory rows). A key two different member ids normalise to is ambiguous:
+    it is left out (nothing is canonicalised to it) and only counted. Pure."""
+    by_key: dict = {}
+    for mid in member_ids or ():
+        if isinstance(mid, str) and mid.strip():
+            by_key.setdefault(_owner_key(mid), set()).add(mid)
+    canon = {k: next(iter(v)) for k, v in by_key.items() if len(v) == 1}
+    return canon, len(by_key) - len(canon)
+
+
+def owner_backfill_targets(metas_by_id: list, canon: Optional[dict] = None) -> list:
+    """``[(id, new user_id, previous user_id or None)]`` of the rows the backfill may touch - the ONE target definition for the
+    pass, its confirming scan (hence the done-marker) and the forced pass after v1. Pure.
+
+    1. A BLANK owner (no ``user_id`` key, or ``None``, ``""`` or whitespace-only - ownership and ``review()`` fall back to ``wing``
+       for these, so the strict lookup must reach them too) and a ``wing`` that is a non-empty string and not the shared ``"zoe"``
+       wing: new ``user_id`` = the wing (the known member id it normalises to, when ``canon`` has one); previous = None (undo:
+       remove the key).
+    2. Only with ``canon`` (``owner_canon_map`` of the known member ids): a non-blank ``user_id`` that differs from a known member
+       id only by case or surrounding whitespace (main's ``_owns`` normalises, so "forget it" reached it there; the strict lookup
+       matches exactly): new ``user_id`` = that canonical id; previous = the stored ``user_id`` (an id, kept for undo). A row whose
+       normalised owner matches no known member, or an ambiguous key, is never a target; an exactly canonical row neither."""
     out = []
     for rid, meta in metas_by_id:
         if not isinstance(meta, dict):
             continue
         owner = meta.get("user_id")
         if owner is not None and not (isinstance(owner, str) and not owner.strip()):
+            want = (canon or {}).get(_owner_key(owner))
+            if want is not None and owner != want:
+                out.append((rid, want, owner))
             continue
         wing = meta.get("wing")
         if isinstance(wing, str) and wing.strip() and wing.strip().lower() != _SHARED_WING:
-            out.append((rid, wing))
+            out.append((rid, (canon or {}).get(_owner_key(wing), wing), None))
     return out
 
 
@@ -4440,12 +4467,13 @@ def owner_backfill_targets(metas_by_id: list) -> list:
 _OWNER_SCAN_KEYS = ("user_id", "wing")
 
 
-def _owner_backfill_scan(c: Any) -> list:
+def _owner_backfill_scan(c: Any, canon: Optional[dict] = None) -> list:
     """The backfill's paged, metadata-only read of the WHOLE collection (Chroma 1.5.9's ``get`` cannot filter a missing key nor
     return a subset of metadata keys, so every row's metadata is read). A one-time background step in a worker thread, never part
     of a request. Each page is reduced at once to ``(id, {"user_id", "wing"})`` and the page itself dropped, so no other field - a
     ``source_excerpt``, any key of another member's row - is held beyond its page, returned, or logged; what leaves is
-    ``owner_backfill_targets``' ``[(id, wing)]`` only. A waiting lookup gets nothing from here (it is told done / not done)."""
+    ``owner_backfill_targets``' ``[(id, new user_id, previous user_id)]`` only. A waiting lookup gets nothing from here (it is
+    told done / not done)."""
     found: list = []
     offset = 0
     while True:
@@ -4454,7 +4482,7 @@ def _owner_backfill_scan(c: Any) -> list:
         owners = [{k: m.get(k) for k in _OWNER_SCAN_KEYS if k in m} if isinstance(m, dict) else None
                   for m in (page.get("metadatas") or [])]
         del page
-        found.extend(owner_backfill_targets(list(zip(ids, owners))))
+        found.extend(owner_backfill_targets(list(zip(ids, owners)), canon))
         if len(ids) < _OWNER_BACKFILL_PAGE:
             return found
         offset += len(ids)
@@ -4486,12 +4514,19 @@ def _v1_flag_fingerprint(base: str) -> Optional[str]:
     return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_size}"
 
 
-def owner_backfill_marker_stale(data_dir: Optional[str] = None) -> bool:
+#: the marker line a pass writes when it ran with the known member ids (the case/whitespace canonicalisation, target kind 2): a
+#: marker without it (a box that finished v2 before that step existed) is stale for a pass given the member ids, so it runs once
+_OWNER_CANON_LINE = "canon 1"
+
+
+def owner_backfill_marker_stale(data_dir: Optional[str] = None, canon: bool = False) -> bool:
     """Can v2's done-marker NOT be trusted because v1 may have re-tagged rows since it was written? True when the v1 flag it
     recorded differs from the v1 flag now, or the relation cannot be established (the marker records none, either flag is
     unreadable, or the v1 flag is absent - a v1 that failed part-way leaves rows re-tagged and no flag): the safe direction, a
     forced pass (idempotent). False when there is no marker (nothing to trust; the pass scans anyway). This is what catches a v1
-    that ran while the provenance answers were off (its gate then leaves the marker alone, exactly as main). Read-only, sync."""
+    that ran while the provenance answers were off (its gate then leaves the marker alone, exactly as main). ``canon``: the caller
+    has the known member ids, so a marker that lacks ``_OWNER_CANON_LINE`` (written before the canonicalisation step) is stale
+    too. Read-only, sync."""
     base = data_dir or _MEMPALACE_DATA
     try:
         with open(os.path.join(base, _OWNER_BACKFILL_DONE)) as fh:
@@ -4501,11 +4536,14 @@ def owner_backfill_marker_stale(data_dir: Optional[str] = None) -> bool:
     except OSError:
         return True
     seen = next((ln[3:].strip() for ln in text.splitlines() if ln.startswith("v1 ")), None)
+    if canon and _OWNER_CANON_LINE not in (ln.strip() for ln in text.splitlines()):
+        return True
     now = _v1_flag_fingerprint(base)
     return seen is None or now is None or seen != now
 
 
-def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False) -> Optional[int]:
+def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, force: bool = False,
+                           member_ids: Any = None) -> Optional[int]:
     """One-time, idempotent: every row with a blank owner (``owner_backfill_targets``) whose ``wing`` names a member gets ``user_id`` = that wing, so the
     member-scoped reads that match ``user_id`` (``MemoryService.get_own_row_strict``) reach it. Sync - run it in a thread.
 
@@ -4518,12 +4556,19 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
     this process, which may have made new wing-only rows); a forced pass first removes the old marker and clears the in-process
     done-bool, so only a fully confirmed pass leaves a marker (if the marker cannot be removed, it returns None). The marker
     records v1's flag as seen before the scan; an unforced run whose marker is stale (``owner_backfill_marker_stale``: v1 ran
-    since, e.g. while the provenance answers were off, or that cannot be established) runs forced. Never raises; returns the count, or None when it did not finish. Whether
+    since, e.g. while the provenance answers were off, or that cannot be established) runs forced.
+
+    ``member_ids``: the KNOWN member ids (``main._known_member_ids``, the ``users`` table). Given, the pass also canonicalises a
+    ``user_id`` that differs from one of them only by case or surrounding whitespace (``owner_backfill_targets`` kind 2; an
+    ambiguous key is skipped and counted, an unknown one never touched) and its marker records ``_OWNER_CANON_LINE``; a marker
+    without that line is then stale, so a box that finished v2 before this step runs it once. The undo file gets ``id`` for a
+    blank-owner row (undo: remove ``user_id``) and ``id<TAB>"previous user_id"`` (JSON string; an id, never words) for a
+    canonicalised one (undo: write it back). Never raises; returns the count, or None when it did not finish. Whether
     lookups may rely on it is the start-up chain's call (``main._owner_backfill_chain`` -> ``memory_service`` done-bool)."""
     base = data_dir or _MEMPALACE_DATA
     done = os.path.join(base, _OWNER_BACKFILL_DONE)
     if not force and os.path.exists(done):     # the start-up check (in a thread): already complete...
-        if not owner_backfill_marker_stale(base):
+        if not owner_backfill_marker_stale(base, canon=member_ids is not None):
             return 0
         force = True                           # ...unless v1 changed its flag since this marker (or that cannot be told): run forced
     try:
@@ -4534,28 +4579,31 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
             if not invalidate_owner_backfill_marker(base):
                 return None
         v1_seen = _v1_flag_fingerprint(base)     # BEFORE the scan: the marker vouches only for re-tags v1 finished by now
+        canon, ambiguous = owner_canon_map(member_ids) if member_ids is not None else (None, 0)
+        if ambiguous:
+            logger.info("mempalace: owner backfill skipped %d ambiguous member keys", ambiguous)
 
         with collection_op():
             c = col if col is not None else get_drawers_collection(base)
-            targets = _owner_backfill_scan(c)
+            targets = _owner_backfill_scan(c, canon)
             if targets:
                 os.makedirs(base, exist_ok=True)
                 ids_path = os.path.join(base, _OWNER_BACKFILL_IDS)
                 fd = os.open(ids_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a") as fh:
-                    fh.write("".join(f"{rid}\n" for rid, _w in targets))
+                    fh.write("".join(f"{rid}\n" if old is None else f"{rid}\t{json.dumps(old)}\n" for rid, _n, old in targets))
                 os.chmod(ids_path, 0o600)
                 for i in range(0, len(targets), _OWNER_BACKFILL_PAGE):
                     chunk = targets[i:i + _OWNER_BACKFILL_PAGE]
-                    MemoryService.stamp_owner_on_wing_only_rows_sync(c, chunk)
+                    MemoryService.stamp_owner_on_wing_only_rows_sync(c, [(rid, new) for rid, new, _o in chunk])
             # offset paging is not a snapshot (a delete between pages can shift an unscanned row past the next offset): the marker
             # is written only when a FULL confirming scan finds no target left; otherwise the next start runs again
-            if _owner_backfill_scan(c):
-                raise RuntimeError("a wing-only row is still unmigrated after the pass")
+            if _owner_backfill_scan(c, canon):
+                raise RuntimeError("a row is still unmigrated after the pass")
         os.makedirs(base, exist_ok=True)
         with open(done, "w") as fh:
-            fh.write(f"backfilled {len(targets)} rows\nv1 {v1_seen or '-'}\n")
-        logger.info("mempalace: owner backfill set user_id on %d wing-only rows", len(targets))
+            fh.write(f"backfilled {len(targets)} rows\nv1 {v1_seen or '-'}\n" + (f"{_OWNER_CANON_LINE}\n" if canon is not None else ""))
+        logger.info("mempalace: owner backfill set user_id on %d rows", len(targets))
         return len(targets)
     except ImportError:
         return None

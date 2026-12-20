@@ -933,17 +933,34 @@ def _schedule_unclear_turn_warm() -> bool:
 _OWNER_CHAIN = {"v1_ran": False}
 
 
-async def _owner_backfill_chain(backfill=None) -> bool:
+async def _known_member_ids() -> list:
+    """The KNOWN member ids for the owner backfill's case/whitespace step: every ``users.id`` (the household's member list; never
+    derived from the memory rows). Awaited on the loop through the pool (non-blocking); only the chain calls it, so only with the
+    provenance answers on. Raises on a DB failure (the chain then reports not done)."""
+    from db_pool import get_db_ctx
+
+    async with get_db_ctx() as db:
+        rows = await db.fetch("SELECT id FROM users")
+    return [str(r["id"]) for r in rows if r["id"] is not None]
+
+
+async def _owner_backfill_chain(backfill=None, members=None) -> bool:
     """The single-flight owner backfill (v2, ``zoe_agent.backfill_owner_user_id``, in a thread; ``memory_service
     .start_owner_backfill`` runs it, one task at a time). v1 is NOT part of it: the lifespan awaits v1 before serving, as main does.
     v2 runs whatever v1 returned (v1 only concerns ``wing="zoe"`` rows, which v2 skips). But v1 rewrites only ``wing``, so when v1
     actually ran its re-tag in this process (``_OWNER_CHAIN["v1_ran"]``, from the gate's ``report["ran"]``) v2 is forced to run a
-    pass even if its marker exists from an earlier start, until one completes. True = done (lookups go strict); False = not done
-    (store-down, back-off, retry)."""
+    pass even if its marker exists from an earlier start, until one completes. The known member ids (``members``, default
+    ``_known_member_ids``) are read first and handed to the pass for its case/whitespace step; if they cannot be read the chain is
+    not done (no pass runs). True = done (lookups go strict); False = not done (store-down, back-off, retry)."""
     if backfill is None:
         from zoe_agent import backfill_owner_user_id as backfill
+    try:
+        member_ids = await (members or _known_member_ids)()
+    except Exception as exc:  # noqa: BLE001 - not done: lookups answer store-down and the chain retries
+        logger.warning("MemPalace owner backfill: member ids unavailable (%s); retries", type(exc).__name__)
+        return False
     force = _OWNER_CHAIN["v1_ran"]
-    result = await asyncio.to_thread(backfill, force=force)
+    result = await asyncio.to_thread(backfill, force=force, member_ids=member_ids)
     if result is None:
         return False
     _OWNER_CHAIN["v1_ran"] = False

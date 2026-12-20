@@ -221,7 +221,8 @@ def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loa
 
 def test_a_row_whose_user_id_differs_from_the_askers_by_case_is_a_plain_miss(svc, strict):  # noqa: F811
     """After the backfill's marker the read matches ``user_id`` exactly, so a row filed under another spelling of the asker's key is not found (explain and
-    forget answer the plain miss, the row is unchanged) even when its ``wing`` is the asker's exact key."""
+    forget answer the plain miss, the row is unchanged) even when its ``wing`` is the asker's exact key. The owner backfill's
+    case/whitespace step canonicalises such a row's ``user_id`` to the known member id first (``test_owner_backfill.py``)."""
     ref = _odd_key_row(svc)
     before = dict(svc._col.rows[ref.id][1])
     assert run(pa.evidence_for_row(UID, ref.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
@@ -289,7 +290,8 @@ def _padded_row(svc):  # noqa: F811
 def test_a_row_under_a_padded_mixed_case_owner_and_wing_is_a_plain_miss(svc, by_id):  # noqa: F811
     """Not found by the one owner-scoped read: explain and forget give the plain miss reply and the row is unchanged. (A forget
     of it on main reached ``review``, whose authority check compares the acting member with the EXACT owner key and refuses the
-    reject, so no forget reach is lost; explaining it is.) The collection returns nothing for it by id."""
+    reject.) The collection returns nothing for it by id. The owner backfill's case/whitespace step canonicalises such a row's
+    ``user_id`` to the known member id first, after which it is found (``test_owner_backfill.py``)."""
     ref = _padded_row(svc)
     before = dict(svc._col.rows[ref.id][1])
     by_id.clear()

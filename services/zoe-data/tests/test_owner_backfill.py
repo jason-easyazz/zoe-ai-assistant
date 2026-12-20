@@ -127,7 +127,7 @@ def test_a_blank_user_id_row_on_the_members_wing_is_missed_until_the_backfill_an
     col.rows[shared.id][1].update(user_id=blank, wing="zoe")                         # blank owner on the shared wing: untouched
     metas = [(rid, dict(m)) for rid, (_d, m) in col.rows.items()]
     assert ref.id not in [rid for rid, _w in _old_targets(metas)]                     # negative control: the old predicate misses it
-    assert zoe_agent.owner_backfill_targets(metas) == [(ref.id, UID)]
+    assert zoe_agent.owner_backfill_targets(metas) == [(ref.id, UID, None)]
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
     assert col.rows[ref.id][1]["status"] == "approved"
     before = {rid: (doc, dict(meta)) for rid, (doc, meta) in col.rows.items()}
@@ -276,7 +276,12 @@ def fresh_chain(monkeypatch):
     import main
 
     monkeypatch.setitem(main._OWNER_CHAIN, "v1_ran", False)
+    monkeypatch.setattr(main, "_known_member_ids", _members)     # the users table's ids (invented): no DB in this lane
     return main
+
+
+async def _members():
+    return [UID, OTHER]
 
 
 def _start(main, report, monkeypatch):
@@ -293,8 +298,8 @@ def test_v1_failing_or_false_does_not_block_v2(fresh_chain, svc, store, monkeypa
     ref = _wing_only(svc)
     assert _start(fresh_chain, {}, monkeypatch) == [1]                  # v1 raised or returned False: no "ran" in its report
     calls = []
-    assert _chain(lambda force=False: calls.append(force) or zoe_agent.backfill_owner_user_id(
-        data_dir=data, col=col, force=force)) is True
+    assert _chain(lambda force=False, member_ids=None: calls.append(force) or zoe_agent.backfill_owner_user_id(
+        data_dir=data, col=col, force=force, member_ids=member_ids)) is True
     assert calls == [False] and col.rows[ref.id][1]["user_id"] == UID
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")   # strict and available
 
@@ -376,9 +381,9 @@ def _lookup_chain(main, col, data, monkeypatch, passes):
     _restart(main, monkeypatch)
     real = zoe_agent.backfill_owner_user_id
 
-    def bf(force=False):
+    def bf(force=False, member_ids=None):
         passes.append(force)
-        return real(data_dir=data, col=col, force=force)
+        return real(data_dir=data, col=col, force=force, member_ids=member_ids)
     memory_service.set_owner_backfill_runner(lambda: main._owner_backfill_chain(backfill=bf))
 
 
@@ -403,7 +408,7 @@ def test_flag_on_after_a_v1_that_ran_with_the_flag_off_the_first_lookup_runs_v2_
 def test_flag_on_with_a_marker_newer_than_v1_v2_is_not_re_run(fresh_chain, svc, store, monkeypatch):  # noqa: F811
     col, data = store
     ref = _wing_only(svc)
-    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1          # after v1 (long ago): marker newer than v1
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=MEMBERS) == 1   # after v1 (long ago): marker newer than v1
     passes, scans = [], []
     _lookup_chain(fresh_chain, col, data, monkeypatch, passes)
     real_get = col.get
@@ -448,8 +453,8 @@ def test_a_v1_that_ran_this_start_forces_a_v2_pass_despite_its_old_marker(fresh_
             meta["wing"] = UID
     _start(fresh_chain, {"ran": True}, monkeypatch)
     forces = []
-    assert _chain(lambda force=False: forces.append(force) or zoe_agent.backfill_owner_user_id(
-        data_dir=data, col=col, force=force)) is True
+    assert _chain(lambda force=False, member_ids=None: forces.append(force) or zoe_agent.backfill_owner_user_id(
+        data_dir=data, col=col, force=force, member_ids=member_ids)) is True
     assert forces == [True] and col.rows[moved.id][1]["user_id"] == UID
     assert not run(pa.evidence_for_row(UID, moved.id, svc=svc)).refusal
 
@@ -457,9 +462,9 @@ def test_a_v1_that_ran_this_start_forces_a_v2_pass_despite_its_old_marker(fresh_
 def test_a_failed_forced_pass_keeps_forcing_until_one_completes(fresh_chain, monkeypatch):
     _start(fresh_chain, {"ran": True}, monkeypatch)
     forces = []
-    assert _chain(lambda force=False: forces.append(force) or None) is False      # v2 failed
-    assert _chain(lambda force=False: forces.append(force) or 0) is True          # the retry still forces
-    assert _chain(lambda force=False: forces.append(force) or 0) is True          # then back to normal
+    assert _chain(lambda force=False, member_ids=None: forces.append(force) or None) is False      # v2 failed
+    assert _chain(lambda force=False, member_ids=None: forces.append(force) or 0) is True          # the retry still forces
+    assert _chain(lambda force=False, member_ids=None: forces.append(force) or 0) is True          # then back to normal
     assert forces == [True, True, False]
 
 
@@ -511,7 +516,7 @@ def _restart(main, monkeypatch):
 
 
 def _unforced_chain(col, data, forces):
-    return _chain(lambda force=False: forces.append(force) or zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force))
+    return _chain(lambda force=False, member_ids=None: forces.append(force) or zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force, member_ids=member_ids))
 
 
 def test_a_failed_forced_pass_then_a_restart_scans_again_and_the_row_is_forgettable(fresh_chain, svc, store, monkeypatch):  # noqa: F811
@@ -530,7 +535,7 @@ def test_a_failed_forced_pass_then_a_restart_scans_again_and_the_row_is_forgetta
     def broken(**_kw):
         raise RuntimeError("store hiccup")
     col.update = broken
-    assert _chain(lambda force=False: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force)) is False
+    assert _chain(lambda force=False, member_ids=None: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force, member_ids=member_ids)) is False
     assert not os.path.exists(marker)                                               # the old marker went first
     assert memory_service.owner_backfill_done() is False
     col.update = real_update
@@ -597,7 +602,7 @@ def test_a_marker_that_cannot_be_removed_is_never_trusted(fresh_chain, svc, stor
     real_get = col.get
     col.get = lambda **kw: calls.append(kw) or real_get(**kw)
     _start(fresh_chain, {"ran": True}, monkeypatch)
-    assert _chain(lambda force=False: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force)) is False
+    assert _chain(lambda force=False, member_ids=None: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force, member_ids=member_ids)) is False
     assert calls == [] and memory_service.owner_backfill_done() is False and os.path.exists(marker)
     # v1's gate: the DB flag is deferred, so the next start runs the gate (and the removal) again
     ok, inserts = _gate(fresh_chain, col, data, db_flag=False, report={})
@@ -619,9 +624,9 @@ def test_the_real_backfill_scan_lets_only_id_user_id_and_wing_out_and_the_waitin
     seen_in, seen_out = [], []
     real_targets = zoe_agent.owner_backfill_targets
 
-    def spy_targets(pairs):
+    def spy_targets(pairs, *rest):
         seen_in.extend(pairs)
-        out = real_targets(pairs)
+        out = real_targets(pairs, *rest)
         seen_out.extend(out)
         return out
     monkeypatch.setattr(zoe_agent, "owner_backfill_targets", spy_targets)
@@ -629,7 +634,7 @@ def test_the_real_backfill_scan_lets_only_id_user_id_and_wing_out_and_the_waitin
 
     async def runner():
         done = await main._owner_backfill_chain(
-            backfill=lambda force=False: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force))
+            backfill=lambda force=False, member_ids=None: zoe_agent.backfill_owner_user_id(data_dir=data, col=col, force=force, member_ids=member_ids))
         results.append(done)
         return done
     monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
@@ -640,9 +645,111 @@ def test_the_real_backfill_scan_lets_only_id_user_id_and_wing_out_and_the_waitin
     # what left each page: (id, {user_id, wing}) only - never an excerpt or any other key, of anyone's row
     assert {rid for rid, _m in seen_in} >= {mine.id, other.id}
     assert all(m is None or set(m) <= {"user_id", "wing"} for _rid, m in seen_in), seen_in
-    assert seen_out == [(mine.id, UID)]
+    assert seen_out == [(mine.id, UID, None)]
     # the waiting lookup was handed a bare done-bool, nothing from the scan; and nothing of the rows was logged
     assert results == [True] and all(type(r) is bool for r in results)
     logged = " ".join(r.getMessage() for r in caplog.records)
     assert SAY_SISTER not in logged and "demo stamps" not in logged and "another member" not in logged
     assert other.id not in logged and mine.id not in logged
+
+
+# ── kind 2: a user_id that differs from a KNOWN member id only by case / surrounding spaces is canonicalised ─────────────────
+
+MEMBERS = [UID, OTHER]
+PADDED = "  " + UID.upper() + " "              # the member's own key, spelled with other case and padding (invented)
+
+
+def _owner_spelled(svc, owner, *, wing=UID, text=ROW_SISTER):  # noqa: F811
+    ref = put(svc, text, excerpt=SAY_SISTER)
+    svc._col.rows[ref.id][1].update(user_id=owner, wing=wing)
+    return ref
+
+
+@pytest.mark.parametrize("wing", [UID, PADDED])
+def test_a_case_or_space_variant_of_a_known_member_id_is_canonicalised_and_forgettable_after(svc, store, wing):  # noqa: F811
+    """On main ``_owns`` normalises, so "forget it" reached this row; the strict read matches exactly. The backfill, given the
+    known member ids, writes ``user_id`` = the canonical id (only that key); then the strict read finds it and forget reaches it."""
+    col, data = store
+    ref = _owner_spelled(svc, PADDED, wing=wing)
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY    # control: missed before
+    before = (col.rows[ref.id][0], dict(col.rows[ref.id][1]))
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=MEMBERS) == 1
+    doc, meta = col.rows[ref.id]
+    assert doc == before[0] and meta == {**before[1], "user_id": UID}
+    lines = open(os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)).read().splitlines()
+    assert lines == [f'{ref.id}\t"{PADDED}"'] and stat.S_IMODE(os.stat(os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)).st_mode) == 0o600
+    assert run(svc.get_own_row_strict(ref.id, user_id=UID)).id == ref.id
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    assert col.rows[ref.id][1]["status"] == "rejected"
+
+
+def test_a_blank_owner_on_a_padded_wing_of_a_known_member_gets_the_canonical_id(svc, store):  # noqa: F811
+    col, data = store
+    ref = _wing_only(svc, wing=PADDED)
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=MEMBERS) == 1
+    assert col.rows[ref.id][1]["user_id"] == UID and col.rows[ref.id][1]["wing"] == PADDED
+    assert open(os.path.join(data, zoe_agent._OWNER_BACKFILL_IDS)).read().split() == [ref.id]      # undo: remove the key
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")
+
+
+def test_unknown_ambiguous_and_already_canonical_owners_are_left_exactly_as_they_were(svc, store, caplog):  # noqa: F811
+    col, data = store
+    unknown = _owner_spelled(svc, " DEMO_STRANGER_9 ", text="User keeps demo ferrets")      # matches no known member
+    twin_a = _owner_spelled(svc, " DEMO_TWIN ", text="User plays demo chess")               # two members share this key
+    twin_b = _owner_spelled(svc, "Demo_Twin", text="User plays demo go")
+    canonical = put(svc, "User bakes demo bread", excerpt="I bake demo bread")              # already exactly UID
+    other = put(svc, "User runs demo marathons", user=OTHER, excerpt="I run demo marathons")
+    before = {rid: (doc, dict(meta)) for rid, (doc, meta) in col.rows.items()}
+    written = []
+    real_update = col.update
+
+    def spy_update(**kw):
+        written.extend(kw["ids"])
+        return real_update(**kw)
+    col.update = spy_update
+    with caplog.at_level(logging.INFO, logger=zoe_agent.logger.name):
+        assert zoe_agent.backfill_owner_user_id(
+            data_dir=data, col=col, member_ids=MEMBERS + ["Demo_Twin", "demo_twin"]) == 0
+    assert written == []
+    assert {rid: (doc, dict(meta)) for rid, (doc, meta) in col.rows.items()} == before
+    assert all(r in before for r in (unknown.id, twin_a.id, twin_b.id, canonical.id, other.id))
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "1 ambiguous" in logged and "twin" not in logged.lower() and "stranger" not in logged.lower()
+
+
+def test_owner_backfill_targets_kind_two_is_pure_and_exact():
+    canon, ambiguous = zoe_agent.owner_canon_map([UID, OTHER, "Demo_Twin", "demo_twin"])
+    assert ambiguous == 1 and canon == {UID.casefold(): UID, OTHER.casefold(): OTHER}
+    metas = [("r1", {"user_id": PADDED, "wing": UID}), ("r2", {"user_id": UID, "wing": UID}),
+             ("r3", {"user_id": " demo_twin", "wing": "x"}), ("r4", {"user_id": "nobody", "wing": UID})]
+    assert zoe_agent.owner_backfill_targets(metas, canon) == [("r1", UID, PADDED)]
+    assert zoe_agent.owner_backfill_targets(metas) == []                     # without the member ids: kind 1 only, as before
+
+
+def test_a_box_whose_marker_predates_the_canonicalisation_runs_it_once_then_not_again(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 0          # v2 completed before this step existed
+    marker = os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)
+    assert zoe_agent._OWNER_CANON_LINE not in open(marker).read()
+    assert zoe_agent.owner_backfill_marker_stale(data) is False                    # still trusted by a pass without member ids
+    assert zoe_agent.owner_backfill_marker_stale(data, canon=True) is True
+    ref = _owner_spelled(svc, PADDED)
+    _start(fresh_chain, {}, monkeypatch)
+    forces = []
+    assert _unforced_chain(col, data, forces) is True and forces == [False]        # the chain hands over the users-table ids
+    assert col.rows[ref.id][1]["user_id"] == UID
+    assert zoe_agent._OWNER_CANON_LINE in open(marker).read().splitlines()
+    assert zoe_agent.owner_backfill_marker_stale(data, canon=True) is False
+    _restart(fresh_chain, monkeypatch)
+    calls = []
+    col.get = lambda **kw: calls.append(kw)
+    assert _unforced_chain(col, data, []) is True and calls == []                   # once only: the next start does no scan
+
+
+def test_the_chain_is_not_done_and_runs_no_pass_when_the_member_ids_cannot_be_read(fresh_chain, monkeypatch):
+    async def down():
+        raise RuntimeError("db down")
+    monkeypatch.setattr(fresh_chain, "_known_member_ids", down)
+    calls = []
+    assert _chain(lambda force=False, member_ids=None: calls.append(1) or 0) is False and calls == []

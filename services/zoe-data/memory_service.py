@@ -3397,8 +3397,10 @@ class MemoryService:
     @staticmethod
     def stamp_owner_on_wing_only_rows_sync(col: Any, pairs: list) -> None:
         """The one-time owner backfill's ONLY write (``zoe_agent.backfill_owner_user_id``, run in a thread at start-up): for each
-        ``(row id, wing)`` set ``user_id`` = that wing and nothing else. Chroma merges an update's metadata key by key, so the
-        document, embedding, ``wing`` and every other key are left as they are. The caller picks the rows (blank ``user_id``: ``zoe_agent.owner_backfill_targets``)."""
+        ``(row id, owner)`` set ``user_id`` = that owner and nothing else. Chroma merges an update's metadata key by key, so the
+        document, embedding, ``wing`` and every other key are left as they are. The caller picks the rows and the owner
+        (``zoe_agent.owner_backfill_targets``: a blank ``user_id`` gets its wing; one differing from a known member id only by
+        case or surrounding whitespace gets that id)."""
         if pairs:
             col.update(ids=[rid for rid, _w in pairs], metadatas=[{"user_id": w} for _r, w in pairs])
 

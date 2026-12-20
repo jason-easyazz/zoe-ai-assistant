@@ -14,6 +14,9 @@ embeddings and other keys are unchanged; the owned row and the ``"zoe"``-wing ow
 only those ids, mode 0600; a second run (marker) and a forced
 pass are no-ops; a v1 flag rewritten since the marker makes it stale and the next run is a forced pass; an update of a row erased meanwhile does not re-create it, and a row rejected meanwhile keeps its status; a forced
 pass that fails part-way leaves no marker, so after a restart the unforced pass scans again and gives the re-tagged row its owner.
+Then, with the known member ids given (a box whose marker predates that step): only the row whose ``user_id`` differs from a known
+member id by case / surrounding spaces gets the canonical id (only that key); unknown, ambiguous and canonical owners are
+byte-identical; the strict read finds it; the ids file records ``id<TAB>"previous id"``; the marker records the step; once only.
 Exit 0 = all passed, 1 = a check failed, 2 = refused / chromadb missing.
 """
 from __future__ import annotations
@@ -148,6 +151,41 @@ def main() -> int:
               zoe_agent.backfill_owner_user_id(data_dir=data, col=col) == 1 and os.path.exists(marker))
         moved = col.get(ids=["demo-moved"], include=["metadatas"])["metadatas"][0]
         check("the re-tagged row now has its owner", moved.get("user_id") == "demo-member" and moved.get("wing") == "demo-member")
+        # kind 2 (the known member ids given): a user_id that differs from a known member id only by case / surrounding spaces
+        # is canonicalised, once, on a box whose marker predates the step; unknown, ambiguous and canonical owners are untouched
+        members = ["demo-member", "demo-other", "Demo-Twin", "demo-twin"]
+        extra = {
+            "demo-padded": ("User keeps demo snails", {"user_id": "  DEMO-MEMBER ", "wing": "demo-member", "status": "approved"}),
+            "demo-unknown": ("User keeps demo newts", {"user_id": " Demo-Stranger ", "wing": "demo-member", "status": "approved"}),
+            "demo-ambiguous": ("User keeps demo toads", {"user_id": " DEMO-TWIN", "wing": "demo-member", "status": "approved"}),
+            "demo-canonical": ("User keeps demo frogs", {"user_id": "demo-other", "wing": "demo-other", "status": "approved"}),
+        }
+        col.add(ids=list(extra), documents=[d for d, _ in extra.values()], metadatas=[m for _, m in extra.values()],
+                embeddings=[[0.4, 0.5, 0.6]] * len(extra))
+        rows.update(extra)
+        pre = snap()
+        check("an old marker (no canon line) is stale for a pass with the member ids",
+              zoe_agent.owner_backfill_marker_stale(data, canon=True) is True
+              and zoe_agent.owner_backfill_marker_stale(data) is False)
+        check("the pass with the member ids touches exactly one row",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=members) == 1)
+        post = snap()
+        doc, meta, emb = post["demo-padded"]
+        check("padded row: document and embedding unchanged",
+              doc == pre["demo-padded"][0] and emb == pre["demo-padded"][2])
+        check("padded row: metadata = before with user_id = the canonical id only",
+              meta == {**pre["demo-padded"][1], "user_id": "demo-member"})
+        check("unknown, ambiguous and canonical owners byte-identical",
+              all(post[r] == pre[r] for r in ("demo-unknown", "demo-ambiguous", "demo-canonical")))
+        check("every other row byte-identical", all(post[r] == pre[r] for r in pre if r != "demo-padded"))
+        check("the strict read (id AND exact owner) now returns it",
+              col.get(ids=["demo-padded"], where={"user_id": "demo-member"})["ids"] == ["demo-padded"])
+        check("ids file records the id and the previous owner id for undo",
+              open(ids_path).read().splitlines()[-1] == 'demo-padded\t"  DEMO-MEMBER "' and (os.stat(ids_path).st_mode & 0o777) == 0o600)
+        check("the marker now records the step", zoe_agent._OWNER_CANON_LINE in open(marker).read().splitlines()
+              and zoe_agent.owner_backfill_marker_stale(data, canon=True) is False)
+        check("the next run with the member ids is a no-op",
+              zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=members) == 0 and snap() == post)
         print("ALL PASS" if all(results) else "SOME FAILED")
         return 0 if all(results) else 1
     finally:
