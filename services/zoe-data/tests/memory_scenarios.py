@@ -582,6 +582,15 @@ def _private_stores() -> None:
                       ("ZOE_NIGHT_EXTRACT_DIR", "night-extract")):
         _setenv(var, os.path.join(base, leaf))
     try:
+        import memory_service
+    except Exception:  # noqa: BLE001 - not importable in this lane
+        memory_service = None
+    if memory_service is not None and hasattr(memory_service, "_OWNER_BACKFILL_DONE"):
+        # the service's steady state (as ``tests/conftest.py``): the one-time owner backfill has finished, so a provenance lookup
+        # goes straight to the member's own rows (main has no such step: nothing to set there)
+        _set(memory_service, "_OWNER_BACKFILL_DONE", True)
+        _set(memory_service, "_OWNER_BACKFILL_RUNNER", None)
+    try:
         import forget_session
     except Exception:  # noqa: BLE001 - not importable in this lane: nothing to isolate
         return

@@ -56,6 +56,8 @@ os.environ["ZOE_MEMORY_REJECT_LEDGER"] = os.path.join(ZOE_TEST_STORE_DIR, "memor
 # turns it on with a stubbed client (test_structural_verifier.py, test_structural_claims_digest.py). No other test may reach it.
 # Running timers are snapshotted to ~/.zoe/timers.json by default: a test must never touch the operator's own.
 os.environ["ZOE_TIMER_STORE"] = os.path.join(ZOE_TEST_STORE_DIR, "timers.json")
+# The pre-rendered acknowledgement bank (voice_ack_bank) keeps WAVs under ~/.zoe/voice-ack-cache by default.
+os.environ["ZOE_ACK_CACHE_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "voice-ack-cache")
 os.environ["ZOE_STRUCTURAL_VERIFIER"] = "off"
 # The post-turn 4B callers wait out a hot conversation (brain_slot_guard). A test that drives a brain turn and then a
 # background pass in one process would sleep for the quiet window: off for the suite, on in test_brain_slot_guard.py.
@@ -581,6 +583,22 @@ def scenes_anyone_may_run(monkeypatch, _no_test_reads_a_scene_from_the_real_brid
         return {"readable": True, "actions": [{"entity_id": "light.test_lamp", "service": "", "state": "on"}]}
 
     monkeypatch.setattr(home_runnables, "_read", _lights_only)
+
+
+@pytest.fixture(autouse=True)
+def _owner_backfill_steady_state(monkeypatch):
+    """Every test starts in the service's steady state: the one-time owner backfill is done (``memory_service`` done-bool True, no
+    chain registered), so provenance lookups go straight to the strict owner listing. Tests of the window before it set it back."""
+    try:
+        import memory_service
+    except Exception:  # noqa: BLE001 - a slim lane without the memory service
+        yield
+        return
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_RUNNER", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_TASK", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_FAILED_AT", None)
+    yield
 
 
 @pytest.fixture(autouse=True)

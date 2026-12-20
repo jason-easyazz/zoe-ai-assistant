@@ -88,7 +88,20 @@ def matching_tombstone(user_id: str, text: str) -> Optional[str]:
     case-insensitive), or None. Same anchoring rule as the forget sweep itself."""
     if not user_id or not text:
         return None
-    for name_norm in _purge(user_id):
+    return name_in(live_names(user_id), text)
+
+
+def live_names(user_id: str) -> tuple[str, ...]:
+    """A snapshot of the user's live tombstoned names. Take it ON the event loop (it purges the map); ``name_in`` may then match it
+    anywhere, a worker thread included."""
+    return tuple(_purge(user_id)) if user_id else ()
+
+
+def name_in(names, text: str) -> Optional[str]:
+    """The first of ``names`` (a ``live_names`` snapshot) that ``text`` mentions, by ``matching_tombstone``'s rule, or None."""
+    if not text:
+        return None
+    for name_norm in names:
         if re.search(r"\b" + re.escape(name_norm) + r"\b", text, re.IGNORECASE):
             return name_norm
     return None
