@@ -135,6 +135,53 @@ def test_flag_off_conflict_pairs_is_mains_order(monkeypatch):
     assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([late, current])] == [("r1", "r2")]     # on: said order
 
 
+def _ranked(row, cls):
+    row.metadata["authority_class"] = cls
+    return row
+
+
+def test_conflict_pairs_authority_before_said_time():
+    """Authority first, then time (the rule ``review(edit)`` and ``supersede_by`` apply): an owner-CONFIRMED statement said
+    Sunday and approved late still retires an INFERRED row said Monday; the inference never retires the confirmed row; two rows
+    of equal authority: the later-said wins. Control: sort on ``said_order_key`` alone and the first pair flips."""
+    confirmed = _ranked(_row(1, "User lives in Hobart.", arrived_days_ago=1, said_days_ago=3), ma.USER_CONFIRMED)
+    inferred = _ranked(_row(2, "User lives in Perth.", arrived_days_ago=2, said_days_ago=2), ma.MODEL_FROM_TRANSCRIPT)
+    for _ in range(3):
+        rows = [confirmed, inferred]
+        random.shuffle(rows)
+        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows, said_order=True)] == [("r1", "r2")]
+    later = _ranked(_row(3, "User lives in Dunedin.", arrived_days_ago=1, said_days_ago=1), ma.MODEL_FROM_TRANSCRIPT)
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([inferred, later], said_order=True)] == [("r3", "r2")]
+    # flag off: main's arrival order verbatim, authority not consulted
+    early = _ranked(_row(4, "User lives in Hobart.", arrived_days_ago=5, said_days_ago=5), ma.USER_CONFIRMED)
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([early, inferred], said_order=False)] == [("r2", "r4")]
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([early, inferred], said_order=True)] == [("r4", "r2")]
+
+
+def test_weekly_contradiction_pass_puts_the_higher_authority_row_first(monkeypatch):
+    """The weekly pass with the flag on: an owner-confirmed row said earlier is the "newer" (surviving) side against an inference
+    said later, so the judge is asked (confirmed, inferred) and the inference is the row edited. Control: said order alone."""
+    confirmed = _ranked(_row(1, "User lives in Hobart.", arrived_days_ago=1, said_days_ago=3), ma.USER_CONFIRMED)
+    inferred = _ranked(_row(2, "User lives in Perth.", arrived_days_ago=2, said_days_ago=2), ma.MODEL_FROM_TRANSCRIPT)
+    asked: list[tuple[str, str]] = []
+
+    class _Svc:
+        async def list_by_status(self, **_k):
+            return [inferred, confirmed]
+
+        async def get(self, mem_id):
+            return next(r for r in (confirmed, inferred) if r.id == mem_id)
+
+    async def judge(a, b):
+        asked.append((a, b))
+        return False
+
+    monkeypatch.setattr(memory_digest, "_is_contradiction", judge)
+    _flag(monkeypatch, True)
+    asyncio.run(memory_digest._resolve_contradictions(_Svc(), UID))
+    assert asked and asked[0] == (confirmed.text, inferred.text), asked
+
+
 @pytest.mark.parametrize("flag_on", [False, True])
 def test_weekly_contradiction_pass_orders_as_main_with_the_flag_off(monkeypatch, flag_on):
     """The weekly contradiction pass asks the judge about (newer, older) pairs. Off: newer = later ``added_at`` (main), so the
@@ -311,8 +358,9 @@ def test_nightly_pass_keeps_the_current_fact_against_a_late_arrival(monkeypatch)
 
 
 def test_authority_still_beats_recency(monkeypatch):
-    """A model's inference said AFTER the member's statement still never retires it: authority is above time. Control
-    (inline): force ``may_override`` True and the same pass retires the stated row."""
+    """A model's inference said AFTER the member's statement still never retires it: authority is above time, both in the
+    pairing (``survivor_key``: the stated row leads, so it retires the inference) and in the wall. Control (inline): order by
+    said time alone and force ``may_override`` True, and the same pass retires the stated row."""
     _flag(monkeypatch, True)
 
     def run(broken: bool):
@@ -329,17 +377,18 @@ def test_authority_still_beats_recency(monkeypatch):
             col.rows[stated][1].update(added_at=when.isoformat().replace("+00:00", "Z"), added_ts=when.timestamp())
             later = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).timestamp()
             col.rows[inferred.id][1]["said_at"] = later                          # said AFTER the statement
-            return stated, await memory_digest._implicit_conflict_pass(UID)
+            return stated, inferred.id, await memory_digest._implicit_conflict_pass(UID)
 
         with monkeypatch.context() as m:
             if broken:
+                m.setattr(ms, "survivor_key", lambda r, ts=None: mt.said_order_key(r.metadata or {}, r.id, ts))
                 m.setattr(ma, "may_override", lambda *a, **k: True)
                 m.setattr(ma, "has_standing", lambda *a, **k: True)
-            stated, _out = asyncio.run(go())
-        return col.rows[stated][1]["status"]
+            stated, inferred, _out = asyncio.run(go())
+        return col.rows[stated][1]["status"], col.rows[inferred][1]["status"]
 
-    assert run(broken=False) == "approved"
-    assert run(broken=True) == "superseded"       # the control: without the wall, recency alone would have retired it
+    assert run(broken=False) == ("approved", "superseded")      # the stated row retires the later inference
+    assert run(broken=True)[0] == "superseded"   # the control: time order and no wall, recency alone retires the stated row
 
 
 # ── the late writers ──────────────────────────────────────────────────────────
@@ -833,6 +882,15 @@ def test_nightly_supersedes_the_latest_said_contradiction_once(monkeypatch, tmp_
                       _said_row("b-row", "User lives in Hobart.", after_s=-3600)])
     _night(monkeypatch, tmp_path, same, USER_ITEM, contradiction=True)
     assert [i for i, _kw in same.reviewed] == ["b-row"]                 # same said and arrival: the id decides
+
+
+def test_nightly_supersedes_the_highest_authority_contradiction(monkeypatch, tmp_path):
+    """Two contradicting rows said before the turn: a CONFIRMED one said first, an inference said after it. The current row is the
+    confirmed one (authority before time), so that is the one the review is aimed at. Control: said order alone picks the inference."""
+    svc = _NightSvc([_said_row("conf-1", "User lives in Perth.", after_s=-7200, cls=ma.USER_CONFIRMED),
+                     _said_row("inf-1", "User lives in Hobart.", after_s=-3600, cls=ma.MODEL_FROM_TRANSCRIPT)])
+    _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=True)
+    assert [i for i, _kw in svc.reviewed] == ["conf-1"]
 
 
 @pytest.mark.parametrize("branch", ["contradiction", "reconcile"])

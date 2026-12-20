@@ -1664,12 +1664,12 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
                        for c in contradicting):
                     stale = True    # the member said a contradicting row AFTER this turn: this fact is already out of date
                     targets = []
-                else:               # supersede only the row said LATEST (said time, then arrival, then id: deterministic)
-                    from memory_temporal import said_order_key, turn_said_times
+                else:               # supersede only the CURRENT row: highest authority, then said latest (deterministic)
+                    from memory_supersede import survivor_key
+                    from memory_temporal import turn_said_times
 
                     by_turn = turn_said_times(getattr(c, "metadata", None) or {} for c in contradicting)
-                    targets = [max(contradicting, key=lambda c: said_order_key(getattr(c, "metadata", None) or {}, c.id, by_turn))
-                               ] if contradicting else []
+                    targets = [max(contradicting, key=lambda c: survivor_key(c, by_turn))] if contradicting else []
             for candidate in targets:
                 if not later_wins and not await _contradicts(candidate):
                     continue
@@ -2689,11 +2689,14 @@ async def _resolve_contradictions(svc, user_id: str, max_pairs: int = 50) -> int
     pairs_checked = 0
     # Sort newest-first so that on contradiction we can always supersede
     # the older row and keep the newer one. With ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on (this job's one read), "newer" =
-    # SAID later (``said_order_key``: a row's ``said_at``, else its arrival): a pendant statement approved days after it was
-    # made is not newer than what the person said since. Off: main's order (``added_at``).
+    # the survivor (``memory_supersede.survivor_key``): higher authority first, then SAID later (a row's ``said_at``, else its
+    # arrival): a pendant statement approved days after it was made is not newer than what the person said since, and an
+    # inference said later never edits the owner's words away. Off: main's order (``added_at``).
     if env_bool("ZOE_MEMORY_IMPLICIT_SUPERSEDE", False):
+        from memory_supersede import survivor_key
+
         turn_said = memory_temporal.turn_said_times(r.metadata or {} for r in approved)   # same-turn rows tie: arrival decides
-        approved.sort(key=lambda r: memory_temporal.said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
+        approved.sort(key=lambda r: survivor_key(r, turn_said), reverse=True)
     else:
         approved.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
     for i, newer in enumerate(approved):

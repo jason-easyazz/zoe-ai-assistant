@@ -618,13 +618,25 @@ async def supersede_for_turn(svc, user_id: str, cue: str, written: Iterable[Any]
 
 # ── Nightly ─────────────────────────────────────────────────────────────────────
 
+def survivor_key(row: Any, turn_said: Optional[dict] = None) -> tuple:
+    """Sort key for "which of two conflicting rows survives" with ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` on: AUTHORITY first
+    (``memory_authority.row_rank``, the ranking ``review(edit)`` and ``supersede_by`` apply: user-stated > confirmed >
+    inferred), then when it was said (``memory_temporal.said_order_key``: said time, then arrival, then id). A
+    higher-authority row is never the "older" of a pair because of time alone; time decides only between equals."""
+    import memory_authority as ma
+
+    meta = getattr(row, "metadata", None) or {}
+    return (ma.row_rank(meta, getattr(row, "text", "") or ""),) + memory_temporal.said_order_key(meta, row.id, turn_said)
+
+
 def conflict_pairs(rows: list[Any], said_order: Optional[bool] = None) -> list[tuple[Any, Any, str]]:
     """Pure: ``(newer, older, reason)`` for every approved pair where the newer row
     carries a change cue on the older row's topic, or asserts a different home.
-    Newest first, by when each was SAID (``memory_temporal.said_order_key``: a row's ``said_at``, else its arrival),
-    so a statement that arrived late (a pendant recording approved days later) is never the "newer" of a pair with
-    one the person made after it; equal said times fall back to arrival, then the id. An older row appears once
-    (paired with its newest retirer). Authority is not decided here: ``supersede_by`` refuses an inferred successor.
+    Survivor first (``survivor_key``): the higher-authority row leads whatever its time, so a late-approved confirmed
+    statement still retires a later inference and an inference never retires the owner's words; between rows of equal
+    authority, by when each was SAID (a row's ``said_at``, else its arrival), so a statement that arrived late (a pendant
+    recording approved days later) is never the "newer" of a pair with one the person made after it; equal said times
+    fall back to arrival, then the id. An older row appears once (paired with its newest retirer).
     The said-time order is ``ZOE_MEMORY_IMPLICIT_SUPERSEDE``'s (``said_order``: the caller's answer, ``None`` = read it here,
     once): off is main's order exactly (``added_at`` text, then the id)."""
     approved = [r for r in rows if str((r.metadata or {}).get("status")) == "approved"]
@@ -632,7 +644,7 @@ def conflict_pairs(rows: list[Any], said_order: Optional[bool] = None) -> list[t
         live = sorted(approved, key=lambda r: (str((r.metadata or {}).get("added_at") or ""), r.id), reverse=True)
     else:
         turn_said = memory_temporal.turn_said_times(r.metadata or {} for r in approved)   # same-turn rows tie: arrival decides
-        live = sorted(approved, key=lambda r: memory_temporal.said_order_key(r.metadata or {}, r.id, turn_said), reverse=True)
+        live = sorted(approved, key=lambda r: survivor_key(r, turn_said), reverse=True)
     pairs: list[tuple[Any, Any, str]] = []
     retired: set[str] = set()
     for i, newer in enumerate(live):
