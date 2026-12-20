@@ -206,7 +206,7 @@ def test_topic_forget_logs_held_and_is_unchanged(forget_env, monkeypatch, caplog
     assert res.forgotten == 1 and _held(lines, "topic") == 0
 
 
-def test_name_forget_through_the_cascade_logs_held_and_is_unchanged(monkeypatch, caplog):
+def _patch_cascade(monkeypatch):
     import memory_forget_cascade as cascade
 
     real_clear = cascade._clear
@@ -223,11 +223,16 @@ def test_name_forget_through_the_cascade_logs_held_and_is_unchanged(monkeypatch,
     async def zero(*_a, **_k):
         return 0
     monkeypatch.setattr(restraint, "erase_entity", zero)
+    return cascade
+
+
+def test_name_forget_through_the_cascade_logs_held_and_is_unchanged(monkeypatch, caplog):
+    cascade = _patch_cascade(monkeypatch)
     res, lines = _both_ways(monkeypatch, caplog, lambda: run(cascade.cascade_forget(A, "Juno")))
     assert not res.failed and _held(lines, "name") == 0
 
 
-def test_forget_that_logs_held_and_is_unchanged(monkeypatch, caplog):
+def _patch_last(monkeypatch, utterance):
     import exact_words
     import intent_router as ir
     import memory_service
@@ -244,11 +249,16 @@ def test_forget_that_logs_held_and_is_unchanged(monkeypatch, caplog):
     async def noop(*a, **k):
         return 0
     monkeypatch.setattr(turn_forget, "rows_from_turn", from_turn)
-    monkeypatch.setattr(turn_forget, "previous_turn", lambda uid, **k: turn_forget.Turn("wren is 4 not 3", 1.0, "h", 1))
+    monkeypatch.setattr(turn_forget, "previous_turn", lambda uid, **k: turn_forget.Turn(utterance, 1.0, "h", 1))
     monkeypatch.setattr(turn_forget, "retract", lambda *a, **k: None)
     monkeypatch.setattr(turn_forget, "mark_forgotten", lambda *a, **k: None)
     monkeypatch.setattr(exact_words, "erase_text", noop)
     monkeypatch.setattr(exact_words, "forget_transcript", noop)
+    return ir
+
+
+def test_forget_that_logs_held_and_is_unchanged(monkeypatch, caplog):
+    ir = _patch_last(monkeypatch, "wren is 4 not 3")
     reply, lines = _both_ways(monkeypatch, caplog, lambda: run(ir._execute_forget_last(A)))
     assert reply.startswith("Done") and _held(lines, "last") == 0
 
@@ -309,6 +319,46 @@ def _held(lines, path):
     m = LINE_RE.match(line)
     assert m and m.group(1) == path, line
     return int(m.group(2))
+
+
+SENTINEL = "Zq9SentinelTopic7"
+
+
+def _assert_only_codes_and_counts(caplog, path):
+    """Every captured record (any logger) is free of the sentinel; the one instrument line is the strict one, so it also has no member
+    id (neighbouring forget loggers on main log ``user=<id>``: not this instrument's)."""
+    import perf_summary
+    perf_summary.flush()
+    texts = [r.getMessage() for r in caplog.records]
+    assert not any(SENTINEL in m for m in texts), texts
+    (line,) = [m for m in texts if m.startswith("FORGET_CORRECTION_HELD")]
+    m = LINE_RE.match(line)
+    assert m and m.group(1) == path and A not in line and B not in line, line
+
+
+@pytest.mark.parametrize("path", ["topic", "name", "last", "member"])
+def test_the_real_forget_paths_never_log_the_forgotten_words(path, forget_env, monkeypatch, caplog, env):
+    """Each REAL forget entry point is driven with the sentinel as the topic / name / utterance and as the subject and values of a
+    remembered correction, and the lines it actually wrote are captured (root logger, every record): the sentinel and the member
+    ids appear in none, and the FORGET_CORRECTION_HELD line matches the strict format. Negative control run: adding the forgotten
+    subject to the format string of ``log_held_after_forget`` / ``alog_held_after_forget`` -> red on all four paths."""
+    caplog.set_level(logging.INFO)
+    vc._remember(A, vc.Correction(SENTINEL, SENTINEL + "-new", SENTINEL + "-old"))
+    if path == "topic":
+        import forget_topic
+        run(forget_topic.forget(_Svc(("r1", f"{SENTINEL} meets at the library")), A, SENTINEL))
+    elif path == "name":
+        cascade = _patch_cascade(monkeypatch)
+        run(cascade.cascade_forget(A, SENTINEL))
+    elif path == "last":
+        ir = _patch_last(monkeypatch, f"{SENTINEL} is 4 not 3")
+        run(ir._execute_forget_last(A))
+    else:
+        from test_erase_outruns_digest import UID as MEMBER
+        svc, _col = env
+        vc._remember(MEMBER, vc.Correction(SENTINEL, SENTINEL + "-new", SENTINEL + "-old"))
+        run(svc.delete_user(MEMBER, actor="test", reason="synthetic erase"))
+    _assert_only_codes_and_counts(caplog, path)
 
 
 def test_the_instrument_still_sees_a_correction_a_forget_left_behind(forget_env, monkeypatch, caplog):

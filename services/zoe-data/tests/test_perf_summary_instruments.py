@@ -173,6 +173,18 @@ def test_the_strict_formats_reject_text():
     assert not SEARCH_RE.match("MEMORY_SEARCH_EMBED_SUMMARY s=600 searches=1 embeds=1 reused=1 user=member_a")
 
 
+SENTINEL = "Zq9SentinelWords7"
+
+
+def _assert_summary_lines_are_strict(caplog, name, regex):
+    """Every captured record (root logger, any logger) is free of the sentinel, and the instrument's lines are the strict ones."""
+    ps.flush()
+    texts = [r.getMessage() for r in caplog.records]
+    assert not any(SENTINEL in m for m in texts), texts
+    lines = [m for m in texts if m.startswith(f"{name}_SUMMARY")]
+    assert lines and all(regex.match(x) for x in lines), lines
+
+
 # ── A5: the SQL rewrite memo ──────────────────────────────────────────────────────────────
 
 def test_sql_memo_summary_counts_hits_and_misses_and_changes_no_rewrite(monkeypatch, caplog):
@@ -691,3 +703,63 @@ def test_no_caller_ever_runs_a_handler_on_or_off_the_loop():
     assert wrong == []
     assert sorted(seen) == ["AFTER 1", "PLAIN 3", "WONLY_SUMMARY s=11 n=2"]
     _fresh_worker_state()
+
+
+# ── the real emitters, driven with text a person could have supplied ───────────────────────────────────
+
+def test_sql_memo_emitter_never_logs_the_sql_or_its_parameters(monkeypatch, caplog):
+    """REAL ``db_pool._adapt_params`` + the real summary line, with the sentinel in the SQL text and in a parameter. Negative
+    control run: adding the sql text to ``_sql_memo_fill``'s output line -> red."""
+    import db_pool
+
+    caplog.set_level(logging.INFO)
+    clk = Clock()
+    db_pool._adapt_sql_memo.cache_clear()
+    monkeypatch.setattr(db_pool, "_SQL_MEMO_BASE", [0, 0])
+    monkeypatch.setattr(db_pool, "_SQL_MEMO_SUMMARY",
+                        ps.Summary("SQL_ADAPT_MEMO", ("hits", "misses", "size"), fill=db_pool._sql_memo_fill, clock=clk,
+                                   log=db_pool.logger))
+    sql = f"SELECT * FROM notes WHERE title = '{SENTINEL}' AND owner = ?"
+    for _ in range(3):
+        db_pool._adapt_params(sql, [SENTINEL])
+    clk.t += ps.SUMMARY_EVERY_S
+    db_pool._adapt_params(sql, [SENTINEL])
+    _assert_summary_lines_are_strict(caplog, "SQL_ADAPT_MEMO", SQL_RE)
+
+
+def test_palace_embed_emitter_never_logs_the_embedded_text(monkeypatch, caplog):
+    """REAL ``DynamicPadMixin._forward`` with the sentinel as the texts embedded (dynamic path and fallback path). Negative control
+    run: adding the first text to the summary line -> red."""
+    import palace_embed
+
+    caplog.set_level(logging.INFO)
+    clk = Clock()
+    monkeypatch.setattr(palace_embed, "_EMBED_SUMMARY",
+                        ps.Summary("PALACE_EMBED", ("calls", "texts", "ms_sum", "fallback"),
+                                   {"ms": ps.MS_BUCKETS, "len": ps.LEN_BUCKETS}, clock=clk, log=palace_embed.logger))
+    ef = _ef(monkeypatch, lambda self, docs, bs: ("dynamic", tuple(docs)))
+    ef._forward([SENTINEL, f"{SENTINEL} second note"])
+
+    def boom(self, docs, bs):
+        raise ValueError(f"no tokenizer for {SENTINEL}")
+    ef2 = _ef(monkeypatch, boom)
+    ef2._forward([SENTINEL])                                  # the fallback path
+    clk.t += ps.SUMMARY_EVERY_S
+    ef2._forward([SENTINEL])
+    _assert_summary_lines_are_strict(caplog, "PALACE_EMBED", EMBED_RE)
+
+
+def test_search_embed_emitter_never_logs_the_query_or_the_notes(monkeypatch, caplog):
+    """REAL ``MemoryService._semantic_search`` over a real in-memory collection, with the sentinel as the query and as a stored
+    note. Negative control run: adding the query to the summary line -> red."""
+    ms, svc, ef = _search_setup()
+    caplog.set_level(logging.INFO)
+    clk = Clock()
+    svc._collection().add(ids=["s0"], documents=[f"{SENTINEL} note"],
+                          metadatas=[{"user_id": "member_a", "status": "approved", "confidence": 0.9}])
+    monkeypatch.setattr(ms, "_SEARCH_EMBED_SUMMARY",
+                        ps.Summary("MEMORY_SEARCH_EMBED", ("searches", "embeds", "reused"), clock=clk, log=ms.logger))
+    svc._semantic_search(SENTINEL, "member_a", 5)
+    clk.t += ps.SUMMARY_EVERY_S
+    ms._SEARCH_EMBED_SUMMARY.tick()
+    _assert_summary_lines_are_strict(caplog, "MEMORY_SEARCH_EMBED", SEARCH_RE)

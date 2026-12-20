@@ -89,6 +89,58 @@ def test_the_strict_format_rejects_text():
     assert not LINE_RE.match("ALARM_RING_SEEN event=Wake ms=10 changes=1")
 
 
+SENTINEL = "Zq9SentinelLabel7"
+
+
+def _all_text(caplog):
+    """Every message of every logger (the callers open the root logger at INFO: the instruments log at INFO, and aiosqlite DEBUG echoes SQL parameters, which is not ours), after the perf-summary thread has flushed."""
+    import perf_summary
+    perf_summary.flush()
+    return [r.getMessage() for r in caplog.records]
+
+
+def test_the_real_emitter_never_logs_a_label_an_id_or_an_event_it_does_not_know(caplog):
+    """Drives the REAL ``changed`` / ``seen_by_panel`` / ``report_stale`` with the sentinel in every free-text field the alarm
+    row carries (label, id, note) and in an event name the emitter does not know, then checks the lines the emitter ACTUALLY
+    wrote: sentinel absent from every captured record, each ALARM_RING_SEEN line matches the strict numeric format.
+    Negative control run: adding ``label=%s`` of the row's label to the ``perf_summary.emit`` call in ``_log`` -> red."""
+    caplog.set_level(logging.INFO)
+    clk = Clock()
+    row = {"id": SENTINEL + "-id", "label": SENTINEL, "note": SENTINEL, "state": "ringing"}
+    arl.changed("rang", row, clock=clk)
+    clk.t += 0.5
+    arl.changed("snoozed", row, clock=clk)
+    clk.t += 0.5
+    arl.seen_by_panel(clock=clk)
+    arl._pending = [clk(), SENTINEL, 1]                           # an event name the emitter does not know: reported as `other`
+    clk.t += 0.1
+    arl.seen_by_panel(clock=clk)
+    arl.changed("updated", row, clock=clk)
+    clk.t += arl.STALE_MS / 1000 + 1
+    arl.report_stale(clock=clk)                                   # the stale path (ms=-1)
+    texts = _all_text(caplog)
+    lines = [m for m in texts if m.startswith("ALARM_RING_SEEN")]
+    assert len(lines) == 3, lines
+    assert all(LINE_RE.match(x) for x in lines), lines
+    assert lines[1].startswith("ALARM_RING_SEEN event=other ")
+    assert not any(SENTINEL in m for m in texts), texts
+
+
+def test_over_http_a_panel_read_logs_no_label(box, caplog):
+    """The real route and engine: an alarm whose label is the sentinel rings and a panel reads it. Nothing logged on the path
+    carries the label, and the one ALARM_RING_SEEN line is the strict numeric one."""
+    caplog.set_level(logging.INFO)
+    c = box["client"]
+    c.post("/api/alarms", json={"time": "07:00", "repeat": "daily", "label": SENTINEL})
+    run(_tick(box["path"], SEVEN))
+    as_panel(box)
+    assert c.get("/api/alarms/ringing").status_code == 200
+    texts = _all_text(caplog)
+    (line,) = [m for m in texts if m.startswith("ALARM_RING_SEEN")]
+    assert LINE_RE.match(line)
+    assert not any(SENTINEL in m for m in texts), texts
+
+
 def test_emit_notes_the_change_before_the_hooks_and_the_hooks_see_the_same(monkeypatch):
     import alarms
 
