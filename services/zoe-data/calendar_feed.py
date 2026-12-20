@@ -515,6 +515,8 @@ async def _delete_rows(db, user_id: str, ids: list) -> int:
     event that names one of them as its series master has that link cut (``series_id`` cleared, nothing else of their row
     changes), as the member erase does, so the owner's content never stays behind because someone linked to it."""
     n = 0
+    if not ids:
+        return 0
     for i in range(0, len(ids), BATCH):
         chunk = [str(x) for x in ids[i:i + BATCH]]
         ph = ", ".join("?" for _ in chunk)
@@ -994,9 +996,12 @@ async def forget_feed_event(user_id: str, event_id: str) -> FeedForget:
                 else:
                     ids = [event_id]
                 n = await _delete_rows(db, user_id, ids)
-                ph = ", ".join("?" for _ in ids)
-                cur = await db.execute(f"SELECT COUNT(*) FROM events WHERE id IN ({ph}) AND user_id = ?", (*ids, user_id))
-                left = int((await cur.fetchone())[0] or 0)
+                if not ids:          # the master went while this waited at the gate: already gone (and ``IN ()`` is invalid on Postgres)
+                    left = 0
+                else:
+                    ph = ", ".join("?" for _ in ids)
+                    cur = await db.execute(f"SELECT COUNT(*) FROM events WHERE id IN ({ph}) AND user_id = ?", (*ids, user_id))
+                    left = int((await cur.fetchone())[0] or 0)
     logger.info("CALENDAR_FEED forget rows=%d left=%d permanent=%s", n, left, bool(durable))
     return FeedForget(left == 0, bool(durable))          # done only when the member's row (and its series) is really gone
 

@@ -1081,6 +1081,32 @@ def test_a_forget_that_leaves_the_row_says_false(db, monkeypatch):
     assert db.one("SELECT COUNT(*) FROM events WHERE id = ?", (target,)) == 1
 
 
+def test_a_forget_whose_master_is_already_gone_succeeds_and_never_sends_an_empty_in(db, monkeypatch):
+    """The master vanishes while the forget waits at the erase gate: ``ids`` is empty. The forget must still succeed (never raise)
+    and no statement may carry ``IN ()`` (invalid on Postgres). Control: without the empty-list guard this fails."""
+    a = account()
+    sync(a, Feed(ics(*THREE)))
+    target = eid(db, "Market day")
+    seen = []
+    real = db.execute
+
+    def spy(sql, params=()):
+        seen.append(sql)
+        return real(sql, params)
+    monkeypatch.setattr(db, "execute", spy)
+    real_erasing = feed.erase_gate.erasing
+
+    @contextlib.asynccontextmanager
+    async def master_goes_first(*a_, **kw):
+        async with real_erasing(*a_, **kw):
+            db.conn.execute("DELETE FROM events")
+            db.conn.commit()
+            yield
+    monkeypatch.setattr(feed.erase_gate, "erasing", master_goes_first)
+    assert run(feed.forget_feed_event("ann", target)).done is True
+    assert not [q for q in seen if "IN ()" in q.replace("  ", " ")]
+
+
 def test_a_member_delete_with_the_feed_off_leaves_no_offer_about_their_events(db, monkeypatch):
     """Unflagged on purpose: with ``ZOE_CALENDAR_FEED`` off (no feed, plain local events) a member delete withdraws the member's
     anticipation offers about their events; another member's offers, and the member's offers of another kind, stay. On main the
