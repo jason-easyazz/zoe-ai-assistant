@@ -6143,7 +6143,7 @@ async def voice_command(
                 def _fold_lead_audio() -> None:
                     """ZOE_VOICE_SAVE_HEARD: the outer stream's greeting / filler clips play ahead of the answer on the same panel."""
                     nonlocal _play_end, _lead_folded
-                    _lead = (payload or {}).get("_lead_audio")
+                    _lead = getattr((payload or {}).get("_spacer"), "lead_audio", None)
                     if not isinstance(_lead, list):
                         return
                     while _lead_folded < len(_lead):
@@ -7663,9 +7663,6 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         "panel_id": panel_id,
         "_t_turn_start": t_turn_start,
         "_spacer": _spacer,
-        # ZOE_VOICE_SAVE_HEARD: the greeting / filler audio this outer stream plays ahead of the answer, as (monotonic time sent, wav
-        # bytes) - a bare append here, parsed only by voice_command when the flag is on - so the heard estimate counts that audio too.
-        "_lead_audio": [],
     }
     if _mc is not None and _mc.router is not None:
         # The mishear guard already ran the router on this exact (normalised) text: hand it over instead of routing twice.
@@ -7740,7 +7737,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             if _greet:
                 _greet_audio = await _synthesize_kokoro_sidecar(f"{_greet}.")
                 if _greet_audio:
-                    command_payload["_lead_audio"].append((time.monotonic(), _greet_audio))
+                    _spacer.lead_audio.append((time.monotonic(), _greet_audio))
                     yield (_json.dumps({"chunk": -2, "text": f"{_greet}.", "provider": "greeting"}) + "\n").encode()
                     yield base64.b64encode(_greet_audio) + b"\n"
         except Exception as _greet_exc:
@@ -7767,7 +7764,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
             try:
                 _fill_audio = await _synthesize_kokoro_sidecar(_phrase)
                 if _fill_audio:
-                    command_payload["_lead_audio"].append((time.monotonic(), _fill_audio))
+                    _spacer.lead_audio.append((time.monotonic(), _fill_audio))
                     logger.info("voice/turn_stream filler spoken (%r) while brain works", _phrase)
                     return [
                         (_json.dumps({"chunk": -1, "text": _phrase, "provider": "filler"}) + "\n").encode(),

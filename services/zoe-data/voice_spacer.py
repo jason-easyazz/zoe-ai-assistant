@@ -33,7 +33,7 @@ import os
 import random
 import re
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import lexicons
@@ -367,6 +367,9 @@ class SpacerTurn:
     fast: bool = False
     expected_ttft_s: Optional[float] = None
     _disclosure: Optional[bool] = None
+    # ZOE_VOICE_SAVE_HEARD: greeting / filler clips the outer stream played, as (monotonic time sent, wav bytes) - a bare append; voice_command
+    # parses them only with the flag on, to count them in the heard estimate
+    lead_audio: list = field(default_factory=list, repr=False, compare=False)
 
     # ── what the router said ──
     def note_router(self, decision: Optional[dict]) -> None:
