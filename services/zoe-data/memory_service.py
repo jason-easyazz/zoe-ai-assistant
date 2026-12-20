@@ -3321,6 +3321,10 @@ class MemoryService:
                     correction_marker.forget_user(user_id, reason="delete_user")   # pending-correction markers: ids only, never raises
                     import forget_redact
                     forget_redact.clear_turn_caches(user_id)
+                    # ZOE_PREFIX_PREWARM_MEMBERS (the brain prefix roster): ONE flag read plus an in-process state (the roster warmed slot 0
+                    # and the flag was turned off since). Known clear = nothing more here; unknown (just after boot) = one marker check on a thread.
+                    if await forget_redact.roster_forget_due():
+                        await forget_redact.persist_roster_forget(user_id)   # tombstone on disk before delete_user returns (off the loop)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process turn caches not cleared for a deleted user")
                 try:   # ... and the in-process correction memory (value_correction._REMEMBERED: names + values for 6 h). Never raises.
@@ -3333,10 +3337,19 @@ class MemoryService:
                     forget_topic.forget_user(user_id)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: topic-forget resume state not cleared for a deleted user")
-                # The wake-warm speaker memo (panel -> member id + time): a cache-shaping guess, no words. Gone with the member.
+                # The wake-warm speaker memo (panel -> member id + time): a cache-shaping guess, no words. Gone with the member. In the SAME
+                # worker-thread hop, the persisted wake-warm memo's row (warm_memo: prompt size + card version + a line digest, no words) goes
+                # too, WHATEVER ZOE_PREFIX_PREWARM_MEMBERS says (a file a flag-on run left is still theirs; the owner's forget rules,
+                # 2026-12-16): no flag read, no extra hop, nothing on the loop. No file = one failed open on the worker thread.
                 try:
-                    import warm_speaker
-                    await asyncio.to_thread(warm_speaker.forget_user, user_id)
+                    def _wake_memos() -> None:
+                        import warm_memo   # imported here, on the worker thread: nothing imports on the loop (flag off included)
+                        import warm_speaker
+
+                        warm_memo.forget_user(user_id)   # never raises
+                        warm_speaker.forget_user(user_id)
+
+                    await asyncio.to_thread(_wake_memos)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: warm-speaker memo not erased for a deleted user (%s)", type(exc).__name__)
                 # The carried verified speaker (in memory, seconds-long ttl): dropped too, so no window turn starts on its row.

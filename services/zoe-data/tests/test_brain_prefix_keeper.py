@@ -344,10 +344,10 @@ def _fake_httpx(monkeypatch, resp=None, exc=None):
 
 def test_read_slot_parses_n_prompt_tokens_and_treats_a_fresh_slot_as_empty(monkeypatch):
     c = _fake_httpx(monkeypatch, _Resp(200, [{"id": 0, "is_processing": False, "n_prompt_tokens": 387}]))
-    assert asyncio.run(k.read_slot()) == {"tokens": 387, "processing": False}
+    assert asyncio.run(k.read_slot()) == {"tokens": 387, "processing": False, "id_task": None}
     assert c.url.endswith("/slots") and "/v1/" not in c.url
     _fake_httpx(monkeypatch, _Resp(200, [{"id": 0, "is_processing": True}]))   # never ran a task: key absent
-    assert asyncio.run(k.read_slot()) == {"tokens": 0, "processing": True}
+    assert asyncio.run(k.read_slot()) == {"tokens": 0, "processing": True, "id_task": None}
 
 
 def test_read_slot_fails_closed_without_an_explicit_processing_flag(monkeypatch):
@@ -362,7 +362,7 @@ def test_read_slot_fails_closed_without_an_explicit_processing_flag(monkeypatch)
 def test_read_slot_with_several_slots_is_busy_if_any_is_and_resident_if_any_holds_the_prefix(monkeypatch):
     _fake_httpx(monkeypatch, _Resp(200, [{"id": 0, "is_processing": False, "n_prompt_tokens": 3300},
                                          {"id": 1, "is_processing": True, "n_prompt_tokens": 400}]))
-    assert asyncio.run(k.read_slot()) == {"tokens": 3300, "processing": True}
+    assert asyncio.run(k.read_slot()) == {"tokens": 3300, "processing": True, "id_task": None}
 
 
 @pytest.mark.parametrize("resp,exc", [
