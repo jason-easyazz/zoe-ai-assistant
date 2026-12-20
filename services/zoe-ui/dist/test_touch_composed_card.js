@@ -16,7 +16,7 @@
  *     path never wakes, navigates or lights the panel (the idle screen stays dark).
  *   Part C (wiring): the script tag, its order before the executor, and the executor's panel-named relay.
  * Negative controls: the same suite is run against deliberately broken copies of the module, the page and the
- * executor, and MUST go red for each (NC1-NC27 below; invented data only: this repo is public).
+ * executor, and MUST go red for each (NC1-NC30 below; invented data only: this repo is public).
  */
 const fs = require('fs');
 const path = require('path');
@@ -259,11 +259,17 @@ function runSuite(modSrc, html, execSrc) {
   });
   check('A10 a tone mixes page tokens only, never a fixed named colour', () => {
     const tones = M.CSS.match(/\.pcd-t-[a-z]+\{[^}]*\}/g) || [];
-    return tones.length === 5 && tones.every((t) => !/,\s*(?!transparent\b|currentColor\b)[a-zA-Z]+\)/.test(t));
+    return tones.length === 5 && !/,\s*(?!transparent\b|currentColor\b)[a-zA-Z]+\)/.test(M.CSS);   // nor anywhere else (a badge)
   });
   check('A11 answer text is never cut: no ellipsis, clamp or no-wrap; row titles wrap', () =>
     !/text-overflow|line-clamp|ellipsis|white-space:nowrap/.test(M.CSS) && /\.pcd-rowmain\{[^}]*overflow-wrap:anywhere/.test(M.CSS)
     && !/\.(?:slice|substring|substr)\(/.test(modSrc.replace(/\/\*[\s\S]*?\*\//g, '')));
+  // The card's fit is measured once, right after it is mounted: an image must not change the layout when it loads.
+  check('A12 every image box is reserved before it loads (fixed width and height)', () => {
+    const box = (sel) => (M.CSS.split('}').filter((r) => r.split('{')[0].split(',').map((x) => x.trim()).indexOf(sel) >= 0)
+      .map((r) => r.split('{')[1]).join(';'));
+    return [box('.pcd-image'), box('.pcd-media img')].every((r) => /(?:^|;)width:(?:\d+px|100%)/.test(r) && /(?:^|;)height:\d+px/.test(r));
+  });
   check('A9 rows are not tappable', () => all(M.build(ONE_OF_EACH.ListRow, makeDoc(), { say() {} })).every((n) => !n._on.click));
 
   // Part B: the estate
@@ -410,6 +416,9 @@ const CONTROLS = [
   ['NC24 a tone mixes in a fixed named colour', () => [swap(MOD_SRC, "var(--cat-work,var(--accent))", "cyan"), HOME, EXEC]],
   ['NC25 a card that does not fit replaces the text anyway', () => [MOD_SRC, swap(HOME, "if(el.scrollHeight>el.clientHeight+1||el.scrollWidth>el.clientWidth+1){o.textContent=was;o.className=cls;return false;}", ""), EXEC]],
   ['NC26 a card too wide for the panel replaces the text anyway', () => [MOD_SRC, swap(HOME, "||el.scrollWidth>el.clientWidth+1", ""), EXEC]],
+  ['NC30 a warning badge mixes in a fixed named colour', () => [swap(MOD_SRC, "40%,var(--amber,var(--accent)))}", "40%,orange)}"), HOME, EXEC]],
+  ['NC28 an image box takes its size from the image when it loads', () => [swap(MOD_SRC, '.pcd-image{display:block;width:100%;height:200px}', '.pcd-image{display:block;max-width:100%}'), HOME, EXEC]],
+  ['NC29 a media tile image takes its size from the image', () => [swap(MOD_SRC, '.pcd-media img{width:160px;height:120px}', '.pcd-media img{max-height:200px}'), HOME, EXEC]],
   ['NC27 a row title is ellipsized', () => [swap(MOD_SRC, ".pcd-rowmain{flex:1;min-width:0;overflow-wrap:anywhere}", ".pcd-rowmain{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"), HOME, EXEC]],
   ['NC5 the row bound is gone', () => [swap(MOD_SRC, 'n.rows > BOUNDS.rows || ', ''), HOME, EXEC]],
   ['NC6 text is written as markup', () => [swap(MOD_SRC, 'e.textContent = String(text);', 'e.innerHTML = String(text);'), HOME, EXEC]],

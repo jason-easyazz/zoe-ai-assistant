@@ -132,6 +132,48 @@ def test_private_answer_stays_text_for_an_unverified_viewer(monkeypatch):
     assert _decide(*LIST, viewer_verified=False) == (False, "private"), "cannot tell = private"
 
 
+@pytest.mark.asyncio
+async def test_the_private_check_never_runs_on_the_voice_loop(monkeypatch):
+    """``restraint.classify`` can load the lexicon and model data on a cold cache, so it never runs on the event loop's
+    thread: ``offer`` (on the voice loop) leaves it out, and ``_run`` makes it in a worker thread. A private answer for an
+    unverified viewer still gets no card, the verified member's does, and a turn that moved on during the check is stale.
+
+    Negative control run: ``offer`` calling ``decide`` without ``privacy=False`` (the earlier wiring) -> red (classify ran
+    on the loop thread).
+    """
+    import restraint
+
+    monkeypatch.setenv(pc.ENV, "local")
+    sent = _Sent(monkeypatch)
+    loop_thread = threading.get_ident()
+    threads: list[int] = []
+    gate = threading.Event()
+
+    def spy(text, **_k):
+        threads.append(threading.get_ident())
+        gate.wait(5)
+        return ("health",) if "snarkitis" in str(text) else ()
+
+    monkeypatch.setattr(restraint, "classify", spy)
+    private = ("what do i take for my snarkitis", "You take the blue tablets, the green drops, and the amber syrup.")
+    pc.note_turn(PANEL, "t1")
+    gate.set()
+    assert await _offer(private, turn_key="t1") == "private" and not sent.frames
+    pc.note_turn(PANEL, "t2")
+    assert await _offer(private, turn_key="t2", viewer_verified=True) == "sent", "the verified member's card"
+    pc.note_turn(PANEL, "t3")
+    assert await _offer(LIST, turn_key="t3") == "sent"
+    assert threads and loop_thread not in threads, "classify ran on the voice loop's thread"
+    # a newer turn while the check is still running in its thread: the old card is stale
+    gate.clear()
+    pc.note_turn(PANEL, "t4")
+    task = _offer(LIST, turn_key="t4")
+    await asyncio.sleep(0.05)
+    pc._latest[PANEL] = "t5"                    # the panel moved on (without the cancel note_turn would also do)
+    gate.set()
+    assert await task == "stale" and len(sent.frames) == 2
+
+
 # ── the pre-check and the local composer ─────────────────────────────────────
 
 def _names(tree):

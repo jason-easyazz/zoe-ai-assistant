@@ -528,8 +528,11 @@ LOOKUP_TOOL_PREFIXES = ("web", "search", "browse", "lookup", "wiki", "fetch")
 
 
 def decide(*, heard: str, reply: str, routed: Any, viewer_verified: bool, degraded: bool = False,
-           tools: Any = ()) -> tuple[bool, str]:
-    """May this turn get a composed card? ``(yes, reason)``. Pure apart from the lexicon read; never raises."""
+           tools: Any = (), privacy: bool = True) -> tuple[bool, str]:
+    """May this turn get a composed card? ``(yes, reason)``. Pure apart from the lexicon read; never raises.
+
+    ``privacy=False`` leaves out the private-answer check (the lexicon read, which can load files on a cold cache):
+    ``offer`` runs on the voice loop, so ``_run`` makes that check off the loop (``asyncio.to_thread``) instead."""
     if str(routed or "chat").strip().lower() != "chat":
         return False, "built"                   # a built screen or card owns this domain
     if any(not str(t or "").strip().lower().startswith(LOOKUP_TOOL_PREFIXES) for t in (tools or ())):
@@ -543,7 +546,7 @@ def decide(*, heard: str, reply: str, routed: Any, viewer_verified: bool, degrad
         return False, "clarifying"              # Zoe is asking, not answering
     if not structure(heard, reply)[0]:
         return False, "plain"                   # chit-chat and prose stay text
-    if not viewer_verified and _sensitive(heard, reply):
+    if privacy and not viewer_verified and _sensitive(heard, reply):
         return False, "private"
     return True, "ok"
 
@@ -642,10 +645,16 @@ async def _compose(how: str, heard: str, reply: str) -> Optional[dict]:
     return compose_local(heard, reply)
 
 
-async def _run(how: str, panel_id: str, turn_key: str, heard: str, reply: str) -> str:
+async def _run(how: str, panel_id: str, turn_key: str, heard: str, reply: str, viewer_verified: bool = True) -> str:
     """Compose, bound, and send one card. Returns the outcome (also counted). Never raises."""
     outcome = "error"
     try:
+        if not viewer_verified and await asyncio.to_thread(_sensitive, heard, reply):
+            outcome = "private"                 # the lexicon is read off the voice loop; a newer turn cancels this await
+            return outcome
+        if _latest.get(panel_id) != turn_key:
+            outcome = "stale"                   # a newer turn started while the private check ran
+            return outcome
         try:
             tree = await asyncio.wait_for(_compose(how, heard, reply), timeout=budget_s())
         except asyncio.TimeoutError:
@@ -701,12 +710,12 @@ def offer(*, panel_id: str, turn_key: str, heard: str, reply: str, routed: Any, 
             _count("stale")
             return None
         ok, why = decide(heard=heard, reply=reply, routed=routed, viewer_verified=viewer_verified, degraded=degraded,
-                         tools=tools)
+                         tools=tools, privacy=False)     # the private check runs in _run, off the loop
         logger.info("PANEL_COMPOSE turn=%s heard=%s decision=%s engine=%s", turn_key, _utt_tag(heard), why, how)
         if not ok:
             _count(why)
             return None
-        task = asyncio.get_running_loop().create_task(_run(how, panel_id, str(turn_key), heard, reply))
+        task = asyncio.get_running_loop().create_task(_run(how, panel_id, str(turn_key), heard, reply, bool(viewer_verified)))
         _tasks[panel_id] = task
         return task
     except Exception as exc:  # noqa: BLE001
