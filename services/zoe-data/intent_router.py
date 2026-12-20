@@ -4953,6 +4953,13 @@ async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.A
         plan.failed()
         logger.warning("memory_forget_last: derived copies not cleared (%s)", type(exc).__name__)
         failed += 1
+    try:    # instrument (counts only, read-only): corrections from that turn the in-process memory still holds (0 since #2487)
+        import value_correction
+        held_log = value_correction.alog_held_after_forget("last", user_id, texts=[text])   # in-process only: never fails the plan
+    except Exception:  # noqa: BLE001
+        held_log = None
+    if held_log is not None:
+        await held_log      # never raises and returns at once: any matching runs off the loop, after this forget
     logger.info("memory_forget_last: user=%s rows=%d failed=%d", user_id, len(gone), failed)
     if failed:
         # some of it is still saved: say so, and keep the target so "forget that" again finishes the same turn

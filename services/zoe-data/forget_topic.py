@@ -239,6 +239,7 @@ class Result:
     words_erased: int = 0
     notes: list = field(default_factory=list)
     finished_earlier: int = 0      # rows an earlier, unconfirmed forget had already hidden, erased by this one (turn_forget.unerased)
+    ambient_erased: int = field(default=0, repr=False)   # ambient rows about the topic, deleted (ambient_forget.erase_topic)
 
 
 #: the reply when a forget did what it found but its history walk did not finish (this PR's path): no shield backs "I won't bring it
@@ -536,6 +537,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         return res
     said = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
 
+    ambient_planned: list = []     # the shadow plan's ambient ids (one scan): the erase below reuses them, never scans again
+
     async def _words_plan() -> dict:
         import exact_words
 
@@ -547,6 +550,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         indexed = list(hits.values())
         found = await exact_words.words_plan(user_id, [*said, *indexed], list(hits), night=True)
         found["notes"] = await conversation_notes.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
+        import ambient_forget
+
+        found["ambient"] = await ambient_forget.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
+        ambient_planned.append(list(found["ambient"]))
         found["offers"] = await _withdraw_offers(user_id, groups, said + indexed + [r.text or "" for r in rows], plan_only=True) or ()
         found["values"] = await memory_value_registry.erase_topic(
             user_id, row_ids=[r.id for r in rows], name_matches=lambda name: any(row_matches([g], name) for g in groups),
@@ -648,6 +655,16 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         logger.warning("forget_topic: conversation notes erase failed (%s)", type(exc).__name__)
         res.store_down = True
         return res
+    ambient_down = False
+    try:     # the member's ambient room speech about the topic (ambient_forget; its keyword index is a column of the row). A failure
+        import ambient_forget     # never stops the rest: the forget is then not confirmed and the member's repeat finishes it
+
+        res.ambient_erased = await (ambient_forget.erase_ids(user_id, ambient_planned[-1]) if ambient_planned
+                                    else ambient_forget.erase_topic(user_id, lambda text: row_matches(groups, text)))
+    except Exception as exc:  # noqa: BLE001
+        plan.failed()
+        ambient_down = True
+        logger.warning("forget_topic: ambient memory erase failed (%s)", type(exc).__name__)
     # what Zoe DERIVED from those turns and rows (summaries, loops, queued lines, promises, night notes): a topic forget writes no
     # ledger entry, so nothing walls them at serve time. Before the archive, so the member's repeat still finds the rows; a half
     # that failed has left its own durable marker (memory_forget_cascade.forget_derived).
@@ -689,7 +706,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                 # repeat finishes these same rows
                 res.store_down = True
                 return res
-    if plan.has_failed and not res.failed:
+    if (plan.has_failed or ambient_down) and not res.failed:
         res.store_down = True
         return res
     if not res.failed and not reach_incomplete:
@@ -701,6 +718,12 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if reach_incomplete:
         res.store_down = True      # what was found is forgotten, but linked versions may remain: never "Done"
         res.walk_incomplete = True     # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
+    try:    # instrument (counts only, read-only): corrections about the topic the in-process memory still holds (0 since #2487)
+        import value_correction
+        await value_correction.alog_held_after_forget("topic", user_id, pattern=lambda t: any(row_matches([g], t) for g in groups),
+                                                      texts=turn_texts + row_texts)   # returns at once; any match runs off the loop
+    except Exception:  # noqa: BLE001
+        pass
     logger.info("forget_topic: user=%s found=%d forgotten=%d failed=%d retracted=%d words=%d",
                 user_id, res.found, res.forgotten, res.failed, res.turns_retracted, res.words_erased)
     return res
@@ -752,7 +775,7 @@ def reply(res: Result, topic: str) -> str:
         return (f"That touches {res.found} things I've saved, so I haven't forgotten any of it. "
                 "Tell me which part (a few more words) and I'll forget just that.")
     if not res.found:
-        if res.turns_retracted or res.words_erased or res.finished_earlier:
+        if res.turns_retracted or res.words_erased or res.finished_earlier or res.ambient_erased:
             # it was said but not filed yet (the capture runs minutes behind): it is forgotten, never "nothing saved" (QA round 8)
             return "Done — I've forgotten what you told me about that, so it won't be kept. Nothing else was changed."
         return "I couldn't find anything saved about that, so nothing was changed."

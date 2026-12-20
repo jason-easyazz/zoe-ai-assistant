@@ -60,7 +60,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 import memory_authority as _auth
 import memory_forgotten as _forgotten
@@ -269,6 +269,14 @@ def _query_embeddings_once(col: Any, query: str) -> Any:
     return ef.embed_query(input=[query])
 
 
+try:   # MEMORY_SEARCH_EMBED_SUMMARY s= searches= embeds= reused= (gap audit 2026-11-14.6); None = no instrument, search unchanged
+    import perf_summary as _perf_summary
+
+    _SEARCH_EMBED_SUMMARY = _perf_summary.Summary("MEMORY_SEARCH_EMBED", ("searches", "embeds", "reused"), log=logger)
+except Exception:  # noqa: BLE001
+    _SEARCH_EMBED_SUMMARY = None
+
+
 def get_drawers_collection(data_dir: str) -> Any:
     """The recall (drawers) collection: Zoe's one opener, raw chromadb.
 
@@ -399,6 +407,76 @@ def _wait_for_maintenance_gate(timeout: float | None = None) -> None:
         if _MAINTENANCE_OPEN.wait(min(remaining, _MAINTENANCE_POLL_S)):
             return
     raise _gate_error(wait)
+
+
+#: Has the one-time owner backfill (``zoe_agent.backfill_owner_user_id``) finished on this store? False until THIS process saw its
+#: done-marker (the start-up check, off the loop) or finished it: unknown is False, the safe direction (provenance then uses the
+#: WIDE owner listing, which reaches wing-only rows). A turn reads this bool and never touches the disk.
+_OWNER_BACKFILL_DONE = False
+
+
+def owner_backfill_done() -> bool:
+    return _OWNER_BACKFILL_DONE
+
+
+def mark_owner_backfill_done(done: bool = True) -> None:
+    global _OWNER_BACKFILL_DONE
+    _OWNER_BACKFILL_DONE = bool(done)
+
+
+#: the single-flight owner-backfill chain (``main._owner_backfill_chain``: v1's gate, then a v2 pass), registered at start-up
+_OWNER_BACKFILL_RUNNER: Optional[Callable[[], Awaitable[bool]]] = None
+_OWNER_BACKFILL_TASK: Optional["asyncio.Task"] = None
+_OWNER_BACKFILL_FAILED_AT: Optional[float] = None
+#: after a failed chain, lookups get the store-down reply for this long before one of them may start a retry (no scan per request)
+OWNER_BACKFILL_RETRY_S = 30.0
+
+
+def set_owner_backfill_runner(runner: Optional[Callable[[], Awaitable[bool]]]) -> None:
+    global _OWNER_BACKFILL_RUNNER, _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT
+    _OWNER_BACKFILL_RUNNER, _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT = runner, None, None
+
+
+def start_owner_backfill() -> Optional["asyncio.Task"]:
+    """The ONE in-flight chain task (started here if none is running and no back-off applies), or None: already done, no runner
+    registered (not the service process), or inside the back-off after a failure. Must be called on the event loop."""
+    global _OWNER_BACKFILL_TASK, _OWNER_BACKFILL_FAILED_AT
+    if _OWNER_BACKFILL_DONE or _OWNER_BACKFILL_RUNNER is None:
+        return None
+    task = _OWNER_BACKFILL_TASK
+    if task is not None and not task.done():
+        return task
+    if _OWNER_BACKFILL_FAILED_AT is not None and time.monotonic() - _OWNER_BACKFILL_FAILED_AT < OWNER_BACKFILL_RETRY_S:
+        return None
+    runner = _OWNER_BACKFILL_RUNNER
+
+    async def run() -> bool:
+        global _OWNER_BACKFILL_FAILED_AT
+        try:
+            ok = bool(await runner())
+        except Exception as exc:  # noqa: BLE001 - a failed chain is "not done", never an error into a turn
+            logger.warning("owner backfill chain failed (%s); lookups answer store-down until it succeeds", type(exc).__name__)
+            ok = False
+        if ok:
+            mark_owner_backfill_done()
+            _OWNER_BACKFILL_FAILED_AT = None
+        else:
+            mark_owner_backfill_done(False)
+            _OWNER_BACKFILL_FAILED_AT = time.monotonic()
+        return ok
+    _OWNER_BACKFILL_TASK = asyncio.ensure_future(run())
+    return _OWNER_BACKFILL_TASK
+
+
+async def await_owner_backfill() -> bool:
+    """True once the owner backfill is done (a turn then pays one bool read). Otherwise waits on the SHARED chain task (shielded:
+    a caller's timeout never cancels it); False when it failed, is backing off, or no chain is registered."""
+    if _OWNER_BACKFILL_DONE:
+        return True
+    task = start_owner_backfill()
+    if task is None:
+        return _OWNER_BACKFILL_DONE
+    return bool(await asyncio.shield(task))
 
 
 @contextlib.contextmanager
@@ -3122,6 +3200,11 @@ class MemoryService:
             await notifications_store.forget_user(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: notification erasure failed ({type(exc).__name__})") from exc
+        try:   # ambient room speech filed under the member (ambient_memory; its keyword index is a column of the row). Fail closed.
+            import ambient_forget
+            await ambient_forget.forget_user(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: ambient memory erasure failed ({type(exc).__name__})") from exc
         try:   # reminder phone-delivery ledger (reminder_delivery.py: app_settings claim rows, ids only). Fail closed.
             import reminder_delivery
             await reminder_delivery.forget_user(user_id)
@@ -3251,6 +3334,11 @@ class MemoryService:
                     carried_speaker.forget_user(user_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: carried speaker not dropped for a deleted user (%s)", type(exc).__name__)
+                try:    # instrument (counts only, read-only): the member's corrections still held in process (0 since #2487)
+                    import value_correction
+                    value_correction.log_held_after_forget("member", user_id)
+                except Exception:  # noqa: BLE001
+                    pass
                 # The presence-fusion store (presence_fusion.py: which signals saw the member, when and in which room). In memory, no words.
                 try:
                     import presence_fusion
@@ -3389,6 +3477,27 @@ class MemoryService:
             return list(await self._run_sync(self._list_all_rows_sync, user_id, include_expired))
         except Exception as exc:
             raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
+
+    async def get_own_row_strict(self, row_id: str, *, user_id: str) -> Optional[MemoryRef]:
+        """The row ``row_id`` only when its ``user_id`` IS ``user_id`` (exact; never ``wing``, so another member's row that carries this member's wing is never returned either), whatever its status
+        or expiry; None when there is no such row of theirs. ONE store call with the id AND the owner filter together (Chroma
+        intersects ``ids`` and ``where`` in the store), so another member's row with that id is never returned - neither its words
+        nor its metadata - and no other row of the member's is loaded. A storage failure RAISES ``MemoryServiceError``."""
+        self._require(user_id, "user_id is required")
+        try:
+            return await self._run_sync(self._get_own_row_sync, row_id, user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"get_own_row_strict failed: {exc}") from exc
+
+    @staticmethod
+    def stamp_owner_on_wing_only_rows_sync(col: Any, pairs: list) -> None:
+        """The one-time owner backfill's ONLY write (``zoe_agent.backfill_owner_user_id``, run in a thread at start-up): for each
+        ``(row id, owner)`` set ``user_id`` = that owner and nothing else. Chroma merges an update's metadata key by key, so the
+        document, embedding, ``wing`` and every other key are left as they are. The caller picks the rows and the owner
+        (``zoe_agent.owner_backfill_targets``: a blank ``user_id`` gets its wing; one differing from a known member id only by
+        case or surrounding whitespace gets that id)."""
+        if pairs:
+            col.update(ids=[rid for rid, _w in pairs], metadatas=[{"user_id": w} for _r, w in pairs])
 
     async def sweep_soft_archive(
         self,
@@ -5521,6 +5630,11 @@ class MemoryService:
             ))
             logger.info("MEMORY_SEARCH_SUPPLEMENT user=%s unfiltered_visible=%d limit=%d "
                         "filtered_added=%d", user_id, wide, limit, len(hits) - wide)
+        # MEMORY_SEARCH_EMBED_SUMMARY (A4's live number): query embeds per search = 1 when the vector was reused, else one per
+        # query_texts call. Counters only; a line at most every 10 min (perf_summary).
+        if _SEARCH_EMBED_SUMMARY is not None:
+            _queries = 2 if wide < limit else 1
+            _SEARCH_EMBED_SUMMARY.add(searches=1, embeds=1 if q_emb is not None else _queries, reused=q_emb is not None)
 
         # Re-rank by blending semantic distance with hotness signals.
         # load_for_prompt already does this for the metadata-only path; here we
@@ -5718,6 +5832,13 @@ class MemoryService:
                                       result.get("metadatas") or [])
             if isinstance(meta, dict) and meta.get("authority_class") in (_auth.OPERATOR, _auth.CURATED)
         ]
+
+    def _get_own_row_sync(self, row_id: str, user_id: str) -> Optional[MemoryRef]:
+        got = self._collection().get(ids=[row_id], where={"user_id": user_id}, include=["documents", "metadatas"])
+        for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+            if rid == row_id:
+                return MemoryRef(id=rid, text=doc or "", metadata=dict(meta) if isinstance(meta, dict) else {})
+        return None
 
     def _get_sync(self, mem_id: str) -> Optional[MemoryRef]:
         col = self._collection()

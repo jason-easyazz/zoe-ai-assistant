@@ -571,6 +571,43 @@ def test_the_resume_point_is_kept_until_the_whole_forget_has_succeeded(svc, monk
     assert not forget_topic._RESUME
 
 
+def test_a_failed_ambient_erase_after_a_completed_walk_keeps_the_resume_point(svc, monkeypatch):
+    """The ambient step (main's ambient keyword-index erase) is part of the WHOLE forget: a resumed walk that completes while the
+    ambient erase fails keeps its resume point and says it is unfinished (never "Done"); the repeat finishes. Control: returning past
+    the ambient failure (``ambient_down`` dropped from the not-confirmed check) dropped the resume point and said done."""
+    import ambient_forget
+    import memory_space
+
+    real_chain, calls = memory_space.chain_of, []
+
+    async def fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise memory_space.ChainIncomplete("could not read")
+        return await real_chain(*a, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", fails_once)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    assert asyncio.run(forget_topic.forget(svc, A, TOPIC)).store_down           # the walk did not complete: r-new archived
+    real_topic, real_ids = ambient_forget.erase_topic, ambient_forget.erase_ids
+
+    async def ambient_down(*_a, **_k):
+        raise RuntimeError("ambient store unreachable")
+
+    monkeypatch.setattr(ambient_forget, "erase_topic", ambient_down)
+    monkeypatch.setattr(ambient_forget, "erase_ids", ambient_down)
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))                  # the walk completes, the ambient erase fails
+    assert second.store_down and forget_topic.reply(second, TOPIC) == forget_topic.UNFINISHED_REPLY, second
+    assert forget_topic._RESUME
+    monkeypatch.setattr(ambient_forget, "erase_topic", real_topic)
+    monkeypatch.setattr(ambient_forget, "erase_ids", real_ids)
+    third = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not third.store_down, third
+    assert svc._col.rows["r-old"][1]["status"] == "archived"
+    assert not forget_topic._RESUME
+
+
 def test_the_same_turn_twin_filter_spends_the_shared_allowance(svc, monkeypatch):
     """Review finding: the twin scan ran off the loop but its result went through ``_same_utterance`` back ON the loop. It now runs
     inside the allowance (``_spend``). Control: with ``_spend`` always on the loop this counted thousands on the loop thread."""
