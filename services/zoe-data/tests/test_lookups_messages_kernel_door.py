@@ -1082,12 +1082,21 @@ def grown(door, monkeypatch):
     return clock
 
 
+@pytest.fixture
+def roomy_budget(monkeypatch):
+    """A rewrite is waited for inside ``ask_deadline_s * ROSTER_WAIT_SHARE`` (0.18 s under the door fixture's 0.3 s ask deadline). The
+    rewrite is real (a thread hop and a file write), so a busy CI runner can overrun that and the lookup is then rightly refused
+    ``unknown_person`` (seen on the 2/4 shard, refused 181 ms after the first rewrite). Tests that expect the rewrite to FINISH give
+    it a roomy ceiling; the wait still ends the moment the rewrite does. Tests of the budget itself do not use this."""
+    monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 5.0)
+
+
 def _acts(caplog) -> list:
     return [r.getMessage() for r in caplog.records if "ZOE_OS_ACT area=lookups" in r.getMessage()]
 
 
 @pytest.mark.asyncio
-async def test_a_member_added_after_the_roster_was_read_is_allowed_their_first_lookup(door, grown, caplog):
+async def test_a_member_added_after_the_roster_was_read_is_allowed_their_first_lookup(door, grown, roomy_budget, caplog):
     """The member's FIRST weather lookup is allowed: ``acheck`` has the roster rewritten from the accounts (the same helper an
     ask uses), waits for it inside the ask budget and judges on the roster after. Exactly ONE rewrite happened, begun by this
     lookup and nothing else (no other area's door was used); the kernel is then told as for any member and the log line is
@@ -1109,7 +1118,7 @@ async def test_a_member_added_after_the_roster_was_read_is_allowed_their_first_l
 
 
 @pytest.mark.asyncio
-async def test_a_new_members_first_lookup_from_a_worker_thread_is_allowed_with_the_real_refresh(door, grown):
+async def test_a_new_members_first_lookup_from_a_worker_thread_is_allowed_with_the_real_refresh(door, grown, roomy_budget):
     """The brain's web-search endpoint runs the lookup through ``asyncio.to_thread``, where ``_roster_wanted`` cannot start a
     task (no running loop): the rewrite is handed to the service's loop (noted by ``note_actor``) and the thread waits for it,
     bounded. REAL ``asyncio.to_thread``, REAL ``_roster_wanted``, nothing stood in. Control run: with the hand-over off
@@ -1166,7 +1175,7 @@ def _accounts(monkeypatch, *extra) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_new_members_first_lookup_is_allowed_when_another_members_rewrite_ran_just_before(door, grown, monkeypatch):
+async def test_a_new_members_first_lookup_is_allowed_when_another_members_rewrite_ran_just_before(door, grown, roomy_budget, monkeypatch):
     """REAL (review of #2710): ``_roster_wanted`` returned nothing inside ``ROSTER_SYNC_MIN_S`` of ANY rewrite, so a member whose
     account was made after another member's rewrite (two new members close together; a stranger's miss before a real new
     member's) got the stale roster and was refused ``unknown_person``. Now the door begins ONE further rewrite for them, so:
@@ -1186,7 +1195,7 @@ async def test_a_new_members_first_lookup_is_allowed_when_another_members_rewrit
 
 
 @pytest.mark.asyncio
-async def test_the_same_from_a_worker_thread_through_a_real_to_thread(door, grown, monkeypatch):
+async def test_the_same_from_a_worker_thread_through_a_real_to_thread(door, grown, roomy_budget, monkeypatch):
     """The brain's web search path: ``check`` on a worker thread, the rewrites handed to the service's loop. Another member's
     rewrite just ran; the new member's first lookup is allowed after exactly one more. Control run: as the test above."""
     _accounts(monkeypatch, OTHER)
@@ -1201,7 +1210,7 @@ async def test_the_same_from_a_worker_thread_through_a_real_to_thread(door, grow
 
 
 @pytest.mark.asyncio
-async def test_a_new_members_lookup_while_a_rewrite_that_began_before_them_is_in_flight_is_allowed(door, grown, monkeypatch):
+async def test_a_new_members_lookup_while_a_rewrite_that_began_before_them_is_in_flight_is_allowed(door, grown, roomy_budget, monkeypatch):
     """A rewrite is RUNNING (it has read the accounts, before NEW existed) when NEW's lookup arrives: the lookup waits for it,
     sees NEW still missing, and one more rewrite names them. Control run: with the forced rewrite switched off NEW is refused."""
     import db_compat
