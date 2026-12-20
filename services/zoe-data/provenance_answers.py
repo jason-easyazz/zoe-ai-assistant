@@ -1471,6 +1471,20 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         return []
 
 
+async def _rotate_session(user_id: str) -> None:
+    """A row forget is running: the brain's own session history still holds the words, so the member's next brain turn starts a
+    fresh sidecar session (``forget_session``). In the two shared steps every row forget goes through (``_plan_forget`` before the
+    first reject, ``_erase_words``), so "forget it", the Memories page, a guardian's forget and the parked replay all rotate it -
+    not only the intents that remembered to. The epoch file is written on forget_session's writer thread, never on the event loop.
+    Never raises."""
+    try:
+        import forget_session
+
+        await forget_session.rotate(user_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 #: how far back a forget follows a row's earlier versions (``supersedes_id`` links); a chain is a few corrections long
 EARLIER_VERSIONS_MAX = 20
 
@@ -1527,10 +1541,16 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import exact_words
     import os_shadow
 
+    await _rotate_session(user_id)
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
     # PARK FIRST (os_shadow.plan_erase): the index turn goes by id below, and with it the only lead to the saved transcript turn - so
     # every id this erase will touch is durable before its first step; cleared when all have confirmed, else finished by the replay
     plan = await os_shadow.plan_erase(user_id, words=lambda: exact_words.words_plan(user_id, texts, [exp.turn_id] if exp.turn_id else (), night=True))
+    # what Zoe DERIVED from the words is OWED before the first of them goes (``memory_forget_cascade.owe_derived``; a row forget
+    # that owed before its reject keeps that hold): an interruption below leaves the marker, and the retry finishes it
+    import memory_forget_cascade
+
+    await memory_forget_cascade.owe_derived(user_id, join=True)
     n = 0
     if exp.turn_id:
         n += await exact_words.erase_turn(user_id, exp.turn_id)
@@ -1545,6 +1565,9 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import night_mind
 
     n += await night_mind.erase_words(user_id, exp.turn_id, exp.quote, exp.text, *extra)
+    # ... and what Zoe DERIVED from them (summaries, loops, queued lines, promises): a row forget writes no ledger entry to wall those
+    if not (await memory_forget_cascade.forget_derived(user_id, texts, night=False)).complete:
+        raise RuntimeError("derived copies not cleared")      # its durable marker is left inside; never confirmed here
     await plan.ok()
     return n
 
@@ -1589,11 +1612,18 @@ async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra:
     import exact_words
     import os_shadow
 
+    await _rotate_session(user_id)
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
     # no ``turn_ids`` (the spoken "forget it"): main's turn list, exactly
     turns = [t for t in dict.fromkeys((exp.turn_id, *turn_ids)) if t] if turn_ids else ([exp.turn_id] if exp.turn_id else ())
-    return await os_shadow.plan_erase(user_id, rows=row_ids, words=lambda: exact_words.words_plan(
+    plan = await os_shadow.plan_erase(user_id, rows=row_ids, words=lambda: exact_words.words_plan(
         user_id, texts, turns, night=True))
+    # what Zoe DERIVED from these rows is OWED before the first reject (durable, no words; ``memory_forget_cascade.owe_derived``):
+    # once the rows are erased nothing else identifies the copies, so a crash before ``_erase_words`` cleared them leaves the marker
+    import memory_forget_cascade
+
+    await memory_forget_cascade.owe_derived(user_id)
+    return plan
 
 
 def _rearm(user_id: str, exp: "mp.Explained") -> None:
@@ -1620,8 +1650,10 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
             try:
                 # ... or one whose row erase the Zoe OS shadow did not confirm (turn_forget.keep_unerased): those rows (this one and
                 # its twins) are erased first; a failure of either step keeps the target
+                import memory_forget_cascade
                 import turn_forget
 
+                await memory_forget_cascade.owe_derived(user_id)       # before the carried rows go (see ``_plan_forget``)
                 left = 0
                 carried = turn_forget.unerased(user_id)
                 if carried and hasattr(svc, "erase_rows"):
@@ -1651,6 +1683,9 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
         done = await svc.review(ref.id, decision="reject", actor=user_id, note="forget_explained", acting=acting)
         if done is None:
             await plan.drop()
+            import memory_forget_cascade
+
+            await memory_forget_cascade.drop_owed(user_id)      # nothing was removed: nothing derived is owed
             return STORE_DOWN_REPLY
         gone = [ref.id]
         for tw in twins:

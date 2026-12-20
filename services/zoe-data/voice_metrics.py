@@ -66,10 +66,31 @@ voice_speculation_count = Counter(
 )
 
 
+voice_stt_snap_count = Counter(
+    "zoe_voice_stt_snap_count",
+    "STT snap decisions on voice turns (stt_snap.decide), to judge the shadow trial: reason "
+    "(length | claimed | question | no_candidate | no_match | ambiguous | likelier_unserved | snapped | error), "
+    "safety class of a snap (act | read | confirm | none) and the mode it ran in.",
+    ["reason", "safety", "mode"],
+    registry=REGISTRY,
+)
+
+
+voice_ack_count = Counter(
+    "zoe_voice_ack_count",
+    "Early acknowledgements on brain turns (ZOE_ACK_CACHED / ZOE_ACK_CHAT): kind (tool_ack | chat) and outcome "
+    "(spoken | miss | skip:<reason>).",
+    ["kind", "outcome"],
+    registry=REGISTRY,
+)
+
+
 __all__ = [
     "voice_stage_seconds",
     "voice_turn_count",
     "voice_speculation_count",
+    "voice_stt_snap_count",
+    "voice_ack_count",
     "voice_intent_hit_count",
     "voice_identity_source_count",
     "voice_failure_reason_count",
