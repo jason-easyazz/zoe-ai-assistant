@@ -15,6 +15,7 @@ import pytest
 
 import memory_actor
 import memory_provenance as mp
+import memory_service
 import provenance_answers as pa
 from test_provenance_answers import NOW, OTHER, ROW_SISTER, SAY_SISTER, UID, _clean, put, run, svc  # noqa: F401 - fixtures
 
@@ -163,13 +164,15 @@ def test_the_own_row_read_is_one_call_for_that_id_and_that_owner_only(svc):  # n
         return out
     svc._col.get = spy_get
     assert run(pa._own_row(UID, mine[2].id, svc)).id == mine[2].id
-    assert [(c[0], c[1], c[2]) for c in calls] == [([mine[2].id], {"user_id": UID}, [mine[2].id])], calls
+    assert [(c[0], c[1], c[2]) for c in calls] == [([mine[2].id], OWN, [mine[2].id])], calls
     calls.clear()
     assert run(pa._own_row(UID, other.id, svc)) is None
-    assert [(c[0], c[1], c[2], c[3]) for c in calls] == [([other.id], {"user_id": UID}, [], [])], calls
+    assert [(c[0], c[1], c[2], c[3]) for c in calls] == [([other.id], OWN, [], [])], calls
 
 
 # ── the lookup lists rows by ``user_id`` ONLY: never by ``wing`` ───────────────────────────────────────────────────────────
+
+OWN = memory_service.own_row_where(UID)     # the owner-scoped read's exact filter
 
 ODD_KEY = " " + UID.upper() + " "          # the same member's key, differing in case and surrounding spaces
 
@@ -210,7 +213,7 @@ def test_a_foreign_row_carrying_the_askers_wing_is_never_loaded(svc, listed, loa
     loaded.clear()
     assert run(pa.evidence_for_row(UID, other.id, svc=svc)).refusal == pa.NOT_FOUND_REPLY
     assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
-    assert listed and all(where == {"user_id": UID} for where, _ids in listed), listed
+    assert listed and all(where == OWN for where, _ids in listed), listed
     assert all(other.id not in ids for _w, ids in listed), listed
     assert other.id not in loaded and svc._col.rows[other.id][1] == before
     # own-row control: the asker's own row is still listed and found
@@ -368,7 +371,7 @@ def test_before_the_backfill_a_request_waits_for_it_then_finds_the_wing_only_row
     assert reply.startswith("Done - I forgot"), reply
     assert pending["runs"] == 1 and svc._col.rows[ref.id][1]["status"] == "rejected"
     own = _owner_listings(listed)
-    assert own and all(w == {"user_id": UID} for w, _ids in own), listed       # strict, even in the window
+    assert own and all(w == OWN for w, _ids in own), listed       # strict, even in the window
 
 
 def test_a_failed_backfill_is_store_down_with_a_back_off_then_a_retry(svc, pending, monkeypatch):  # noqa: F811
@@ -405,7 +408,7 @@ def test_concurrent_requests_share_one_backfill(svc, pending, listed):  # noqa: 
     assert all(not ev.refusal and ev.wording == ROW_SISTER for ev in evs), evs
     own = _owner_listings(listed)
     # each request: the strict read first (a miss: the row is not under its owner yet), the shared wait, then one more read (a hit)
-    assert len(own) == 10 and all(w == {"user_id": UID} for w, _ids in own), listed
+    assert len(own) == 10 and all(w == OWN for w, _ids in own), listed
     assert sum(1 for _w, ids in own if ids == [ref.id]) == 5 and sum(1 for _w, ids in own if ids == []) == 5, listed
 
 
@@ -446,5 +449,5 @@ def test_a_foreign_row_with_the_askers_wing_is_never_listed_in_the_window(svc, p
     listed.clear()
     loaded.clear()
     assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY
-    assert listed and all(w == {"user_id": UID} and other.id not in ids for w, ids in listed), listed
+    assert listed and all(w == OWN and other.id not in ids for w, ids in listed), listed
     assert other.id not in loaded
