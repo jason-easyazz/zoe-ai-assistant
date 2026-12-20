@@ -3122,6 +3122,11 @@ class MemoryService:
             await notifications_store.forget_user(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: notification erasure failed ({type(exc).__name__})") from exc
+        try:   # ambient room speech filed under the member (ambient_memory; its keyword index is a column of the row). Fail closed.
+            import ambient_forget
+            await ambient_forget.forget_user(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: ambient memory erasure failed ({type(exc).__name__})") from exc
         try:   # reminder phone-delivery ledger (reminder_delivery.py: app_settings claim rows, ids only). Fail closed.
             import reminder_delivery
             await reminder_delivery.forget_user(user_id)

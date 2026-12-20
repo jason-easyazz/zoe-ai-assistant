@@ -433,7 +433,7 @@ async def clear_unerased(user_id: str, ids: Optional[list] = None) -> None:
 
 async def finish_parked(user_id: str, entry: dict) -> dict:
     """Finish a parked erase once the kernel has confirmed (``os_shadow._finish_erases``). ``entry``: ``rows`` / ``turns`` /
-    ``messages`` / ``observations`` / ``threads`` / ``notes`` / ``values`` / ``offers`` ids. Returns what is LEFT, in the same shape (``{}`` = everything is done): the caller clears only the rest.
+    ``messages`` / ``observations`` / ``threads`` / ``notes`` / ``values`` / ``offers`` / ``ambient`` ids. Returns what is LEFT, in the same shape (``{}`` = everything is done): the caller clears only the rest.
 
     EVERY parked id is erased, whatever its row's status (approved, superseded, rejected, archived, anything): a parked id was
     chosen by a forget - a curation forget parks the current row AND its superseded revisions - and a status filter belongs to
@@ -460,6 +460,10 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
         await memory_value_registry.erase_ids(user_id, entry["values"])
     if entry.get("offers"):
         await pending_suggestions.erase_ids(user_id, entry["offers"])
+    if entry.get("ambient"):
+        import ambient_forget
+
+        await ambient_forget.erase_ids(user_id, entry["ambient"])
     await exact_words.finish_parked(user_id, entry.get("turns") or (), entry.get("messages") or ())
     row_ids = list(dict.fromkeys(str(i) for i in entry.get("rows") or () if i))
     if not row_ids:

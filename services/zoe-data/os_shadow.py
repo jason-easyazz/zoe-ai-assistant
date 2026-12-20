@@ -1838,13 +1838,13 @@ def _replay_pending(kernel: _Kernel, force: bool = True) -> bool:
 
 # ---- parked PRODUCTION erases: what a forget could not erase because the kernel did not confirm ------------------------------------------
 # ``pending-erases.json`` beside the parked forgets, under the SAME lock and writer: ``{member: {"rows": [...], "turns": [...],
-# "messages": [...], "observations": [...], "threads": [...], "notes": [...], "values": [...], "offers": [...]}}``.
+# "messages": [...], "observations": [...], "threads": [...], "notes": [...], "values": [...], "offers": [...], "ambient": [...]}}``.
 # IDS ONLY, never a word. It is written at
 # the erasers' own shadow step (``park_unconfirmed`` in ``MemoryService.erase_rows`` and ``exact_words._shadow_first``), so
 # no caller can forget to park. The worker's replay that confirms a member's parked kernel forget then has the service finish these
 # (``turn_forget.finish_parked``) with no further request from the member; a finish that fails leaves the entry for the next job; a
 # member delete drops the member's entry.
-ERASE_KINDS = ("rows", "turns", "messages", "observations", "threads", "notes", "values", "offers")
+ERASE_KINDS = ("rows", "turns", "messages", "observations", "threads", "notes", "values", "offers", "ambient")
 #: members with a parked erase as this process last saw the file (None = not read yet: the worker reads it before its next job)
 _erase_members: Optional[frozenset] = None
 _loop: Optional[asyncio.AbstractEventLoop] = None    # the service's loop, noted by the hook and the forget: where a finish is run
@@ -1885,10 +1885,12 @@ def _erases_store(todo: dict) -> None:
     _erase_members = frozenset(todo)
 
 
-def park_erase(member: str, *, rows=(), turns=(), messages=(), observations=(), threads=(), notes=(), values=(), offers=()) -> None:
+def park_erase(member: str, *, rows=(), turns=(), messages=(), observations=(), threads=(), notes=(), values=(), offers=(),
+               ambient=()) -> None:
     """Record, durably, what is left to erase for ``member`` (merged into what is already parked). BLOCKING and it RAISES when it
     cannot be made durable: a thread, never the loop."""
-    add = dict(rows=rows, turns=turns, messages=messages, observations=observations, threads=threads, notes=notes, values=values, offers=offers)
+    add = dict(rows=rows, turns=turns, messages=messages, observations=observations, threads=threads, notes=notes, values=values, offers=offers,
+               ambient=ambient)
     with _pending_locked(create=True):
         todo = _erases_read()
         entry = todo.setdefault(str(member), {k: [] for k in ERASE_KINDS})
