@@ -781,6 +781,151 @@ def test_forgetting_an_override_keeps_its_original_occurrence_out_across_syncs(d
 
 
 @needs_ics
+@pytest.mark.parametrize("change", ["drop_override", "rrule_change", "drop_and_readd", "parser_bump", "suspect_hold"])
+def test_a_forgotten_occurrence_stays_gone_when_the_feed_drops_the_override_or_reshapes_the_master(db, monkeypatch, change):
+    """The provider may later DROP the override and refresh the master (its own EXDATE is gone), change the master's rule, or send
+    the override again: the forgotten original occurrence stays out in each, other occurrences stay. The recorded date also
+    survives a full resync from scratch (a parser bump drops the validators) and a suspect-empty hold before the later refresh.
+    Control: with ``_forgotten_exdates`` ignoring the recorded dates every case fails (the occurrence comes back)."""
+    async def week():
+        async with db_compat.get_compat_db() as d:
+            return await calendar_read.events_in_window(d, "ann", "2026-12-01", "2026-12-31")
+
+    def shown():
+        return sorted((o["date"], o["title"]) for o in run(week()))
+    a = account()
+    master = vevent("wk2@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY")
+    moved = vevent("wk2@example.test", "Swim moved", "20261218T030000Z", "20261218T040000Z", rid="20261217T010000Z")
+    f = Feed(ics(master, moved))
+    sync(a, f)
+    assert run(feed.forget_feed_event("ann", eid(db, "Swim moved"))).done is True
+    f.honour_etag = False
+    changed = vevent("wk2@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY;INTERVAL=1",
+                     location="Pool C", seq=1)
+    if change == "rrule_change":
+        changed = vevent("wk2@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=DAILY",
+                         seq=1)
+    f.body = ics(changed) if change != "drop_and_readd" else ics(changed, moved)
+    sync(a, f)
+    out = shown()
+    assert ("2026-12-17", "Weekly swim") not in out and not any(t == "Swim moved" for _, t in out)
+    assert ("2026-12-10", "Weekly swim") in out and ("2026-12-24", "Weekly swim") in out
+    if change == "rrule_change":
+        assert ("2026-12-16", "Weekly swim") in out and ("2026-12-18", "Weekly swim") in out
+    if change == "parser_bump":
+        monkeypatch.setattr(feed, "PARSER_VERSION", feed.PARSER_VERSION + 1)
+    if change == "suspect_hold":
+        f.body = ics()                                                        # held as suspect: nothing deleted, cursor rewritten
+        assert sync(a, f).outcome == "partial"
+    f.body = ics(changed, vevent("n2@example.test", "Another"))               # a later refresh with the override long gone
+    sync(a, f)
+    out = shown()
+    assert ("2026-12-17", "Weekly swim") not in out and ("2026-12-10", "Weekly swim") in out
+
+
+def _swim_feed(uid="wk2@example.test"):
+    master = vevent(uid, "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY")
+    moved = vevent(uid, "Swim moved", "20261218T030000Z", "20261218T040000Z", rid="20261217T010000Z")
+    return master, moved
+
+
+def _shown(user):
+    async def month():
+        async with db_compat.get_compat_db() as d:
+            return await calendar_read.events_in_window(d, user, "2026-12-01", "2026-12-31")
+    return sorted((o["date"], o["title"]) for o in run(month()))
+
+
+def _excluded_of(db, user="ann"):
+    rows = db.rows("SELECT sync_cursor FROM calendars WHERE user_id = ?", (user,))
+    return [json.loads(r[0] or "{}").get(feed.LOCAL_EXCLUDED) for r in rows]
+
+
+def _forget_moved(db, user="ann"):
+    return run(feed.forget_feed_event(user, db.one("SELECT id FROM events WHERE user_id = ? AND title = 'Swim moved'", (user,))))
+
+
+@needs_ics
+def test_the_recorded_date_holds_no_words_and_goes_with_a_disconnect(db):
+    """The cursor keeps a hash of member + UID and ISO dates only. A disconnect deletes the calendar (nobody else uses it), and a
+    re-subscription from scratch starts with nothing recorded."""
+    a = account()
+    sync(a, Feed(ics(*_swim_feed())))
+    assert _forget_moved(db).done is True
+    (kept,) = _excluded_of(db)
+    assert kept == {feed._local_mark("ann", "wk2@example.test", None): ["2026-12-17"]}
+    raw = db.one("SELECT sync_cursor FROM calendars")
+    assert "wk2" not in raw and "swim" not in raw.lower() and re.fullmatch(r"[0-9a-f]{64}", next(iter(kept)))
+    assert run(feed.disconnect_feed(a)) > 0
+    assert db.one("SELECT COUNT(*) FROM calendars") == 0
+    b = account(subject="feed-subject-2")
+    sync(b, Feed(ics(_swim_feed()[0])))
+    assert _excluded_of(db) == [None]
+
+
+@needs_ics
+def test_a_disconnect_that_keeps_the_calendar_for_another_member_clears_the_recorded_date(db):
+    a = account()
+    sync(a, Feed(ics(*_swim_feed())))
+    assert _forget_moved(db).done is True
+    cal = db.one("SELECT id FROM calendars WHERE user_id = 'ann'")
+    db.conn.execute("INSERT INTO events (id, user_id, title, start_date, calendar_id, visibility) "
+                    "VALUES ('ben-1', 'ben', 'Ben lesson', '2026-12-14', ?, 'family')", (cal,))
+    db.conn.commit()
+    assert _excluded_of(db) != [None]
+    assert run(feed.disconnect_feed(a)) > 0
+    assert db.rows("SELECT id, sync_cursor FROM calendars") == [(cal, None)]
+
+
+@needs_ics
+def test_a_member_delete_takes_the_recorded_date_with_the_calendar(db):
+    a = account()
+    sync(a, Feed(ics(*_swim_feed())))
+    assert _forget_moved(db).done is True
+    assert _excluded_of(db) != [None]
+    run(calendar_forget.forget_user("ann"))
+    assert db.one("SELECT COUNT(*) FROM calendars") == 0
+
+
+@needs_ics
+def test_another_members_same_uid_series_is_unaffected_by_a_forgotten_occurrence(db):
+    """Ben subscribes to a feed with the SAME UID. Ann forgets her override: Ben keeps his, and when his provider drops it his
+    original occurrence comes back (he forgot nothing); Ann's stays out on her later refreshes."""
+    a, b = account(), account("ben", "feed-subject-2")
+    fa, fb = Feed(ics(*_swim_feed())), Feed(ics(*_swim_feed()))
+    sync(a, fa)
+    sync(b, fb)
+    assert _forget_moved(db, "ann").done is True
+    assert ("2026-12-18", "Swim moved") in _shown("ben") and ("2026-12-17", "Weekly swim") not in _shown("ben")
+    assert _excluded_of(db, "ben") == [None]
+    for f in (fa, fb):
+        f.honour_etag = False
+        f.body = ics(vevent("wk2@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY",
+                            location="Pool D", seq=1))
+    sync(a, fa)
+    sync(b, fb)
+    ben, ann = _shown("ben"), _shown("ann")
+    assert ("2026-12-17", "Weekly swim") in ben and ("2026-12-10", "Weekly swim") in ben
+    assert ("2026-12-17", "Weekly swim") not in ann and ("2026-12-10", "Weekly swim") in ann
+
+
+@needs_ics
+def test_a_failed_date_record_never_fails_the_forget_and_says_so(db, monkeypatch):
+    """Owner rule: a forget is never refused. The date record failing leaves the delete (and the master's exdate) done, and the
+    result honest (``permanent`` False, main's note)."""
+    a = account()
+    sync(a, Feed(ics(*_swim_feed())))
+
+    async def broken(*_a, **_k):
+        raise RuntimeError("synthetic")
+    monkeypatch.setattr(feed, "_record_excluded", broken)
+    r = _forget_moved(db)
+    assert (r.done, r.permanent, r.note) == (True, False, memory_forgotten.UNCONFIGURED_NOTE)
+    assert db.one("SELECT COUNT(*) FROM events WHERE title = 'Swim moved'") == 0
+    assert ("2026-12-17", "Weekly swim") not in _shown("ann") and _excluded_of(db) == [None]
+
+
+@needs_ics
 def test_forget_shield_negative_control(db, monkeypatch):
     a = account()
     f = Feed(ics(*THREE))

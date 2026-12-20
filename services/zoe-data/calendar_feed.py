@@ -61,7 +61,10 @@ pinned address), returning ``blocked``; and never put the address, host or a tok
   (no title, no UID), says so in its result (``FeedForget.permanent`` False, ``note`` = main's ``UNCONFIGURED_NOTE``), and keeps
   a LOCAL marker in the feed calendar's ``sync_cursor`` (``forgotten``: a SHA-256 of member + UID + recurrence id, never the UID
   or a title) that every later sync honours like the ledger, so the event stays gone after a restart too. ``_mark_success``
-  carries the markers over every cursor rewrite. Main has no retry for a ledger write; none is added here.
+  carries the markers over every cursor rewrite. A forgotten RECURRENCE-ID override's original date is kept there too
+  (``excluded``: SHA-256 of member + UID -> ISO dates, no words), so the master's rule never brings that occurrence back, even
+  after the provider drops the override; it goes with the calendar (disconnect, member delete).
+  Main has no retry for a ledger write; none is added here.
 * ``shadow``: fetch, parse, count against the stored rows, write ``sync_runs`` only.
 * ``disconnect_feed``: the fence (``connected_accounts.disconnect``), then the account's calendars, events, attendees, alarms and
   offers. Forget-me reaches the same rows through ``calendar_forget.forget_user`` / ``connected_accounts.forget_user``.
@@ -192,7 +195,8 @@ def _fetch_pool() -> concurrent.futures.ThreadPoolExecutor:
 @dataclass(frozen=True)
 class FeedForget:
     """``forget_feed_event``'s honest result. ``done``: the member's row (and its series) is gone. ``permanent``: the ledger entry is
-    durable; False means only the calendar's local marker keeps it out (``note`` is main's fixed reply addition for that case)."""
+    durable; False means only the calendar's local marker keeps it out, or a forgotten override's date could not be recorded
+    (``note`` is main's fixed reply addition for that case)."""
     done: bool
     permanent: bool = True
 
@@ -486,6 +490,16 @@ def _local_mark(user_id: str, external_uid: str, recurrence_id: Optional[str]) -
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+LOCAL_EXCLUDED = "excluded"        # sync_cursor key: {sha256(member, UID): [dates]} of forgotten overrides' original occurrences
+
+
+def _excluded(cursor: Any) -> dict:
+    got = cursor.get(LOCAL_EXCLUDED) if isinstance(cursor, dict) else None
+    if not isinstance(got, dict):
+        return {}
+    return {str(k): sorted({str(x) for x in v}) for k, v in got.items() if isinstance(v, list)}
+
+
 def _markers(cursor: Any) -> frozenset:
     got = cursor.get(LOCAL_FORGOTTEN) if isinstance(cursor, dict) else None
     return frozenset(str(x) for x in got) if isinstance(got, list) else frozenset()
@@ -507,6 +521,16 @@ async def _markers_on(db, calendar_id: str) -> frozenset:
         return _markers(json.loads(row[0] or "{}")) if row else frozenset()
     except (TypeError, ValueError):
         return frozenset()
+
+
+async def _excluded_on(db, calendar_id: str) -> dict:
+    """The calendar's forgotten-occurrence dates, read on the caller's connection (inside its transaction)."""
+    cur = await db.execute("SELECT sync_cursor FROM calendars WHERE id = ?", (calendar_id,))
+    row = await cur.fetchone()
+    try:
+        return _excluded(json.loads(row[0] or "{}")) if row else {}
+    except (TypeError, ValueError):
+        return {}
 
 
 async def _delete_rows(db, user_id: str, ids: list) -> int:
@@ -577,10 +601,37 @@ async def _exclude_occurrence(db, user_id: str, cal_id: Any, ext: str, rid: str)
                          (_with_exdates(ex, {d.isoformat()}), mid, user_id))
 
 
-def _forgotten_exdates(user_id: str, wanted: frozenset, local: frozenset, plan: dict, uid: str) -> "set[str]":
-    """The dates of this feed's overrides of ``uid`` that the member forgot (ledger or local marker): the master refresh must not
-    bring those occurrences back from its rule."""
-    out = set()
+async def _record_excluded(db, user_id: str, cal_id: Any, ext: str, rid: str) -> None:
+    """The forgotten override's original date, kept in the feed calendar's ``sync_cursor`` (``excluded``: SHA-256 of member + UID
+    -> ISO dates, no words) so ``_forgotten_exdates`` re-applies it whatever a later feed says: the ledger holds hashes only, so
+    once the provider DROPS the override its date could not be rebuilt from the feed. One date per forgotten override; it goes
+    with the calendar (a disconnect clears the cursor or deletes the calendar, a member delete deletes it)."""
+    d = _d(rid)
+    if d is None or not cal_id:
+        return
+    cur = await db.execute("SELECT sync_cursor FROM calendars WHERE id = ? AND user_id = ?", (cal_id, user_id))
+    crow = await cur.fetchone()
+    if crow is None:
+        return
+    try:
+        cursor = json.loads(crow[0] or "{}")
+    except (TypeError, ValueError):
+        cursor = {}
+    cursor = cursor if isinstance(cursor, dict) else {}
+    kept = _excluded(cursor)
+    mark = _local_mark(user_id, ext, None)
+    kept[mark] = sorted(set(kept.get(mark, [])) | {d.isoformat()})
+    cursor[LOCAL_EXCLUDED] = kept
+    await db.execute("UPDATE calendars SET sync_cursor = ? WHERE id = ? AND user_id = ?",
+                     (json.dumps(cursor, sort_keys=True), cal_id, user_id))
+
+
+def _forgotten_exdates(user_id: str, wanted: frozenset, local: frozenset, plan: dict, uid: str,
+                       excluded: Optional[dict] = None) -> "set[str]":
+    """The dates of this feed's overrides of ``uid`` that the member forgot: the master refresh must not bring those occurrences
+    back from its rule. From the calendar's recorded dates (``excluded``: they hold whatever the incoming feed says, even when it
+    dropped the override) and from the plan's overrides under the ledger or a local marker."""
+    out = set((excluded or {}).get(_local_mark(user_id, uid, None), ()))
     for k in plan:
         if k[0] == uid and k[1] and (_shielded(user_id, wanted, k) or _locally_forgotten(user_id, local, k)):
             d = _d(k[1])
@@ -956,10 +1007,13 @@ async def _ensure_calendar(db, user_id: str, account_id: str, now: datetime) -> 
 
 async def _mark_success(db, calendar_id: str, cursor: dict, now: datetime, status: str) -> None:
     stamp = _iso(now)
-    cursor = {k: v for k, v in cursor.items() if k != LOCAL_FORGOTTEN}
+    cursor = {k: v for k, v in cursor.items() if k not in (LOCAL_FORGOTTEN, LOCAL_EXCLUDED)}
     local = await _markers_on(db, calendar_id)        # the stored markers, re-read under this step's lock: never dropped
     if local:
         cursor[LOCAL_FORGOTTEN] = sorted(local)
+    kept = await _excluded_on(db, calendar_id)
+    if kept:
+        cursor[LOCAL_EXCLUDED] = kept
     await db.execute("UPDATE calendars SET sync_cursor = ?, last_synced_at = ?, last_success_at = ?, consecutive_failures = 0, "
                      "last_sync_status = ?, updated_at = ? WHERE id = ?",
                      (json.dumps(dict(cursor, v=PARSER_VERSION), sort_keys=True), stamp, stamp, status, stamp, calendar_id))
@@ -980,6 +1034,7 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
             # transaction's connection. The forget holds the erase gate this step runs under, so it is either finished (its marker
             # is visible here) or waits for this batch and then deletes what it wrote: the event can never be brought back
             local = await _markers_on(db, cal_id)
+            excluded = await _excluded_on(db, cal_id)
             for it in batch:
                 if _shielded(user_id, wanted, it.key) or _locally_forgotten(user_id, local, it.key):
                     c["suppressed"] = c.get("suppressed", 0) + 1
@@ -989,7 +1044,7 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
                 values = dict(it.values, id=proposed, user_id=user_id, source=SOURCE, read_only=1, deleted=0,
                               account_generation=run.generation, last_synced_at=stamp, content_hash=it.hash)
                 if not it.key[1]:
-                    gone_dates = _forgotten_exdates(user_id, wanted, local, plan if plan is not None else items, it.key[0])
+                    gone_dates = _forgotten_exdates(user_id, wanted, local, plan if plan is not None else items, it.key[0], excluded)
                     if gone_dates:        # a forgotten override's original occurrence stays out of the master's rule
                         base = dict(it.values, exdates=_with_exdates(it.values.get("exdates"), gone_dates))
                         values.update(exdates=base["exdates"], content_hash=content_hash(base, it.attendees, it.alarms))
@@ -1058,8 +1113,19 @@ async def forget_feed_event(user_id: str, event_id: str) -> FeedForget:
                 if rid is not None:
                     await _exclude_occurrence(db, user_id, cal_id, ext, rid)
                 left = await _count_rows(db, user_id, ids)
-    logger.info("CALENDAR_FEED forget rows=%d left=%d permanent=%s", n, left, bool(durable))
-    return FeedForget(left == 0, bool(durable))          # done only when the member's row (and its series) is really gone
+        recorded = True
+        if rid is not None:
+            # its own transaction, still under the erase gate (no sync batch runs in between): bookkeeping that fails never rolls
+            # the delete back; it is logged (no words) and the result is honest that the occurrence may not stay out
+            try:
+                async with _db() as db:
+                    async with db.transaction():
+                        await _record_excluded(db, user_id, cal_id, ext, rid)
+            except Exception as exc:  # noqa: BLE001 - the forget itself is done: never refused or failed by this
+                recorded = False
+                logger.error("CALENDAR_FEED forget: occurrence date not recorded (%s); deleted anyway", type(exc).__name__)
+    logger.info("CALENDAR_FEED forget rows=%d left=%d permanent=%s", n, left, bool(durable and recorded))
+    return FeedForget(left == 0, bool(durable and recorded))    # done only when the member's row (and its series) is really gone
 
 
 #: the name a disconnected feed calendar keeps while another member's event still sits in it (the feed's own name is feed content)
