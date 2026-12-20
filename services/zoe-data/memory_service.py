@@ -3968,7 +3968,12 @@ class MemoryService:
         # exceptions, as in ``review(edit)``: a successor that STRICTLY outranks the row (authority stays above time: a later
         # inference never shields itself from the member's words), and two rows of the same user turn (``_same_turn``: the
         # regex row of a turn arrives after the turn's stamped time, but was not said after it).
-        if (_temporal.said_before(new_m, old_m)
+        # Behind ``ZOE_MEMORY_IMPLICIT_SUPERSEDE`` (off = main's supersede_by, which has no time veto). Only a successor that
+        # CARRIES a said time can be earlier than the row (an unstamped one is dated by its arrival, now): such a call makes ONE
+        # flag read, and the order test runs only with the flag on. A flag-off turn stamps nothing, so its supersedes read nothing.
+        if (_temporal.SAID_AT in new_m
+                and _typed_env.flag("ZOE_MEMORY_IMPLICIT_SUPERSEDE")
+                and _temporal.said_before(new_m, old_m)
                 and not _auth.row_power(new_m, docs.get(new_id, "")) > _auth.row_rank(old_m, docs.get(old_id, ""))
                 and not _same_turn(new_m, old_m)):
             logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=supersede_by", user_id, old_id)

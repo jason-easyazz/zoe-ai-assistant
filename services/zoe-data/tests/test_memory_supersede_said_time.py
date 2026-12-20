@@ -118,6 +118,7 @@ async def _late(svc, col, text, *, said_days_ago, arrived_days_ago=0):
 def test_supersede_by_refuses_a_successor_said_earlier(monkeypatch, caplog):
     """Whoever pairs them, the store never lets an earlier statement retire a later one. Control: delete the
     ``said_before`` refusal in ``_supersede_by_sync`` and the first call returns True."""
+    _flag(monkeypatch, True)                    # the time veto is ZOE_MEMORY_IMPLICIT_SUPERSEDE's (off = main)
     svc, col = _svc(monkeypatch)
     caplog.set_level("INFO")
 
@@ -134,10 +135,39 @@ def test_supersede_by_refuses_a_successor_said_earlier(monkeypatch, caplog):
     assert "SUPERSEDE_ORDER_REFUSED" in caplog.text and "Dunedin" not in caplog.text
 
 
+@pytest.mark.parametrize("flag_on", [False, True])
+def test_supersede_by_time_veto_is_the_flags_and_reads_it_once(monkeypatch, flag_on):
+    """Main's ``supersede_by`` has no time veto. Flag off: a successor said EARLIER still retires the row (main), with ONE flag
+    read, no function-level import and no order test; a successor carrying no said time reads the flag zero times (a flag-off
+    turn stamps nothing). On: refused. Control: the unflagged veto refuses with the flag off and never reads the flag."""
+    svc, col = _svc(monkeypatch)
+    asked: list[int] = []
+    real_before = mt.said_before
+    monkeypatch.setattr(mt, "said_before", lambda a, b: asked.append(1) or real_before(a, b))
+
+    async def seed():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2)
+        late = await _late(svc, col, "User lives in Dunedin.", said_days_ago=3)
+        plain = await _seed(svc, col, "User lives in Nelson.", days_ago=1)
+        return current, late, plain
+
+    current, late, plain = asyncio.run(seed())
+    counting, spy = _count_flag_and_imports(monkeypatch, flag_on)
+    done = asyncio.run(svc.supersede_by(UID, current, late, actor="t"))
+    assert counting.reads == 1, counting.reads
+    assert spy.seen == [], spy.seen
+    assert bool(asked) is flag_on and done is (not flag_on)
+    assert (col.rows[current][1]["status"] == "superseded") is (not flag_on)
+    counting.reads = 0
+    asyncio.run(svc.supersede_by(UID, late, plain, actor="t"))        # an unstamped successor (arrival = said): nothing to order
+    assert counting.reads == 0, counting.reads
+
+
 def test_supersede_by_lets_a_higher_standing_earlier_statement_through(monkeypatch):
     """Authority stays above time in ``supersede_by`` too: the member's own statement, said BEFORE an inference that arrived and was
     said later, still retires that inference (a user-backed turn digest finishing after a later guess). Same standing stays refused
     (``test_supersede_by_refuses_a_successor_said_earlier``). Control: drop the authority exception and this returns False."""
+    _flag(monkeypatch, True)                    # the time veto is ZOE_MEMORY_IMPLICIT_SUPERSEDE's (off = main)
     svc, col = _svc(monkeypatch)
     said = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).timestamp()
 
@@ -161,6 +191,7 @@ TURN_HASH, OTHER_HASH = "0123456789abcdef", "fedcba9876543210"
 def test_supersede_by_lets_a_same_turn_row_enrich(monkeypatch):
     """The turn digest's row is stamped with the turn's time; the regex row of the SAME turn arrived seconds after it. Same turn =
     said at one moment, so the digest row may retire it. Control: the regex row of a DIFFERENT turn is refused."""
+    _flag(monkeypatch, True)                    # the time veto is ZOE_MEMORY_IMPLICIT_SUPERSEDE's (off = main)
     def run(old_turn):
         svc, col = _svc(monkeypatch)
 
@@ -541,6 +572,7 @@ def test_write_time_retire_paths_go_through_the_said_time_gate(monkeypatch):
     """The write-time path retires any approved row on the topic and compares no dates itself; it acts only through
     ``supersede_by``, so a turn row said BEFORE a stored one (a late arrival handed to the turn path) retires nothing.
     Control: delete the ``said_before`` refusal and the current row is retired."""
+    _flag(monkeypatch, True)                    # the time veto is ZOE_MEMORY_IMPLICIT_SUPERSEDE's (off = main)
     svc, col = _svc(monkeypatch)
 
     async def go():
@@ -745,7 +777,7 @@ class _ImportSpy:
 
     WATCH = ("typed_env", "memory_supersede", "memory_temporal")
     PR_OWNED = ("_mark_voice_turn_at", "_run_voice_memory_passes", "_mark_turn_at", "_persist_memory_candidates_impl",
-                "run_turn_digest", "_implicit_change_cue", "review")
+                "run_turn_digest", "_implicit_change_cue", "review", "_supersede_by_sync")
 
     def __init__(self, real):
         self.real, self.seen = real, []
