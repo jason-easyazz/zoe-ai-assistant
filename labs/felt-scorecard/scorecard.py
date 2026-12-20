@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import bisect
 import datetime as dt
 import glob
 import gzip
@@ -57,6 +58,7 @@ sys.path.insert(0, os.path.join(REPO, "services", "zoe-data"))
 sys.path.insert(0, os.path.join(REPO, "scripts", "maintenance"))
 
 from user_filters import GUEST_USERS, GUEST_PREFIX, SYNTHETIC_USER_RE  # noqa: E402  (stdlib-only module)
+import perf_summary  # noqa: E402  (stdlib-only module: the bucket edges of the *_SUMMARY instruments)
 
 LOCAL_TZ = dt.datetime.now().astimezone().tzinfo
 
@@ -69,6 +71,9 @@ MARKERS = (
     "VOICE TIMING", "DAY_REVIEW_RAISE", "VALUE_CORRECTION",
     # ALERTS section (counted only; never member-joined, never printed): see alert_* below
     "DISTRESS_NO_CONTACT", "PANEL_KV_MISS", "kv_miss_alert: alert not delivered",
+    # INSTRUMENTS section (counted only; never member-joined, never printed): see inst_* below
+    "EVENT_LOOP_BLOCK ms=", "FORGET_LEDGER state=", "FLUE_PREPOST ", "FORGET_CORRECTION_HELD ",
+    "SQL_ADAPT_MEMO_SUMMARY ", "MEMORY_SEARCH_EMBED_SUMMARY ", "PALACE_EMBED_SUMMARY ", "ALARM_RING_SEEN ",
 )
 USER_MARKERS = ("SEAM_CONTINUITY", "PROVENANCE_REPLY", "RECALL_EVERY_TURN", "DAY_REVIEW_RAISE", "VALUE_CORRECTION")
 SESSION_MARKERS = ("FLUE_TOOLS", "VOICE TIMING")
@@ -615,6 +620,7 @@ def m_nights(path: str, until: dt.datetime, nights: int) -> dict:
 
 ALERTS = "ALERTS (told, or should have told, the owner something is wrong)"
 PERFORMANCE = "PERFORMANCE (a regression the owner is alerted to)"
+INSTRUMENTS = "INSTRUMENTS (the before/after number of a change; unmeasured until its marker is in the log)"
 
 #: scripts/maintenance/zoe_crash_loop_watch.py: UNIT plus OTHER_UNITS. A unit named in an alert outside this list is `other`.
 CRASH_UNITS = ("zoe-data.service", "flue-zoe-telegram.service", "flue-zoe-brain-2x.service", "llama-server.service",
@@ -1023,6 +1029,10 @@ def alert_section(args, logs: LogSet, long_since, until) -> list[dict]:
         ("perf_panel_kv_miss", "Brain cache misses on household panel turns", PERFORMANCE,
          lambda: perf_panel_kv_miss(logs, long_since, until)),
     )
+    return _run_rows(jobs)
+
+
+def _run_rows(jobs) -> list[dict]:
     out = []
     for key, title, section, fn in jobs:
         try:
@@ -1032,6 +1042,386 @@ def alert_section(args, logs: LogSet, long_since, until) -> list[dict]:
         m["section"] = section
         out.append(m)
     return out
+
+
+# ---------------------------------------------------------------------------
+# INSTRUMENTS: one row per log-only instrument (codes, counts and milliseconds only)
+# ---------------------------------------------------------------------------
+# Each row reads ONE marker whose format is pinned by the emitting module's own test. A window with no line of the marker
+# is `unmeasured` (an instrument that is not deployed, or is off, is not a zero). A line with the marker but not the exact
+# format makes the row `unmeasured` ("malformed marker"). A line whose timestamp is impossible (month 13) never gets here:
+# parse_ts() returns None for it and read_rotation() drops it.
+
+#: The first line zoe-data's lifespan writes (main.py: memory_forgotten.log_startup_state, or its fail-closed fallback with
+#: reason=module_error): exactly one per process start, so it is the start marker for "the first 60 s after a start".
+_START_RE = re.compile(r"\bFORGET_LEDGER state=(configured|unconfigured)(?: reason=([a-z_]{1,32}))?(?:\s|$)")
+_LOOP_BLOCK_RE = re.compile(r"\bEVENT_LOOP_BLOCK ms=(\d{1,9}) ")
+_PREPOST_RE = re.compile(r"\bFLUE_PREPOST sid=[0-9a-f]{10} total_ms=(\d{1,9}) blocks_ms=(\d{1,9}) other_ms=(\d{1,9}) "
+                         r"awaited=(\d{1,4})(?:\s|$)")
+STARTUP_WINDOW_S = 60.0
+
+
+def _inst_lines(logs: LogSet, since, until, key: str, title: str, marker: str, absent: str, *, household_only: bool = True):
+    """(start, window text, [(t, line)]) for ``marker`` in the (narrowed) window, or an unmeasured row: the logs do not cover
+    the window, or no line carries the marker (``absent`` says what that can mean). Harness lines dropped when household_only."""
+    since, reason, w = _app_log_window(logs, since, until)
+    if reason:
+        return unmeasured(key, title, reason, window=w)
+    rows = [(t, line) for t, line in in_window(logs.lines, since, until, marker)
+            if not (household_only and is_harness(line, fields(line)))]
+    if not rows:
+        return unmeasured(key, title, f"no {marker.strip()} line in window: {absent}", window=w)
+    return since, w, rows
+
+
+def _starts(logs: LogSet, since, until) -> list[dt.datetime]:
+    return sorted(t for t, line in in_window(logs.lines, since, until, "FORGET_LEDGER state=") if _START_RE.search(line))
+
+
+def _ms_txt(values: list[float], *qs: int) -> str:
+    return " / ".join(f"p{q} {pct(values, q):.0f}" for q in qs)
+
+
+def inst_loop_block(logs: LogSet, since, until) -> dict:
+    """EVENT_LOOP_BLOCK (services/zoe-data/loop_block_stacks.py _emit, #2473): one line per stall >= 250 ms, written when the
+    stall ENDS. Per day over the days the instrument was provably running, and the first 60 s after each process start."""
+    key, title = "inst_loop_block", "Event-loop stalls (EVENT_LOOP_BLOCK episodes, >= 250 ms)"
+    got = _inst_lines(logs, since, until, key, title, "EVENT_LOOP_BLOCK ms=",
+                      "the watcher (ZOE_LOOP_BLOCK_STACKS, #2473) was not running, or no stall reached 250 ms; the log cannot "
+                      "tell which", household_only=False)
+    if isinstance(got, dict):
+        return got
+    since, w, rows = got
+    eps = []
+    for t, line in rows:
+        m = _LOOP_BLOCK_RE.search(line)
+        if not m:
+            return malformed_metric(key, title, sum(1 for _, x in rows if not _LOOP_BLOCK_RE.search(x)), since, until)
+        eps.append((t, int(m.group(1))))
+    starts = _starts(logs, since, until)
+    # the measured span opens at the last process start at or before the first episode (else at the first episode itself)
+    before = [s for s in starts if s <= eps[0][0]]
+    first = before[-1] if before else eps[0][0]
+    days = max((until - first).total_seconds() / 86400.0, 1 / 1440)
+    by_day: dict[str, int] = {}
+    for t, _ in eps:
+        d = t.astimezone(LOCAL_TZ).date().isoformat()
+        by_day[d] = by_day.get(d, 0) + 1
+    worst = max(sorted(by_day), key=lambda d: by_day[d])
+    early = hit = 0
+    if starts:
+        per_start: dict[int, int] = {}
+        for t, _ in eps:
+            i = bisect.bisect_right(starts, t) - 1     # the latest start at or before the episode's end
+            if i >= 0 and (t - starts[i]).total_seconds() < STARTUP_WINDOW_S:
+                per_start[i] = per_start.get(i, 0) + 1
+        early, hit = sum(per_start.values()), len(per_start)
+        early_txt = f"{early} episodes over {len(starts)} starts ({hit} starts with any)"
+    else:
+        early_txt = "unmeasured (no FORGET_LEDGER start line in window)"
+    ms = [float(v) for _, v in eps]
+    return metric(key, title,
+                  (f"episodes {len(eps)} ({len(eps) / days:.2f}/day over {days:.1f} d); worst day {worst} {by_day[worst]}; "
+                   f"ms {_ms_txt(ms, 50, 90)} / max {max(ms):.0f}; first {STARTUP_WINDOW_S:.0f} s after a start: {early_txt}"),
+                  n=len(eps), window=w + f" (measured from {_fmt(first)})",
+                  method=("zoe-data app log EVENT_LOOP_BLOCK ms= lines (one per stall, logged when it ends; _TOP/_FRAMES not "
+                          "counted); the span opens at the last FORGET_LEDGER start line at or before the first episode; an "
+                          "episode is 'after a start' when it ENDED < 60 s after the latest start (1 s log resolution)"),
+                  label="[Performance]",
+                  data={"episodes": len(eps), "days": round(days, 3), "by_day": by_day, "starts": len(starts),
+                        "startup_episodes": early, "starts_with_any": hit,
+                        "ms_p50": pct(ms, 50), "ms_p90": pct(ms, 90), "ms_max": max(ms)})
+
+
+def inst_forget_ledger(logs: LogSet, since, until) -> dict:
+    """FORGET_LEDGER state= (services/zoe-data/memory_forgotten.log_startup_state, #2462): one line per process start."""
+    key, title = "inst_forget_ledger", "Forget ledger state at each start"
+    got = _inst_lines(logs, since, until, key, title, "FORGET_LEDGER state=",
+                      "no zoe-data start in window carried the line (#2462 not deployed)", household_only=False)
+    if isinstance(got, dict):
+        return got
+    since, w, rows = got
+    counts = {"configured": 0, "unconfigured": 0, "module_error": 0}
+    last = None
+    for t, line in rows:
+        m = _START_RE.search(line)
+        if not m:
+            return malformed_metric(key, title, sum(1 for _, x in rows if not _START_RE.search(x)), since, until)
+        counts[m.group(1)] += 1
+        counts["module_error"] += m.group(2) == "module_error"
+        last = m.group(1)
+    return metric(key, title,
+                  (f"last start {last}; starts {len(rows)}: configured {counts['configured']}, unconfigured "
+                   f"{counts['unconfigured']} (of which module_error {counts['module_error']})"),
+                  n=len(rows), window=w,
+                  method=("zoe-data app log FORGET_LEDGER state=configured|unconfigured [reason=module_error], one per start; "
+                          "unconfigured = a forget is not permanent (only the 300 s tombstone guards it)"),
+                  data={**counts, "starts": len(rows), "last": last})
+
+
+def inst_flue_prepost(logs: LogSet, since, until) -> dict:
+    """FLUE_PREPOST (PR #2484, services/zoe-data/zoe_flue_client.py): what a household brain turn awaited before the POST."""
+    key, title = "inst_flue_prepost", "Pre-POST chain cost per household brain turn (FLUE_PREPOST)"
+    got = _inst_lines(logs, since, until, key, title, "FLUE_PREPOST ", "the timing of PR #2484 is not deployed")
+    if isinstance(got, dict):
+        return got
+    since, w, rows = got
+    total, blocks = [], []
+    for _, line in rows:
+        m = _PREPOST_RE.search(line)
+        if not m:
+            return malformed_metric(key, title, sum(1 for _, x in rows if not _PREPOST_RE.search(x)), since, until)
+        total.append(float(m.group(1)))
+        blocks.append(float(m.group(2)))
+    return metric(key, title,
+                  f"total_ms {_ms_txt(total, 50, 90)}; blocks_ms {_ms_txt(blocks, 50, 90)}", n=len(total), window=w,
+                  method=("zoe-data app log FLUE_PREPOST total_ms= (wrapper entry to payload built) and blocks_ms= (the "
+                          "context-block awaits), one line per brain turn that reached the POST; harness traffic excluded"),
+                  label="[Performance]",
+                  data={"n": len(total), "total_p50": pct(total, 50), "total_p90": pct(total, 90),
+                        "blocks_p50": pct(blocks, 50), "blocks_p90": pct(blocks, 90)})
+
+
+_FORGET_HELD_RE = re.compile(r"\bFORGET_CORRECTION_HELD path=(topic|name|last|member|other) held=(-1|\d{1,4}) "
+                             r"live=(-1|\d{1,4})(?:\s|$)")
+
+
+def inst_forget_held(logs: LogSet, since, until) -> dict:
+    """FORGET_CORRECTION_HELD (services/zoe-data/value_correction.log_held_after_forget): at each forget's completion, the
+    corrections about what was forgotten that the in-process memory still holds. Before #2487 > 0 is possible; after, 0."""
+    key, title = "inst_forget_held", "Forgotten subjects still held in process after a forget"
+    got = _inst_lines(logs, since, until, key, title, "FORGET_CORRECTION_HELD ",
+                      "the instrument is not deployed, or no household forget ran")
+    if isinstance(got, dict):
+        return got
+    since, w, rows = got
+    by_path: dict[str, int] = {}
+    with_held = held = unknown = 0
+    for _, line in rows:
+        m = _FORGET_HELD_RE.search(line)
+        if not m:
+            return malformed_metric(key, title, sum(1 for _, x in rows if not _FORGET_HELD_RE.search(x)), since, until)
+        by_path[m.group(1)] = by_path.get(m.group(1), 0) + 1
+        h = int(m.group(2))
+        if h < 0:
+            unknown += 1
+        else:
+            held += h
+            with_held += h > 0
+    paths = ", ".join(f"{k} {v}" for k, v in sorted(by_path.items()))
+    return metric(key, title,
+                  (f"forgets with a correction still held {frac(with_held, len(rows) - unknown)} ({held} held in all); by path: "
+                   f"{paths}; could not count {unknown}"),
+                  n=len(rows), window=w,
+                  method=("zoe-data app log FORGET_CORRECTION_HELD path= held= live= at each forget's completion (topic, name, "
+                          "'forget that', member erase); harness traffic excluded; should be 0 after #2487"),
+                  data={"forgets": len(rows), "with_held": with_held, "held": held, "unknown": unknown, "by_path": by_path})
+
+
+# perf_summary.Summary lines (services/zoe-data/perf_summary.py): `<NAME>_SUMMARY s=<n> <counter>=<n>... [<hist>_le<e>=<n>...]`,
+# written at most once per 10 min by the call that finds the interval over, in WHATEVER traffic context that call ran: the
+# counts cover all traffic of the interval and cannot be split, so these rows do not drop harness-tagged lines.
+
+
+def _summary_re(name: str, counters: tuple, hists: tuple = ()) -> "re.Pattern[str]":
+    parts = [r"s=\d{1,12}"] + [rf"{c}=\d{{1,12}}" for c in counters]
+    for prefix, edges in hists:
+        parts += [rf"{b}=\d{{1,12}}" for b in perf_summary.bucket_names(prefix, edges)]
+    return re.compile(rf"\b{name}_SUMMARY " + " ".join(parts) + r"(?:\s|$)")
+
+
+_SQL_MEMO_RE = _summary_re("SQL_ADAPT_MEMO", ("hits", "misses", "size"))
+_SEARCH_EMBED_RE = _summary_re("MEMORY_SEARCH_EMBED", ("searches", "embeds", "reused"))
+_PALACE_EMBED_RE = _summary_re("PALACE_EMBED", ("calls", "texts", "ms_sum", "fallback"),
+                               (("ms", perf_summary.MS_BUCKETS), ("len", perf_summary.LEN_BUCKETS)))
+
+
+def _summary_sums(logs, since, until, key, title, name, rx, absent):
+    """(window text, n lines, summed fields) over every `<name>_SUMMARY` line, or an unmeasured row."""
+    got = _inst_lines(logs, since, until, key, title, f"{name}_SUMMARY ", absent, household_only=False)
+    if isinstance(got, dict):
+        return got
+    since, w, rows = got
+    if any(not rx.search(line) for _, line in rows):
+        return malformed_metric(key, title, sum(1 for _, x in rows if not rx.search(x)), since, until)
+    sums: dict[str, int] = {}
+    for _, line in rows:
+        body = line[line.index(f"{name}_SUMMARY ") + len(name) + 9:]
+        for k, v in re.findall(r"\b([a-z][a-z0-9_]*)=(\d+)", body):
+            sums[k] = sums.get(k, 0) + int(v)
+    return w, len(rows), sums
+
+
+def bucket_pct(counts: list, edges: tuple, q: float) -> str:
+    """The bucket holding the q-th percentile of a merged fixed-bucket histogram: '<=X' or '>last'."""
+    n = sum(counts)
+    if not n:
+        return "-"
+    cum = 0
+    for i, c in enumerate(counts):
+        cum += c
+        if cum >= q / 100.0 * n:
+            return f"<={edges[i]}" if i < len(edges) else f">{edges[-1]}"
+    return f">{edges[-1]}"
+
+
+def inst_sql_memo(logs: LogSet, since, until) -> dict:
+    """SQL_ADAPT_MEMO_SUMMARY (services/zoe-data/db_pool.py, A5 of #2469): the rewrite memo's own hit/miss counters."""
+    key, title = "inst_sql_memo", "SQL rewrite memo (A5) hit rate"
+    got = _summary_sums(logs, since, until, key, title, "SQL_ADAPT_MEMO", _SQL_MEMO_RE,
+                        "the instrument is not deployed, or no SQL ran for 10 min after a start")
+    if isinstance(got, dict):
+        return got
+    w, lines, s = got
+    hits, misses = s.get("hits", 0), s.get("misses", 0)
+    return metric(key, title, f"hits {frac(hits, hits + misses)}; misses {misses}", n=hits + misses, window=w,
+                  method=(f"zoe-data app log SQL_ADAPT_MEMO_SUMMARY hits= misses= summed over {lines} line(s) (one per 10 min "
+                          "of activity, deltas of the lru_cache counters); all traffic. Each miss is one character walk; each "
+                          "hit is a walk A5 saved"),
+                  label="[Performance]", data={"lines": lines, "hits": hits, "misses": misses})
+
+
+def inst_search_embed(logs: LogSet, since, until) -> dict:
+    """MEMORY_SEARCH_EMBED_SUMMARY (services/zoe-data/memory_service._semantic_search, A4 of #2469)."""
+    key, title = "inst_search_embed", "Query embeds per memory search (A4)"
+    got = _summary_sums(logs, since, until, key, title, "MEMORY_SEARCH_EMBED", _SEARCH_EMBED_RE,
+                        "the instrument is not deployed, or no semantic search ran")
+    if isinstance(got, dict):
+        return got
+    w, lines, s = got
+    n, embeds, reused = s.get("searches", 0), s.get("embeds", 0), s.get("reused", 0)
+    per = f"{embeds / n:.2f}" if n else "-"
+    return metric(key, title, f"embeds per search {per} ({embeds} embeds / {n} searches); vector reused on {frac(reused, n)}",
+                  n=n, window=w,
+                  method=(f"zoe-data app log MEMORY_SEARCH_EMBED_SUMMARY summed over {lines} line(s); embeds = 1 when the query "
+                          "vector was reused for both queries, else one per query_texts call (2 when the supplement ran); "
+                          "per search, not per turn (a turn may search more than once); all traffic"),
+                  label="[Performance]", data={"lines": lines, "searches": n, "embeds": embeds, "reused": reused})
+
+
+def inst_palace_embed(logs: LogSet, since, until) -> dict:
+    """PALACE_EMBED_SUMMARY (services/zoe-data/palace_embed.DynamicPadMixin._forward, #2460): every MiniLM embed call."""
+    key, title = "inst_palace_embed", "Palace embed call latency (#2460)"
+    got = _summary_sums(logs, since, until, key, title, "PALACE_EMBED", _PALACE_EMBED_RE,
+                        "the instrument is not deployed, or nothing was embedded")
+    if isinstance(got, dict):
+        return got
+    w, lines, s = got
+    calls = s.get("calls", 0)
+    ms_b = [s.get(b, 0) for b in perf_summary.bucket_names("ms", perf_summary.MS_BUCKETS)]
+    len_b = [s.get(b, 0) for b in perf_summary.bucket_names("len", perf_summary.LEN_BUCKETS)]
+    mean = s.get("ms_sum", 0) / calls if calls else 0.0
+    return metric(key, title,
+                  (f"ms p50 {bucket_pct(ms_b, perf_summary.MS_BUCKETS, 50)} / p90 {bucket_pct(ms_b, perf_summary.MS_BUCKETS, 90)}"
+                   f" (mean {mean:.1f}); texts per call p50 {bucket_pct(len_b, perf_summary.LEN_BUCKETS, 50)} / p90 "
+                   f"{bucket_pct(len_b, perf_summary.LEN_BUCKETS, 90)}; fallback to fixed pad {s.get('fallback', 0)}"),
+                  n=calls, window=w,
+                  method=(f"zoe-data app log PALACE_EMBED_SUMMARY summed over {lines} line(s): wall ms and texts of each "
+                          "embed call (writes and queries), fixed buckets, so percentiles are bucket bounds; all traffic"),
+                  label="[Performance]",
+                  data={"lines": lines, "calls": calls, "texts": s.get("texts", 0), "ms_buckets": ms_b, "len_buckets": len_b,
+                        "fallback": s.get("fallback", 0)})
+
+
+_ALARM_SEEN_RE = re.compile(r"\bALARM_RING_SEEN event=(rang|snoozed|dismissed|auto_stopped|deleted|updated|other) "
+                            r"ms=(-1|\d{1,6}) changes=(\d{1,6})(?:\s|$)")
+
+
+def inst_alarm_seen(logs: LogSet, since, until) -> dict:
+    """ALARM_RING_SEEN (services/zoe-data/alarm_ring_lateness.py): a committed ringing-set change to the first panel re-read of
+    GET /api/alarms/ringing, server clock. The number #2472 (ring push) is judged by: the poll's lateness before, the push's after."""
+    key, title = "inst_alarm_seen", "Alarm ring change to the panel's re-read (ALARM_RING_SEEN)"
+    got = _inst_lines(logs, since, until, key, title, "ALARM_RING_SEEN ",
+                      "the instrument is not deployed, or no alarm rang, was snoozed or stopped")
+    if isinstance(got, dict):
+        return got
+    since, w, rows = got
+    rang, other, never = [], [], 0
+    for _, line in rows:
+        m = _ALARM_SEEN_RE.search(line)
+        if not m:
+            return malformed_metric(key, title, sum(1 for _, x in rows if not _ALARM_SEEN_RE.search(x)), since, until)
+        ms = int(m.group(2))
+        if ms < 0:
+            never += 1
+        else:
+            (rang if m.group(1) == "rang" else other).append(float(ms))
+    rang_txt = f"{_ms_txt(rang, 50, 90)} / max {max(rang):.0f} (n={len(rang)})" if rang else "none"
+    all_ms = rang + other
+    return metric(key, title,
+                  (f"a ring starting: ms {rang_txt}; every change: ms {_ms_txt(all_ms, 50, 90) if all_ms else '-'} "
+                   f"(n={len(all_ms)}); no panel read within 10 min {never}"),
+                  n=len(rows), window=w,
+                  method=("zoe-data app log ALARM_RING_SEEN event= ms= changes=: change committed (alarms._emit) to the first "
+                          "panel GET /api/alarms/ringing, server monotonic clock; excludes the response trip and the panel's "
+                          "paint; first panel only; harness traffic excluded"),
+                  label="[Performance]",
+                  data={"lines": len(rows), "rang_ms": rang, "other_ms": other, "never": never})
+
+
+#: labs/self-heal/selfheal/runner.py `_finish` outcomes (a fixed vocabulary; anything else prints as `other`).
+SELF_HEAL_OUTCOMES = frozenset({"healed_local", "healed", "not_healed", "discarded", "rolled_back", "rollback_stuck",
+                                "pr_open", "pr_closed", "interrupted", "failed"})
+
+
+def inst_self_heal_fix(path: str, since, until) -> dict:
+    """The self-heal lab's audit.jsonl `result` rows: `fix_s` on a verified heal (healed_local | healed) is the seconds from the
+    detect run that ticketed the fault to the passing reproduction (labs/self-heal/selfheal/runner.py `_fix_seconds`)."""
+    key, title = "inst_self_heal_fix", "Self-heal fault-to-fix time (lab)"
+    w = wstr(since, until)
+    if not path or not os.path.exists(path):
+        return unmeasured(key, title, "no self-heal audit log (the lab loop is not installed or has never run)", window=w)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read().splitlines()
+    except OSError as exc:
+        return unmeasured(key, title, f"cannot read the self-heal audit log ({type(exc).__name__})", window=w)
+    fix, outcomes, bad = [], {}, 0
+    for line in raw:
+        try:
+            row = json.loads(line)
+            if row.get("step") != "result":
+                continue
+            t = dt.datetime.fromisoformat(str(row["ts"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            bad += 1          # an impossible timestamp or a torn line: skipped, counted
+            continue
+        t = t if t.tzinfo else t.replace(tzinfo=LOCAL_TZ)
+        if not (since <= t < until):
+            continue
+        o = row.get("outcome") if row.get("outcome") in SELF_HEAL_OUTCOMES else "other"
+        outcomes[o] = outcomes.get(o, 0) + 1
+        v = row.get("fix_s")
+        if o in ("healed_local", "healed") and isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            fix.append(float(v))
+    n = sum(outcomes.values())
+    if not n:
+        return unmeasured(key, title, "no self-heal result in window", window=w)
+    fix_txt = f"s {_ms_txt(fix, 50, 90)} / max {max(fix):.0f} (n={len(fix)})" if fix else "unmeasured (no verified heal)"
+    out_txt = ", ".join(f"{k} {v}" for k, v in sorted(outcomes.items()))
+    return metric(key, title, f"fault-to-fix {fix_txt}; results {n}: {out_txt}", n=n, window=w,
+                  method=("labs/self-heal audit.jsonl step=result rows by ts; fix_s on healed_local / healed = detect run to "
+                          f"passing reproduction; lines skipped (unreadable or impossible ts): {bad}"),
+                  label="[Experimental]", data={"fix_s": fix, "outcomes": outcomes, "skipped": bad})
+
+
+def instrument_section(args, logs: LogSet, long_since, until) -> list[dict]:
+    """The INSTRUMENTS rows (long window, narrowed to the retained logs like the ALERTS app-log rows)."""
+    jobs = (
+        ("inst_loop_block", "Event-loop stalls", INSTRUMENTS, lambda: inst_loop_block(logs, long_since, until)),
+        ("inst_forget_ledger", "Forget ledger state at each start", INSTRUMENTS,
+         lambda: inst_forget_ledger(logs, long_since, until)),
+        ("inst_flue_prepost", "Pre-POST chain cost", INSTRUMENTS, lambda: inst_flue_prepost(logs, long_since, until)),
+        ("inst_forget_held", "Forgotten subjects still held in process", INSTRUMENTS,
+         lambda: inst_forget_held(logs, long_since, until)),
+        ("inst_sql_memo", "SQL rewrite memo hit rate", INSTRUMENTS, lambda: inst_sql_memo(logs, long_since, until)),
+        ("inst_search_embed", "Query embeds per memory search", INSTRUMENTS, lambda: inst_search_embed(logs, long_since, until)),
+        ("inst_palace_embed", "Palace embed call latency", INSTRUMENTS, lambda: inst_palace_embed(logs, long_since, until)),
+        ("inst_alarm_seen", "Ring change to panel re-read", INSTRUMENTS, lambda: inst_alarm_seen(logs, long_since, until)),
+        ("inst_self_heal_fix", "Self-heal fault-to-fix time", INSTRUMENTS,
+         lambda: inst_self_heal_fix(getattr(args, "self_heal_audit", None) or "", long_since, until)),
+    )
+    return _run_rows(jobs)
 
 
 # ---------------------------------------------------------------------------
@@ -1598,6 +1988,7 @@ def build(args) -> dict:
 
     out.append(m_qa_round(args.qa_results))
     out += alert_section(args, logset, long_since, until)
+    out += instrument_section(args, logset, long_since, until)
 
     for m in out:
         if m["status"] == "measured" and m["n"] == 0:
@@ -1673,6 +2064,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backup-log", help="backup verify log (default: <log-dir>/backup-verify.log)")
     ap.add_argument("--backup-state", default=os.path.expanduser("~/.local/state/zoe-offbox/last_restore_drill.json"))
     ap.add_argument("--health-log", help="zoe_health.py log (default: <log-dir>/health.log)")
+    ap.add_argument("--self-heal-audit", default=os.path.expanduser("~/.zoe/self-heal/audit.jsonl"),
+                    help="the self-heal lab's audit log (labs/self-heal; default its state_dir)")
     ap.add_argument("--qa-results", default=os.path.expanduser("~/.zoe/qa-rounds"),
                     help="directory of QA round results (round-*.json written by tests/qa_round.py)")
     ap.add_argument("--json", action="store_true")

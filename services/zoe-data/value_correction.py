@@ -24,6 +24,7 @@ Pure matching (``statement``, ``rewrite``); the write is one ``review`` per row.
 """
 from __future__ import annotations
 
+import asyncio
 import memory_actor
 import logging
 import re
@@ -980,6 +981,137 @@ def _date_expr(text: str, q: "Quantity") -> str:
 
 def reset_state() -> None:
     _REMEMBERED.clear()
+
+
+# -- FORGET_CORRECTION_HELD: how much of a forgotten subject the in-process correction memory still holds (counts only) ------------
+# A forget erases the stores; ``_REMEMBERED`` keeps the corrected subject's name and both values for ``REMEMBER_S`` (gap audit
+# 2026-11-14, #2487). This is the INSTRUMENT, read-only: at a forget's completion it counts the member's live entries the forget
+# names. Before #2487 the count can be > 0; after it, 0. It never changes ``_REMEMBERED`` and never raises.
+
+#: The forget paths that write the line (a fixed vocabulary: the line carries no other text).
+FORGET_HELD_PATHS = frozenset({"topic", "name", "last", "member"})
+
+
+def _live(uid: str) -> list:
+    """The member's live remembered corrections (at most 16, ``_remember``), copied. In-process, constant-bounded."""
+    import time
+
+    now = time.time()
+    return [c for t, c in list(_REMEMBERED.get(uid) or ()) if now - t <= REMEMBER_S] if uid else []
+
+
+def _bounded_blob(texts) -> "str | None":
+    """The forgotten words joined, or ``None`` past ``FORGET_HELD_MAX_CHARS`` (stops reading at the bound: never scans more)."""
+    items = (texts,) if isinstance(texts, str) else (texts or ())
+    parts, size = [], 0
+    for x in items:
+        part = str(x or "")
+        size += len(part) + 1
+        if size > FORGET_HELD_MAX_CHARS + 1:
+            return None
+        parts.append(part)
+    return " ".join(parts)
+
+
+def _count_named(live: list, pattern, texts) -> int:
+    """How many of ``live`` the forget names (``pattern`` over the entry's words; ``texts`` naming the subject). -1 when the
+    forgotten text is past ``FORGET_HELD_MAX_CHARS`` (not counted)."""
+    test = getattr(pattern, "search", pattern)
+    blob = _bounded_blob(texts) if texts is not None else ""
+    if blob is None:
+        return -1
+
+    def named(c) -> bool:
+        if test is not None and test(" ".join(str(x) for x in (c.subject, c.new, c.old) if x)):
+            return True
+        return bool(blob.strip()) and bool(_subject_re(c.subject, True).search(blob) or _subject_re(c.subject).search(blob))
+    return sum(1 for c in live if named(c))
+
+
+def held_after_forget(user_id, *, pattern=None, texts=None) -> "tuple[int, int]":
+    """(live entries of the member that the forget names, all live entries of the member). ``pattern``: a callable or anything
+    with ``.search`` over the entry's subject + values; ``texts``: words the forget retracted, which name the entry's subject (the
+    correction's own matchers, lazy or exact). Neither = the member erase, every live entry. (-1, -1) when it cannot count;
+    held=-1 when the forgotten text is past ``FORGET_HELD_MAX_CHARS``. Synchronous: callers on the event loop use
+    :func:`alog_held_after_forget`."""
+    try:
+        live = _live(str(user_id or "").strip().lower())
+        if pattern is None and texts is None:
+            return len(live), len(live)
+        return _count_named(live, pattern, texts), len(live)
+    except Exception:  # noqa: BLE001 - an instrument never breaks a forget
+        return -1, -1
+
+
+def _held_path(path: str) -> str:
+    return path if path in FORGET_HELD_PATHS else "other"
+
+
+def log_held_after_forget(path: str, user_id, *, pattern=None, texts=None) -> None:
+    """One ``FORGET_CORRECTION_HELD path=<enum> held=<n> live=<n>`` INFO line at a forget's completion. Never raises."""
+    try:
+        held, live = held_after_forget(user_id, pattern=pattern, texts=texts)
+        import perf_summary  # the one log mechanism for instruments: the line is queued, no caller waits on a handler
+
+        perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", _held_path(path), held, live)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+#: Above this many characters of forgotten text the measurement stops reading and the line says held=-1 (not counted).
+FORGET_HELD_MAX_CHARS = 20_000
+#: At most this many measurements in flight; a forget past it is not measured (held=-1), never queued behind another.
+FORGET_HELD_MAX_INFLIGHT = 2
+_HELD_TASKS: "set" = set()     # measurements in flight (strong refs until done; each drops the forget's words when it ends)
+
+
+async def _measure_held(path: str, live: list, pattern, texts) -> None:
+    """The deferred half: match in a worker thread, then queue the counts-only line. Never raises."""
+    held = -1
+    try:
+        held = await asyncio.to_thread(_count_named, live, pattern, texts)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - an instrument never breaks a forget
+        held = -1
+    finally:
+        pattern = texts = None              # noqa: F841 - the forget's words go with the measurement, not later
+    try:
+        import perf_summary
+
+        perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", _held_path(path), held, len(live))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def alog_held_after_forget(path: str, user_id, *, pattern=None, texts=None) -> "asyncio.Task | None":
+    """``log_held_after_forget`` for a forget running on the event loop. The forget NEVER waits on the measurement: this reads
+    only the member's live entries (in process, at most 16) and returns at once.
+
+    * No live entry, or no matcher (the member erase): the counts are known without matching; the line is queued now. No thread,
+      no task (the usual case: a forget with nothing held makes no executor hop).
+    * Otherwise the matching (the forgotten text, read at most ``FORGET_HELD_MAX_CHARS``; the subject searches; the caller's
+      matcher, once per live entry) runs in a worker thread from a background task started here, after the forget's in-process
+      erase; that task holds the forget's words only until the match ends. At most ``FORGET_HELD_MAX_INFLIGHT`` run at once; past
+      that the line says held=-1 (not counted).
+
+    Returns the background task (tests) or ``None``. Never raises."""
+    try:
+        import perf_summary
+
+        live = _live(_uid(user_id))
+        if not live or (pattern is None and texts is None):
+            perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", _held_path(path), len(live), len(live))
+            return None
+        if len(_HELD_TASKS) >= FORGET_HELD_MAX_INFLIGHT:
+            perf_summary.emit(logger, "FORGET_CORRECTION_HELD path=%s held=%d live=%d", _held_path(path), -1, len(live))
+            return None
+        task = asyncio.get_running_loop().create_task(_measure_held(path, live, pattern, texts))
+        _HELD_TASKS.add(task)
+        task.add_done_callback(_HELD_TASKS.discard)
+        return task
+    except Exception:  # noqa: BLE001 - an instrument never breaks a forget
+        return None
 
 
 # -- forgotten means forever: the in-process correction memory goes with every forget ------------------------------------------------

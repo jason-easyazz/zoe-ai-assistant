@@ -379,7 +379,7 @@ function bootTurn(o) {
   o = o || {};
   const grab = (re, what) => { const m = homeHtml.match(re); assert(m, 'home.html must contain ' + what); return m[0]; };
   let hook = grab(/window\.__zoeVoiceCardScreen=function\(d\)\{[\s\S]*?armAutoHome\(\);return true;\};/, 'the card-screen hook');
-  let ask = grab(/function askShowAnswer\(q,a\)\{[\s\S]*?_voiceScreen=true;armAutoHome\(\);\n  \}/, 'askShowAnswer');
+  let ask = grab(/function askShowAnswer\(q,a\)\{[\s\S]*?_voiceScreen=true;armAutoHome\(\);[\s\S]*?\n  \}/, 'askShowAnswer');
   let clearLine = grab(/if\(!_keepTurnCard&&window\.ZoeVoiceSession&&window\.ZoeVoiceSession\.clearCard\)window\.ZoeVoiceSession\.clearCard\(\);/, 'the clear in show()');
   const responding = grab(/responding:function\(t,d\)\{[\s\S]*?askShowAnswer\(heardNow,t\);\},1200\);\}/, 'responding');
   for (const [name, fn] of Object.entries(o.mutate || {})) {
@@ -389,7 +389,7 @@ function bootTurn(o) {
   }
   const s = bootVs(); const timers = [];
   const src = `
-    var _cur='home',_askFallT=null,_turnTxt='',_keepTurnCard=false,_voiceScreen=false,_lst={sel:null};
+    var _cur='home',_askFallT=null,_turnTxt='',_keepTurnCard=false,_voiceScreen=false,_lst={sel:null},_ansTurn=0,_turnSeq=0,_pendCard=null;
     var DOMAIN_SCREEN={calendar:'day',lists:'list'},FULL={day:{},list:{},ask:{}},CARD={};
     var orb={classList:{add(){},remove(){}}},document={getElementById(){return null;}};
     function askShell(x){return x;} function dockHeard(){} function dockSaid(h,t){docked.push(t);} function armAutoHome(){} function voiceConvTouch(){}

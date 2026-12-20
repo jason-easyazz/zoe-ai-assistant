@@ -598,6 +598,22 @@ def scenes_anyone_may_run(monkeypatch, _no_test_reads_a_scene_from_the_real_brid
 
 
 @pytest.fixture(autouse=True)
+def _owner_backfill_steady_state(monkeypatch):
+    """Every test starts in the service's steady state: the one-time owner backfill is done (``memory_service`` done-bool True, no
+    chain registered), so provenance lookups go straight to the strict owner listing. Tests of the window before it set it back."""
+    try:
+        import memory_service
+    except Exception:  # noqa: BLE001 - a slim lane without the memory service
+        yield
+        return
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", True)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_RUNNER", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_TASK", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_FAILED_AT", None)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def reminder_scan_unlocked_shim(monkeypatch):
     """Most reminder suites hand ``schedule_due_reminder`` a fake db with no ``transaction`` and there is no pool: let them run it
     unlocked, LOUDLY (a CRITICAL log). The service never sets this; the suites that prove the lock turn it back off."""
