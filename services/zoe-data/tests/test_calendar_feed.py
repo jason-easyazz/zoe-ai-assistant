@@ -725,6 +725,62 @@ def test_forgetting_a_master_shields_its_whole_series(db):
 
 
 @needs_ics
+def test_the_forget_count_is_batched_like_the_delete(db, monkeypatch):
+    """Verifying a long series must never bind every id in one statement (the driver's argument limit rolls the forget back).
+    With the chunk size patched small the count runs in several statements and the total is right. Control: one statement fails."""
+    a = account()
+    master = vevent("long@example.test", "Long series", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=DAILY;COUNT=40")
+    ovs = [vevent("long@example.test", f"Override {i}", f"201612{10 + i}T030000Z".replace("2016", "2026"),
+                  f"202612{10 + i}T040000Z", rid=f"202612{10 + i}T010000Z") for i in range(7)]
+    sync(a, Feed(ics(master, *ovs)))
+    assert db.one("SELECT COUNT(*) FROM events") == 8
+    monkeypatch.setattr(feed, "BATCH", 3)
+    seen = []
+    real = db.execute
+
+    def spy(sql, params=()):
+        if sql.startswith("SELECT COUNT(*) FROM events WHERE id IN"):
+            seen.append(len(params) - 1)
+        return real(sql, params)
+    monkeypatch.setattr(db, "execute", spy)
+    assert run(feed.forget_feed_event("ann", eid(db, "Long series"))).done is True
+    assert seen == [3, 3, 2] and db.one("SELECT COUNT(*) FROM events") == 0
+
+
+@needs_ics
+def test_forgetting_an_override_keeps_its_original_occurrence_out_across_syncs(db):
+    """A forgotten RECURRENCE-ID override must not bring the master's original occurrence back, now or after a re-sync of the
+    feed (which re-delivers the master without that EXDATE). Other occurrences are untouched."""
+    async def week():
+        async with feed._db() as d:
+            return await calendar_read.events_in_window(d, "ann", "2026-12-01", "2026-12-31")
+
+    def shown():
+        return sorted((o["date"], o["title"]) for o in run(week()))
+    a = account()
+    master = vevent("wk@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY")
+    moved = vevent("wk@example.test", "Swim moved", "20261218T030000Z", "20261218T040000Z", rid="20261217T010000Z")
+    f = Feed(ics(master, moved))
+    sync(a, f)
+    before = shown()
+    assert ("2026-12-17", "Weekly swim") not in before and ("2026-12-18", "Swim moved") in before
+    assert run(feed.forget_feed_event("ann", eid(db, "Swim moved"))).done is True
+    after = shown()
+    assert not any(t == "Swim moved" for _, t in after) and ("2026-12-17", "Weekly swim") not in after
+    assert {x for x in before if x[1] == "Weekly swim"} - {x for x in after if x[1] == "Weekly swim"} == set()
+    assert ("2026-12-10", "Weekly swim") in after and ("2026-12-24", "Weekly swim") in after
+    f.honour_etag = False
+    master2 = vevent("wk@example.test", "Weekly swim", "20261203T010000Z", "20261203T020000Z", rrule="FREQ=WEEKLY",
+                     location="Pool B", seq=1)           # the master CHANGED, so the sync rewrites its row (and its exdates)
+    f.body = ics(master2, moved, vevent("n@example.test", "Another"))
+    sync(a, f)
+    assert db.one("SELECT location FROM events WHERE title = 'Weekly swim'") == "Pool B"
+    again = shown()
+    assert ("2026-12-17", "Weekly swim") not in again and not any(t == "Swim moved" for _, t in again)
+    assert ("2026-12-10", "Weekly swim") in again and ("2026-12-24", "Weekly swim") in again
+
+
+@needs_ics
 def test_forget_shield_negative_control(db, monkeypatch):
     a = account()
     f = Feed(ics(*THREE))

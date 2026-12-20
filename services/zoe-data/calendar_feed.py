@@ -537,6 +537,58 @@ async def _delete_rows(db, user_id: str, ids: list) -> int:
     return n
 
 
+async def _count_rows(db, user_id: str, ids: list) -> int:
+    """How many of the member's rows among ``ids`` are still there, in ``BATCH``-sized statements (the same bound as ``_delete_rows``:
+    one statement over every id of a long series would pass the driver's bind-argument limit and roll the forget back). An empty
+    list is already gone: ``IN ()`` is invalid on Postgres."""
+    left = 0
+    for i in range(0, len(ids), BATCH):
+        chunk = [str(x) for x in ids[i:i + BATCH]]
+        ph = ", ".join("?" for _ in chunk)
+        cur = await db.execute(f"SELECT COUNT(*) FROM events WHERE id IN ({ph}) AND user_id = ?", (*chunk, user_id))
+        left += int((await cur.fetchone())[0] or 0)
+    return left
+
+
+def _with_exdates(raw: Any, dates: "set[str]") -> str:
+    """The master's ``exdates`` JSON with the forgotten occurrences' dates added (sorted, no duplicates by date)."""
+    have = calendar_read._dates(raw)
+    cur = []
+    try:
+        loaded = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        cur = list(loaded) if isinstance(loaded, list) else []
+    except ValueError:
+        cur = []
+    add = [d for d in sorted(dates) if (_d(d) not in have)]
+    return json.dumps(cur + add)
+
+
+async def _exclude_occurrence(db, user_id: str, cal_id: Any, ext: str, rid: str) -> None:
+    """A forgotten RECURRENCE-ID override leaves its ORIGINAL occurrence to the master's rule (the read side suppresses a master's
+    occurrence only while an override row exists). So the occurrence's date goes onto the stored master's ``exdates`` in the same
+    transaction; ``_forgotten_exdates`` keeps it there across every later sync of the feed."""
+    d = _d(rid)
+    if d is None or not cal_id:
+        return
+    cur = await db.execute("SELECT id, exdates FROM events WHERE user_id = ? AND calendar_id = ? AND external_uid = ? "
+                           "AND COALESCE(recurrence_id, '') = ''", (user_id, cal_id, ext))
+    for mid, ex in await cur.fetchall():
+        await db.execute("UPDATE events SET exdates = ? WHERE id = ? AND user_id = ?",
+                         (_with_exdates(ex, {d.isoformat()}), mid, user_id))
+
+
+def _forgotten_exdates(user_id: str, wanted: frozenset, local: frozenset, plan: dict, uid: str) -> "set[str]":
+    """The dates of this feed's overrides of ``uid`` that the member forgot (ledger or local marker): the master refresh must not
+    bring those occurrences back from its rule."""
+    out = set()
+    for k in plan:
+        if k[0] == uid and k[1] and (_shielded(user_id, wanted, k) or _locally_forgotten(user_id, local, k)):
+            d = _d(k[1])
+            if d is not None:
+                out.add(d.isoformat())
+    return out
+
+
 async def _link_members(db, event_id: str, attendees: list) -> None:
     """``event_attendees.member_user_id`` for an attendee whose email is a household member's own (``member_identities``)."""
     import member_identities as mi
@@ -851,7 +903,8 @@ async def _sync_once(account_id: str, fetcher: Fetcher, *, run_mode: Optional[st
         cal_id = cal_row["id"] if cal_row else await _gated(run, lambda db, _w: _ensure_calendar(db, uid, account_id, now))
         if local_sup:
             rep.counts["suppressed"] = rep.counts.get("suppressed", 0) + len(local_sup)
-        await _write_items(run, uid, cal_id, {k: v for k, v in items.items() if k not in local_sup}, stored, now, rep)
+        await _write_items(run, uid, cal_id, {k: v for k, v in items.items() if k not in local_sup}, stored, now, rep,
+                           plan=items)
         if guard and not confirmed:
             # the body's changes to surviving events are already written, so the accepted validators and digest are dropped:
             # on recovery the provider cannot answer 304 against them, the next fetch is unconditional and reconciles in full
@@ -912,7 +965,8 @@ async def _mark_success(db, calendar_id: str, cursor: dict, now: datetime, statu
                      (json.dumps(dict(cursor, v=PARSER_VERSION), sort_keys=True), stamp, stamp, status, stamp, calendar_id))
 
 
-async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stored: dict, now: datetime, rep: SyncReport) -> None:
+async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stored: dict, now: datetime, rep: SyncReport,
+                       plan: Optional[dict] = None) -> None:
     """Masters, then overrides, in batches; each batch one gated + fenced transaction that re-reads the forget shield."""
     c = rep.counts
     stamp = _iso(now)
@@ -934,6 +988,11 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
                 proposed = s["id"] if s else str(uuid.uuid4())
                 values = dict(it.values, id=proposed, user_id=user_id, source=SOURCE, read_only=1, deleted=0,
                               account_generation=run.generation, last_synced_at=stamp, content_hash=it.hash)
+                if not it.key[1]:
+                    gone_dates = _forgotten_exdates(user_id, wanted, local, plan if plan is not None else items, it.key[0])
+                    if gone_dates:        # a forgotten override's original occurrence stays out of the master's rule
+                        base = dict(it.values, exdates=_with_exdates(it.values.get("exdates"), gone_dates))
+                        values.update(exdates=base["exdates"], content_hash=content_hash(base, it.attendees, it.alarms))
                 # the STORED row's id, re-read in this transaction: another sync may have created the row since ``stored`` was read
                 got, eid = await ca.upsert_row(
                     db, "events", match={"calendar_id": cal_id, "user_id": user_id, "external_uid": it.key[0],
@@ -996,12 +1055,9 @@ async def forget_feed_event(user_id: str, event_id: str) -> FeedForget:
                 else:
                     ids = [event_id]
                 n = await _delete_rows(db, user_id, ids)
-                if not ids:          # the master went while this waited at the gate: already gone (and ``IN ()`` is invalid on Postgres)
-                    left = 0
-                else:
-                    ph = ", ".join("?" for _ in ids)
-                    cur = await db.execute(f"SELECT COUNT(*) FROM events WHERE id IN ({ph}) AND user_id = ?", (*ids, user_id))
-                    left = int((await cur.fetchone())[0] or 0)
+                if rid is not None:
+                    await _exclude_occurrence(db, user_id, cal_id, ext, rid)
+                left = await _count_rows(db, user_id, ids)
     logger.info("CALENDAR_FEED forget rows=%d left=%d permanent=%s", n, left, bool(durable))
     return FeedForget(left == 0, bool(durable))          # done only when the member's row (and its series) is really gone
 
