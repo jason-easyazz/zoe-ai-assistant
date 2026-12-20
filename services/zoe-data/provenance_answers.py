@@ -575,7 +575,8 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
 
     OWNERSHIP BEFORE ANY READ (as ``memory_space._walk``): the id comes from a reply record, and a reply can stand on a note another
     member shared, so it is read ONLY through the owner-scoped single-row read ``get_own_row_strict(row_id, user_id=...)``: ONE
-    store call with the id AND ``user_id`` matching exactly (never ``wing``), so another member's row with that id - its words and
+    store call with the id AND the owner filter ``memory_service.own_row_where`` (exact ``user_id``, or exactly blank ``user_id`` on
+    the asker's exact ``wing``; never ``wing`` alone), so another member's row with that id - its words and
     its metadata - is never loaded, and no other row of the member's is read either. The row is then confirmed by :func:`_owns`,
     the rule every other ownership check here uses. RAISES on a store failure or a store without that read (callers answer
     "couldn't reach my memory", never "it's gone"). The wait below and the read share ONE read budget. Until the one-time owner

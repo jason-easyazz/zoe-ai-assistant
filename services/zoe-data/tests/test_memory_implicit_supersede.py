@@ -184,9 +184,9 @@ def test_ab_scenario_supersedes_old_race_and_card_shows_10k(monkeypatch, caplog)
     assert old_meta["status"] == "superseded"                     # kept, never deleted
     assert old_meta["superseded_by_id"] == new_id                 # the replacement, not the tombstone
     assert isinstance(old_meta["invalid_at"], float)
-    assert new["supersedes_id"] == old and new["valid_from"] == new["added_ts"]
+    assert new["supersedes_id"] == old and new["valid_from"] == new["said_at"] <= new["added_ts"]   # flag on: the turn's time is stamped
     assert tomb["memory_type"] == "state_change" and "state_change" in tomb["tags"].split(",")
-    assert new["memory_type"] == "event" and tomb["valid_from"] == tomb["added_ts"]
+    assert new["memory_type"] == "event" and tomb["valid_from"] == tomb["said_at"] <= tomb["added_ts"]
     assert col.rows[home][1]["status"] == col.rows[cello][1]["status"] == "approved"
     assert f"MEMORY_SUPERSEDE user={UID} cue=change of plan superseded=1 new={new_id[:8]}" in caplog.text
 
