@@ -3799,9 +3799,14 @@ class NightWindow(bk.Window):
         if not self.dry:
             try:
                 self.cfg.report_dir.mkdir(parents=True, exist_ok=True)
-                (self.cfg.report_dir / "ALARM").write_text("\n".join(lines) + "\n")
+                (self.cfg.report_dir / self.alarm_name()).write_text("\n".join(lines) + "\n")
             except OSError as exc:
-                self.log(f"could not write the ALARM file: {exc}")
+                self.log(f"could not write the {self.alarm_name()} file: {exc}")
+
+    def alarm_name(self) -> str:
+        """The restore alarm's file: a daytime rehearsal's failed restore is just as loud (same lines, same exit) but goes to its OWN ``ALARM-rehearsal``, never over a real night's
+        ``ALARM`` (scripts/AGENTS.md: the night's alarm evidence survives a rehearsal)."""
+        return "ALARM-rehearsal" if self.cfg.rehearse_night else "ALARM"
 
     def night_lost_alarm(self) -> None:
         """A night in which the 12B never loaded (after the one retry) leaves the same morning ALARM file a failed restore does, so it cannot pass as a quiet night. Zoe herself is back

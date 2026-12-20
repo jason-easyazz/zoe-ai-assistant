@@ -130,6 +130,27 @@ def test_a_load_failure_takes_the_same_fallbacks_restores_and_leaves_the_breaker
     assert any(not r["ok"] for r in w.rec["rehearsal_load"])
 
 
+def test_a_rehearsal_whose_restore_fails_is_loud_in_its_own_alarm_and_leaves_the_nights_alarm_byte_for_byte(tmp_path):
+    w, host, cfg = rehearsal(tmp_path, unhealthy=(nw.KOKORO,))
+    cfg.report_dir.mkdir(parents=True, exist_ok=True)
+    real = b"*** NIGHT WINDOW RESTORE FAILED ***\nrun night-0001: still down or unhealthy: example-unit\n"
+    (cfg.report_dir / "ALARM").write_bytes(real)
+    assert w.run() == nw.EXIT_RESTORE_FAILED and not w.restore_ok                            # the same exit as a night's failed restore
+    assert (cfg.report_dir / "ALARM").read_bytes() == real                                   # the real night's evidence survives untouched
+    own = (cfg.report_dir / "ALARM-rehearsal").read_text()
+    assert own.startswith("*** NIGHT WINDOW RESTORE FAILED ***") and nw.KOKORO in own and w.run_id in own
+
+
+def test_red_control_a_real_nights_failed_restore_still_writes_the_alarm(tmp_path):
+    w, host, cfg = P.night(tmp_path, "26b-tuned", cfg_kw=kw(tmp_path), job_s=60.0, unhealthy=(nw.KOKORO,))
+    cfg.report_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.report_dir / "ALARM").write_text("an older alarm\n")
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    alarm = (cfg.report_dir / "ALARM").read_text()
+    assert alarm.startswith("*** NIGHT WINDOW RESTORE FAILED ***") and nw.KOKORO in alarm and w.run_id in alarm
+    assert not (cfg.report_dir / "ALARM-rehearsal").exists()
+
+
 @pytest.mark.parametrize("hh,mm", [(1, 50), (2, 30), (4, 30), (6, 59), (1, 0), (0, 20)])
 def test_the_rehearsal_refuses_the_night_and_the_voice_test_hours_before_anything_is_stopped(tmp_path, hh, mm):
     w, host, cfg = rehearsal(tmp_path, start=at(hh, mm))                                       # 01:00 and 00:20: its 95-min cap would still run at 01:50
