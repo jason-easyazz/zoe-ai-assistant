@@ -861,8 +861,11 @@ def reply(res: Result, topic: str) -> str:
         return (f"That touches {res.found} things I've saved, so I haven't forgotten any of it. "
                 "Tell me which part (a few more words) and I'll forget just that.")
     if not res.found:
-        if res.turns_retracted or res.words_erased or res.finished_earlier or res.ambient_erased:
-            # it was said but not filed yet (the capture runs minutes behind): it is forgotten, never "nothing saved" (QA round 8)
+        if (res.turns_retracted or res.words_erased or res.finished_earlier or res.ambient_erased
+                or getattr(res, "walk_incomplete", False)):
+            # it was said but not filed yet (the capture runs minutes behind): it is forgotten, never "nothing saved" (QA round 8).
+            # ``walk_incomplete`` without ``store_down``: the last attempt of a resumed forget, whose earlier attempts archived (and
+            # this one may have erased) its rows: something WAS changed, never "nothing was changed"
             return "Done — I've forgotten what you told me about that, so it won't be kept. Nothing else was changed."
         return "I couldn't find anything saved about that, so nothing was changed."
     if res.failed and not res.forgotten:

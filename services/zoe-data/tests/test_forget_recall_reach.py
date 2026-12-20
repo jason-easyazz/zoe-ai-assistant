@@ -892,8 +892,12 @@ def test_discovered_hidden_history_goes_downstream_one_batch_per_attempt(svc, mo
     assert max(per_attempt["plan"]) <= 256 and max(per_attempt["erase"]) <= 256, per_attempt
     assert max(per_attempt["archive"]) <= 256, per_attempt
     assert len(replies) > 1 and set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY}, replies
-    assert not res.store_down and replies[-1] != forget_topic.UNFINISHED_REPLY, replies
+    # the last attempt only erased archived rows (found 0): its reply is the finished one, never "nothing was changed". Control: the
+    # reply before this fix said "I couldn't find anything saved about that, so nothing was changed."
+    assert not res.store_down and res.found == 0 and replies[-1].startswith("Done"), replies
     assert set(dup_ids) | {"r-a"} <= set(erased)
     assert not (set(dup_ids) | {"r-a"}) & set(svc._col.rows)
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     assert not forget_topic._RESUME
+    again = asyncio.run(forget_topic.forget(svc, A, TOPIC))      # truly nothing left: still says so
+    assert forget_topic.reply(again, TOPIC) == "I couldn't find anything saved about that, so nothing was changed.", again
