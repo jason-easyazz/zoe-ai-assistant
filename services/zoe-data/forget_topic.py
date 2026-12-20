@@ -342,7 +342,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         import value_correction
 
         indexed = list(hits.values())
-        found = await exact_words.words_plan(user_id, [*said, *indexed], list(hits))
+        found = await exact_words.words_plan(user_id, [*said, *indexed], list(hits), night=True)
         found["notes"] = await conversation_notes.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
         import ambient_forget
 
@@ -424,6 +424,11 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             pass
         res.store_down = True
         return res
+    # what Zoe DERIVED from those turns and rows is OWED before the first of them goes (durable, no words): an interruption or an
+    # early return below leaves the marker, and the retry clears those stores although the turns that identify the copies are gone
+    import memory_forget_cascade
+
+    await memory_forget_cascade.owe_derived(user_id)
     try:
         # the words before the rows, like every forget: the in-flight capture of those turns cannot land
         res.turns_retracted, res.words_erased = await _erase_words(user_id, groups)
@@ -450,6 +455,14 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         plan.failed()
         ambient_down = True
         logger.warning("forget_topic: ambient memory erase failed (%s)", type(exc).__name__)
+    # what Zoe DERIVED from those turns and rows (summaries, loops, queued lines, promises, night notes): a topic forget writes no
+    # ledger entry, so nothing walls them at serve time. Before the archive, so the member's repeat still finds the rows; a half
+    # that failed has left its own durable marker (memory_forget_cascade.forget_derived).
+    if not (await memory_forget_cascade.forget_derived(user_id, turn_texts + row_texts,
+                                                       also=lambda text: row_matches(groups, text))).complete:
+        plan.failed()
+        res.store_down = True
+        return res
     archived: list = []
     for r in rows:
         try:

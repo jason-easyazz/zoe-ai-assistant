@@ -3067,6 +3067,11 @@ class MemoryService:
         self._drop_pending_ticks(user_id=user_id)
         self._require(user_id, "user_id is required")
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "delete_user")
+        try:    # the brain's own session history of this member's conversations is not reused either (forget_session; never raises)
+            import forget_session
+            await forget_session.rotate(user_id)          # the file is written on its writer thread, never on the event loop
+        except Exception:  # noqa: BLE001
+            pass
         # The durable erase WATERMARK before anything is erased (erase_watermark: memory_forgotten, no text): every transcript miner,
         # in this process or another, skips the member's turns at or before it. Fail closed: no mark, nothing erased (caller retries).
         track_state = _erase_watermark.commitments_on()     # the ONE flag read of this delete (no import): off = the marks exactly as before
@@ -4917,6 +4922,9 @@ class MemoryService:
                 # via omi_review_apply.unwrite) says so - the gate is not reentrant, and taking it again here would hang that forget
                 import memory_value_registry
                 await memory_value_registry.erase_for_rows(user_id, want, gate_held=gate_held)
+                # ... and the per-person lines written beside these rows (activities, dates, gift ideas, bucket list: by mem_id)
+                import person_extractor
+                await person_extractor.erase_for_rows(user_id, want)
             except Exception as exc:
                 raise MemoryServiceError(f"erase_rows failed: {exc}") from exc
         lock = contextlib.nullcontext() if lock_held else self._user_locks.setdefault(user_id, asyncio.Lock())
