@@ -5836,7 +5836,7 @@
         window.ZoePanelCard.injectStyle(document);
         var was=o.textContent,cls=o.className;
         o.textContent='';o.classList.remove('long');o.classList.add('card');o.appendChild(el);
-        if(el.scrollHeight>el.clientHeight+1){o.textContent=was;o.className=cls;return false;}   // does not fit: the text stays
+        if(el.scrollHeight>el.clientHeight+1||el.scrollWidth>el.clientWidth+1){o.textContent=was;o.className=cls;return false;}   // does not fit: the text stays
         _voiceScreen=true;armAutoHome();
         return true;
       }catch(e){return false;}
@@ -6225,7 +6225,7 @@
 <script src="/js/touch-voice-session.js?v=vs-7"></script>
 <script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-composed-card.js?v=pc-2"></script>
+<script src="/js/touch-composed-card.js?v=pc-3"></script>
 <script src="/js/touch-ui-executor.js?v=estate-16-panel-card"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>
 </body>

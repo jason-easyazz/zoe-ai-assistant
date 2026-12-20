@@ -16,7 +16,7 @@
  *     path never wakes, navigates or lights the panel (the idle screen stays dark).
  *   Part C (wiring): the script tag, its order before the executor, and the executor's panel-named relay.
  * Negative controls: the same suite is run against deliberately broken copies of the module, the page and the
- * executor, and MUST go red for each (NC1-NC25 below; invented data only: this repo is public).
+ * executor, and MUST go red for each (NC1-NC27 below; invented data only: this repo is public).
  */
 const fs = require('fs');
 const path = require('path');
@@ -261,6 +261,9 @@ function runSuite(modSrc, html, execSrc) {
     const tones = M.CSS.match(/\.pcd-t-[a-z]+\{[^}]*\}/g) || [];
     return tones.length === 5 && tones.every((t) => !/,\s*(?!transparent\b|currentColor\b)[a-zA-Z]+\)/.test(t));
   });
+  check('A11 answer text is never cut: no ellipsis, clamp or no-wrap; row titles wrap', () =>
+    !/text-overflow|line-clamp|ellipsis|white-space:nowrap/.test(M.CSS) && /\.pcd-rowmain\{[^}]*overflow-wrap:anywhere/.test(M.CSS)
+    && !/\.(?:slice|substring|substr)\(/.test(modSrc.replace(/\/\*[\s\S]*?\*\//g, '')));
   check('A9 rows are not tappable', () => all(M.build(ONE_OF_EACH.ListRow, makeDoc(), { say() {} })).every((n) => !n._on.click));
 
   // Part B: the estate
@@ -321,10 +324,16 @@ function runSuite(modSrc, html, execSrc) {
     const PC = e.window.ZoePanelCard, build = PC.build;
     PC.build = (...a) => Object.assign(build(...a), { scrollHeight: 520, clientHeight: 430 });   // laid out taller than the card
     const ok = e.V.card({ tree: STEPS_TREE });
+    const w = bootEstate(html, modSrc);
+    w.turn(HEARD, REPLY);
+    const PW = w.window.ZoePanelCard, bw = PW.build;
+    PW.build = (...a) => Object.assign(bw(...a), { scrollHeight: 430, clientHeight: 430, scrollWidth: 1100, clientWidth: 920 });   // wider
+    const wide = w.V.card({ tree: STEPS_TREE });
+    if (wide !== false || w.card() || w.out().textContent !== REPLY) return false;
     const e2 = bootEstate(html, modSrc);
     e2.turn(HEARD, REPLY);
     const P2 = e2.window.ZoePanelCard, b2 = P2.build;
-    P2.build = (...a) => Object.assign(b2(...a), { scrollHeight: 430, clientHeight: 430 });   // control: the same card fits
+    P2.build = (...a) => Object.assign(b2(...a), { scrollHeight: 430, clientHeight: 430, scrollWidth: 920, clientWidth: 920 });   // control: it fits
     return ok === false && !e.card() && e.out().textContent === REPLY && !e.out().classList.contains('card')
       && e2.V.card({ tree: STEPS_TREE }) === true && !!e2.card();
   });
@@ -399,7 +408,9 @@ const CONTROLS = [
   ['NC4 images may be cross-origin', () => [swap(MOD_SRC, "v.charAt(0) !== '/' || v.charAt(1) === '/') return false;", "false) return false;"), HOME, EXEC]],
   ['NC23 an image path may carry a tab or newline', () => [swap(MOD_SRC, "if (/[\\u0000-\\u001f\\u007f\\\\]/.test(v)) return false;", ""), HOME, EXEC]],
   ['NC24 a tone mixes in a fixed named colour', () => [swap(MOD_SRC, "var(--cat-work,var(--accent))", "cyan"), HOME, EXEC]],
-  ['NC25 a card that does not fit replaces the text anyway', () => [MOD_SRC, swap(HOME, "if(el.scrollHeight>el.clientHeight+1){o.textContent=was;o.className=cls;return false;}", ""), EXEC]],
+  ['NC25 a card that does not fit replaces the text anyway', () => [MOD_SRC, swap(HOME, "if(el.scrollHeight>el.clientHeight+1||el.scrollWidth>el.clientWidth+1){o.textContent=was;o.className=cls;return false;}", ""), EXEC]],
+  ['NC26 a card too wide for the panel replaces the text anyway', () => [MOD_SRC, swap(HOME, "||el.scrollWidth>el.clientWidth+1", ""), EXEC]],
+  ['NC27 a row title is ellipsized', () => [swap(MOD_SRC, ".pcd-rowmain{flex:1;min-width:0;overflow-wrap:anywhere}", ".pcd-rowmain{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"), HOME, EXEC]],
   ['NC5 the row bound is gone', () => [swap(MOD_SRC, 'n.rows > BOUNDS.rows || ', ''), HOME, EXEC]],
   ['NC6 text is written as markup', () => [swap(MOD_SRC, 'e.textContent = String(text);', 'e.innerHTML = String(text);'), HOME, EXEC]],
   ['NC7 the card scrolls inside', () => [swap(MOD_SRC, 'max-height:430px;overflow:hidden;', 'max-height:430px;overflow:auto;'), HOME, EXEC]],
