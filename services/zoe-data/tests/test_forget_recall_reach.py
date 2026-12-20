@@ -423,7 +423,7 @@ def test_a_large_match_set_reads_its_rows_on_the_loop_only_within_the_allowance(
         return [_Counted(r.id, r.text, r.metadata, r.score) for r in await real_list(**kw)]
 
     monkeypatch.setattr(svc, "list_by_status", counted)
-    n = 4 * pa.TWIN_INLINE_WORK
+    n = 3 * pa.TWIN_INLINE_WORK               # more than the allowance, within one batch (STEP_ROWS)
     _seed(svc, "r-said", SAID)
     for i in range(n):
         _seed(svc, f"r-value-{i:03d}", f"User's favorite tea is Earl Grey, invented note {i}.")   # found by the FIRST lookup
@@ -471,7 +471,8 @@ def test_the_walk_reaches_a_twin_of_a_row_it_discovered(svc):
 
 def test_an_incomplete_walk_with_erase_on_keeps_its_resume_point_and_the_repeat_finishes(svc, monkeypatch):
     """Physical erase ON and the walk's work cap hit mid-walk (after the first round, before the discovered row is walked from):
-    the found rows are archived but NOT erased, the reply is the unfinished one, and the repeat walks from them and reaches the
+    the found rows are archived, the one not yet walked from (``r-old``) is NOT erased (the walked ``r-new`` may be: its finds are
+    all known), the reply is the unfinished one, and the repeat walks from them and reaches the
     rest; only then is it done, with every version erased. Control: erasing on the incomplete walk (the reviewed code) erased the
     resume point, so the repeat found nothing, said nothing was left, and ``r-old-twin`` stayed approved."""
     import memory_space
@@ -491,9 +492,9 @@ def test_an_incomplete_walk_with_erase_on_keeps_its_resume_point_and_the_repeat_
     monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", approved)       # round one (1 row) fits; round two (2 rows) does not
     first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert first.store_down and forget_topic.reply(first, TOPIC) == forget_topic.UNFINISHED_REPLY, first
-    assert {svc._col.rows[r][1]["status"] for r in ("r-new", "r-old")} == {"archived"}        # hidden, still there to walk from
+    assert svc._col.rows["r-old"][1]["status"] == "archived"        # hidden, still there to walk from
     assert svc._col.rows["r-old-twin"][1]["status"] == "approved"
-    assert not {"r-new", "r-old"} & {i for batch in erased for i in batch}, erased
+    assert "r-old" not in {i for batch in erased for i in batch}, erased
     monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", real_limit)
     second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert not second.store_down and forget_topic.reply(second, TOPIC) != forget_topic.UNFINISHED_REPLY, second
@@ -660,6 +661,115 @@ def test_the_same_turn_twin_filter_spends_the_shared_allowance(svc, monkeypatch)
     assert not res.store_down and res.forgotten == 81, res
 
 
+def _physical_erase(svc, monkeypatch) -> list:
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    erased: list = []
+
+    async def erase_rows(user_id, ids, **_kw):        # the store's eraser, in memory: the rows leave the collection
+        erased.extend(ids)
+        svc._col.delete(ids=list(ids))
+        return {"physical": {"ok": True}}
+
+    monkeypatch.setattr(svc, "erase_rows", erase_rows)
+    return erased
+
+
+def test_many_rows_go_downstream_one_batch_per_attempt(svc, monkeypatch):
+    """Ruling 2026-12-20: one attempt hands at most ``STEP_ROWS`` rows to the correction clears, the derived-copy step and the value
+    registry (and archives exactly those); the rest stay for the repeat, the reply is the unfinished line until every row has gone
+    through, and no row is archived twice. 600 spelling-only rows (not in main's cap count): three attempts. Control: with the cap
+    removed the first attempt passed all 600 rows downstream."""
+    import memory_forget_cascade
+    import memory_value_registry
+    import value_correction
+
+    seen = {"in_texts": [], "derived": [], "registry": []}
+    real_in, real_derived, real_registry = (value_correction.forget_in_texts, memory_forget_cascade.forget_derived,
+                                            memory_value_registry.erase_topic)
+
+    def in_texts(user_id, texts):
+        seen["in_texts"].append(len(list(texts)))
+        return real_in(user_id, texts)
+
+    async def derived(user_id, texts, **k):
+        seen["derived"].append(len(list(texts)))
+        return await real_derived(user_id, texts, **k)
+
+    async def registry(user_id, **k):
+        seen["registry"].append(len(list(k.get("row_ids") or ())))
+        return await real_registry(user_id, **k)
+
+    monkeypatch.setattr(value_correction, "forget_in_texts", in_texts)
+    monkeypatch.setattr(memory_forget_cascade, "forget_derived", derived)
+    monkeypatch.setattr(memory_value_registry, "erase_topic", registry)
+    archived: list = []
+    real_review = svc.review
+
+    async def review(rid, **k):
+        archived.append(rid)
+        return await real_review(rid, **k)
+
+    monkeypatch.setattr(svc, "review", review)
+    n = 600
+    for i in range(n):
+        _seed(svc, f"r-us-{i:03d}", f"User's favorite tea is Earl Grey, invented cup {i}.")
+    _seed(svc, "r-control", CONTROL)
+    replies = []
+    for _attempt in range(3):
+        for k in seen:
+            seen[k].clear()
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        assert seen["registry"] and max(seen["registry"]) <= 256, seen          # the ruling's STEP_ROWS
+        assert max(seen["in_texts"]) <= 256 + 6 and max(seen["derived"]) <= 256 + 6, seen    # (+ at most _MAX_TURNS turns)
+    assert replies[:2] == [forget_topic.UNFINISHED_REPLY] * 2 and replies[2].startswith("Done"), replies
+    assert sorted(archived) == sorted(f"r-us-{i:03d}" for i in range(n)), (len(archived), len(set(archived)))
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert not forget_topic._RESUME
+
+
+def _seed_ladder(svc, pairs: int) -> list:
+    """A closure the walk can only take one row at a time: the topic row ``r-a`` supersedes ``r-p0``; each ``r-p{i}`` (superseded) has
+    a same-turn approved twin ``r-q{i}``, which supersedes ``r-p{i+1}``. No row but ``r-a`` holds a topic word or value."""
+    _seed(svc, "r-a", SAID, supersedes_id="r-p0", user_turn_id="turn-a")
+    ids = ["r-a"]
+    for i in range(pairs):
+        _seed(svc, f"r-p{i}", f"User drinks invented blend {i} every morning.", status="superseded",
+              superseded_by_id="r-a" if i == 0 else f"r-q{i - 1}", user_turn_id=f"turn-{i}")
+        _seed(svc, f"r-q{i}", f"User drinks invented blend {i} each morning.", user_turn_id=f"turn-{i}",
+              **({"supersedes_id": f"r-p{i + 1}"} if i + 1 < pairs else {}))
+        ids += [f"r-p{i}", f"r-q{i}"]
+    _seed(svc, "r-control", CONTROL, user_turn_id="turn-control")
+    return ids
+
+
+def test_a_closure_larger_than_the_known_cap_finishes_with_every_version_erased(svc, monkeypatch):
+    """Ruling 2026-12-20: the known-rows cap never evicts an un-walked row (that was a false "done"). Cap 8, a 31-row closure, physical
+    erase on, and a work cap of about a dozen walks per attempt: every attempt but the last says the unfinished line, the last says
+    done, and every version is erased. Control: the old eviction (truncate the known set to the newest 8, no admission rule, hold
+    every row of an unfinished walk) dropped walked rows that were archived but held, so "done" was said with them still stored."""
+    import memory_space
+
+    erased = _physical_erase(svc, monkeypatch)
+    ids = _seed_ladder(svc, 15)
+    monkeypatch.setattr(forget_topic, "RESUME_MAX_IDS", 8)
+    approved = sum(1 for _t, m in svc._col.rows.values() if m["status"] == "approved")
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", 12 * approved)
+    replies = []
+    for _attempt in range(20):
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        if not res.store_down:
+            break
+        assert all(len(v["known"]) <= 8 for v in forget_topic._RESUME.values()), forget_topic._RESUME
+    assert not res.store_down and len(replies) > 2, replies
+    assert set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY}, replies
+    assert not set(ids) & set(svc._col.rows), sorted(set(ids) & set(svc._col.rows))
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert set(ids) <= set(erased)
+    assert not forget_topic._RESUME
+
+
 def test_a_member_delete_drops_the_members_resume_state():
     forget_topic._RESUME.clear()
     forget_topic._remember((A, ("tea",)), ["r-1"], set())
@@ -670,9 +780,16 @@ def test_a_member_delete_drops_the_members_resume_state():
 
 
 def test_the_resume_state_is_bounded():
+    """The per-topic bound is the walk's ADMISSION rule (``_admit_found``), never an eviction: storing drops no known id (an evicted
+    un-walked id would be a version the repeat never walks). The number of topics stays bounded."""
     forget_topic._RESUME.clear()
     forget_topic._remember((A, ("tea",)), [f"r-{i}" for i in range(forget_topic.RESUME_MAX_IDS + 10)], set())
-    assert len(forget_topic._RESUME[(A, ("tea",))]["known"]) == forget_topic.RESUME_MAX_IDS
+    assert len(forget_topic._RESUME[(A, ("tea",))]["known"]) == forget_topic.RESUME_MAX_IDS + 10
+    have, order, frontier, rows, hidden = set(), [f"r-{i}" for i in range(forget_topic.RESUME_MAX_IDS - 1)], [], [], []
+    two = [memory_service.MemoryRef(f"n-{i}", "invented", {"status": "approved"}) for i in range(2)]
+    assert not forget_topic._admit_found(two, have, order, frontier, rows, hidden)       # all or none: none, nothing changed
+    assert (have, frontier, rows, len(order)) == (set(), [], [], forget_topic.RESUME_MAX_IDS - 1)
+    assert forget_topic._admit_found(two[:1], have, order, frontier, rows, hidden) and len(order) == forget_topic.RESUME_MAX_IDS
     for i in range(forget_topic.RESUME_MAX_KEYS + 5):
         forget_topic._remember((f"m-{i}", ("tea",)), ["r-1"], set())
     assert len(forget_topic._RESUME) == forget_topic.RESUME_MAX_KEYS

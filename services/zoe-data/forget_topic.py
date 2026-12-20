@@ -41,11 +41,18 @@ MAX_ROWS = 12
 #: ``forget_user`` (a member delete) drops the member's entries.
 _RESUME: dict = {}
 RESUME_MAX_IDS = 5000
+#: the most found rows ONE attempt hands downstream (the correction clears, the derived-copy step, the value registry, the archive
+#: and the erase): the rest stay found (the lookup, or ``_RESUME``) and the member's repeat takes the next batch; until every row has
+#: gone through the reply is the unfinished line, never "Done". Bounds the other modules' per-row work on the event loop.
+STEP_ROWS = 256
 RESUME_MAX_KEYS = 512
 
 
-def _resume_entry(known: list, walked: set) -> dict:
-    known = list(dict.fromkeys(known))[-RESUME_MAX_IDS:]
+def _resume_entry(known: list, walked: set, drop: frozenset | set = frozenset()) -> dict:
+    """The entry ``_remember`` stores: every known id (never truncated: an un-walked id dropped here would be a version the repeat
+    never walks), minus ``drop`` (live topic matches outside this attempt's batch: the repeat's lookup finds them again). Its size
+    is bounded by the walk's admission rule (``_admit_found``: ``RESUME_MAX_IDS``)."""
+    known = [i for i in dict.fromkeys(known) if i not in drop]
     return {"known": known, "walked": [i for i in known if i in walked]}
 
 
@@ -283,28 +290,39 @@ def _frontier(order: list, by_id: dict, walked_ids: set) -> list:
     return [by_id[i] for i in order if i not in walked_ids]
 
 
-def _admit_found(found: list, have: set, order: list, frontier: list, rows: list, hidden: list) -> None:
+def _admit_found(found: list, have: set, order: list, frontier: list, rows: list, hidden: list) -> bool:
     """The walk's newly found rows (a row's twins and history) join its visited set, its order, its frontier and the rows (or the
-    already-hidden history). Mutates only the walk's own locals (run in ``_spend``, awaited: nothing else touches them meanwhile)."""
-    for h in found:
-        if h.id in have:
-            continue
+    already-hidden history) - ALL of them, or NONE when that would take the walk past ``RESUME_MAX_IDS`` known rows (False: the row
+    they came from is then NOT walked, and the repeat walks it again once finished rows have left the known set). Mutates only the
+    walk's own locals (run in ``_spend``, awaited: nothing else touches them meanwhile)."""
+    new = list({h.id: h for h in found if h.id not in have}.values())
+    if new and len(order) + len(new) > RESUME_MAX_IDS:
+        return False
+    for h in new:
         have.add(h.id)
         order.append(h.id)
         frontier.append(h)
         status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
         (hidden if status in ("archived", "rejected") else rows).append(h)
+    return True
 
 
-def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: bool, incomplete: bool) -> dict:
-    """Every per-row list the rest of the forget uses, built ONCE (run in ``_spend``): the rows' ids and texts, the name keys of
-    those texts (the pending-offer withdrawal's ``said``), the ids the plan parks, the held set and the resume entry. Pure."""
-    ids = [r.id for r in rows]
-    texts = [getattr(r, "text", "") or "" for r in rows]
-    hold = set(order) if walk_ran and incomplete else set()
-    return {"ids": ids, "texts": texts, "keys": set().union(*(name_keys(t) for t in texts)) if texts else set(),
+def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: bool, incomplete: bool,
+               step: int = 0, looked_up: int = 0) -> dict:
+    """Every per-row list the rest of the forget uses, built ONCE (run in ``_spend``): THIS attempt's batch (the first ``step`` rows,
+    ``STEP_ROWS``; ``more``: rows are left for the repeat), its ids and texts, the name keys of those texts (the pending-offer
+    withdrawal's ``said``), the ids the plan parks, the held set and the resume entry. ``looked_up``: how many of ``rows`` (a prefix)
+    came from the topic lookup. HELD (archived, never erased) are only the rows not yet walked from: a walked row's finds are all
+    known, so erasing it loses no resume point, and its leaving is what lets the known set shrink. Pure."""
+    batch = rows[:step] if step else list(rows)
+    ids = [r.id for r in batch]
+    texts = [getattr(r, "text", "") or "" for r in batch]
+    hold = set(order) - set(walked) if walk_ran and incomplete else set()
+    again = {r.id for r in rows[len(batch):looked_up]}       # live topic matches outside the batch: the repeat's lookup finds them
+    return {"batch": batch, "more": len(rows) > len(batch), "ids": ids, "texts": texts,
+            "keys": set().union(*(name_keys(t) for t in texts)) if texts else set(),
             "plan": [i for i in ids + [h.id for h in hidden] if i not in hold], "hold": hold,
-            "resume": _resume_entry(order, walked) if walk_ran else None}
+            "resume": _resume_entry(order, walked, again) if walk_ran else None}
 
 
 def _erase_list(archived: list, hidden: list, hold: set, carried: list) -> list:
@@ -498,8 +516,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # cannot complete never costs reach: what the topic lookup (and the walk so far) found is still forgotten (archived), and the
     # forget is then NOT confirmed (``store_down``) so the member's repeat finishes the rest: the parked plan is left parked, the
     # walk's state is remembered (``_RESUME``: every row it knows, and which it has walked from) until the whole forget succeeds, so
-    # the repeat CONTINUES the walk, and none of those rows is physically erased while the walk is unfinished (an erased row could
-    # not be walked from).
+    # the repeat CONTINUES the walk, and no row not yet walked from is physically erased while the walk is unfinished (an erased row
+    # could not be walked from; a walked row's finds are all known already). The known set never drops an un-walked row: a row whose
+    # finds would take it past ``RESUME_MAX_IDS`` is left un-walked and the attempt is unfinished (``_admit_found``); walked rows that
+    # were erased leave it, which is what makes room.
     # The walk is a CLOSURE: a row it discovers (a twin, an earlier version) is walked from in turn - a twin's own history, a
     # history row's own twin - until nothing new is found. The work cap (``TWIN_WORK_LIMIT``) bounds each ATTEMPT (every attempt
     # walks at least one row, and a walked row is never walked again), so a closure of any size finishes in a bounded number of
@@ -512,6 +532,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     walked_ids = set(state.get("walked") or ())
     resumed = bool(known_before)
     order: list = []                   # every row the walk knows (found, resumed or discovered), in order: its visited set
+    looked_up = len(rows)              # the topic lookup's rows (a prefix of ``rows``)
     walk_ran = bool(rows or known_before) and hasattr(svc, "list_all_rows_strict")
     if walk_ran:
         try:
@@ -549,18 +570,24 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                 found_twins = await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
                                                                 inline_budget=inline)
                 twins = await _spend(inline, len(found_twins), _same_turn_twins, r, found_twins)
+                if not await _spend(inline, len(twins) + len(chain), _admit_found, [*twins, *chain], have, order, frontier, rows,
+                                    hidden_history):
+                    reach_incomplete = True    # its finds would pass RESUME_MAX_IDS: not walked; the repeat walks it again
+                    logger.info("forget_topic: walk paused at the known-rows cap - forgetting what was found, not confirmed")
+                    break
                 walked += 1
                 walked_ids.add(r.id)
-                await _spend(inline, len(twins) + len(chain), _admit_found, [*twins, *chain], have, order, frontier, rows,
-                             hidden_history)
         except Exception as exc:  # noqa: BLE001
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True
         res.found = len(rows)
     # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``
     facts = await _spend(inline, len(order) + len(rows) + len(hidden_history), _row_facts, rows, hidden_history, order, walked_ids,
-                         walk_ran, reach_incomplete)
-    # an incomplete walk's rows (``hold``): archived (hidden from every read), erased only by a complete repeat
+                         walk_ran, reach_incomplete, STEP_ROWS, looked_up)
+    # THIS attempt's batch (``STEP_ROWS``): only these rows go downstream (the correction clears, the value registry, the derived
+    # copies, the archive and the erase), each step in its usual order; the rest are left for the repeat (unfinished until then)
+    rows, more_rows = facts["batch"], facts["more"]
+    # an incomplete walk's un-walked rows (``hold``): archived (hidden from every read), erased only once walked from
     hold_erase: set = facts["hold"]
     row_ids, row_texts = facts["ids"], facts["texts"]
     if walk_ran:
@@ -757,14 +784,14 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if (plan.has_failed or ambient_down) and not res.failed:
         res.store_down = True
         return res
-    if not res.failed and not reach_incomplete:
+    if not res.failed and not reach_incomplete and not more_rows:
         await plan.ok()      # every step confirmed: the plan leaves the park (any return above left it for the shadow's replay)
         _RESUME.pop(resume_key, None)      # the WHOLE forget succeeded (walk, derived copies, archive, erase): nothing to resume
     res.forgotten = len(archived)
     if archived:
         res.preview = _preview(archived[0].text)
-    if reach_incomplete:
-        res.store_down = True      # what was found is forgotten, but linked versions may remain: never "Done"
+    if reach_incomplete or more_rows:
+        res.store_down = True      # what was found is forgotten, but linked versions (or the next batch) remain: never "Done"
         res.walk_incomplete = True     # an attribute, not a field: the recorded Result shape (memory same-as-main) is main's
     try:    # instrument (counts only, read-only): corrections about the topic the in-process memory still holds (0 since #2487)
         import value_correction
