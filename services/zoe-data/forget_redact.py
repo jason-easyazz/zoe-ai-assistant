@@ -163,7 +163,8 @@ def clear_turn_caches(user_id: str) -> int:
     n = 0
     for mod, attrs in (("exact_words", ("_marks",)), ("memory_retire", ("_turns", "_offers", "_decided")),
                        ("voice_session_bridge", ("_by_user",)),
-                       ("intent_router", ("_JUST_SET_REMINDER",))):      # "cancel that"'s note of the reminder just set: an id, no words
+                       ("intent_router", ("_JUST_SET_REMINDER",)),       # "cancel that"'s note of the reminder just set: an id, no words
+                       ("conversation_context", ("_DEVICE_BY_PERSON", "_WHICH_BY_PERSON"))):  # typed chat's "it" (#3035) + its "Which device?": ids / on-off, no words
         try:
             m = __import__(mod)
             for a in attrs:

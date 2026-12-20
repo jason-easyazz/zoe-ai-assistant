@@ -150,3 +150,93 @@ def test_a_mid_stream_error_releases_the_held_lead_before_it_propagates():
         return seen, ""
 
     assert asyncio.run(run()) == (["partial"], "model exploded")
+
+
+# ── The command read-back net fires only on a DEVICE turn whose reply reads that command back (review of #3040) ──────────────
+import contextvars  # noqa: E402
+
+import conversation_context  # noqa: E402
+import write_receipts  # noqa: E402
+
+ECHO_USER = "member-echo-test"
+#: ordinary turns: an imperative reply with it / them / that is the brain's answer, never a device command read back
+ORDINARY = [("turn it into a poem", "Make it rhyme."),
+            ("make it shorter", "Make it shorter."),
+            ("can you turn them into bullet points", "Turn them into a list."),
+            ("set it as my wallpaper", "Set it as your wallpaper in Settings."),
+            ("put that in a sentence", "Put it at the end of the sentence."),
+            ("make it funnier", "Make it sillier!"),
+            ("switch it to French", "Switch it to French."),
+            ("write me a story about a lamp", "Turn on the lamp."),                 # names a device, but the turn was no command
+            ("make a packing list", "Turn off the lights before you go.")]        # a device the person did not ask about
+
+
+def _turn(remembered, fn):
+    def run():
+        conversation_context.bind_turn(ECHO_USER, "t-echo-guard")
+        if remembered:
+            conversation_context.remember_device(ECHO_USER, ["climate.test_unit_echo"], "turn_on")
+        return fn()
+
+    return contextvars.copy_context().run(run)
+
+
+@pytest.fixture
+def fresh_it(monkeypatch):
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", type(conversation_context._DEVICE_BY_PERSON)())
+
+
+def _lanes(reply, said):
+    """The reply after both brain lanes ``brain_dispatch`` wires the guard into: one-shot and streaming."""
+    one = brain_dispatch._claim_guarded_text(reply, said, ECHO_USER, write_receipts.begin(), {})
+
+    async def gen():
+        for ch in reply:
+            yield ch
+
+    async def collect():
+        return "".join([d async for d in brain_dispatch._claim_guarded(gen(), said, ECHO_USER, {})])
+
+    return one, asyncio.run(collect())
+
+
+@pytest.mark.parametrize("remembered", [False, True])
+@pytest.mark.parametrize("said, reply", ORDINARY)
+def test_an_ordinary_imperative_reply_is_untouched_on_every_lane(said, reply, remembered, fresh_it):
+    assert _turn(remembered, lambda: _lanes(reply, said)) == (reply, reply)
+
+
+@pytest.mark.parametrize("said, reply, remembered", [
+    ("turn off the AC", "Turn on the Study Air Conditioner.", False),       # named unit, wrong direction read back
+    ("set the air con to 23", "Set the air conditioner to 23 degrees.", False),
+    ("turn it off", "Turn it off.", True),                                  # "it" = the device this person just controlled
+    ("make it cooler", "Make it cooler.", True)])
+def test_a_device_command_read_back_is_still_caught_on_every_lane(said, reply, remembered, fresh_it):
+    assert _turn(remembered, lambda: _lanes(reply, said)) == (g.ECHO_LINE, g.ECHO_LINE)
+
+
+def test_it_without_a_remembered_device_is_not_a_device_turn(fresh_it):
+    assert _turn(False, lambda: _lanes("Turn it off.", "turn it off")) == ("Turn it off.", "Turn it off.")
+
+
+def test_a_real_tool_call_and_receipt_is_never_replaced(fresh_it):
+    reply, said = "Turn on the Study Air Conditioner.", "turn off the AC"
+    started = write_receipts.begin()
+    write_receipts.record(ECHO_USER, "device", "climate.test_unit_echo")   # the home tool really switched it
+    assert brain_dispatch._claim_guarded_text(reply, said, ECHO_USER, started, {}) != g.ECHO_LINE
+
+    async def gen():
+        yield "__TOOL__:home"
+        yield reply
+
+    async def collect():
+        return "".join([d async for d in g.guard_stream(gen(), said)])
+
+    assert asyncio.run(collect()) == "__TOOL__:home" + reply
+
+
+def test_an_ordinary_turn_never_asks_for_the_remembered_device(monkeypatch):
+    """Per-turn cost: a turn that does not open with a command verb is one anchored regex match; no "it" lookup."""
+    monkeypatch.setattr(g, "_remembered_device", lambda: pytest.fail("looked up 'it' on an ordinary turn"))
+    for said in ("what's the weather like", "tell me a joke about it", "I love them"):
+        assert g.user_gave_device_command(said) is False
