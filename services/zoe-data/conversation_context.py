@@ -213,7 +213,7 @@ def remember_device(user_id: object, entity_ids: object, action: object = "") ->
         last = str(action or "")
         _DEVICE_BY_PERSON.pop(who, None)
         _DEVICE_BY_PERSON[who] = (turn[1], ids, last if last in ("turn_on", "turn_off") else "")
-        while len(_DEVICE_BY_PERSON) > _CAP:
+        while len(_DEVICE_BY_PERSON) > _DEVICE_CAP:
             _DEVICE_BY_PERSON.popitem(last=False)
     except Exception:  # noqa: BLE001
         return

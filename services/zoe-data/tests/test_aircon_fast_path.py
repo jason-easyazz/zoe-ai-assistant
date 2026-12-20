@@ -82,6 +82,15 @@ class _House:
             monkeypatch.setattr(smart_home_service, "_ha_post", post)
 
 
+def _chat_home(text):
+    """The detector, then the REAL executor for a home intent (the only kind that can reach the bridge fake); other intents
+    (music, a timer) are not run here: nothing of theirs can send a device command."""
+    intent = intent_router.detect_intent(text, log_miss=False, user_id=USER)
+    if intent is None or intent.name != "smart_home":
+        return intent, None
+    return intent, asyncio.run(intent_router.execute_intent(intent, USER))
+
+
 def _chat(text, context=None):
     """The typed-chat keyword lane: the detector (with the conversation's note), then the executor."""
     intent = intent_router.detect_intent(text, log_miss=False, context=context, user_id=USER)
@@ -123,9 +132,32 @@ def test_ac_inside_another_word_is_never_the_air_con(monkeypatch, said):
     assert i is None or i.query not in ("ac", "a/c"), said
     if " ac " not in f" {said} ":
         assert "aircon" not in smart_home_service._climate_tokens(said), said
-    intent = intent_router.detect_intent(said, log_miss=False)
+    intent, _ = _chat_home(said)          # the REAL executor runs for whatever the detector found (the bridge fake records sends)
     assert intent is None or (intent.slots or {}).get("entity") != "climate", said
-    assert house.sent == []
+    assert not any(p.get("entity_id") == STUDY for p in house.sent), said
+
+
+def test_control_the_same_execution_does_reach_the_unit_for_a_real_air_con_command(monkeypatch):
+    """Control for the test above: the very same helper DOES send to the unit when the words do mean the air con."""
+    house = _House(monkeypatch, ONE)
+    intent, _ = _chat_home("turn on the AC")
+    assert intent is not None and house.sent == [{"entity_id": STUDY, "action": "turn_on"}]
+
+
+def test_the_it_record_stays_bounded(monkeypatch):
+    """One record per person, at most ``_DEVICE_CAP`` people; the least recently used goes first."""
+    import contextvars
+
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", type(conversation_context._DEVICE_BY_PERSON)())
+    monkeypatch.setattr(conversation_context, "_DEVICE_CAP", 3)
+
+    def one(n):
+        conversation_context.bind_turn(f"member-cap-{n}", "t-cap-session")
+        conversation_context.remember_device(f"member-cap-{n}", [STUDY], "turn_on")
+
+    for n in range(6):
+        contextvars.copy_context().run(one, n)
+    assert list(conversation_context._DEVICE_BY_PERSON) == ["member-cap-3", "member-cap-4", "member-cap-5"]
 
 
 # ── FAIL 2: "turn it off" / "make it cooler" right after the unit was switched ──────────────────────────────────────────────
