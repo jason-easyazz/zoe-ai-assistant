@@ -3234,6 +3234,11 @@ class MemoryService:
                     value_correction.forget_user(user_id)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process correction memory not cleared for a deleted user")
+                try:   # ... and the topic forget's in-process resume state (forget_topic._RESUME: row ids only). Never raises.
+                    import forget_topic
+                    forget_topic.forget_user(user_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning("memory_service: topic-forget resume state not cleared for a deleted user")
                 # The wake-warm speaker memo (panel -> member id + time): a cache-shaping guess, no words. Gone with the member.
                 try:
                     import warm_speaker

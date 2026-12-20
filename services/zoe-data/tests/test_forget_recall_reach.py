@@ -497,3 +497,108 @@ def test_the_cap_count_spends_the_shared_allowance_and_still_counts_mains_matche
     assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
     assert not res.too_many and res.forgotten == 101, res
     assert {m["status"] for _t, m in svc._col.rows.values()} == {"archived"}
+
+
+def test_a_walk_bigger_than_the_work_cap_finishes_in_a_bounded_number_of_repeats(svc, monkeypatch):
+    """Review finding: every repeat restarted the walk from all its rows with a fresh count, so a closure past ``TWIN_WORK_LIMIT``
+    could never finish. The cap stays FIXED here (two rows per attempt at first), the closure is six rows: each repeat continues
+    where the last stopped, no row is walked twice, and it finishes; unfinished until then. Control: with the walked set not kept
+    (every attempt restarting from every row) it never finished and walked ``r-new`` on every attempt."""
+    import memory_space
+
+    _seed(svc, "r-new", SAID, supersedes_id="r-v1", user_turn_id="turn-new")
+    for i in range(1, 6):
+        _seed(svc, f"r-v{i}", f"User drinks invented blend number {i} every morning.", status="superseded",
+              superseded_by_id="r-new" if i == 1 else f"r-v{i - 1}", supersedes_id=f"r-v{i + 1}" if i < 5 else "",
+              user_turn_id=f"turn-v{i}")
+    _seed(svc, "r-control", CONTROL, user_turn_id="turn-9")
+    approved = sum(1 for _t, m in svc._col.rows.values() if m["status"] == "approved")
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", 2 * approved)
+    real, walked = memory_space.chain_of, []
+
+    async def spy(user_id, ref, **k):
+        walked.append(ref.id)
+        return await real(user_id, ref, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", spy)
+    replies = []
+    for _attempt in range(6):
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        if not res.store_down:
+            break
+    assert not res.store_down, replies
+    assert replies[0] == forget_topic.UNFINISHED_REPLY and len(replies) <= 4, replies
+    assert len(walked) == len(set(walked)) == 6, walked
+    assert {svc._col.rows[f"r-v{i}"][1]["status"] for i in range(1, 6)} == {"archived"}
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert not forget_topic._RESUME
+
+
+def test_the_resume_point_is_kept_until_the_whole_forget_has_succeeded(svc, monkeypatch):
+    """Review finding: a resumed walk that completed dropped its resume point BEFORE the derived-copy step and the archive; when the
+    derived step then failed, the next request could not find the archived starting row and said done with the earlier version
+    left. Now the state is dropped only once the whole forget succeeded: the failed attempt says it is unfinished, and the next
+    one finishes. Control: dropping it right after a complete walk (the reviewed code) left ``r-old`` superseded."""
+    import memory_forget_cascade
+    import memory_space
+
+    real_chain, calls = memory_space.chain_of, []
+
+    async def fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise memory_space.ChainIncomplete("could not read")
+        return await real_chain(*a, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", fails_once)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    assert asyncio.run(forget_topic.forget(svc, A, TOPIC)).store_down           # the walk did not complete: r-new archived
+    real_derived = memory_forget_cascade.forget_derived
+
+    async def derived_fails(*_a, **_k):
+        return memory_forget_cascade.CascadeResult(failed=["derived_card"])
+
+    monkeypatch.setattr(memory_forget_cascade, "forget_derived", derived_fails)
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))                  # the walk completes, the derived step fails
+    assert second.store_down and forget_topic.reply(second, TOPIC) == forget_topic.UNFINISHED_REPLY, second
+    assert forget_topic._RESUME
+    monkeypatch.setattr(memory_forget_cascade, "forget_derived", real_derived)
+    third = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not third.store_down, third
+    assert svc._col.rows["r-old"][1]["status"] == "archived"
+    assert not forget_topic._RESUME
+
+
+def test_the_same_turn_twin_filter_spends_the_shared_allowance(svc, monkeypatch):
+    """Review finding: the twin scan ran off the loop but its result went through ``_same_utterance`` back ON the loop. It now runs
+    inside the allowance (``_spend``). Control: with ``_spend`` always on the loop this counted thousands on the loop thread."""
+    import provenance_answers as pa
+
+    _seed(svc, "r-tea", SAID, user_turn_id="turn-1")
+    for i in range(80):
+        _seed(svc, f"r-twin-{i:03d}", f"User drinks earl grey tonight invented {i}.", user_turn_id="turn-1")
+    on_loop = _count_on_loop(monkeypatch, "_same_utterance")
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert len(on_loop) <= pa.TWIN_INLINE_WORK, len(on_loop)
+    assert not res.store_down and res.forgotten == 81, res
+
+
+def test_a_member_delete_drops_the_members_resume_state():
+    forget_topic._RESUME.clear()
+    forget_topic._remember((A, ("tea",)), ["r-1"], set())
+    forget_topic._remember((B, ("tea",)), ["r-2"], set())
+    forget_topic.forget_user(A)
+    assert list(forget_topic._RESUME) == [(B, ("tea",))]
+    forget_topic._RESUME.clear()
+
+
+def test_the_resume_state_is_bounded():
+    forget_topic._RESUME.clear()
+    forget_topic._remember((A, ("tea",)), [f"r-{i}" for i in range(forget_topic.RESUME_MAX_IDS + 10)], set())
+    assert len(forget_topic._RESUME[(A, ("tea",))]["known"]) == forget_topic.RESUME_MAX_IDS
+    for i in range(forget_topic.RESUME_MAX_KEYS + 5):
+        forget_topic._remember((f"m-{i}", ("tea",)), ["r-1"], set())
+    assert len(forget_topic._RESUME) == forget_topic.RESUME_MAX_KEYS
+    forget_topic._RESUME.clear()
