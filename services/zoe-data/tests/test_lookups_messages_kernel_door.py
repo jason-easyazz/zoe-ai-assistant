@@ -225,9 +225,7 @@ SENDERS = {
     ("auth_handoff.py", "_telegram_send_direct"): (1, "the sign-in link to a member's own phone (the messages door asks first)"),
     ("auth_handoff.py", "_telegram_send_via_bot"): (1, "the sign-in link to a member's own phone (the messages door asks first)"),
     ("auth_handoff.py", "_wake_panel"): (1, _LOCAL),
-    ("brain_prefix_keeper.py", "read_slot"): (1, _MODEL),
-    ("brain_prefix_keeper.py", "_erase_slot"): (1, _MODEL),
-    ("brain_prefix_keeper.py", "_spill"): (1, _MODEL),
+    ("brain_prefix_keeper.py", "_brain_http"): (1, _MODEL),   # the keeper's one call to the local brain (slots read, slot erase, spill)
     ("browser_broker.py", "build_cloak_executor._execute"): (2, "WEB_FETCH"),
     ("browser_broker.py", "fetch_page_text"): (2, "WEB_FETCH"),
     ("contact_backfill.py", "_llm_extract_people"): (1, _MODEL),

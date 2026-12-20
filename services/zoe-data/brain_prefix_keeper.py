@@ -109,16 +109,21 @@ def window_lock_held(path: Optional[str] = None) -> bool:
     return fd is None
 
 
+async def _brain_http(verb: str, path: str, timeout_s: float, **kw):
+    """The keeper's one outbound call to the local brain (``get`` / ``post`` on ``gemma_base() + path``); errors propagate to the caller."""
+    import httpx
+
+    from gemma_endpoint import gemma_base
+
+    async with httpx.AsyncClient(timeout=timeout_s) as client:
+        return await getattr(client, verb)(f"{gemma_base()}{path}", **kw)
+
+
 async def read_slot() -> "Optional[dict]":
     """``{"tokens": int, "processing": bool}`` for slot 0 from llama-server's ``/slots``, or None when unreachable or
     unreadable. A slot that has never run a task has no ``n_prompt_tokens`` key: that is 0 tokens."""
     try:
-        import httpx
-
-        from gemma_endpoint import gemma_base
-
-        async with httpx.AsyncClient(timeout=SLOTS_TIMEOUT_S) as client:
-            resp = await client.get(f"{gemma_base()}/slots")
+        resp = await _brain_http("get", "/slots", SLOTS_TIMEOUT_S)
         if resp.status_code != 200:
             return None
         data = resp.json()
@@ -524,7 +529,7 @@ _tomb_io = threading.Lock()
 
 def _tomb_path() -> "Optional[Path]":
     override = env_str("ZOE_PREFIX_TOMBSTONE_STATE")
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    if env_str("PYTEST_CURRENT_TEST"):   # a live-store guard: a test run never reads or writes the real tombstone file
         live = Path(os.path.abspath(Path.home() / ".zoe"))   # lexical (no filesystem call): this runs on the warm's event-loop path
         o = Path(os.path.abspath(override)) if override else None
         if o is None or o == live or live in o.parents:
@@ -650,13 +655,8 @@ def _schedule_erase() -> None:
 async def _erase_slot() -> bool:
     """``POST /slots/0?action=erase``: the live slot drops whatever prompt it holds. Not a generation request."""
     try:
-        import httpx
-
-        from gemma_endpoint import gemma_base
-
         with _declare("brain_prefix_keeper._erase_slot"):
-            async with httpx.AsyncClient(timeout=SPILL_TIMEOUT_S) as client:
-                r = await client.post(f"{gemma_base()}/slots/0", params={"action": "erase"})
+            r = await _brain_http("post", "/slots/0", SPILL_TIMEOUT_S, params={"action": "erase"})
         return r.status_code < 300
     except Exception:  # noqa: BLE001
         return False
@@ -665,16 +665,11 @@ async def _erase_slot() -> bool:
 async def _spill() -> bool:
     """One unrelated one-token prompt, so llama-server saves the member warm it just ran into the host cache (see above)."""
     try:
-        import httpx
-
-        from gemma_endpoint import gemma_base
-
         brain_slot_guard.turn_started(keeper=True)
         try:
             with _declare("brain_prefix_keeper._spill"):
-                async with httpx.AsyncClient(timeout=SPILL_TIMEOUT_S) as client:
-                    r = await client.post(f"{gemma_base()}/completion",
-                                          json={"prompt": " ", "n_predict": 1, "temperature": 0.0, "cache_prompt": True})
+                r = await _brain_http("post", "/completion", SPILL_TIMEOUT_S,
+                                      json={"prompt": " ", "n_predict": 1, "temperature": 0.0, "cache_prompt": True})
             return r.status_code < 300
         finally:
             brain_slot_guard.turn_finished(keeper=True)

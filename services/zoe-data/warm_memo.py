@@ -55,7 +55,7 @@ def lines_digest(manner_line: str, persona_line: str) -> str:
 
 def _path() -> "Optional[Path]":
     override = env_str("ZOE_WARM_MEMO_STATE")
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    if env_str("PYTEST_CURRENT_TEST"):
         live = (Path.home() / ".zoe").resolve()
         if not override or Path(override).resolve() == live or live in Path(override).resolve().parents:
             return None
