@@ -843,6 +843,204 @@ def test_alert_section_never_crashes_and_renders_sections(tmp_path, monkeypatch)
     assert text.index(sc.ALERTS) < text.index(sc.PERFORMANCE)
 
 
+# --- INSTRUMENTS (2026-11-14 measurement gaps): each row from a synthetic log; absent marker = unmeasured ------------------
+
+START = "FORGET_LEDGER state=configured"
+
+
+def _block(ms, fp="83d123ad"):
+    return f"EVENT_LOOP_BLOCK ms={ms} top=mod.py:10:fn via=- depth=12 fp={fp} at1s=-"
+
+
+def test_loop_block_per_day_and_first_60s_after_a_start():
+    lines = parsed([
+        L("06T10:00:00", START),
+        L("06T10:00:20", _block(900)),             # 20 s after the start: early
+        L("06T10:00:59", _block(300)),             # 59 s: early
+        L("06T10:01:00", _block(400)),             # 60 s: not early (strictly under 60 s)
+        L("06T12:00:00", "EVENT_LOOP_BLOCK_TOP n=3 fp=83d123ad top=x count=3 total_ms=1600 max_ms=900"),  # not an episode
+        L("08T09:00:00", START),
+        L("08T09:00:00", START.replace("configured", "unconfigured") + " reason=module_error"),
+        L("08T11:00:00", _block(1300) + " traffic=harness"),   # process-wide: harness tag does not hide a stall
+    ])
+    logs = _logset(lines, sc.parse_ts(L("01T00:00:00", "")))
+    m = sc.inst_loop_block(logs, SINCE, UNTIL)
+    d = m["data"]
+    assert m["status"] == "measured" and d["episodes"] == 4
+    assert d["starts"] == 3 and d["startup_episodes"] == 2 and d["starts_with_any"] == 1
+    assert d["by_day"] == {"2026-11-06": 3, "2026-11-08": 1} and d["ms_max"] == 1300
+    assert abs(d["days"] - 5.5833) < 0.01            # from the 11-06 10:00 start to the window end
+    assert "first 60 s after a start: 2 episodes over 3 starts (1 starts with any)" in m["value"]
+    assert "mod.py" not in str(m) and "83d123ad" not in str(m)   # codes and counts only, never a frame or a fingerprint
+
+
+def test_loop_block_absent_marker_and_no_start_and_malformed():
+    logs = _logset(parsed([L("06T10:00:00", START)]), sc.parse_ts(L("01T00:00:00", "")))
+    m = sc.inst_loop_block(logs, SINCE, UNTIL)
+    assert m["status"] == "unmeasured" and "no EVENT_LOOP_BLOCK ms= line" in m["reason"]
+    logs = _logset(parsed([L("06T10:00:00", _block(500))]), sc.parse_ts(L("01T00:00:00", "")))
+    m = sc.inst_loop_block(logs, SINCE, UNTIL)
+    assert m["status"] == "measured" and "unmeasured (no FORGET_LEDGER start line" in m["value"]
+    logs = _logset(parsed([L("06T10:00:00", "EVENT_LOOP_BLOCK ms=lots top=x")]), sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_loop_block(logs, SINCE, UNTIL)["reason"]
+
+
+def test_impossible_timestamp_line_is_skipped(tmp_path):
+    log = tmp_path / "zoe-data.app.log"
+    log.write_text("\n".join([
+        "2026-11-01T00:00:00+0800 INFO     mod: first",
+        L("06T10:00:00", START),
+        "2026-13-45T10:00:30+0800 WARNING  loop_block_stacks: " + _block(700),   # month 13: never counted
+        "2026-11-06T25:00:30+0800 WARNING  loop_block_stacks: " + _block(700),   # hour 25: never counted
+        L("06T10:00:30", _block(500)),
+        L("11T23:59:00", "last"),
+    ]) + "\n")
+    logs = sc.load_log_lines([str(log)])
+    m = sc.inst_loop_block(logs, SINCE, UNTIL)
+    assert m["data"]["episodes"] == 1 and m["data"]["ms_max"] == 500
+
+
+def test_forget_ledger_state_row():
+    lines = parsed([L("06T10:00:00", START), L("07T10:00:00", "FORGET_LEDGER state=unconfigured"),
+                    L("08T10:00:00", "FORGET_LEDGER state=unconfigured reason=module_error")])
+    logs = _logset(lines, sc.parse_ts(L("01T00:00:00", "")))
+    m = sc.inst_forget_ledger(logs, SINCE, UNTIL)
+    assert m["data"] == {"configured": 1, "unconfigured": 2, "module_error": 1, "starts": 3, "last": "unconfigured"}
+    assert sc.inst_forget_ledger(_logset([], sc.parse_ts(L("01T00:00:00", ""))), SINCE, UNTIL)["status"] == "unmeasured"
+    bad = _logset(parsed([L("06T10:00:00", "FORGET_LEDGER state=maybe")]), sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_forget_ledger(bad, SINCE, UNTIL)["reason"]
+
+
+def _prepost(total, blocks, extra=""):
+    return f"FLUE_PREPOST sid=0123456789 total_ms={total} blocks_ms={blocks} other_ms={total - blocks} awaited=3 recall_ms=4{extra}"
+
+
+def test_flue_prepost_row_household_only_and_unmeasured_until_deployed():
+    lines = parsed([L("06T10:00:00", _prepost(100, 80)), L("06T10:01:00", _prepost(300, 200)),
+                    L("06T10:02:00", _prepost(9000, 9000, " traffic=harness"))])
+    logs = _logset(lines, sc.parse_ts(L("01T00:00:00", "")))
+    m = sc.inst_flue_prepost(logs, SINCE, UNTIL)
+    assert m["n"] == 2 and m["data"]["total_p50"] == 200 and m["data"]["blocks_p90"] == 188
+    none = sc.inst_flue_prepost(_logset([], sc.parse_ts(L("01T00:00:00", ""))), SINCE, UNTIL)
+    assert none["status"] == "unmeasured" and "#2484 is not deployed" in none["reason"]
+    raw = _logset(parsed([L("06T10:00:00", "FLUE_PREPOST sid=voice-panel-x total_ms=1 blocks_ms=0 other_ms=1 awaited=0")]),
+                  sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_flue_prepost(raw, SINCE, UNTIL)["reason"]   # a raw session id is not the format
+
+
+def test_instrument_rows_are_not_member_candidates_and_uncovered_is_unmeasured():
+    lines = parsed([L("06T10:00:00", START + " user=member-z"), L("06T10:00:01", _prepost(1, 0, " session=voice-panel-z"))])
+    assert sc.candidate_values(lines, SINCE, UNTIL) == ([], [])
+    rot = sc.Rotation("zoe-data.app.log.1.gz", first=sc.parse_ts(L("01T00:00:00", "")), last=UNTIL, error="EOFError")
+    rows = sc.instrument_section(None, sc.LogSet(lines, [rot]), SINCE, UNTIL)
+    assert rows and all(r["status"] == "unmeasured" and r["section"] == sc.INSTRUMENTS for r in rows)
+
+
+def test_forget_held_row_counts_forgets_with_a_correction_still_held():
+    lines = parsed([
+        L("06T10:00:00", "FORGET_CORRECTION_HELD path=topic held=1 live=3"),
+        L("06T10:01:00", "FORGET_CORRECTION_HELD path=name held=0 live=2"),
+        L("06T10:02:00", "FORGET_CORRECTION_HELD path=last held=2 live=2"),
+        L("06T10:03:00", "FORGET_CORRECTION_HELD path=member held=-1 live=-1"),
+        L("06T10:04:00", "FORGET_CORRECTION_HELD path=name held=5 live=5 traffic=harness"),   # QA traffic: excluded
+    ])
+    logs = _logset(lines, sc.parse_ts(L("01T00:00:00", "")))
+    m = sc.inst_forget_held(logs, SINCE, UNTIL)
+    assert m["data"] == {"forgets": 4, "with_held": 2, "held": 3, "unknown": 1,
+                         "by_path": {"topic": 1, "name": 1, "last": 1, "member": 1}}
+    assert m["value"].startswith("forgets with a correction still held 2 of 3 ")   # the uncounted forget is not in the denominator
+    assert "could not count 1" in m["value"]
+    only_unknown = _logset(parsed([L("06T10:00:00", "FORGET_CORRECTION_HELD path=topic held=-1 live=3")]),
+                           sc.parse_ts(L("01T00:00:00", "")))
+    assert sc.inst_forget_held(only_unknown, SINCE, UNTIL)["value"].startswith("forgets with a correction still held 0 of 0 (0 held")
+    assert sc.inst_forget_held(_logset([], sc.parse_ts(L("01T00:00:00", ""))), SINCE, UNTIL)["status"] == "unmeasured"
+    bad = _logset(parsed([L("06T10:00:00", "FORGET_CORRECTION_HELD path=name held=1 live=1 subject=Juno")]),
+                  sc.parse_ts(L("01T00:00:00", "")))
+    assert sc.inst_forget_held(bad, SINCE, UNTIL)["status"] == "measured"      # an extra field after the format is tolerated...
+    bad = _logset(parsed([L("06T10:00:00", "FORGET_CORRECTION_HELD path=Juno held=1 live=1")]), sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_forget_held(bad, SINCE, UNTIL)["reason"]   # ...a word in a code field is not
+
+
+def _embed_line(calls, texts, ms_sum, fallback, ms_b, len_b):
+    import perf_summary as ps
+    parts = [f"s=600 calls={calls} texts={texts} ms_sum={ms_sum} fallback={fallback}"]
+    parts += [f"{n}={v}" for n, v in zip(ps.bucket_names("ms", ps.MS_BUCKETS), ms_b)]
+    parts += [f"{n}={v}" for n, v in zip(ps.bucket_names("len", ps.LEN_BUCKETS), len_b)]
+    return "PALACE_EMBED_SUMMARY " + " ".join(parts)
+
+
+def test_summary_rows_sum_lines_across_intervals_and_keep_harness_lines():
+    lines = parsed([
+        L("06T10:00:00", "SQL_ADAPT_MEMO_SUMMARY s=600 hits=90 misses=10 size=40"),
+        L("06T10:10:00", "SQL_ADAPT_MEMO_SUMMARY s=600 hits=10 misses=0 size=40 traffic=harness"),  # all-traffic counts
+        L("06T10:00:01", "MEMORY_SEARCH_EMBED_SUMMARY s=600 searches=4 embeds=4 reused=4"),
+        L("06T10:10:01", "MEMORY_SEARCH_EMBED_SUMMARY s=600 searches=2 embeds=4 reused=0"),
+        L("06T10:00:02", _embed_line(10, 12, 80, 0, [6, 3, 1, 0, 0, 0, 0, 0], [8, 2, 0, 0, 0, 0, 0])),
+        L("06T10:10:02", _embed_line(10, 40, 900, 1, [0, 0, 2, 5, 3, 0, 0, 0], [5, 0, 0, 0, 5, 0, 0])),
+    ])
+    logs = _logset(lines, sc.parse_ts(L("01T00:00:00", "")))
+    q = sc.inst_sql_memo(logs, SINCE, UNTIL)
+    assert q["data"] == {"lines": 2, "hits": 100, "misses": 10} and q["value"].startswith("hits 100 of 110")
+    e = sc.inst_search_embed(logs, SINCE, UNTIL)
+    assert e["data"] == {"lines": 2, "searches": 6, "embeds": 8, "reused": 4} and "embeds per search 1.33" in e["value"]
+    p = sc.inst_palace_embed(logs, SINCE, UNTIL)
+    assert p["data"]["calls"] == 20 and p["data"]["ms_buckets"] == [6, 3, 3, 5, 3, 0, 0, 0] and p["data"]["fallback"] == 1
+    assert "ms p50 <=20 / p90 <=100 (mean 49.0)" in p["value"] and "texts per call p50 <=1 / p90 <=16" in p["value"]
+
+
+def test_summary_rows_absent_malformed_and_bucket_pct():
+    empty = _logset([], sc.parse_ts(L("01T00:00:00", "")))
+    for fn in (sc.inst_sql_memo, sc.inst_search_embed, sc.inst_palace_embed):
+        assert fn(empty, SINCE, UNTIL)["status"] == "unmeasured"
+    bad = _logset(parsed([L("06T10:00:00", "SQL_ADAPT_MEMO_SUMMARY s=600 hits=9 misses=1")]), sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_sql_memo(bad, SINCE, UNTIL)["reason"]       # a missing field is not the format
+    txt = _logset(parsed([L("06T10:00:00", "MEMORY_SEARCH_EMBED_SUMMARY s=600 searches=x embeds=1 reused=1")]),
+                  sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_search_embed(txt, SINCE, UNTIL)["reason"]
+    assert sc.bucket_pct([0, 0, 0], (1, 2), 50) == "-"
+    assert sc.bucket_pct([0, 0, 4], (1, 2), 50) == ">2" and sc.bucket_pct([1, 1, 0], (1, 2), 50) == "<=1"
+
+
+def test_alarm_seen_row_splits_ring_start_from_other_changes():
+    lines = parsed([
+        L("06T07:00:01", "ALARM_RING_SEEN event=rang ms=1800 changes=1"),
+        L("07T07:00:01", "ALARM_RING_SEEN event=rang ms=40 changes=1"),
+        L("07T07:03:00", "ALARM_RING_SEEN event=snoozed ms=900 changes=2"),
+        L("08T07:00:01", "ALARM_RING_SEEN event=rang ms=-1 changes=1"),
+        L("08T07:00:02", "ALARM_RING_SEEN event=rang ms=5 changes=1 traffic=probe"),     # a replay panel: excluded
+    ])
+    m = sc.inst_alarm_seen(_logset(lines, sc.parse_ts(L("01T00:00:00", ""))), SINCE, UNTIL)
+    assert m["data"] == {"lines": 4, "rang_ms": [1800.0, 40.0], "other_ms": [900.0], "never": 1}
+    assert m["value"].startswith("a ring starting: ms p50 920 / p90 1624 / max 1800 (n=2)")
+    empty = _logset([], sc.parse_ts(L("01T00:00:00", "")))
+    assert sc.inst_alarm_seen(empty, SINCE, UNTIL)["status"] == "unmeasured"
+    bad = _logset(parsed([L("06T07:00:01", "ALARM_RING_SEEN event=Wake ms=10 changes=1")]), sc.parse_ts(L("01T00:00:00", "")))
+    assert "malformed marker" in sc.inst_alarm_seen(bad, SINCE, UNTIL)["reason"]
+
+
+def test_self_heal_fix_row_reads_verified_heals_and_skips_impossible_timestamps(tmp_path):
+    import json as _j
+    p = tmp_path / "audit.jsonl"
+    rows = [
+        {"ts": "2026-11-06T10:00:00", "step": "result", "outcome": "healed_local", "fix_s": 120.0},
+        {"ts": "2026-11-07T10:00:00", "step": "result", "outcome": "healed", "fix_s": 600.0},
+        {"ts": "2026-11-07T11:00:00", "step": "result", "outcome": "discarded", "reason": "gate_failed"},
+        {"ts": "2026-11-07T12:00:00", "step": "engine", "outcome": "ok"},                       # not a result
+        {"ts": "2026-13-45T10:00:00", "step": "result", "outcome": "healed_local", "fix_s": 1.0},  # impossible: skipped
+        {"ts": "2026-11-01T10:00:00", "step": "result", "outcome": "healed_local", "fix_s": 9.0},  # outside the window
+        {"ts": "2026-11-08T10:00:00", "step": "result", "outcome": "secret_word", "fix_s": 5.0},   # unknown: other, no fix
+    ]
+    p.write_text("\n".join(_j.dumps(r) for r in rows) + "\n{torn\n")
+    m = sc.inst_self_heal_fix(str(p), SINCE, UNTIL)
+    assert m["data"] == {"fix_s": [120.0, 600.0], "outcomes": {"healed_local": 1, "healed": 1, "discarded": 1, "other": 1},
+                         "skipped": 2}
+    assert m["value"].startswith("fault-to-fix s p50 360 / p90 552 / max 600 (n=2)") and "secret_word" not in str(m)
+    assert sc.inst_self_heal_fix(str(tmp_path / "none.jsonl"), SINCE, UNTIL)["status"] == "unmeasured"
+    q = tmp_path / "q.jsonl"
+    q.write_text(_j.dumps({"ts": "2026-11-07T11:00:00", "step": "result", "outcome": "discarded"}) + "\n")
+    assert "unmeasured (no verified heal)" in sc.inst_self_heal_fix(str(q), SINCE, UNTIL)["value"]
+
+
 # ── the QA round row ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _round(path, line, extra=None):
