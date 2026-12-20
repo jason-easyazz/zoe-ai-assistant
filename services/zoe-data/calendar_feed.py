@@ -195,8 +195,8 @@ def _fetch_pool() -> concurrent.futures.ThreadPoolExecutor:
 @dataclass(frozen=True)
 class FeedForget:
     """``forget_feed_event``'s honest result. ``done``: the member's row (and its series) is gone. ``permanent``: the ledger entry is
-    durable; False means only the calendar's local marker keeps it out, or a forgotten override's date could not be recorded
-    (``note`` is main's fixed reply addition for that case)."""
+    durable; False means only the calendar's local marker keeps it out, or a step of the forget's bookkeeping (marker, a forgotten
+    override's date) could not be written (``note`` is main's fixed reply addition for that case)."""
     done: bool
     permanent: bool = True
 
@@ -589,8 +589,8 @@ def _with_exdates(raw: Any, dates: "set[str]") -> str:
 
 async def _exclude_occurrence(db, user_id: str, cal_id: Any, ext: str, rid: str) -> None:
     """A forgotten RECURRENCE-ID override leaves its ORIGINAL occurrence to the master's rule (the read side suppresses a master's
-    occurrence only while an override row exists). So the occurrence's date goes onto the stored master's ``exdates`` in the same
-    transaction; ``_forgotten_exdates`` keeps it there across every later sync of the feed."""
+    occurrence only while an override row exists). So the occurrence's date goes onto the stored master's ``exdates`` right after
+    the delete, under the same erase-gate hold; ``_forgotten_exdates`` keeps it there across every later sync of the feed."""
     d = _d(rid)
     if d is None or not cal_id:
         return
@@ -1070,6 +1070,33 @@ async def _write_items(run: ca.Run, user_id: str, cal_id: str, items: dict, stor
 
 # -- forget one feed event, and disconnect a feed ---------------------------------------------------------------------------------
 
+async def _write_local_marker(db, user_id: str, cal_id: Any, ext: str, rid: Optional[str]) -> None:
+    """A forgotten feed event's local marker (``_local_mark``: a hash, never the UID) into the feed calendar's ``sync_cursor``."""
+    cur = await db.execute("SELECT sync_cursor FROM calendars WHERE id = ? AND user_id = ?", (cal_id, user_id))
+    crow = await cur.fetchone()
+    try:
+        cursor = json.loads(crow[0] or "{}") if crow else {}
+    except (TypeError, ValueError):
+        cursor = {}
+    cursor = cursor if isinstance(cursor, dict) else {}
+    cursor[LOCAL_FORGOTTEN] = sorted(_markers(cursor) | {_local_mark(user_id, ext, rid)})
+    await db.execute("UPDATE calendars SET sync_cursor = ? WHERE id = ? AND user_id = ?",
+                     (json.dumps(cursor, sort_keys=True), cal_id, user_id))
+
+
+async def _bookkeep(what: str, step: Callable[[Any], Awaitable[Any]]) -> bool:
+    """One step of a forget's bookkeeping in its own transaction: False (and one loud line, no words) when it failed. Never
+    raises: the forget it follows is already done and must not be failed by it."""
+    try:
+        async with _db() as db:
+            async with db.transaction():
+                await step(db)
+        return True
+    except Exception as exc:  # noqa: BLE001 - the forget itself is done: never refused or failed by this
+        logger.error("CALENDAR_FEED forget: %s not written (%s); deleted anyway", what, type(exc).__name__)
+        return False
+
+
 async def forget_feed_event(user_id: str, event_id: str) -> FeedForget:
     """'Forget that event' on a feed row: write the permanent shield FIRST, then hard-delete the row (a master takes its whole
     series), its attendees, alarms and offers (``_delete_rows``: the one removal rule). NEVER refused (a forget cannot be blocked):
@@ -1086,23 +1113,8 @@ async def forget_feed_event(user_id: str, event_id: str) -> FeedForget:
     async with erase_gate.erasing(user_id, bump=False):          # an in-flight batch finishes first, or waits and sees the shield
         configured = memory_forgotten.configured()
         durable = configured and await memory_forgotten.add_feed_item(user_id, ext, rid, actor=user_id)
-        if not durable:
-            # main's policy for a ledger that cannot hold a forget: do it anyway, say so loudly (no words), and be honest after
-            logger.error("CALENDAR_FEED forget not permanent: ledger=%s; deleted anyway, local marker kept",
-                         "write_failed" if configured else "unconfigured")
-        async with _db() as db:
+        async with _db() as db:                                    # THE forget: the delete, in its own transaction
             async with db.transaction():
-                if not durable and cal_id:
-                    cur = await db.execute("SELECT sync_cursor FROM calendars WHERE id = ? AND user_id = ?", (cal_id, user_id))
-                    crow = await cur.fetchone()
-                    try:
-                        cursor = json.loads(crow[0] or "{}") if crow else {}
-                    except (TypeError, ValueError):
-                        cursor = {}
-                    cursor = cursor if isinstance(cursor, dict) else {}
-                    cursor[LOCAL_FORGOTTEN] = sorted(_markers(cursor) | {_local_mark(user_id, ext, rid)})
-                    await db.execute("UPDATE calendars SET sync_cursor = ? WHERE id = ? AND user_id = ?",
-                                     (json.dumps(cursor, sort_keys=True), cal_id, user_id))
                 if rid is None:
                     cur = await db.execute("SELECT id FROM events WHERE user_id = ? AND calendar_id = ? AND external_uid = ?",
                                            (user_id, cal_id, ext))
@@ -1110,22 +1122,22 @@ async def forget_feed_event(user_id: str, event_id: str) -> FeedForget:
                 else:
                     ids = [event_id]
                 n = await _delete_rows(db, user_id, ids)
-                if rid is not None:
-                    await _exclude_occurrence(db, user_id, cal_id, ext, rid)
                 left = await _count_rows(db, user_id, ids)
-        recorded = True
+        # the bookkeeping that keeps it out of later syncs, each step in its own transaction and still under this one hold of the
+        # erase gate (a sync batch takes ``writing`` and re-reads the markers, so none can run between the delete and these):
+        # a step that fails never rolls the delete back, it is logged (no words) and the result says it may not stay gone
+        kept = True
+        if not durable:
+            if cal_id:
+                kept = await _bookkeep("local marker", lambda db: _write_local_marker(db, user_id, cal_id, ext, rid))
+            # main's policy for a ledger that cannot hold a forget: do it anyway, say so loudly (no words), and be honest after
+            logger.error("CALENDAR_FEED forget not permanent: ledger=%s; deleted anyway, local marker %s",
+                         "write_failed" if configured else "unconfigured", "kept" if kept else "not written")
         if rid is not None:
-            # its own transaction, still under the erase gate (no sync batch runs in between): bookkeeping that fails never rolls
-            # the delete back; it is logged (no words) and the result is honest that the occurrence may not stay out
-            try:
-                async with _db() as db:
-                    async with db.transaction():
-                        await _record_excluded(db, user_id, cal_id, ext, rid)
-            except Exception as exc:  # noqa: BLE001 - the forget itself is done: never refused or failed by this
-                recorded = False
-                logger.error("CALENDAR_FEED forget: occurrence date not recorded (%s); deleted anyway", type(exc).__name__)
-    logger.info("CALENDAR_FEED forget rows=%d left=%d permanent=%s", n, left, bool(durable and recorded))
-    return FeedForget(left == 0, bool(durable and recorded))    # done only when the member's row (and its series) is really gone
+            kept = await _bookkeep("occurrence exdate", lambda db: _exclude_occurrence(db, user_id, cal_id, ext, rid)) and kept
+            kept = await _bookkeep("occurrence date", lambda db: _record_excluded(db, user_id, cal_id, ext, rid)) and kept
+    logger.info("CALENDAR_FEED forget rows=%d left=%d permanent=%s", n, left, bool(durable and kept))
+    return FeedForget(left == 0, bool(durable and kept))    # done only when the member's row (and its series) is really gone
 
 
 #: the name a disconnected feed calendar keeps while another member's event still sits in it (the feed's own name is feed content)

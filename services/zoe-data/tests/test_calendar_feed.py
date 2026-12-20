@@ -1024,6 +1024,56 @@ def test_a_forget_without_a_durable_ledger_still_deletes_and_stays_gone(db, monk
 
 
 @needs_ics
+def test_a_failed_local_marker_write_never_rolls_the_forget_back_and_says_so(db, monkeypatch, caplog):
+    """Owner rule: a forget is never blocked. The ledger write fails AND the local marker write fails: the event is still deleted
+    (the delete is its own transaction, the marker is written after it), the log says so with no words, and the result is honest
+    (not permanent, main's note). Control: with the marker written inside the delete's transaction (the code before this
+    change) the failure rolled the delete back and the forget raised."""
+    async def broken(*_a, **_k):
+        raise RuntimeError("synthetic")
+    monkeypatch.setattr(feed, "_write_local_marker", broken)
+    _a, _f, before, got = _forget_without_ledger(db, monkeypatch, caplog, "write_failed")
+    assert (got.done, got.permanent, got.note) == (True, False, memory_forgotten.UNCONFIGURED_NOTE)
+    assert "Club practice" not in events(db) and _ben_rows(db) == before
+    loud = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert loud == ["CALENDAR_FEED forget: local marker not written (RuntimeError); deleted anyway",
+                    "CALENDAR_FEED forget not permanent: ledger=write_failed; deleted anyway, local marker not written"]
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "Club" not in text and "u-1" not in text and "synthetic" not in text
+
+
+@needs_ics
+def test_no_sync_batch_runs_between_the_forget_delete_and_its_local_marker(db, monkeypatch):
+    """The delete and the marker are separate transactions, but ONE hold of the erase gate covers both: a sync started while the
+    marker is being written waits, then sees the marker and does not bring the event back."""
+    a = account()
+    f = Feed(ics(*THREE))
+    sync(a, f)
+    memory_forgotten.set_backend(_ReadOnly())                       # the ledger write fails: only the local marker keeps it out
+    f.honour_etag = False
+    f.body = ics(*THREE, vevent("new@example.test", "Something new"))
+    real = feed._write_local_marker
+    seen = {}
+
+    async def marker(*args, **kw):
+        assert erase_gate._lock("ann").locked()                     # still inside the forget's hold of the gate
+        seen["sync"] = asyncio.ensure_future(feed.sync_account(a, f, run_mode="on", now=NOW))
+        await asyncio.sleep(0.3)
+        seen["during"] = (seen["sync"].done(), db.one("SELECT COUNT(*) FROM events WHERE title = 'Club practice'"),
+                          db.one("SELECT COUNT(*) FROM events WHERE title = 'Something new'"))
+        return await real(*args, **kw)
+    monkeypatch.setattr(feed, "_write_local_marker", marker)
+
+    async def go():
+        got = await feed.forget_feed_event("ann", eid(db, "Club practice"))
+        return got, await seen["sync"]
+    got, r = run(go())
+    assert (got.done, got.permanent) == (True, False)
+    assert seen["during"] == (False, 0, 0)                           # the sync waited at the gate: nothing written meanwhile
+    assert r.outcome == "ok" and "Club practice" not in events(db) and "Something new" in events(db)
+
+
+@needs_ics
 @pytest.mark.parametrize("target", ["u-3@example.test", "u-1@example.test"])
 def test_a_forget_landing_mid_sync_is_never_undone_by_a_later_batch(db, monkeypatch, target):
     """Review finding: the local forget markers were read once before the write batches, so a forget (ledger unavailable, local
