@@ -170,6 +170,7 @@ class ConversationContext:
 #: ids that name nobody (``user_filters.GUEST_USERS``, the panel's household viewer / actor, the household owner account)
 _DEVICE_NOBODY = frozenset({"", "guest", "anonymous", "voice-guest", "voice-daemon", "family-admin", "__household__", "panel"})
 _DEVICE_CAP = 512                       # people held at once (one record each); the least recently used goes first
+_DEVICE_IDS_CAP = 512                   # ids in one record: a memory guard only, far above any house's switch-everything turn
 
 #: person -> (conversation, entity ids controlled, the last on/off: "turn_on" | "turn_off" | "")
 _DEVICE_BY_PERSON: "OrderedDict[str, tuple[str, tuple[str, ...], str]]" = OrderedDict()
@@ -209,14 +210,19 @@ def turn_bound() -> bool:
 
 
 def remember_device(user_id: object, entity_ids: object, action: object = "") -> None:
-    """The bridge CONFIRMED these devices were controlled for ``user_id`` on this turn: they are "it" now."""
+    """The bridge CONFIRMED these devices were controlled for ``user_id`` on this turn: they are "it" now - ALL of them ("turn all the
+    heaters on" then "turn them off" reaches every heater). Never a partial set: past ``_DEVICE_IDS_CAP`` ids (a memory guard no real
+    turn reaches) the person has no "it" at all, so "turn them off" asks which device instead of switching only some of them."""
     try:
         turn = _DEVICE_TURN.get()
         who = _device_person(user_id)
         if not turn or not turn[0] or turn[0] != who:
             return
-        ids = tuple(str(e) for e in (entity_ids or ()) if e)[:8]
+        ids = tuple(dict.fromkeys(str(e) for e in (entity_ids or ()) if e))
         if not ids:
+            return
+        if len(ids) > _DEVICE_IDS_CAP:
+            _DEVICE_BY_PERSON.pop(who, None)     # the full set or none: the previous "it" is not "it" any more either
             return
         last = str(action or "")
         _DEVICE_BY_PERSON.pop(who, None)

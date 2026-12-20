@@ -725,3 +725,69 @@ def test_an_unknown_state_leaves_it_to_the_brain(monkeypatch, chat_route):
 
     monkeypatch.setattr(music_service, "now_playing", broken)
     assert chat_route("turn it off", session="t-ac-which")["response"] == "BRAIN"
+
+
+# ── an answer to "Which device?" that declines or excludes never acts (review of #3040) ──────────────────────────────────────
+@pytest.mark.parametrize("answer", ["not the lights", "anything but the lights", "no", "never mind", "none", "nothing", "don't",
+                                    "leave it", "leave the lamp on", "not the desk lamp", "all except the air con", "cancel",
+                                    "forget it", "other than the air con", "nope, not that one"])
+@pytest.mark.parametrize("said", ["turn it off", "turn it on"])
+def test_a_declining_answer_changes_nothing(monkeypatch, chat_route, said, answer):
+    house = _House(monkeypatch, ONE)
+    assert chat_route(said, session="t-ac-which")["response"] == intent_router.WHICH_DEVICE
+    assert chat_route(answer, session="t-ac-which")["response"] == intent_router.WHICH_DECLINED, answer
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}, answer
+
+
+def test_control_without_the_question_the_same_words_are_read_as_on_main(monkeypatch, chat_route):
+    """Negative control: the decline line belongs to the answer only; with no question asked the words are not claimed by it."""
+    _House(monkeypatch, ONE)
+    assert chat_route("never mind", session="t-ac-which")["response"] != intent_router.WHICH_DECLINED
+
+
+@pytest.mark.parametrize("answer", ["the toaster", "the garden sprinkler"])
+def test_an_answer_naming_no_device_of_the_house_acts_on_nothing(monkeypatch, chat_route, answer):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn it off", session="t-ac-which")
+    out = chat_route(answer, session="t-ac-which")["response"]
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}, (answer, out)
+    assert not out.startswith("Turned"), out
+
+
+def test_a_declining_answer_from_a_speaker_without_home_control_changes_nothing(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    assert chat_route("turn it off", session="t-ac-which")["response"] == intent_router.WHICH_DEVICE
+    _refused_level(monkeypatch)
+    chat_route("not the air con", session="t-ac-which")
+    assert house.sent == [] and conversation_context._DEVICE_BY_PERSON == {}
+
+
+# ── "them" is EVERY device the bridge confirmed, not the first eight (review of #3040) ────────────────────────────────────────
+HEATERS = [{"entity_id": f"switch.test_heater_{n}", "name": f"Test Heater {n}", "domain": "switch", "state": "off", "on": False,
+            "available": True, "dimmable": False, "brightness": None} for n in range(10)]
+
+
+def test_turn_them_off_after_ten_devices_reaches_all_ten(monkeypatch, chat_route):
+    house = _House(monkeypatch, HEATERS)
+    ids = [h["entity_id"] for h in HEATERS]
+
+    def controlled():                               # the bridge confirmed all ten on this person's turn in this conversation
+        conversation_context.bind_turn(USER, "t-ac-session")
+        conversation_context.remember_device(USER, ids, "turn_on")
+
+    contextvars.copy_context().run(controlled)
+    chat_route("turn them off")
+    assert sorted(p["entity_id"] for p in house.sent if p.get("action") == "turn_off") == sorted(ids)
+
+
+def test_past_the_memory_guard_there_is_no_partial_it(monkeypatch):
+    monkeypatch.setattr(conversation_context, "_DEVICE_BY_PERSON", type(conversation_context._DEVICE_BY_PERSON)())
+    monkeypatch.setattr(conversation_context, "_DEVICE_IDS_CAP", 3)
+
+    def run():
+        conversation_context.bind_turn(USER, "t-cap-ids")
+        conversation_context.remember_device(USER, [STUDY], "turn_on")
+        conversation_context.remember_device(USER, [f"switch.test_{n}" for n in range(4)], "turn_on")
+        return conversation_context.recall_device()
+
+    assert contextvars.copy_context().run(run) == ((), "")         # the full set or none: never three of the four

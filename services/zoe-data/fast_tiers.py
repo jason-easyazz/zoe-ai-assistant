@@ -390,9 +390,10 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
             # words and cannot know what "it" is; the record does
             logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=remembered_device", lane, intent_name)
             return True
-        if intent_name == "smart_home" and slots.get("which_answer"):
+        if intent_name == "smart_home" and (slots.get("which_answer") or slots.get("which_declined")):
             # "the air con" answering Zoe's own "Which device?" for this person in this conversation (``conversation_context.take_which``):
-            # the same kind of record-resolved command; bare, the words "the air con" tell the head nothing
+            # the same kind of record-resolved command; bare, the words "the air con" tell the head nothing ("which_declined": the
+            # answer declined, "never mind", and the reply only says nothing was changed)
             logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=which_device_answer", lane, intent_name)
             return True
         return intent_gate(intent_name, text, lane=lane)

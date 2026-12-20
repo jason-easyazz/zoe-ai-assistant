@@ -544,6 +544,13 @@ _BARE_IT_ONOFF_RE = re.compile(
 _PRONOUN_QUERIES = frozenset({"it", "them", "that", "this", "those", "these"})
 #: what Zoe asks for a bare "turn it off" when nothing was controlled in this conversation
 WHICH_DEVICE = "Which device?"
+#: what Zoe says when the answer to "Which device?" declines or excludes ("never mind", "not the lights"): nothing was changed.
+#: The same sentence as ``memories_voice.LEAVE_IT_REPLY``.
+WHICH_DECLINED = "Okay, I'll leave it as it is."
+#: an answer to "Which device?" that names no device to act on: a negation, an exclusion or a decline
+_WHICH_DECLINE_RE = re.compile(
+    r"\b(?:not|no|nope|nah|never|nevermind|nothing|none|neither|nor|except|excluding|without|but|besides|other\s+than|instead\s+of"
+    r"|leave|cancel|forget|skip|stop|dont|doesnt|didnt|wont|cant|isnt|arent|shouldnt)\b|n['\u2019]t\b", re.IGNORECASE)
 
 _SMART_HOME_QUESTION_RE = re.compile(
     r"^(?:please\s+)?(?:are|is|were|was|which|what|why|when|who|how|should|shall|could\s+i|can\s+i|do|does|did"
@@ -1333,6 +1340,12 @@ def detect_intent(
         if re.match(pattern, t):
             return Intent("daily_briefing", {})
 
+    # The answer to "Which device?" that NAMES NO DEVICE to act on ("not the lights", "anything but the lights", "no", "never mind",
+    # "leave it", "don't"): nothing is sent and nothing is recorded, before any device matcher below can read the words as a command
+    # ("leave the lights on" is a lights command to them). Only a short answer, on the very next turn (as below).
+    _asked = _take_which() if _filler_retry else ""
+    if _asked and len(t.split()) <= 6 and _WHICH_DECLINE_RE.search(t):
+        return Intent("smart_home", {"action": _asked, "entity": "device", "room": None, "query": "", "which_declined": True})
     # --- SMART HOME LIGHTS (ZOE-9) ---
     # A QUESTION about the lights ("are any lights on") is not a command: it used to switch them ON.
     if _SMART_HOME_RE.search(t) and not _SMART_HOME_QUESTION_RE.match(t):
@@ -1365,7 +1378,6 @@ def detect_intent(
     # The answer to "Which device?" (asked on this person's previous turn in this conversation): "the air con" is "turn off the
     # air con", detected and run like any command (the one resolver, the one sender, the home-control gate). Only on the very next
     # turn; an answer that is not a short device name is read as usual (and the question ends with that turn).
-    _asked = _take_which() if _filler_retry else ""
     if _asked:
         _ans = re.sub(r"[.!?,;:]+$", "", t.strip())
         if 0 < len(_ans.split()) <= 5 and not re.match(r"^(?:turn|switch|set|make|put|what|who|when|where|why|how|is|are|can|could|no|never)\b", _ans, re.I):
@@ -7742,6 +7754,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         slots = intent.slots or {}
         if slots.get("ask_which"):
             return await _ask_which_device(str(slots.get("action") or ""), user_id)
+        if slots.get("which_declined"):
+            return WHICH_DECLINED          # "never mind" / "not the lights" to "Which device?": nothing sent, nothing recorded
         if slots.get("entity") == "climate" and isinstance(slots.get("climate"), dict):
             return await _execute_parsed_climate(slots, user_id)        # parsed from the person's words (_climate_intent)
         if any(slots.get(k) not in (None, "") for k in _CLIMATE_SLOTS):
