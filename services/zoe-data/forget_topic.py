@@ -48,11 +48,11 @@ STEP_ROWS = 256
 RESUME_MAX_KEYS = 512
 
 
-def _resume_entry(known: list, walked: set, drop: frozenset | set = frozenset()) -> dict:
-    """The entry ``_remember`` stores: every known id (never truncated: an un-walked id dropped here would be a version the repeat
-    never walks), minus ``drop`` (live topic matches outside this attempt's batch: the repeat's lookup finds them again). Its size
-    is bounded by the walk's admission rule (``_admit_found``: ``RESUME_MAX_IDS``)."""
-    known = [i for i in dict.fromkeys(known) if i not in drop]
+def _resume_entry(known: list, walked: set) -> dict:
+    """The entry ``_remember`` stores: every known id, in or out of this attempt's batch (never truncated or dropped: an id dropped
+    here would be a version the repeat never walks, or a value-only match the repeat cannot find again once the row or turn its
+    value came from is erased). Its growth is bounded by the walk's admission rule (``_admit_found``: ``RESUME_MAX_IDS``)."""
+    known = list(dict.fromkeys(known))
     return {"known": known, "walked": [i for i in known if i in walked]}
 
 
@@ -308,28 +308,29 @@ def _admit_found(found: list, have: set, order: list, frontier: list, rows: list
 
 
 def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: bool, incomplete: bool,
-               step: int = 0, looked_up: int = 0, base_groups: Optional[list] = None, also: Any = None) -> dict:
+               step: int = 0, base_groups: Optional[list] = None, also: Any = None) -> dict:
     """Every per-row list the rest of the forget uses, built ONCE (run in ``_spend``): THIS attempt's batch (the first ``step`` rows,
-    ``STEP_ROWS``; ``more``: rows are left for the repeat), its ids and texts, the name keys of those texts (the pending-offer
-    withdrawal's ``said``), the ids the plan parks, the held set and the resume entry. ``looked_up``: how many of ``rows`` (a prefix)
-    came from the topic lookup. HELD (archived, never erased) are only the rows not yet walked from: a walked row's finds are all
+    ``STEP_ROWS``, over ``rows`` and then the already-hidden history ``hidden``: ONE cap for every row handed downstream; ``more``:
+    rows are left for the repeat, all of them still known in the resume entry), its ids and texts, the name keys of those texts (the
+    pending-offer withdrawal's ``said``), the batch's hidden rows (parked and erased), the ids the plan parks, the held set and the
+    resume entry. HELD (archived, never erased) are only the rows not yet walked from: a walked row's finds are all
     known, so erasing it loses no resume point, and its leaving is what lets the known set shrink. The batch takes MAIN's matches
     first (``_base_match`` with ``base_groups``, main's groups: at most ``MAX_ROWS`` by main's cap), then the wider ones, each in
     its existing order, so a forget main did is never starved out of the first attempt by the wider search. Pure."""
-    looked = {r.id for r in rows[:looked_up]}
     if base_groups is not None:
         main_first = [r for r in rows if _base_match(base_groups, r, also)]
         firsts = {id(r) for r in main_first}
         rows = main_first + [r for r in rows if id(r) not in firsts]
     batch = rows[:step] if step else list(rows)
+    more = len(rows) + len(hidden) > step if step else False
+    hidden = hidden[:step - len(batch)] if step else list(hidden)
     ids = [r.id for r in batch]
     texts = [getattr(r, "text", "") or "" for r in batch]
     hold = set(order) - set(walked) if walk_ran and incomplete else set()
-    again = looked - {r.id for r in batch}       # live topic matches outside the batch: the repeat's lookup finds them
-    return {"batch": batch, "more": len(rows) > len(batch), "ids": ids, "texts": texts,
+    return {"batch": batch, "more": more, "ids": ids, "texts": texts, "hidden": hidden,
             "keys": set().union(*(name_keys(t) for t in texts)) if texts else set(),
             "plan": [i for i in ids + [h.id for h in hidden] if i not in hold], "hold": hold,
-            "resume": _resume_entry(order, walked, again) if walk_ran else None}
+            "resume": _resume_entry(order, walked) if walk_ran else None}
 
 
 def _erase_list(archived: list, hidden: list, hold: set, carried: list) -> list:
@@ -539,7 +540,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     walked_ids = set(state.get("walked") or ())
     resumed = bool(known_before)
     order: list = []                   # every row the walk knows (found, resumed or discovered), in order: its visited set
-    looked_up = len(rows)              # the topic lookup's rows (a prefix of ``rows``)
     walk_ran = bool(rows or known_before) and hasattr(svc, "list_all_rows_strict")
     if walk_ran:
         try:
@@ -588,12 +588,18 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True
         res.found = len(rows)
-    # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``
+    # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``.
+    # An already-hidden row's only step left is the physical erase: with erase off it has none, so it is not handed downstream
+    from memory_service import physical_erase_enabled
+
+    erase_on = physical_erase_enabled()
+    hidden_history = hidden_history if erase_on else []
     facts = await _spend(inline, len(order) + len(rows) + len(hidden_history), _row_facts, rows, hidden_history, order, walked_ids,
-                         walk_ran, reach_incomplete, STEP_ROWS, looked_up, topic_groups(topic, spellings=False), also)
-    # THIS attempt's batch (``STEP_ROWS``): only these rows go downstream (the correction clears, the value registry, the derived
-    # copies, the archive and the erase), each step in its usual order; the rest are left for the repeat (unfinished until then)
-    rows, more_rows = facts["batch"], facts["more"]
+                         walk_ran, reach_incomplete, STEP_ROWS, topic_groups(topic, spellings=False), also)
+    # THIS attempt's batch (``STEP_ROWS``, live rows then hidden history): only these rows go downstream (the correction clears, the
+    # value registry, the derived copies, the archive, the plan and the erase), each step in its usual order; the rest stay known in
+    # ``_RESUME`` for the repeat (unfinished until then)
+    rows, hidden_history, more_rows = facts["batch"], facts["hidden"], facts["more"]
     # an incomplete walk's un-walked rows (``hold``): archived (hidden from every read), erased only once walked from
     hold_erase: set = facts["hold"]
     row_ids, row_texts = facts["ids"], facts["texts"]
@@ -773,9 +779,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                              hold_erase, carried)
     if erase_ids and hasattr(svc, "erase_rows"):
         try:
-            from memory_service import physical_erase_enabled
-
-            if physical_erase_enabled():
+            if erase_on:
                 erased = await svc.erase_rows(user_id, erase_ids, actor=user_id, reason="forgotten by request (topic)", acting=acting)
                 plan.note_erase(result=erased)
                 await turn_forget.clear_unerased(user_id)

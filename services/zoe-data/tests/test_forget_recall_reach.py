@@ -818,3 +818,82 @@ def test_the_resume_state_is_bounded():
         forget_topic._remember((f"m-{i}", ("tea",)), ["r-1"], set())
     assert len(forget_topic._RESUME) == forget_topic.RESUME_MAX_KEYS
     forget_topic._RESUME.clear()
+
+
+def test_value_only_matches_beyond_the_first_batch_are_reached_after_their_source_is_erased(svc, monkeypatch):
+    """Review: rows found by the lookup but outside the batch were dropped from the resume entry, on the assumption that the
+    repeat's lookup finds them again. A VALUE-ONLY match is found only through the value its source (the topic row and the turn)
+    gives; once batch one erased that source the repeat could not re-derive the value, missed the rest and said done while recall
+    still served them. Every found id is now kept: the repeat works from the remembered ids. Control: with the out-of-batch drop
+    restored, the second attempt said done with 45 value-only rows still approved."""
+    erased = _physical_erase(svc, monkeypatch)
+    _seed(svc, "r-source", SAID)
+    turn_forget.note_user_turn(A, SAID)
+    n = 300
+    value_ids = [f"r-value-{i:03d}" for i in range(n)]
+    for rid in value_ids:
+        _seed(svc, rid, f"User drinks Earl Grey with invented biscuit {rid[-3:]}.")
+    _seed(svc, "r-control", CONTROL)
+    replies = []
+    for _attempt in range(6):
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        left = [r for r in value_ids if r in svc._col.rows and svc._col.rows[r][1]["status"] == "approved"]
+        if not res.store_down:
+            assert not left, (len(replies), len(left))          # "done" only once no value-only row is left
+            break
+    assert len(replies) > 1 and set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY}, replies
+    assert replies[-1].startswith("Done"), replies
+    assert set(value_ids) | {"r-source"} <= set(erased)
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert not forget_topic._RESUME
+
+
+def test_discovered_hidden_history_goes_downstream_one_batch_per_attempt(svc, monkeypatch):
+    """Review: every discovered archived or rejected history row went into the parked plan and the physical erase list with no
+    ``STEP_ROWS`` cap. One cap now covers every row an attempt hands downstream (main's matches first, then the wider rows, then the
+    hidden history); the rest stay known in ``_RESUME``. 300 archived duplicates of the topic row: no attempt parks, archives or erases
+    more than 256 rows, all are erased, finished only at the end. Control: with the hidden rows uncapped the first attempt parked and
+    erased 301 rows."""
+    import os_shadow
+
+    erased = _physical_erase(svc, monkeypatch)
+    per_attempt = {"plan": [], "erase": [], "archive": []}
+    real_plan, real_erase, real_review = os_shadow.plan_erase, svc.erase_rows, svc.review
+
+    async def plan_erase(user_id, *, rows=(), words=None):
+        per_attempt["plan"][-1] += len(list(rows))
+        return await real_plan(user_id, rows=rows, words=words)
+
+    async def erase_rows(user_id, ids, **k):
+        per_attempt["erase"][-1] += len(list(ids))
+        return await real_erase(user_id, ids, **k)
+
+    async def review(rid, **k):
+        per_attempt["archive"][-1] += 1
+        return await real_review(rid, **k)
+
+    monkeypatch.setattr(os_shadow, "plan_erase", plan_erase)
+    monkeypatch.setattr(svc, "erase_rows", erase_rows)
+    monkeypatch.setattr(svc, "review", review)
+    _seed(svc, "r-a", SAID)
+    dup_ids = [f"r-dup-{i:03d}" for i in range(300)]
+    for rid in dup_ids:
+        _seed(svc, rid, f"User drinks invented blend {rid[-3:]}.", status="archived", duplicate_of="r-a")
+    _seed(svc, "r-control", CONTROL)
+    replies = []
+    for _attempt in range(6):
+        for k in per_attempt:
+            per_attempt[k].append(0)
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        if not res.store_down:
+            break
+    assert max(per_attempt["plan"]) <= 256 and max(per_attempt["erase"]) <= 256, per_attempt
+    assert max(per_attempt["archive"]) <= 256, per_attempt
+    assert len(replies) > 1 and set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY}, replies
+    assert not res.store_down and replies[-1] != forget_topic.UNFINISHED_REPLY, replies
+    assert set(dup_ids) | {"r-a"} <= set(erased)
+    assert not (set(dup_ids) | {"r-a"}) & set(svc._col.rows)
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert not forget_topic._RESUME
