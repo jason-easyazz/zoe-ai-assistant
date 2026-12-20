@@ -1343,7 +1343,7 @@ async def test_a_caller_never_says_forgotten_while_the_kernel_cannot_confirm_and
 def _spy_on_the_loop(monkeypatch, under):
     """Record every executor hop and every look at the disk made from the calling (event-loop) thread: ``asyncio.to_thread``, the
     loop's ``run_in_executor``, the shadow's own probes, pathlib's stat / exists / is_dir / is_file / iterdir, and ``os.stat`` /
-    ``os.listdir`` / ``os.scandir`` / ``os.path.exists`` / ``isdir`` / ``lexists`` of anything at or below ``under``."""
+    ``os.listdir`` / ``os.scandir`` / ``os.replace`` / ``os.path.exists`` / ``isdir`` / ``lexists`` of anything at or below ``under``."""
     import asyncio
     import threading
 
@@ -1367,7 +1367,7 @@ def _spy_on_the_loop(monkeypatch, under):
     for name in ("stat", "exists", "is_dir", "is_file", "iterdir"):
         spy(Path, name)
     import os
-    for name in ("stat", "listdir", "scandir"):
+    for name in ("stat", "listdir", "scandir", "replace"):
         spy(os, name, only_paths=True)
     for name in ("exists", "isdir", "lexists"):
         spy(os.path, name, only_paths=True)
@@ -1385,6 +1385,8 @@ async def test_with_no_shadow_state_a_forget_makes_no_executor_hop_and_no_look_a
     getattr(os_shadow, "_state_probe", lambda: None)()               # start-up, off the turn
     st = callers
     await st.said()
+    # the session rotation runs for real (forget_session.rotate): its epoch file is read and written on its own writer thread,
+    # never on the loop, so the spy (which also watches os.replace) must see nothing from it either
     seen = _spy_on_the_loop(monkeypatch, tmp_path)
     if caller == "direct":
         assert [await os_shadow.forget_for_erase(MEMBER), await os_shadow.forget_user(MEMBER), await os_shadow.erase_entity(MEMBER, "Dana"),
@@ -2324,7 +2326,13 @@ PLANNED_ERASERS = {
     "memory_value_registry.erase_for_turn": "memory_value_registry.erase_ids",
     "memory_value_registry.erase_topic": "memory_value_registry.erase_ids",
     "pending_suggestions.withdraw_matching": "pending_suggestions.erase_ids",
+    "ambient_forget.erase_topic": "ambient_forget.erase_ids",
+    "ambient_forget.erase_ids": "ambient_forget.erase_ids",        # the topic forget's erase of the ids its shadow plan parked
+    "person_extractor.erase_for_rows": "memory_service.erase_rows",     # the per-person lines beside a row: inside the row eraser
 }
+# Run after the parked erase and repeated by the member's own repeat of the forget; the replay reaches it again through
+# provenance_answers._erase_words.
+PLAN_MARKER_STEPS = {"memory_forget_cascade.forget_derived"}
 # These erase no durable words: the kernel is already confirmed before replay; the rest is process-local.
 PLAN_PROCESS_STEPS = {"os_shadow.forget_for_erase", "os_shadow.erase_topic", "turn_forget.retract",
                       "turn_forget.mark_forgotten", "turn_forget.clear_unerased", "value_correction.forget_turns",
@@ -2374,7 +2382,7 @@ def _sequence_erasers(source, names, owner):
 
 def _assert_plan_replay(sources):
     source = set().union(*(_sequence_erasers(sources[module], names, module) for module, names in PLAN_SEQUENCES.items()))
-    assert source - PLAN_PROCESS_STEPS == set(PLANNED_ERASERS)
+    assert source - PLAN_PROCESS_STEPS - PLAN_MARKER_STEPS == set(PLANNED_ERASERS)
     replay = _sequence_erasers(sources["turn_forget"], ("finish_parked",), "turn_forget")
     # finish_parked is the shared index + transcript eraser, so include it explicitly.
     if any(
