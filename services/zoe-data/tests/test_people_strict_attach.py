@@ -828,3 +828,38 @@ async def test_flag_off_the_relinker_asks_the_store_for_main_keys_and_runs_no_he
         else:
             assert asked == [("metadatas",)]
             assert ("read", "documents") not in called and not [c for c in called if isinstance(c, str)]
+
+
+@pytest.mark.parametrize("text", [
+    "His nephew Sam", "Her nephew Sam's birthday is 3 June", "Their nephew is Sam", "Sam is his nephew", "Sam, her nephew",
+    "your nephew Sam", "Dana's nephew Sam", "Sam is the nephew", "Alex is visiting. His nephew Sam's birthday is 3 June",
+])
+def test_a_role_owned_by_somebody_else_does_not_bind(text):
+    """Review (Codex P1, #2746): a role is the member's only when said member-relative ("my" / "our"). "His nephew Sam" is
+    somebody else's nephew. Negative control: ``poss`` widened back to his/her/their in ``_role_binds`` -> red."""
+    assert pe._stated_roles("Sam", text) == set()
+    assert pe.name_context_supports("Sam", "Sam Jones", "nephew", text) is False
+
+
+@pytest.mark.parametrize("text", ["my nephew Sam", "our nephew Sam", "Sam is my nephew", "Sam, our nephew"])
+def test_a_member_relative_role_still_binds(text):
+    assert pe._stated_roles("Sam", text) == {"nephew"}
+
+
+@pytest.mark.parametrize("text", [
+    "Sam is my former boss. Sam met my boss yesterday.", "Sam met my boss yesterday. Sam is my former boss.",
+    "Sam is my former boss, Sam met my boss", "my ex-boss Sam", "my late uncle Sam",
+])
+def test_a_binding_and_an_affirmation_from_two_sentences_do_not_add_up(text):
+    """Review (Codex P2, #2746): the sentence that binds (but says "former") and the one that affirms (but binds nothing)
+    each fall short; together they must not support a role. Qualified roles ("ex-", "late") are unsure = no.
+    Negative control: binding / affirmation checked over the whole text again (not per sentence) -> red."""
+    role = "uncle" if "uncle" in text else "boss"
+    assert role not in pe._stated_roles("Sam", text)
+    assert pe.name_context_supports("Sam", "Sam Jones", role, text + " Sam's birthday is 3 June") is False
+
+
+def test_a_sentence_that_binds_and_affirms_still_supports_the_role():
+    text = "Sam met my boss yesterday. Sam is my boss. Sam's birthday is 3 June"
+    assert pe._stated_roles("Sam", text) == {"boss"}
+    assert pe.name_context_supports("Sam", "Sam Jones", "boss", text) is True

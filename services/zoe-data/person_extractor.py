@@ -486,9 +486,11 @@ def _role_binds(name: str, role: str, text: str) -> bool:
 
     alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(role.lower())), key=len, reverse=True))
     n = re.escape((name.split() or [""])[0])
-    poss = r"(?:my|our|his|her|their)"
+    # MEMBER-relative only: his / her / their / your / "Dana's" name somebody else's relative, not the member's ("our" is the
+    # member's own, as memory_quality's first-person subject reads it). The role noun must be owned: "Sam is the nephew" binds nothing.
+    poss = r"(?:my|our)"
     cop = r"(?:is|was|are|were|['\u2019]s)"
-    role_np = rf"(?:(?:{poss}|the|a|an)\s+(?:[\w'\u2019-]+\s+)?)?(?:{alt})s?"
+    role_np = rf"{poss}\s+(?:[\w'\u2019-]+\s+)?(?:{alt})s?"
     pats = (
         rf"\b{poss}\s+(?:{alt})s?\s*,?\s*{n}\b",                                  # my nephew Sam
         rf"\b{n}\b\s*,?\s*(?:who\s+(?:is|was)\s+)?{poss}\s+(?:[\w'\u2019-]+\s+)?(?:{alt})s?\b",   # Sam, my nephew
@@ -497,7 +499,19 @@ def _role_binds(name: str, role: str, text: str) -> bool:
         rf"\b{poss}\s+(?:{alt})s?\s*(?:,\s*(?:called|named)|\bis\s+(?:called|named)|\bnamed)\s+{n}\b",   # my nephew is called Sam
         rf"\b{poss}\s+(?:{alt})s?(?:['\u2019]s)?\s+name\s+(?:is|was)\s+{n}\b",        # my nephew's name is Sam
     )
-    return any(re.search(p, sent, re.IGNORECASE) for sent in _pr._sentences(text) for p in pats)
+    for sent in _pr._sentences(text):
+        matches = [m for pat in pats for m in re.finditer(pat, sent, re.IGNORECASE)]
+        if not matches:
+            continue
+        # the AFFIRMATION is read off the very words that bind ("Sam is my former boss" binds and denies at once), plus the
+        # three words before them ("not my nephew Sam"); a denied binding anywhere in the sentence fails the sentence
+        def affirmed(m) -> bool:
+            before = re.findall(r"[A-Za-z'\u2019]+", sent[:m.start()])[-_ROLE_NEG_LEAD:]
+            return not any(_is_negator(t) for t in before + re.findall(r"[A-Za-z'\u2019]+", m.group(0)))
+
+        if all(affirmed(m) for m in matches):
+            return True
+    return False
 
 
 def _stated_roles(name: str, text: str) -> set:
@@ -514,8 +528,10 @@ def _stated_roles(name: str, text: str) -> set:
     first = re.escape(name.split()[0])
     out = set()
     for r in found:
-        if not _pr.role_assignment_supported(name, r, text) or not _role_binds(name, r, text) \
-                or not _role_affirmed(name, r, text):
+        # ONE sentence must hold the binding, the support and the affirmation: two sentences that each fall short ("Sam is my
+        # former boss. Sam met my boss.") never add up to a role
+        if not any(_pr.role_assignment_supported(name, r, sent) and _role_binds(name, r, sent) and _role_affirmed(name, r, sent)
+                   for sent in _pr._sentences(text)):
             continue
         role_alt = "|".join(sorted((re.escape(v.lower()) for v in _pr._variants(r)), key=len, reverse=True))
         # "Sam has a daughter called Mika": the name OWNS the role, somebody else holds it - not the name's role
