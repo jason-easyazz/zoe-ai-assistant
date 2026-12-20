@@ -15,6 +15,8 @@ address. Stdlib only.
                         private directory OUTSIDE the repo (0700/0600). Prints no values.
   env-diff              the NAMES set on the panel against zoe-voice.env.example. No values.
   restore DIR           put a backup back, with the same verify-or-revert as deploy.
+  reflex-bank DIR       ship a rendered reflex sound bank to <daemon-dir>/reflex/ after the panel's
+                        own loader passes every bank in it; never deletes. Prints no file contents.
 
 Exit codes: 0 ok / nothing to do | 1 check found drift or an unhealthy panel | 2 usage or the
 panel cannot be reached | 3 refused (dirty source, unknown panel file, deploy lock) | 4 deploy or
@@ -1131,6 +1133,105 @@ def _stage_settings(panel: Panel, files, suffix: str = TMP) -> None:
             raise Fail(4, f"could not stage {f['path']} on the panel (copy or md5 check failed)")
 
 
+# ── the reflex sound bank ───────────────────────────────────────────────────────────────────────────────
+# The panel reflex (docs/knowledge/voice-reflex.md) loads ``<daemon-dir>/reflex/<voice>/<sha8>/{manifest.json,mm_NN.wav}`` at
+# the daemon's start. The bank is household-voice audio rendered on the box by the owner and NEVER committed, so it is not a
+# SHIPPED_FILE: ``reflex-bank DIR`` ships a rendered tree on its own. Before anything is sent, the PANEL'S OWN loader
+# (``zoe_voice_reflex.load_bank_dir`` from this repo, the module the panel runs) checks every ``<voice>/<sha8>/``, and each bank
+# directory's entry set (read without following symlinks) must be EXACTLY the manifest plus the takes it lists. Only that
+# verified list is written, each file sha256-checked on the panel before its rename; the manifest goes LAST, so a cut transfer
+# leaves a bank without a manifest, which the loader never uses (silence). Nothing is ever deleted on the panel.
+REFLEX_BANK_REL = "reflex"
+
+
+def _reflex_module(repo: Path):
+    spec = importlib.util.spec_from_file_location("zoe_voice_reflex_panel_care", repo / SETUP_REL / "zoe_voice_reflex.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def reflex_bank_preflight(root: Path, rx) -> tuple[str, list[str]]:
+    """("ok", the relative paths to ship, takes before each manifest) for a tree that is EXACTLY rendered banks, else (an enum
+    or count reason, []). The reason names kinds and counts only, never a file name or its contents."""
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return "missing", []
+        s, ship, banks = rx.Settings(enabled=True), [], 0
+        for v in sorted(root.iterdir()):
+            if v.is_symlink() or not v.is_dir() or not rx.VOICE_RE.fullmatch(v.name):
+                return "bad_voice_dir", []
+            for b in sorted(v.iterdir()):
+                if b.is_symlink() or not b.is_dir() or not rx.BANK_SHA_RE.fullmatch(b.name):
+                    return "bad_bank_dir", []
+                res = rx.load_bank_dir(b, v.name, s)
+                if res.bank is None:
+                    return str(res.reason), []
+                takes = sorted(f"{t}.wav" for t in res.bank.takes)
+                want = {"manifest.json", *takes}
+                have, not_regular = set(), 0
+                with os.scandir(b) as it:
+                    for e in it:
+                        have.add(e.name)
+                        if not e.is_file(follow_symlinks=False):
+                            not_regular += 1
+                if have != want or not_regular:
+                    return (f"entry_set_mismatch extra={len(have - want)} missing={len(want - have)} "
+                            f"not_regular={not_regular}"), []
+                ship += [f"{v.name}/{b.name}/{n}" for n in takes + ["manifest.json"]]
+                banks += 1
+        return ("ok", ship) if banks else ("missing", [])
+    except OSError as exc:
+        return f"unreadable ({type(exc).__name__})", []
+
+
+def cmd_reflex_bank(a: argparse.Namespace) -> int:
+    panel = Panel(a)
+    why, ship = reflex_bank_preflight(a.bank_dir, _reflex_module(a.repo))
+    if why != "ok":
+        raise Fail(3, f"REFUSED: {a.bank_dir} is not a rendered, verified bank tree <voice>/<sha8>/{{manifest.json,takes}} "
+                      f"({why}); render it with render_reflex_bank.py. Nothing was sent.")
+    data = {rel: (a.bank_dir / rel).read_bytes() for rel in ship}
+    banks = sorted({rel.rsplit("/", 1)[0] for rel in ship})
+    say(f"==> reflex bank: {len(banks)} bank(s), {len(ship)} file(s) -> {panel.p(REFLEX_BANK_REL)}/ (never deletes; the "
+        "daemon loads it at its next start)")
+    for b in banks:
+        say(f"    {b}")
+    if a.dry_run:
+        say("==> dry run: nothing was changed")
+        return 0
+    _lock(panel)
+    try:
+        # re-verify what is about to be sent against what was checked: a file changed since the preflight is refused
+        if {rel: (a.bank_dir / rel).read_bytes() for rel in ship} != data:
+            raise Fail(3, "REFUSED: the bank changed while it was being checked. Nothing was sent; re-run.")
+        todo = [rel for rel in ship if panel.sha256(panel.p(f"{REFLEX_BANK_REL}/{rel}")) != hashlib.sha256(data[rel]).hexdigest()]
+        if todo:
+            # stage every file inside this run's lock dir (plain stdin writes, sha256-checked, like the deploy's staging), then
+            # ONE job renames them in, takes before each manifest; the lock dir (and anything left staged) goes at the unlock
+            stage = panel.p(f"{LOCK}/bank.{panel.gen}")
+            if panel.run(f"mkdir {q(stage)}").returncode != 0:
+                raise Fail(4, "could not make the staging directory on the panel. Nothing was changed.")
+            moves = []
+            for n, rel in enumerate(todo):
+                tmp, dst = f"{stage}/{n}", panel.p(f"{REFLEX_BANK_REL}/{rel}")
+                sha = hashlib.sha256(data[rel]).hexdigest()
+                r = panel.run(f"cat > {q(tmp)} && [ \"$(sha256sum < {q(tmp)} | cut -c1-64)\" = {q(sha)} ] && chmod 644 {q(tmp)}",
+                              stdin=data[rel])
+                if r.returncode != 0:
+                    raise Fail(4, "could not stage the bank on the panel (copy or sha256 check failed). Nothing was changed.")
+                moves.append(f"mkdir -p {q(dst.rsplit('/', 1)[0])} && mv -f {q(tmp)} {q(dst)}")
+            if panel.job(" && ".join(moves)).returncode != 0:
+                raise Fail(4, "the bank's renames did not all land. A bank whose manifest did not land is never loaded; re-run "
+                              "to finish it.")
+        say(f"==> reflex bank shipped and sha256-verified ({len(todo)} written, {len(ship) - len(todo)} already there). It is "
+            f"used from the daemon's next start (REFLEX_MODE shadow; see docs/knowledge/voice-reflex.md).")
+        return 0
+    finally:
+        _unlock(panel)
+
+
 # ── cli ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 def parser() -> argparse.ArgumentParser:
@@ -1169,6 +1270,9 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("backup_dir", type=Path)
     r.add_argument("--only", action="append", help="restore only this panel path (repeatable)")
     r.add_argument("--dry-run", action="store_true")
+    k = sub.add_parser("reflex-bank", help="ship a rendered reflex sound bank (verified first; never deletes)")
+    k.add_argument("bank_dir", type=Path, help="the rendered tree: <voice>/<sha8>/{manifest.json,mm_NN.wav}")
+    k.add_argument("--dry-run", action="store_true", help="verify the tree and print the plan; send nothing")
     return ap
 
 
@@ -1178,7 +1282,7 @@ def main(argv=None) -> int:
         say("set PANEL_SSH_HOST (an ssh config alias for the panel) or pass --host")
         return 2
     handlers = {"check": cmd_check, "deploy": cmd_deploy, "backup": cmd_backup,
-                "env-diff": cmd_env_diff, "restore": cmd_restore}
+                "env-diff": cmd_env_diff, "restore": cmd_restore, "reflex-bank": cmd_reflex_bank}
     try:
         return handlers[a.cmd](a)
     except Fail as exc:
