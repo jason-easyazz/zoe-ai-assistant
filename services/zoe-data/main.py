@@ -933,6 +933,10 @@ def _schedule_unclear_turn_warm() -> bool:
 _OWNER_CHAIN = {"v1_ran": False}
 
 
+#: how long the owner backfill's worker thread waits for the users read (on the loop) before the pass gives up (not done)
+_MEMBER_IDS_TIMEOUT_S = 10.0
+
+
 async def _known_member_ids() -> list:
     """The KNOWN member ids for the owner backfill's case/whitespace step: every ``users.id`` (the household's member list; never
     derived from the memory rows). Awaited on the loop through the pool (non-blocking); only the chain calls it, so only with the
@@ -950,15 +954,22 @@ async def _owner_backfill_chain(backfill=None, members=None) -> bool:
     v2 runs whatever v1 returned (v1 only concerns ``wing="zoe"`` rows, which v2 skips). But v1 rewrites only ``wing``, so when v1
     actually ran its re-tag in this process (``_OWNER_CHAIN["v1_ran"]``, from the gate's ``report["ran"]``) v2 is forced to run a
     pass even if its marker exists from an earlier start, until one completes. The known member ids (``members``, default
-    ``_known_member_ids``) are read first and handed to the pass for its case/whitespace step; if they cannot be read the chain is
-    not done (no pass runs). True = done (lookups go strict); False = not done (store-down, back-off, retry)."""
+    ``_known_member_ids``) are handed to the pass as a callable it calls only when a pass must run (a current marker with the
+    ``canon 1`` line = done with no users read); if they cannot be read, that pass is not done (nothing scanned or written). True = done (lookups go strict); False = not done (store-down, back-off, retry)."""
     if backfill is None:
         from zoe_agent import backfill_owner_user_id as backfill
-    try:
-        member_ids = await (members or _known_member_ids)()
-    except Exception as exc:  # noqa: BLE001 - not done: lookups answer store-down and the chain retries
-        logger.warning("MemPalace owner backfill: member ids unavailable (%s); retries", type(exc).__name__)
-        return False
+    loop = asyncio.get_running_loop()
+    fetch = members or _known_member_ids
+
+    def member_ids() -> list:
+        """Called by the pass in its worker thread ONLY when it must run (a current marker = no users read): the read runs on the
+        loop (non-blocking there) and this thread waits for it. Raises on failure or timeout: the pass is then not done."""
+        fut = asyncio.run_coroutine_threadsafe(fetch(), loop)
+        try:
+            return fut.result(timeout=_MEMBER_IDS_TIMEOUT_S)
+        except BaseException:
+            fut.cancel()
+            raise
     force = _OWNER_CHAIN["v1_ran"]
     result = await asyncio.to_thread(backfill, force=force, member_ids=member_ids)
     if result is None:

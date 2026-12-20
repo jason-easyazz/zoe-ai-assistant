@@ -579,9 +579,10 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     its metadata - is never loaded, and no other row of the member's is read either. The row is then confirmed by :func:`_owns`,
     the rule every other ownership check here uses. RAISES on a store failure or a store without that read (callers answer
     "couldn't reach my memory", never "it's gone"). The wait below and the read share ONE read budget. Until the one-time owner
-    backfill has finished (``memory_service.owner_backfill_done()``) the lookup waits on it within the same budget; a backfill
-    that failed or did not finish in time raises (store-down reply). A row whose key differs from the asker's by case or spaces is
-    a plain miss."""
+    backfill has finished (``memory_service.owner_backfill_done()``) the strict read is STILL tried first: it can only return the
+    asker's own exactly-owned row, so a hit is answered (and forgotten) whatever the backfill's state - a forget is never held up
+    by it. Only a MISS before the backfill is done waits on it within the same budget, then reads once more; a backfill that
+    failed, is backing off or did not finish in time raises (store-down reply), never "not found"."""
     if not row_id or not user_id:
         return None
     import memory_service as _ms
@@ -590,17 +591,23 @@ async def _own_row(user_id: str, row_id: str, svc: Any) -> Optional[Any]:
     if getter is None:
         raise RuntimeError("this memory store cannot read a member's own row, so the row could not be checked")
 
-    async def read() -> Optional[Any]:
-        # The one-time owner backfill must have finished first (until then a legacy wing-only row is not under its owner's
-        # user_id): once done this is ONE in-process bool read; before, the lookup WAITS on the shared single-flight chain inside
-        # this read budget. Not done (failed, backing off, or the budget ran out) RAISES: the caller answers store-down, never
-        # "not found".
-        if not _ms.owner_backfill_done() and not await _ms.await_owner_backfill():
-            raise RuntimeError("the one-time owner backfill has not finished, so the row could not be checked")
+    async def strict() -> Optional[Any]:
         row = await getter(row_id, user_id=user_id)
         if row is None or getattr(row, "id", None) != row_id or not _owns(row.metadata or {}, user_id):
             return None
         return row
+
+    async def read() -> Optional[Any]:
+        # The owner-scoped read FIRST, in every backfill state: a hit is the asker's own exactly-owned row. A MISS is final only
+        # once the one-time owner backfill is done (ONE in-process bool read); before that a legacy row may not yet be under its
+        # owner's exact user_id, so the lookup WAITS on the shared single-flight chain inside this read budget and reads again.
+        # Not done (failed, backing off, or the budget ran out) RAISES: the caller answers store-down, never "not found".
+        row = await strict()
+        if row is not None or _ms.owner_backfill_done():
+            return row
+        if not await _ms.await_owner_backfill():
+            raise RuntimeError("the one-time owner backfill has not finished, so the row could not be checked")
+        return await strict()
 
     return await asyncio.wait_for(read(), READ_BUDGET_S)
 

@@ -4563,7 +4563,9 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
     ambiguous key is skipped and counted, an unknown one never touched) and its marker records ``_OWNER_CANON_LINE``; a marker
     without that line is then stale, so a box that finished v2 before this step runs it once. The undo file gets ``id`` for a
     blank-owner row (undo: remove ``user_id``) and ``id<TAB>"previous user_id"`` (JSON string; an id, never words) for a
-    canonicalised one (undo: write it back). Never raises; returns the count, or None when it did not finish. Whether
+    canonicalised one (undo: write it back). It may be a CALLABLE returning them (``main._owner_backfill_chain``): it is called
+    only when a pass must run, so a current marker (with ``_OWNER_CANON_LINE``) never triggers the users read; if it raises, the
+    pass is not done and nothing is scanned or written. Never raises; returns the count, or None when it did not finish. Whether
     lookups may rely on it is the start-up chain's call (``main._owner_backfill_chain`` -> ``memory_service`` done-bool)."""
     base = data_dir or _MEMPALACE_DATA
     done = os.path.join(base, _OWNER_BACKFILL_DONE)
@@ -4574,6 +4576,8 @@ def backfill_owner_user_id(data_dir: Optional[str] = None, col: Any = None, forc
     try:
         from memory_service import MemoryService, collection_op, get_drawers_collection, mark_owner_backfill_done
 
+        if callable(member_ids):                 # read the known member ids only now: a pass must run
+            member_ids = list(member_ids())
         if force:     # the old marker goes BEFORE any scan or write: a pass that fails from here on leaves no marker to trust
             mark_owner_backfill_done(False)
             if not invalidate_owner_backfill_marker(base):

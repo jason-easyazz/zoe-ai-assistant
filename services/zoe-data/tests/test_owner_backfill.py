@@ -419,6 +419,8 @@ def test_flag_on_with_a_marker_newer_than_v1_v2_is_not_re_run(fresh_chain, svc, 
         return real_get(**kw)
     col.get = get
     assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)).startswith("Done - I forgot")
+    assert passes == []                                     # a strict hit needs no backfill state at all
+    assert run(pa.forget_it(UID, _explained("demo-no-such-row"), svc=svc)) == pa.FORGET_NOT_FOUND_REPLY   # a miss runs the chain
     assert passes == [False] and scans == []
 
 
@@ -747,9 +749,79 @@ def test_a_box_whose_marker_predates_the_canonicalisation_runs_it_once_then_not_
     assert _unforced_chain(col, data, []) is True and calls == []                   # once only: the next start does no scan
 
 
-def test_the_chain_is_not_done_and_runs_no_pass_when_the_member_ids_cannot_be_read(fresh_chain, monkeypatch):
+def _users_down(main, monkeypatch, reads):
     async def down():
+        reads.append(1)
         raise RuntimeError("db down")
-    monkeypatch.setattr(fresh_chain, "_known_member_ids", down)
-    calls = []
-    assert _chain(lambda force=False, member_ids=None: calls.append(1) or 0) is False and calls == []
+    monkeypatch.setattr(main, "_known_member_ids", down)
+
+
+def test_the_chain_is_not_done_and_scans_nothing_when_the_member_ids_cannot_be_read(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    reads, calls = [], []
+    _users_down(fresh_chain, monkeypatch, reads)
+    real_get = col.get
+    col.get = lambda **kw: calls.append(kw) or real_get(**kw)
+    assert _unforced_chain(col, data, []) is False
+    assert reads == [1] and calls == [] and not os.path.exists(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE))
+
+
+@pytest.fixture
+def users_down(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    """A new process whose users read fails and whose backfill has no marker: the pass cannot finish (not done)."""
+    col, data = store
+    reads: list = []
+    _users_down(fresh_chain, monkeypatch, reads)
+    _lookup_chain(fresh_chain, col, data, monkeypatch, [])
+    return col, data, reads
+
+
+def _returned_by_id(col):
+    """Every id the collection RETURNED for a by-id read (what reached this process)."""
+    seen: list = []
+    real_get = col.get
+
+    def get(**kw):
+        out = real_get(**kw)
+        if kw.get("ids") is not None:
+            seen.extend(out.get("ids") or [])
+        return out
+    col.get = get
+    return seen
+
+
+def test_users_read_down_a_correctly_owned_row_is_still_explained_and_forgotten(svc, users_down):  # noqa: F811
+    """A forget is never held up by an unrelated failure: the strict read goes first and its hit is the asker's own row."""
+    col, _data, reads = users_down
+    own = put(svc, ROW_SISTER, excerpt=SAY_SISTER)                     # exactly owned
+    other = put(svc, "User collects demo shells", user=OTHER, excerpt="I collect demo shells")
+    col.rows[other.id][1]["wing"] = UID
+    other_before = dict(col.rows[other.id][1])
+    returned = _returned_by_id(col)
+    assert not run(pa.evidence_for_row(UID, own.id, svc=svc)).refusal
+    reply = run(pa.forget_it(UID, _explained(own.id), svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    assert col.rows[own.id][1]["status"] == "rejected"
+    # another member's row: the strict read misses it, the backfill is not done -> store-down; never returned, never changed
+    assert run(pa.forget_it(UID, _explained(other.id), svc=svc)) == pa.STORE_DOWN_REPLY
+    assert other.id not in returned and col.rows[other.id][1] == other_before
+    assert reads                                                         # the users read really was attempted and failed
+
+
+def test_users_read_down_a_variant_owned_row_gets_the_store_down_reply_and_is_unchanged(svc, users_down):  # noqa: F811
+    col, _data, reads = users_down
+    ref = _owner_spelled(svc, PADDED)
+    before = dict(col.rows[ref.id][1])
+    assert run(pa.forget_it(UID, _explained(ref.id), svc=svc)) == pa.STORE_DOWN_REPLY
+    assert col.rows[ref.id][1] == before and reads
+
+
+def test_a_marker_with_the_canon_line_means_done_with_no_users_read(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    col, data = store
+    assert zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=MEMBERS) == 0
+    assert zoe_agent._OWNER_CANON_LINE in open(os.path.join(data, zoe_agent._OWNER_BACKFILL_DONE)).read().splitlines()
+    reads, scans = [], []
+    _users_down(fresh_chain, monkeypatch, reads)
+    _restart(fresh_chain, monkeypatch)
+    col.get = lambda **kw: scans.append(kw)
+    assert _unforced_chain(col, data, []) is True and reads == [] and scans == []
