@@ -378,6 +378,12 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
         bare = detect_intent(text, log_miss=False)
         if bare is None or bare.name != intent_name:
             return True
+        slots = bare.slots or {}
+        if intent_name == "smart_home" and slots.get("entity") == "climate" and not (slots.get("climate") or {}).get("unverified"):
+            # a whole-utterance climate setting / question that NAMES the unit ("set the air con to 23": head memory @ 0.52 live,
+            # 2026-12-20): explicit command syntax, like "forget that"; the head's bare-word guess has nothing to add
+            logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=named_climate_device", lane, intent_name)
+            return True
         return intent_gate(intent_name, text, lane=lane)
     except Exception as exc:
         logger.warning("fast_tiers keyword_intent_allowed failed (non-fatal, allow): %s", exc)

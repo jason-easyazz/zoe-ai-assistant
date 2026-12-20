@@ -68,6 +68,14 @@ class ConversationContext:
         # ── Smart home ("turn it back on again" after "turn the light off") ───────────────────────────────────────────────
         # The words are the lexicon's (conversation_cues); the window is tighter than the context's own (a light someone
         # just switched is "it" for about a minute, not two).
+        if self.last_intent == "smart_home" and self.last_slots.get("entity") == "climate" and self.last_slots.get("query"):
+            # "turn it off" right after "set the air con to 23": that unit, switched as "turn off the air con" is
+            from conversation_cues import smart_home_followup, smart_home_followup_ttl_s
+            if time.time() - self.updated_at <= smart_home_followup_ttl_s():
+                verdict = smart_home_followup(text)
+                if verdict in ("on", "off"):
+                    return "smart_home", {"action": f"turn_{verdict}", "entity": "device", "room": None,
+                                          "query": self.last_slots["query"]}
         if self.last_intent == "smart_home" and self.last_slots.get("action") in ("turn_on", "turn_off"):
             from conversation_cues import smart_home_followup, smart_home_followup_ttl_s
             if time.time() - self.updated_at <= smart_home_followup_ttl_s():

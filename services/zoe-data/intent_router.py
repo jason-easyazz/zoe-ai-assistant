@@ -525,6 +525,16 @@ _SMART_HOME_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A climate unit named, or a change of temperature: the ONE cheap check every turn pays before the Skybridge climate parser is
+# asked (a turn that says none of these words never reaches it, and imports nothing for it).
+_CLIMATE_HINT_RE = re.compile(
+    r"\b(?:air[\s-]?con\w*|heating|cooling|heat\s+pump|warmer|cooler|hotter|colder|degrees?)\b|(?<![a-z0-9])a[./]?c(?![a-z0-9])",
+    re.IGNORECASE,
+)
+#: the climate actions the Skybridge parser reads from the words (a setting, or a question about the unit)
+_CLIMATE_INTENT_ACTIONS = frozenset({"set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "set_swing_mode",
+                                     "climate_status"})
+
 _SMART_HOME_QUESTION_RE = re.compile(
     r"^(?:please\s+)?(?:are|is|were|was|which|what|why|when|who|how|should|shall|could\s+i|can\s+i|do|does|did"
     r"|have\s+i|i\s+(?:left|think|forgot|wonder|noticed))\b",
@@ -546,7 +556,8 @@ _ZOE_VOICE_VOLUME_RE = re.compile(
     r"|^(?:volume\s+(?:up|down))\b"
     # Follow-up percentage commands — "make it 80%", "set it to 75%", "you make it 80"
     # ^you? handles STT artifact where recogniser prepends "you"
-    r"|^(?:you\s+)?(?:make|set|put)\s+it\s+(?:to\s+|at\s+)?(\d{1,3})\s*%?"
+    # (never a temperature: "make it 21 degrees" is the air con's, not Zoe's voice at 21%)
+    r"|^(?:you\s+)?(?:make|set|put)\s+it\s+(?:to\s+|at\s+)?(\d{1,3})(?!\d|\.\d|\s*(?:degrees?\b|°|celsius\b))\s*%?"
     r"|^(?:set|put)\s+(?:the\s+)?volume\s+(?:to\s+|at\s+)?(\d{1,3})\s*%?"
     r"|^(\d{1,3})\s*(?:percent\b|%)"
     # "turn it up/down to X%" — catches "turn it up to 80%" before music_control does
@@ -1359,6 +1370,13 @@ def detect_intent(
                 and not _home.device_unverified and not _home.entity_id and _home.query):
             _act = "delayed" if command_shapes.delayed_command(t) else _home.action
             return Intent("smart_home", {"action": _act, "entity": "device", "room": None, "query": _home.query})
+    # A climate SETTING or QUESTION ("set the air con to 23", "turn the AC down a bit", "make it cooler", "is the air con on?"):
+    # the Skybridge parser's own whole-utterance shapes, run by the same resolver, sender and home-control gate as "turn on the
+    # air con". Only turns that say a climate word get here (_CLIMATE_HINT_RE).
+    if _CLIMATE_HINT_RE.search(t) and not command_shapes.delayed_command(t):
+        climate = _climate_intent(text, query=_climate_just_controlled(context))
+        if climate is not None:
+            return climate
 
     # A change to a RUNNING timer ("add 5 minutes to the timer", "take a minute off the pizza timer", "pause the
     # timer") has no executor in this module; the Skybridge timer store owns it. The list-add/remove patterns below
@@ -7577,6 +7595,61 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     return " ".join(said) or None
 
 
+def _climate_just_controlled(context: "Optional[ConversationContext]") -> str:
+    """The climate unit this conversation just controlled (its ``smart_home`` words, inside the same short follow-up window a
+    "turn it back on" uses), or "". The context's own note, no other store."""
+    try:
+        if context is None or not context.is_fresh() or context.last_intent != "smart_home":
+            return ""
+        from conversation_cues import smart_home_followup_ttl_s
+
+        query = str((context.last_slots or {}).get("query") or "")
+        if time.time() - context.updated_at > smart_home_followup_ttl_s() or not _CLIMATE_HINT_RE.search(query):
+            return ""
+        return query
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _climate_intent(text: str, query: str = "") -> Optional[Intent]:
+    """The ``smart_home`` intent for a climate setting / question the Skybridge parser reads from ``text`` (None when it reads
+    none). ``query``: the unit just controlled in this conversation, for words that name none ("make it cooler")."""
+    try:
+        import skybridge_service as _sky_home
+
+        _bare = re.sub(r"[.!?,;:]+$", "", (text or "").strip().lower())
+        home = _sky_home._classify_home(text or "", f" {_bare} ")
+    except Exception:  # noqa: BLE001 - never break intent detection over a device parse
+        return None
+    if home is None or home.domain != "smart_home" or home.action not in _CLIMATE_INTENT_ACTIONS or home.entity_id:
+        return None
+    unverified = bool(home.device_unverified)
+    q = home.query
+    if query and not q:
+        q, unverified = query, False             # "make it cooler" right after the unit was switched: that unit
+    return Intent("smart_home", {"action": home.action, "entity": "climate", "room": None, "query": q, "climate": {
+        "degrees": getattr(home, "degrees", None), "delta": getattr(home, "delta", None), "setting": getattr(home, "setting", ""),
+        "unverified": unverified, "temp_named": bool(getattr(home, "temp_named", False))}})
+
+
+async def _execute_parsed_climate(slots: dict, user_id: str) -> Optional[str]:
+    """A climate setting / question parsed from the person's own words (``_climate_intent``): the one resolver, the one sender
+    (``home_control.send``: the adults-only check and the kernel's door decide before anything leaves). The reply is the
+    resolver's own, said only after the bridge confirmed (``controlled_entities``); None (not Zoe's turn) = the brain."""
+    from skybridge_service import ClimateIntent
+    from smart_home_service import record_device_receipt, resolve_smart_home
+
+    c = slots.get("climate") or {}
+    i = ClimateIntent(domain="smart_home", action=str(slots.get("action") or ""), query=str(slots.get("query") or ""),
+                      device_unverified=bool(c.get("unverified")), degrees=c.get("degrees"), delta=c.get("delta"),
+                      setting=str(c.get("setting") or ""), temp_named=bool(c.get("temp_named")))
+    result = await resolve_smart_home(i)
+    record_device_receipt(user_id, result, "intent_router")
+    if not (result or {}).get("handled"):
+        return None
+    return (result or {}).get("spoken_summary") or None
+
+
 async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[str]:
     """Route light-control intents through the REAL device resolver (ZOE-9).
 
@@ -7598,6 +7671,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         from smart_home_service import record_device_receipt, resolve_smart_home
 
         slots = intent.slots or {}
+        if slots.get("entity") == "climate" and isinstance(slots.get("climate"), dict):
+            return await _execute_parsed_climate(slots, user_id)        # parsed from the person's words (_climate_intent)
         if any(slots.get(k) not in (None, "") for k in _CLIMATE_SLOTS):
             # a temperature / change / mode / fan speed (the brain's home tool): the SAME climate resolver a spoken one uses
             return await _execute_climate_slots(slots, user_id)

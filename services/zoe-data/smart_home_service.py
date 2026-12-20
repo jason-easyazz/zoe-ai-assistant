@@ -66,7 +66,7 @@ _CLASS_WORDS = _LIGHT_WORDS | _SWITCH_WORDS
 # is ONE token, ``aircon``, for climate units only.
 _CLIMATE_WORDS = {"aircon", "aircons"}
 _CLIMATE_PLURAL = {"aircons"}
-_AIRCON_RE = re.compile(r"\b(?:air[\s-]*con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating|cooling)(?P<s>s?)\b")
+_AIRCON_RE = re.compile(r"\b(?:air[\s-]*con(?:ditioner|ditioning)?|a[./]?c|heat(?:ing)?\s+pump|heating|cooling)(?P<s>s?)\b")
 _SWEEP_WORDS = {"all", "every", "everything"}
 
 
@@ -918,6 +918,7 @@ def checked_climate_setting(device: dict[str, Any], action: str, raw: Any) -> tu
 
 #: said when the house has no climate device at all
 NO_CLIMATE = "I can't find a heater or air conditioner to adjust."
+NO_CLIMATE_FOUND = "I can't find a heater or air conditioner."
 #: "turn on the heating" / "the cooling" -> the hvac mode it asks for
 _MODE_WORD = re.compile(r"\b(heating|cooling)\b")
 _MODE_OF_WORD = {"heating": "heat", "cooling": "cool"}
@@ -1160,6 +1161,40 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     return out
 
 
+async def _climate_status(query: str, devices: list[dict[str, Any]], scenes: list[dict[str, Any]],
+                          room_eids: set[str] | None) -> dict[str, Any]:
+    """"Is the air con on?" / "what's the AC set to?": read from the unit's own state (the listing this turn already made),
+    never guessed. The unit is found as a setting finds it (``_climate_targets``); several = ONE question. Nothing is sent."""
+    def card(summary: str) -> dict[str, Any]:
+        return _home_card(devices, scenes, status="Home", summary=summary)
+
+    units = [d for d in devices if d.get("domain") == "climate"]
+    if not units:
+        return _result(NO_CLIMATE_FOUND, card(NO_CLIMATE_FOUND), "climate_status")
+    words = _climate_words(query)
+    rooms = (await _rooms_of({str(d.get("entity_id")) for d in units}) or {}) if words else {}
+    targets, ambiguous = _climate_targets(units, query, "climate_status", room_eids, rooms)
+    if len(targets) > 1:
+        rooms = rooms or await _rooms_of({str(d.get("entity_id")) for d in targets}) or {}      # to ask by room
+        return _result(_which_room(targets, rooms), card("Which one?"), "climate_status")
+    if not targets or ambiguous:
+        spoken = f"I can't find a heater or air conditioner in the {' '.join(words)}." if words else NO_CLIMATE_FOUND
+        return _result(spoken, card("Pick a device."), "climate_status")
+    d = targets[0]
+    name = d.get("name") or "The air conditioner"
+    if not d.get("available"):
+        spoken = f"{name} has lost its connection, so I can't tell how it's set."
+    elif not d.get("on"):
+        spoken = f"{name} is off."
+    else:
+        mode = str(d.get("state") or "").replace("_", " ")
+        spoken = f"{name} is on" + (f", in {mode} mode" if mode and mode != "on" else "")
+        spoken += f", set to {_say_degrees(d['target'])} degrees." if _num(d.get("target")) is not None else "."
+    if d.get("available") and _num(d.get("current")) is not None:
+        spoken += f" It's {_say_degrees(d['current'])} degrees there now."
+    return _result(spoken, card(spoken), "climate_status")
+
+
 # ── Skybridge resolver ────────────────────────────────────────────────────────
 
 def record_device_receipt(user_id: Any, result: Any, source: str = "smart_home") -> None:
@@ -1188,7 +1223,7 @@ def _wants_climate(intent: Any) -> bool:
     (temperature, mode, fan, preset, swing) or a tap / follow-up on a ``climate.*`` id: nothing else can be meant. An on / off
     is NOT decided here: it is resolved exactly as on main first, and the climate units are read only if that found nothing
     (``resolve_smart_home``)."""
-    if getattr(intent, "action", "") in CLIMATE_SETTINGS:
+    if getattr(intent, "action", "") in CLIMATE_SETTINGS or getattr(intent, "action", "") == "climate_status":
         return True
     ids = [str(getattr(intent, "entity_id", "") or ""), *(str(i) for i in (getattr(intent, "entity_ids", ()) or ()))]
     return any(i.startswith("climate.") for i in ids)
@@ -1307,6 +1342,8 @@ async def resolve_smart_home(
 
     if action in CLIMATE_SETTINGS:
         return await _resolve_climate_setting(intent, devices, scenes, room_eids)
+    if action == "climate_status":
+        return await _climate_status(query, devices, scenes, room_eids)
 
     if action in ("turn_on", "turn_off", "set_brightness"):
         on = action != "turn_off"

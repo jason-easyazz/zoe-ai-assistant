@@ -1,0 +1,358 @@
+"""Air-con commands the fast path missed (2026-12-20 typed-chat findings), and no command read back as the reply.
+
+What failed on main, one test each (every one FAILS on main and passes with the fix):
+  * "turn off the AC": the short name was no device noun, so the turn reached the brain;
+  * "turn it off" right after "turn on the air con" on the non-streaming chat route: the route kept no note of the device;
+  * "make it cooler" right after the unit was switched: no fast path in chat;
+  * "set the air con to 23" / "22.5": no fast path in chat (the brain claimed it, the write-claim guard replaced the claim);
+  * "is the air con on?" / "what's the air con set to?": no answer from the unit's own state;
+  * the brain's reply "Turn on the <unit>." / "Make it cooler." to a device command: a command read back, nothing done.
+
+Plus the guards: "turn off the AC" sends an OFF, never an ON; "ac" inside another word is never the air con; "it" with nothing
+just controlled changes nothing; a caller who may not drive the house is refused as before; an unreachable unit is said so.
+
+Every device, entity id, room and person here is invented.
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import brain_dispatch
+import fast_tiers
+import home_control
+import intent_router
+import kernel_door
+import panel_principal
+import skybridge_service
+import smart_home_service
+import tool_text_guard
+from conversation_context import ConversationContext
+
+pytestmark = pytest.mark.ci_safe
+
+STUDY, LOFT = "climate.test_unit", "climate.test_unit_b"
+USER = "member-ac-test"
+
+
+def _unit(eid, name, **over):
+    base = {"entity_id": eid, "name": name, "domain": "climate", "state": "cool", "on": True, "available": True,
+            "dimmable": False, "brightness": None, "target": 24.0, "current": 26.0, "min": 16.0, "max": 30.0, "step": 0.5,
+            "modes": ["off", "auto", "cool", "dry", "fan_only", "heat"], "fan_modes": ["low", "medium", "high", "auto"]}
+    base.update(over)
+    return base
+
+
+LAMP = {"entity_id": "light.test_desk_lamp", "name": "Desk Lamp", "domain": "light", "state": "off", "on": False,
+        "available": True, "dimmable": True, "brightness": 0}
+ONE = [_unit(STUDY, "Study Air Conditioner"), LAMP]
+
+
+class _House:
+    """The bridge, faked: the listings a turn reads and every command it SENDS (``_ha_post``)."""
+
+    def __init__(self, monkeypatch, devices, *, send_ok=True, real_post=False):
+        self.sent: list = []
+
+        async def list_devices(climate=False):
+            return [dict(d) for d in devices if climate or d.get("domain") != "climate"]
+
+        async def list_scenes():
+            return []
+
+        async def climate_devices():
+            return [dict(d) for d in devices if d.get("domain") == "climate"]
+
+        async def rooms_of(ids):
+            return {}
+
+        async def post(path, payload, **asked):
+            self.sent.append(payload)
+            return {"message": "Successfully executed"} if send_ok else None
+
+        monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
+        monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
+        monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
+        monkeypatch.setattr(smart_home_service, "_rooms_of", rooms_of)
+        if not real_post:
+            monkeypatch.setattr(smart_home_service, "_ha_post", post)
+
+
+def _chat(text, context=None):
+    """The typed-chat keyword lane: the detector (with the conversation's note), then the executor."""
+    intent = intent_router.detect_intent(text, log_miss=False, context=context, user_id=USER)
+    if intent is None:
+        return None, None
+    if context is not None:
+        context.activate(intent.name, intent.slots, text)
+    return intent, asyncio.run(intent_router.execute_intent(intent, USER))
+
+
+# ── FAIL 1: "turn off the AC" ────────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("said", ["turn off the AC", "Turn off the A/C.", "switch off the a.c.", "turn off the air-con"])
+def test_turn_off_the_ac_switches_the_unit_off(monkeypatch, said):
+    house = _House(monkeypatch, ONE)
+    intent, reply = _chat(said)
+    assert intent is not None and intent.name == "smart_home", said
+    assert house.sent == [{"entity_id": STUDY, "action": "turn_off"}], said
+    assert reply == "Turned Study Air Conditioner off."
+
+
+def test_turn_off_the_ac_never_sends_an_on(monkeypatch):
+    house = _House(monkeypatch, ONE)
+    _chat("turn on the air con")
+    _chat("turn off the AC")
+    assert [p["action"] for p in house.sent] == ["turn_on", "turn_off"]
+
+
+def test_the_voice_parser_reads_the_short_names_too():
+    for said in ("turn off the AC", "turn on the A/C", "set the AC to 22"):
+        i = skybridge_service.classify_skybridge_intent(said, None)
+        assert i is not None and i.domain == "smart_home" and not i.device_unverified, said
+
+
+@pytest.mark.parametrize("said", ["turn on the backlight", "turn off the jacket heater", "turn on the tracker",
+                                  "play ac dc", "turn back the clock"])
+def test_ac_inside_another_word_is_never_the_air_con(monkeypatch, said):
+    house = _House(monkeypatch, ONE)
+    i = skybridge_service.classify_skybridge_intent(said, None)
+    assert i is None or i.query not in ("ac", "a/c"), said
+    if " ac " not in f" {said} ":
+        assert "aircon" not in smart_home_service._climate_tokens(said), said
+    intent = intent_router.detect_intent(said, log_miss=False)
+    assert intent is None or (intent.slots or {}).get("entity") != "climate", said
+    assert house.sent == []
+
+
+# ── FAIL 2: "turn it off" / "make it cooler" right after the unit was switched ──────────────────────────────────────────────
+class _Req:
+    def __init__(self, body):
+        self._body = body
+        self.headers = {}
+
+    async def json(self):
+        return self._body
+
+
+@pytest.fixture
+def chat_route(monkeypatch):
+    """routers.chat.chat(stream=False) down to the keyword lane, with the REAL detector and executor; the brain is a marker."""
+    chat_router = pytest.importorskip("routers.chat")
+
+    async def _noop(*a, **k):
+        return None
+
+    async def _not_accepted(*a, **k):
+        return {"accepted": False}
+
+    async def _brain(msg, *a, **k):
+        return "BRAIN"
+
+    async def _member(*a, **k):
+        return True                 # the caller is a household member (home control allowed on this turn)
+
+    monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "off")          # the head's gate has its own tests below
+    monkeypatch.setattr(panel_principal, "may_control_home", _member)
+    monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", _noop)
+    monkeypatch.setattr(chat_router, "_save_chat_message", _noop)
+    monkeypatch.setattr(chat_router, "_INTENT_FAST_PATH_ENABLED", True, raising=False)
+    monkeypatch.setattr(chat_router, "classify_query", lambda m: "chat")
+    monkeypatch.setattr(chat_router, "_run_chat_pi_hybrid_lane", _not_accepted)
+    monkeypatch.setattr(fast_tiers, "resolve", _noop)
+    monkeypatch.setattr(chat_router, "_USE_LOCAL_BRAIN", True, raising=False)
+    monkeypatch.setattr(chat_router, "_safe_load_portrait", _noop)
+    monkeypatch.setattr(chat_router, "_brain_oneshot", _brain)
+    monkeypatch.setattr(chat_router, "_persist_memory_candidates", _noop)
+    chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
+    yield lambda message: asyncio.run(chat_router.chat(
+        _Req({"message": message, "session_id": "t-ac-session", "stream": False}), user={"user_id": USER}, stream=False))
+    chat_router._CHAT_CONTEXTS.pop("t-ac-session", None)
+
+
+def test_turn_it_off_right_after_turn_on_on_the_typed_route(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    assert chat_route("turn on the air con")["response"] == "Turned Study Air Conditioner on."
+    out = chat_route("turn it off")
+    assert out["response"] == "Turned Study Air Conditioner off."
+    assert [p["action"] for p in house.sent] == ["turn_on", "turn_off"]
+
+
+def test_make_it_cooler_right_after_the_unit_was_switched(monkeypatch, chat_route):
+    house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner"), _unit(LOFT, "Loft Air Conditioner"), LAMP])
+    chat_route("turn on the study air con")
+    out = chat_route("make it cooler")
+    assert house.sent[-1] == {"entity_id": STUDY, "action": "set_temperature", "data": {"temperature": 23.0}}
+    assert out["response"] == "Set Study Air Conditioner to 23 degrees."
+
+
+def test_turn_it_off_after_another_command_is_not_the_unit(monkeypatch, chat_route):
+    house = _House(monkeypatch, ONE)
+    chat_route("turn on the air con")
+    chat_route("what time is it")
+    assert chat_route("turn it off")["response"] == "BRAIN"
+    assert [p["action"] for p in house.sent] == ["turn_on"]
+
+
+def test_it_with_nothing_just_controlled_changes_nothing(monkeypatch, chat_route):
+    """Two units and no note of either: ONE short question, nothing sent. "turn it off" alone is not the fast path's at all."""
+    house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner"), _unit(LOFT, "Loft Air Conditioner")])
+    out = chat_route("make it cooler")
+    assert out["response"] == "Which room — the study or the loft?"
+    assert chat_route("turn it off")["response"] == "BRAIN"
+    assert house.sent == []
+
+
+# ── FAIL 3: set a temperature ────────────────────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("said, sent, spoken", [
+    ("set the air con to 23", 23.0, "Set Study Air Conditioner to 23 degrees."),
+    ("set the air con to 22.5", 22.5, "Set Study Air Conditioner to 22 point 5 degrees."),
+    ("set the AC to 40", 30.0, "That's as warm as it goes. Set Study Air Conditioner to 30 degrees."),
+    ("turn the AC down a bit", 23.0, "Set Study Air Conditioner to 23 degrees."),
+])
+def test_set_the_air_con_to_a_temperature(monkeypatch, said, sent, spoken):
+    house = _House(monkeypatch, ONE)
+    intent, reply = _chat(said)
+    assert intent is not None and intent.name == "smart_home"
+    assert house.sent == [{"entity_id": STUDY, "action": "set_temperature", "data": {"temperature": sent}}]
+    assert reply == spoken
+
+
+def test_make_it_21_degrees_after_the_unit_is_the_unit_not_the_volume(monkeypatch):
+    house = _House(monkeypatch, ONE)
+    ctx = ConversationContext()
+    _chat("turn on the air con", ctx)
+    intent, reply = _chat("make it 21 degrees", ctx)
+    assert intent.name == "smart_home" and reply == "Set Study Air Conditioner to 21 degrees."
+    assert house.sent[-1] == {"entity_id": STUDY, "action": "set_temperature", "data": {"temperature": 21.0}}
+    assert intent_router.detect_intent("make it 80", log_miss=False).name == "set_volume"      # a bare number keeps its owner
+
+
+def test_a_failed_send_never_says_it_was_set(monkeypatch):
+    house = _House(monkeypatch, ONE, send_ok=False)
+    _, reply = _chat("set the air con to 23")
+    assert len(house.sent) == 1 and reply == "I couldn't reach Study Air Conditioner."
+
+
+# ── FAIL 4: status from the unit's own state ─────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("said", ["is the air con on?", "what's the air con set to?", "what temperature is the AC set to"])
+def test_status_is_read_from_the_unit(monkeypatch, said):
+    house = _House(monkeypatch, ONE)
+    intent, reply = _chat(said)
+    assert intent is not None and intent.name == "smart_home"
+    assert reply == "Study Air Conditioner is on, in cool mode, set to 24 degrees. It's 26 degrees there now."
+    assert house.sent == []
+
+
+def test_status_of_a_unit_that_is_off(monkeypatch):
+    _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner", state="off", on=False, current=None)])
+    assert _chat("is the AC on")[1] == "Study Air Conditioner is off."
+
+
+def test_an_unreachable_unit_is_said_honestly(monkeypatch):
+    house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner", state="unavailable", on=False, available=False)])
+    assert _chat("is the air con on?")[1] == "Study Air Conditioner has lost its connection, so I can't tell how it's set."
+    assert _chat("set the air con to 23")[1] == "Study Air Conditioner isn't responding right now."
+    assert house.sent == []
+
+
+# ── who may: the same gate as "turn on the air con" ──────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("said", ["turn on the air con", "turn off the AC", "set the air con to 23", "is the air con on?"])
+def test_a_caller_who_may_not_drive_the_house_is_refused_as_before(monkeypatch, said):
+    house = _House(monkeypatch, ONE)
+    monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": True)
+    _, reply = _chat(said)
+    assert reply == panel_principal.HOME_CONTROL_REFUSAL and house.sent == []
+
+
+@pytest.mark.parametrize("said", ["turn on the air con", "set the air con to 23", "make it cooler"])
+def test_the_devices_who_may_use_setting_still_decides(monkeypatch, said):
+    """The one sender (``home_control.send``) refuses for this speaker (a child, on an adults-only unit): nothing is sent and
+    the refusal is said, for the new phrases exactly as for "turn on the air con"."""
+    _House(monkeypatch, ONE, real_post=True)
+    sent: list = []
+
+    async def refusing_send(url, path, payload, **kw):
+        sent.append(payload)
+        raise kernel_door.Refused("adults_only")
+
+    monkeypatch.setattr(home_control, "send", refusing_send)
+    ctx = ConversationContext()
+    if said == "make it cooler":
+        _chat("turn on the air con", ctx)          # the unit is "it" (that switch was refused too)
+    _, reply = _chat(said, ctx)
+    assert reply == kernel_door.Refused("adults_only").line()
+
+
+def test_the_head_cannot_veto_a_named_climate_command(monkeypatch):
+    """Live: "set the air con to 23" got head memory @ 0.52 and the keyword gate would send it to the brain."""
+    monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: False)       # the head disagrees with everything
+    assert fast_tiers.keyword_intent_allowed("smart_home", "set the air con to 23", lane="chat") is True
+    assert fast_tiers.keyword_intent_allowed("smart_home", "is the air con on?", lane="chat") is True
+    assert fast_tiers.keyword_intent_allowed("smart_home", "make it cooler", lane="chat") is False   # names no unit: gated
+    assert fast_tiers.keyword_intent_allowed("smart_home", "turn on the air con", lane="chat") is False  # on/off: as on main
+
+
+# ── (d) never a command read back as the reply ───────────────────────────────────────────────────────────────────────────────
+ECHOES = [("turn off the AC", "Turn on the Study Air Conditioner."), ("turn it off", "Turn off the Study Air Conditioner."),
+          ("make it cooler", "Make it cooler."), ("set the air con to 23", "Set the air conditioner to 23 degrees.")]
+NOT_ECHOES = [("turn off the AC", "Turn it on?"),                                 # a question back is fine
+              ("turn off the AC", "I can't control that one yet, so nothing has changed."),
+              ("how do I reset my router", "Turn it off, wait ten seconds, then turn it on again."),
+              ("what should I do before bed", "Turn off the lights."),            # not a command from the person
+              ("turn off the AC", "Turn on the Study Air Conditioner. Then tell me if it's cold.")]
+
+
+@pytest.mark.parametrize("said, reply", ECHOES)
+def test_a_command_read_back_becomes_the_honest_line(said, reply):
+    assert tool_text_guard.guard_echo_text(reply, said) == tool_text_guard.ECHO_LINE
+
+
+@pytest.mark.parametrize("said, reply", NOT_ECHOES)
+def test_other_replies_are_untouched(said, reply):
+    assert tool_text_guard.guard_echo_text(reply, said) == reply
+
+
+def test_a_tool_that_ran_keeps_its_reply():
+    assert tool_text_guard.guard_echo_text("Turn on the Study Air Conditioner.", "turn off the AC", acted=True) != \
+        tool_text_guard.ECHO_LINE
+
+
+async def _stream(chunks, said):
+    async def gen():
+        for c in chunks:
+            yield c
+
+    return "".join([d async for d in tool_text_guard.guard_stream(gen(), said)])
+
+
+@pytest.mark.parametrize("said, reply", ECHOES + NOT_ECHOES)
+def test_stream_equals_one_shot_at_every_cut(said, reply):
+    want = tool_text_guard.guard_echo_text(reply, said)
+    for cut in range(1, len(reply)):
+        assert asyncio.run(_stream([reply[:cut], reply[cut:]], said)) == want, (reply, cut)
+    assert asyncio.run(_stream(list(reply), said)) == want
+
+
+def test_a_tool_sentinel_in_the_stream_releases_the_reply():
+    got = asyncio.run(_stream(["__TOOL__:home", "Turn on the Study Air Conditioner."], "turn off the AC"))
+    assert got == "__TOOL__:homeTurn on the Study Air Conditioner."
+
+
+def test_the_brain_lane_wraps_every_reply_with_the_echo_net():
+    """The one place every brain turn ends (``brain_dispatch``): the one-shot form replaces an echo when nothing was written."""
+    import write_receipts
+
+    started = write_receipts.begin()
+    out = brain_dispatch._claim_guarded_text("Turn on the Study Air Conditioner.", "turn off the AC", USER, started, {})
+    assert out == tool_text_guard.ECHO_LINE
+
+    async def gen():
+        yield "Make it cooler."
+
+    streamed = "".join(asyncio.run(_collect(brain_dispatch._claim_guarded(gen(), "make it cooler", USER, {}))))
+    assert streamed == tool_text_guard.ECHO_LINE
+
+
+async def _collect(agen):
+    return [d async for d in agen]
