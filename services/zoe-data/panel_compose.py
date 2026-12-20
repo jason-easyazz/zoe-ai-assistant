@@ -315,7 +315,7 @@ _NUM_RX = re.compile(
     r"(\s?%|\s?°\s?[CF]?|\s(?:[a-zA-Z]{2,14})(?![\w]))?")
 _CHOICE_RX = re.compile(r"\b(?:or|vs\.?|versus|compare[ds]?|comparison|difference between|better|cheaper|faster)\b", re.I)
 _LEAD_RX = re.compile(
-    r"^(.*\b(?:need|needs|are|is|include|includes|including|have|has|pack|bring|get|buy|like|of|with|for|try))\s+(.+)$",
+    r"^(.*?\b(?:need|needs|are|is|include|includes|including|have|has|pack|bring|get|buy|like|of|with|for|try))\s+(.+)$",
     re.I)
 _LINK_TAIL_RX = re.compile(r"\s+(?:is|are|was|were|takes?|costs?|has|have|lasts?|runs?|weighs?|at|about|around|for|of)$",
                            re.I)
@@ -426,15 +426,21 @@ def _compare(heard: str, sents: list[str]) -> Optional[dict]:
     return _card(heard, "violet", [], [{"component": "Compare", "children": opts}], tail)
 
 
+_IN_VALUE_SEP_RX = {sep: re.compile(rf"(?<!\d){sep}|{sep}(?!\d)") for sep in (",", ":")}
+
+
 def _list(heard: str, sents: list[str]) -> Optional[dict]:
     for i, s in enumerate(sents):
         if s.endswith("?") or "," not in s:
             continue
         body = s.rstrip(".!")
         lead_txt = ""
-        if ":" in body:
-            lead_txt, body = body.split(":", 1)
-        chunks = [c.strip() for c in body.split(",") if c.strip()]
+        # A comma or colon with a digit on BOTH sides is inside a value (1,000 / 1,000,000 / a decimal 1,5 / 10:30), never
+        # a list or lead separator: splitting there would put a fragment of a number on the card.
+        lead_split = _IN_VALUE_SEP_RX[":"].split(body, maxsplit=1)
+        if len(lead_split) == 2:
+            lead_txt, body = lead_split
+        chunks = [c.strip() for c in _IN_VALUE_SEP_RX[","].split(body) if c.strip()]
         if len(chunks) < 2:
             continue
         last = re.split(r"\s+(?:and|or)\s+", chunks[-1])

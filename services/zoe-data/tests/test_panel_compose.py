@@ -221,6 +221,31 @@ def test_a_dotted_or_coloned_time_is_read_whole_or_not_at_all():
         "20.5 metres", "30 metres"]
 
 
+def test_a_list_is_never_split_inside_a_number():
+    """A comma or colon with a digit on both sides is inside a value (1,000 / 1,000,000 / a decimal 1,5 / 10:30): a list
+    row is the whole quantity, never "1" and "000 grams of rice", and a quantity never straddles the title and a row.
+
+    Negative controls run: the list split back to ``body.split(",")`` -> red (rows "1" and "000 ..."); ``_LEAD_RX`` back to
+    the greedy ``^(.*\\b...)`` -> red (title "You need 1,000 grams of", row "Rice").
+    """
+    def rows(reply):
+        tree = pc.compose_local("what do i need for snark soup", reply)
+        assert tree is not None, reply
+        return ([c["text"] for c in tree["children"] if c.get("role") == "title"],
+                [c["title"] for c in tree["children"] if c["component"] == "ListRow"])
+
+    assert rows("You need 1,000 grams of rice, 500 grams of beans, and 300 grams of peas.") == (
+        ["You need"], ["1,000 grams of rice", "500 grams of beans", "300 grams of peas"])
+    assert rows("You need 1,5 kg of rice, 2 kg of beans, and 3 kg of peas.") == (
+        ["You need"], ["1,5 kg of rice", "2 kg of beans", "3 kg of peas"])
+    assert rows("Pack 1,000,000 snarks, two wombles, and a hat.")[1] == ["1,000,000 snarks", "Two wombles", "A hat"]
+    assert rows("Stops at 10:30, the snark mill, the womble pond, and the gate.") == (
+        [], ["Stops at 10:30", "The snark mill", "The womble pond", "The gate"])
+    # control: a plain list and a lead colon still split as before
+    assert rows(LIST[1])[1] == ["Leeks", "Two potatoes", "A tin of beans", "Some stock"]
+    assert rows("Bring these: leeks, two potatoes, and some stock.") == (["Bring these"], ["Leeks", "Two potatoes", "Some stock"])
+
+
 def test_an_over_long_reply_field_declines_the_card_instead_of_cutting_it():
     """The card replaces the answer, so a field over the panel bound means no card, never a sliced instruction.
 
