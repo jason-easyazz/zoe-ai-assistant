@@ -997,12 +997,17 @@ def _start_owner_backfill(v1_report: dict, start=None) -> bool:
 
 async def _run_mempalace_startup() -> None:
     """The lifespan's MemPalace step. ONE lone flag read (``ZOE_MEMORY_PROVENANCE_ANSWERS``, ``memory_provenance.enabled()``'s exact
-    read, default on). OFF: exactly main's call, ``await _run_mempalace_migration_gate()`` - no marker removal, no deferral, no
-    owner backfill, nothing imported; an error reaches the lifespan's own handler as on main. ON: v1 is awaited (its gate also
+    read, default on). OFF: the v2 runner is REGISTERED only (``memory_service.set_owner_backfill_runner``: two assignments; no
+    task, thread, read or new import - the module is already loaded by the routers), so a flag turned on later in this process
+    has a backfill its first missed lookup can start; then exactly main's call, ``await _run_mempalace_migration_gate()`` - no
+    marker removal, no deferral, nothing started; an error reaches the lifespan's own handler as on main. ON: v1 is awaited (its gate also
     removes v2's done-marker when v1 ran), then v2 starts in the background whatever v1 did. A v1 that ran while the flag was off
     is caught later, durably, by v2 itself: its marker records the v1 flag file it saw, so a changed v1 flag forces a pass
     (``zoe_agent.owner_backfill_marker_stale``)."""
     if not env_bool("ZOE_MEMORY_PROVENANCE_ANSWERS", True):
+        import memory_service as _ms_reg     # already in sys.modules (routers): a lookup, not an import
+
+        _ms_reg.set_owner_backfill_runner(_owner_backfill_chain)     # registers only; the first flag-on missed lookup starts it
         await _run_mempalace_migration_gate()
         return
     report: dict = {}

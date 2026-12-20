@@ -329,15 +329,38 @@ def _spy_startup(main, monkeypatch, flag):
 
 
 def test_with_the_provenance_answers_off_start_up_is_mains_v1_call_exactly(fresh_chain, monkeypatch):
-    """OFF: one lone flag read, then ``_run_mempalace_migration_gate()`` with NO arguments (main's call: no report, so no marker
-    removal and no deferral), no v2 registered or started, nothing imported."""
+    """OFF: one lone flag read, the v2 runner REGISTERED but nothing started (no task), then ``_run_mempalace_migration_gate()``
+    with NO arguments (main's call: no report, so no marker removal and no deferral), nothing imported."""
     import memory_service
 
-    runner = memory_service._OWNER_BACKFILL_RUNNER
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_RUNNER", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_TASK", None)
     gates, starts, reads, imported = _spy_startup(fresh_chain, monkeypatch, "0")
     assert gates == [((), {})] and starts == [] and imported == set()
     assert reads == [("ZOE_MEMORY_PROVENANCE_ANSWERS", True)]
-    assert memory_service._OWNER_BACKFILL_RUNNER is runner and fresh_chain._OWNER_CHAIN["v1_ran"] is False
+    assert memory_service._OWNER_BACKFILL_RUNNER is fresh_chain._owner_backfill_chain
+    assert memory_service._OWNER_BACKFILL_TASK is None and fresh_chain._OWNER_CHAIN["v1_ran"] is False
+
+
+def test_flag_off_at_start_then_on_later_the_first_lookup_starts_the_backfill(fresh_chain, svc, store, monkeypatch):  # noqa: F811
+    """Started with the provenance answers OFF, turned on later in the same process: the first missed lookup starts the
+    registered backfill and a wing-only row becomes reachable (no permanent store-down)."""
+    import memory_service
+
+    col, data = store
+    ref = _wing_only(svc)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_RUNNER", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_TASK", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_FAILED_AT", None)
+    monkeypatch.setattr(memory_service, "_OWNER_BACKFILL_DONE", False)
+    _spy_startup(fresh_chain, monkeypatch, "0")
+    real = zoe_agent.backfill_owner_user_id
+    monkeypatch.setattr(zoe_agent, "backfill_owner_user_id",
+                        lambda force=False, member_ids=None: real(data_dir=data, col=col, force=force, member_ids=member_ids))
+    monkeypatch.setenv("ZOE_MEMORY_PROVENANCE_ANSWERS", "1")
+    reply = run(pa.forget_it(UID, _explained(ref.id), svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    assert col.rows[ref.id][1]["user_id"] == UID and memory_service.owner_backfill_done() is True
 
 
 def test_with_the_provenance_answers_off_an_error_in_v1_reaches_the_lifespan_handler_as_on_main(fresh_chain, monkeypatch):
