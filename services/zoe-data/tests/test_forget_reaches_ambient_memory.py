@@ -125,9 +125,10 @@ async def test_member_erase_removes_every_ambient_row_of_the_member_and_no_other
     try:
         assert await _search(db, USER, "boat trip") == [MINE_NAME]                       # the precondition: it reads back
         await _bare_service(monkeypatch, tmp_path).delete_user(USER, actor="admin")
+        assert await _raw(db, USER) == []                                               # the rows are GONE, not just unserved
+        assert await _raw(db, OTHER) == [THEIRS]                                        # another member's row is untouched
         for q in ("boat trip", "shed roof", "bins"):
             assert await _search(db, USER, q) == []
-        assert await _search(db, OTHER, "boat trip") == [THEIRS]                        # another member's row is untouched
     finally:
         await db.close()
 
@@ -153,9 +154,9 @@ async def test_entity_forget_removes_the_members_rows_naming_it(svc, monkeypatch
         await _teach(svc)
         assert await _search(db, USER, FRIEND) == [MINE_NAME]
         await _forget()
-        assert await _search(db, USER, FRIEND) == [] and await _search(db, USER, "boat trip") == []
-        assert await _search(db, USER, "bins") == [MINE_OTHER]                          # an unrelated row of the member stays
-        assert await _search(db, OTHER, FRIEND) == [THEIRS]                             # another member's row is never touched
+        assert await _raw(db, USER) == [MINE_TOPIC, MINE_OTHER]                        # the row naming it is GONE; the rest stays
+        assert await _raw(db, OTHER) == [THEIRS]                                        # another member's row is never touched
+        assert await _search(db, USER, "boat trip") == [] and await _search(db, OTHER, FRIEND) == [THEIRS]
     finally:
         await db.close()
         await store.close()
@@ -183,9 +184,9 @@ async def test_entity_forget_failure_is_owed_and_the_retry_finishes_it(svc, monk
         assert await _search(db, USER, "bins") == [MINE_OTHER]
         monkeypatch.setattr(ambient_forget, "erase_entity", real)
         await cascade.retry_pending(USER, db=store)
-        assert await _search(db, USER, FRIEND) == []
+        assert await _raw(db, USER) == [MINE_TOPIC, MINE_OTHER]                        # the retry DELETED the stored row
         assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == []
-        assert await _search(db, OTHER, FRIEND) == [THEIRS]
+        assert await _raw(db, OTHER) == [THEIRS]
     finally:
         await db.close()
         await store.close()
@@ -272,10 +273,9 @@ async def test_topic_forget_removes_the_members_rows_holding_the_topic(topic_svc
     try:
         assert await _search(db, USER, "shed roof") == [MINE_TOPIC]
         reply = await forget_topic.execute(USER, "the leaking shed roof")
-        assert await _search(db, USER, "shed roof") == [] and await _search(db, USER, "plumber") == []
+        assert await _raw(db, USER) == [MINE_NAME, MINE_OTHER]                         # the topic's row is GONE; not every word: stays
+        assert await _raw(db, OTHER) == [THEIRS]
         assert reply.startswith("Done") and "nothing was changed" not in reply      # never "nothing changed" after a delete
-        assert await _search(db, USER, "boat trip") == [MINE_NAME]                     # not every word: the row stays
-        assert await _search(db, OTHER, "shed roof") == [THEIRS]
     finally:
         await db.close()
 
@@ -306,7 +306,156 @@ async def test_a_parked_topic_erase_is_finished_by_id_and_only_for_its_member(mo
         assert len(ids) == 1 and await _search(db, USER, "shed roof") == [MINE_TOPIC]       # planning only reads
         theirs = await ambient_forget.erase_topic(OTHER, lambda text: "shed roof" in text, plan_only=True)
         assert await turn_forget.finish_parked(USER, {"ambient": ids + theirs}) == {}
-        assert await _search(db, USER, "shed roof") == []
-        assert await _search(db, OTHER, "shed roof") == [THEIRS]                            # another member's id never erases theirs
+        assert await _raw(db, USER) == [MINE_NAME, MINE_OTHER]
+        assert await _raw(db, OTHER) == [THEIRS]                                            # another member's id never erases theirs
+    finally:
+        await db.close()
+
+
+
+# ── the instrument, and the bound on the event loop ──────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_control_a_no_op_eraser_passes_the_search_but_fails_the_raw_check(svc, monkeypatch, no_offers):
+    """Why every erase test above checks the RAW table: with the serve-time shield, a search finds nothing even when the eraser
+    deleted nothing. A retry whose eraser only says it worked clears the marker and passes a search check - the raw check sees it."""
+    import memory_forgotten
+
+    store = await open_forgotten_db()
+    db = await _ambient(monkeypatch)
+    try:
+        use_db(monkeypatch, store)
+        await _teach(svc)
+
+        async def says_done(*_a, **_k):
+            return 1
+
+        monkeypatch.setattr(ambient_forget, "erase_entity", says_done)
+        await _forget()
+        assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == []    # "done", marker clear ...
+        assert await _search(db, USER, FRIEND) == []                                    # ... and a search-only check passes ...
+        assert MINE_NAME in await _raw(db, USER)                                        # ... but the row is still stored
+    finally:
+        await db.close()
+        await store.close()
+
+
+async def _many(db, n: int, every: int) -> list:
+    """``n`` rows of USER's; every ``every``-th one names FRIEND. Returns the ones that name FRIEND."""
+    named = []
+    for i in range(n):
+        text = f"note {i} about {FRIEND} and the boat" if i % every == 0 else f"note {i} about the weather"
+        named += [text] if i % every == 0 else []
+        await db.execute("INSERT INTO ambient_memory (transcript, user_id) VALUES (?, ?)", (text, USER))
+    await db.commit()
+    return named
+
+
+@pytest.mark.asyncio
+async def test_a_large_row_set_is_paged_and_matched_off_the_loop_past_the_inline_budget(monkeypatch):
+    import threading
+
+    import memory_forgotten
+    import provenance_answers as pa
+
+    db = await _ambient(monkeypatch)
+    try:
+        named = await _many(db, 1200, 7)
+        monkeypatch.setattr(ambient_forget, "PAGE_ROWS", 100)
+        on_loop = []
+        rx = memory_forgotten.name_pattern(FRIEND)
+
+        def matches(text):
+            on_loop.append(threading.current_thread() is threading.main_thread())
+            return bool(rx.search(text))
+
+        n = await ambient_forget._erase_matching(USER, matches, strict=True)
+        assert n == len(named) + 1                                                       # + MINE_NAME
+        assert sum(on_loop) <= pa.TWIN_INLINE_WORK                                       # the loop did at most the inline budget
+        assert len(on_loop) == 1200 + 3                                                  # every row was matched (paged, none skipped)
+        assert not any(FRIEND in t for t in await _raw(db, USER))
+        assert await _raw(db, OTHER) == [THEIRS]
+    finally:
+        await db.close()
+
+
+class _FailsPastPageOne:
+    """The store connection with the reads PAST the first page failing while ``down`` (a pool lost part-way through a long scan)."""
+
+    def __init__(self, db):
+        self.db, self.down = db, True
+
+    async def execute(self, sql, params=()):
+        if self.down and sql.lstrip().startswith("SELECT") and "id > ?" in sql and params[1] > 0:
+            raise ConnectionError("pool lost")
+        return await self.db.execute(sql, params)
+
+    async def commit(self):
+        await self.db.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_scan_that_fails_part_way_is_owed_and_the_retry_finishes_it(svc, monkeypatch, no_offers):
+    import memory_forgotten
+
+    store = await open_forgotten_db()
+    db = await _ambient(monkeypatch)
+    try:
+        use_db(monkeypatch, store)
+        await _many(db, 30, 3)
+        monkeypatch.setattr(ambient_forget, "PAGE_ROWS", 10)
+        conn = _FailsPastPageOne(db)
+
+        @contextlib.asynccontextmanager
+        async def flaky():
+            yield conn
+
+        monkeypatch.setattr(ambient_forget, "_db", flaky)
+        await _teach(svc)
+        reply = await _forget()
+        assert "forgotten 1 thing" not in reply                                          # never the complete "done" while owed
+        assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == ["ambient_memory"]
+        left = [t for t in await _raw(db, USER) if FRIEND in t]
+        assert left and MINE_NAME not in left                                            # page 1 was committed; the rest is owed
+        conn.down = False
+        await cascade.retry_pending(USER, db=store)
+        assert not any(FRIEND in t for t in await _raw(db, USER))                        # the retry finished it
+        assert await memory_forgotten.pending_labels(USER, cascade.ALL_LABELS) == []
+        assert await _raw(db, OTHER) == [THEIRS]
+    finally:
+        await db.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_shadow_planned_topic_forget_scans_once_and_erases_the_planned_ids(topic_svc, monkeypatch):
+    """With the Zoe OS shadow planning, the topic forget's ambient ids come from ONE scan (the plan); its erase reuses them."""
+    import os_shadow
+
+    db = await _ambient(monkeypatch)
+    try:
+        parked = {}
+
+        async def plan(user_id, *, rows=(), words=None):
+            parked.update(await words())
+            return os_shadow.Plan(user_id, None)
+
+        async def nothing(*_a, **_k):
+            return None
+
+        monkeypatch.setattr(os_shadow, "plan_erase", plan)
+        monkeypatch.setattr(os_shadow, "erase_topic", nothing)
+        scans = []
+        real = ambient_forget._erase_matching
+
+        async def counted(*a, **k):
+            scans.append(k.get("plan_only", False))
+            return await real(*a, **k)
+
+        monkeypatch.setattr(ambient_forget, "_erase_matching", counted)
+        await forget_topic.execute(USER, "the leaking shed roof")
+        assert scans == [True]                                                           # one scan, the plan's
+        assert len(parked["ambient"]) == 1
+        assert await _raw(db, USER) == [MINE_NAME, MINE_OTHER] and await _raw(db, OTHER) == [THEIRS]
     finally:
         await db.close()

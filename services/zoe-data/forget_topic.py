@@ -333,6 +333,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         return res
     said = [t.text for t in turn_forget.turns_matching(user_id, lambda text: row_matches(groups, text))]
 
+    ambient_planned: list = []     # the shadow plan's ambient ids (one scan): the erase below reuses them, never scans again
+
     async def _words_plan() -> dict:
         import exact_words
 
@@ -347,6 +349,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         import ambient_forget
 
         found["ambient"] = await ambient_forget.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
+        ambient_planned.append(list(found["ambient"]))
         found["offers"] = await _withdraw_offers(user_id, groups, said + indexed + [r.text or "" for r in rows], plan_only=True) or ()
         found["values"] = await memory_value_registry.erase_topic(
             user_id, row_ids=[r.id for r in rows], name_matches=lambda name: any(row_matches([g], name) for g in groups),
@@ -450,7 +453,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     try:     # the member's ambient room speech about the topic (ambient_forget; its keyword index is a column of the row). A failure
         import ambient_forget     # never stops the rest: the forget is then not confirmed and the member's repeat finishes it
 
-        res.ambient_erased = await ambient_forget.erase_topic(user_id, lambda text: row_matches(groups, text))
+        res.ambient_erased = await (ambient_forget.erase_ids(user_id, ambient_planned[-1]) if ambient_planned
+                                    else ambient_forget.erase_topic(user_id, lambda text: row_matches(groups, text)))
     except Exception as exc:  # noqa: BLE001
         plan.failed()
         ambient_down = True

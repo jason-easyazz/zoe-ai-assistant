@@ -2327,6 +2327,7 @@ PLANNED_ERASERS = {
     "memory_value_registry.erase_topic": "memory_value_registry.erase_ids",
     "pending_suggestions.withdraw_matching": "pending_suggestions.erase_ids",
     "ambient_forget.erase_topic": "ambient_forget.erase_ids",
+    "ambient_forget.erase_ids": "ambient_forget.erase_ids",        # the topic forget's erase of the ids its shadow plan parked
     "person_extractor.erase_for_rows": "memory_service.erase_rows",     # the per-person lines beside a row: inside the row eraser
 }
 # Run after the parked erase and repeated by the member's own repeat of the forget; the replay reaches it again through

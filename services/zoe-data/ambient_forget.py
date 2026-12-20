@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Callable
+from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -68,28 +68,67 @@ async def forget_user(user_id: str) -> int:
         raise
 
 
-async def _erase_matching(user_id: str, matches: Callable[[str], bool], *, strict: bool, plan_only: bool = False) -> int | list[str]:
+#: rows read per page (keyset on ``id``): the member's ambient rows have no age limit, so a forget never reads them all at once
+PAGE_ROWS = 500
+
+
+def _new_budget() -> list:
+    """The on-loop allowance of one forget (``provenance_answers.new_inline_budget``, the forget neighbours' pattern): rows are
+    matched ON the loop only while they fit what is left of it, and past it in a worker thread."""
+    import provenance_answers as pa
+
+    return pa.new_inline_budget()
+
+
+async def _match(page: list, matches: Callable[[str], bool], budget: list) -> list:
+    def scan(rows: list) -> list:
+        return [r[0] for r in rows if matches(str(r[1] or ""))]
+
+    if len(page) <= budget[0]:                    # decided from the length alone: a small store makes no executor hop
+        budget[0] -= len(page)
+        return scan(page)
+    return await asyncio.to_thread(scan, page)
+
+
+async def _erase_matching(user_id: str, matches: Callable[[str], bool], *, strict: bool, plan_only: bool = False,
+                          inline_budget: Optional[list] = None) -> int | list[str]:
+    """Page through the member's rows (``PAGE_ROWS`` at a time, by id) and delete those ``matches`` accepts, COMMITTING each page:
+    a failure part-way leaves the pages already done erased, so the retry (or the member's repeat) has less to do and finishes.
+    No SQL pre-filter: the keyword column stems and drops words, so it can miss a row the name pattern or the ledger pattern
+    would match. ``plan_only``: the ids, nothing deleted."""
     uid = str(user_id or "").strip()
     if not uid:
         return [] if plan_only else 0
+    budget = inline_budget if inline_budget is not None else _new_budget()
+    found: list = []
+    after = 0
     try:
         async with _db() as db:
-            cur = await db.execute("SELECT id, transcript FROM ambient_memory WHERE user_id = ?", (uid,))
-            doomed = [r[0] for r in await cur.fetchall() if matches(str(r[1] or ""))]
-            if plan_only:
-                return [str(rid) for rid in doomed]
-            for rid in doomed:
-                await db.execute("DELETE FROM ambient_memory WHERE id = ? AND user_id = ?", (rid, uid))
-            if doomed:
-                await db.commit()
-            return len(doomed)
+            while True:
+                cur = await db.execute("SELECT id, transcript FROM ambient_memory WHERE user_id = ? AND id > ? ORDER BY id LIMIT ?",
+                                       (uid, after, PAGE_ROWS))
+                page = list(await cur.fetchall())
+                if not page:
+                    break
+                after = page[-1][0]
+                doomed = await _match(page, matches, budget)
+                if plan_only:
+                    found.extend(str(rid) for rid in doomed)
+                elif doomed:
+                    for rid in doomed:
+                        await db.execute("DELETE FROM ambient_memory WHERE id = ? AND user_id = ?", (rid, uid))
+                    await db.commit()
+                    found.extend(doomed)
+                if len(page) < PAGE_ROWS:
+                    break
+        return found if plan_only else len(found)
     except Exception as exc:  # noqa: BLE001
         if _no_store(exc):
             return [] if plan_only else 0
         if strict:
             raise
         logger.warning("ambient_forget: erase failed (%s): rows NOT erased", type(exc).__name__)
-        return 0
+        return len(found)
 
 
 async def erase_entity(user_id: str, rx, *, strict: bool = False) -> int:
