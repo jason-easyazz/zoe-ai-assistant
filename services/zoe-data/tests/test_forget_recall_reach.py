@@ -935,3 +935,71 @@ def test_a_forget_already_begun_is_never_refused_midway(svc):
     assert refused.too_many and refused.found == forget_topic.MAX_ROWS + 1, refused
     assert asyncio.run(forget_topic._refusal(svc, A, TOPIC)).too_many
     assert {svc._col.rows[r][1]["status"] for r in fresh} == {"approved"}
+
+
+def test_a_large_resume_reads_its_remembered_ids_on_the_loop_only_within_the_allowance(svc, monkeypatch):
+    """Review: resuming scanned every remembered id (thousands, most already found) and admitted each read-back row ON the loop,
+    outside the one allowance. Both now run in ``_spend``: with 2,000 remembered rows, at most the allowance's worth of that work
+    runs on the loop thread; the result is unchanged. Control: with both run directly on the loop, 4,001 ids were handled there."""
+    import threading
+    import provenance_answers as pa
+
+    loop_thread, on_loop = threading.get_ident(), []
+    for name, size in (("_resume_todo", lambda a: len(a[0].get("known") or ())), ("_admit_resumed", lambda a: len(a[0]))):
+        real = getattr(forget_topic, name)
+
+        def spy(*a, _real=real, _size=size):
+            if threading.get_ident() == loop_thread:
+                on_loop.append(_size(a))
+            return _real(*a)
+
+        monkeypatch.setattr(forget_topic, name, spy)
+    old = [f"r-old-{i:04d}" for i in range(2000)]
+    for rid in old:
+        _seed(svc, rid, f"User drinks invented blend {rid[-4:]}.", status="archived")
+    _seed(svc, "r-tea", SAID)
+    _seed(svc, "r-control", CONTROL)
+    forget_topic._RESUME[(A, forget_topic._topic_key(forget_topic.topic_groups(TOPIC)))] = {"known": ["r-tea", *old],
+                                                                                           "walked": list(old)}
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert sum(on_loop) <= pa.TWIN_INLINE_WORK, sum(on_loop)
+    assert not res.store_down and forget_topic.reply(res, TOPIC).startswith("Done"), res
+    assert svc._col.rows["r-tea"][1]["status"] == "archived"
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_rows_carried_from_an_earlier_forget_share_the_one_batch(svc, monkeypatch):
+    """Review: the rows an earlier, unconfirmed forget hid (``turn_forget.unerased``) were added to the erase list AFTER the
+    ``STEP_ROWS`` batch and skipped the held-row filter. They now fill the batch last and pass the same filter: no attempt hands
+    the eraser more than 256 rows, the rest stay remembered, every row is erased over the attempts, then done. Control: with the
+    carried rows appended uncapped, the first attempt erased 301 rows."""
+    import collections
+
+    erased = _physical_erase(svc, monkeypatch)
+    per_attempt: list = []
+    real_erase = svc.erase_rows
+
+    async def erase_rows(user_id, ids, **k):
+        per_attempt[-1] += len(list(ids))
+        return await real_erase(user_id, ids, **k)
+
+    monkeypatch.setattr(svc, "erase_rows", erase_rows)
+    carried = [f"r-carried-{i:03d}" for i in range(300)]
+    for rid in carried:
+        _seed(svc, rid, f"User keeps invented note {rid[-3:]}.", status="archived")
+    monkeypatch.setattr(turn_forget, "_unerased", collections.OrderedDict({A: list(carried)}))
+    _seed(svc, "r-tea", SAID)
+    _seed(svc, "r-control", CONTROL)
+    replies = []
+    for _attempt in range(5):
+        per_attempt.append(0)
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+        replies.append(forget_topic.reply(res, TOPIC))
+        if not res.store_down:
+            break
+    assert max(per_attempt) <= 256, per_attempt
+    assert len(replies) > 1 and set(replies[:-1]) == {forget_topic.UNFINISHED_REPLY} and replies[-1].startswith("Done"), replies
+    assert set(carried) | {"r-tea"} <= set(erased) and not turn_forget.unerased(A)
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    # the held-row filter applies to carried rows too: a row the walk has not walked from is never erased early
+    assert forget_topic._erase_list([], [], {"r-held"}, ["r-held", "r-free"]) == ["r-free"]

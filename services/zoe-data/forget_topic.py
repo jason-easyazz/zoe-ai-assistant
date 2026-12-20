@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import memory_actor
 import asyncio
+import collections
 import logging
 import re
 import unicodedata
@@ -286,8 +287,23 @@ def _walk_start(rows: list) -> tuple:
     return order, set(order), {r.id: r for r in rows}
 
 
-def _frontier(order: list, by_id: dict, walked_ids: set) -> list:
-    return [by_id[i] for i in order if i not in walked_ids]
+def _frontier(order: list, by_id: dict, walked_ids: set) -> collections.deque:
+    return collections.deque(by_id[i] for i in order if i not in walked_ids)
+
+
+def _resume_todo(state: dict, have: set) -> tuple:
+    """The remembered ids the lookup did not find again (to read back), and the walked set. Pure (run in ``_spend``)."""
+    return [i for i in state.get("known") or () if i not in have], set(state.get("walked") or ())
+
+
+def _admit_resumed(fetched: list, have: set, order: list, by_id: dict, rows: list, hidden: list) -> None:
+    """The remembered rows read back join the walk (archived / rejected ones as hidden history). Run in ``_spend``."""
+    for a in fetched:
+        have.add(a.id)
+        order.append(a.id)
+        by_id[a.id] = a
+        status = str((getattr(a, "metadata", {}) or {}).get("status") or "approved").lower()
+        (hidden if status in ("archived", "rejected") else rows).append(a)
 
 
 def _admit_found(found: list, have: set, order: list, frontier: list, rows: list, hidden: list) -> bool:
@@ -308,12 +324,12 @@ def _admit_found(found: list, have: set, order: list, frontier: list, rows: list
 
 
 def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: bool, incomplete: bool,
-               step: int = 0, base_groups: Optional[list] = None, also: Any = None) -> dict:
+               step: int = 0, base_groups: Optional[list] = None, also: Any = None, carried: list = ()) -> dict:
     """Every per-row list the rest of the forget uses, built ONCE (run in ``_spend``): THIS attempt's batch (the first ``step`` rows,
     ``STEP_ROWS``, over ``rows`` and then the already-hidden history ``hidden``: ONE cap for every row handed downstream; ``more``:
     rows are left for the repeat, all of them still known in the resume entry), its ids and texts, the name keys of those texts (the
     pending-offer withdrawal's ``said``), the batch's hidden rows (parked and erased), the ids the plan parks, the held set and the
-    resume entry. HELD (archived, never erased) are only the rows not yet walked from: a walked row's finds are all
+    resume entry. ``carried`` (``turn_forget.unerased``: rows an earlier, unconfirmed forget hid) fill the batch last. HELD (archived, never erased) are only the rows not yet walked from: a walked row's finds are all
     known, so erasing it loses no resume point, and its leaving is what lets the known set shrink. The batch takes MAIN's matches
     first (``_base_match`` with ``base_groups``, main's groups: at most ``MAX_ROWS`` by main's cap), then the wider ones, each in
     its existing order, so a forget main did is never starved out of the first attempt by the wider search. Pure."""
@@ -322,19 +338,20 @@ def _row_facts(rows: list, hidden: list, order: list, walked: set, walk_ran: boo
         firsts = {id(r) for r in main_first}
         rows = main_first + [r for r in rows if id(r) not in firsts]
     batch = rows[:step] if step else list(rows)
-    more = len(rows) + len(hidden) > step if step else False
+    more = len(rows) + len(hidden) + len(carried) > step if step else False
     hidden = hidden[:step - len(batch)] if step else list(hidden)
+    carried = list(carried)[:step - len(batch) - len(hidden)] if step else list(carried)
     ids = [r.id for r in batch]
     texts = [getattr(r, "text", "") or "" for r in batch]
     hold = set(order) - set(walked) if walk_ran and incomplete else set()
-    return {"batch": batch, "more": more, "ids": ids, "texts": texts, "hidden": hidden,
+    return {"batch": batch, "more": more, "ids": ids, "texts": texts, "hidden": hidden, "carried": carried,
             "keys": set().union(*(name_keys(t) for t in texts)) if texts else set(),
             "plan": [i for i in ids + [h.id for h in hidden] if i not in hold], "hold": hold,
             "resume": _resume_entry(order, walked) if walk_ran else None}
 
 
 def _erase_list(archived: list, hidden: list, hold: set, carried: list) -> list:
-    return list(dict.fromkeys([i for i in [r.id for r in archived] + [h.id for h in hidden] if i not in hold] + list(carried)))
+    return list(dict.fromkeys(i for i in [*(r.id for r in archived), *(h.id for h in hidden), *carried] if i not in hold))
 
 
 async def _owned_rows(svc: Any, user_id: str, groups: list, also: Any = None, values: tuple = (),
@@ -538,27 +555,19 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
     resume_key = (user_id, _topic_key(groups))
     state = _RESUME.get(resume_key) or {}
-    known_before = list(state.get("known") or ())
-    walked_ids = set(state.get("walked") or ())
-    resumed = bool(known_before)
+    walked_ids: set = set()
+    resumed = bool(state.get("known"))
     order: list = []                   # every row the walk knows (found, resumed or discovered), in order: its visited set
-    walk_ran = bool(rows or known_before) and hasattr(svc, "list_all_rows_strict")
+    walk_ran = bool(rows or resumed) and hasattr(svc, "list_all_rows_strict")
     if walk_ran:
         try:
             import memory_space
 
             order, have, by_id = await _spend(inline, len(rows), _walk_start, rows)
-            for aid in known_before:           # the earlier attempt's rows (archived by now): the walk continues from them
-                if aid in have:
-                    continue
-                a = await svc.get(aid, strict=True)
-                if a is None:
-                    continue
-                have.add(aid)
-                order.append(aid)
-                by_id[aid] = a
-                status = str((getattr(a, "metadata", {}) or {}).get("status") or "approved").lower()
-                (hidden_history if status in ("archived", "rejected") else rows).append(a)
+            # the earlier attempt's rows (archived by now): the walk continues from them (every per-row step in ``_spend``)
+            todo, walked_ids = await _spend(inline, len(state.get("known") or ()), _resume_todo, state, have)
+            fetched = [a for a in [await svc.get(aid, strict=True) for aid in todo] if a is not None]
+            await _spend(inline, len(fetched), _admit_resumed, fetched, have, order, by_id, rows, hidden_history)
             # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
             # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
             # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop (``inline``: the allowance the value search
@@ -574,13 +583,13 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
                     break
                 if walked and walked % memory_space.WALK_YIELD_EVERY == 0:
                     await asyncio.sleep(0)     # memory_space._walk's rule: many rows to walk never hold the loop (empty listing)
-                r = frontier.pop(0)
+                r = frontier.popleft()
                 chain = await memory_space.chain_of(user_id, r, svc=svc, index=index)
                 found_twins = await provenance_answers.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
                                                                 inline_budget=inline)
                 twins = await _spend(inline, len(found_twins), _same_turn_twins, r, found_twins)
-                if not await _spend(inline, len(twins) + len(chain), _admit_found, [*twins, *chain], have, order, frontier, rows,
-                                    hidden_history):
+                if not await _spend(inline, len(twins) + len(chain), lambda: _admit_found([*twins, *chain], have, order, frontier,
+                                                                                          rows, hidden_history)):
                     reach_incomplete = True    # its finds would pass RESUME_MAX_IDS: not walked; the repeat walks it again
                     logger.info("forget_topic: walk paused at the known-rows cap - forgetting what was found, not confirmed")
                     break
@@ -589,6 +598,9 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         except Exception as exc:  # noqa: BLE001
             logger.info("forget_topic: history not complete (%s) - forgetting what was found, not confirmed", type(exc).__name__)
             reach_incomplete = True
+            # a failed read never loses a remembered id: the repeat still reads it back
+            order = await _spend(inline, len(order) + len(state.get("known") or ()),
+                                 lambda: list(dict.fromkeys([*order, *(state.get("known") or ())])))
         res.found = len(rows)
     # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``.
     # An already-hidden row's only step left is the physical erase: with erase off it has none, so it is not handed downstream
@@ -596,8 +608,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
 
     erase_on = physical_erase_enabled()
     hidden_history = hidden_history if erase_on else []
-    facts = await _spend(inline, len(order) + len(rows) + len(hidden_history), _row_facts, rows, hidden_history, order, walked_ids,
-                         walk_ran, reach_incomplete, STEP_ROWS, topic_groups(topic, spellings=False), also)
+    carried_all = turn_forget.unerased(user_id) if erase_on else []    # rows an earlier, unconfirmed forget of this member already hid
+    facts = await _spend(inline, len(order) + len(rows) + len(hidden_history) + len(carried_all), _row_facts, rows, hidden_history,
+                         order, walked_ids, walk_ran, reach_incomplete, STEP_ROWS, topic_groups(topic, spellings=False), also,
+                         carried_all)
     # THIS attempt's batch (``STEP_ROWS``, live rows then hidden history): only these rows go downstream (the correction clears, the
     # value registry, the derived copies, the archive, the plan and the erase), each step in its usual order; the rest stay known in
     # ``_RESUME`` for the repeat (unfinished until then)
@@ -776,7 +790,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             res.failed += 1            # never erased on top of a failed archive: it stays hidden-or-recalled, and is SAID
         else:
             archived.append(r)
-    carried = turn_forget.unerased(user_id)      # rows an earlier, unconfirmed forget of this member already hid
+    carried = facts["carried"]      # this batch's share of the rows an earlier, unconfirmed forget hid (the rest stay remembered)
     erase_ids = await _spend(inline, len(archived) + len(hidden_history) + len(carried), _erase_list, archived, hidden_history,
                              hold_erase, carried)
     if erase_ids and hasattr(svc, "erase_rows"):
@@ -784,12 +798,12 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             if erase_on:
                 erased = await svc.erase_rows(user_id, erase_ids, actor=user_id, reason="forgotten by request (topic)", acting=acting)
                 plan.note_erase(result=erased)
-                await turn_forget.clear_unerased(user_id)
+                await turn_forget.clear_unerased(user_id, carried)
                 res.finished_earlier = len(carried)
         except Exception as exc:  # noqa: BLE001 - archived rows are hidden from every read either way
             plan.failed()
             logger.warning("forget_topic: physical erase failed (%s) - rows stay archived", type(exc).__name__)
-            if await turn_forget.keep_unerased(user_id, erase_ids, exc):
+            if await turn_forget.keep_unerased(user_id, [*erase_ids, *carried_all], exc):
                 # ... but NOT when the Zoe OS shadow could not confirm (os_shadow.py): the forget is not confirmed, and the member's
                 # repeat finishes these same rows
                 res.store_down = True
