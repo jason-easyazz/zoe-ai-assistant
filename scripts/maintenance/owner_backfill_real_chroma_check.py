@@ -186,6 +186,41 @@ def main() -> int:
               and zoe_agent.owner_backfill_marker_stale(data, canon=True) is False)
         check("the next run with the member ids is a no-op",
               zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=members) == 0 and snap() == post)
+        # the owner-scoped read's widened filter (memory_service.own_row_where) on the real library, with ids=[...]: exact
+        # user_id, OR wing = the asker AND user_id exactly ""; and the stale full-write interleaving it covers
+        from memory_service import own_row_where
+
+        wide = {
+            "demo-blank-mine": ("User keeps demo moths", {"user_id": "", "wing": "demo-member", "status": "approved"}),
+            "demo-blank-other": ("User keeps demo crickets", {"user_id": "", "wing": "demo-other", "status": "approved"}),
+            "demo-blank-shared": ("User keeps demo beetles", {"user_id": "", "wing": "zoe", "status": "approved"}),
+            "demo-foreign-my-wing": ("User keeps demo ants", {"user_id": "demo-other", "wing": "demo-member", "status": "approved"}),
+            "demo-spaces-mine": ("User keeps demo wasps", {"user_id": "  ", "wing": "demo-member", "status": "approved"}),
+        }
+        col.add(ids=list(wide), documents=[d for d, _ in wide.values()], metadatas=[m for _, m in wide.values()],
+                embeddings=[[0.7, 0.8, 0.9]] * len(wide))
+
+        def own(rid: str, who: str) -> list:
+            return col.get(ids=[rid], where=own_row_where(who), include=["metadatas"])["ids"]
+        check("widened read: a blank owner on my wing is mine, not another member's",
+              own("demo-blank-mine", "demo-member") == ["demo-blank-mine"] and own("demo-blank-mine", "demo-other") == [])
+        check("widened read: a blank owner on another wing or the shared wing is not mine",
+              own("demo-blank-other", "demo-member") == [] and own("demo-blank-shared", "demo-member") == [])
+        check("widened read: another member's row on my wing is never mine",
+              own("demo-foreign-my-wing", "demo-member") == [] and own("demo-foreign-my-wing", "demo-other") == ["demo-foreign-my-wing"])
+        check("widened read: a whitespace-only owner is not matched (left to the backfill)", own("demo-spaces-mine", "demo-member") == [])
+        check("widened read: ids=[...] intersects (another id is never returned)",
+              col.get(ids=["demo-blank-mine"], where=own_row_where("demo-other"), include=["metadatas"])["ids"] == [])
+        # the interleaving: a writer reads the full metadata, the backfill stamps it and finishes, the writer writes its stale dict
+        stale = dict(col.get(ids=["demo-blank-mine"], include=["metadatas"])["metadatas"][0])
+        os.remove(marker)
+        stamped = zoe_agent.backfill_owner_user_id(data_dir=data, col=col, member_ids=members)
+        check("the backfill stamps the blank-owner row", stamped is not None and stamped >= 1
+              and col.get(ids=["demo-blank-mine"], include=["metadatas"])["metadatas"][0].get("user_id") == "demo-member")
+        col.update(ids=["demo-blank-mine"], metadatas=[{**stale, "consolidation_count": 1}])
+        back = col.get(ids=["demo-blank-mine"], include=["metadatas"])["metadatas"][0]
+        check("a stale full write puts the blank owner back (Chroma merges the given keys)", back.get("user_id") == "")
+        check("the widened read still finds it after the stale write", own("demo-blank-mine", "demo-member") == ["demo-blank-mine"])
         print("ALL PASS" if all(results) else "SOME FAILED")
         return 0 if all(results) else 1
     finally:
