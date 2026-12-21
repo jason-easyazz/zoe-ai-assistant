@@ -201,25 +201,31 @@ def test_the_devices_who_may_use_setting_still_decides_on_the_exempted_path(monk
     assert reply == kernel_door.Refused("adults_only").line() and len(tried) == 2
 
 
-TWO_REQUESTS = ["lights off and fan on", "turn on the light and turn off the fan", "fan on, lights off",
-                "turn off the reading lamp then turn on the air con", "lights and fan off"]
+# (said, the typed detector's intent name: every one of these is PARSED by the voice parser, so the voice gate always decides it;
+# "lights and fan off" is refused by the typed detector before its gate, so that lane never reaches a device at all)
+TWO_REQUESTS = [("lights off and fan on", "smart_home"), ("turn on the light and turn off the fan", "smart_home"),
+                ("fan on, lights off", "smart_home"), ("turn off the reading lamp then turn on the air con", "smart_home"),
+                ("lights and fan off", None)]
 
 
-@pytest.mark.parametrize("said", TWO_REQUESTS)
-def test_two_switch_clauses_are_never_exempted(monkeypatch, said):
+@pytest.mark.parametrize("said, typed_name", TWO_REQUESTS)
+def test_two_switch_clauses_are_never_exempted(monkeypatch, said, typed_name):
     """Two requests (or several devices the two parsers need not read alike) keep the router's veto on BOTH lanes: a part of
     the request, or the wrong direction, must never run on a chat verdict."""
     hub = _Hub(monkeypatch, [_unit(), LAMP])
     assert skybridge_service.named_device_switch(said) is False, said
     intent = skybridge_service.classify_skybridge_intent(said, None)
-    if intent is not None:
-        decision, reason, *_ = skybridge_service.skybridge_router_gate(said, intent, _verdict())
-        assert decision == "veto" and reason != "named_device_switch", (said, reason)
-        out = _voice(said)
-        assert out["handled"] is False and out.get("vetoed") is True, said
+    assert intent is not None and intent.domain == "smart_home", said          # the voice parse fires: the gate decides
+    decision, reason, *_ = skybridge_service.skybridge_router_gate(said, intent, _verdict())
+    assert (decision, reason) == ("veto", "router_chat"), said
+    out = _voice(said)
+    assert out["handled"] is False and out.get("vetoed") is True, said
     typed = intent_router.detect_intent(said, log_miss=False)
-    if typed is not None and typed.name == "smart_home":
+    assert (typed.name if typed is not None else None) == typed_name, said
+    if typed_name == "smart_home":                  # the parametrized expectation, not the detector's own output, picks this
         assert fast_tiers.keyword_intent_allowed("smart_home", said, lane="chat") is False, said
+    else:                                           # refused before the gate: the typed lane runs nothing for it
+        assert _typed(said) == (None, None), said
     assert hub.sent == []
 
 
@@ -228,6 +234,17 @@ def test_two_switch_clauses_are_never_exempted(monkeypatch, said):
 def test_control_one_switch_clause_still_passes(said):
     """Control: one clause, polite frame and all, is still exempted."""
     assert skybridge_service.named_device_switch(said) is True, said
+
+
+@pytest.mark.parametrize("said", ["turn off the lights in ten minutes", "turn on the air con at 7", "switch on the fan tonight",
+                                  "turn the lamp off later", "turn on the air con after an hour"])
+def test_a_command_for_later_is_never_exempted(said):
+    assert skybridge_service.named_device_switch(said) is False, said
+
+
+def test_control_a_room_after_the_device_is_still_exempted():
+    """Control: "in the kitchen" is a room, not a time - the same tail shape still passes."""
+    assert skybridge_service.named_device_switch("turn on the light in the kitchen") is True
 
 
 # ── 2. the missing verbs and numbers ─────────────────────────────────────────────────────────────────────────────────────────
@@ -380,6 +397,33 @@ def test_the_wait_never_blocks_the_event_loop(monkeypatch):
     out = asyncio.run(run())
     assert len(ticks) >= 8, ticks           # the loop kept running through the wait
     assert "isn't connected" in out["spoken_summary"] and hub.sent == []
+
+
+def _dim(level):
+    """A set_brightness intent, as the voice parser makes it for "dim the reading lamp to <level>%"."""
+    intent = skybridge_service.classify_skybridge_intent(f"dim the reading lamp to {level}%", None)
+    assert intent is not None and intent.action == "set_brightness"
+    return intent
+
+
+def test_a_dim_of_an_offline_light_fails_at_once_as_on_main(monkeypatch):
+    """The re-read is for an on / off (and a climate setting) only: a dim shares the branch and keeps main's behaviour."""
+    hub = _Hub(monkeypatch, [_unit(), dict(LAMP, **OFFLINE)])
+    spy = _WaitSpy(hub, [_unit(), LAMP])
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
+    out = asyncio.run(smart_home_service.resolve_smart_home(_dim(40)))
+    assert out["spoken_summary"] == "Reading Lamp looks offline right now."
+    assert spy.marks == [] and hub.reads == 1 and hub.sent == []
+
+
+def test_control_the_same_light_switched_off_is_re_read(monkeypatch):
+    """Control: the same offline light and the same spy, but an OFF: the one wait happens and the command goes through."""
+    hub = _Hub(monkeypatch, [_unit(), dict(LAMP, **OFFLINE)])
+    spy = _WaitSpy(hub, [_unit(), dict(LAMP, on=True, state="on")])
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
+    intent = skybridge_service.classify_skybridge_intent("turn off the reading lamp", None)
+    asyncio.run(smart_home_service.resolve_smart_home(intent))
+    assert len(spy.marks) == 1 and hub.sent == [{"entity_id": LAMP["entity_id"], "action": "turn_off"}]
 
 
 def test_the_wait_is_about_three_seconds():

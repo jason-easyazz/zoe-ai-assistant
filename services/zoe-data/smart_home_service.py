@@ -1508,12 +1508,20 @@ async def resolve_smart_home(
         # Never send control to an offline device — the bridge 200s regardless, so
         # we'd otherwise falsely report success on something that isn't there.
         live = [d for d in targets if d.get("available")]
-        if not live:
+        if not live and action in ("turn_on", "turn_off"):
             # often a unit's adapter dropping off for a moment: ONE re-read after a short wait, and only what is back is sent
+            # (an on / off only: a dim, which shares this branch, fails at once in main's words below)
             live = await _back_online(targets)
+            if not live:
+                nm = targets[0].get("name") or "that device"
+                return _result(not_connected(nm), _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
         if not live:
             nm = targets[0].get("name") or "that device"
-            return _result(not_connected(nm), _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
+            return _result(
+                f"{nm} looks offline right now.",
+                _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."),
+                action,
+            )
         targets = live
         import home_opening
 

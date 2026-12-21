@@ -3537,10 +3537,11 @@ def named_device_switch(message: str) -> bool:
 
     Exactly ONE switch clause: a connective ("and", "then", "but", "also", "plus"), a comma inside the command, a second on / off
     word or a second switch verb means two requests ("lights off and fan on", "fan on, lights off"), or several devices whose
-    direction the two parsers need not read alike ("lights and fan off"): never exempted, the router decides as on main."""
+    direction the two parsers need not read alike ("lights and fan off"): never exempted, the router decides as on main. Nor is
+    a command for LATER (``command_shapes.delayed_command``, the typed parser's own check)."""
     words = _AC_DOTTED_RE.sub("ac", (message or "").strip().lower())
-    if not words or _NAMED_SWITCH_RE.match(words) is None:
-        return False
+    if not words or _NAMED_SWITCH_RE.match(words) is None or command_shapes.delayed_command(words):
+        return False            # (a time cue - "in ten minutes", "at 7", "later", "tonight" - is for later: never exempted)
     core = _NAMED_SWITCH_LEAD_RE.sub("", _NAMED_SWITCH_TAIL_RE.sub("", words))
     return not (_SWITCH_CONNECTIVE_RE.search(core) or "," in core or len(_ON_OFF_WORD_RE.findall(core)) > 1
                 or len(_SWITCH_VERB_RE.findall(core)) > 1)
