@@ -454,3 +454,39 @@ def test_a_true_name_with_a_similarly_worded_row_is_mains_forget_exactly(svc, mo
     reply = _say("forget everything about Marlo")
     assert reply.startswith("Okay — I've forgotten 1 thing about Marlo."), reply
     assert calls == [] and _status(svc, "r-marla") == "approved" and _status(svc, "r-exact") == "archived"
+
+
+# ── the nearest hit is the nearest by DISTANCE, not the first of the search's blended order (review of 2e6ee4004) ──────────────────
+
+def test_the_nearest_owned_hit_by_distance_qualifies_even_when_ranked_second(svc):
+    # the search's order blends in confidence and use: the far, hot, confident row comes FIRST
+    _seed(svc, "r-job", JOB, dist=0.90, confidence=0.95, access_count=5000)
+    _seed(svc, "r-aside", ASIDE, dist=0.75, confidence=0.3)          # under SIM_BEST only: it qualifies as the nearest
+    hits = asyncio.run(svc.search("Marlo's savings", user_id=A, limit=6))
+    assert [h.id for h in hits][:2] == ["r-job", "r-aside"], [h.id for h in hits]     # blended order differs from distance order
+    import recall_gate
+
+    first_ranked_rule = [h for i, h in enumerate(hits) if h.score <= recall_gate.SIM_NEAR or (i == 0 and h.score <= recall_gate.SIM_BEST)]
+    assert first_ranked_rule == []          # control: the old first-ranked rule served nothing here -> it would have said "nothing saved"
+    reply = _say(ASK)
+    assert not reply.startswith(NOTHING) and ASIDE in reply and JOB not in reply, reply
+    assert _status(svc, "r-aside") == "approved"
+
+
+# ── the sibling sweep can never run for a TRUE name ───────────────────────────────────────────────────────────────────────────────
+
+MARLOS = "The Marlos next door keep a kayak on the roof"        # a topic sweep of "Marlo" would take it ("marlos" -> "marlo")
+
+
+def test_a_true_name_never_sweeps_a_word_sharing_row(svc):
+    _seed(svc, "r-exact", EXACT)
+    _seed(svc, "r-marlos", MARLOS)
+    reply = _say("forget everything about Marlo")
+    assert reply.startswith("Okay — I've forgotten 1 thing about Marlo."), reply      # main's reply, main's single row
+    assert _status(svc, "r-exact") == "archived" and _status(svc, "r-marlos") == "approved"
+
+
+def test_the_sweep_would_take_that_row_which_is_the_control(svc):
+    _seed(svc, "r-marlos", MARLOS)
+    n, tail = asyncio.run(forget_topic.forget_siblings(A, "Marlo"))
+    assert n == 1 and tail == "" and _status(svc, "r-marlos") == "archived"

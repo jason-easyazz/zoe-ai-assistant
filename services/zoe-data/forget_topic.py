@@ -944,14 +944,17 @@ def _served_near(hits: list, user_id: str) -> tuple:
     import provenance_answers
     import recall_gate
 
+    owned = [h for h in hits if ((getattr(h, "metadata", {}) or {}).get("user_id") or (getattr(h, "metadata", {}) or {}).get("wing"))
+             == user_id]
+    # the NEAREST by distance, as the gate picks it (``recall_gate``: ``min(..., key=dist)``; the search's order blends in confidence,
+    # age and use, so its first hit is not always the nearest)
+    nearest = min(owned, key=lambda h: float(getattr(h, "score", 1e9) or 0.0), default=None)
     out: list = []
     withheld = 0
-    for i, h in enumerate(hits):
+    for h in sorted(owned, key=lambda h: float(getattr(h, "score", 1e9) or 0.0)):
         md = getattr(h, "metadata", {}) or {}
-        if (md.get("user_id") or md.get("wing")) != user_id:
-            continue
         dist = float(getattr(h, "score", 1e9) or 0.0)
-        if dist <= recall_gate.SIM_NEAR or (i == 0 and dist <= recall_gate.SIM_BEST):
+        if dist <= recall_gate.SIM_NEAR or (h is nearest and dist <= recall_gate.SIM_BEST):
             text = " ".join((getattr(h, "text", "") or "").split())
             if not text or text in out:
                 continue
