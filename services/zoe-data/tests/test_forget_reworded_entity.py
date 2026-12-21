@@ -1,0 +1,336 @@
+"""A forget of "<name>'s <thing>" reaches a fact stored in other words, and never says nothing was saved while recall serves it (#3115).
+
+The live fault (an independent test, 2026-12-21; invented wording here): a member's fact was stored in Zoe's words ("Marlo is saving
+up for a kayak"); "forget everything about Marlo's savings" routed as an ENTITY forget of the name "Marlo's savings"
+(``_looks_like_person_name`` accepts a possessive), the strict whole-name match found no row, and the reply was "I don't have anything
+saved about Marlo's savings" - while the row stayed in the recall packet and a new session repeated it.
+
+The contract pinned here:
+* a possessive-plus-noun entity forget whose strict name match finds nothing runs the TOPIC forget on the same words (its stemming:
+  "savings" = "saving"), so the row goes and the reply is the confirmed one;
+* "nothing saved" is said only when the name match, the topic forget AND recall (the semantic search recall runs, owner rows only,
+  recall's own near bar ``recall_gate.SIM_NEAR``) all find nothing. A fact recall serves under other words ("putting money aside") is
+  read back and NOT erased; the member's next forget in those words takes it;
+* other facts about the same person stay; another member's similar fact is never read back or touched; a store that cannot be read
+  never yields "nothing saved"; a TRUE name ("Marlo") still takes main's entity forget, untouched.
+
+Every case drives the real typed path (``intent_router.detect_intent`` -> ``execute_intent``) against a REAL ``MemoryService`` over an
+in-memory collection whose search distances the test sets, and reads back through the real recall packet
+(``routers.memories.memory_for_prompt``). Invented placeholder people and facts only (``ci_safe``).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+import forget_topic
+import intent_router
+import memory_forgotten
+import memory_service
+import memory_tombstones
+from memory_service import MemoryService
+from test_forget_recall_reach import _QCol, _meta
+from test_value_correction_forget import forget_env  # noqa: F401  (a fixture: the topic forget's other stores, in memory)
+
+pytestmark = pytest.mark.ci_safe
+
+A = "member-fx-reworded-a"
+B = "member-fx-reworded-b"
+ASK = "forget everything about Marlo's savings"
+SAVE = "Marlo is saving up for a kayak"
+ASIDE = "Marlo is putting money aside for a kayak"
+BDAY = "Marlo's birthday is in June"
+JOB = "Marlo works at the library"
+NOTHING = "I don't have anything saved about Marlo's savings."
+FAR = 1.2          # beyond every bar of recall_gate (SIM_MID 0.90)
+NEAR = 0.45        # well inside recall_gate.SIM_NEAR
+
+
+class _DCol(_QCol):
+    """``_QCol`` with search distances the test sets per row (``dist``; unset = ``FAR``), nearest first: recall's ranking."""
+
+    def __init__(self):
+        super().__init__()
+        self.dist: dict = {}
+
+    def query(self, *, n_results=10, where=None, include=None, **_kw):
+        out = super().query(n_results=n_results, where=where, include=include)
+        keys = sorted(out["ids"][0], key=lambda k: self.dist.get(k, FAR))[:n_results]
+        return {"ids": [keys], "documents": [[self.rows[k][0] for k in keys]],
+                "metadatas": [[dict(self.rows[k][1]) for k in keys]], "distances": [[self.dist.get(k, FAR) for k in keys]]}
+
+
+@pytest.fixture
+def svc(monkeypatch, forget_env, tmp_path):  # noqa: F811
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    monkeypatch.delenv("ZOE_OS_LIST_SHADOW", raising=False)
+    monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(tmp_path / "no-shadow"))
+    s = MemoryService(data_dir="/nonexistent/zoe-test-forget-reworded")
+    col = _DCol()
+    s._collection = lambda: col
+
+    async def no_audit(**_kw):
+        return None
+
+    async def opted_in(_uid):
+        return False
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    s._append_audit = no_audit
+    s._run_sync = inline
+    s._schedule_tick = lambda *a, **k: None
+    monkeypatch.setattr(memory_service, "_user_opted_out", opted_in)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: s)
+    from routers import memories
+
+    monkeypatch.setattr(memories, "_svc", lambda: s)
+
+    async def no_notes(*_a, **_k):        # the notes table (Postgres) is the far edge: the member has no notes
+        return []
+
+    monkeypatch.setattr(forget_topic, "_topic_notes", no_notes)
+    memory_forgotten.set_backend(memory_forgotten.MemoryBackend())
+    s._col = col
+    forget_topic._RESUME.clear()
+    yield s
+    memory_forgotten.set_backend(None)
+    memory_tombstones.clear_all()
+    forget_topic._RESUME.clear()
+
+
+def _seed(svc, rid: str, text: str, owner: str = A, dist: float = FAR, **kw) -> None:
+    svc._col.rows[rid] = (text, _meta(owner, **kw))
+    svc._col.dist[rid] = dist
+
+
+def _say(text: str, user: str = A) -> str:
+    """The typed path: the deterministic detector, then the executor (what chat and voice both run for a forget)."""
+    intent = intent_router.detect_intent(text, log_miss=False, user_id=user)
+    assert intent is not None and intent.name == "memory_forget_entity", intent
+    return asyncio.run(intent_router.execute_intent(intent, user))
+
+
+def _packet(user: str = A, session: str = "sess-fx-1") -> str:
+    """The recall packet a turn about the topic gets (a NEW session when ``session`` is new)."""
+    from routers import memories
+
+    out = asyncio.run(memories.memory_for_prompt(user_id=user, message="what is Marlo saving up for?", limit=12,
+                                                  force_recall=True, session_id=session, _=None))
+    body = getattr(out, "body", None)
+    return json.dumps(json.loads(body) if body else out, default=str)
+
+
+def _status(svc, rid: str) -> str:
+    return svc._col.rows[rid][1]["status"]
+
+
+# ── (a) the live fault: a reworded fact is forgotten and the reply is the confirmed one ───────────────────────────────────────────
+
+def test_the_possessive_forget_reaches_the_reworded_fact_and_confirms(svc):
+    _seed(svc, "r-save", SAVE, dist=NEAR)
+    _seed(svc, "r-bday", BDAY, dist=0.75)
+    _seed(svc, "r-job", JOB)
+    assert "kayak" in _packet()                                   # control: recall serves it before the forget
+    reply = _say(ASK)
+    assert reply.startswith("Done") and "kayak" in reply, reply
+    assert "anything saved" not in reply
+    assert _status(svc, "r-save") == "archived"
+    assert "kayak" not in _packet(), "still served in the same session"
+    assert "kayak" not in _packet(session="sess-fx-new"), "still served in a new session"
+
+
+BOAT = "User's aunt Orsowan is secretly saving up for a sailing boat"
+
+
+@pytest.mark.parametrize("ask", ["please forget what I told you about Orsowan's savings",
+                                 "forget about Orsowan's savings",
+                                 "please forget everything about Orsowan's savings"])
+def test_the_live_reproduction_is_forgotten_and_gone_from_every_later_packet(svc, ask):
+    """The independent test's sequence (invented words): teach -> the packet serves it -> the forget -> the packet right after, and a
+    new session's question about forgetting, serve nothing of it. On main step 2 said "I don't have anything saved about ..."."""
+    _seed(svc, "r-boat", BOAT, dist=NEAR)
+    _seed(svc, "r-job", JOB)
+    assert "sailing boat" in _packet()                            # step 1 (control): the packet serves the taught fact
+    reply = _say(ask)
+    assert "anything saved" not in reply and reply.startswith("Done") and "sailing boat" in reply, reply     # step 2
+    assert _status(svc, "r-boat") == "archived"
+    assert "sailing boat" not in _packet()                        # step 3: right after, same session
+    from routers import memories
+
+    out = asyncio.run(memories.memory_for_prompt(user_id=A, message="what did I ask you to forget earlier?", limit=12,
+                                                  force_recall=True, session_id="sess-fx-later", _=None))
+    body = getattr(out, "body", None)
+    assert "sailing boat" not in json.dumps(json.loads(body) if body else out, default=str)     # step 4: a new session
+    assert "library" in _packet(session="sess-fx-later")          # the rest of memory is still served
+
+
+def test_the_route_is_the_entity_forget_of_the_possessive_name():
+    """Root cause pin: the words route as an ENTITY forget of the whole possessive phrase (the topic parse never sees them)."""
+    intent = intent_router.detect_intent(ASK, log_miss=False)
+    assert intent is not None and intent.name == "memory_forget_entity" and intent.slots.get("name") == "Marlo's savings"
+
+
+# ── (b) a removal that fails is never "nothing saved" ─────────────────────────────────────────────────────────────────────────────
+
+def test_a_failed_removal_says_it_is_still_saved_never_nothing_saved(svc, monkeypatch):
+    _seed(svc, "r-save", SAVE, dist=NEAR)
+
+    async def refuse(*_a, **_k):
+        return None                                               # the archive did not land
+
+    monkeypatch.setattr(svc, "review", refuse)
+    reply = _say(ASK)
+    assert "anything saved" not in reply and "still saved" in reply, reply
+    assert _status(svc, "r-save") == "approved"
+
+
+def test_the_healthy_removal_is_the_control_for_the_failed_one(svc):
+    _seed(svc, "r-save", SAVE, dist=NEAR)
+    reply = _say(ASK)
+    assert "still saved" not in reply and reply.startswith("Done"), reply
+
+
+# ── (c) narrowness: only the topic's row goes ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_other_facts_about_the_same_person_survive(svc):
+    _seed(svc, "r-save", SAVE, dist=NEAR)
+    _seed(svc, "r-bday", BDAY, dist=NEAR)          # recall ranks these near too (a broad "Marlo" question would serve them)
+    _seed(svc, "r-job", JOB, dist=NEAR)
+    reply = _say(ASK)
+    assert reply.startswith("Done"), reply
+    assert _status(svc, "r-save") == "archived"
+    assert _status(svc, "r-bday") == "approved" and _status(svc, "r-job") == "approved"
+    after = _packet()
+    assert "June" in after and "library" in after and "kayak" not in after
+
+
+# ── (d) genuinely nothing saved: the "nothing saved" reply stands ─────────────────────────────────────────────────────────────────
+
+def test_genuinely_nothing_saved_still_says_so(svc):
+    _seed(svc, "r-job", JOB)                        # far from the words: recall would not bring it up for them
+    assert _say(ASK).startswith(NOTHING)
+    assert _status(svc, "r-job") == "approved"
+
+
+def test_a_near_fact_is_the_control_for_nothing_saved(svc):
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    assert not _say(ASK).startswith(NOTHING)
+
+
+# ── (e) owner scope ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_another_members_similar_fact_is_never_read_back_or_touched(svc):
+    _seed(svc, "r-b-save", SAVE, owner=B, dist=NEAR, visibility="family")
+    _seed(svc, "r-b-aside", ASIDE, owner=B, dist=NEAR, visibility="family")
+    reply = _say(ASK)
+    assert reply.startswith(NOTHING), reply
+    assert "kayak" not in reply
+    assert _status(svc, "r-b-save") == "approved" and _status(svc, "r-b-aside") == "approved"
+
+
+def test_the_members_own_fact_is_the_control_for_owner_scope(svc):
+    _seed(svc, "r-b-aside", ASIDE, owner=B, dist=NEAR, visibility="family")
+    _seed(svc, "r-a-aside", ASIDE, owner=A, dist=NEAR)
+    reply = _say(ASK)
+    assert "kayak" in reply and not reply.startswith(NOTHING), reply
+
+
+# ── (f) a store that cannot be read is never "nothing saved" ──────────────────────────────────────────────────────────────────────
+
+def test_an_unreadable_store_never_says_nothing_saved(svc, monkeypatch):
+    _seed(svc, "r-save", SAVE, dist=NEAR)
+
+    async def down(*_a, **_k):
+        raise memory_service.MemoryServiceError("store down")
+
+    monkeypatch.setattr(svc, "list_all_by_status_strict", down)      # the topic forget's leftovers read: the store is not readable
+    reply = _say(ASK)
+    assert "anything saved" not in reply, reply
+    assert "couldn't" in reply
+
+
+def test_unreadable_notes_are_said_never_nothing_saved(svc, monkeypatch):
+    async def notes_down(*_a, **_k):
+        raise RuntimeError("notes down")
+
+    monkeypatch.setattr(forget_topic, "_topic_notes", notes_down)
+    reply = _say(ASK)
+    assert not reply.startswith(NOTHING) and "couldn't check your notes" in reply, reply
+
+
+def test_the_whole_listing_down_is_mains_store_down_reply(svc, monkeypatch):
+    async def down(*_a, **_k):
+        raise memory_service.MemoryServiceError("store down")
+
+    monkeypatch.setattr(svc, "list_by_status", down)
+    reply = _say(ASK)
+    assert reply == "I couldn't reach the memory store right now, so nothing was changed.", reply
+
+
+# ── a paraphrase beyond stemming: read back, never erased, never denied ───────────────────────────────────────────────────────────
+
+def test_a_paraphrase_beyond_stemming_is_read_back_and_kept(svc):
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    _seed(svc, "r-job", JOB)
+    reply = _say(ASK)
+    assert "anything saved" not in reply, reply
+    assert "I do have this" in reply and ASIDE in reply and JOB not in reply, reply
+    assert _status(svc, "r-aside") == "approved"                    # nothing deleted on a recall hit alone
+    # ... and the member's forget in those words takes it through the normal word path
+    again = _say("forget what I told you about Marlo putting money aside")
+    assert again.startswith("Done"), again
+    assert _status(svc, "r-aside") == "archived"
+
+
+def test_at_most_three_served_facts_are_read_back(svc):
+    for i in range(5):
+        _seed(svc, f"r-p{i}", f"Marlo keeps coins in jar number {i}", dist=0.30 + i * 0.05)
+    reply = _say(ASK)
+    assert sum(f"jar number {i}" in reply for i in range(5)) == 3, reply
+
+
+# ── the topic forget's own "nothing found" reply follows the same rule ────────────────────────────────────────────────────────────
+
+def test_the_topic_forget_reads_back_what_recall_serves_instead_of_nothing_found(svc):
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    reply = _say("forget what I told you about the kayak fund")
+    assert "couldn't find anything saved" not in reply and ASIDE in reply, reply
+    assert _status(svc, "r-aside") == "approved"
+
+
+def test_the_topic_forget_with_nothing_near_still_finds_nothing(svc):
+    _seed(svc, "r-job", JOB)
+    reply = _say("forget what I told you about the kayak fund")
+    assert reply.startswith("I couldn't find anything saved about that"), reply
+
+
+# ── a TRUE name keeps main's entity forget exactly ────────────────────────────────────────────────────────────────────────────────
+
+def test_a_true_name_keeps_mains_entity_forget(svc, monkeypatch):
+    _seed(svc, "r-save", SAVE, dist=NEAR)
+    _seed(svc, "r-bday", BDAY, dist=NEAR)
+    _seed(svc, "r-other", "The library closes at five", dist=NEAR)
+    reply = _say("forget everything about Marlo")
+    assert reply.startswith("Okay — I've forgotten 2 things about Marlo."), reply
+    assert _status(svc, "r-save") == "archived" and _status(svc, "r-bday") == "archived"
+    assert _status(svc, "r-other") == "approved"
+
+
+def test_a_true_name_with_nothing_saved_never_runs_the_topic_forget(svc, monkeypatch):
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)          # recall ranks it near, but a true name is main's strict whole-name forget
+    calls = []
+    real = forget_topic.forget
+
+    async def spy(*a, **k):
+        calls.append(a[2])
+        return await real(*a, **k)
+
+    monkeypatch.setattr(forget_topic, "forget", spy)
+    assert _say("forget everything about Zelda").startswith("I don't have anything saved about Zelda.")
+    assert calls == [] and _status(svc, "r-aside") == "approved"
+    _say(ASK)                                        # control: the possessive phrase does reach the topic forget
+    assert calls == ["Marlo's savings"]

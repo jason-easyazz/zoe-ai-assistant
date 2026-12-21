@@ -5492,6 +5492,14 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
             if not _cascade_ok:
                 return _FORGET_CASCADE_INCOMPLETE
+            # "forget everything about Marlo's savings" names a person's THING, and the fact may be stored in other words ("Marlo
+            # is saving up for a kayak", #3115): the same words as a TOPIC forget, and "nothing saved" only when that and recall
+            # find nothing too. A true name ("Marlo", "Marlo Finch") keeps main's strict whole-name forget exactly.
+            import forget_topic
+            if forget_topic.is_possessive_thing(name):
+                _as_topic = await forget_topic.forget_reworded(user_id, name, acting=acting)
+                if _as_topic is not None:
+                    return _as_topic + _cascade + _forget_permanence_note()
             return (f"I don't have anything saved about {name}." + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden

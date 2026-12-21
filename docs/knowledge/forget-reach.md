@@ -156,6 +156,17 @@ reported, never erased); unlinked idle / digest rows in the same session are rep
 (`MemoryService.review(archive)` then `erase_rows`). Still open: a topic forget reaches less than an entity forget
 ([open-problems.md](open-problems.md)).
 
+## A person's thing, and "nothing saved" (2026-12-21, #3115)
+
+What happened, by shape (invented wording): a fact stored in Zoe's words ("Marlo is saving up for a kayak"); "forget everything
+about Marlo's savings" was routed as an ENTITY forget of the name "Marlo's savings", the strict whole-name match found no row, and
+the reply was "I don't have anything saved about Marlo's savings" while recall kept serving the row. Now an entity forget of a
+possessive phrase that finds no row runs the TOPIC forget on the same words (`forget_topic.forget_reworded`), and "nothing saved"
+is said only when the word match AND recall (the packet's own semantic search, the member's own rows within the recall gate's near
+bar) find nothing. What recall serves under other words is read back, at most three, and never erased on a recall hit alone: the
+member's next forget in those words takes it, or the row's forget under "What Zoe knows about you". A true name keeps the strict
+entity forget. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
+
 ## Calendar events (2026-12-13)
 
 - **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and
