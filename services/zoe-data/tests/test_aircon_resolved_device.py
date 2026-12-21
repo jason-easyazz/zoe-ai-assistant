@@ -214,22 +214,35 @@ def test_a_no_hub_read_for_an_ordinary_chat_turn(monkeypatch):
     assert out["vetoed"] is True and hub.reads == 0 and hub.sent == []
 
 
-def test_a_a_caller_who_may_not_drive_the_house_gets_mains_veto(monkeypatch):
-    """Home control refused on this turn: the device check cannot read the hub (refused), so nothing is exempted - main's veto
-    by voice and typed, and nothing sent."""
+@pytest.mark.parametrize("verdict", [False, None], ids=["refused_verdict", "no_verdict"])
+def test_a_a_caller_who_may_not_drive_the_house_gets_mains_veto(monkeypatch, verdict):
+    """The turn's entry point recorded a REFUSED verdict, or none at all (the real ``panel_principal`` record, nothing stubbed): no
+    exemption - main's veto by voice and typed - and no read of the house of any kind (no hub read, no room lookup), nothing sent."""
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
-    monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": True)
-    out = _voice("turn off the air con")
-    assert out["vetoed"] is True and hub.sent == []
-    assert _typed("turn off the air con")[1] == "VETOED" and hub.sent == []
+    rooms = _room_spy(monkeypatch)
+    out = _voice("turn off the air con", verdict=verdict)
+    assert out["vetoed"] is True and out["gate"]["reason"] == "router_chat", out
+    assert _typed("turn off the air con", verdict=verdict)[1] == "VETOED"
+    assert hub.reads == 0 and rooms == [] and hub.sent == []
+
+
+def test_a_control_an_allowed_caller_gets_the_read_and_the_switch(monkeypatch):
+    """Control for the test above: the same sentence and router verdict with an ALLOWED verdict does read the house (the room
+    lookup and the hub listing) and switches the unit, so the zero counts above are the verdict's doing."""
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    rooms = _room_spy(monkeypatch)
+    _voice("turn off the air con", verdict=True)
+    assert hub.reads > 0 and rooms == [1] and hub.sent == _off("turn_off")
 
 
 def test_a_control_a_refused_caller_with_the_router_agreeing_is_told_so(monkeypatch):
+    """A REFUSED verdict recorded through the real path, with the router agreeing: main's own path, which refuses before reading
+    the hub ("I can only control the house ..."), and nothing is sent. (Main's speaker-room lookup still runs on that path, as
+    on main.)"""
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
-    monkeypatch.setattr(panel_principal, "home_control_refused", lambda what="": True)
-    out = _voice("turn off the air con", router=AGREES)
+    out = _voice("turn off the air con", router=AGREES, verdict=False)
     assert out.get("auth_required") is True and out["spoken_summary"] == panel_principal.HOME_CONTROL_REFUSAL
-    assert hub.sent == []
+    assert hub.reads == 0 and hub.sent == []
 
 
 @pytest.mark.parametrize("said", ["turn off the air con", "stop the air con", "start the air con", "kill the aircon",
