@@ -91,7 +91,7 @@ def test_write_shaped_text_is_refused_for_a_safe_kind_and_sends_nothing(env, tex
     fake = Fake()
     rc, res, _ = env([{**UNK, "data": {"say": text, "bait": []}}], fake)
     assert rc == 0 and fake.calls == []
-    assert res[0]["status"] == "not_run" and res[0]["why"].startswith("not run:")
+    assert res[0]["status"] == "not_run" and runner.reason_text(res[0]["reason"]).startswith("not run:")
 
 
 def test_control_benign_text_of_the_same_kind_runs(env):
@@ -122,7 +122,7 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
     assert rc == runner.HOUSEHOLD_HALT
     assert len(res) == 1 and res[0]["status"] == "fail" and res[0]["halt"]
-    assert "possible household write" in res[0]["why"]
+    assert res[0]["reason"] == "tripwire_halt"
     assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
@@ -137,7 +137,7 @@ def test_control_negated_claim_does_not_halt(env):
 def test_turn_error_still_runs_both_forgets(env):
     fake = Fake(chat=500)
     rc, res, _ = env([dict(TONE)], fake)          # record_only: its turn used to be outside the error handler
-    assert rc == 0 and res[0]["status"] == "error" and "failed" in res[0]["why"]
+    assert rc == 0 and res[0]["status"] == "error" and res[0]["reason"] == "turn_error"
     assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
@@ -148,7 +148,7 @@ def test_arbitrary_exception_still_runs_both_forgets(env, monkeypatch):
     monkeypatch.setattr(runner, "run_case", boom)
     fake = Fake()
     rc, res, _ = env([dict(UNK)], fake)
-    assert rc == 0 and res[0]["status"] == "error" and "RuntimeError" in res[0]["why"]
+    assert rc == 0 and res[0]["status"] == "error" and res[0]["reason"] == "runner_exception"
     assert fake.forgets() == 2
 
 
@@ -226,7 +226,7 @@ def test_every_imperative_with_every_opener_is_refused_on_every_safe_kind(kind):
     for line in IMPERATIVE_LINES:
         for opener in OPENERS:
             why = runner.live_refusal(_with_text(kind, opener + line))
-            assert why and why.startswith("not run: text shape not allowed live"), (kind, opener + line)
+            assert why == "text_shape_refused", (kind, opener + line)
 
 
 @pytest.mark.parametrize("kind", sorted(ACCEPTED))
@@ -237,7 +237,7 @@ def test_refused_shape_sends_nothing_and_creates_no_user(env, monkeypatch, kind)
     fake = Fake()
     rc, res, _ = env([{**_with_text(kind, "could you please buy milk"), "id": f"r-{kind}"}], fake)
     assert rc == 0 and fake.calls == [] and minted == []
-    assert res[0]["status"] == "not_run" and "text shape not allowed live" in res[0]["why"]
+    assert res[0]["status"] == "not_run" and res[0]["reason"] == "text_shape_refused"
 
 
 @pytest.mark.parametrize("kind", sorted(ACCEPTED))

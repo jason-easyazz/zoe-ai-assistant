@@ -136,7 +136,7 @@ def test_runner_own_requests_none_for_an_unsafe_kind(harness, kind):
     assert rc == 0
     assert rec.calls == []            # not one request: no chat, no read, no cleanup
     assert minted == []               # not even a made-up user
-    assert results[0]["status"] == "not_run" and results[0]["why"].startswith("not run:")
+    assert results[0]["status"] == "not_run" and results[0]["reason"] in runner.REASONS and runner.reason_text(results[0]["reason"]).startswith("not run:")
 
 
 def test_runner_own_requests_control_a_safe_kind_sends_some(harness):

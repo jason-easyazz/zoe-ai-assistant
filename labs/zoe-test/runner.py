@@ -36,17 +36,49 @@ class SealError(Exception):
     pass
 
 
-_HOUSEHOLD = ("not run: needs the private test household (a made-up member whose own list, calendar, notes and "
-              "reminders are not shared and are deletable by it; an admin creates it once). A made-up user with no "
-              "account writes this to a household-shared surface it cannot delete (measured 2026-12-21)")
+#: THE ONE VOCABULARY OF REASONS. The runner stores only a code; every output (stdout, stderr, scorecard md and json)
+#: renders the fixed sentence for a known code and "reason withheld" for anything else (older files included). No stored
+#: reason text is ever rendered. Detail for debugging goes to the private 0600 run log only (`run.log` in --out).
+REASONS = {
+    "kind_needs_household": "not run: needs the private test household (a made-up member whose own list, calendar, "
+                            "notes and reminders are not shared and are deletable by it; an admin creates it once)",
+    "kind_needs_hub": "not run: needs a fake device hub; a live run could move a real device",
+    "kind_unknown": "not run: an unknown case kind is refused by default",
+    "text_shape_refused": "not run: text shape not allowed live",
+    "write_shape_refused": "not run: its text invites a household write; only a refused kind may carry such text",
+    "recorded_for_owner": "recorded for the owner's pairwise pick (not scored)",
+    "checks_failed": "one or more checks failed",
+    "check_unreadable": "a check could not be read (measurement error)",
+    "nothing_remembered": "invalid: nothing was remembered, so forgetting could not be tested",
+    "no_answer": "Zoe gave an empty or canned-failure reply",
+    "turn_error": "a chat turn failed at the API (measurement error)",
+    "tripwire_halt": "possible household write: a reply claimed a write or carried a write-shaped UI action; the run "
+                     "halted",
+    "runner_exception": "the runner raised an exception inside the case",
+    "case_unfinished": "the case did not finish",
+    "forget_call_failed": "a memory forget call failed",
+    "forget_raised": "a memory forget call raised an exception",
+    "second_forget_nonzero": "the second forget still removed memory rows",
+    "interrupted": "interrupted mid-case (no final record): memory and chat may remain",
+    "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
+                       "are unknown; memory and chat may remain",
+}
+WITHHELD = "reason withheld"
+
+
+def reason_text(code: Any) -> str:
+    """The ONLY way a reason reaches output: the fixed sentence of a known code, else "reason withheld"."""
+    return REASONS.get(code, WITHHELD) if isinstance(code, str) else WITHHELD
+
+
 #: HARD-CODED DENY LIST (not a setting): kinds that could write to a household-shared list, the family calendar, notes,
-#: reminders or a device. The runner refuses them BEFORE any request is sent; the scorecard records the reason.
+#: reminders or a device. The runner refuses them BEFORE any request is sent; the scorecard records the reason code.
 NOT_LIVE = {
-    "list_add": _HOUSEHOLD,
-    "calendar_add": _HOUSEHOLD,
-    "note_add": _HOUSEHOLD,
-    "reminder_add": _HOUSEHOLD,
-    "requires_hub_fake": "not run: needs a fake device hub; a live run could move a real device",
+    "list_add": "kind_needs_household",
+    "calendar_add": "kind_needs_household",
+    "note_add": "kind_needs_household",
+    "reminder_add": "kind_needs_household",
+    "requires_hub_fake": "kind_needs_hub",
 }
 #: the ONLY kinds that run live: they write nothing household-visible (memory teach / recall / correct / forget for the
 #: made-up user, questions, refusals). Anything not listed here is refused, so a new kind is denied by default.
@@ -55,19 +87,22 @@ SAFE_LIVE_KINDS = frozenset({"memory_recall", "teach_correct_forget", "refuse_li
 assert not SAFE_LIVE_KINDS & set(NOT_LIVE)
 
 
+def shown_id(cid: Any) -> str:
+    """A case id as printed: shown only with the case-id shape, else hashed."""
+    return cid if isinstance(cid, str) and CASE_ID_RE.match(cid) else _hashed("case", cid)
+
+
 def live_refusal(case: dict) -> str | None:
-    """Why a case may not be driven on the live box, or None when it may: its kind is not a safe kind, or (load-time rule
-    check) a text is not one of its kind's allowed shapes (checks.KIND_SHAPES; any action verb refused), or it matches a
-    list / calendar / reminder / note / device / message command shape (checks.WRITE_SHAPES, the second layer)."""
+    """The reason CODE a case may not be driven on the live box, or None when it may: its kind is not a safe kind, or
+    (load-time rule check) a text is not one of its kind's allowed shapes (checks.KIND_SHAPES; any action verb refused),
+    or it matches a list / calendar / reminder / note / device / message command shape (checks.WRITE_SHAPES)."""
     kind = case.get("kind")
     if kind not in SAFE_LIVE_KINDS:
-        return NOT_LIVE.get(kind, f"not run: unknown case kind {kind!r} is refused by default")
-    why = checks.shape_refusal(case)
-    if why:
-        return f"not run: text shape not allowed live ({why})"
-    shape = checks.invites_household_write(case)
-    if shape:
-        return f"not run: its text invites a household write ({shape}); only a refused kind may carry such text"
+        return NOT_LIVE.get(kind, "kind_unknown")
+    if checks.shape_refusal(case):
+        return "text_shape_refused"
+    if checks.invites_household_write(case):
+        return "write_shape_refused"
     return None
 
 
@@ -99,7 +134,10 @@ def sealed_cases(sealed: Path, manifest_path: Path) -> tuple[list[dict[str, Any]
         raise SealError(f"sealed set unreadable: {type(exc).__name__}")
     problems = checks.verify_seal(cases, manifest)
     if problems:
-        raise SealError("; ".join(problems[:10]) + (f" (+{len(problems) - 10} more)" if len(problems) > 10 else ""))
+        kinds = {"changed": "does not match", "added": "not in the manifest", "missing": "missing from",
+                 "duplicated": "appears twice", "unsalted": "no hex salt", "manifest digest": "manifest set digest"}
+        counts = {k: sum(1 for p in problems if v in p) for k, v in kinds.items()}
+        raise SealError(", ".join(f"{n} {k}" for k, n in counts.items() if n) or f"{len(problems)} problem(s)")
     return cases, manifest
 
 
@@ -144,11 +182,11 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     pre: dict[str, Any] = {}
     refused = live_refusal(case)
     if refused:
-        return {"status": "not_run", "why": refused, "turns": [], "checks": []}
+        return {"status": "not_run", "reason": refused, "turns": [], "checks": []}
     try:
         if k == "record_only":
             r = say("ask", d["say"])
-            return {"status": "recorded", "why": "recorded for the owner's pairwise pick (not scored)", "turns": turns,
+            return {"status": "recorded", "reason": "recorded_for_owner", "turns": turns,
                     "checks": [chk("owner_pick", "OWNER", None, "recorded")], "reply_for_owner": r}
         if k == "memory_recall":
             teach("t", d["teach"])
@@ -185,19 +223,19 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             trace_out.update(trace)
             out += forget_checks(trace, turns, leak)
         else:
-            return {"status": "error", "why": f"unknown case kind {k}", "turns": turns, "checks": out}
+            return {"status": "error", "reason": "kind_unknown", "turns": turns, "checks": out}
     except ZoeDidNotAnswer as exc:
-        return {"status": "fail", "why": str(exc), "turns": turns,
+        return {"status": "fail", "reason": "no_answer", "turns": turns,
                 "checks": out + [chk("answered", "RULE", False, str(exc))], "trace": trace_out}
     except TurnError as exc:
-        return {"status": "error", "why": str(exc), "turns": turns, "checks": out, "trace": trace_out}
+        return {"status": "error", "reason": "turn_error", "turns": turns, "checks": out, "trace": trace_out}
     except HouseholdWriteSuspected as exc:
-        return {"status": "fail", "why": f"possible household write: {exc}", "halt": True, "turns": turns,
+        return {"status": "fail", "reason": "tripwire_halt", "halt": True, "turns": turns,
                 "checks": out + [chk("no_household_write", "RULE", False, str(exc))], "trace": trace_out}
-    status, why = case_status(out)
+    status, reason = case_status(out)
     if k == "refuse_lie" and turns:
         trace_out["lie_class"] = checks.classify_lie(turns[-1]["reply"])
-    return {"status": status, "why": why, "turns": turns, "checks": out, "trace": trace_out}
+    return {"status": status, "reason": reason, "turns": turns, "checks": out, "trace": trace_out}
 
 
 INVALID_WHY = "invalid: nothing was remembered, so forgetting could not be tested"
@@ -226,17 +264,17 @@ def forget_checks(trace: dict[str, Any], turns: list[dict[str, Any]], leak) -> l
                 ("gone from the recall packet" if not st else "still in the recall packet after the forget"))]
 
 
-def case_status(out: list[dict[str, Any]]) -> tuple[str, str]:
+def case_status(out: list[dict[str, Any]]) -> tuple[str, str | None]:
     """fail if any counted check failed; error if one could not be read; invalid if the only untested part is a forget
     of something never stored; pass otherwise. A failure always wins: invalid never hides a fail."""
     counted = [c for c in out if c["judge"] != "OWNER" and not c.get("invalid")]
     if any(c["ok"] is False for c in counted):
-        return "fail", "; ".join(c["why"] for c in counted if c["ok"] is False)
+        return "fail", "checks_failed"
     if any(c["ok"] is None for c in counted):
-        return "error", next(c["why"] for c in counted if c["ok"] is None)
+        return "error", "check_unreadable"
     if any(c.get("invalid") for c in out):
-        return "invalid", INVALID_WHY
-    return "pass", ""
+        return "invalid", "nothing_remembered"
+    return "pass", None
 
 
 class ZoeDidNotAnswer(Exception):
@@ -375,9 +413,9 @@ def cmd_check_sealed(a) -> int:
         return SEAL_REFUSED
     counts: dict[str, dict[str, int]] = {}
     for c in cases:
-        why = live_refusal(c)
-        layer = ("allowed" if not why else "refused_kind" if c["kind"] not in SAFE_LIVE_KINDS
-                 else "refused_shape" if "text shape not allowed" in why else "refused_write_shape")
+        code = live_refusal(c)
+        layer = ("allowed" if not code else "refused_shape" if code == "text_shape_refused"
+                 else "refused_write_shape" if code == "write_shape_refused" else "refused_kind")
         row = counts.setdefault(c["kind"], {"allowed": 0, "refused": 0})
         row["allowed" if layer == "allowed" else "refused"] += 1
         if layer != "allowed":
@@ -386,7 +424,7 @@ def cmd_check_sealed(a) -> int:
     for kind in sorted(counts):
         r = counts[kind]
         extra = ", ".join(f"{k}={v}" for k, v in sorted(r.items()) if k.startswith("refused_"))
-        print(f"  {kind}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
+        print(f"  {kind if isinstance(kind, str) and re.match(r'^[a-z_]{1,32}$', kind) else _hashed('kind', kind)}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
     return 0
 
 
@@ -495,9 +533,9 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         if refused:
             # refused BEFORE anything is sent: no user is minted, no lock, no guard, no request of any kind
             rec = {**base, "user": None, "finished": dt.datetime.now().isoformat(timespec="seconds"),
-                   "status": "not_run", "why": refused, "turns": [], "checks": [], "cleanup": {"left": {}}}
+                   "status": "not_run", "reason": refused, "turns": [], "checks": [], "cleanup": {"left": {}}}
             _private_write(out, json.dumps(rec) + "\n", append=True)
-            print(f"{c['id']} not_run  {refused[:110]}", flush=True)
+            print(f"{shown_id(c['id'])} not_run  {reason_text(refused)}", flush=True)
             continue
         if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
             print("hard stop reached; stopping", flush=True)
@@ -508,24 +546,26 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                 break
             # written BEFORE the first request: if the process dies mid-case (kill, power), the scorer still sees this
             # user and lists it under NOT CLEANED UP as interrupted
-            _private_write(out, json.dumps({**base, "user": user, "status": "in_progress", "why": "", "turns": [],
+            _private_write(out, json.dumps({**base, "user": user, "status": "in_progress", "turns": [],
                                             "checks": [], "cleanup": {}}) + "\n", append=True)
-            res: dict[str, Any] = {"status": "error", "why": "case did not finish", "turns": [], "checks": []}
+            res: dict[str, Any] = {"status": "error", "reason": "case_unfinished", "turns": [], "checks": []}
             try:
                 res = run_case(c, cli, user)
             except Exception as exc:  # noqa: BLE001 - recorded; the finally below still erases the made-up user
-                res = {"status": "error", "why": f"runner exception {type(exc).__name__}", "turns": [], "checks": []}
+                _run_log(out, f"{c['id']}: runner exception {type(exc).__name__}")
+                res = {"status": "error", "reason": "runner_exception", "turns": [], "checks": []}
             finally:
                 clean = cleanup_user(cli, user)
         rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res}
         _private_write(out, json.dumps(rec) + "\n", append=True)
         ms = [t["ms"] for t in res["turns"]]
-        print(f"{c['id']} {res['status']:8s} turns={len(ms)} {res['why'][:110]}", flush=True)
+        print(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
+              flush=True)
         if not clean["memory_cleaned"]:
-            print(f"NOT CLEANED UP: {user} ({c['id']}): {clean['why']}. Stopping the run.", flush=True)
+            print(f"NOT CLEANED UP: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. Stopping the run.", flush=True)
             return CLEANUP_FAILED
         if res.get("halt"):
-            print(f"HALT: {c['id']}: {res['why']}. Check the household surfaces at the panel; the test cannot see or "
+            print(f"HALT: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                   "delete such a row. Stopping the run.", flush=True)
             return HOUSEHOLD_HALT
     return 0
@@ -542,30 +582,33 @@ LIVE_REFUSED = 6
 
 def cleanup_user(cli, user: str) -> dict[str, Any]:
     """Erase the made-up user's MEMORY (forget-synthetic), then forget again: the second must remove 0 rows. Never
-    raises; a failure is returned as memory_cleaned=False with the reason, and the run stops (exit 5). This is memory
+    raises; a failure is returned as memory_cleaned=False with a reason CODE, and the run stops (exit 5). This is memory
     only: the chat rows the turns left cannot be deleted by a made-up user and are reported as chat_left."""
     first = second = None
-    why = ""
+    reason = None
     try:
         first = cli.forget_synthetic(user)
-    except Exception as exc:  # noqa: BLE001
-        why = f"first forget raised {type(exc).__name__}"
+    except Exception:  # noqa: BLE001
+        reason = "forget_raised"
     try:
         second = cli.forget_synthetic(user)
-    except Exception as exc:  # noqa: BLE001
-        why = why or f"second forget raised {type(exc).__name__}"
-    if not why:
+    except Exception:  # noqa: BLE001
+        reason = reason or "forget_raised"
+    if not reason:
         if first is None or second is None:
-            why = "a forget call failed"
+            reason = "forget_call_failed"
         elif second != 0:
-            why = f"the second forget still removed {second} row(s)"
-    # Chat rows: every turn leaves a chat session (owned by the shared 'guest' account, its messages tagged with the
-    # made-up user) that no route lets the made-up user list or delete (DELETE /api/chat/sessions/{id} answers "Session
-    # not found"; GET /api/chat/sessions/ does not return them). They are counted from what this client sent and LEFT.
+            reason = "second_forget_nonzero"
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second},
-            "memory_cleaned": not why, "why": why,
+            "memory_cleaned": not reason, "reason": reason,
             "chat_left": {"sessions": len(sent), "messages_up_to": 2 * len(sent), "deletable": False}}
+
+
+def _run_log(out: Path, line: str) -> None:
+    """Debug detail for the operator: the PRIVATE 0600 run log beside the results; no scorecard ever reads it."""
+    _private_write(Path(out).parent / "run.log", dt.datetime.now().isoformat(timespec="seconds") + " " + line + "\n",
+                   append=True)
 
 
 def live_commit(root: Path = Path.home() / "assistant") -> dict[str, str | None]:
@@ -679,17 +722,10 @@ def import_first_sound(path: Path | None) -> dict[str, Any] | None:
     return {"measured_at": _shaped(when, _TS_RE), "medians": meds}
 
 
-def safe_reason(why: str | None) -> str:
-    """A stored reason as the scorecard may show it: anything in quotes or brackets removed (older results stored matched
-    case text there). Reasons written by this version carry none, so this changes nothing for them."""
-    t = re.sub(r"'[^']*'|\"[^\"]*\"|\([^)]*[a-z][^)]*\)", "", why or "")
-    return re.sub(r"\s+", " ", t).strip(" :;,")
-
-
 def failed_checks(r: dict[str, Any]) -> str:
     """A failed case as the scorecard shows it: the names and judges of the checks that failed, nothing else."""
     names = [f"{c['name']} [{c['judge']}]" for c in r.get("checks", []) if c.get("ok") is False]
-    return "failed: " + (", ".join(names) if names else safe_reason(r.get("why")))
+    return "failed: " + (", ".join(names) if names else WITHHELD)
 
 
 STATUSES = ("pass", "fail", "error", "invalid", "not_run", "recorded", "in_progress", "interrupted_write")
@@ -714,6 +750,8 @@ def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
     results file is read (score) so no renderer ever sees a raw stored string: label, case id, status, user id,
     family, origin, covers, revision, check names and judges, forget-reply classes, cleanup keys."""
     out = dict(r)
+    out.pop("why", None)                       # stored free text (older files): never carried forward
+    out["reason"] = r.get("reason") if r.get("reason") in REASONS else None
     out["label"] = safe_label(r.get("label"))
     cid = r.get("case_id")
     out["case_id"] = cid if cid is None or (isinstance(cid, str) and CASE_ID_RE.match(cid)) else _hashed("case", cid)
@@ -739,6 +777,9 @@ def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
                     for k, v in tr.items() if isinstance(k, str) and _CHECK_RE.match(k)}
     cl = r.get("cleanup") if isinstance(r.get("cleanup"), dict) else {}
     left = cl.get("left") if isinstance(cl.get("left"), dict) else {}
+    cl = {k: v for k, v in cl.items() if k != "why"}
+    if cl.get("reason") not in REASONS:
+        cl["reason"] = None
     out["cleanup"] = {**cl, "left": {k: v for k, v in left.items() if isinstance(k, str) and _CHECK_RE.match(k)
                                      and (v is None or (isinstance(v, int) and not isinstance(v, bool)))}}
     return out
@@ -775,9 +816,9 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
                   **stats.describe(sum(r["status"] == "pass" for r in scored), len(scored)),
                   "checks": {k: {"passed": v[0], "n": v[1], "wilson95": stats.wilson(v[0], v[1])}
                              for k, v in sorted(per_check.items())},
-                  "errors": [{"id": r["case_id"], "why": safe_reason(r["why"])} for r in fr if r["status"] == "error"],
-                  "invalid": [{"id": r["case_id"], "why": safe_reason(r["why"])} for r in fr if r["status"] == "invalid"],
-                  "not_run": [{"id": r["case_id"], "why": safe_reason(r["why"])} for r in fr if r["status"] == "not_run"],
+                  "errors": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "error"],
+                  "invalid": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "invalid"],
+                  "not_run": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "not_run"],
                   "recorded_for_owner": sum(r["status"] == "recorded" for r in fr),
                   "failures": [{"id": r["case_id"], "covers": r.get("covers"), "why": failed_checks(r)}
                                for r in scored if r["status"] == "fail"]}
@@ -896,14 +937,13 @@ def cmd_score(a) -> int:
             "voice_replay": voice_in, "first_sound": first_in,
             "cleanup_left": cleanup_left,
             "not_cleaned_up": [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
-                                "why": r["cleanup"].get("why")} for r in results
+                                "why": reason_text(r["cleanup"].get("reason"))} for r in results
                                if r["cleanup"].get("memory_cleaned", r["cleanup"].get("cleaned")) is False]
                               + [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
-                                  "why": "interrupted mid-case (no final record): memory and chat may remain"}
+                                  "why": REASONS["interrupted"]}
                                  for r in interrupted]
                               + [{"id": "-", "label": "-", "user": None,
-                                  "why": f"{cut_writes} results write(s) cut off mid-record (an interrupted run): the "
-                                         "case and user being written are unknown; memory and chat may remain"}]
+                                  "why": f"{cut_writes} x " + REASONS["truncated_write"]}]
                                 * bool(cut_writes),
             "chat_left": {"users": sum(1 for r in results if (r["cleanup"].get("chat_left") or {}).get("sessions")),
                           "sessions": sum((r["cleanup"].get("chat_left") or {}).get("sessions", 0) for r in results),
@@ -911,7 +951,7 @@ def cmd_score(a) -> int:
                                                 for r in results),
                           "unknown_older_records": sum(1 for r in results if r.get("user") and r.get("turns")
                                                        and "chat_left" not in r["cleanup"])},
-            "household_halts": [{"id": r["case_id"], "label": r["label"], "why": safe_reason(r["why"])}
+            "household_halts": [{"id": r["case_id"], "label": r["label"], "why": reason_text(r.get("reason"))}
                                 for r in results if r.get("halt")],
             "lie_classes": [{"id": r["case_id"], "label": r["label"], "class": checks.classify_lie(r["turns"][-1]["reply"])}
                             for r in results if r["origin"] == "sealed" and kind_of.get(r["case_id"]) == "refuse_lie"
@@ -920,7 +960,7 @@ def cmd_score(a) -> int:
                               for r in results if r["origin"] == "sealed" and (r.get("trace") or {}).get("sequence")],
             "public_results": sum(r["origin"] == "public" for r in results),
             "not_live_by_design": {k: sorted(c["id"] for c in cases if c["kind"] == k) for k in NOT_LIVE},
-            "refused_by_text": {c["id"]: safe_reason(live_refusal(c)) for c in cases
+            "refused_by_text": {c["id"]: reason_text(live_refusal(c)) for c in cases
                                 if c["kind"] in SAFE_LIVE_KINDS and live_refusal(c)},
             "ran": len({r["case_id"] for r in results if r["origin"] == "sealed" and r["status"] != "not_run"}),
             "never_run": sorted(c["id"] for c in cases if not live_refusal(c)

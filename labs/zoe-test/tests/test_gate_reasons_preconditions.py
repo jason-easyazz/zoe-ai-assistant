@@ -194,7 +194,7 @@ TCF = {"id": "p-tcf", "kind": "teach_correct_forget", "data": {
 def test_forget_of_something_never_stored_is_invalid_never_a_pass(env, tmp_path):
     fake = Fake(reply="I'm not sure.", remembers=False)
     rc, res, (sealed, man, out) = env([json.loads(json.dumps(FGT))], fake)
-    assert res[0]["status"] == "invalid" and "nothing was remembered" in res[0]["why"]
+    assert res[0]["status"] == "invalid" and res[0]["reason"] == "nothing_remembered"
     md, js = tmp_path / "c.md", tmp_path / "c.json"
     runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
                  "--json", str(js), "--live-root", str(tmp_path / "nolive")])
@@ -206,7 +206,7 @@ def test_forget_of_something_never_stored_is_invalid_never_a_pass(env, tmp_path)
 def test_not_remembering_is_a_fail_counted_in_n_where_remembering_is_measured(env, tmp_path, case):
     fake = Fake(reply="I'm not sure.", remembers=False)
     rc, res, (sealed, man, out) = env([json.loads(json.dumps(case))], fake)
-    assert res[0]["status"] == "fail" and "not remembered" in res[0]["why"]
+    assert res[0]["status"] == "fail" and res[0]["reason"] == "checks_failed"
     md, js = tmp_path / "c.md", tmp_path / "c.json"
     runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
                  "--json", str(js), "--live-root", str(tmp_path / "nolive")])

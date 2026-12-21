@@ -232,8 +232,7 @@ writes, and the count of public results. The voice replay counts a clip the prob
 scored. Every results record is passed through one normaliser (`runner.normalise_record`) when it is read, so no stored
 string reaches a scorecard or stdout unshaped: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
 (fixed set), made-up user ids (`demo_ztest_<8 hex>`, else hashed), families, origins, `covers`, revisions (hex),
-check names and judges, forget-reply classes and cleanup keys; reasons are shown only through `safe_reason` or as
-failed check names. A results file whose FINAL line is a partial write is read up to that line; the cut is reported
+check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write is read up to that line; the cut is reported
 under NOT CLEANED UP and never scored (a resume replaces the partial line by an interrupted-write marker and re-runs
 that case); an unreadable line before the end refuses (exit 2). Overlapping `--runs` inputs are refused (exit 2) before any aggregation: the same directory twice (by any path), or two
 inputs holding the same result (label, case, sealed set and revision), which would count a measurement twice. `--first-sound` accepts the instrument's own file (`measure_first_sound.py --json`: `when` + `summary` with
@@ -242,6 +241,17 @@ probe's result file (a `clip_results` list). A missing, unreadable or unknown-sh
 imported as empty. A voice
 file with no scoreable clip renders "no voice evidence in this file"; empty inputs anywhere still write
 the scorecard.
+
+## Reasons are codes, never text
+
+The runner stores a reason only as a CODE from one vocabulary (`runner.REASONS`), and every output renders the fixed
+sentence of a known code, or "reason withheld" for anything else, including every older-format file. Stored reason
+text is never rendered. Detail for debugging goes to the private 0600 `run.log` only. Codes: `kind_needs_household`,
+`kind_needs_hub`, `kind_unknown`, `text_shape_refused`, `write_shape_refused`, `recorded_for_owner`, `checks_failed`,
+`check_unreadable`, `nothing_remembered`, `no_answer`, `turn_error`, `tripwire_halt`, `runner_exception`,
+`case_unfinished`, `forget_call_failed`, `forget_raised`, `second_forget_nonzero`, `interrupted`, `truncated_write`.
+A failed case is shown as the names of its failed checks; a seal mismatch is reported as counts (changed, added,
+missing ...), never case ids. Pinned by `tests/test_reason_codes.py`.
 
 ## What reasons and scorecards may contain
 

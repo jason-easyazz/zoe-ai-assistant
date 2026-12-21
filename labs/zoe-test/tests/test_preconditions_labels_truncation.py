@@ -191,7 +191,7 @@ def test_a_truncated_final_line_is_reported_as_an_interrupted_write_and_never_sc
     rc, md, js = _score(tmp_path, sealed, man, out)
     card = json.loads(js.read_text())
     assert rc == 0 and card["families"]["p1"]["c"]["n"] == 1         # the complete record only
-    assert any("cut off mid-record" in x["why"] for x in card["not_cleaned_up"])
+    assert any(runner.REASONS["truncated_write"] in x["why"] for x in card["not_cleaned_up"])
 
 
 def test_a_corrupt_middle_line_is_refused(tmp_path, capsys):
@@ -248,7 +248,7 @@ def test_resume_over_a_truncated_final_line_keeps_the_record_and_reports_the_cut
     md, js = tmp_path / "c.md", tmp_path / "c.json"
     assert runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
                         "--json", str(js)]) == 0
-    assert any("cut off mid-record" in x["why"] for x in json.loads(js.read_text())["not_cleaned_up"])
+    assert any(runner.REASONS["truncated_write"] in x["why"] for x in json.loads(js.read_text())["not_cleaned_up"])
 
 
 def test_resume_over_a_corrupt_middle_line_is_refused_before_any_request(tmp_path, quiet):

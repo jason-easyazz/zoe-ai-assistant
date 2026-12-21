@@ -63,6 +63,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - Never remove or bypass the live gate (`live.LIVE_RUNS_WAIT_FOR`) except in the same change that makes the runner
   delete its own conversations and prove 0 left; never make it a setting; never call the chat session routes, and never
   work around the gap with SQL or a new endpoint here.
+- Never store or render reason TEXT: a reason is a code from `runner.REASONS`, rendered only by `reason_text`
+  (unknown -> "reason withheld"); debugging detail goes to the private run log only.
 - Never put case text, expected values or reply text in a reason, stdout or a scorecard; never let operator text
   reach a scorecard (no free-text option: `--paused-for` is a fixed choice; labels and flag names are shape-checked;
   paths are never printed).
