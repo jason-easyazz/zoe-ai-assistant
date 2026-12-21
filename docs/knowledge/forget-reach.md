@@ -167,7 +167,8 @@ bar) find nothing. What recall serves under other words is read back, at most th
 member's next forget in those words takes it, or the row's forget under "What Zoe knows about you". For possessive phrases only: when the strict match DID
 find rows, a topic word-match sweep also removes their reworded siblings (with their history and source turns). A recall search that fails is never read as "nothing served" (the forget path
 searches with `strict=True`). A true name keeps the strict entity forget; when it matches nothing its reply is checked against recall the same way, and so is
-the voice "forget that I ..." (`memories_voice`). A private-class row is never read out. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
+the voice "forget that I ..." (`memories_voice`). A private-class row is never read out, and a row naming something already forgotten (the ledger and the tombstone,
+the same serve wall as every "what do you know" read) is never read back or hinted at. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
 
 ## Calendar events (2026-12-13)
 

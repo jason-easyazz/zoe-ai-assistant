@@ -490,3 +490,46 @@ def test_the_sweep_would_take_that_row_which_is_the_control(svc):
     _seed(svc, "r-marlos", MARLOS)
     n, tail = asyncio.run(forget_topic.forget_siblings(A, "Marlo"))
     assert n == 1 and tail == "" and _status(svc, "r-marlos") == "archived"
+
+
+# ── an ALREADY-forgotten row is never read back or hinted at (Codex review of 4070975b1) ────────────────────────────────────────────
+
+LEDGER_SALT = "unit-test-reworded-ledger-salt-0123456789"      # synthetic, >= 16 chars
+LEFT = "Quillon is putting money aside for a kayak"              # names Quillon, forgotten EARLIER; left behind (an archive failed)
+LEFT_PRIVATE = "Quillon has a heart condition and sees a cardiologist"
+
+
+def _forgot_quillon_earlier(monkeypatch):
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)
+    asyncio.run(memory_forgotten.add(A, "Quillon"))
+
+
+def test_a_ledger_forgotten_near_row_is_never_quoted_and_the_reply_is_mains(svc, monkeypatch):
+    _forgot_quillon_earlier(monkeypatch)
+    _seed(svc, "r-left", LEFT, dist=NEAR)
+    reply = _say(ASK)
+    assert reply.startswith(NOTHING), reply                       # main's reply here (measured on main's code: the same)
+    assert "Quillon" not in reply and "kayak" not in reply
+    assert _status(svc, "r-left") == "approved"
+
+
+def test_a_ledger_forgotten_private_row_is_not_even_hinted_at(svc, monkeypatch):
+    _forgot_quillon_earlier(monkeypatch)
+    _seed(svc, "r-left-private", LEFT_PRIVATE, dist=NEAR, memory_type="health")
+    reply = _say(ASK)
+    assert reply.startswith(NOTHING) and "private" not in reply, reply
+
+
+def test_a_forgotten_row_beside_a_live_one_only_the_live_one_is_read_back(svc, monkeypatch):
+    _forgot_quillon_earlier(monkeypatch)
+    _seed(svc, "r-left", LEFT, dist=0.30)
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    reply = _say(ASK)
+    assert ASIDE in reply and "Quillon" not in reply, reply
+
+
+def test_a_not_forgotten_near_row_is_read_back_which_is_the_control(svc, monkeypatch):
+    monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)        # the ledger is on, but nothing about Quillon was forgotten
+    _seed(svc, "r-left", LEFT, dist=NEAR)
+    reply = _say(ASK)
+    assert LEFT in reply, reply

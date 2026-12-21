@@ -977,8 +977,14 @@ async def read_back(svc: Any, user_id: str, words: str) -> str:
     looser than "the fact they mean", so a wrong delete is never risked on it. "" when recall serves nothing (then, and only then,
     "nothing saved" may stand); ``RECALL_UNREADABLE`` when it could not be asked; ``PRIVATE_NEAR_REPLY`` when all it serves is
     private. Counts only are logged."""
+    import provenance_answers as pa
+
     try:
-        texts, withheld = _served_near(list(await svc.search(words, user_id=user_id, limit=6, strict=True)), user_id)
+        hits = list(await svc.search(words, user_id=user_id, limit=6, strict=True))
+        # the serve wall FIRST (the one every "what do you know" read uses, ``provenance_answers._drop_forgotten``: the durable forget
+        # ledger, then the tombstone): a row naming something already forgotten is never quoted, never hinted at, and never
+        # counts against "nothing saved" (a ledger outage raises: unreadable, never the rows)
+        texts, withheld = _served_near(await pa._drop_forgotten(user_id, hits, pa._row_words), user_id)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: recall unreadable for the read-back (%s)", type(exc).__name__)
         return RECALL_UNREADABLE
