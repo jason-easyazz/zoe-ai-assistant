@@ -404,9 +404,32 @@ HOME_CONTROL_REFUSAL = "I can only control the house for someone in the househol
 _home_control_turn: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar("zoe_home_control_turn", default=None)
 
 
+#: THIS turn's air-con device checks (``smart_home_service.resolves_to_climate``): ``{(action, device words): climate?}``. A new
+#: dict for every turn, made where the turn's home-control verdict is recorded (``record_home_control``), so it lives exactly as
+#: long as that verdict and is never shared with another turn (each turn's context holds its own dict). One check per sentence
+#: per turn: a second ask in the same turn (a voice turn that falls through to the typed detector, a chat route's veto step after
+#: detection) gets the first answer, a timed-out check included (it stays "not climate").
+_climate_checks: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("zoe_turn_climate_checks", default=None)
+
+
 def record_home_control(allowed: bool) -> None:
-    """Record, for the rest of THIS request's context, whether the turn's caller may drive the house."""
+    """Record, for the rest of THIS request's context, whether the turn's caller may drive the house (and start the turn's own,
+    empty, record of air-con device checks)."""
     _home_control_turn.set(bool(allowed))
+    _climate_checks.set({})
+
+
+def turn_climate_check(key: tuple) -> Optional[bool]:
+    """This turn's earlier answer for the air-con device check ``key`` (None: not asked yet this turn)."""
+    checks = _climate_checks.get()
+    return None if checks is None else checks.get(key)
+
+
+def note_turn_climate_check(key: tuple, climate: bool) -> None:
+    """Keep this turn's answer for the air-con device check ``key`` (only in a turn that recorded a verdict)."""
+    checks = _climate_checks.get()
+    if checks is not None:
+        checks[key] = bool(climate)
 
 
 def home_control_verdict() -> Optional[bool]:

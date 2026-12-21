@@ -1155,3 +1155,109 @@ def test_known_shut_forms_read_as_on_main(monkeypatch, said, voice_main):
         hub.sent.clear()
         _run_path(monkeypatch, path, said)
         assert hub.sent == [], (path, said, hub.sent)
+
+
+# ── ONE device check per turn, reused (panel_principal.turn_climate_check) ──────────────────────────────────────────────────
+def _peek_spy(monkeypatch):
+    """Count the device checks that really read the house (``resolve_smart_home(peek=True)``)."""
+    peeks = []
+    real = smart_home_service.resolve_smart_home
+
+    async def spy(intent, room_eids=None, **kw):
+        if kw.get("peek"):
+            peeks.append(1)
+        return await real(intent, room_eids, **kw)
+
+    monkeypatch.setattr(smart_home_service, "resolve_smart_home", spy)
+    return peeks
+
+
+def test_voice_fall_through_after_a_timed_out_check_does_not_check_again(monkeypatch):
+    """A slow hub exhausts the device check's budget on voice: Skybridge does not take the turn, and the voice route falls through
+    to the typed detector IN THE SAME TURN, which gets the same "not climate" answer: one check, one bound."""
+    import time as _time
+
+    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: BUDGET_S)
+    hub = _SlowHub(monkeypatch, [1.5])
+    peeks = _peek_spy(monkeypatch)
+
+    def turn():
+        out = asyncio.run(skybridge_service.resolve_skybridge_request("stop the air con", USER, router_decision=_verdict()))
+        typed = asyncio.run(intent_router.detect_and_extract_intent("stop the air con", USER))   # voice_command's fall-through
+        return out, typed
+
+    started = _time.monotonic()
+    out, typed = _in_turn(turn)
+    took = _time.monotonic() - started
+    assert out["handled"] is False and typed is None and hub.sent == []
+    assert peeks == [1] and took <= BUDGET_S + 0.3, (peeks, took)
+
+
+@pytest.mark.parametrize("said", ["turn off the air con", "stop the air con"])
+def test_typed_detection_then_veto_step_checks_once(monkeypatch, said):
+    """Typed chat: detection (a new form) and the routes' veto step (main's form) share the turn's one check; asking the veto
+    step again for an intent detection already marked makes no second check either."""
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    peeks = _peek_spy(monkeypatch)
+
+    def turn():
+        intent = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+        if intent is None or "climate_switch" not in (intent.slots or {}):
+            intent = asyncio.run(intent_router.climate_veto_exemption(intent, said))     # the head vetoed main's form
+        again = asyncio.run(intent_router.climate_veto_exemption(intent, said))         # a second veto step, same turn
+        return intent, again
+
+    intent, again = _in_turn(turn)
+    assert intent.slots.get("climate_switch") is True and again.slots.get("climate_switch") is True
+    assert peeks == [1] and hub.sent == []
+
+
+def test_voice_and_route_check_once(monkeypatch):
+    _Hub(monkeypatch, CLIMATE, LAMP)
+    peeks = _peek_spy(monkeypatch)
+    _voice("stop the air con")
+    assert peeks == [1]
+    peeks.clear()
+    _route("stop the air con")
+    assert peeks == [1]
+
+
+def test_a_turns_check_never_reaches_the_next_turn(monkeypatch):
+    """Two turns in sequence in one context (as a long-lived connection runs them): the second caller is refused and gets no reuse;
+    a third, allowed turn checks afresh."""
+    _Hub(monkeypatch, CLIMATE, LAMP)
+    peeks = _peek_spy(monkeypatch)
+
+    def turns():
+        import panel_principal as pp
+
+        out = []
+        for allowed in (True, False, True):
+            pp.record_home_control(allowed)          # each turn's entry point records its own verdict
+            out.append(asyncio.run(smart_home_service.resolves_to_climate("turn_off", "air con")))
+        return out
+
+    assert contextvars.Context().run(turns) == [True, False, True]
+    assert peeks == [1, 1]
+
+
+def test_concurrent_turns_never_share_a_check(monkeypatch):
+    """Two turns running at once (two tasks, each with its own verdict): each makes its own check; a repeat inside one is reused."""
+    _Hub(monkeypatch, CLIMATE, LAMP)
+    peeks = _peek_spy(monkeypatch)
+
+    async def one_turn(allowed):
+        import panel_principal as pp
+
+        pp.record_home_control(allowed)
+        first = await smart_home_service.resolves_to_climate("turn_off", "air con")
+        await asyncio.sleep(0)
+        second = await smart_home_service.resolves_to_climate("turn_off", "air con")
+        return first, second
+
+    async def both():
+        return await asyncio.gather(asyncio.create_task(one_turn(True)), asyncio.create_task(one_turn(False)),
+                                    asyncio.create_task(one_turn(True)))
+
+    assert contextvars.Context().run(lambda: asyncio.run(both())) == [(True, True), (False, False), (True, True)]
+    assert peeks == [1, 1]

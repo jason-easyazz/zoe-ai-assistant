@@ -7700,6 +7700,8 @@ async def climate_veto_exemption(intent: Optional[Intent], text: str) -> Optiona
     marked intent comes back); anything else = None, the veto stands. The device check is made only here, after a veto."""
     if intent is None or intent.name != "smart_home":
         return None
+    # (an intent detection already put on a climate unit this turn gets that same answer back: the check is made once per turn,
+    # ``smart_home_service.resolves_to_climate``; the slot itself is never trusted, and the command still revalidates)
     return await _climate_switch_intent(text, intent, after_veto=True)
 
 

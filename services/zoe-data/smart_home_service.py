@@ -1695,19 +1695,29 @@ async def resolves_to_climate(action: str, query: str, room_eids: set[str] | Non
 
     if panel_principal.home_control_verdict() is not True:
         return False
+    # ONE check per sentence per turn (``panel_principal.turn_climate_check``): asked again in the same turn - the voice turn's
+    # fall-through to the typed detector, a chat route's veto step - it answers what it answered, a timeout included ("not
+    # climate"), and never reads the house or spends a fresh budget again. (Keyed on the words: a speaker-room input only narrows
+    # the choice, so an answer made with it is never less climate than one made without it.)
+    key = (action, query)
+    earlier = panel_principal.turn_climate_check(key)
+    if earlier is not None:
+        return earlier
     intent = types.SimpleNamespace(action=action, query=query, entity_id="", entity_ids=(), device_unverified=False,
                                    duration_seconds=0)
     started = time.monotonic()
+    climate = False
     try:
         out = await asyncio.wait_for(resolve_smart_home(intent, room_eids, peek=True),
                                      max(0.0, budget.left_s) if budget is not None else turn_budget_s())
+        climate = bool((out or {}).get("peek_climate"))
     except Exception as exc:  # noqa: BLE001 - cannot tell = not climate: main's behaviour
         logger.debug("resolves_to_climate: %s", type(exc).__name__)
-        return False
     finally:
         if budget is not None:
             budget.left_s -= time.monotonic() - started
-    return bool((out or {}).get("peek_climate"))
+    panel_principal.note_turn_climate_check(key, climate)
+    return climate
 
 
 def _slow_result(intent: Any) -> dict[str, Any]:
