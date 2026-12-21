@@ -3899,9 +3899,11 @@ def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     m = re.search(r"\bscene\s+(?:called\s+)?(.+?)\s*$", text)
     if m:
         return SkybridgeIntent(domain="smart_home", action="activate_scene", query=m.group(1).strip())
-    # A NEGATED or REPORTED switch ("don't turn the heater on", "I turned the heater off") is not a command: the toggle shapes
-    # below are unanchored and would otherwise act on it. It goes on to the brain.
-    if _NEGATED_OR_REPORTED_SWITCH_RE.search(text):
+    # A NEGATED or REPORTED switch, or a question about one ("don't turn the heater on", "I turned the heater off", "I already
+    # had the air con on", "don't air con off", "did you turn off the fan") is not a command: the toggle shapes below are
+    # unanchored and would otherwise act on it. It goes on to the brain. (``command_shapes.switch_refused``: the ONE check the
+    # typed matcher asks too.)
+    if command_shapes.switch_refused(text):
         return None
     climate = _classify_climate_setting(text)
     if climate is not None:

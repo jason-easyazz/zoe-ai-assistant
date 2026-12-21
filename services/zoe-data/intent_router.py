@@ -1350,7 +1350,9 @@ def detect_intent(
         return Intent("smart_home", {"action": _asked, "entity": "device", "room": None, "query": "", "which_declined": True})
     # --- SMART HOME LIGHTS (ZOE-9) ---
     # A QUESTION about the lights ("are any lights on") is not a command: it used to switch them ON.
-    if _SMART_HOME_RE.search(t) and not _SMART_HOME_QUESTION_RE.match(t):
+    # (nor is a negated or reported one: "don't lights off", "I had the lights on" - ``command_shapes.switch_refused``, the ONE check
+    # the voice matcher asks too)
+    if _SMART_HOME_RE.search(t) and not _SMART_HOME_QUESTION_RE.match(t) and not command_shapes.switch_refused(t):
         # Determine action from the FIRST clause ("turn on the lights and turn off the tv" is an ON), and in it OFF
         # words first: "turn off the lights on the first floor" contains "lights on".
         first = re.split(r"\s(?:and|then|but)\s|[,;]", t, maxsplit=1)[0]
