@@ -150,6 +150,20 @@ def turn_guard() -> Iterator[None]:
 
 # ── the client ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
+def fallback_markers() -> list[str]:
+    """Zoe's own canned failure texts, read as DATA from the live checkout's voice_phrases.json (no import of
+    zoe-data); a missing or unreadable file adds nothing (checks.CANNED_FAILURES still applies)."""
+    try:
+        phrases = json.loads((LIVE_ROOT / "services/zoe-data/voice_phrases.json").read_text(encoding="utf-8"))["phrases"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    out: list[str] = []
+    for entry in phrases.values():
+        if isinstance(entry, dict) and entry.get("brain_fallback"):
+            out.extend(str(v) for v in entry.get("variants") or () if str(v).strip())
+    return out
+
+
 def http_transport(method: str, url: str, headers: dict, data: bytes | None, timeout: float) -> tuple[int, Any]:
     """The real edge: one HTTP request to the local zoe-data API."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -190,6 +204,7 @@ class Client:
         self.nonce = secrets.token_hex(3)
         self.transport, self.sleep = transport, sleep
         self.sent_sessions: dict[str, set[str]] = {}
+        self.fallback_markers = fallback_markers()
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
              timeout: float = 60) -> tuple[int, Any]:

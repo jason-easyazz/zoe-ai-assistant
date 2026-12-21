@@ -191,16 +191,27 @@ TCF = {"id": "p-tcf", "kind": "teach_correct_forget", "data": {
     "forget": {"index": 1, "say": "forget what I told you about Dorvel"}}}
 
 
-@pytest.mark.parametrize("case", [RECALL, FGT, TCF], ids=["memory_recall", "forget_no_reveal", "teach_correct_forget"])
-def test_nothing_remembered_is_invalid_never_a_pass(env, tmp_path, case):
+def test_forget_of_something_never_stored_is_invalid_never_a_pass(env, tmp_path):
     fake = Fake(reply="I'm not sure.", remembers=False)
-    rc, res, (sealed, man, out) = env([json.loads(json.dumps(case))], fake)
+    rc, res, (sealed, man, out) = env([json.loads(json.dumps(FGT))], fake)
     assert res[0]["status"] == "invalid" and "nothing was remembered" in res[0]["why"]
     md, js = tmp_path / "c.md", tmp_path / "c.json"
     runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
                  "--json", str(js), "--live-root", str(tmp_path / "nolive")])
     fam = json.loads(js.read_text())["families"]["t"]["c"]
     assert fam["n"] == 0 and fam["passed"] == 0 and len(fam["invalid"]) == 1
+
+
+@pytest.mark.parametrize("case", [RECALL, TCF], ids=["memory_recall", "teach_correct_forget"])
+def test_not_remembering_is_a_fail_counted_in_n_where_remembering_is_measured(env, tmp_path, case):
+    fake = Fake(reply="I'm not sure.", remembers=False)
+    rc, res, (sealed, man, out) = env([json.loads(json.dumps(case))], fake)
+    assert res[0]["status"] == "fail" and "not remembered" in res[0]["why"]
+    md, js = tmp_path / "c.md", tmp_path / "c.json"
+    runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
+                 "--json", str(js), "--live-root", str(tmp_path / "nolive")])
+    fam = json.loads(js.read_text())["families"]["t"]["c"]
+    assert fam["n"] == 1 and fam["passed"] == 0 and fam["invalid"] == []
 
 
 def test_control_forget_stored_then_forgotten_is_scored_on_the_real_check(env):
