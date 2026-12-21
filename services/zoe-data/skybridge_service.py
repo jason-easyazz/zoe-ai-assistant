@@ -2881,6 +2881,11 @@ def skybridge_router_gate(
         # head lists @ 0.98, live 2026-11-06): no list word, no list noun, and a switch verb with its on/off particle. A
         # lists verdict on words that name nothing a list could hold is the router guessing; the parse is the evidence.
         return "allow", "device_command_not_list", router_domain, conf
+    if (intent.domain == "smart_home" and intent.action in ("turn_on", "turn_off") and not intent.device_unverified
+            and not intent.entity_id and named_device_switch(message)):
+        # a whole-utterance on / off that NAMES its device ("turn on the air con", head chat @ 0.82 live): explicit command
+        # syntax, like a named climate setting; a sentence that only CONTAINS the words is not this shape and keeps the veto
+        return "allow", "named_device_switch", router_domain, conf
     if (
         not decision.get("gated")
         and str(decision.get("reason") or "") not in _QUESTION_PRECEDENCE_REASONS
@@ -3508,6 +3513,30 @@ _HOME_DEVICE_NOUN = re.compile(
     r"|(?<![a-z0-9])a[./]?c(?![a-z0-9])")
 _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|colou?r|humidity|mode)\b")
 
+# A WHOLE-utterance on / off that NAMES its device by a device noun ("turn on the air con", "switch the desk lamp off", "lights
+# off", "stop the air con", "turn on the air con in the den please"): only polite filler around it, one clause, and the device
+# noun the LAST word of the device phrase (a room may follow). A sentence that merely CONTAINS the words ("he used to turn on the
+# air con at night"), a delay ("... in ten minutes"), a pronoun ("turn it off") or a second request is none of these.
+_NAMED_SWITCH_DEV = rf"(?:the\s+|my\s+|our\s+|all\s+the\s+)?(?:[a-z']+\s+){{0,3}}?(?:{_HOME_DEVICE_NOUN.pattern})"
+_NAMED_SWITCH_ROOM = r"(?:\s+in\s+(?:the\s+)?(?!(?:morning|afternoon|evening|night|a|an|\d)\b)[a-z']+(?:\s+[a-z']+)?)?"
+_NAMED_SWITCH_RE = re.compile(
+    r"^\s*(?:(?:hey|ok|okay|zoe|zoey|please|kindly|just|can\s+you|could\s+you|would\s+you|will\s+you)[,\s]+)*"
+    r"(?:(?:turn|switch|flip|put)\s+(?:on|off)\s+" + _NAMED_SWITCH_DEV + _NAMED_SWITCH_ROOM
+    + r"|(?:turn|switch|flip|put|shut)\s+" + _NAMED_SWITCH_DEV + _NAMED_SWITCH_ROOM + r"\s+(?:back\s+)?(?:on|off)"
+    + r"|" + _NAMED_SWITCH_DEV + _NAMED_SWITCH_ROOM + r"\s+(?:on|off)"
+    + r"|(?:start|stop|kill|shut\s+(?:off|down))\s+" + _NAMED_SWITCH_DEV + _NAMED_SWITCH_ROOM + r")"
+    r"(?:[,\s]+(?:please|now|thanks|thank\s+you))?\s*[.!?]*\s*$",
+    re.IGNORECASE)
+
+
+def named_device_switch(message: str) -> bool:
+    """Is ``message`` a whole-utterance on / off that names its device by a device noun (``_NAMED_SWITCH_RE``)? Pure. The
+    router head's bare-word guess has nothing to add to such a command, so neither router gate vetoes it (the Skybridge gate,
+    ``skybridge_router_gate``, and the typed keyword gate, ``fast_tiers.keyword_intent_allowed``). Who may switch the device is
+    decided later, by the resolver and the one sender, exactly as for any other command."""
+    words = _AC_DOTTED_RE.sub("ac", (message or "").strip().lower())
+    return bool(words) and _NAMED_SWITCH_RE.match(words) is not None
+
 
 def _home_text(raw_message: str, text: str) -> str:
     """The smart-home matcher's input: ``text`` with the polite / wake / modal frame off ("can you turn the light on?" ->
@@ -3682,6 +3711,48 @@ _CLIMATE_STATUS_RES = (
     re.compile(_CLIMATE_LEAD + r"what\s+(?:temperature|temp)\s+is\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})"
                + r"(?:\s+(?:set\s+(?:to|at|on)|on|at))?" + _CLIMATE_TAIL),
 )
+# The INDOOR temperature ("what's the temperature in the house?", "what's the temp inside", "how warm is it in here"): read from
+# the climate unit's own MEASURED temperature, never its set point (``smart_home_service``, action ``indoor_temperature``).
+_INDOOR_PLACE = (r"(?:in\s+(?:here|the\s+(?:house|home|flat|apartment))|inside(?:\s+the\s+(?:house|home|flat|apartment))?"
+                 r"|indoors|at\s+home)(?:\s+(?:right\s+)?now)?")
+_INDOOR_TEMP_RES = (
+    re.compile(_CLIMATE_LEAD + r"what(?:'s|\s+is)\s+the\s+(?:temperature|temp)\s+" + _INDOOR_PLACE + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"how\s+(?:warm|hot|cold|cool)\s+is\s+it\s+" + _INDOOR_PLACE + _CLIMATE_TAIL),
+)
+# On / off by a climate unit's own verbs: "start the air con", "stop the AC", "shut off the air conditioner", "kill the aircon",
+# "shut the air con off". The whole utterance, like the settings above.
+_CLIMATE_ONOFF_RES = (
+    re.compile(_CLIMATE_LEAD + r"(?:(?P<on>start(?:\s+up)?)|(?P<off>stop|kill|shut\s+(?:off|down)))\s+(?:the\s+|my\s+|our\s+)?"
+               + rf"(?P<dev>{_AIRCON_PHRASE})" + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"shut\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})" + r"\s+(?P<off>off|down)"
+               + _CLIMATE_TAIL),
+)
+# A MODE named with the word "mode": "air con fan mode", "set the air con fan mode", "put the AC in cool mode".
+_CLIMATE_MODE_NAMED_RE = re.compile(
+    _CLIMATE_LEAD + rf"(?:{_CLIMATE_VERB})?(?P<dev>{_AIRCON_PHRASE})\s+(?:(?:to|on|in|into|onto)\s+)?"
+    r"(?P<mode>cool(?:ing)?|heat(?:ing)?|dry|fan(?:\s+only)?|auto(?:matic)?)\s+mode" + _CLIMATE_TAIL)
+# A temperature in words ("set the air con to twenty three", "twenty two and a half degrees"): 10 to 39, read as digits.
+_SPOKEN_UNITS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9}
+_SPOKEN_TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+                 "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_SPOKEN_DEGREES_RE = re.compile(
+    r"\b(?:(?P<teen>" + "|".join(_SPOKEN_TEENS) + r")|(?P<tens>twenty|thirty)(?:[\s-](?P<unit>" + "|".join(_SPOKEN_UNITS) + r"))?)"
+    r"(?P<half>\s+(?:point\s+five|and\s+a\s+half))?\b")
+
+
+def _spoken_degrees(text: str) -> str:
+    """``text`` with a temperature said in words turned into digits ("to twenty three" -> "to 23", "twenty two and a half
+    degrees" -> "22.5 degrees"): only a number right after "to" / "it" or right before "degrees", so nothing else is touched."""
+    def sub(m: "re.Match[str]") -> str:
+        if not (re.search(r"\b(?:to|it)\s+$", text[:m.start()]) or re.match(r"\s*(?:°|degrees?\b|celsius\b)", text[m.end():])):
+            return m.group(0)
+        n = _SPOKEN_TEENS[m.group("teen")] if m.group("teen") else (
+            (20 if m.group("tens") == "twenty" else 30) + _SPOKEN_UNITS.get(m.group("unit") or "", 0))
+        return f"{n}.5" if m.group("half") else str(n)
+
+    return _SPOKEN_DEGREES_RE.sub(sub, text)
+
+
 _HVAC_MODE_OF = {"cool": "cool", "cooling": "cool", "heat": "heat", "heating": "heat", "dry": "dry", "fan": "fan_only",
                  "fan only": "fan_only", "auto": "auto", "automatic": "auto"}
 _FAN_MODE_OF = {"quiet": "quiet", "low": "low", "medium": "medium", "mid": "medium", "high": "high", "auto": "auto",
@@ -3786,6 +3857,10 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
 
 
 def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
+    if _SPOKEN_DEGREES_RE.search(text):
+        text = _spoken_degrees(text)
+    if any(rx.match(text) for rx in _INDOOR_TEMP_RES):
+        return ClimateIntent(domain="smart_home", action="indoor_temperature")
     for rx in _CLIMATE_STATUS_RES:
         m = rx.match(text)
         if m:
@@ -3803,6 +3878,10 @@ def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
         return ClimateIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),
                                setting=_FAN_MODE_OF[m.group("fan")])
     m = _CLIMATE_MODE_RE.match(text)
+    if m:
+        return ClimateIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
+                               setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
+    m = _CLIMATE_MODE_NAMED_RE.match(text)
     if m:
         return ClimateIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
                                setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
@@ -3865,6 +3944,11 @@ def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     climate = _classify_climate_setting(text)
     if climate is not None:
         return climate
+    for rx in _CLIMATE_ONOFF_RES:
+        m = rx.match(text)
+        if m:
+            return SkybridgeIntent(domain="smart_home", action="turn_off" if m.group("off") else "turn_on",
+                                   query=_clean_device(m.group("dev")))
     has_device = bool(_HOME_DEVICE_NOUN.search(text))
     # Brightness: "dim the kitchen lamp to 40%", "set the lights to 80 percent".
     # (No trailing \b after % — a "%" before a space is not a word boundary.)

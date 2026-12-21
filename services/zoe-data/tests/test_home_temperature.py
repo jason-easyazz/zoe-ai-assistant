@@ -995,7 +995,9 @@ def test_dry_or_fan_mode_with_no_target(monkeypatch):
 
 def test_an_unavailable_unit_is_not_responding_and_nothing_is_sent(monkeypatch):
     h = _House(monkeypatch, [_unit(DEN, "Den Unit", state="unavailable", on=False, available=False)], ROOMS)
-    assert _say("set the den air con to 22")["spoken_summary"] == "Den Unit isn't responding right now." and h.sent == []
+    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 0.0)     # the one re-read finds it still away
+    assert _say("set the den air con to 22")["spoken_summary"] == (
+        "Den Unit isn't connected right now, so I haven't changed anything.") and h.sent == []
 
 
 @pytest.mark.parametrize("said, offered, sent, spoken", [

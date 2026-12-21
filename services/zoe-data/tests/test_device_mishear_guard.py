@@ -105,23 +105,25 @@ def test_gate_lets_a_device_command_through_a_lists_verdict(guard_on, text):
     assert (decision, reason) == ("allow", "device_command_not_list"), (text, reason)
 
 
-@pytest.mark.parametrize("text", ["turn on the light", "Shone the lots."])
-def test_gate_keeps_the_veto_when_the_flag_is_off(guard_off, monkeypatch, text):
+@pytest.mark.parametrize("text, expected", [("Shone the lots.", ("veto", "router_disagrees")),
+                                            # a plain named on / off is never vetoed, guard or not (2026-12-21, test_aircon_reliable)
+                                            ("turn on the light", ("allow", "named_device_switch"))])
+def test_gate_keeps_the_veto_when_the_flag_is_off(guard_off, monkeypatch, text, expected):
     intent = sky.SkybridgeIntent(domain="smart_home", action="turn_on", query="light")
-    assert sky.skybridge_router_gate(text, intent, _two_stage("lists"))[:2] == ("veto", "router_disagrees")
+    assert sky.skybridge_router_gate(text, intent, _two_stage("lists"))[:2] == expected
 
 
 @pytest.mark.parametrize("text,router", [
     ("turn on the light and add bulbs to the shopping list", "lists"),   # a list word: the lists verdict stands
     ("turn on the lamp in the bedroom then tell me a joke", "lists"),   # two requests: not a single switch clause
-    ("turn on the light", "music"),                                      # only a lists verdict is second-guessed
-    ("turn on the light", "chat"),                                       # a chat verdict still vetoes
+    ("turn on the light", "music"),        # only a lists verdict is second-guessed by THIS guard (the named on / off rule,
+    ("turn on the light", "chat"),         # 2026-12-21, lets a plain named on / off through any verdict: test_aircon_reliable)
 ])
 def test_gate_guard_negative_controls(guard_on, text, router):
     intent = sky.SkybridgeIntent(domain="smart_home", action="turn_on", query="light")
     decision, reason, *_ = sky.skybridge_router_gate(text, intent, _two_stage(router))
     assert reason != "device_command_not_list", (text, router, reason)
-    assert decision == "veto"
+    assert (decision, reason) == (("allow", "named_device_switch") if text == "turn on the light" else ("veto", reason))
 
 
 def test_gate_guard_ignores_a_non_switch_smart_home_action(guard_on):

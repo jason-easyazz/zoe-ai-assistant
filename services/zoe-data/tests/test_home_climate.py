@@ -301,8 +301,9 @@ def test_the_temperature_with_no_climate_device_is_not_zoes_turn(monkeypatch):
 
 def test_an_offline_unit_is_said_to_be_offline_and_nothing_is_sent(monkeypatch):
     b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", state="unavailable", on=False, available=False)])
+    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 0.0)     # the one re-read finds it still away
     out = _ask(_set("set_temperature", "air con", degrees=22.0))
-    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner isn't responding right now."
+    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner isn't connected right now, so I haven't changed anything."
 
 
 # ── the sentence classifier ─────────────────────────────────────────────────────

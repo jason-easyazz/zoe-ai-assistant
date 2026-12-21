@@ -384,6 +384,14 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
             # 2026-12-20): explicit command syntax, like "forget that"; the head's bare-word guess has nothing to add
             logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=named_climate_device", lane, intent_name)
             return True
+        if intent_name == "smart_home" and slots.get("action") in ("turn_on", "turn_off"):
+            import skybridge_service as _sb
+
+            if _sb.named_device_switch(text):
+                # a whole-utterance on / off that NAMES its device ("turn on the air con"): the same exemption as the Skybridge
+                # gate's; who may switch it is still decided by the resolver and the one sender
+                logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=named_device_switch", lane, intent_name)
+                return True
         if intent_name == "smart_home" and slots.get("entity_ids"):
             # "turn it off" where "it" RESOLVED to the device this person controlled in this conversation (only
             # ``conversation_context.device_followup_slots`` sets entity_ids, and only from that record): the head sees two bare

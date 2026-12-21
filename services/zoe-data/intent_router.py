@@ -530,12 +530,14 @@ _SMART_HOME_RE = re.compile(
 # A climate unit named, or a change of temperature: the ONE cheap check every turn pays before the Skybridge climate parser is
 # asked (a turn that says none of these words never reaches it, and imports nothing for it).
 _CLIMATE_HINT_RE = re.compile(
-    r"\b(?:air[\s-]?con\w*|heating|cooling|heat\s+pump|warmer|cooler|hotter|colder|degrees?)\b|(?<![a-z0-9])a[./]?c(?![a-z0-9])",
+    r"\b(?:air[\s-]?con\w*|heating|cooling|heat\s+pump|warmer|cooler|hotter|colder|degrees?)\b|(?<![a-z0-9])a[./]?c(?![a-z0-9])"
+    # the indoor temperature ("what's the temperature in the house", "how warm is it inside")
+    r"|\b(?:temperature|temp|warm|hot|cold|cool)\b.*\b(?:inside|indoors|in\s+here|in\s+the\s+(?:house|home|flat|apartment)|at\s+home)\b",
     re.IGNORECASE,
 )
-#: the climate actions the Skybridge parser reads from the words (a setting, or a question about the unit)
+#: the climate actions the Skybridge parser reads from the words (a setting, or a question about the unit or the indoor temperature)
 _CLIMATE_INTENT_ACTIONS = frozenset({"set_temperature", "set_hvac_mode", "set_fan_mode", "set_preset_mode", "set_swing_mode",
-                                     "climate_status"})
+                                     "climate_status", "indoor_temperature"})
 #: a bare pronoun on/off ("turn it off", "switch them back on"): with no "it" in this conversation Zoe asks which device
 _BARE_IT_ONOFF_RE = re.compile(
     r"^(?:(?:please|zoe|hey|ok|okay|can you|could you|would you|will you)[,\s]+)*(?:turn|switch)\s+(?:it|them|that)\s+(?:back\s+)?(on|off)"
@@ -1392,7 +1394,9 @@ def detect_intent(
     # (device_unverified) is Skybridge's, which can check the house's own device list.
     # (only a command that OPENS with a switch verb: "make fan mode here to off" and "put the thermostat fan on auto" are not
     # on/off commands - the phrasing corpus caught both)
-    if not _SMART_HOME_QUESTION_RE.match(t) and re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:turn|switch|flip)\b", t) \
+    # ("put the air con on", "start the air con", "stop the AC" too: an explicit device the parser names wins over the list add
+    # below, which read "put the air con on" as an item; "put milk on the list" names no device and stays a list add)
+    if not _SMART_HOME_QUESTION_RE.match(t) and re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:turn|switch|flip|put|start|stop|kill|shut)\b", t) \
             and not re.search(r"\b(?:mode|speed|setting|temperature|temp)\b|\bto\s+(?:on|off)\b", t):
         try:
             import skybridge_service as _sky_home

@@ -431,8 +431,9 @@ def test_status_of_a_unit_that_is_off(monkeypatch):
 
 def test_an_unreachable_unit_is_said_honestly(monkeypatch):
     house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner", state="unavailable", on=False, available=False)])
+    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 0.0)     # the one re-read finds it still away
     assert _chat("is the air con on?")[1] == "Study Air Conditioner has lost its connection, so I can't tell how it's set."
-    assert _chat("set the air con to 23")[1] == "Study Air Conditioner isn't responding right now."
+    assert _chat("set the air con to 23")[1] == "Study Air Conditioner isn't connected right now, so I haven't changed anything."
     assert house.sent == []
 
 
@@ -470,7 +471,8 @@ def test_the_head_cannot_veto_a_named_climate_command(monkeypatch):
     assert fast_tiers.keyword_intent_allowed("smart_home", "set the air con to 23", lane="chat") is True
     assert fast_tiers.keyword_intent_allowed("smart_home", "is the air con on?", lane="chat") is True
     assert fast_tiers.keyword_intent_allowed("smart_home", "make it cooler", lane="chat") is False   # names no unit: gated
-    assert fast_tiers.keyword_intent_allowed("smart_home", "turn on the air con", lane="chat") is False  # on/off: as on main
+    assert fast_tiers.keyword_intent_allowed("smart_home", "turn on the air con", lane="chat") is True   # a named on/off (2026-12-21)
+    assert fast_tiers.keyword_intent_allowed("smart_home", "turn off the lights in ten minutes", lane="chat") is False
 
 
 # ── (d) never a command read back as the reply ───────────────────────────────────────────────────────────────────────────────
