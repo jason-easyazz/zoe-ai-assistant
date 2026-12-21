@@ -1053,7 +1053,8 @@ def _target_degrees(device: dict[str, Any], intent: Any) -> tuple[Optional[float
 
 
 async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], scenes: list[dict[str, Any]],
-                                   room_eids: set[str] | None, *, refresh_climate: bool = True) -> dict[str, Any]:
+                                   room_eids: set[str] | None, *, refresh_climate: bool = True,
+                                   bounded: bool = False) -> dict[str, Any]:
     """"Set the air con to 24" / "two degrees cooler" / "set the bedroom to 21" / "... to heat" / "... fan to low" / "turn on
     the heating": ONE climate device (``_climate_targets``: an exact id from a tap; a named room by the household's room table;
     else the light's own rule, ``_select_targets``: a named device wins, a bare command takes the only unit or the one in the
@@ -1101,8 +1102,12 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     device = targets[0]
     name = device.get("name") or "that"
     if not device.get("available"):
-        # an idle unit can be ``unavailable`` on first contact: said plainly, nothing sent (the send would only time out)
-        return _result(f"{name} isn't responding right now.", card(f"{name} isn't responding."), action)
+        # an idle unit can be ``unavailable`` on first contact: ONE re-read after a short wait; still away = said plainly, and
+        # nothing is sent (the send would only time out)
+        back = await _back_online([device], bounded)
+        if not back:
+            return _result(not_connected(name), card(f"{name} isn't responding."), action)
+        device = back[0]
     note = ""
     if action == "set_temperature":
         degrees, why_not, note = _target_degrees(device, intent)
@@ -1159,6 +1164,29 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     if ok:
         out["controlled_entities"] = [eid]
     return out
+
+
+def _indoor_temperature(devices: list[dict[str, Any]], scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    """"What's the temperature in the house?": each climate unit's own MEASURED temperature (``current``). A unit that measures
+    none is said as what it is set to, and Zoe says she has no room reading: a set point is never given as the room's
+    temperature. No climate unit = not Zoe's turn (the caller goes on as before). Nothing is sent."""
+    units = [d for d in devices if d.get("domain") == "climate"]
+    if not units:
+        return _not_a_device_command()
+    said: list[str] = []
+    for d in units:
+        name = d.get("name") or "The air conditioner"
+        if not d.get("available"):
+            said.append(f"{name} isn't connected right now, so I don't have a reading from it.")
+        elif _num(d.get("current")) is not None:
+            said.append(f"It's {_say_degrees(d['current'])} degrees inside, going by {name}." if len(units) == 1
+                        else f"{name} reads {_say_degrees(d['current'])} degrees.")
+        elif d.get("on") and _num(d.get("target")) is not None:
+            said.append(f"{name} is set to {_say_degrees(d['target'])} degrees, but I don't have a reading of the room temperature.")
+        else:
+            said.append(f"{name} is {'on' if d.get('on') else 'off'}, and I don't have a reading of the room temperature.")
+    spoken = " ".join(said)
+    return _result(spoken, _home_card(devices, scenes, status="Home", summary=spoken), "indoor_temperature")
 
 
 async def _climate_status(query: str, devices: list[dict[str, Any]], scenes: list[dict[str, Any]],
@@ -1221,12 +1249,36 @@ def _listing(climate: bool):
     return list_devices(climate=True) if climate else list_devices()
 
 
+#: a command to a device that reads ``unavailable`` waits this long, then reads it ONCE more (a unit's adapter that dropped off
+#: the network is often back within seconds); still away = ``not_connected``, nothing sent
+OFFLINE_REREAD_S = 3.0
+
+
+def not_connected(name: str) -> str:
+    """The one sentence for a command to a device that is not connected: plain, no guessed cause, and nothing claimed."""
+    return f"{name} isn't connected right now, so I haven't changed anything."
+
+
+async def _back_online(targets: list[dict[str, Any]], bounded: bool = False) -> list[dict[str, Any]]:
+    """ONE re-read of ``targets`` after ``OFFLINE_REREAD_S`` (``asyncio.sleep``: the event loop runs on meanwhile). Returns the
+    ones available again, in their fresh state; [] when none is back or the read failed. On a BOUNDED turn (the voice path,
+    ``resolve_smart_home_bounded``) there is no wait and no re-read at all: [] at once, so the caller says ``not_connected``
+    straight away - main's timing, the better sentence, and nothing that can outrun the turn's budget."""
+    if bounded:
+        return []
+    await asyncio.sleep(OFFLINE_REREAD_S)
+    ids = [str(d.get("entity_id") or "") for d in targets]
+    fresh = await _listing(any(i.startswith("climate.") for i in ids))
+    by_id = {str(d.get("entity_id") or ""): d for d in fresh or []}
+    return [by_id[i] for i in ids if i in by_id and by_id[i].get("available")]
+
+
 def _wants_climate(intent: Any) -> bool:
     """Is this a CLIMATE-ONLY command, so the device listing reads the climate units from the start? A climate setting
     (temperature, mode, fan, preset, swing) or a tap / follow-up on a ``climate.*`` id: nothing else can be meant. An on / off
     is NOT decided here: it is resolved exactly as on main first, and the climate units are read only if that found nothing
     (``resolve_smart_home``)."""
-    if getattr(intent, "action", "") in CLIMATE_SETTINGS or getattr(intent, "action", "") == "climate_status":
+    if getattr(intent, "action", "") in CLIMATE_SETTINGS or getattr(intent, "action", "") in ("climate_status", "indoor_temperature"):
         return True
     ids = [str(getattr(intent, "entity_id", "") or ""), *(str(i) for i in (getattr(intent, "entity_ids", ()) or ()))]
     return any(i.startswith("climate.") for i in ids)
@@ -1241,7 +1293,7 @@ async def _climate_devices() -> list[dict[str, Any]]:
 
 
 async def resolve_smart_home(
-    intent: Any, room_eids: set[str] | None = None
+    intent: Any, room_eids: set[str] | None = None, *, bounded: bool = False
 ) -> dict[str, Any]:
     """The Skybridge smart_home domain resolver. `intent` has .action, .query,
     and (for brightness) .duration_seconds carrying the target percent.
@@ -1344,9 +1396,11 @@ async def resolve_smart_home(
         return _result(spoken, _home_card(refreshed, scenes, status="Scene", summary=spoken), "activate_scene")
 
     if action in CLIMATE_SETTINGS:
-        return await _resolve_climate_setting(intent, devices, scenes, room_eids)
+        return await _resolve_climate_setting(intent, devices, scenes, room_eids, bounded=bounded)
     if action == "climate_status":
         return await _climate_status(query, devices, scenes, room_eids)
+    if action == "indoor_temperature":
+        return _indoor_temperature(devices, scenes)
 
     if action in ("turn_on", "turn_off", "set_brightness"):
         on = action != "turn_off"
@@ -1441,7 +1495,8 @@ async def resolve_smart_home(
         if mode_word and targets and all(d.get("domain") == "climate" for d in targets):
             ask = types.SimpleNamespace(action="set_hvac_mode", query=query, entity_id="", setting=_MODE_OF_WORD[mode_word.group(1)],
                                         turn_on_word=mode_word.group(1))
-            return await _resolve_climate_setting(ask, devices, scenes, room_eids, refresh_climate=not redirected)
+            return await _resolve_climate_setting(ask, devices, scenes, room_eids, refresh_climate=not redirected,
+                                                  bounded=bounded)
         # A SPECIFIC command tied across several devices — ask rather than toggle
         # unintended ones. (Bare plural "the lights" sweeps and is not ambiguous.)
         if ambiguous:
@@ -1459,6 +1514,14 @@ async def resolve_smart_home(
         # Never send control to an offline device — the bridge 200s regardless, so
         # we'd otherwise falsely report success on something that isn't there.
         live = [d for d in targets if d.get("available")]
+        if not live and action in ("turn_on", "turn_off") and all(d.get("domain") == "climate" for d in targets):
+            # a climate unit's adapter often drops off for a moment: ONE re-read after a short wait, and only what is back is sent.
+            # ONLY an on / off, ONLY of climate units, and ONLY when EVERY target is offline: a dim, any other device, and a
+            # partly offline group (its offline target is simply dropped, below) keep main's behaviour exactly
+            live = await _back_online(targets, bounded)
+            if not live:
+                nm = targets[0].get("name") or "that device"
+                return _result(not_connected(nm), _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
         if not live:
             nm = targets[0].get("name") or "that device"
             return _result(
@@ -1595,7 +1658,8 @@ async def resolve_smart_home_bounded(intent: Any, room_eids: set[str] | None = N
     """``resolve_smart_home`` under ONE whole-turn budget (ZOE_HA_TURN_BUDGET_S). On expiry the answer is honest: the
     command may or may not have landed, so it says so rather than "done" or "failed"."""
     try:
-        return await asyncio.wait_for(resolve_smart_home(intent, room_eids), turn_budget_s())
+        # bounded=True: an offline climate unit is answered at once, never retried inside the turn's budget (``_back_online``)
+        return await asyncio.wait_for(resolve_smart_home(intent, room_eids, bounded=True), turn_budget_s())
     except asyncio.TimeoutError:
         action = getattr(intent, "action", "status")
         logger.warning("smart_home %s exceeded the %.1fs turn budget", action, turn_budget_s())

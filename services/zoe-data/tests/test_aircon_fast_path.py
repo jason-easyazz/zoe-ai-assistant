@@ -431,8 +431,9 @@ def test_status_of_a_unit_that_is_off(monkeypatch):
 
 def test_an_unreachable_unit_is_said_honestly(monkeypatch):
     house = _House(monkeypatch, [_unit(STUDY, "Study Air Conditioner", state="unavailable", on=False, available=False)])
+    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 0.0)     # the one re-read finds it still away
     assert _chat("is the air con on?")[1] == "Study Air Conditioner has lost its connection, so I can't tell how it's set."
-    assert _chat("set the air con to 23")[1] == "Study Air Conditioner isn't responding right now."
+    assert _chat("set the air con to 23")[1] == "Study Air Conditioner isn't connected right now, so I haven't changed anything."
     assert house.sent == []
 
 

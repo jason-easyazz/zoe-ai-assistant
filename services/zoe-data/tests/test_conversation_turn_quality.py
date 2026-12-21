@@ -602,7 +602,7 @@ async def test_the_light_command_leaves_its_target_and_the_followup_reuses_it(mo
 
     seen = []
 
-    async def fake_resolve(intent, room_eids=None):
+    async def fake_resolve(intent, room_eids=None, **_k):     # (bounded=: the voice turn marks itself bounded)
         seen.append((intent.action, intent.query))
         return {"handled": True, "intent": {"domain": "smart_home", "action": intent.action}, "spoken_summary": "Done.", "cards": [],
                 "controlled_entities": ["light.demo_one"]}
