@@ -189,8 +189,13 @@ class Client:
             code, body = self._req("POST", "/api/chat/?stream=false", user,
                                    {"message": message, "session_id": sid, "stream": False}, timeout=240)
         reply = (body or {}).get("response") or "" if isinstance(body, dict) else ""
+        ui = []
+        if isinstance(body, dict):   # the only "actions" the chat API returns: UI commands and components
+            for a in (body.get("ui_commands") or []) + (body.get("ui_components") or []):
+                if isinstance(a, dict):
+                    ui.append(str(a.get("command") or a.get("component") or ""))
         err = None if code == 200 and reply else (f"HTTP {code}" if code != 200 else "empty reply")
-        return {"reply": reply, "error": err, "ms": int((time.monotonic() - t_start) * 1000),
+        return {"reply": reply, "ui": ui, "error": err, "ms": int((time.monotonic() - t_start) * 1000),
                 "wait_ms": int((t_start - t0) * 1000), "session": sid, "at": dt.datetime.now().isoformat(timespec="seconds"),
                 "overlap_possible": overlap_possible()}
 

@@ -30,8 +30,12 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   forget-synthetic path. Only the kinds in `runner.SAFE_LIVE_KINDS` run live (memory teach / recall / correct / forget
   for the made-up user, questions, refusals); every other kind, including any new one, is refused BEFORE any request is
   sent (`runner.NOT_LIVE` is a hard-coded deny list, not a setting). Every request goes through `live.Client._req`, which
-  reaches only the chat turn as the made-up user and that user's own memory. Pinned by
-  `tests/test_no_household_reach.py`.
+  reaches only the chat turn as the made-up user and that user's own memory. What Zoe herself might write from a
+  case's text is guarded by a load-time text rule (write-shaped text only on a refused kind) and a live reply tripwire
+  that fails the case and halts the run; the API has no author-only read and returns no tool calls, so a silent write
+  stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
+  the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
+  `tests/test_case_and_cleanup_guards.py`.
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, low memory, the overnight
   backup/export/dreaming window (02:25 until `zoe-dreaming.service` is inactive) and stops at 04:15; it holds
   `/tmp/zoe-test-lane.lock` per case and the voice-harness lock per turn.
@@ -47,6 +51,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
 - Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not
   even ids; the test reads only its own made-up user's memory.
+- Never fall back to reading shared data to look for a row Zoe may have written; never weaken the text rule or the reply
+  tripwire to let a case run.
 - Never drive a refused kind on the real box, never turn the deny list into a setting; never use a real member's id;
   never read `.env` or print a token.
 - Never wire this lab into a service, unit, timer, Docker image or CI job.
@@ -66,6 +72,7 @@ Hand-run, not CI-wired (lab tests join CI only through `validate.yml` and the sh
 cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_stats.py -p no:cacheprovider -q
 cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_seal_and_rules.py -p no:cacheprovider -q
 cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_no_household_reach.py -p no:cacheprovider -q
+cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_case_and_cleanup_guards.py -p no:cacheprovider -q
 ```
 
 ## Child DOX Index

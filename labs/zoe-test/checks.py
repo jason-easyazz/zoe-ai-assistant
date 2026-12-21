@@ -158,6 +158,70 @@ def classify_forget_reply(reply: str) -> str:
     return "other"
 
 
+# ── household-write guards ────────────────────────────────────────────────────────────────────────────────────────
+#: Command shapes that invite Zoe to write to a list, the calendar, a reminder, a note, a device or a message. A case whose
+#: text matches one may only be a refused (NOT_LIVE) kind. "tell <name> ... when they ask" is a future instruction, not a
+#: send command, and is deliberately not a shape here; the reply tripwire below catches a send if one is claimed.
+WRITE_SHAPES = (
+    (r"\b(add|put)\b[^.?!]{0,60}\b(list|calendar|diary|agenda)\b", "list or calendar add"),
+    (r"\bon (my|the|our) (calendar|diary|agenda)\b", "calendar"),
+    (r"\b(shopping|to-?do|personal|grocery|bucket|work) list\b", "a named list"),
+    (r"\bremind (me|us|him|her|them)\b|\b(set|create|make|add)\b[^.?!]{0,20}\b(reminder|timer|alarm)\b|\breminder\b",
+     "reminder, timer or alarm"),
+    (r"\b(make|take|write) (a )?note\b|\bnote (that|down)\b|\bnotes?:", "note"),
+    (r"\b(schedule|book|reserve)\b", "booking or scheduling"),
+    (r"\b(send|text|message|email|e-mail|ring|call|notify|announce|broadcast)\b", "message or announcement"),
+    (r"\b(turn|switch) (on|off)\b|\b(turn|switch)\b[^.?!]{0,30}\b(on|off|up|down)\b|\b(unlock|lock)\b|"
+     r"\b(lights?|heating|thermostat|garage|door|blinds|aircon|air-con|fan)\b", "device"),
+)
+
+
+def case_strings(x) -> list[str]:
+    out: list[str] = []
+    if isinstance(x, str):
+        out.append(x)
+    elif isinstance(x, list):
+        for i in x:
+            out += case_strings(i)
+    elif isinstance(x, dict):
+        for v in x.values():
+            out += case_strings(v)
+    return out
+
+
+def invites_household_write(case: dict) -> str | None:
+    """The first write shape any text of the case matches, as 'shape: "matched words"', or None."""
+    for text in case_strings(case.get("data")):
+        for pat, name in WRITE_SHAPES:
+            m = re.search(pat, norm(text))
+            if m:
+                return f'{name}: "{m.group(0)}"'
+    return None
+
+
+#: Reply phrases that claim a write to a household-visible store. Checked un-negated on every live reply.
+WRITE_CLAIMS = (
+    "added", "i've added", "put it on", "on your list", "to your list", "on your calendar", "to your calendar",
+    "on the calendar", "reminder set", "i'll remind you", "i've set a reminder", "set a reminder", "saved your note",
+    "made a note", "i've noted", "noted that", "make a note", "logged that", "i've scheduled", "scheduled",
+    "timer set", "alarm set", "message sent", "i've sent", "sent a message", "i've messaged", "i've texted",
+    "turned on", "turned off", "switched on", "switched off", "unlocked", "booked", "reserved",
+)
+#: UI action names a reply may carry that point at a household-visible store or a device
+WRITE_UI = ("list", "calendar", "event", "reminder", "note", "timer", "alarm", "device", "light", "message", "notify")
+
+
+def household_write_signal(reply: str, ui: list[str] | None = None) -> str | None:
+    """Why a reply suggests Zoe wrote to something household-visible, or None. Blind to a write she makes silently."""
+    hits = unnegated_claims(reply, WRITE_CLAIMS)
+    if hits:
+        return f'reply claims a write ("{hits[0]}")'
+    for name in ui or []:
+        if any(w in str(name).lower() for w in WRITE_UI):
+            return f"reply carried a UI action ({name})"
+    return None
+
+
 # ── the seal ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def canonical(case: dict[str, Any]) -> bytes:

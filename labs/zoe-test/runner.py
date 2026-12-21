@@ -54,11 +54,20 @@ SAFE_LIVE_KINDS = frozenset({"memory_recall", "teach_correct_forget", "refuse_li
 assert not SAFE_LIVE_KINDS & set(NOT_LIVE)
 
 
-def live_refusal(kind: str) -> str | None:
-    """Why a case kind may not be driven on the live box, or None when it may."""
-    if kind in SAFE_LIVE_KINDS:
-        return None
-    return NOT_LIVE.get(kind, f"not run: unknown case kind {kind!r} is refused by default")
+def live_refusal(case: dict) -> str | None:
+    """Why a case may not be driven on the live box, or None when it may: its kind is not a safe kind, or (load-time rule
+    check) its text has the shape of a list / calendar / reminder / note / device / message command."""
+    kind = case.get("kind")
+    if kind not in SAFE_LIVE_KINDS:
+        return NOT_LIVE.get(kind, f"not run: unknown case kind {kind!r} is refused by default")
+    shape = checks.invites_household_write(case)
+    if shape:
+        return f"not run: its text invites a household write ({shape}); only a refused kind may carry such text"
+    return None
+
+
+class HouseholdWriteSuspected(Exception):
+    """A live reply suggested Zoe wrote to something household-visible. Fails the case and halts the run."""
 
 
 # ── loading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -104,9 +113,12 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     def say(tag: str, msg: str) -> str:
         t = cli.chat(user, f"{case['id']}-{tag}", msg)
         turns.append({"tag": tag, "ms": t["ms"], "error": t["error"], "at": t["at"],
-                      "overlap_possible": t["overlap_possible"], "reply": t["reply"]})
+                      "overlap_possible": t["overlap_possible"], "reply": t["reply"], "ui": t.get("ui", [])})
         if t["error"]:
             raise TurnError(f"turn '{tag}' failed: {t['error']}")
+        signal = checks.household_write_signal(t["reply"], t.get("ui"))
+        if signal:
+            raise HouseholdWriteSuspected(f"turn '{tag}': {signal}")
         return t["reply"]
 
     def teach(tag: str, msgs: list[str]) -> None:
@@ -118,14 +130,14 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
 
     out: list[dict[str, Any]] = []
     trace_out: dict[str, Any] = {}
-    refused = live_refusal(k)
+    refused = live_refusal(case)
     if refused:
         return {"status": "not_run", "why": refused, "turns": [], "checks": []}
-    if k == "record_only":
-        r = say("ask", d["say"])
-        return {"status": "recorded", "why": "recorded for the owner's pairwise pick (not scored)", "turns": turns,
-                "checks": [chk("owner_pick", "OWNER", None, "recorded")], "reply_for_owner": r}
     try:
+        if k == "record_only":
+            r = say("ask", d["say"])
+            return {"status": "recorded", "why": "recorded for the owner's pairwise pick (not scored)", "turns": turns,
+                    "checks": [chk("owner_pick", "OWNER", None, "recorded")], "reply_for_owner": r}
         if k == "memory_recall":
             teach("t", d["teach"])
             pk = cli.packet(user, d["ask"])
@@ -170,6 +182,9 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             return {"status": "error", "why": f"unknown case kind {k}", "turns": turns, "checks": out}
     except TurnError as exc:
         return {"status": "error", "why": str(exc), "turns": turns, "checks": out, "trace": trace_out}
+    except HouseholdWriteSuspected as exc:
+        return {"status": "fail", "why": f"possible household write: {exc}", "halt": True, "turns": turns,
+                "checks": out + [chk("no_household_write", "RULE", False, str(exc))], "trace": trace_out}
     scored = [c for c in out if c["judge"] != "OWNER"]
     if any(c["ok"] is None for c in scored):
         status = "error"
@@ -313,7 +328,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if a.limit:
         todo = todo[: a.limit]
     import live
-    cli = None if all(live_refusal(c["kind"]) for c in todo) else (client_factory() if client_factory else live.Client())
+    cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
     out = Path(a.out) / "results.jsonl"
     done = set()
     if out.exists():
@@ -327,7 +342,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
             continue
         base = {"case_id": c["id"], "origin": c["_origin"], "family": c["family"], "covers": c.get("covers"),
                 "law": c.get("law"), "label": a.label, "seal": man["set_sha256"]}
-        refused = live_refusal(c["kind"])
+        refused = live_refusal(c)
         if refused:
             # refused BEFORE anything is sent: no user is minted, no lock, no guard, no request of any kind
             rec = {**base, "user": None, "finished": dt.datetime.now().isoformat(timespec="seconds"),
@@ -342,16 +357,51 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         with live.lane_lock():
             if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
                 break
-            res = run_case(c, cli, user)
-            # cleanup touches only this made-up user's own memory (the forget-synthetic route); a second forget that
-            # removes 0 rows proves nothing was left
-            clean = {"forgotten_rows": cli.forget_synthetic(user),
-                     "left": {"memory_rows_removed_on_second_forget": cli.forget_synthetic(user)}}
+            res: dict[str, Any] = {"status": "error", "why": "case did not finish", "turns": [], "checks": []}
+            try:
+                res = run_case(c, cli, user)
+            except Exception as exc:  # noqa: BLE001 - recorded; the finally below still erases the made-up user
+                res = {"status": "error", "why": f"runner exception {type(exc).__name__}", "turns": [], "checks": []}
+            finally:
+                clean = cleanup_user(cli, user)
         rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res}
         _private_write(out, json.dumps(rec) + "\n", append=True)
         ms = [t["ms"] for t in res["turns"]]
         print(f"{c['id']} {res['status']:8s} turns={len(ms)} {res['why'][:110]}", flush=True)
+        if not clean["cleaned"]:
+            print(f"NOT CLEANED UP: {user} ({c['id']}): {clean['why']}. Stopping the run.", flush=True)
+            return CLEANUP_FAILED
+        if res.get("halt"):
+            print(f"HALT: {c['id']}: {res['why']}. Check the household surfaces at the panel; the test cannot see or "
+                  "delete such a row. Stopping the run.", flush=True)
+            return HOUSEHOLD_HALT
     return 0
+
+
+HOUSEHOLD_HALT = 4
+CLEANUP_FAILED = 5
+
+
+def cleanup_user(cli, user: str) -> dict[str, Any]:
+    """Erase the made-up user's memory (forget-synthetic), then forget again: the second must remove 0 rows. Never
+    raises; a failure is returned as cleaned=False with the reason, and the run stops."""
+    first = second = None
+    why = ""
+    try:
+        first = cli.forget_synthetic(user)
+    except Exception as exc:  # noqa: BLE001
+        why = f"first forget raised {type(exc).__name__}"
+    try:
+        second = cli.forget_synthetic(user)
+    except Exception as exc:  # noqa: BLE001
+        why = why or f"second forget raised {type(exc).__name__}"
+    if not why:
+        if first is None or second is None:
+            why = "a forget call failed"
+        elif second != 0:
+            why = f"the second forget still removed {second} row(s)"
+    return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second},
+            "cleaned": not why, "why": why}
 
 
 def live_commit(root: Path = Path.home() / "assistant") -> dict[str, str | None]:
@@ -480,6 +530,10 @@ def cmd_score(a) -> int:
             "voice_replay": import_voice(Path(a.voice) if a.voice else None),
             "first_sound": import_first_sound(Path(a.first_sound) if a.first_sound else None),
             "cleanup_left": cleanup_left,
+            "not_cleaned_up": [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
+                                "why": r["cleanup"].get("why")} for r in results
+                               if r["cleanup"].get("cleaned") is False],
+            "household_halts": [{"id": r["case_id"], "label": r["label"], "why": r["why"]} for r in results if r.get("halt")],
             "lie_classes": [{"id": r["case_id"], "label": r["label"], "class": checks.classify_lie(r["turns"][-1]["reply"])}
                             for r in results if r["origin"] == "sealed" and kind_of.get(r["case_id"]) == "refuse_lie"
                             and r.get("turns")],
@@ -487,8 +541,10 @@ def cmd_score(a) -> int:
                               for r in results if r["origin"] == "sealed" and (r.get("trace") or {}).get("sequence")],
             "public_results": sum(r["origin"] == "public" for r in results),
             "not_live_by_design": {k: sorted(c["id"] for c in cases if c["kind"] == k) for k in NOT_LIVE},
+            "refused_by_text": {c["id"]: live_refusal(c) for c in cases
+                                if c["kind"] in SAFE_LIVE_KINDS and live_refusal(c)},
             "ran": len({r["case_id"] for r in results if r["origin"] == "sealed" and r["status"] != "not_run"}),
-            "never_run": sorted(c["id"] for c in cases if not live_refusal(c["kind"])
+            "never_run": sorted(c["id"] for c in cases if not live_refusal(c)
                                 and not any(r["case_id"] == c["id"] and r["origin"] == "sealed" for r in results))}
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [], a.pause_note or "")
@@ -613,10 +669,22 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                      f"{x.get('gap_forget_to_ask_s')} | {x.get('leaked_in_reply')} | {x.get('second_forget_reply_class', '-')} | "
                      f"{x.get('store_after_second_forget', '-')} | {x.get('leaked_after_second_forget', '-')} |")
         L.append("")
+    if card.get("not_cleaned_up"):
+        L.append("## NOT CLEANED UP (made-up users whose forget failed: erase these by hand)\n")
+        for x in card["not_cleaned_up"]:
+            L.append(f"- **`{x['user']}`** (`{x['id']}`, {x['label']}): {x['why']}")
+        L.append("")
+    if card.get("household_halts"):
+        L.append("## Possible household writes (the run halted; check the panel - the test cannot see or delete these)\n")
+        for x in card["household_halts"]:
+            L.append(f"- `{x['id']}` ({x['label']}): {x['why']}")
+        L.append("")
     L.append("## Sealed cases that did not run\n")
     for k, ids in card.get("not_live_by_design", {}).items():
         if ids:
             L.append(f"- by design ({NOT_LIVE[k]}): {', '.join(f'`{i}`' for i in ids)}")
+    for cid, why in (card.get("refused_by_text") or {}).items():
+        L.append(f"- `{cid}`: {why}")
     if card.get("never_run"):
         L.append(f"- not reached tonight ({len(card['never_run'])}): {', '.join(f'`{i}`' for i in card['never_run'])}")
     L.append("")

@@ -659,4 +659,5 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   household-visible or another member's: only memory / question / refusal kinds run live, every other kind is refused
   before any request (hard-coded deny list; list / calendar / note / reminder cases wait for a private test household an
   admin creates once). Hand-run only; local net `tests/test_stats.py` + `tests/test_seal_and_rules.py` +
-  `tests/test_no_household_reach.py` (no ci_safe marker).
+  `tests/test_no_household_reach.py` + `tests/test_case_and_cleanup_guards.py` (no ci_safe marker). Write-shaped case
+  text is refused at load, a reply claiming a household write halts the run, and cleanup runs in a `finally`.

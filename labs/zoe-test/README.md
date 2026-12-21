@@ -19,8 +19,38 @@ changes when it runs, apart from the made-up users it creates and then erases.
    refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent.
 2. **Never read another member's data or shared household data.** The test reads only its own made-up user's memory
    (capture status, recall packet, forget). It does not list, snapshot or search shared lists, the calendar, notes,
-   reminders or people, not even ids. `tests/test_no_household_reach.py` records every request a run makes and fails if
-   one reaches anything else.
+   reminders or people, not even ids. `tests/test_no_household_reach.py` records every request the runner itself makes
+   and fails if one reaches anything else.
+
+### What Zoe herself might write, store by store
+
+The two rules above bind the RUNNER. A safe case's text still reaches the real chat, and Zoe herself could decide to
+write something from it. The brief was: after each case, check only rows the made-up user AUTHORED, or failing that the
+chat turn's returned tool calls. Neither exists in the API today (checked 2026-12-22):
+
+| store | author-only read in the API? | chat turn returns its tool calls? | what the test does instead |
+|---|---|---|---|
+| lists and list items | no: `GET /api/lists/{type}` returns family-visible lists too | no: only `ui_commands` / `ui_components` | text rule + reply tripwire |
+| reminders | no: the list endpoint applies the household visibility filter | no | text rule + reply tripwire |
+| notes | no (and a made-up user gets 403) | no | text rule + reply tripwire |
+| calendar events | no: `GET /api/calendar/events` returns the household window | no | text rule + reply tripwire |
+| devices, timers, alarms, messages | no read at all | no | text rule + reply tripwire |
+
+- **Text rule (load time).** A case whose text has the shape of a list, calendar, reminder, note, booking, device or
+  message command (`checks.WRITE_SHAPES`) is refused before any request unless its kind is a refused kind.
+- **Reply tripwire (every live turn).** A reply that claims such a write ("added", "on your calendar", "made a note",
+  "booked", ...: `checks.WRITE_CLAIMS`, un-negated) or carries a UI action naming a list, calendar, reminder, note,
+  timer, alarm, device or message fails the case and HALTS the run (exit 4).
+- **Limit, plainly.** Neither guard can see a write Zoe makes silently, and the test cannot find or delete such a row
+  without reading shared data, which it never does. Closing this needs an author-filtered read (or a per-turn action
+  record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
+  before these rules existed; that scan is not part of the runner.
+
+## Cleanup always runs
+
+Each case is wrapped so the made-up user's two forgets (the second must remove 0 rows) run whatever happens inside it:
+a failed turn, any exception, a halt. A failed cleanup lists the user id under "NOT CLEANED UP" on the scorecard and the
+run exits non-zero (5).
 
 ## The independence rule
 
@@ -95,5 +125,8 @@ removes them); the scorecard prints it.
 Hand-run (lab code is not CI-wired; adding it means `validate.yml` and the shard ledger, see `tests/AGENTS.md`):
 `tests/test_stats.py` (hand-worked statistics) and `tests/test_seal_and_rules.py` (the runner refuses a tampered sealed
 set, a tampered manifest and foreign results; the RULE checks; refused kinds never reach the client) and
-`tests/test_no_household_reach.py` (a fake transport records every request: refused kinds send none and mint no user;
-every safe kind reaches only the made-up user's own chat and memory; each with a control).
+`tests/test_no_household_reach.py` (the RUNNER'S OWN requests only: a fake transport records every request; refused
+kinds send none and mint no user; every safe kind reaches only the made-up user's own chat and memory; each with a
+control) and `tests/test_case_and_cleanup_guards.py` (write-shaped case text refused before any request; a reply
+claiming a write fails and halts; both forgets run after a failed turn or any exception; a failed cleanup is listed and
+exits non-zero; each with a control).
