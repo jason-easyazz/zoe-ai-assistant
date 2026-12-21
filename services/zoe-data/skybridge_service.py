@@ -1785,6 +1785,13 @@ _DAY_PHRASE_RE = re.compile(
     r"\s*\b(?:(?:on|for)\s+)?(?:(?:next|this|coming)\s+)?(?:" + "|".join(_WEEKDAYS) + r"|today|tonight|tomorrow)\b",
     re.IGNORECASE,
 )
+# A named date the caller reads from the same words (_calendar_date_from_text: "5 March 2027", "the 5th of March", 2027-03-05): it is
+# the event's DAY, never part of its title. Only the forms that resolver reads are cut, so a day is never dropped unread.
+_DATE_PHRASE_RE = re.compile(
+    rf"\s*\b(?:on\s+)?(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:{MONTH_PATTERN})(?:\s+\d{{4}})?\b"
+    r"|\s*\b(?:on\s+)?\d{4}-\d{1,2}-\d{1,2}\b",
+    re.IGNORECASE,
+)
 _CREATE_VERBS = r"add|schedule|book|put|set\s*up|create|make"
 
 
@@ -1820,7 +1827,7 @@ def _event_title(raw: str, tail: str = "") -> str:
     """The event's title from the words around it: the day phrase and the "to my calendar" destination dropped, the article
     stripped, and a noun-derived default ("a doctor's appointment") given a capital - "Doctor's appointment"."""
     title = _clean_action_text(raw)
-    title = _DAY_PHRASE_RE.sub("", title)
+    title = _DAY_PHRASE_RE.sub("", _DATE_PHRASE_RE.sub("", title))
     title = re.sub(r"\s+(?:to|on|in|into)\s+(?:my\s+|the\s+)?(?:calendar|schedule|diary|agenda)\s*$", "", title, flags=re.IGNORECASE)
     tail = re.sub(r"^[\s.,;:!?]+|[\s.,;:!?]+$", "", tail or "")
     if re.match(r"(?:for|with|at|to|on|about|in)\b", tail, re.IGNORECASE):
