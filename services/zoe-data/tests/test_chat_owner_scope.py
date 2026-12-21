@@ -47,6 +47,8 @@ pytestmark = pytest.mark.ci_safe
 
 A, B, KID = "member-ada", "member-bo", "kid-cy"
 SID_A, SID_B, SID_KID = "sid-ada-7f3e", "sid-bo-91c2", "sid-cy-44d0"
+SID_FA = "sid-household-admin-2d9b"          # a real signed-in account whose id is the header-less promotion's DEFAULT_USER_ID
+OUTAGE_SID = "sid-during-auth-outage-6e0f"
 SITTING_1, SITTING_2 = "sid-guest-sitting-one-5be1", "sid-guest-sitting-two-0c7a"
 TOKEN = "tok-internal-test"
 NAMED = "test_owner_0a1b2c"          # the trusted internal caller acts for this invented id
@@ -94,11 +96,12 @@ class Db:
                 metadata TEXT);
             CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
                 metadata TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE panel_user_bindings (panel_id TEXT, user_id TEXT, binding_type TEXT);
             INSERT INTO users (id, name, role) VALUES ('member-ada', 'Ada', 'member'), ('member-bo', 'Bo', 'member'),
-                ('kid-cy', 'Cy', 'member'), ('guest', 'guest', 'member');
+                ('kid-cy', 'Cy', 'member'), ('guest', 'guest', 'member'), ('family-admin', 'Household', 'admin');
             INSERT INTO chat_sessions (id, user_id, title) VALUES ('web_ada00001', 'member-ada', 'Ada plans'),
                 ('web_bo000001', 'member-bo', 'Bo plans'), ('web_cy000001', 'kid-cy', 'Cy plans'),
-                ('ask_legacy01', 'guest', 'Old unsigned chat');
+                ('ask_legacy01', 'guest', 'Old unsigned chat'), ('web_fa000001', 'family-admin', 'Household plans');
             INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
                 ('m-a1', 'web_ada00001', 'user', 'invented words of ada', NULL),
                 ('m-b1', 'web_bo000001', 'user', 'invented words of bo', NULL),
@@ -180,11 +183,14 @@ def _auth(monkeypatch):
     monkeypatch.delenv("ZOE_DEVICE_TOKEN_BINDS_MEMBER", raising=False)
     monkeypatch.delenv("ZOE_STICKY_SESSION_MINUTES", raising=False)
     monkeypatch.delenv("ZOE_PERMISSIONS", raising=False)
+    monkeypatch.setattr(auth, "_AUTH_FAIL_CLOSED", True)
     auth._session_cache.clear()
-    accounts = {SID_A: (A, "user"), SID_B: (B, "user"), SID_KID: (KID, "child"),
+    accounts = {SID_A: (A, "user"), SID_B: (B, "user"), SID_KID: (KID, "child"), SID_FA: (auth.DEFAULT_USER_ID, "admin"),
                 SITTING_1: ("guest", "guest"), SITTING_2: ("guest", "guest")}
 
     async def _validate(session_id):
+        if session_id == OUTAGE_SID:     # zoe-auth unreachable with fail-open configured: the degraded guest
+            return {auth._DEGRADED_MARK: True, "user_id": "guest", "role": "guest", "username": "guest", "permissions": []}
         if session_id not in accounts:
             return None
         uid, role = accounts[session_id]
@@ -226,6 +232,102 @@ def test_an_account_lists_exactly_its_own_conversations(db, headers, own):
 def test_a_caller_without_an_account_lists_nothing(db, who):
     assert db.sessions(owner="guest") == ["ask_legacy01"]          # control: there IS a stored shared-identity conversation
     assert _ids(_client().get("/api/chat/sessions/", headers=ACCOUNTLESS[who])) == []
+
+
+# ── every way a principal comes to exist ────────────────────────────────────────────────────────────────────────────────────
+#
+# Accountless principals: what they store is filed under the shared identity (never a member id, whatever role a setting gave
+# them), no member lists it, the memory readers give it no owner, and only a credential-bound sitting can return to it.
+
+MEMBERS = {A: MEMBER_A, B: MEMBER_B, KID: CHILD, auth.DEFAULT_USER_ID: {"X-Session-ID": SID_FA}}
+
+
+def _promoted(monkeypatch):
+    monkeypatch.setattr(auth, "_UNAUTH_ROLE", "family-admin")
+    return {}, False
+
+
+def _outage(monkeypatch):
+    monkeypatch.setattr(auth, "_AUTH_FAIL_CLOSED", False)
+    return {"X-Session-ID": OUTAGE_SID}, False
+
+
+def _relay_panel(monkeypatch):
+    import relay_ingress
+
+    async def _panel(_req):
+        return panel_auth._panel_principal("hall-panel", "voice-daemon")
+
+    monkeypatch.setattr(relay_ingress, "is_relay", lambda _req: True)
+    monkeypatch.setattr(relay_ingress, "resolve_user", _panel)
+    return dict(PANEL), True
+
+
+ACCOUNTLESS_PRINCIPALS = {
+    "guest-sign-in": lambda mp: (dict(GUEST_1), True),
+    "device-token": lambda mp: (dict(PANEL), True),
+    "header-less": lambda mp: ({}, False),
+    "header-less-promoted": _promoted,
+    "auth-outage": _outage,
+    "relay-panel": _relay_panel,
+    "internal-token-without-a-named-user": lambda mp: ({"X-Internal-Token": TOKEN}, False),
+    "named-user-header-without-the-token": lambda mp: ({"X-Zoe-User-Id": auth.DEFAULT_USER_ID}, False),
+}
+
+
+@pytest.mark.parametrize("who", sorted(ACCOUNTLESS_PRINCIPALS))
+def test_an_accountless_principal_never_files_a_conversation_under_a_member(db, turns, monkeypatch, who):
+    c = _client()
+    with monkeypatch.context() as mp:
+        headers, returns = ACCOUNTLESS_PRINCIPALS[who](mp)
+        assert _send(c, headers).status_code == 200
+        (thread, as_whom), = turns
+        assert _ids(c.get("/api/chat/sessions/", headers=headers)) == []                 # it lists nothing itself
+        assert _send(c, headers, thread).status_code == (200 if returns else 403)        # sitting continuity only
+        assert _send(c, GUEST_2, thread).status_code == 403                              # never from another sitting
+    owner = db.con.execute("SELECT user_id FROM chat_sessions WHERE id = ?", (thread,)).fetchone()[0]
+    assert owner == "guest" and as_whom == "guest", (owner, as_whom)
+    db.con.execute("INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, 'user', 'x', ?)",
+                   ("m-new", thread, json.dumps({"user_id": auth.DEFAULT_USER_ID})))
+    assert _owners(db)["m-new"] is None                                                    # no memory reader takes it
+    for member, mh in MEMBERS.items():                                                     # no member lists or reads it
+        assert thread not in _ids(c.get("/api/chat/sessions/", headers=mh)), member
+        assert c.get(f"/api/chat/sessions/{thread}/messages/", headers=mh).json()["count"] == 0
+
+
+def test_a_real_household_admin_account_keeps_its_own_conversations(db, turns):
+    """Control: the signed-in account whose id the promotion borrows stores under and lists its own conversations."""
+    c, fa = _client(), {"X-Session-ID": SID_FA}
+    assert _send(c, fa, "web_fa000001").status_code == 200 and turns == [("web_fa000001", auth.DEFAULT_USER_ID)]
+    assert _send(c, fa, "ask_fa000002").status_code == 200
+    assert db.con.execute("SELECT user_id FROM chat_sessions WHERE id = 'ask_fa000002'").fetchone()[0] == auth.DEFAULT_USER_ID
+    assert _ids(c.get("/api/chat/sessions/", headers=fa)) == ["ask_fa000002", "web_fa000001"]
+
+
+def test_a_device_token_bound_to_a_member_is_that_member_by_the_operator_rollback(db, turns, monkeypatch):
+    """``ZOE_DEVICE_TOKEN_BINDS_MEMBER`` is the operator rollback that makes the panel's token its bound member: a deliberate
+    member principal, so its conversations are that member's - and with the setting off the same token is accountless."""
+    db.con.execute("INSERT INTO panel_user_bindings VALUES ('hall-panel', 'member-ada', 'default')")
+    db.con.commit()
+    c = _client()
+    assert _send(c, PANEL, "ask_bound001").status_code == 200 and turns[-1] == ("ask_bound001", "guest")   # setting off
+    monkeypatch.setenv("ZOE_DEVICE_TOKEN_BINDS_MEMBER", "1")
+    assert _send(c, PANEL, "ask_bound002").status_code == 200 and turns[-1] == ("ask_bound002", A)
+    assert "ask_bound002" in _ids(c.get("/api/chat/sessions/", headers=MEMBER_A))
+    assert "ask_bound001" not in _ids(c.get("/api/chat/sessions/", headers=MEMBER_A))
+
+
+def test_a_relay_member_with_a_fresh_sign_in_is_that_member(db, turns, monkeypatch):
+    import relay_ingress
+
+    async def _member(_req):
+        return {"user_id": A, "role": "user", "username": A, "permissions": []}
+
+    monkeypatch.setattr(relay_ingress, "is_relay", lambda _req: True)
+    monkeypatch.setattr(relay_ingress, "resolve_user", _member)
+    c = _client()
+    assert _send(c, {}, "web_ada00001").status_code == 200 and turns == [("web_ada00001", A)]
+    assert _ids(c.get("/api/chat/sessions/", headers={})) == ["web_ada00001"]
 
 
 # ── reading, adding to, deleting someone else's ─────────────────────────────────────────────────────────────────────────────

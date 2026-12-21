@@ -598,6 +598,13 @@ async def resolve_chat_caller(request: Request) -> dict:
     if is_accountless(user):
         user["chat_accountless"] = True
         user["chat_sitting"] = _chat_sitting(request, user)
+        # An accountless principal never carries a member id onto a stored row: the header-less promotion keeps its promoted
+        # ROLE (permission checks only) but its conversations are filed under the shared identity, never the promoted account.
+        from user_filters import is_unidentified
+
+        if not is_unidentified(user.get("user_id")):
+            user["user_id"] = GUEST_USER_ID
+            user["username"] = GUEST_USER_ID
     else:
         user["chat_accountless"] = False
     return user
