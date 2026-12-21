@@ -135,8 +135,8 @@ def _infer_event_category(text: str) -> str:
     return "general"
 
 
-#: a courtesy tail on a list command ("..., please", "thanks", "for me"); the list-add patterns read the text without it
-_LIST_TRAILING_COURTESY_RE = re.compile(r"(?:,?\s+(?:please|thanks|thank you|cheers|for me))+$")
+#: a courtesy or filler tail on a list command ("..., please", "thanks", "for me", "too", "as well"); the list-add patterns read the text without it
+_LIST_TRAILING_COURTESY_RE = re.compile(r"(?:,?\s+(?:please|thanks|thank you|cheers|for me|too|as well|also))+$")
 # "dont forget to add screws" / "remember to put the bins on the list" is the ADD command with a reminder-ish lead-in (QA round 7: the natural-language
 # pattern read "to add screws" as the ITEM, the head vetoed it, and the brain said "I can't actually add things to a shopping list").
 _FORGET_TO_ADD_LEAD_RE = re.compile(r"^(?:(?:please|and|also|oh)\s+)*(?:(?:don'?t|do not)\s+forget|remember|make sure you|make sure)\s+to\s+(?=(?:add|put)\s)")
