@@ -1053,7 +1053,8 @@ def _target_degrees(device: dict[str, Any], intent: Any) -> tuple[Optional[float
 
 
 async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], scenes: list[dict[str, Any]],
-                                   room_eids: set[str] | None, *, refresh_climate: bool = True) -> dict[str, Any]:
+                                   room_eids: set[str] | None, *, refresh_climate: bool = True,
+                                   deadline: float | None = None) -> dict[str, Any]:
     """"Set the air con to 24" / "two degrees cooler" / "set the bedroom to 21" / "... to heat" / "... fan to low" / "turn on
     the heating": ONE climate device (``_climate_targets``: an exact id from a tap; a named room by the household's room table;
     else the light's own rule, ``_select_targets``: a named device wins, a bare command takes the only unit or the one in the
@@ -1103,7 +1104,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     if not device.get("available"):
         # an idle unit can be ``unavailable`` on first contact: ONE re-read after a short wait; still away = said plainly, and
         # nothing is sent (the send would only time out)
-        back = await _back_online([device])
+        back = await _back_online([device], deadline)
         if not back:
             return _result(not_connected(name), card(f"{name} isn't responding."), action)
         device = back[0]
@@ -1258,12 +1259,36 @@ def not_connected(name: str) -> str:
     return f"{name} isn't connected right now, so I haven't changed anything."
 
 
-async def _back_online(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+#: what the rest of a retried command needs AFTER the wait, inside a bounded turn (``resolve_smart_home_bounded``): the one
+#: re-read (itself cut off at ``OFFLINE_RETRY_READ_S``), the send, the after-send card refresh (``_REFRESH_BUDGET_S``) and a
+#: margin. The wait is shortened to leave this much of the turn; a turn without that much left skips the wait and says
+#: ``not_connected`` at once, so an offline unit is never answered by the turn-budget timeout.
+OFFLINE_RETRY_READ_S = 1.5
+OFFLINE_RETRY_SEND_S = 2.0
+OFFLINE_RETRY_MARGIN_S = 0.5
+
+
+def _retry_allowance_s() -> float:
+    return OFFLINE_RETRY_READ_S + OFFLINE_RETRY_SEND_S + _REFRESH_BUDGET_S + OFFLINE_RETRY_MARGIN_S
+
+
+async def _back_online(targets: list[dict[str, Any]], deadline: float | None = None) -> list[dict[str, Any]]:
     """ONE re-read of ``targets`` after ``OFFLINE_REREAD_S`` (``asyncio.sleep``: the event loop runs on meanwhile). Returns the
-    ones available again, in their fresh state; [] when none is back or the read failed."""
-    await asyncio.sleep(OFFLINE_REREAD_S)
+    ones available again, in their fresh state; [] when none is back, the read failed, or (``deadline``: the bounded turn's end,
+    event-loop time) the turn has no room left for the wait, the read and the send - then without waiting."""
+    wait = OFFLINE_REREAD_S
+    if deadline is not None:
+        spare = deadline - asyncio.get_running_loop().time() - _retry_allowance_s()
+        if spare <= 0:
+            return []                   # no time to retry inside this turn: say it is not connected now
+        wait = min(wait, spare)
+    await asyncio.sleep(wait)
     ids = [str(d.get("entity_id") or "") for d in targets]
-    fresh = await _listing(any(i.startswith("climate.") for i in ids))
+    try:
+        fresh = await asyncio.wait_for(_listing(any(i.startswith("climate.") for i in ids)),
+                                       OFFLINE_RETRY_READ_S if deadline is not None else None)
+    except asyncio.TimeoutError:
+        return []
     by_id = {str(d.get("entity_id") or ""): d for d in fresh or []}
     return [by_id[i] for i in ids if i in by_id and by_id[i].get("available")]
 
@@ -1288,7 +1313,7 @@ async def _climate_devices() -> list[dict[str, Any]]:
 
 
 async def resolve_smart_home(
-    intent: Any, room_eids: set[str] | None = None
+    intent: Any, room_eids: set[str] | None = None, *, deadline: float | None = None
 ) -> dict[str, Any]:
     """The Skybridge smart_home domain resolver. `intent` has .action, .query,
     and (for brightness) .duration_seconds carrying the target percent.
@@ -1391,7 +1416,7 @@ async def resolve_smart_home(
         return _result(spoken, _home_card(refreshed, scenes, status="Scene", summary=spoken), "activate_scene")
 
     if action in CLIMATE_SETTINGS:
-        return await _resolve_climate_setting(intent, devices, scenes, room_eids)
+        return await _resolve_climate_setting(intent, devices, scenes, room_eids, deadline=deadline)
     if action == "climate_status":
         return await _climate_status(query, devices, scenes, room_eids)
     if action == "indoor_temperature":
@@ -1490,7 +1515,8 @@ async def resolve_smart_home(
         if mode_word and targets and all(d.get("domain") == "climate" for d in targets):
             ask = types.SimpleNamespace(action="set_hvac_mode", query=query, entity_id="", setting=_MODE_OF_WORD[mode_word.group(1)],
                                         turn_on_word=mode_word.group(1))
-            return await _resolve_climate_setting(ask, devices, scenes, room_eids, refresh_climate=not redirected)
+            return await _resolve_climate_setting(ask, devices, scenes, room_eids, refresh_climate=not redirected,
+                                                  deadline=deadline)
         # A SPECIFIC command tied across several devices — ask rather than toggle
         # unintended ones. (Bare plural "the lights" sweeps and is not ambiguous.)
         if ambiguous:
@@ -1512,7 +1538,7 @@ async def resolve_smart_home(
             # a climate unit's adapter often drops off for a moment: ONE re-read after a short wait, and only what is back is sent.
             # ONLY an on / off, ONLY of climate units, and ONLY when EVERY target is offline: a dim, any other device, and a
             # partly offline group (its offline target is simply dropped, below) keep main's behaviour exactly
-            live = await _back_online(targets)
+            live = await _back_online(targets, deadline)
             if not live:
                 nm = targets[0].get("name") or "that device"
                 return _result(not_connected(nm), _home_card(devices, scenes, status="Home", summary=f"{nm} is offline."), action)
@@ -1652,7 +1678,10 @@ async def resolve_smart_home_bounded(intent: Any, room_eids: set[str] | None = N
     """``resolve_smart_home`` under ONE whole-turn budget (ZOE_HA_TURN_BUDGET_S). On expiry the answer is honest: the
     command may or may not have landed, so it says so rather than "done" or "failed"."""
     try:
-        return await asyncio.wait_for(resolve_smart_home(intent, room_eids), turn_budget_s())
+        budget = turn_budget_s()
+        # the turn's end, handed down so the offline retry fits inside it (``_back_online``)
+        deadline = asyncio.get_running_loop().time() + budget
+        return await asyncio.wait_for(resolve_smart_home(intent, room_eids, deadline=deadline), budget)
     except asyncio.TimeoutError:
         action = getattr(intent, "action", "status")
         logger.warning("smart_home %s exceeded the %.1fs turn budget", action, turn_budget_s())
