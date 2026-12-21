@@ -66,6 +66,7 @@ import memory_authority as _auth
 import memory_forgotten as _forgotten
 import own_words as _own_words
 import memory_temporal as _temporal
+from time_utils import zoe_timezone as _zoe_timezone   # the household's day for relative dates on said-time rows
 import typed_env as _typed_env   # stdlib-only parsers (no zoe-data imports): a flag read in a write path imports nothing
 import erase_watermark as _erase_watermark
 import user_erase_gate as _erase_gate
@@ -5272,8 +5273,11 @@ class MemoryService:
         }
         # Validity interval (audit P2.1), unconditional: valid_from = the event time the person stated, else the
         # capture time (learned_at = added_ts). invalid_at is written when the row is superseded or archived.
-        # A late writer's row became true when it was said, not when it arrived; "last March" is read from that day.
-        said_dt = (datetime.datetime.fromtimestamp(said_ts, datetime.timezone.utc).replace(tzinfo=None)
+        # A row stamped with when it was SAID (the pendant, the nightly digest, the live turn digest - all flag on only) became true
+        # then, not when it arrived: "yesterday" / "last March" are read from the HOUSEHOLD's calendar day of that moment, so a
+        # turn said at 23:59 and processed at 00:01 keeps its day, and an early-morning turn is not read against the UTC day
+        # before. An unstamped row (every flag-off write) keeps main's reference: the capture instant, UTC.
+        said_dt = (datetime.datetime.fromtimestamp(said_ts, _zoe_timezone()).replace(tzinfo=None)
                    if said_ts is not None else _now_dt)
         stated = _temporal.parse_validity(validity_span or "", text, now=said_dt) if validity_span else _temporal.Validity()
         md.update(_temporal.stamp(stated, said_ts if said_ts is not None else md["added_ts"]))
