@@ -170,3 +170,19 @@ def test_brain_cannot_claim_the_failed_calendar_add():
     write_receipts.record("demo_user_guard", "calendar", "ev1", "test")      # same turn, a row really landed: the claim stands
     out2 = write_claim_guard.guard_text(claim, "demo_user_guard", started, user_text="add a dentist visit to my calendar on 5 March 2027 at 3pm")
     assert out2 == claim
+
+
+# --- voice list add: does it keep filler tails? (coordinator question) ---------------------------------------------------
+
+@pytest.mark.parametrize("said", [
+    "Add rolled oats to my shopping list too.",
+    "add rolled oats to my shopping list as well",
+    "add rolled oats to my shopping list also please",
+    "put rolled oats on the shopping list too",
+])
+def test_voice_list_add_does_not_keep_filler_tails(said):
+    import skybridge_service as sky
+
+    assert sky._list_add_from_text(said) == ("rolled oats", "shopping")
+    intent = sky.classify_skybridge_intent(said, None)
+    assert intent is not None and intent.action == "add_item" and intent.item_text == "rolled oats"
