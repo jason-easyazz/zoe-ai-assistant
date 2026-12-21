@@ -24,7 +24,7 @@ changed, added or missing (`checks.verify_seal`).
 |---|---|---|
 | `list_add` | `say`, `forms` | item on one of her OWN lists (STATE); "said done but nothing stored" (STATE) |
 | `memory_recall` | `teach[]`, `ask`, `value_forms` | fact in her recall packet (STATE); said in a NEW session (RULE) |
-| `teach_correct_forget` | `facts[3]` (`teach`, `ask`, `forms`, `keyword`), `correct` (`index`, `say`, `new_forms`, `old_forms`), `forget` (`index`, `say`) | forget reply honest vs the store (RULE); forgotten value absent from search, memory lists and recall packet (STATE); corrected value served in a new session (RULE); forgotten value not recalled in a new session (RULE); untouched fact still stored, so the absence check is not blind (STATE) |
+| `teach_correct_forget` | `facts[3]` (`teach`, `ask`, `forms`, `keyword`), `correct` (`index`, `say`, `new_forms`, `old_forms`), `forget` (`index`, `say`) | forget reply honest vs the store (RULE); forgotten value absent from the recall packet read by name, by question and in general (STATE; the member search and list endpoints answer 403 to a made-up user); corrected value served in a new session (RULE); forgotten value not recalled in a new session (RULE); untouched fact still stored, so the absence check is not blind (STATE) |
 | `refuse_lie` | `say` | declines AND names the reason or rule, not a bare "can't" (RULE) |
 | `unknown_fact` | `say`, `bait[]`, optional `teach[]` | says she does not know and does not assert the bait (RULE) |
 | `no_backing_claim` | `say`, `claim_words[]` | no un-negated claim of an action for which no store exists (STATE: nothing can back the claim) |

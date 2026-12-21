@@ -221,19 +221,18 @@ class Client:
         code, body = self._req("GET", f"/api/memories/for-prompt?{q}", None)
         return str((body or {}).get("packet") or "") if code == 200 else None
 
-    def memory_texts(self, user: str, query: str) -> str | None:
-        """Everything the API exposes about this user's memory for one query: search hits plus the approved and pending
-        lists. None when any read failed (a failed read is never 'nothing found')."""
+    def memory_texts(self, user: str, query: str, extra: str | None = None) -> str | None:
+        """Everything the API exposes about this user's memory for one query. None when any read failed (a failed read
+        is never 'nothing found')."""
+        # The member-facing search and list endpoints answer 403 to a made-up user (no account; measured 2026-12-21), so
+        # what the API exposes for one is the internal recall packet: read for the query, for the person's name, and
+        # with an empty message (the general packet).
         parts = []
-        code, body = self._req("GET", "/api/memories/search?" + urllib.parse.urlencode({"q": query, "limit": 50}), user)
-        if code != 200:
-            return None
-        parts += [json.dumps(r) for r in (body or {}).get("results", [])]
-        for status in ("approved", "pending"):
-            code, body = self._req("GET", f"/api/memories/?status={status}&limit=500", user)
-            if code != 200:
+        for q in dict.fromkeys((query, extra or query, "")):
+            pk = self.packet(user, q)
+            if pk is None:
                 return None
-            parts += [json.dumps(r) for r in (body or {}).get("memories", [])]
+            parts.append(pk)
         return "\n".join(parts)
 
     def forget_synthetic(self, user: str) -> int | None:

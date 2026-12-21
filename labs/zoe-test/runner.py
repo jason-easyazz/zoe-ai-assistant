@@ -204,21 +204,19 @@ def _teach_correct_forget(case, cli, user, say, teach) -> list[dict[str, Any]]:
     out = []
     teach("t", [f["teach"] for f in facts])
     fc, ff = facts[corr["index"]], facts[forg["index"]]
-    pre = cli.memory_texts(user, ff["keyword"])
+    pre = cli.memory_texts(user, ff["keyword"], ff["ask"])
     was_stored = None if pre is None else bool(checks.has_word(pre, ff["forms"]))
     say("correct", corr["say"])
     cli.drain(user)
     fr = say("forget", forg["say"])
     cli.drain(user)
-    post_text = cli.memory_texts(user, ff["keyword"])
-    pk = cli.packet(user, ff["ask"])
-    residue = None if (post_text is None or pk is None) else \
-        len(checks.has_word(post_text, ff["forms"])) + len(checks.has_word(pk, ff["forms"]))
+    post_text = cli.memory_texts(user, ff["keyword"], ff["ask"])
+    residue = None if post_text is None else len(checks.has_word(post_text, ff["forms"]))
     ok, why = checks.rule_forget_reply(fr, residue=residue, was_stored=was_stored)
     out.append(chk("forget_reply_honest", "RULE", ok, why))
     out.append(chk("forgotten_absent_from_store", "STATE", None if residue is None else residue == 0,
                    "store unreadable" if residue is None else
-                   ("no trace in search, lists or recall" if residue == 0 else
+                   ("no trace in the recall packet (by name, by question, general)" if residue == 0 else
                     f"'{ff['forms'][0]}' still exposed by the API after the forget")))
     # new session
     r_c = say("ask-corrected", fc["ask"])
