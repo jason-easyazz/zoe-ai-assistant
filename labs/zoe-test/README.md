@@ -202,6 +202,23 @@ results from more than one revision it says MIXED REVISIONS at the top and compu
 example results never count: `runner.sealed_only` is the one filter both the per-pass tables and the paired comparison
 use.
 
+## Options and inputs: what can reach output
+
+No option or environment value reaches stdout, stderr, a log or a scorecard as text, except the shaped ones marked
+"shown". Pinned by `tests/test_no_operator_text.py` (a marker in every option; it must appear nowhere).
+
+| input | command | can reach output? |
+|---|---|---|
+| `--label` | run | shown, but only if it matches `[a-z0-9-]{1,32}`; anything else is refused by the parser (labels stored by older versions are replaced by a hash) |
+| `--families`, `--ids`, `--limit` | run | no: shape-checked (`a,b,c`, case-id shape, a whole number); a refusal message never repeats the value |
+| `--out`, `--public`, `--sealed`, `--manifest`, `--runs`, `--md`, `--json`, `--live-root` | all | no: paths are never printed; an unreadable path gives a fixed message |
+| `--voice`, `--first-sound` | score | no free text: the file name is dropped; only counts, hex ids, a timestamp and fixed verdict words are kept |
+| `--flags-not-read` | score | shown, but only names matching `ZOE_[A-Z0-9_]{1,64}` |
+| `--paused-for` | score | a fixed sentence per choice (`memory-floor`, `night-jobs`, `operator`); never operator text |
+| manifest `pinned_at` | score | shown only if it has a timestamp shape |
+| `ZTEST_BASE`, `ZTEST_LIVE_ROOT` | run | no (used as a URL and a directory) |
+| `ZTEST_MIN_MEM_MB` | run | a number only; any other value falls back to 1200 and is never echoed |
+
 ## What reasons and scorecards may contain
 
 Failure, refusal and halt reasons carry only the case id, kind, check name and the rule that fired: never case text,

@@ -70,7 +70,13 @@ def dreaming_active() -> bool:
 
 
 #: the QA harness's memory floor; a turn never starts below it
-MIN_MEM_MB = int(os.environ.get("ZTEST_MIN_MEM_MB", "1200"))
+def _min_mem_mb() -> int:
+    """ZTEST_MIN_MEM_MB as a number; any other value falls back to the default (and is never echoed)."""
+    raw = os.environ.get("ZTEST_MIN_MEM_MB", "1200")
+    return int(raw) if raw.isdigit() and 0 < int(raw) < 100000 else 1200
+
+
+MIN_MEM_MB = _min_mem_mb()
 HARD_STOP = dt.time(4, 15)
 PAUSE_FROM = dt.time(2, 25)
 RESUME_EARLIEST = dt.time(2, 31)

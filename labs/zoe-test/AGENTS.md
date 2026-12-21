@@ -63,7 +63,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - Never remove or bypass the live gate (`live.LIVE_RUNS_WAIT_FOR`) except in the same change that makes the runner
   delete its own conversations and prove 0 left; never make it a setting; never call the chat session routes, and never
   work around the gap with SQL or a new endpoint here.
-- Never put case text, expected values or reply text in a reason, stdout or a scorecard.
+- Never put case text, expected values or reply text in a reason, stdout or a scorecard; never let operator text
+  reach a scorecard (no free-text option: `--paused-for` is a fixed choice; labels and flag names are shape-checked;
+  paths are never printed).
 - Never write a file that can hold replies, case text, user ids or scores except through `runner._private_write`
   (0600 before the first byte, directories 0700); never create one with `open(..., "w")` or shell redirection.
 - Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not

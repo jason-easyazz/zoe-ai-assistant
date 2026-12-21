@@ -409,7 +409,12 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     for c in cases:
         c["_origin"] = "sealed"
     if a.public:
-        for c in load_cases(Path(a.public)):
+        try:
+            pub = load_cases(Path(a.public))
+        except (OSError, ValueError):
+            print("REFUSED: the public examples could not be read", file=sys.stderr)
+            return SEAL_REFUSED
+        for c in pub:
             c["_origin"] = "public"
             cases.append(c)
     fams = set(a.families.split(","))
@@ -424,8 +429,8 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])
         if foreign:
             # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
-            print(f"REFUSED: {foreign} earlier result(s) in {out} were run against a different sealed set; use a new "
-                  "--out directory", file=sys.stderr)
+            print(f"REFUSED: {foreign} earlier result(s) in the --out directory were run against a different sealed "
+                  "set; use a new --out directory", file=sys.stderr)
             return SEAL_REFUSED
         done = {r["case_id"] for r in old if r.get("label") == a.label and r.get("status") != "in_progress"}
     try:
@@ -539,28 +544,60 @@ def live_commit(root: Path = Path.home() / "assistant") -> dict[str, str | None]
     return {"head": head, "commit": None}
 
 
+_TS_RE = re.compile(r"^[0-9T:\-. Z+]{4,40}$|^[0-9T:\- ]+local$")
+_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
+VOICE_VERDICTS = ("OK", "EMPTY", "CANT_DO", "ERROR", "FAIL", "WRONG", "MISS")
+ROUTE_RESULTS = ("pass", "fail", "unchecked")
+_CLIP_RE = re.compile(r"^[0-9a-f]{6,64}$")
+
+
+def _shaped(value, pattern) -> str | None:
+    """A value from another instrument's file, kept only if it has the expected shape (never free text)."""
+    return value if isinstance(value, str) and pattern.match(value) else None
+
+
 def import_voice(path: Path | None) -> dict[str, Any] | None:
+    """The voice replay result file. Only shaped fields reach the scorecard: verdict words, hex clip ids and commit,
+    a timestamp, counts. The file's name and any free text in it are dropped."""
     if not path or not path.exists():
         return None
-    d = json.loads(path.read_text())
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
     clips = d.get("clip_results") or []
-    rows = [{"id": c.get("clip_id"), "verdict": c.get("verdict"), "route_check": c.get("result")} for c in clips]
+    rows = [{"id": _shaped(c.get("clip_id"), _CLIP_RE),
+             "verdict": c.get("verdict") if c.get("verdict") in VOICE_VERDICTS else "other",
+             "route_check": c.get("result") if c.get("result") in ROUTE_RESULTS else "other"}
+            for c in clips if isinstance(c, dict)]
     # EMPTY = the probe heard no speech (its silence clips); the probe itself scores only the rest ("scoreable")
     scoreable = [r for r in rows if r["verdict"] != "EMPTY"]
     ok = [r for r in scoreable if r["verdict"] == "OK" and r["route_check"] != "fail"]
-    return {"source": str(path.name), "created_at": d.get("created_at"), "status": d.get("status"),
-            "revision": (d.get("revision") or {}).get("commit"), "clips": len(rows), "empty": len(rows) - len(scoreable),
-            "n": len(scoreable), "passed": len(ok),
+    return {"created_at": _shaped(d.get("created_at"), _TS_RE),
+            "status": d.get("status") if d.get("status") in ("pass", "fail", "unmeasured", "error") else "other",
+            "revision": _shaped((d.get("revision") or {}).get("commit"), _HEX_RE), "clips": len(rows),
+            "empty": len(rows) - len(scoreable), "n": len(scoreable), "passed": len(ok),
             "route_checked": sum(1 for r in rows if r["route_check"] in ("pass", "fail")),
             "failures": [r for r in scoreable if r not in ok], "stats": stats.describe(len(ok), len(scoreable))}
 
 
+_COND_RE = re.compile(r"^[a-z_]{1,16}/[a-z_]{1,16}$")
+
+
 def import_first_sound(path: Path | None) -> dict[str, Any] | None:
+    """The first-sound summary file: shaped condition names and numbers only; its name and its free text are dropped."""
     if not path or not path.exists():
         return None
-    d = json.loads(path.read_text())
-    return {"source": path.name, "measured_at": d.get("measured_at"), "scope": d.get("scope"),
-            "medians": d.get("medians")}
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    meds = {}
+    for k, m in (d.get("medians") or {}).items():
+        if _shaped(k, _COND_RE) and isinstance(m, dict):
+            meds[k] = {f: m.get(f) for f in ("n", "first_sound_s", "first_audio_s")
+                       if isinstance(m.get(f), (int, float)) and not isinstance(m.get(f), bool)}
+    return {"measured_at": _shaped(d.get("measured_at"), _TS_RE), "medians": meds}
 
 
 def safe_reason(why: str | None) -> str:
@@ -653,6 +690,9 @@ def cmd_score(a) -> int:
     if stale:
         print(f"REFUSED: {len(stale)} results were run against a different sealed set", file=sys.stderr)
         return SEAL_REFUSED
+    bad_labels = [r for r in results if not LABEL_RE.match(str(r.get("label", "")))]
+    for r in bad_labels:     # results written before labels were restricted: never print a free-text label
+        r["label"] = "label-" + checks.hashlib.sha256(str(r.get("label")).encode()).hexdigest()[:8]
     labels = sorted({r["label"] for r in results})
     kind_of = {c["id"]: c["kind"] for c in cases}
     by_label = {lb: aggregate(results, lb) for lb in labels}
@@ -680,7 +720,9 @@ def cmd_score(a) -> int:
                     if r["status"] != "not_run" and _left(r)]
     card = {"generated": dt.datetime.now().isoformat(timespec="seconds"),
             "tested_revisions": revisions, "mixed_revisions": mixed,
-            "seal": {"set_sha256": man["set_sha256"], "pinned_at": man["pinned_at"], "count": man["count"]},
+            "seal": {"set_sha256": man["set_sha256"],
+                     "pinned_at": _shaped(man.get("pinned_at"), _TS_RE) or "unknown",
+                     "count": man["count"] if isinstance(man.get("count"), int) else len(cases)},
             "sealed_by_family": {f: sum(c["family"] == f for c in cases) for f in "abc"},
             "labels": labels, "families": by_label, "variation": variation, "latency": lat,
             "voice_replay": import_voice(Path(a.voice) if a.voice else None),
@@ -713,9 +755,9 @@ def cmd_score(a) -> int:
             "never_run": sorted(c["id"] for c in cases if not live_refusal(c)
                                 and not any(r["case_id"] == c["id"] and r["origin"] == "sealed" for r in results))}
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
-    md = render_md(card, a.flags_not_read or [], a.pause_note or "")
+    md = render_md(card, a.flags_not_read or [], PAUSED_FOR.get(a.paused_for or "", ""))
     _private_write(Path(a.md), md)
-    print(f"scorecard written: {a.md}")
+    print("scorecard written (md and json)")
     return 0
 
 
@@ -791,7 +833,7 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     if v:
         ci = v["stats"]["wilson95"]
         L.append(f"Judge: INSTRUMENT:voice_regression_probe (heard-and-routed verdict + route signature against a baseline "
-                 f"that any agent can re-pin). File `{v['source']}`, {v['created_at']}, status `{v['status']}`, probed "
+                 f"that any agent can re-pin). Result file of {v['created_at']}, status `{v['status']}`, probed "
                  f"commit `{(v['revision'] or '')[:12]}`. **{v['passed']} / {v['n']}** scoreable clips OK, {v['empty']} of "
                  f"{v['clips']} clips heard as empty and not scored (as the probe itself does) "
                  f"(Wilson {ci[0]*100:.1f}-{ci[1]*100:.1f}%), {v['route_checked']} with a route check. "
@@ -813,7 +855,8 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
         L.append("")
     fs = card["first_sound"]
     if fs:
-        L.append(f"Voice first sound (imported, INSTRUMENT:measure_first_sound, {fs['measured_at']}; {fs['scope']}):\n")
+        L.append(f"Voice first sound (imported, INSTRUMENT:measure_first_sound, {fs['measured_at']}; server-side, one "
+                 "run):\n")
         L.append("| condition | n | first sound s | first audio s |")
         L.append("|---|---|---|---|")
         for k, m in (fs["medians"] or {}).items():
@@ -931,6 +974,43 @@ CANNOT = """- **Better.** One version of Zoe was measured. "Better" needs two ve
 """
 
 
+#: the ONLY ways a scorecard may say a run stopped early: fixed sentences, never operator text
+PAUSED_FOR = {
+    "memory-floor": "The run was paused for most of its window by the runner's 1.2 GB free-memory floor; cases not "
+                    "reached are listed as not reached.",
+    "night-jobs": "The run was paused for the overnight backup, export and memory jobs; cases not reached are listed "
+                  "as not reached.",
+    "operator": "The operator stopped the run early; cases not reached are listed as not reached.",
+}
+LABEL_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+FLAG_RE = re.compile(r"^ZOE_[A-Z0-9_]{1,64}$")
+FAMILY_RE = re.compile(r"^[abc](,[abc]){0,2}$")
+CASE_ID_RE = re.compile(r"^[a-z0-9-]{1,32}$")
+
+
+def _shape(pattern: re.Pattern, what: str):
+    """An argparse type that accepts only values of a fixed shape, and whose error never repeats the value."""
+    def check(value: str) -> str:
+        if not pattern.match(value or ""):
+            raise argparse.ArgumentTypeError(f"not a valid {what}")
+        return value
+    return check
+
+
+def _choice(choices):
+    def check(value: str) -> str:
+        if value not in choices:
+            raise argparse.ArgumentTypeError("not one of: " + ", ".join(sorted(choices)))
+        return value
+    return check
+
+
+def _count(value: str) -> int:
+    if not (value or "").isdigit() or len(value) > 6:
+        raise argparse.ArgumentTypeError("not a whole number")
+    return int(value)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -943,10 +1023,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--manifest", default=str(HERE / "manifest.json"))
         if name == "run":
             p.add_argument("--out", required=True)
-            p.add_argument("--families", default="a,b,c")
-            p.add_argument("--label", default="pass1")
-            p.add_argument("--ids", nargs="*")
-            p.add_argument("--limit", type=int, default=0)
+            p.add_argument("--families", default="a,b,c", type=_shape(FAMILY_RE, "family list (a,b,c)"))
+            p.add_argument("--label", default="pass1", type=_shape(LABEL_RE, "label ([a-z0-9-]{1,32})"))
+            p.add_argument("--ids", nargs="*", type=_shape(CASE_ID_RE, "case id"))
+            p.add_argument("--limit", type=_count, default=0)
             p.add_argument("--public", help="also run the public example cases (never counted in a verdict)")
         if name == "score":
             p.add_argument("--runs", nargs="+", required=True)
@@ -956,8 +1036,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--json", required=True)
             p.add_argument("--live-root", default=str(Path.home() / "assistant"),
                            help="unused for attribution: the scorecard names the revision each result RECORDED at run time")
-            p.add_argument("--flags-not-read", nargs="*")
-            p.add_argument("--pause-note", help="one plain sentence on why the run stopped early, if it did")
+            p.add_argument("--flags-not-read", nargs="*", type=_shape(FLAG_RE, "flag name (ZOE_...)"))
+            p.add_argument("--paused-for", type=_choice(PAUSED_FOR),
+                           help="why the run stopped early, as a fixed choice: " + ", ".join(sorted(PAUSED_FOR)))
     a = ap.parse_args(argv)
     return {"seal": cmd_seal, "verify": cmd_verify, "run": cmd_run, "score": cmd_score,
             "check-sealed": cmd_check_sealed}[a.cmd](a)
