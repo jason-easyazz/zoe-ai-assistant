@@ -183,6 +183,74 @@ def test_control_the_same_parse_runs_when_the_router_agrees(monkeypatch, said, s
     assert hub.sent == [sent], said
 
 
+# ── the grammar never accepts a sentence the parsers do not turn into the same intent ──────────────────────────────────────────
+_OPENERS = ["", "please ", "hey zoe, ", "can you ", "could you please "]
+_NOUNS = ["the air con", "my aircon", "the air conditioner", "the AC", "air con"]
+_ROOMS = ["", " in the study", " in the living room"]
+_CLOSERS = ["", " please", ", thanks"]
+# (template, action): {dev} takes a room, {noun} does not (the grammar's own split)
+_FORMS = [("turn on {dev}", "turn_on"), ("turn off {dev}", "turn_off"), ("switch on {dev}", "turn_on"),
+          ("switch off {dev}", "turn_off"), ("turn {dev} on", "turn_on"), ("turn {dev} off", "turn_off"),
+          ("switch {dev} on", "turn_on"), ("switch {dev} off", "turn_off"), ("put {dev} on", "turn_on"),
+          ("put {dev} off", "turn_off"), ("start {noun}", "turn_on"), ("stop {noun}", "turn_off"), ("kill {noun}", "turn_off"),
+          ("shut off {noun}", "turn_off"), ("shut down {noun}", "turn_off"), ("shut {noun} off", "turn_off"),
+          ("shut {noun} down", "turn_off"), ("{dev} on", "turn_on"), ("{dev} off", "turn_off")]
+
+
+def _grammar_sentences():
+    for form, action in _FORMS:
+        for noun in _NOUNS:
+            for room in (_ROOMS if "{dev}" in form else [""]):
+                for opener in _OPENERS:
+                    for closer in _CLOSERS:
+                        said = opener + form.format(dev=noun + room, noun=noun) + closer
+                        yield said, action, room.split("the ", 1)[-1] if room else ""
+
+
+def test_every_sentence_the_grammar_accepts_parses_to_the_same_intent_on_both_lanes():
+    """Property (the grammar is finite; every form, every noun, sampled rooms, openers, closers): whatever ``climate_switch``
+    accepts, the voice parser AND the typed detector turn into a verified smart-home on / off in that direction, naming the
+    room when one was said. An accepted-but-unparsed sentence is a gate bypass with nothing behind it: it fails here."""
+    bad: list = []
+    count = 0
+    for said, action, room in _grammar_sentences():
+        if not skybridge_service.climate_switch(said):
+            bad.append((said, "grammar refused its own sentence"))
+            continue
+        count += 1
+        voice = skybridge_service.classify_skybridge_intent(said, None)
+        if (voice is None or voice.domain != "smart_home" or voice.action != action or voice.device_unverified
+                or (room and room not in (voice.query or ""))):
+            bad.append((said, "voice", voice and (voice.domain, voice.action, voice.query, voice.device_unverified)))
+        typed = intent_router.detect_intent(said, log_miss=False)
+        slots = (typed.slots or {}) if typed is not None else {}
+        if (typed is None or typed.name != "smart_home" or slots.get("action") != action
+                or (room and room not in str(slots.get("query") or ""))):
+            bad.append((said, "typed", typed and (typed.name, slots)))
+    assert count > 1000 and bad == [], bad[:25]
+
+
+def test_a_trailing_question_mark_is_a_question_unless_it_is_a_polite_request(monkeypatch):
+    """A question never gets the switch exemption: "air con off?" and "turn on the air con?" stay vetoed on both lanes; "is the
+    air con off?" is the status QUESTION it always was (answered from the unit's state, as on main; nothing is switched)."""
+    hub = _Hub(monkeypatch, [_unit(state="off", on=False), LAMP])
+    # (typed: "air con off?" is claimed by no detector, as on main; "turn on the air con?" is, and the head's veto stands)
+    for said, typed_reply in (("air con off?", None), ("turn on the air con?", "VETOED")):
+        assert skybridge_service.climate_switch(said) is False, said
+        out = _voice(said)
+        assert out["handled"] is False and out.get("vetoed") is True, (said, out)
+        assert _typed(said)[1] == typed_reply, said
+    said = "is the air con off?"
+    assert skybridge_service.climate_switch(said) is False
+    out = _voice(said)
+    assert out["intent"]["action"] == "climate_status" and out["spoken_summary"].startswith(f"{NAME} is off"), out
+    assert _typed(said)[1].startswith(f"{NAME} is off")
+    assert hub.sent == []
+    assert skybridge_service.climate_switch("can you turn on the air con?") is True
+    out = _voice("can you turn on the air con?")
+    assert out["handled"] is True and hub.sent == [{"entity_id": UNIT, "action": "turn_on"}]
+
+
 @pytest.mark.parametrize("said", ["turn on the air con", "stop the air con"])
 def test_a_caller_who_may_not_drive_the_house_is_still_refused_on_the_exempted_path(monkeypatch, said):
     hub = _Hub(monkeypatch, [_unit(), LAMP])

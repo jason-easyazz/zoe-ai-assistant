@@ -1394,13 +1394,12 @@ def detect_intent(
     # (device_unverified) is Skybridge's, which can check the house's own device list.
     # (only a command that OPENS with a switch verb: "make fan mode here to off" and "put the thermostat fan on auto" are not
     # on/off commands - the phrasing corpus caught both)
-    # ("put the air con on", "start the air con", "stop the AC" too - the AIR CON only, in ``climate_switch``'s closed grammar: it
-    # wins over the list add below, which read "put the air con on" as an item; every other device and "put milk on the list"
-    # keep main's reading)
+    # (and every plain on / off of the AIR CON in ``climate_switch``'s closed grammar - "put the air con on", "start the air con",
+    # "air con off": it wins over the list add below, which read "put the air con on" as an item; every other device and "put
+    # milk on the list" keep main's reading)
     if not _SMART_HOME_QUESTION_RE.match(t) and (
             re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:turn|switch|flip)\b", t)
-            or (re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:put|start|stop|kill|shut)\b", t)
-                and _climate_switch_words(text))) \
+            or _climate_switch_words(text)) \
             and not re.search(r"\b(?:mode|speed|setting|temperature|temp)\b|\bto\s+(?:on|off)\b", t):
         try:
             import skybridge_service as _sky_home

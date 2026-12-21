@@ -3527,12 +3527,13 @@ _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|co
 _CLIMATE_SWITCH_OPEN = r"(?:(?:hey|ok|okay|zoe|zoey|please|can\s+you|could\s+you|would\s+you|will\s+you)[,\s]+){0,3}"
 _CLIMATE_SWITCH_NOUN = r"(?:(?:the|my|our)\s+)?(?:air[\s-]?con(?:ditioner|ditioning)?|ac|a/c)"
 _CLIMATE_SWITCH_CLOSE = r"(?:[,\s]+(?:please|thanks|thank\s+you|now))?"
+# ({dev}: the noun with an optional room; {noun}: the noun alone - the start / stop / kill / shut parser takes no room)
 _CLIMATE_SWITCH_FORMS = (
     r"(?:turn|switch)\s+(?:on|off)\s+{dev}",
     r"(?:turn|switch|put)\s+{dev}\s+(?:on|off)",
-    r"(?:start|stop|kill)\s+{dev}",
-    r"shut\s+(?:off|down)\s+{dev}",
-    r"shut\s+{dev}\s+(?:off|down)",
+    r"(?:start|stop|kill)\s+{noun}",
+    r"shut\s+(?:off|down)\s+{noun}",
+    r"shut\s+{noun}\s+(?:off|down)",
     r"{dev}\s+(?:on|off)",
 )
 # refused whatever the grammar says (a second line of defence): a negation, a question / report frame, past tense
@@ -3551,7 +3552,7 @@ def _climate_switch_re() -> "re.Pattern[str]":
 
         rooms = "|".join(re.escape(r) for r in sorted({*_shs._ROOM_PHRASES, *_shs._ROOM_WORDS}, key=len, reverse=True))
         dev = _CLIMATE_SWITCH_NOUN + rf"(?:\s+in\s+(?:the\s+)?(?:{rooms}))?"
-        forms = "|".join(f.replace("{dev}", dev) for f in _CLIMATE_SWITCH_FORMS)
+        forms = "|".join(f.replace("{dev}", dev).replace("{noun}", _CLIMATE_SWITCH_NOUN) for f in _CLIMATE_SWITCH_FORMS)
         _CLIMATE_SWITCH_RE = re.compile(rf"^{_CLIMATE_SWITCH_OPEN}(?:{forms}){_CLIMATE_SWITCH_CLOSE}$")
     return _CLIMATE_SWITCH_RE
 
@@ -3562,10 +3563,17 @@ def climate_switch(message: str) -> bool:
     and ``fast_tiers.keyword_intent_allowed``). Who may switch the unit is decided later, by the resolver and the one sender,
     exactly as for any other command. A negation, a question or report frame, a connective (two requests) and a command for
     later (``command_shapes.delayed_command``) are refused outright, whatever the grammar says."""
-    words = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("\u2019", "'")).split()).strip(" .!?")
+    raw = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("\u2019", "'")).split())
+    if raw.rstrip(" .!").endswith("?") and not _POLITE_REQUEST_RE.match(raw):
+        return False            # "air con off?" ASKS whether it is off; only "can you / could you ... ?" is a request
+    words = raw.strip(" .!?")
     if not words or _switch_refused(words):
         return False
     return _climate_switch_re().match(words) is not None
+
+
+#: a question that is a polite REQUEST: "can you / could you / would you / will you" (after a wake word or "please")
+_POLITE_REQUEST_RE = re.compile(r"^(?:(?:hey|ok|okay|zoe|zoey|please)[,\s]+)*(?:can|could|would|will)\s+you\b")
 
 
 def _switch_refused(words: str) -> bool:
