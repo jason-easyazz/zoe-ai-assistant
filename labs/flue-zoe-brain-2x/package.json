@@ -19,7 +19,7 @@
   "dependencies": {
     "@earendil-works/pi-ai": "0.83.0",
     "@flue/runtime": "2.1.1",
-    "hono": "^4.13.23",
+    "hono": "^4.13.27",
     "valibot": "^1.6.0"
   },
   "devDependencies": {
@@ -28,7 +28,7 @@
     "@types/node": "22.20.8",
     "@valibot/to-json-schema": "1.8.1",
     "typescript": "5.9.3",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   },
   "overrides": {
     "@hono/node-server": "2.1.5",
