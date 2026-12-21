@@ -577,6 +577,7 @@ Default section order:
 
 When the user requests a durable behavior change, record it here or in the relevant child AGENTS.md
 
+- **2026-12-21, owner:** Nothing is built and left off. Every change that lands behind a flag, in shadow or as an uninstalled unit is tested on the box straight after it lands and switched on if it makes the system better with nothing lost; otherwise it is fixed or removed. A pull request names its switch-on test, and its status is reported as merged, switched on, and seen running, kept apart. The existing built-but-off features are worked through one at a time the same way (the working list is the finish-or-drop map).
 - **2026-11-18, owner:** A review finding blocks only for a regression against main, a crash, a failing test or a slow live path. Record other findings in `docs/knowledge/open-problems.md` and fix them before that step carries real use. Do not exhaustively review code about to be replaced.
 - **2026-11-18, owner:** This is one development box in one home. A new local store may hold real household data if it stays on the box with no network path; forget reach is not a precondition here. Never commit personal data.
 - **2026-11-18, owner:** For Zoe OS, the coordinating agent runs switch-overs: flag lines in `~/.config/zoe/switch-on.env`, kernel user unit, state folder and roster; check `flock -n /tmp/zoe-voice-harness.lock true` before restarting zoe-data, then report. Landing and merging use the landing loop and its gates.
