@@ -169,18 +169,20 @@ def test_everything_but_a_plain_air_con_on_off_keeps_mains_veto(monkeypatch, sai
     assert hub.sent == []
 
 
-@pytest.mark.parametrize("said, sent", [("did you turn off the air con", {"entity_id": UNIT, "action": "turn_off"}),
-                                        ("don't turn the light off", {"entity_id": LAMP["entity_id"], "action": "turn_off"})])
-def test_control_the_same_parse_runs_when_the_router_agrees(monkeypatch, said, sent):
-    """Control: these ARE parsed as an off (voice / typed), so the router's veto is what keeps them from running."""
-    lamp_on = dict(LAMP, on=True, state="on")
-    hub = _Hub(monkeypatch, [_unit(), lamp_on])
-    if said.startswith("did"):
-        _voice(said, router=_verdict("smart_home", head_top="smart_home"))
-    else:
-        monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: True)
-        _typed(said)
-    assert hub.sent == [sent], said
+def test_control_the_same_parse_runs_when_the_router_agrees_voice(monkeypatch):
+    """Control: "did you turn off the air con" IS parsed as an off by voice, so the router's veto is what keeps it from running."""
+    hub = _Hub(monkeypatch, [_unit(), dict(LAMP, on=True, state="on")])
+    _voice("did you turn off the air con", router=_verdict("smart_home", head_top="smart_home"))
+    assert hub.sent == [{"entity_id": UNIT, "action": "turn_off"}]
+
+
+def test_control_the_same_parse_runs_when_the_head_agrees_typed(monkeypatch):
+    """Control: "don't turn the light off" IS claimed as an off by the typed detector (as on main), so the head's veto is what
+    keeps it from running."""
+    hub = _Hub(monkeypatch, [_unit(), dict(LAMP, on=True, state="on")])
+    monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: True)
+    _typed("don't turn the light off")
+    assert hub.sent == [{"entity_id": LAMP["entity_id"], "action": "turn_off"}]
 
 
 # ── the grammar never accepts a sentence the parsers do not turn into the same intent ──────────────────────────────────────────
@@ -359,18 +361,48 @@ def test_temperature_words_parse_exactly_as_the_digits_do(frame):
         assert (tw and (tw.name, tw.slots)) == (td and (td.name, td.slots)), (said_w, said_d)
 
 
-# the indoor-temperature read is a READ in every frame: never a command, nothing ever sent
-@pytest.mark.parametrize("frame", ["{q}", "don't tell me {q}", "never mind {q}", "{q} in ten minutes", "{q} and turn on the lights"])
-def test_the_indoor_read_never_becomes_a_command(monkeypatch, frame):
+# the indoor-temperature read is a READ in every frame: never a command, nothing ever sent. (frame, what the voice parser and
+# the typed detector make of it - measured; main makes nothing of any of them.) "... and turn on the lights" is left out: main
+# itself reads it as a LIGHT command (the voice switch matcher), so it is no test of the indoor read.
+INDOOR_FRAMES = [("{q}", "indoor_temperature", "indoor_temperature"), ("{q}?", "indoor_temperature", "indoor_temperature"),
+                 ("don't tell me {q}", None, None), ("never mind {q}", None, None), ("{q} in ten minutes", None, None),
+                 ("tell me {q}", None, None)]
+
+
+def _indoor_read_is_never_a_command(monkeypatch, frame, voice_action, typed_action):
     hub = _Hub(monkeypatch, [_unit(), LAMP])
     said = frame.format(q="what's the temperature in the house")
     i = skybridge_service.classify_skybridge_intent(said, None)
-    main_like = skybridge_service.classify_skybridge_intent(frame.format(q="what's the weather"), None)
-    assert i is None or i.action == "indoor_temperature" or (main_like is not None and i.domain == main_like.domain), (said, i)
-    if i is not None and i.action == "indoor_temperature":
-        out = _voice(said)
-        assert out["intent"]["action"] == "indoor_temperature"
-    assert hub.sent == [] or said.endswith("lights"), (said, hub.sent)
+    assert (i.action if i is not None else None) == voice_action, (said, i)
+    for router in (_verdict("smart_home", head_top="smart_home"), _verdict()):     # the router agreeing, then disagreeing
+        out = _voice(said, router=router)
+        assert (out.get("intent") or {}).get("action") == voice_action and hub.sent == [], (said, out, hub.sent)
+    t = intent_router.detect_intent(said, log_miss=False)
+    assert ((t.slots or {}).get("action") if t is not None else None) == typed_action, (said, t)
+    for head in (True, False):
+        monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, _h=head, **k: _h)
+        _typed(said)
+        assert hub.sent == [], (said, hub.sent)
+
+
+@pytest.mark.parametrize("frame, voice_action, typed_action", INDOOR_FRAMES)
+def test_the_indoor_read_never_becomes_a_command(monkeypatch, frame, voice_action, typed_action):
+    _indoor_read_is_never_a_command(monkeypatch, frame, voice_action, typed_action)
+
+
+def test_control_an_indoor_parse_that_became_a_command_fails_the_check(monkeypatch):
+    """Control: make the plain indoor question parse as an air-con ON; the same check must fail (it sends, and the parse
+    is not the read)."""
+    real = skybridge_service._classify_climate_setting
+
+    def as_command(text):
+        if "temperature in the house" in text:
+            return skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_on", query="air con")
+        return real(text)
+
+    monkeypatch.setattr(skybridge_service, "_classify_climate_setting", as_command)
+    with pytest.raises(AssertionError):
+        _indoor_read_is_never_a_command(monkeypatch, "{q}", "indoor_temperature", "indoor_temperature")
 
 
 @pytest.mark.parametrize("said", ["turn on the air con", "stop the air con"])
@@ -442,10 +474,12 @@ def test_climate_verbs_switch_the_unit_by_voice_and_typed(monkeypatch, said, act
     assert intent is not None and intent.name == "smart_home" and hub.sent == [{"entity_id": UNIT, "action": action}], said
 
 
-@pytest.mark.parametrize("said", ["stop the music", "start the timer", "stop the timer", "kill the lights", "start the car"])
-def test_the_new_verbs_claim_only_a_climate_unit(said):
+# (said, main's voice parse - measured on main's tree): the new verbs change none of them
+@pytest.mark.parametrize("said, parse", [("stop the music", ("music", "stop")), ("start the timer", ("timer", "create")),
+                                         ("stop the timer", ("timer", "cancel")), ("kill the lights", None), ("start the car", None)])
+def test_the_new_verbs_claim_only_a_climate_unit(said, parse):
     intent = skybridge_service.classify_skybridge_intent(said, None)
-    assert intent is None or intent.domain != "smart_home", said
+    assert ((intent.domain, intent.action) if intent is not None else None) == parse, said
 
 
 @pytest.mark.parametrize("said, degrees", [("set the aircon to twenty three degrees", 23.0),
