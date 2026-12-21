@@ -227,7 +227,9 @@ the mislead and forget sections. Deliberately over ALL results (sealed and publi
 on the box or how it ended, not a verdict: memory cleanup, NOT CLEANED UP, conversations left behind, possible household
 writes, and the count of public results. The voice replay counts a clip the probe marked `result: fail` (for example
 `kind: stt-empty`) in n and lists it by hash; only an EMPTY clip the probe left `unchecked` (a silence clip) is not
-scored. A voice file with no scoreable clip renders "no voice evidence in this file"; empty inputs anywhere still write
+scored. Overlapping `--runs` inputs are refused (exit 2) before any aggregation: the same directory twice (by any path), or two
+inputs holding the same result (label, case, sealed set and revision), which would count a measurement twice. A voice
+file with no scoreable clip renders "no voice evidence in this file"; empty inputs anywhere still write
 the scorecard.
 
 ## What reasons and scorecards may contain

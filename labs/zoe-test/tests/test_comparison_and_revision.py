@@ -96,7 +96,8 @@ def test_run_records_the_checkout_commit_in_every_result(tmp_path, monkeypatch):
     assert runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=transport,
                                                                  sleep=lambda s: None)) == 0
     recs = [json.loads(x) for x in (tmp_path / "o" / "results.jsonl").read_text().splitlines()]
-    assert recs and all(r["tested_revision"]["checkout_commit"] == "b" * 40 for r in recs)
+    assert [r["status"] for r in recs] == ["in_progress", "pass"]          # the marker and the final record
+    assert [r["tested_revision"]["checkout_commit"] for r in recs] == ["b" * 40, "b" * 40]
 
 
 def test_scorecard_names_the_recorded_revision_not_the_checkout_at_scoring(tmp_path):
@@ -117,3 +118,59 @@ def test_mixed_revisions_are_flagged_and_not_compared(tmp_path):
 def test_control_same_revision_is_compared(tmp_path):
     text, card = _score(tmp_path, BASE)
     assert card["mixed_revisions"] is False and card["variation"]["n"] == 2 and "MIXED REVISIONS" not in text
+
+
+# ── overlapping --runs inputs are refused ──────────────────────────────────────────────────────────────────────────
+
+def _two_inputs(tmp_path, second):
+    """Score with run dir `o` plus a second input built by `second(o_dir) -> list of run dirs to add`."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    (sealed / "cases.json").write_text(json.dumps(CASES))
+    man = tmp_path / "m.json"
+    m = checks.build_manifest(CASES, "t")
+    man.write_text(json.dumps(m))
+    o = tmp_path / "o"
+    o.mkdir()
+    (o / "results.jsonl").write_text("".join(json.dumps({**r, "seal": m["set_sha256"]}) + "\n" for r in BASE))
+    extra = second(o, m)
+    md, js = tmp_path / "c.md", tmp_path / "c.json"
+    rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(o), *map(str, extra),
+                      "--md", str(md), "--json", str(js)])
+    return rc, md, js
+
+
+def test_the_same_run_directory_twice_is_refused(tmp_path, capsys):
+    rc, md, js = _two_inputs(tmp_path, lambda o, m: [o])
+    assert rc == runner.RUNS_OVERLAP and not md.exists() and not js.exists()
+    assert str(tmp_path) not in capsys.readouterr().err
+
+
+def test_the_same_directory_by_another_path_is_refused(tmp_path):
+    rc, md, _ = _two_inputs(tmp_path, lambda o, m: [o.parent / "." / "o"])
+    assert rc == runner.RUNS_OVERLAP and not md.exists()
+
+
+def test_a_copy_of_a_results_file_in_another_directory_is_refused(tmp_path, capsys):
+    def copy(o, m):
+        c = o.parent / "copy"
+        c.mkdir()
+        (c / "results.jsonl").write_text((o / "results.jsonl").read_text())
+        return [c]
+    rc, md, _ = _two_inputs(tmp_path, copy)
+    assert rc == runner.RUNS_OVERLAP and not md.exists()
+    assert str(tmp_path) not in capsys.readouterr().err
+
+
+def test_control_two_distinct_runs_are_accepted_and_counted_once_each(tmp_path):
+    def other(o, m):
+        c = o.parent / "night2"
+        c.mkdir()
+        c_recs = [_rec("s0", "p3", "pass"), _rec("s2", "p3", "fail")]
+        (c / "results.jsonl").write_text("".join(json.dumps({**r, "seal": m["set_sha256"]}) + "\n" for r in c_recs))
+        return [c]
+    rc, md, js = _two_inputs(tmp_path, other)
+    card = json.loads(js.read_text())
+    assert rc == 0 and card["labels"] == ["p1", "p2", "p3"]
+    assert [card["families"][lb]["c"]["n"] for lb in ("p1", "p2", "p3")] == [2, 2, 2]

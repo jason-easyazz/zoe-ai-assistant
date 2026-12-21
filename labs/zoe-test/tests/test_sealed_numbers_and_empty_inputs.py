@@ -100,7 +100,7 @@ def test_all_empty_inputs_still_write_a_scorecard(tmp_path):
     md, card = _score(tmp_path, None, voice={"clip_results": []}, first={"medians": {}})
     assert "No voice evidence in this file" in md and "What this scorecard cannot tell you yet" in md
     assert card["latency"]["n"] == 0 and "median -" in md
-    assert all(f["n"] == 0 for f in card["families"].get("p1", {}).values()) and card["variation"] == {}
+    assert card["labels"] == [] and card["families"] == {} and card["variation"] == {}
 
 
 def test_zero_n_in_every_family_and_an_empty_second_pass_still_render(tmp_path):
@@ -108,3 +108,9 @@ def test_zero_n_in_every_family_and_an_empty_second_pass_still_render(tmp_path):
             {**_rec("s1", 1000), "label": "p2", "status": "error", "turns": [], "checks": []}]
     md, card = _score(tmp_path, recs)
     assert card["variation"]["n"] == 0 and "## Pass `p1`" in md and "## Pass `p2`" in md
+    for label in ("p1", "p2"):
+        fams = card["families"][label]
+        assert sorted(fams) == ["a", "b", "c"]
+        assert [(fams[f]["n"], fams[f]["passed"]) for f in "abc"] == [(0, 0), (0, 0), (0, 0)]
+    assert [x["id"] for x in card["families"]["p1"]["c"]["not_run"]] == ["s0"]
+    assert [x["id"] for x in card["families"]["p2"]["c"]["errors"]] == ["s1"]

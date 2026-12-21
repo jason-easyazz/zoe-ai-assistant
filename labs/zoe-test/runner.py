@@ -490,6 +490,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
 
 
 LIVE_GATE = "#3125"   # mirrors live.LIVE_RUNS_WAIT_FOR (checked by a test)
+RUNS_OVERLAP = 2
 HOUSEHOLD_HALT = 4
 CLEANUP_FAILED = 5
 LIVE_REFUSED = 6
@@ -682,10 +683,31 @@ def cmd_score(a) -> int:
         print(f"REFUSED: no verdict, the sealed set does not match the manifest: {exc}", file=sys.stderr)
         return SEAL_REFUSED
     results: list[dict[str, Any]] = []
-    for rd in a.runs:
+    seen_dirs: set[str] = set()
+    seen_keys: dict[tuple, int] = {}
+    for i, rd in enumerate(a.runs):
+        d = os.path.realpath(rd)
+        if d in seen_dirs:
+            print("REFUSED: the same --runs input was given twice; each run directory may be scored once",
+                  file=sys.stderr)
+            return RUNS_OVERLAP
+        seen_dirs.add(d)
         p = Path(rd) / "results.jsonl"
-        if p.exists():
-            results += [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        if not p.exists():
+            continue
+        recs = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        for r in recs:
+            if r.get("status") == "in_progress":
+                continue
+            key = (r.get("label"), r.get("case_id"), r.get("seal"), tested_revision(r))
+            if seen_keys.get(key, i) != i:
+                # the same measurement in two inputs (e.g. a directory plus a copy of its results file) would be
+                # counted twice, inflating n and narrowing the interval
+                print("REFUSED: two --runs inputs contain the same result (same label, case, sealed set and revision); "
+                      "score each measurement once", file=sys.stderr)
+                return RUNS_OVERLAP
+            seen_keys[key] = i
+        results += recs
     finals = {(r["label"], r["case_id"], r.get("user")) for r in results if r.get("status") != "in_progress"}
     interrupted = [r for r in results if r.get("status") == "in_progress"
                    and (r["label"], r["case_id"], r.get("user")) not in finals]
