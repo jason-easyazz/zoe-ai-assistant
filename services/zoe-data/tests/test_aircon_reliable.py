@@ -192,7 +192,12 @@ def test_number_words_elsewhere_are_untouched():
     assert skybridge_service._spoken_degrees(" set the air con to twenty three ") == " set the air con to 23 "
 
 
-# ── 1. an offline climate unit: one re-read, then the truth ──────────────────────────────────────────────────────────────────────────
+# ── 1. an offline climate unit: by voice the truth at once; typed (unbounded), one re-read, then the truth ──────────────────────────────────────────────────────────────────────────
+def _unbounded(said):
+    """The resolver as typed chat reaches it (no turn bound): the one wait and re-read apply."""
+    return asyncio.run(smart_home_service.resolve_smart_home(skybridge_service.classify_skybridge_intent(said, None)))
+
+
 class _WaitSpy:
     """The module's asyncio with its ``sleep`` noted: where the one wait falls (hub reads so far), and the unit's state from then
     on (``after``). Everything else is the real asyncio."""
@@ -217,7 +222,7 @@ def test_back_on_the_re_read_the_command_goes_through(monkeypatch, said, sent):
     hub = _Hub(monkeypatch, [_unit(**OFFLINE), dict(LAMP, **OFFLINE)])
     spy = _WaitSpy(hub, [_unit(state="off", on=False), LAMP])
     monkeypatch.setattr(smart_home_service, "asyncio", spy)
-    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
+    out = _unbounded(said)
     assert len(spy.marks) == 1 and hub.sent == [sent], said
     assert "isn't connected" not in out["spoken_summary"]
 
@@ -246,7 +251,7 @@ def test_exactly_one_re_read(monkeypatch):
 
     spy.sleep = sleep
     monkeypatch.setattr(smart_home_service, "asyncio", spy)
-    out = _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
+    out = _unbounded("turn on the air con")
     assert len(spy.marks) == 1 and hub.reads == spy.marks[0] + 1, (spy.marks, hub.reads)
     assert hub.sent == [] and "isn't connected" in out["spoken_summary"]
 
@@ -263,8 +268,7 @@ def test_the_wait_never_blocks_the_event_loop(monkeypatch):
                 await asyncio.sleep(0.02)
 
         t = asyncio.create_task(ticker())
-        out = await skybridge_service.resolve_skybridge_request(
-            "turn on the air con", USER, router_decision=_verdict("smart_home", head_top="smart_home"))
+        out = await smart_home_service.resolve_smart_home(skybridge_service.classify_skybridge_intent("turn on the air con", None))
         t.cancel()
         return out
 
@@ -369,154 +373,59 @@ def test_number_words_reach_only_a_climate_unit(monkeypatch):
     assert hub2.sent == [{"entity_id": UNIT, "action": "set_temperature", "data": {"temperature": 21.0}}]
 
 
-# ── the retry fits the bounded voice turn (``resolve_smart_home_bounded``) ─────────────────────────────────────────────────────
-# Real (short) time, every duration scaled by _SCALE: the turn budget, the wait and the retry allowances. Margins are hundreds of
-# milliseconds, never a race.
-_SCALE = 0.2
+# ── by voice (a BOUNDED turn, ``resolve_smart_home_bounded``) an offline climate unit is answered at once ───────────────────────
 GENERIC_TIMEOUT = "That's taking longer than usual"
-
-
-def _bounded_hub(monkeypatch, *, budget_s, back_after_s=None, first_read_s=0.0, reread_s=0.0, refresh_s=0.0, send_s=0.0,
-                 call_timeout_s=4.0):
-    """The bridge faked with REAL delays: the unit is offline until ``back_after_s`` (scaled) after the turn starts (None = never
-    back); the first listing takes ``first_read_s`` (scaled). Budget, wait and allowances scaled the same way."""
-    hub = _Hub(monkeypatch, [_unit(**OFFLINE)])
-    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: budget_s * _SCALE)
-    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 3.0 * _SCALE)
-    for name in ("OFFLINE_RETRY_READ_S", "OFFLINE_RETRY_MARGIN_S", "_REFRESH_BUDGET_S"):
-        monkeypatch.setattr(smart_home_service, name, getattr(smart_home_service, name) * _SCALE)
-    monkeypatch.setattr(smart_home_service, "_call_timeout_s", lambda: call_timeout_s * _SCALE)
-    state = {"t0": None, "reads": 0}
-
-    def unit_now():
-        loop_t = asyncio.get_running_loop().time()
-        state["t0"] = state["t0"] if state["t0"] is not None else loop_t
-        back = back_after_s is not None and loop_t - state["t0"] >= back_after_s * _SCALE
-        return _unit(state="off", on=False) if back else _unit(**OFFLINE)
-
-    async def list_devices(climate=False):
-        unit_now()
-        state["reads"] += 1
-        state["lists"] = state.get("lists", 0) + 1     # listings only: 1st = the turn's, 2nd = the re-read, 3rd = the refresh
-        delay = {1: first_read_s, 2: reread_s}.get(state["lists"], refresh_s)
-        if delay:
-            await asyncio.sleep(delay * _SCALE)
-        return [unit_now()] if climate else []
-
-    async def post(path, payload, **asked):
-        if send_s:
-            await asyncio.sleep(send_s * _SCALE)
-        hub.sent.append(payload)
-        return {"message": "Successfully executed"}
-
-    monkeypatch.setattr(smart_home_service, "_ha_post", post)
-
-    async def climate_devices():
-        state["reads"] += 1
-        return [unit_now()]
-
-    monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
-    monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
-    return hub
-
-
 _SENT = {"turn on the air con": {"entity_id": UNIT, "action": "turn_on"},
          "set the air con to 23": {"entity_id": UNIT, "action": "set_temperature", "data": {"temperature": 23.0}}}
 
 
 @pytest.mark.parametrize("said", list(_SENT))
-@pytest.mark.parametrize("budget_s", [1.0, 3.0])
-def test_a_short_turn_says_not_connected_at_once(monkeypatch, said, budget_s):
-    """A turn too short for the wait + read + send: no wait, the honest sentence at once - never the turn-budget timeout."""
-    hub = _bounded_hub(monkeypatch, budget_s=budget_s, back_after_s=0.5)
+@pytest.mark.parametrize("budget_s", [1.0, 3.0, 9.0])
+def test_by_voice_an_offline_unit_is_answered_at_once(monkeypatch, said, budget_s):
+    """No wait (the spy sees no sleep), exactly one hub read, nothing sent, the honest sentence - never the turn-budget timeout -
+    at any budget, for an on / off and for a setting."""
+    hub = _Hub(monkeypatch, [_unit(**OFFLINE)])
+    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: budget_s)
+    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 3.0)
+    spy = _WaitSpy(hub, [_unit(state="off", on=False)])         # would bring the unit back, IF a wait happened
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
     out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
     assert out["spoken_summary"] == f"{NAME} isn't connected right now, so I haven't changed anything.", out
-    assert GENERIC_TIMEOUT not in out["spoken_summary"] and hub.sent == []
+    assert GENERIC_TIMEOUT not in out["spoken_summary"]
+    expected_reads = 2 if said.startswith("turn") else 1     # on / off: main's listing, then its one climate read; a setting: one
+    assert spy.marks == [] and hub.reads == expected_reads and hub.sent == [], (spy.marks, hub.reads, hub.sent)
 
 
-@pytest.mark.parametrize("said", list(_SENT))
-def test_the_default_turn_retries_and_carries_the_command_out(monkeypatch, said):
-    """At the defaults the 8 s reserve leaves the wait under a second: a unit back within that is switched."""
-    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=0.2)
-    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
-    assert hub.sent == [_SENT[said]] and GENERIC_TIMEOUT not in out["spoken_summary"], out
-
-
-@pytest.mark.parametrize("said", list(_SENT))
-def test_the_default_turn_with_the_unit_still_away_is_honest(monkeypatch, said):
-    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=None)
-    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
-    assert out["spoken_summary"] == f"{NAME} isn't connected right now, so I haven't changed anything." and hub.sent == []
-
-
-def test_a_slow_first_read_at_the_default_budget_is_still_honest(monkeypatch):
-    """The hub took 4 of the 9 s on its first read: too little left for the wait + read + send, so no wait - and never the
-    timeout."""
-    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=None, first_read_s=4.0)
-    out = _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
-    assert out["spoken_summary"] == f"{NAME} isn't connected right now, so I haven't changed anything." and hub.sent == []
-
-
-def test_control_without_the_budget_fit_a_short_turn_times_out(monkeypatch):
-    """Control: the same 1 s turn with the deadline ignored by the retry: the wait outlives the turn and the generic timeout is
-    what she says - the failure the budget fit prevents."""
-    _bounded_hub(monkeypatch, budget_s=1.0, back_after_s=0.5)
+def test_control_a_bounded_turn_that_retried_again_fails_the_no_sleep_check(monkeypatch):
+    """Control: the bounded flag ignored (the retry back on the voice path): the spy sees the wait and the command goes out -
+    exactly what the test above forbids."""
+    hub = _Hub(monkeypatch, [_unit(**OFFLINE)])
+    spy = _WaitSpy(hub, [_unit(state="off", on=False)])
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
     real = smart_home_service._back_online
 
-    async def no_fit(targets, deadline=None):
-        return await real(targets, None)
+    async def retry_anyway(targets, bounded=False):
+        return await real(targets, False)
 
-    monkeypatch.setattr(smart_home_service, "_back_online", no_fit)
-    out = _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
-    assert GENERIC_TIMEOUT in out["spoken_summary"]
-
-
-# The worst case: the re-read slow (1 s), the after-send refresh cut off at its 2 s cap (the hub takes 3 s), the send taking
-# 3.9 of its 4 s timeout, a first read of 0 / 0.5 / 1 s, the default budget: the command done or the honest sentence, never the
-# turn-budget timeout.
-@pytest.mark.parametrize("said", list(_SENT))
-@pytest.mark.parametrize("first_read_s", [0.0, 0.5, 1.0])
-def test_a_slow_send_and_refresh_never_end_in_the_timeout(monkeypatch, said, first_read_s):
-    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=0.1, first_read_s=first_read_s, reread_s=1.0, refresh_s=3.0,
-                       send_s=3.9)
-    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
-    assert GENERIC_TIMEOUT not in out["spoken_summary"], out
-    honest = out["spoken_summary"] == f"{NAME} isn't connected right now, so I haven't changed anything."
-    assert honest or hub.sent == [_SENT[said]], out
-    assert not (honest and hub.sent), out
+    monkeypatch.setattr(smart_home_service, "_back_online", retry_anyway)
+    _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
+    assert len(spy.marks) == 1 and hub.sent == [_SENT["turn on the air con"]]
 
 
-@pytest.mark.parametrize("said", list(_SENT))
-def test_a_shorter_call_timeout_leaves_a_longer_retry(monkeypatch, said):
-    """ZOE_HA_CALL_TIMEOUT_S 2 s: the reserve is 6 s, so a 9 s voice turn waits up to ~3 s and a unit back after 2 s is switched."""
-    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=2.0, call_timeout_s=2.0)
-    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
-    assert hub.sent == [_SENT[said]] and GENERIC_TIMEOUT not in out["spoken_summary"], out
+def test_a_partly_recovered_group_follows_mains_partly_offline_rule(monkeypatch):
+    """Typed (unbounded): two units, both offline; on the one re-read only ONE is back. That is main's partly-offline rule: the
+    one back is switched, the other is dropped (main says nothing about a dropped target)."""
+    devices = [_unit(**OFFLINE), _unit(entity_id=UNIT_B, name="Rook Air Conditioner", **OFFLINE)]
+    hub = _Hub(monkeypatch, devices)
+    spy = _WaitSpy(hub, [_unit(state="off", on=False), _unit(entity_id=UNIT_B, name="Rook Air Conditioner", **OFFLINE)])
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
+    intent = skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_on", entity_ids=(UNIT, UNIT_B))
+    out = asyncio.run(smart_home_service.resolve_smart_home(intent))
+    assert len(spy.marks) == 1 and hub.sent == [{"entity_id": UNIT, "action": "turn_on"}], out["spoken_summary"]
 
 
-def test_the_reserve_reads_the_real_call_timeout(monkeypatch):
-    """The reserve follows ZOE_HA_CALL_TIMEOUT_S through the same accessor the send uses: a 2 s call timeout leaves room for the
-    retry where the default 4 s does not (9 s turn, a 1 s first read)."""
-    monkeypatch.setattr(smart_home_service, "_call_timeout_s", lambda: 4.0)
-    assert smart_home_service._retry_allowance_s() == pytest.approx(1.5 + 4.0 + 2.0 + 0.5)
-    assert smart_home_service._retry_allowance_s(2) == pytest.approx(1.5 + 8.0 + 2.0 + 0.5)
-    monkeypatch.setattr(smart_home_service, "_call_timeout_s", lambda: 2.0)
-    assert smart_home_service._retry_allowance_s() == pytest.approx(1.5 + 2.0 + 2.0 + 0.5)
-
-
-def test_control_with_the_old_fixed_send_reserve_the_timeout_appears(monkeypatch):
-    """Control: the reserve put back to the fixed 2 s send (and no check before the send): the same slow send and refresh run
-    past the turn and the generic timeout is what she says."""
-    _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=0.1, reread_s=1.0, refresh_s=3.0, send_s=3.9)
-    monkeypatch.setattr(smart_home_service, "_retry_allowance_s",
-                        lambda n=1: (1.5 + 2.0 + 2.0 + 0.5) * _SCALE)
-    monkeypatch.setattr(smart_home_service, "_send_and_refresh_s", lambda n=1: -100.0)
-    out = _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
-    assert GENERIC_TIMEOUT in out["spoken_summary"], out
-
-
-def test_no_deadline_keeps_the_full_wait(monkeypatch):
-    """Typed chat and other callers have no turn deadline: the wait is the full ``OFFLINE_REREAD_S``, as before."""
+def test_typed_chat_keeps_the_full_wait(monkeypatch):
+    """Typed chat and other unbounded callers: the wait is the full ``OFFLINE_REREAD_S`` before the one re-read."""
     hub = _Hub(monkeypatch, [_unit(**OFFLINE)])
     spy = _WaitSpy(hub, [_unit()])
     waits: list = []
