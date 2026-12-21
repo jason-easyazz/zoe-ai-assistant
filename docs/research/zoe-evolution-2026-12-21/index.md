@@ -23,3 +23,4 @@ Lives on the throwaway branch `research/zoe-evolution-2026-12-21` (never merged)
 | 9 | [Model-independent identity and continuity](lane-09-identity-and-continuity.md) | 3098 |
 | 10 | [Independent evaluation and validation](lane-10-independent-evaluation.md) | 3099 |
 | - | [Adversarial spot-check of the ten lanes](spot-check.md) | 3100 |
+| - | [Response to the independent challenge](challenge-response.md) | 3101 |
