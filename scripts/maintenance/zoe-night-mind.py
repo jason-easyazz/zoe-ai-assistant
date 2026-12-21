@@ -81,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-calls", type=int, default=0)
     ap.add_argument("--decode-tok-s", type=float, default=0.0)
     ap.add_argument("--prefill-tok-s", type=float, default=0.0)
+    ap.add_argument("--think-tokens", type=int, default=0, help="a thinking model's room in each chunk's sizing (the night window passes the proxy's room on a thinking night; 0 = unchanged)")
     who = ap.add_mutually_exclusive_group()
     who.add_argument("--user", default="")
     who.add_argument("--all-members", action="store_true")
@@ -397,7 +398,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     url = _loopback(args.model_url or "", args.allow_remote) if args.model_url else ""
     cfg = nm.config_from_env(url=url, model=args.model_name, ctx_tokens=args.ctx_tokens, max_calls=args.max_calls or None,
                              chunk_tokens=args.chunk_tokens or None, decode_tok_s=args.decode_tok_s or None,
-                             prefill_tok_s=args.prefill_tok_s or None,
+                             prefill_tok_s=args.prefill_tok_s or None, think_tokens=args.think_tokens,
                              temperature=args.cell_temperature if args.cells else None)      # the member pass keeps the production temperature; only the measurement pins its own
     mode = args.mode or ("shadow" if args.dry_run else "enforce")
     if not args.cells and os.environ.get("ZOE_NIGHT_MIND", "").strip().lower() not in ("shadow", "enforce"):

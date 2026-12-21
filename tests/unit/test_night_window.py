@@ -3382,7 +3382,7 @@ import ast as _ast
 
 _NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
 _OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "handle_unit", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
-          "unit_healthy", "event_note"}
+          "unit_healthy", "event_note", "alarm_name"}
 _BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "mark_restore_failed", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok", "probe_once"}
 _SINKS = {"attempt", "event", "safe_log"}
 _FORBIDDEN_NAMES = {"open", "urlopen"}

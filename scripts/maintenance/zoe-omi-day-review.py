@@ -75,6 +75,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     ap.add_argument("--ctx-tokens", type=int, default=8192)
     ap.add_argument("--decode-tok-s", type=float, default=0.0)
     ap.add_argument("--prefill-tok-s", type=float, default=0.0)
+    ap.add_argument("--think-tokens", type=int, default=0, help="a thinking model's room in the chunk and call planning (the night window passes it on a thinking night; 0 = unchanged)")
     who = ap.add_mutually_exclusive_group(required=True)
     who.add_argument("--user", default="")
     who.add_argument("--all-members", action="store_true")
@@ -102,7 +103,8 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     if not args.dry_run and dr.lane() == "day":
         return 0, {"status": "lane_day_only"}
     cfg = dr.config_from_env(url=_loopback(args.model_url, args.allow_remote), model=args.model_name, ctx_tokens=args.ctx_tokens,
-                             decode_tok_s=args.decode_tok_s or None, prefill_tok_s=args.prefill_tok_s or None, lane_name="night")
+                             decode_tok_s=args.decode_tok_s or None, prefill_tok_s=args.prefill_tok_s or None, lane_name="night",
+                             think_tokens=args.think_tokens)
     if args.chunk_tokens:
         cfg.chunk_tokens = max(300, args.chunk_tokens)
     if args.budget_s > 0:

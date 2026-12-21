@@ -103,6 +103,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     ap.add_argument("--ctx-tokens", type=int, default=8192)          # the window's contract; the prompts here are small
     ap.add_argument("--decode-tok-s", type=float, default=0.0)
     ap.add_argument("--prefill-tok-s", type=float, default=0.0)
+    ap.add_argument("--think-tokens", type=int, default=0, help="a thinking model's room in each call's time estimate (the night window passes it on a thinking night; 0 = unchanged)")
     ap.add_argument("--budget-s", type=float, default=0.0)
     ap.add_argument("--night", default="")
     ap.add_argument("--dry-run", action="store_true")
@@ -137,7 +138,8 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
         llm = make_llm(check_model_url(args.model_url), args.model_name or "night", args.decode_tok_s or 6.5,
                        args.prefill_tok_s or 180.0)
     budget = sr.Budget(deadline=(started + args.budget_s) if args.budget_s > 0 else 0.0, calls_left=sr.max_calls(),
-                       tokens_left=sr.max_tokens(), decode_tok_s=args.decode_tok_s or 6.5, prefill_tok_s=args.prefill_tok_s or 180.0)
+                       tokens_left=sr.max_tokens(), decode_tok_s=args.decode_tok_s or 6.5, prefill_tok_s=args.prefill_tok_s or 180.0,
+                       think_tokens=max(0, args.think_tokens))
     now = time.time()
     night = args.night or dt.datetime.now(sr._tz()).date().isoformat()
     since = sr.window_start(now)
