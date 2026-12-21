@@ -91,7 +91,7 @@ Live 2026-09-28 18:26 it answered the statement "…and just get updates from th
   self-training loop, not a reason to flip the flag. Kill switch: `ZOE_SKYBRIDGE_ROUTER_VETO=false`.
 - **A plain air-con on / off is not vetoed when it resolves to a climate unit (2026-12-21).** "turn off the air con", "stop the
   AC", "air con off" in a CLOSED grammar (`skybridge_service.climate_switch`: fixed opener, one switch form, an air-con noun,
-  optional known room, fixed closer, no other word) whose target the resolver itself picks as CLIMATE units only
+  fixed closer, no other word; the forms are `CLIMATE_SWITCH_ADVERTISED`) whose target the resolver itself picks as CLIMATE units only
   (`smart_home_service.resolves_to_climate`, asked only for such a sentence and only for a caller whose turn recorded a positive
   home-control verdict) is allowed through the router's veto, `reason=climate_switch`;
   typed chat does the same after the head's veto (`intent_router.climate_veto_exemption`). A switch named "Air Con", every other device and

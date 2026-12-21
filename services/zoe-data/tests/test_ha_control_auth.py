@@ -308,8 +308,8 @@ def test_the_kiosk_credential_is_the_panel_from_any_address_but_not_over_the_tun
 AIRCON = {"entity_id": "climate.test_hall_unit", "name": "Hall Air Conditioner", "domain": "climate", "state": "cool", "on": True,
           "available": True, "dimmable": False, "brightness": None, "target": 22.0, "current": 24.0, "min": 16.0, "max": 30.0,
           "step": 0.5, "modes": ["off", "cool", "heat"], "fan_modes": ["auto"]}
-AIRCON_FORMS = ["start the air con", "stop the air con", "kill the aircon", "shut off the air con", "shut down the AC",
-                "shut the air con off", "put the air con on", "air con on", "air con off", "turn off the air con"]
+AIRCON_FORMS = ["start the air con", "stop the air con", "kill the aircon", "put the air con on", "air con on", "air con off",
+                "turn off the air con"]
 
 
 AIR_CON_SWITCH = {"entity_id": "switch.test_air_con_plug", "name": "Air Con", "domain": "switch", "state": "on", "on": True,
@@ -387,12 +387,7 @@ def test_control_the_panel_and_a_member_switch_the_unit_with_the_air_con_forms(h
     action = "turn_on" if said in ("start the air con", "put the air con on", "air con on") else "turn_off"
     client(PROXY).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Real-IP": PANEL_IP})
     client(PHONE_IP).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Session-ID": MEMBER_SID})
-    if said == "shut the air con off":
-        # main's own parser reads this one (device words "shut air con"): main's path on this route, untouched, and main's resolver
-        # finds no "shut air con" - nothing sent, as on main
-        assert hub["sent"] == [], said
-    else:
-        assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": action}] * 2, said
+    assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": action}] * 2, said
 
 
 def _route_order(monkeypatch, events):

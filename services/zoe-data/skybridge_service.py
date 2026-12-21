@@ -3646,22 +3646,30 @@ def _repair_light_mishear(value: str) -> str:
 _AC_DOTTED_RE = re.compile(r"(?<![a-z0-9])a\.c\.?(?![a-z0-9])", re.IGNORECASE)
 
 # A plain on / off of the AIR CON as a CLOSED grammar (``climate_switch``): an optional polite opener from a fixed list, ONE
-# switch form, an optional "the" / "my" / "our", an air-con noun, an optional "in the <room>" (the resolver's own fixed room
-# words) on the forms the parsers read a room from, an optional fixed closer - and no other word anywhere, so a negation, a
-# question or report frame, a delay, a connective or a second request can never match. It only says what the WORDS ask; the
+# switch form (``CLIMATE_SWITCH_ADVERTISED``), an optional "the" / "my" / "our", an air-con noun, an optional fixed closer - and
+# no other word anywhere (no room: main's parsers keep "in the <room>" in the device words, which the resolver cannot match),
+# so a negation, a question or report frame, a delay, a connective or a second request can never match. It only says what the WORDS ask; the
 # callers act on it only when the device the resolver picks for them is a CLIMATE unit (``smart_home_service.
 # resolves_to_climate``): a switch that is named "Air Con" keeps main's behaviour exactly.
 _CS_OPEN = r"(?:(?:hey|ok|okay|zoe|zoey|please|can\s+you|could\s+you|would\s+you|will\s+you)[,\s]+){0,3}"
 _CS_NOUN = r"(?:(?:the|my|our)\s+)?(?P<noun>air[\s-]?con(?:ditioner|ditioning)?|ac|a/c)"
-_CS_CLOSE = r"(?:[,\s]+(?:please|thanks|thank\s+you|now))?"
-# (form, action): {dev} is the noun with an optional room, {noun} the noun alone
+_CS_CLOSE = r"(?:[,\s]+(?:please|thanks|thank\s+you))?"
+# (form, action): {dev} / {noun} is the air-con noun
 _CS_FORMS = (
     (r"(?:turn|switch)\s+on\s+{dev}", "turn_on"), (r"(?:turn|switch)\s+off\s+{dev}", "turn_off"),
-    (r"(?:turn|switch)\s+{dev}\s+on", "turn_on"), (r"(?:turn|switch)\s+{dev}\s+off", "turn_off"),
+    (r"turn\s+{dev}\s+on", "turn_on"), (r"turn\s+{dev}\s+off", "turn_off"),
     (r"put\s+{noun}\s+on", "turn_on"), (r"put\s+{noun}\s+off", "turn_off"),
     (r"start\s+{noun}", "turn_on"), (r"(?:stop|kill)\s+{noun}", "turn_off"),
-    (r"shut\s+(?:off|down)\s+{noun}", "turn_off"), (r"shut\s+{noun}\s+(?:off|down)", "turn_off"),
     (r"{dev}\s+on", "turn_on"), (r"{dev}\s+off", "turn_off"),
+)
+#: the forms this grammar ADVERTISES, one example each (docs and ``tests/test_aircon_resolved_device.py`` read this list): each
+#: switches the resolved climate unit on EVERY live path - voice with the router agreeing, disagreeing and the veto off, typed
+#: chat with the head agreeing and disagreeing, and the ``/api/skybridge/resolve`` route. A form that does not is not in the grammar.
+CLIMATE_SWITCH_ADVERTISED = (
+    ("turn on the air con", "turn_on"), ("turn off the air con", "turn_off"), ("switch on the air con", "turn_on"),
+    ("switch off the air con", "turn_off"), ("turn the air con on", "turn_on"), ("turn the air con off", "turn_off"),
+    ("put the air con on", "turn_on"), ("put the air con off", "turn_off"), ("start the air con", "turn_on"),
+    ("stop the air con", "turn_off"), ("kill the air con", "turn_off"), ("air con on", "turn_on"), ("air con off", "turn_off"),
 )
 _CS_RES: "list[tuple[re.Pattern[str], str]] | None" = None
 #: a question that is a polite REQUEST ("can you turn on the air con?"): every other "?" asks, it does not tell
@@ -3669,22 +3677,17 @@ _CS_POLITE_RE = re.compile(r"^(?:(?:hey|ok|okay|zoe|zoey|please)[,\s]+)*(?:can|c
 
 
 def _climate_switch_res() -> "list[tuple[re.Pattern[str], str]]":
-    """The closed grammar, compiled once; the rooms are the resolver's fixed room words (``smart_home_service``)."""
+    """The closed grammar, compiled once."""
     global _CS_RES
     if _CS_RES is None:
-        import smart_home_service as _shs
-
-        rooms = "|".join(re.escape(r) for r in sorted({*_shs._ROOM_PHRASES, *_shs._ROOM_WORDS}, key=len, reverse=True))
-        dev = _CS_NOUN + rf"(?:\s+in\s+(?:the\s+)?(?P<room>{rooms}))?"
-        _CS_RES = [(re.compile(rf"^{_CS_OPEN}{form.replace('{dev}', dev).replace('{noun}', _CS_NOUN)}{_CS_CLOSE}$"), action)
+        _CS_RES = [(re.compile(rf"^{_CS_OPEN}{form.replace('{dev}', _CS_NOUN).replace('{noun}', _CS_NOUN)}{_CS_CLOSE}$"), action)
                    for form, action in _CS_FORMS]
     return _CS_RES
 
 
 def climate_switch(message: str) -> "tuple[str, str] | None":
     """``(action, device words)`` when the WHOLE of ``message`` is a plain on / off of the air con in the closed grammar above
-    ("turn off the air con" -> ("turn_off", "air con"), "stop the AC please" -> ("turn_off", "ac"), "turn on the air con in the
-    study" -> ("turn_on", "study air con"), the resolver's own room form); else None. Pure. The grammar is CLOSED: a negation,
+    ("turn off the air con" -> ("turn_off", "air con"), "stop the AC please" -> ("turn_off", "ac")); else None. Pure. The grammar is CLOSED: a negation,
     a question, a report, a delay or a second request has no place in any of its forms, so none can match. Decided on the RAW
     words: a trailing "?" asks (refused) unless the sentence opens "can / could / would / will you"."""
     raw = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("\u2019", "'")).split())
@@ -3696,8 +3699,7 @@ def climate_switch(message: str) -> "tuple[str, str] | None":
     for rx, action in _climate_switch_res():
         m = rx.match(words)
         if m:
-            room = m.groupdict().get("room")
-            return action, (f"{room} " if room else "") + " ".join(m.group("noun").split())
+            return action, " ".join(m.group("noun").split())
     return None
 
 

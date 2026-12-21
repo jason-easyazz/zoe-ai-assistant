@@ -233,7 +233,7 @@ def test_a_control_a_refused_caller_with_the_router_agreeing_is_told_so(monkeypa
 
 
 @pytest.mark.parametrize("said", ["turn off the air con", "stop the air con", "start the air con", "kill the aircon",
-                                  "shut off the air con", "shut down the AC", "put the air con on", "air con on", "air con off"])
+                                  "put the air con on", "air con on", "air con off"])
 def test_a_the_devices_own_who_may_use_setting_still_decides(monkeypatch, said):
     """The one sender refuses this speaker: said, nothing switched, by voice and typed, on the exempted path."""
     _Hub(monkeypatch, CLIMATE, LAMP, real_post=True)
@@ -252,7 +252,6 @@ def test_a_the_devices_own_who_may_use_setting_still_decides(monkeypatch, said):
 
 # ── B. the new on / off forms, for a CLIMATE unit only ───────────────────────────────────────────────────────────────────────
 NEW_FORMS = [("start the air con", "turn_on"), ("stop the air con", "turn_off"), ("kill the aircon", "turn_off"),
-             ("shut off the air conditioner", "turn_off"), ("shut down the AC", "turn_off"), ("shut the air con off", "turn_off"),
              ("put the air con on", "turn_on"), ("air con off", "turn_off"), ("air con on please", "turn_on")]
 
 
@@ -261,12 +260,7 @@ NEW_FORMS = [("start the air con", "turn_on"), ("stop the air con", "turn_off"),
 def test_b_new_forms_switch_a_climate_unit_by_voice_and_typed(monkeypatch, said, action, router):
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
     out = _voice(said, router=AGREES if router == "agrees" else None)
-    if said == "shut the air con off" and router == "agrees":
-        # main's voice parser reads this one itself (query "shut air con", MAIN_READING) and the router agrees: main's own path,
-        # untouched by this PR, and main's resolver finds no "shut air con" (nothing sent) - known, same as main
-        assert hub.sent == [], (said, out)
-    else:
-        assert out["handled"] is True and hub.sent == _off(action), (said, out)
+    assert out["handled"] is True and hub.sent == _off(action), (said, out)
     hub.sent.clear()
     intent, reply = _typed(said, monkeypatch, head_agrees=router == "agrees")
     assert intent.name == "smart_home" and reply != "VETOED" and hub.sent == _off(action), (said, intent)
@@ -276,8 +270,6 @@ def test_b_new_forms_switch_a_climate_unit_by_voice_and_typed(monkeypatch, said,
 # words gets, by voice and typed, router agreeing.
 MAIN_READING = {
     "start the air con": (None, None), "stop the air con": (None, None), "kill the aircon": (None, None),
-    "shut off the air conditioner": (None, None), "shut down the AC": (None, None),
-    "shut the air con off": (("smart_home", "turn_off", "shut air con"), None),
     "put the air con on": (("smart_home", "turn_on", "air con"), ("list_add", {"item": "the air con on", "list_type": "shopping"})),
     "air con off": (("smart_home", "turn_off", "air con"), None),
     "air con on please": (("smart_home", "turn_on", "air con"), None),
@@ -338,14 +330,13 @@ def test_b_other_sentences_parse_exactly_as_on_main(monkeypatch, said, voice, ty
 # ── the grammar never accepts a sentence the two lanes do not turn into the same on / off ─────────────────────────────────────
 _OPENERS = ["", "please ", "hey zoe, ", "can you ", "could you please ", "zoe "]
 _NOUNS = ["the air con", "my aircon", "the air conditioner", "the AC", "air con", "our a/c", "the air-con"]
-_ROOMS = ["", " in the study"]
-_CLOSERS = ["", " please", ", thanks", " now"]
+_ROOMS = [""]
+_CLOSERS = ["", " please", ", thanks", " thank you"]
 _FORMS = [(f, a) for f, a in (("turn on {dev}", "turn_on"), ("turn off {dev}", "turn_off"), ("switch on {dev}", "turn_on"),
                               ("switch off {dev}", "turn_off"), ("turn {dev} on", "turn_on"), ("turn {dev} off", "turn_off"),
-                              ("switch {dev} on", "turn_on"), ("switch {dev} off", "turn_off"), ("put {noun} on", "turn_on"),
+                              ("put {noun} on", "turn_on"),
                               ("put {noun} off", "turn_off"), ("start {noun}", "turn_on"), ("stop {noun}", "turn_off"),
-                              ("kill {noun}", "turn_off"), ("shut off {noun}", "turn_off"), ("shut down {noun}", "turn_off"),
-                              ("shut {noun} off", "turn_off"), ("shut {noun} down", "turn_off"), ("{dev} on", "turn_on"),
+                              ("kill {noun}", "turn_off"), ("{dev} on", "turn_on"),
                               ("{dev} off", "turn_off"))]
 
 
@@ -378,7 +369,7 @@ def test_every_sentence_the_grammar_accepts_does_the_same_on_both_lanes(monkeypa
         _typed(said)
         if hub.sent != _off(action):
             bad.append((said, "typed", list(hub.sent)))
-    assert count == 4872 and bad == [], bad[:20]
+    assert count == 2184 and bad == [], bad[:20]
 
 
 @pytest.mark.parametrize("said", ["air con off?", "turn on the air con?", "stop the air con?"])
@@ -413,7 +404,7 @@ def test_one_clause_now_or_nothing(monkeypatch, said):
     assert hub.sent == [], said
 
 
-@pytest.mark.parametrize("said", ["turn on the air con in the study", "hey zoe, turn off the AC, thanks", "shut the a.c. off"])
+@pytest.mark.parametrize("said", ["turn off the a.c.", "hey zoe, turn off the AC, thanks", "could you please stop the air con"])
 def test_control_one_clause_forms_pass(said):
     assert skybridge_service.climate_switch(said) is not None
 
@@ -422,9 +413,6 @@ def test_control_one_clause_forms_pass(said):
 _PAIRS = [("start the air con", "turn on the air con", "started the air con"),
           ("stop the air con", "turn off the air con", "stopped the air con"),
           ("kill the air con", "turn off the air con", "killed the air con"),
-          ("shut off the air con", "turn off the air con", "shut off the air con"),
-          ("shut down the air con", "turn off the air con", "shut down the air con"),
-          ("shut the air con off", "turn the air con off", "shut the air con off"),
           ("put the air con on", "turn the air con on", "put the air con on"),
           ("air con on", "turn on the air con", "had the air con on"),
           ("air con off", "turn off the air con", "had the air con off")]
@@ -448,8 +436,6 @@ def _sends(monkeypatch, hub, lane, said, agrees):
 # export of main's tree: the voice parse recorded here. Such a sentence is not in the climate grammar, so this PR never touches it;
 # it is accepted only when the parse is still EXACTLY main's (known, same as main).
 _MAIN_SAME = {
-    "don't shut the air con off": ("smart_home", "turn_off", "don't shut air con"),
-    "i already shut the air con off": ("smart_home", "turn_off", "i already shut air con"),
     "i already put the air con on": ("smart_home", "turn_on", "i already air con"),
     "don't air con on": ("smart_home", "turn_on", "don't air con"),
     "i already had the air con on": ("smart_home", "turn_on", "i already had air con"),
@@ -538,14 +524,9 @@ STUDY_AC_SWITCH = dict(AC_SWITCH, entity_id="switch.test_study_air_con", name="S
 
 
 @pytest.mark.parametrize("said, house, readable, agreeing_reply", [
-    # the only unit is in the study; the loft has none: the resolver says so, nothing sent
-    ("turn off the air con in the loft", (CLIMATE,), True, "The only one I can find is in the study. Set that one?"),
-    # a named room and a room table that cannot be read: the resolver says it cannot check, nothing sent
-    ("turn off the air con in the study", (CLIMATE, DEN_UNIT), False,
-     "I can't check which room each heater is in right now, so I haven't changed anything."),
     # two units and no room: the resolver asks which
     ("turn off the air con", (CLIMATE, DEN_UNIT), True, "Which room"),
-], ids=["unit_elsewhere", "rooms_unreadable", "two_units"])
+], ids=["two_units"])
 def test_peek_no_exemption_when_the_resolver_would_not_send_to_one_unit(monkeypatch, said, house, readable, agreeing_reply):
     hub = _Hub(monkeypatch, *house, LAMP, rooms_readable=readable)
     assert _arun(smart_home_service.resolves_to_climate("turn_off", skybridge_service.climate_switch(said)[1])) is False
@@ -559,25 +540,6 @@ def test_peek_no_exemption_when_the_resolver_would_not_send_to_one_unit(monkeypa
     assert out["spoken_summary"].startswith(agreeing_reply) and hub.sent == [], out
 
 
-def test_peek_a_room_with_a_unit_and_a_same_named_switch_is_the_switch(monkeypatch):
-    """"Study Air Con" (a switch) and "Study Air Conditioner" (a unit): the resolver picks the switch, so main's veto; with the
-    router agreeing the SWITCH is switched, as on main."""
-    hub = _Hub(monkeypatch, CLIMATE, STUDY_AC_SWITCH, LAMP)
-    said = "turn off the air con in the study"
-    assert _arun(smart_home_service.resolves_to_climate("turn_off", "study air con")) is False
-    assert _voice(said)["vetoed"] is True and _typed(said)[1] == "VETOED" and hub.sent == []
-    _voice(said, router=AGREES)
-    assert hub.sent and all(p["entity_id"] == STUDY_AC_SWITCH["entity_id"] for p in hub.sent)
-
-
-def test_control_peek_a_room_with_its_own_unit_is_exempt(monkeypatch):
-    hub = _Hub(monkeypatch, CLIMATE, DEN_UNIT, LAMP)
-    said = "turn off the air con in the study"
-    assert _arun(smart_home_service.resolves_to_climate("turn_off", "study air con")) is True
-    _voice(said)
-    assert hub.sent == _off("turn_off")
-
-
 HOMES = {
     "one_unit": (CLIMATE, LAMP),
     "two_units_two_rooms": (CLIMATE, DEN_UNIT, LAMP),
@@ -588,12 +550,11 @@ HOMES = {
 
 
 def test_peek_says_climate_iff_the_real_resolver_sends_to_climate_only(monkeypatch):
-    """Property over every grammar sentence (plus "in the loft", a room with no unit) in five invented homes, with no speaker
+    """Property over every grammar sentence in five invented homes, with no speaker
     room, the speaker in the den, and the speaker by the "Study Air Con" switch: the device check
     says "climate" exactly when the real resolver, run for real on the same action and device words, sends to climate units
     only (and at least one)."""
-    sentences = list(_grammar_sentences()) + [(s.replace(" in the study", " in the loft"), a) for s, a in _grammar_sentences()
-                                               if " in the study" in s]
+    sentences = list(_grammar_sentences())
     said_set = sorted({skybridge_service.climate_switch(s) for s, _ in sentences})
     bad = []
     runs = 0
@@ -609,7 +570,7 @@ def test_peek_says_climate_iff_the_real_resolver_sends_to_climate_only(monkeypat
                 real = bool(hub.sent) and all(str(p["entity_id"]).startswith("climate.") for p in hub.sent)
                 if peek != real:
                     bad.append((home, speaker_room, action, query, peek, list(hub.sent)))
-    assert len(said_set) == 36 and runs == 540 and bad == [], bad[:20]
+    assert len(said_set) == 12 and runs == 180 and bad == [], bad[:20]
 
 
 # ── the device check and the command get the SAME selection inputs (the speaker's room) ────────────────────────────────────
@@ -660,8 +621,7 @@ def test_the_check_and_the_command_get_identical_inputs(monkeypatch, lane):
 
 
 # ── who may use the new forms: the caller's home-control verdict, on EVERY entry point (fails closed) ──────────────────────────
-EVERY_FORM = ["start the air con", "stop the air con", "kill the aircon", "shut off the air con", "shut down the AC",
-              "shut the air con off", "put the air con on", "air con on", "air con off", "turn off the air con", "turn on the air con"]
+EVERY_FORM = [said for said, _ in skybridge_service.CLIMATE_SWITCH_ADVERTISED]
 
 
 def _room_spy(monkeypatch):
@@ -1051,10 +1011,9 @@ MAIN_CANON = {'typed_agree|turn off the air con': {'hub.climate': 1,
 
 _EXEMPT = {("voice_disagree", "turn on the air con"): "voice_agree|turn on the air con",
            ("voice_disagree", "turn off the air con"): "voice_agree|turn off the air con",
-           ("voice_disagree", "turn on the air con in the study"): "voice_agree|turn on the study air con",
            ("typed_disagree", "turn on the air con"): "typed_agree|turn on the air con",
            ("typed_disagree", "turn off the air con"): "typed_agree|turn off the air con",
-           ("typed_disagree", "turn on the air con in the study"): "typed_agree|turn on the study air con"}
+           }
 
 
 def _peek_ledger(action, query):
@@ -1106,3 +1065,93 @@ def test_mains_forms_make_exactly_mains_calls_on_every_lane():
         if got != dict(sorted(want.items())):
             bad.append((key, "main command + one check", want, "branch", got))
     assert len(MAIN_LEDGER) == 36 and bad == [], "\n".join(map(repr, bad))
+
+
+# ── every advertised form really works on every live path ──────────────────────────────────────────────────────────────────
+def _route(said):
+    """The ``/api/skybridge/resolve`` route function itself, for the panel (its caller check stubbed to "the panel")."""
+    import panel_principal as pp
+    from routers import skybridge as sky_route
+
+    async def allowed(*a, **k):
+        return True
+
+    async def no_mark(*a, **k):
+        return None
+
+    p = __import__("aircon_ledger")._Patch()
+    p.set(pp, "may_control_home", allowed)
+    p.set(pp, "mark_if_panel", no_mark)
+    try:
+        return _arun(sky_route.resolve_skybridge_command({"message": said}, user={"user_id": "guest", "role": "guest"},
+                                                         db=None, request=None), verdict=None)
+    finally:
+        p.undo()
+
+
+PATHS = ("voice_agree", "voice_disagree", "voice_veto_off", "typed_agree", "typed_disagree", "route")
+
+
+def _run_path(monkeypatch, path, said):
+    if path == "voice_veto_off":
+        monkeypatch.setenv("ZOE_SKYBRIDGE_ROUTER_VETO", "false")
+        try:
+            _voice(said)
+        finally:
+            monkeypatch.delenv("ZOE_SKYBRIDGE_ROUTER_VETO", raising=False)
+    elif path.startswith("voice"):
+        _voice(said, router=AGREES if path == "voice_agree" else None)
+    elif path.startswith("typed"):
+        _typed(said, monkeypatch, head_agrees=path == "typed_agree")
+    else:
+        _route(said)
+
+
+def _sweep(monkeypatch, sentences):
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    bad = []
+    for said, action in sentences:
+        for path in PATHS:
+            hub.sent.clear()
+            _run_path(monkeypatch, path, said)
+            if hub.sent != _off(action):
+                bad.append((path, said, list(hub.sent)))
+    return bad
+
+
+def test_every_advertised_form_switches_the_unit_on_every_live_path(monkeypatch):
+    """``skybridge_service.CLIMATE_SWITCH_ADVERTISED`` (the forms the docs and the PR name), and every other sentence the grammar
+    accepts, on voice (router agreeing / disagreeing / veto off), typed chat (head agreeing / disagreeing) and the resolve route:
+    an allowed caller's sentence switches the climate unit, in the right direction. A form that failed anywhere was taken out of
+    the grammar (the "shut" forms, "switch the air con on|off", "in the <room>", a closing "now")."""
+    advertised = list(skybridge_service.CLIMATE_SWITCH_ADVERTISED)
+    assert len(advertised) == 13 and all(skybridge_service.climate_switch(s) == (a, "air con") for s, a in advertised)
+    assert _sweep(monkeypatch, advertised) == []
+    assert _sweep(monkeypatch, list(_grammar_sentences())) == []
+
+
+@pytest.mark.parametrize("said", ["shut the air con off", "shut off the air con", "shut down the AC", "shut the air con down",
+                                  "please switch the air con on", "switch the air con off", "turn on the air con in the study",
+                                  "turn on the air con now"])
+def test_forms_that_did_not_work_on_every_path_are_not_in_the_grammar(said):
+    """Each of these failed to switch the unit on at least one live path (main's own parse keeps a word the resolver cannot
+    match: "shut air con", "air con in study", "air con now"), so it is not advertised and not accepted: main's reading."""
+    assert skybridge_service.climate_switch(said) is None
+
+
+@pytest.mark.parametrize("said, voice_main", [
+    ("shut the air con off", ("smart_home", "turn_off", "shut air con")), ("shut off the air con", None),
+    ("shut down the AC", None), ("shut the air con down", None),
+])
+def test_known_shut_forms_read_as_on_main(monkeypatch, said, voice_main):
+    """Known, same as main (measured on main): the "shut" forms are not this PR's. Main's voice parser reads only "shut the air
+    con off", with "shut" kept in the device words (the "shut in a device name" limit), and the typed detector reads none; on
+    every lane they read exactly as main reads them, and nothing new is sent by this PR."""
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    i = skybridge_service.classify_skybridge_intent(said, None)
+    assert ((i.domain, i.action, i.query) if i else None) == voice_main
+    assert intent_router.detect_intent(said, log_miss=False) is None
+    for path in PATHS:
+        hub.sent.clear()
+        _run_path(monkeypatch, path, said)
+        assert hub.sent == [], (path, said, hub.sent)
