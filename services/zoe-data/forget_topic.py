@@ -435,17 +435,24 @@ def _rows_words(rows: list, hidden: list) -> tuple:
     return memory_space._chain_words(taken), memory_space._chain_turns(taken)
 
 
-async def _erase_row_words(user_id: str, rows: list, plan: Any) -> int:
-    """The words behind each row a topic forget takes - its saved turn by id, its quote (``source_excerpt``) and its text - through
-    the row forget's per-row step (``provenance_answers._erase_history_words`` on ``memory_space._explained_for``, exactly as
+def _rows_explained(rows: list) -> list:
+    """``(explained row, its text)`` of each row a topic forget takes (``memory_space._explained_for``: its turn id and quote, as the
+    row forget builds it). Pure (run in ``_spend``, so no row's words are read on the loop past the forget's allowance)."""
+    import memory_space
+
+    return [(memory_space._explained_for(r.id, r), getattr(r, "text", "") or "") for r in rows]
+
+
+async def _erase_row_words(user_id: str, explained: list, plan: Any) -> int:
+    """The words behind each row a topic forget takes - its saved turn by id, its quote (``source_excerpt``) and its text, from
+    ``_rows_explained`` - through the row forget's per-row step (``provenance_answers._erase_history_words``, exactly as
     ``memory_space.forget_row`` runs it), then every words id the parked plan holds (``_apply_parked_words``). RAISES on a store
     failure (the forget is then not confirmed)."""
-    import memory_space
     import provenance_answers as pa
 
     n = 0
-    for r in rows:
-        n += await pa._erase_history_words(user_id, memory_space._explained_for(r.id, r), getattr(r, "text", "") or "")
+    for exp, text in explained:
+        n += await pa._erase_history_words(user_id, exp, text)
     return n + await pa._apply_parked_words(user_id, plan)
 
 
@@ -780,7 +787,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         # step (``provenance_answers._erase_history_words``, as ``memory_space.forget_row`` runs it for each history row). A corrected
         # earlier version ("I drink lapsang every morning") or a twin holds no topic word, so the topic match above never reaches the
         # turn it came from; without this its sentence stayed recallable and minable while the row went. Then every parked words id.
-        res.words_erased += await _erase_row_words(user_id, [*rows, *hidden_history], plan)
+        explained = await _spend(inline, len(rows) + len(hidden_history), _rows_explained, [*rows, *hidden_history])
+        res.words_erased += await _erase_row_words(user_id, explained, plan)
     except Exception as exc:  # noqa: BLE001
         plan.failed()
         logger.warning("forget_topic: words erase failed (%s)", type(exc).__name__)

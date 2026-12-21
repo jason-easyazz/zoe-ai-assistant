@@ -344,8 +344,12 @@ def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
         async def ok(self):
             oks.append(1)
 
-    async def plan_erase(*_a, **_k):
-        return _Plan()
+    class _WordsPlan(_Plan):          # a row's own words erase parks (and finishes) its own plan, as the row forget's does
+        async def ok(self):
+            pass
+
+    async def plan_erase(*_a, **k):
+        return _Plan() if "rows" in k else _WordsPlan()      # only the topic forget's own plan (its rows) is counted
 
     async def broken(*_a, **_k):
         raise memory_space.ChainIncomplete("could not read")
