@@ -3,7 +3,7 @@ resolver against a fake home hub (only the hub's listings and its one send are f
 
   1. a whole-utterance on / off that NAMES its device is not vetoed by a "chat" router verdict (the Skybridge gate and the typed
      keyword gate), while a sentence that only talks about switching something keeps the veto; who may switch it is unchanged;
-  2. "start / stop / shut off / kill the air con", a temperature in words, "fan mode";
+  2. "start / stop / shut off / kill the air con", a temperature in words;
   3. typed "put the air con on" switches the unit (it was a list add); "put milk on the list" stays a list add;
   4. a unit that reads ``unavailable`` is read ONCE more after a short wait (never blocking the event loop): back = the command
      goes through; still away = one plain sentence and nothing sent;
@@ -251,6 +251,128 @@ def test_a_trailing_question_mark_is_a_question_unless_it_is_a_polite_request(mo
     assert out["handled"] is True and hub.sent == [{"entity_id": UNIT, "action": "turn_on"}]
 
 
+# ── parity: no form this PR added is more permissive than main's own "turn on / off the air con" in the same frame ──────────────
+# (new form, main's equivalent form, past tense of the new form)
+_PAIRS = [("start the air con", "turn on the air con", "started the air con"),
+          ("stop the air con", "turn off the air con", "stopped the air con"),
+          ("kill the air con", "turn off the air con", "killed the air con"),
+          ("shut off the air con", "turn off the air con", "shut off the air con"),
+          ("shut down the air con", "turn off the air con", "shut down the air con"),
+          ("shut the air con off", "turn the air con off", "shut the air con off"),
+          ("put the air con on", "turn the air con on", "put the air con on"),
+          ("air con on", "turn on the air con", "had the air con on"),
+          ("air con off", "turn off the air con", "had the air con off")]
+_PAST_OF_MAIN = {"turn on the air con": "turned on the air con", "turn off the air con": "turned off the air con",
+                 "turn the air con off": "turned the air con off", "turn the air con on": "turned the air con on"}
+_FRAMES = ["{cmd}", "did you {cmd}", "don't {cmd}", "never {cmd}", "{cmd}?", "i already {past}", "{cmd} in ten minutes",
+           "{cmd} and tell me a joke", "{cmd} and play some music", "tell me if you {cmd}", "can you {cmd} please",
+           "he used to {cmd}", "why did you {cmd}"]
+
+
+def _parse_class(domain_action):
+    """none | turn_on | turn_off (a command) | other: the class of what a parser made of the words."""
+    if domain_action is None:
+        return "none"
+    domain, action = domain_action
+    return action if (domain == "smart_home" and action in ("turn_on", "turn_off")) else f"{domain}.{action}"
+
+
+def _rank(cls, allowed):
+    """How far the words get: 0 = nothing claimed / vetoed, 1 = a read or an answer that changes nothing, 2 = a command runs."""
+    if cls == "none" or not allowed:
+        return 0
+    return 2 if cls in ("turn_on", "turn_off") or cls.split(".")[-1].startswith("set_") else 1
+
+
+def _voice_outcome(said, router):
+    i = skybridge_service.classify_skybridge_intent(said, None)
+    cls = _parse_class((i.domain, i.action) if i is not None else None)
+    if i is None:
+        return cls, False
+    return cls, skybridge_service.skybridge_router_gate(said, i, router)[0] == "allow"
+
+
+def _typed_outcome(monkeypatch, said, head_agrees):
+    monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: head_agrees)
+    d = intent_router.detect_intent(said, log_miss=False)
+    cls = _parse_class((d.name, (d.slots or {}).get("action")) if d is not None else None)
+    if d is None:
+        return cls, False
+    return cls, fast_tiers.keyword_intent_allowed(d.name, said, lane="chat")
+
+
+# Sentences in these frames that main ITSELF already reads this way, measured on an export of main's tree (2026-12-21): the
+# voice parser's bare toggle (``_classify_smart_home``, "Bare toggle: lights on, fan off", ``(.+?)\s+(on|off)$``) reads a
+# negated / reported "... the air con off" whose verb its negation check does not list ("shut", "put", "had", none), and the
+# typed list add (``^put (.+)$``) reads "put the air con on <more>" as an item. Pre-existing on main, not this PR's forms: a
+# result here is accepted only when it is EXACTLY main's for that sentence and lane.
+_MAIN_SAME = {
+    "don't shut the air con off": ("voice", "turn_off"), "never shut the air con off": ("voice", "turn_off"),
+    "i already shut the air con off": ("voice", "turn_off"), "i already put the air con on": ("voice", "turn_on"),
+    "don't air con off": ("voice", "turn_off"), "don't air con on": ("voice", "turn_on"),
+    "never air con off": ("voice", "turn_off"), "never air con on": ("voice", "turn_on"),
+    "i already had the air con off": ("voice", "turn_off"), "i already had the air con on": ("voice", "turn_on"),
+    "put the air con on and tell me a joke": ("typed", "list_add.None"),
+    "put the air con on and play some music": ("typed", "list_add.None"),
+    "put the air con on in ten minutes": ("typed", "list_add.None"),
+}
+
+
+def _parity_violations(monkeypatch):
+    bad = []
+    for new, main_form, past in _PAIRS:
+        for frame in _FRAMES:
+            said_new = frame.format(cmd=new, past=past)
+            said_main = frame.format(cmd=main_form, past=_PAST_OF_MAIN[main_form])
+            for lane, agrees in (("voice", True), ("voice", False), ("typed", True), ("typed", False)):
+                if lane == "voice":
+                    router = _verdict("smart_home", head_top="smart_home") if agrees else _verdict()
+                    n, m = _voice_outcome(said_new, router), _voice_outcome(said_main, router)
+                else:
+                    n, m = _typed_outcome(monkeypatch, said_new, agrees), _typed_outcome(monkeypatch, said_main, agrees)
+                rn, rm = _rank(*n), _rank(*m)
+                if rn > rm or (rn == 2 and n[0] != m[0]):
+                    if _MAIN_SAME.get(said_new) == (lane, n[0]):
+                        continue                       # exactly main's reading of this very sentence (see _MAIN_SAME)
+                    bad.append((lane, "router agrees" if agrees else "router disagrees", said_new, n, said_main, m))
+    return bad
+
+
+def test_every_new_on_off_form_is_no_more_permissive_than_mains_turn_on_off(monkeypatch):
+    """For each frame (plain, question, negation, report, delay, two requests ...), by voice and typed, with the router agreeing
+    and disagreeing: a form this PR added never gets further than main's own "turn on / off the air con" in the same frame,
+    and when both run they run in the same direction."""
+    bad = _parity_violations(monkeypatch)
+    assert bad == [], "\n".join(map(repr, bad))
+
+
+# number words: exactly the digit setpoint main already parses, in every frame (the words are only rewritten to digits)
+@pytest.mark.parametrize("frame", _FRAMES)
+def test_temperature_words_parse_exactly_as_the_digits_do(frame):
+    for words, digits in (("set the air con to twenty three", "set the air con to 23"),
+                          ("set the air con to twenty two and a half", "set the air con to 22.5")):
+        said_w, said_d = frame.format(cmd=words, past=words), frame.format(cmd=digits, past=digits)
+        w, d = skybridge_service.classify_skybridge_intent(said_w, None), skybridge_service.classify_skybridge_intent(said_d, None)
+        assert (w and (w.domain, w.action, getattr(w, "degrees", None))) == (d and (d.domain, d.action, getattr(d, "degrees", None))), \
+            (said_w, said_d)
+        tw, td = intent_router.detect_intent(said_w, log_miss=False), intent_router.detect_intent(said_d, log_miss=False)
+        assert (tw and (tw.name, tw.slots)) == (td and (td.name, td.slots)), (said_w, said_d)
+
+
+# the indoor-temperature read is a READ in every frame: never a command, nothing ever sent
+@pytest.mark.parametrize("frame", ["{q}", "don't tell me {q}", "never mind {q}", "{q} in ten minutes", "{q} and turn on the lights"])
+def test_the_indoor_read_never_becomes_a_command(monkeypatch, frame):
+    hub = _Hub(monkeypatch, [_unit(), LAMP])
+    said = frame.format(q="what's the temperature in the house")
+    i = skybridge_service.classify_skybridge_intent(said, None)
+    main_like = skybridge_service.classify_skybridge_intent(frame.format(q="what's the weather"), None)
+    assert i is None or i.action == "indoor_temperature" or (main_like is not None and i.domain == main_like.domain), (said, i)
+    if i is not None and i.action == "indoor_temperature":
+        out = _voice(said)
+        assert out["intent"]["action"] == "indoor_temperature"
+    assert hub.sent == [] or said.endswith("lights"), (said, hub.sent)
+
+
 @pytest.mark.parametrize("said", ["turn on the air con", "stop the air con"])
 def test_a_caller_who_may_not_drive_the_house_is_still_refused_on_the_exempted_path(monkeypatch, said):
     hub = _Hub(monkeypatch, [_unit(), LAMP])
@@ -345,13 +467,21 @@ def test_number_words_elsewhere_are_untouched():
     assert skybridge_service._spoken_degrees(" set the air con to twenty three ") == " set the air con to 23 "
 
 
-@pytest.mark.parametrize("said, mode", [("air con fan mode", "fan_only"), ("set the air con fan mode", "fan_only"),
-                                        ("put the AC in cool mode", "cool")])
-def test_mode_named_with_the_word_mode(monkeypatch, said, mode):
+@pytest.mark.parametrize("said", ["is the air con in heat mode?", "is the air con in cool mode?"])
+def test_a_mode_question_reads_as_on_main(monkeypatch, said):
+    """Main claims neither (measured on main's tree): no parse by voice or typed, nothing sent, whatever the router says."""
+    hub = _Hub(monkeypatch, [_unit(state="off", on=False)])
+    assert skybridge_service.classify_skybridge_intent(said, None) is None
+    assert intent_router.detect_intent(said, log_miss=False) is None
+    assert _voice(said, router=_verdict("smart_home", head_top="smart_home"))["handled"] is False
+    assert hub.sent == []
+
+
+def test_control_a_mode_command_reads_as_on_main(monkeypatch):
+    """Control: main's own mode command still sets the mode."""
     hub = _Hub(monkeypatch, [_unit()])
-    out = _voice(said)
-    assert out["handled"] is True
-    assert hub.sent == [{"entity_id": UNIT, "action": "set_hvac_mode", "data": {"hvac_mode": mode}}], said
+    _voice("set the air con to fan mode", router=_verdict("smart_home", head_top="smart_home"))
+    assert hub.sent == [{"entity_id": UNIT, "action": "set_hvac_mode", "data": {"hvac_mode": "fan_only"}}]
 
 
 def test_fan_speed_keeps_its_own_shape():

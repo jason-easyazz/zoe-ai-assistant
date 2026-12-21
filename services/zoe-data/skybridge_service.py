@@ -3772,10 +3772,6 @@ _CLIMATE_ONOFF_RES = (
     re.compile(_CLIMATE_LEAD + r"shut\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})" + r"\s+(?P<off>off|down)"
                + _CLIMATE_TAIL),
 )
-# A MODE named with the word "mode": "air con fan mode", "set the air con fan mode", "put the AC in cool mode".
-_CLIMATE_MODE_NAMED_RE = re.compile(
-    _CLIMATE_LEAD + rf"(?:{_CLIMATE_VERB})?(?P<dev>{_AIRCON_PHRASE})\s+(?:(?:to|on|in|into|onto)\s+)?"
-    r"(?P<mode>cool(?:ing)?|heat(?:ing)?|dry|fan(?:\s+only)?|auto(?:matic)?)\s+mode" + _CLIMATE_TAIL)
 # A temperature in words ("set the air con to twenty three", "twenty two and a half degrees"): 10 to 39, read as digits.
 _SPOKEN_UNITS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9}
 _SPOKEN_TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
@@ -3923,10 +3919,6 @@ def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
         return ClimateIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),
                                setting=_FAN_MODE_OF[m.group("fan")])
     m = _CLIMATE_MODE_RE.match(text)
-    if m:
-        return ClimateIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
-                               setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
-    m = _CLIMATE_MODE_NAMED_RE.match(text)
     if m:
         return ClimateIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
                                setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
