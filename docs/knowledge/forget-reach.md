@@ -166,7 +166,8 @@ is said only when the word match AND recall (the packet's own semantic search, t
 bar) find nothing. What recall serves under other words is read back, at most three, and never erased on a recall hit alone: the
 member's next forget in those words takes it, or the row's forget under "What Zoe knows about you". When the strict match DID find rows, their reworded
 siblings go too, by the topic word match only. A recall search that fails is never read as "nothing served" (the forget path
-searches with `strict=True`). A true name keeps the strict entity forget. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
+searches with `strict=True`). A true name keeps the strict entity forget; when it matches nothing its reply is checked against recall the same way, and so is
+the voice "forget that I ..." (`memories_voice`). A private-class row is never read out. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
 
 ## Calendar events (2026-12-13)
 
