@@ -116,62 +116,71 @@ def _gates_on(monkeypatch):
     monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: False)     # the typed head disagrees with everything
 
 
-# ── 1. a named on / off is not vetoed by a chat verdict ──────────────────────────────────────────────────────────────────────
-NAMED = [("turn on the air con", UNIT, "turn_on"), ("turn the AC off", UNIT, "turn_off"),
-         ("switch off the reading lamp", LAMP["entity_id"], "turn_off"), ("reading lamp on please", LAMP["entity_id"], "turn_on"),
-         ("could you turn on the air conditioner", UNIT, "turn_on")]
+# ── 1. a plain air-con on / off is not vetoed by a chat verdict; every other device is exactly main's ─────────────────────────
+CLIMATE = [("turn on the air con", "turn_on"), ("turn the AC off", "turn_off"), ("could you turn on the air conditioner", "turn_on"),
+           ("stop the air con please", "turn_off"), ("switch off the aircon", "turn_off")]
 
 
-@pytest.mark.parametrize("said, eid, action", NAMED)
-def test_chat_verdict_does_not_veto_a_named_on_off_by_voice(monkeypatch, caplog, said, eid, action):
-    hub = _Hub(monkeypatch, [_unit(state="off", on=False), LAMP])
+@pytest.mark.parametrize("said, action", CLIMATE)
+def test_chat_verdict_does_not_veto_an_air_con_on_off_by_voice(monkeypatch, caplog, said, action):
+    hub = _Hub(monkeypatch, [_unit(state="off" if action == "turn_on" else "cool", on=action == "turn_off"), LAMP])
     caplog.set_level(logging.INFO, logger="skybridge_service")
     out = _voice(said)
     assert out["handled"] is True and not out.get("vetoed"), said
-    assert hub.sent == [{"entity_id": eid, "action": action}], said
-    assert "decision=allow reason=named_device_switch" in caplog.text
+    assert hub.sent == [{"entity_id": UNIT, "action": action}], said
+    assert "decision=allow reason=climate_switch" in caplog.text
 
 
-@pytest.mark.parametrize("said, eid, action", NAMED[:3])
-def test_head_does_not_veto_a_named_on_off_typed(monkeypatch, said, eid, action):
-    hub = _Hub(monkeypatch, [_unit(state="off", on=False), LAMP])
+@pytest.mark.parametrize("said, action", CLIMATE)
+def test_head_does_not_veto_an_air_con_on_off_typed(monkeypatch, said, action):
+    hub = _Hub(monkeypatch, [_unit(state="off" if action == "turn_on" else "cool", on=action == "turn_off"), LAMP])
     intent, reply = _typed(said)
     assert intent is not None and intent.name == "smart_home" and reply != "VETOED", said
-    assert hub.sent == [{"entity_id": eid, "action": action}], said
+    assert hub.sent == [{"entity_id": UNIT, "action": action}], said
 
 
-CHATTY = ["he used to turn on the air con", "my brother always forgets to turn off the lamp",
-          "turn off the lights in ten minutes", "switch it off"]
+# Every other device: main's behaviour under a chat verdict, by voice and typed (the two sentences of the P1 finding included).
+# (said, parsed by the voice parser, claimed by the typed detector as a home command): each expectation is the input's own.
+MAIN_VETOED = [("switch off the reading lamp", True, True), ("reading lamp on please", True, False),
+               ("turn off the lights", True, True), ("don't turn the light off", False, True),
+               ("never turn the lights off", False, True)]
+# Negated, questioned, reported, delayed and two-request air-con sentences: never exempted.
+REFUSED = [
+    ("don't turn the air con off", False, False), ("never turn off the air con", False, False),
+    ("do not switch the air conditioner on", False, False), ("did you turn off the air con", True, False),
+    ("he turned on the air con", False, False), ("he used to turn on the air con", True, False),
+    ("turn off the air con in ten minutes", True, True), ("turn on the air con and the lights", True, True),
+    ("air con off, lights on", True, True), ("can you tell me if the air con is on", True, False),
+]
 
 
-@pytest.mark.parametrize("said", CHATTY)
-def test_a_sentence_that_only_contains_the_words_keeps_the_veto(monkeypatch, said):
-    """The parser claims each of these (an unanchored switch, a delay, a pronoun), and the chat verdict still sends it on."""
+@pytest.mark.parametrize("said, voice_parses, typed_claims", MAIN_VETOED + REFUSED)
+def test_everything_but_a_plain_air_con_on_off_keeps_mains_veto(monkeypatch, said, voice_parses, typed_claims):
+    """Under a disagreeing router: a parsed turn is vetoed (as on main), an unparsed one is never claimed, and nothing is sent."""
     hub = _Hub(monkeypatch, [_unit(), LAMP])
+    assert skybridge_service.climate_switch(said) is False, said
     intent = skybridge_service.classify_skybridge_intent(said, None)
-    assert intent is not None and intent.domain == "smart_home", said       # the parse fires: the gate is what decides
+    assert (intent is not None and intent.domain == "smart_home") is voice_parses, (said, intent)
     out = _voice(said)
-    assert out["handled"] is False and out.get("vetoed") is True, said
+    assert out["handled"] is False and bool(out.get("vetoed")) is voice_parses, said
+    typed = intent_router.detect_intent(said, log_miss=False)
+    assert (typed is not None and typed.name == "smart_home") is typed_claims, (said, typed)
+    assert _typed(said)[1] == ("VETOED" if typed_claims else None), said
     assert hub.sent == []
 
 
-def test_control_the_same_chatty_sentence_runs_when_the_router_agrees(monkeypatch):
-    """Control for the test above: with a smart_home verdict the same path DOES reach the hub, so the veto is what stopped it."""
-    hub = _Hub(monkeypatch, [_unit(state="off", on=False), LAMP])
-    out = _voice("he used to turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
-    assert out["handled"] is True and hub.sent == [{"entity_id": UNIT, "action": "turn_on"}]
-
-
-@pytest.mark.parametrize("said", ["turn off the lights in ten minutes", "switch it off", "turn on the lamp and tell me a joke"])
-def test_typed_delayed_pronoun_and_two_request_commands_are_still_gated(said):
-    """Each is claimed by the typed detector as a home command, and the head (which disagrees) still decides it."""
-    intent = intent_router.detect_intent(said, log_miss=False)
-    assert intent is not None and intent.name == "smart_home", said
-    assert fast_tiers.keyword_intent_allowed("smart_home", said, lane="chat") is False, said
-
-
-def test_control_typed_named_on_off_is_allowed_by_the_same_gate():
-    assert fast_tiers.keyword_intent_allowed("smart_home", "turn off the lights", lane="chat") is True
+@pytest.mark.parametrize("said, sent", [("did you turn off the air con", {"entity_id": UNIT, "action": "turn_off"}),
+                                        ("don't turn the light off", {"entity_id": LAMP["entity_id"], "action": "turn_off"})])
+def test_control_the_same_parse_runs_when_the_router_agrees(monkeypatch, said, sent):
+    """Control: these ARE parsed as an off (voice / typed), so the router's veto is what keeps them from running."""
+    lamp_on = dict(LAMP, on=True, state="on")
+    hub = _Hub(monkeypatch, [_unit(), lamp_on])
+    if said.startswith("did"):
+        _voice(said, router=_verdict("smart_home", head_top="smart_home"))
+    else:
+        monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: True)
+        _typed(said)
+    assert hub.sent == [sent], said
 
 
 @pytest.mark.parametrize("said", ["turn on the air con", "stop the air con"])
@@ -201,50 +210,30 @@ def test_the_devices_who_may_use_setting_still_decides_on_the_exempted_path(monk
     assert reply == kernel_door.Refused("adults_only").line() and len(tried) == 2
 
 
-# (said, the typed detector's intent name: every one of these is PARSED by the voice parser, so the voice gate always decides it;
-# "lights and fan off" is refused by the typed detector before its gate, so that lane never reaches a device at all)
-TWO_REQUESTS = [("lights off and fan on", "smart_home"), ("turn on the light and turn off the fan", "smart_home"),
-                ("fan on, lights off", "smart_home"), ("turn off the reading lamp then turn on the air con", "smart_home"),
-                ("lights and fan off", None)]
+@pytest.mark.parametrize("said", ["don't turn the air con off", "dont turn off the ac", "do not switch the air conditioner on",
+                                  "never turn off the air con", "stop turning the air con off", "did you turn off the air con",
+                                  "he turned on the air con", "turn on the air con and the lights",
+                                  "turn off the air con in ten minutes"])
+def test_the_refusals_hold_on_their_own(said):
+    """The refusal step by itself (the closed grammar is the first line and already admits none of these)."""
+    assert skybridge_service._switch_refused(said) is True, said
 
 
-@pytest.mark.parametrize("said, typed_name", TWO_REQUESTS)
-def test_two_switch_clauses_are_never_exempted(monkeypatch, said, typed_name):
-    """Two requests (or several devices the two parsers need not read alike) keep the router's veto on BOTH lanes: a part of
-    the request, or the wrong direction, must never run on a chat verdict."""
-    hub = _Hub(monkeypatch, [_unit(), LAMP])
-    assert skybridge_service.named_device_switch(said) is False, said
-    intent = skybridge_service.classify_skybridge_intent(said, None)
-    assert intent is not None and intent.domain == "smart_home", said          # the voice parse fires: the gate decides
-    decision, reason, *_ = skybridge_service.skybridge_router_gate(said, intent, _verdict())
-    assert (decision, reason) == ("veto", "router_chat"), said
-    out = _voice(said)
-    assert out["handled"] is False and out.get("vetoed") is True, said
-    typed = intent_router.detect_intent(said, log_miss=False)
-    assert (typed.name if typed is not None else None) == typed_name, said
-    if typed_name == "smart_home":                  # the parametrized expectation, not the detector's own output, picks this
-        assert fast_tiers.keyword_intent_allowed("smart_home", said, lane="chat") is False, said
-    else:                                           # refused before the gate: the typed lane runs nothing for it
-        assert _typed(said) == (None, None), said
-    assert hub.sent == []
+@pytest.mark.parametrize("said", ["turn off the air con", "stop the air con", "air con on please"])
+def test_control_the_refusals_pass_a_plain_command(said):
+    assert skybridge_service._switch_refused(said) is False, said
 
 
-@pytest.mark.parametrize("said", ["lights off", "turn on the light, please", "hey zoe, turn off the fan",
-                                  "stop the air con", "shut off the air conditioner"])
-def test_control_one_switch_clause_still_passes(said):
-    """Control: one clause, polite frame and all, is still exempted."""
-    assert skybridge_service.named_device_switch(said) is True, said
-
-
-@pytest.mark.parametrize("said", ["turn off the lights in ten minutes", "turn on the air con at 7", "switch on the fan tonight",
-                                  "turn the lamp off later", "turn on the air con after an hour"])
+@pytest.mark.parametrize("said", ["turn the lamp off later", "turn on the air con at 7", "switch on the air con tonight",
+                                  "turn on the air con after an hour", "turn off the air con in ten minutes"])
 def test_a_command_for_later_is_never_exempted(said):
-    assert skybridge_service.named_device_switch(said) is False, said
+    assert skybridge_service.climate_switch(said) is False, said
 
 
-def test_control_a_room_after_the_device_is_still_exempted():
-    """Control: "in the kitchen" is a room, not a time - the same tail shape still passes."""
-    assert skybridge_service.named_device_switch("turn on the light in the kitchen") is True
+@pytest.mark.parametrize("said", ["air con off", "turn on the AC, please", "hey zoe, turn off the air con", "shut the a.c. off",
+                                  "turn on the air con in the study"])
+def test_control_plain_air_con_forms_pass(said):
+    assert skybridge_service.climate_switch(said) is True, said
 
 
 # ── 2. the missing verbs and numbers ─────────────────────────────────────────────────────────────────────────────────────────
@@ -348,12 +337,13 @@ def test_back_on_the_re_read_the_command_goes_through(monkeypatch, said, sent):
     assert "isn't connected" not in out["spoken_summary"]
 
 
-@pytest.mark.parametrize("said", ["turn on the air con", "set the air con to 23", "turn off the reading lamp"])
-def test_still_away_is_one_plain_sentence_and_nothing_sent(monkeypatch, said):
+@pytest.mark.parametrize("said, name", [("turn on the air con", NAME), ("set the air con to 23", NAME),
+                                        ("turn off the reading lamp", "Reading Lamp")])
+def test_still_away_is_one_plain_sentence_and_nothing_sent(monkeypatch, said, name):
+    monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: True)       # the head agrees: the gate is not under test here
     lamp_off = dict(LAMP, **OFFLINE)
     hub = _Hub(monkeypatch, [_unit(**OFFLINE), lamp_off])
     out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
-    name = "Reading Lamp" if "lamp" in said else NAME
     assert out["spoken_summary"] == f"{name} isn't connected right now, so I haven't changed anything.", said
     assert hub.sent == []
     _, reply = _typed(said)

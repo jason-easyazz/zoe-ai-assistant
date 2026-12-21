@@ -387,10 +387,10 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
         if intent_name == "smart_home" and slots.get("action") in ("turn_on", "turn_off"):
             import skybridge_service as _sb
 
-            if _sb.named_device_switch(text):
-                # a whole-utterance on / off that NAMES its device ("turn on the air con"): the same exemption as the Skybridge
-                # gate's; who may switch it is still decided by the resolver and the one sender
-                logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=named_device_switch", lane, intent_name)
+            if _sb.climate_switch(text):
+                # a plain on / off of the AIR CON ("turn on the air con"), the same closed grammar as the Skybridge gate's;
+                # who may switch it is still decided by the resolver and the one sender
+                logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=climate_switch", lane, intent_name)
                 return True
         if intent_name == "smart_home" and slots.get("entity_ids"):
             # "turn it off" where "it" RESOLVED to the device this person controlled in this conversation (only
