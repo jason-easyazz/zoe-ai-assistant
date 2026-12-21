@@ -1487,6 +1487,9 @@ def detect_intent(
     ]:
         m = re.match(pattern, lt)
         if m:
+            _put = re.match(r"^(?:(?:can|could) you |please )?put (.+)$", lt)
+            if _put and _device_on_off(_put.group(1)):
+                continue            # "put the air con on and tell me the list": a device and its on / off, not this list's item
             item, lst = _sanitize_list_item(m.group(1)), m.group(2).strip()
             if not _list_item_ok(item):
                 continue            # a sentence, not an item: never stored, never claimed
@@ -3170,12 +3173,18 @@ def _sanitize_list_item(raw: str) -> str:
     return clean_item_text(item.strip())
 
 
+#: the put's own DESTINATION is a list ("the fan on the list", "... onto my shopping list"): one clause, no connective before it.
+#: A "list" in another clause ("... and list the options", "... and put milk on the shopping list") is not where THIS goes.
+_LIST_DESTINATION_RE = re.compile(r"^(?:(?!\b(?:and|then|but|also|plus)\b)[^,;&])+?\s(?:on|onto|to|in)\s+(?:the|my|our)\s+"
+                                  r"(?:[a-z'-]+\s+){0,2}?list(?:\s+please)?\s*[.!?]*$", re.IGNORECASE)
+
+
 def _device_on_off(words: str) -> bool:
     """Do ``words`` (what follows "put") open with a household device the smart-home parser knows, of any kind, and then its
     on / off ("the air con on and tell me a joke", "the fan off in ten minutes")? Then "put <words>" is not a list item. Pure;
     "milk on the list" and "eggs and bread on the shopping list" name no device."""
-    if re.search(r"\blists?\b", words or ""):
-        return False
+    if _LIST_DESTINATION_RE.search(words or ""):
+        return False                # the list IS where it goes ("put the fan on the list"): a list add, as on main
     import skybridge_service as _sky
 
     m = re.match(r"^\s*(?:(?:the|my|our)\s+)?(?P<dev>(?:[a-z'/.-]+\s+){0,3}?[a-z'/.-]+)\s+(?:on|off)\b", (words or "").lower())

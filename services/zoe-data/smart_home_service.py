@@ -1302,9 +1302,11 @@ async def resolve_smart_home(
     only to break an otherwise-ambiguous bare singular ("the light") — see
     `_select_targets`. None/empty leaves every decision exactly as it was.
 
-    ``peek`` / ``climate_only`` (an on / off only; ``resolves_to_climate``): once the targets of an on / off are chosen, ``peek``
-    returns ``{"peek_climate": <every target is a climate unit>}`` and sends nothing; ``climate_only`` goes on only when every
-    target is a climate unit, and is otherwise not Zoe's turn (``_not_a_device_command``), nothing sent.
+    ``peek`` / ``climate_only`` (an on / off only; ``resolves_to_climate``): the SAME selection as the command, to the point where
+    its targets are final; there ``peek`` returns ``{"peek_climate": <the targets are one unambiguous set of climate units>}`` and
+    sends nothing, and ``climate_only`` goes on only in that case (otherwise not Zoe's turn, ``_not_a_device_command``). Any
+    earlier answer (a question, a refusal, a room that cannot be checked, nothing found) is returned as it is: for ``peek``,
+    "not climate". The availability check after that point is the command's own (an offline unit is said, nothing sent).
     """
     action = getattr(intent, "action", "status")
     query = (getattr(intent, "query", "") or "").strip()
@@ -1481,8 +1483,6 @@ async def resolve_smart_home(
                 return _not_a_device_command()
             if units:
                 devices, wants_climate = devices + units, True
-                if peek:
-                    return {"peek_climate": True}     # the targets are among these climate units, or Zoe asks which of them
                 rooms = await _rooms_of({str(d.get("entity_id")) for d in units}) if _climate_words(query) else {}
                 if rooms is None:      # a named room that cannot be checked: nothing is sent
                     return _result(ROOMS_UNREADABLE, _home_card(devices, scenes, status="Home", summary="Rooms unavailable."), action)
@@ -1496,8 +1496,11 @@ async def resolve_smart_home(
                     return _result(_which_room(targets, rooms),
                                    _home_card(devices, scenes, status="Home", summary="Which one?"), action)
         if peek or climate_only:
-            # the device the words RESOLVE to decides, never the words (a switch named "Air Con" is a switch)
-            all_climate = bool(targets) and all(d.get("domain") == "climate" for d in targets)
+            # the device the words RESOLVE to decides, never the words (a switch named "Air Con" is a switch). This is the ONE
+            # point where this resolver's own selection is final: every question, refusal, room that cannot be checked or "not in
+            # that room" above has already returned (without ``peek_climate``, so the peek reads it as "not climate"), and an
+            # ambiguous choice ("which one?") is not a target either.
+            all_climate = bool(targets) and not ambiguous and all(d.get("domain") == "climate" for d in targets)
             if peek:
                 return {"peek_climate": all_climate}
             if not all_climate:

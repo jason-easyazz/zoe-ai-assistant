@@ -53,7 +53,7 @@ class _Hub:
     """The home hub, faked: ``devices`` is the house (climate units come only from the climate listing, as on the real
     bridge), every listing is counted and every command the turn SENDS is recorded at ``_ha_post``, the one sender's far edge."""
 
-    def __init__(self, monkeypatch, *devices, real_post=False):
+    def __init__(self, monkeypatch, *devices, real_post=False, rooms_readable=True):
         self.devices = [dict(d) for d in devices]
         self.reads = 0
         self.sent: list = []
@@ -70,7 +70,7 @@ class _Hub:
             return []
 
         async def rooms_of(ids):
-            return {}
+            return {} if rooms_readable else None       # None = the room table cannot be read
 
         async def post(path, payload, **asked):
             self.sent.append(payload)
@@ -487,6 +487,32 @@ def test_c_control_real_commands_still_run(monkeypatch, said, entity, action):
 
 
 # ── D. a device and its on / off is never a typed list item ──────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("said", ["put the air con on and list the options", "put the air con on and tell me the list",
+                                  "put the air con on and put milk on the shopping list", "put the air con on and buy groceries",
+                                  "put the air con on and add a note", "put the air con on shopping"])
+def test_d_a_later_list_word_does_not_make_it_a_list_add(monkeypatch, said):
+    """Only the put's OWN destination counts ("<thing> on the list"); a "list" / "shopping" / "groceries" / "note" in another
+    clause or after the on / off does not defeat the guard (main read the first, third and later ones as list adds)."""
+    hub = _Hub(monkeypatch, CLIMATE, LAMP, FAN)
+    t = intent_router.detect_intent(said, log_miss=False)
+    assert t is None, (said, t)
+    _typed(said, monkeypatch, head_agrees=True)
+    assert hub.sent == []
+
+
+# (said, typed detect measured on main): main's reading is kept. ("put it on my list" names no item, main claims nothing.)
+@pytest.mark.parametrize("said, typed", [
+    ("put milk on the list", ("list_add", {"item": "milk", "list_type": "shopping"})),
+    ("put eggs and bread on the shopping list", ("list_add", {"item": "eggs and bread", "list_type": "shopping"})),
+    ("put the fan on my shopping list", ("list_add", {"item": "the fan", "list_type": "shopping"})),
+    ("put the lamp on the list please", ("list_add", {"item": "the lamp", "list_type": "shopping"})),
+    ("put it on my list", None),
+])
+def test_d_control_a_list_destination_is_still_a_list_add(said, typed):
+    t = intent_router.detect_intent(said, log_miss=False)
+    assert ((t.name, t.slots) if t else None) == typed
+
+
 @pytest.mark.parametrize("said, main_item", [
     ("put the air con on and tell me a joke", "the air con on and tell me a joke"),
     ("put the air con on in ten minutes", "the air con on in ten minutes"),
@@ -507,3 +533,90 @@ def test_d_a_device_and_its_on_off_is_not_a_list_item(monkeypatch, said, main_it
 def test_d_control_list_adds_stay_list_adds(said, item):
     t = intent_router.detect_intent(said, log_miss=False)
     assert t is not None and t.name == "list_add" and t.slots["item"] == item, (said, t)
+
+
+# ── the device check is the resolver's FINAL choice: a question, a refusal or "not there" is never an exemption ──────────────
+DEN_UNIT = dict(CLIMATE, entity_id="climate.test_den_unit", name="Den Air Conditioner")
+STUDY_AC_SWITCH = dict(AC_SWITCH, entity_id="switch.test_study_air_con", name="Study Air Con")
+
+
+@pytest.mark.parametrize("said, house, readable, agreeing_reply", [
+    # the only unit is in the study; the loft has none: the resolver says so, nothing sent
+    ("turn off the air con in the loft", (CLIMATE,), True, "The only one I can find is in the study. Set that one?"),
+    # a named room and a room table that cannot be read: the resolver says it cannot check, nothing sent
+    ("turn off the air con in the study", (CLIMATE, DEN_UNIT), False,
+     "I can't check which room each heater is in right now, so I haven't changed anything."),
+    # two units and no room: the resolver asks which
+    ("turn off the air con", (CLIMATE, DEN_UNIT), True, "Which room"),
+], ids=["unit_elsewhere", "rooms_unreadable", "two_units"])
+def test_peek_no_exemption_when_the_resolver_would_not_send_to_one_unit(monkeypatch, said, house, readable, agreeing_reply):
+    hub = _Hub(monkeypatch, *house, LAMP, rooms_readable=readable)
+    assert asyncio.run(smart_home_service.resolves_to_climate("turn_off", skybridge_service.climate_switch(said)[1])) is False
+    out = _voice(said)
+    assert out["vetoed"] is True and out["gate"]["reason"] == "router_chat", out          # main's veto
+    assert _typed(said)[1] == "VETOED"
+    assert hub.sent == []
+    # control: the real resolver, run for real on the same device words, answers without sending (its question / refusal)
+    intent = skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_off", query=skybridge_service.climate_switch(said)[1])
+    out = asyncio.run(smart_home_service.resolve_smart_home(intent))
+    assert out["spoken_summary"].startswith(agreeing_reply) and hub.sent == [], out
+
+
+def test_peek_a_room_with_a_unit_and_a_same_named_switch_is_the_switch(monkeypatch):
+    """"Study Air Con" (a switch) and "Study Air Conditioner" (a unit): the resolver picks the switch, so main's veto; with the
+    router agreeing the SWITCH is switched, as on main."""
+    hub = _Hub(monkeypatch, CLIMATE, STUDY_AC_SWITCH, LAMP)
+    said = "turn off the air con in the study"
+    assert asyncio.run(smart_home_service.resolves_to_climate("turn_off", "study air con")) is False
+    assert _voice(said)["vetoed"] is True and _typed(said)[1] == "VETOED" and hub.sent == []
+    _voice(said, router=AGREES)
+    assert hub.sent and all(p["entity_id"] == STUDY_AC_SWITCH["entity_id"] for p in hub.sent)
+
+
+def test_control_peek_a_room_with_its_own_unit_is_exempt(monkeypatch):
+    hub = _Hub(monkeypatch, CLIMATE, DEN_UNIT, LAMP)
+    said = "turn off the air con in the study"
+    assert asyncio.run(smart_home_service.resolves_to_climate("turn_off", "study air con")) is True
+    _voice(said)
+    assert hub.sent == _off("turn_off")
+
+
+HOMES = {
+    "one_unit": (CLIMATE, LAMP),
+    "two_units_two_rooms": (CLIMATE, DEN_UNIT, LAMP),
+    "unit_and_same_named_switch": (CLIMATE, STUDY_AC_SWITCH, LAMP),
+    "switch_named_air_con": (AC_SWITCH, LAMP),
+    "no_climate_unit": (LAMP, FAN),
+}
+
+
+def test_peek_says_climate_iff_the_real_resolver_sends_to_climate_only(monkeypatch):
+    """Property over every grammar sentence (plus "in the loft", a room with no unit) in five invented homes: the device check
+    says "climate" exactly when the real resolver, run for real on the same action and device words, sends to climate units
+    only (and at least one)."""
+    sentences = list(_grammar_sentences()) + [(s.replace(" in the study", " in the loft"), a) for s, a in _grammar_sentences()
+                                               if " in the study" in s]
+    said_set = sorted({skybridge_service.climate_switch(s) for s, _ in sentences})
+    bad = []
+    for home, devices in HOMES.items():
+        hub = _Hub(monkeypatch, *devices)
+        for action, query in said_set:
+            peek = asyncio.run(smart_home_service.resolves_to_climate(action, query))
+            hub.sent.clear()
+            intent = skybridge_service.SkybridgeIntent(domain="smart_home", action=action, query=query)
+            asyncio.run(smart_home_service.resolve_smart_home(intent))
+            real = bool(hub.sent) and all(str(p["entity_id"]).startswith("climate.") for p in hub.sent)
+            if peek != real:
+                bad.append((home, action, query, peek, list(hub.sent)))
+    assert len(said_set) == 36 and bad == [], bad[:20]
+
+
+@pytest.mark.parametrize("said, sent", [("turn on the do not turn light", [{"entity_id": "light.test_do_not_turn", "action": "turn_on"}]),
+                                        ("don't turn on the lamp", [])])
+def test_c_a_device_named_with_refusal_words_still_works(monkeypatch, said, sent):
+    """The refusal reads a clause's OPENING only: a device NAMED "Do Not Turn Light" is switched; "don't turn on the lamp" is
+    still refused (both measured: the first is refused by main's anywhere-in-the-sentence check)."""
+    hub = _Hub(monkeypatch, dict(DND, entity_id="light.test_do_not_turn", name="Do Not Turn Light"), LAMP)
+    assert command_shapes.switch_refused(said) is (not sent)
+    _voice(said, router=AGREES)
+    assert hub.sent == sent
