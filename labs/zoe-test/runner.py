@@ -348,12 +348,42 @@ def cmd_check_sealed(a) -> int:
     return 0
 
 
+def private_dir(d: Path) -> None:
+    """Create ``d`` and any missing parents with mode 0700 at creation (never wider, whatever the umask), fix the mode of
+    ``d`` itself if it already existed, and verify nothing outside the owner can enter it."""
+    d = Path(d)
+    missing = []
+    p = d
+    while not p.exists():
+        missing.append(p)
+        p = p.parent
+    for m in reversed(missing):
+        try:
+            os.mkdir(m, 0o700)
+        except FileExistsError:
+            pass
+    os.chmod(d, 0o700)
+    for m in [d, *missing]:
+        if os.stat(m).st_mode & 0o077:
+            raise PermissionError(f"private directory is not 0700: {m}")
+
+
 def _private_write(path: Path, text: str, append: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    with open(path, "a" if append else "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(path, 0o600)
+    """Write a file that can hold replies, case text, user ids or scores: its directory is 0700 and the file is 0600
+    BEFORE any byte is written. ``os.open`` creates it 0600 (a umask can only remove bits); ``fchmod`` fixes the mode of
+    an existing file through the same descriptor before the first write."""
+    path = Path(path)
+    private_dir(path.parent)
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        data = text.encode("utf-8")
+        while data:
+            n = os.write(fd, data)
+            data = data[n:]
+    finally:
+        os.close(fd)
 
 
 def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:

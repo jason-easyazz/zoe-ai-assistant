@@ -64,6 +64,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   delete its own conversations and prove 0 left; never make it a setting; never call the chat session routes, and never
   work around the gap with SQL or a new endpoint here.
 - Never put case text, expected values or reply text in a reason, stdout or a scorecard.
+- Never write a file that can hold replies, case text, user ids or scores except through `runner._private_write`
+  (0600 before the first byte, directories 0700); never create one with `open(..., "w")` or shell redirection.
 - Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not
   even ids; the test reads only its own made-up user's memory.
 - Never fall back to reading shared data to look for a row Zoe may have written; never widen the allowed shapes, weaken

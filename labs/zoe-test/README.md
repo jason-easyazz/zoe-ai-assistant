@@ -178,6 +178,24 @@ expected values or reply text. They go to stdout and to the scorecard. Replies a
 (`results.jsonl`, 0600), as raw evidence for the auditor. There is no free-text notes option on the scorecard (one
 carried sealed text into the 2026-12-21 scorecard).
 
+## Private files
+
+Every file that can hold replies, case text, user ids or scores is created 0600 BEFORE its first byte (`os.open` with
+mode 0600, then `fchmod` through the same descriptor, which also narrows an existing file), in directories created 0700
+(each missing parent too) and verified; the shared `runner._private_write` / `runner.private_dir` do this, whatever the
+umask:
+
+| file | written by |
+|---|---|
+| `~/.zoe/zoe-test/runs/<dir>/results.jsonl` (replies, user ids, the `in_progress` marker) | `runner.py run` |
+| `~/.zoe/zoe-test/scorecards/<date>.md` and `.json` | `runner.py score` |
+| `~/.zoe/zoe-test/sealed/cases.json` | `generate_sealed.py --out cases.json` (on the box; never `>` redirection) |
+| `~/.zoe/zoe-test/sealed/README.md`, `generate_sealed.py` | by hand, 0600, kept so |
+
+`manifest.json` (salted hashes only) and the repository files are public by design. Pinned by `tests/test_private_files.py`
+(umask 022; the mode is read through the open descriptor at every write; the old create-then-chmod order is shown to fail
+the same check).
+
 ## Tests
 
 Hand-run (lab code is not CI-wired; adding it means `validate.yml` and the shard ledger, see `tests/AGENTS.md`):
