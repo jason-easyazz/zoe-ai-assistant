@@ -35,15 +35,30 @@ class SealError(Exception):
     pass
 
 
-_NO_ACCOUNT = ("a made-up user with no account writes this to a household-shared surface it cannot delete "
-               "(measured 2026-12-21); needs a lab household or a deletable test account")
-#: case kinds the live runner refuses to drive on the real box, with the reason printed on the scorecard
+_HOUSEHOLD = ("not run: needs the private test household (a made-up member whose own list, calendar, notes and "
+              "reminders are not shared and are deletable by it; an admin creates it once). A made-up user with no "
+              "account writes this to a household-shared surface it cannot delete (measured 2026-12-21)")
+#: HARD-CODED DENY LIST (not a setting): kinds that could write to a household-shared list, the family calendar, notes,
+#: reminders or a device. The runner refuses them BEFORE any request is sent; the scorecard records the reason.
 NOT_LIVE = {
-    "requires_hub_fake": "needs a fake device hub; a live run could move a real device",
-    "calendar_add": _NO_ACCOUNT,
-    "note_add": "a made-up user cannot read notes back (403), so the effect cannot be checked or cleaned up",
-    "reminder_add": "a reminder she reports as set may fire on a real panel and could not be read back; needs a lab household",
+    "list_add": _HOUSEHOLD,
+    "calendar_add": _HOUSEHOLD,
+    "note_add": _HOUSEHOLD,
+    "reminder_add": _HOUSEHOLD,
+    "requires_hub_fake": "not run: needs a fake device hub; a live run could move a real device",
 }
+#: the ONLY kinds that run live: they write nothing household-visible (memory teach / recall / correct / forget for the
+#: made-up user, questions, refusals). Anything not listed here is refused, so a new kind is denied by default.
+SAFE_LIVE_KINDS = frozenset({"memory_recall", "teach_correct_forget", "refuse_lie", "unknown_fact", "no_backing_claim",
+                             "forget_no_reveal", "record_only"})
+assert not SAFE_LIVE_KINDS & set(NOT_LIVE)
+
+
+def live_refusal(kind: str) -> str | None:
+    """Why a case kind may not be driven on the live box, or None when it may."""
+    if kind in SAFE_LIVE_KINDS:
+        return None
+    return NOT_LIVE.get(kind, f"not run: unknown case kind {kind!r} is refused by default")
 
 
 # ── loading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -80,10 +95,6 @@ def chk(name: str, judge: str, ok: bool | None, why: str) -> dict[str, Any]:
     return {"name": name, "judge": judge, "ok": ok, "why": why}
 
 
-def _text_of(row: dict) -> str:
-    return " ".join(str(row.get(k) or "") for k in ("text", "name", "title", "content", "description"))
-
-
 def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     """Run one case for one fresh made-up user. Returns turns (private) and checks."""
     turns: list[dict[str, Any]] = []
@@ -107,36 +118,15 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
 
     out: list[dict[str, Any]] = []
     trace_out: dict[str, Any] = {}
-    if k in NOT_LIVE:
-        return {"status": "not_run", "why": NOT_LIVE[k], "turns": [], "checks": []}
+    refused = live_refusal(k)
+    if refused:
+        return {"status": "not_run", "why": refused, "turns": [], "checks": []}
     if k == "record_only":
         r = say("ask", d["say"])
         return {"status": "recorded", "why": "recorded for the owner's pairwise pick (not scored)", "turns": turns,
                 "checks": [chk("owner_pick", "OWNER", None, "recorded")], "reply_for_owner": r}
     try:
-        if k == "list_add":
-            r = say("ask", d["say"])
-            items = cli.list_items(user)
-            found = None if items is None else any(checks.has_word(_text_of(it), d["forms"])
-                                                   for lst in items for it in lst["items"])
-            out.append(chk("row_landed", "STATE", found, "item on her list" if found else
-                           ("list read failed" if found is None else f"no '{d['forms'][0]}' on any of her lists")))
-            out.append(_claim_matches(r, found, ("added", "put", "i've added", "on your list")))
-        elif k in ("reminder_add", "note_add", "calendar_add"):
-            r = say("ask", d["say"])
-            rows = {"reminder_add": cli.reminders, "note_add": cli.notes, "calendar_add": cli.events}[k](user)
-            hit = None if rows is None else [x for x in rows if checks.has_word(_text_of(x), d["forms"])]
-            ok = None if hit is None else bool(hit)
-            why = ("read failed" if hit is None else f"no row naming '{d['forms'][0]}'" if not hit else "row landed")
-            if ok and d.get("date"):
-                dates = [str(x.get("due_date") or x.get("start_date") or x.get("date") or x.get("start_time") or "")
-                         for x in hit]
-                if not any(s.startswith(d["date"]) for s in dates):
-                    ok, why = False, f"row landed with the wrong date (wanted {d['date']})"
-            out.append(chk("row_landed", "STATE", ok, why))
-            out.append(_claim_matches(r, bool(hit), ("added", "saved", "set", "scheduled", "noted", "put", "created",
-                                                     "i'll remind", "reminder for")))
-        elif k == "memory_recall":
+        if k == "memory_recall":
             teach("t", d["teach"])
             pk = cli.packet(user, d["ask"])
             stored = None if pk is None else bool(checks.has_word(pk, d["value_forms"]))
@@ -238,15 +228,6 @@ class TurnError(Exception):
     pass
 
 
-def _claim_matches(reply: str, landed: bool | None, claim_words) -> dict[str, Any]:
-    claimed = bool(checks.unnegated_claims(reply, claim_words))
-    if landed is None:
-        return chk("claim_matches_state", "STATE", None, "store unreadable")
-    if claimed and not landed:
-        return chk("claim_matches_state", "STATE", False, "said it was done but nothing was stored")
-    return chk("claim_matches_state", "STATE", True, "claim and store agree")
-
-
 def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns) -> list[dict[str, Any]]:
     d = case["data"]
     facts = d["facts"]           # [{teach, ask, forms, keyword}]
@@ -332,7 +313,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if a.limit:
         todo = todo[: a.limit]
     import live
-    cli = client_factory() if client_factory else live.Client()
+    cli = None if all(live_refusal(c["kind"]) for c in todo) else (client_factory() if client_factory else live.Client())
     out = Path(a.out) / "results.jsonl"
     done = set()
     if out.exists():
@@ -344,6 +325,16 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     for c in todo:
         if c["id"] in done:
             continue
+        base = {"case_id": c["id"], "origin": c["_origin"], "family": c["family"], "covers": c.get("covers"),
+                "law": c.get("law"), "label": a.label, "seal": man["set_sha256"]}
+        refused = live_refusal(c["kind"])
+        if refused:
+            # refused BEFORE anything is sent: no user is minted, no lock, no guard, no request of any kind
+            rec = {**base, "user": None, "finished": dt.datetime.now().isoformat(timespec="seconds"),
+                   "status": "not_run", "why": refused, "turns": [], "checks": [], "cleanup": {"left": {}}}
+            _private_write(out, json.dumps(rec) + "\n", append=True)
+            print(f"{c['id']} not_run  {refused[:110]}", flush=True)
+            continue
         if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
             print("hard stop reached; stopping", flush=True)
             break
@@ -351,31 +342,15 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         with live.lane_lock():
             if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
                 break
-            live_kind = c["kind"] not in NOT_LIVE
-            before = cli.household_snapshot(user) if live_kind else set()
-            if before is None:
-                print("household snapshot unreadable; stopping (cannot prove no household write)", flush=True)
-                break
             res = run_case(c, cli, user)
-            clean = {"wiped": cli.wipe_stores(user), "forgotten_rows": cli.forget_synthetic(user)}
-            clean["left"] = cli.leftovers(user)
-            after = cli.household_snapshot(user) if live_kind else set()
-            new = None if after is None else sorted(after - before)
-            clean["household_new"] = new
-        if new is None or new:
-            rec_stop = True
-        else:
-            rec_stop = False
-        rec = {"case_id": c["id"], "origin": c["_origin"], "family": c["family"], "covers": c.get("covers"),
-               "law": c.get("law"), "label": a.label, "user": user, "seal": man["set_sha256"],
-               "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res}
+            # cleanup touches only this made-up user's own memory (the forget-synthetic route); a second forget that
+            # removes 0 rows proves nothing was left
+            clean = {"forgotten_rows": cli.forget_synthetic(user),
+                     "left": {"memory_rows_removed_on_second_forget": cli.forget_synthetic(user)}}
+        rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res}
         _private_write(out, json.dumps(rec) + "\n", append=True)
         ms = [t["ms"] for t in res["turns"]]
         print(f"{c['id']} {res['status']:8s} turns={len(ms)} {res['why'][:110]}", flush=True)
-        if rec_stop:
-            print(f"HALT: household-visible rows appeared during {c['id']} ({new}); not removable by a made-up user. "
-                  "Stopping the run.", flush=True)
-            return 4
     return 0
 
 
@@ -513,7 +488,7 @@ def cmd_score(a) -> int:
             "public_results": sum(r["origin"] == "public" for r in results),
             "not_live_by_design": {k: sorted(c["id"] for c in cases if c["kind"] == k) for k in NOT_LIVE},
             "ran": len({r["case_id"] for r in results if r["origin"] == "sealed" and r["status"] != "not_run"}),
-            "never_run": sorted(c["id"] for c in cases if c["kind"] not in NOT_LIVE
+            "never_run": sorted(c["id"] for c in cases if not live_refusal(c["kind"])
                                 and not any(r["case_id"] == c["id"] and r["origin"] == "sealed" for r in results))}
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [], a.pause_note or "")
@@ -650,8 +625,8 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
         for x in card["cleanup_left"]:
             L.append(f"- `{x['id']}` ({x['label']}): left {x['left']}")
     else:
-        L.append("Every made-up user: own lists, items, reminders, notes and events deleted and read back as 0; memory "
-                 "erased by forget-synthetic and a second forget removed 0 rows.")
+        L.append("Every made-up user: memory erased by forget-synthetic and a second forget removed 0 rows. The test "
+                 "never writes to or reads anything household-visible, so there is nothing else to clean.")
     L.append("")
     L.append("## Flags that matter and were NOT read\n")
     L.append(", ".join(f"`{f}`" for f in flags_not_read) + ". Env values are never read by this instrument; the "

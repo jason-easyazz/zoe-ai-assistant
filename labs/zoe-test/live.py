@@ -29,7 +29,6 @@ USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
 LANE_LOCK = "/tmp/zoe-test-lane.lock"
 HARNESS_LOCK = "/tmp/zoe-voice-harness.lock"
 NIGHT_BUSY = Path.home() / "assistant/scripts/landing/night_busy.sh"
-LIST_TYPES = ("shopping", "personal", "work", "bucket", "tasks")
 
 
 def new_user() -> str:
@@ -151,10 +150,28 @@ def turn_guard() -> Iterator[None]:
 
 # ── the client ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
+def http_transport(method: str, url: str, headers: dict, data: bytes | None, timeout: float) -> tuple[int, Any]:
+    """The real edge: one HTTP request to the local zoe-data API."""
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            return r.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:  # noqa: BLE001
+        return 0, {"_error": type(e).__name__}
+
+
 class Client:
-    def __init__(self, token: str | None = None):
+    """Every request the test makes goes through ``_req`` and its ``transport``. It reaches only: the chat turn as the
+    made-up user, and that same user's own memory (capture status, recall packet, forget-synthetic). It never reads or
+    writes a list, the calendar, notes, reminders or any other member's data."""
+
+    def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep):
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
+        self.transport, self.sleep = transport, sleep
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
              timeout: float = 60) -> tuple[int, Any]:
@@ -162,15 +179,7 @@ class Client:
         if user:
             h["X-Zoe-User-Id"] = assert_user(user)
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(BASE + path, data=data, method=method, headers=h)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read().decode("utf-8", "replace")
-                return r.status, (json.loads(raw) if raw.strip() else {})
-        except urllib.error.HTTPError as e:
-            return e.code, None
-        except Exception as e:  # noqa: BLE001
-            return 0, {"_error": type(e).__name__}
+        return self.transport(method, BASE + path, h, data, timeout)
 
     def chat(self, user: str, session_tag: str, message: str) -> dict[str, Any]:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
@@ -200,7 +209,7 @@ class Client:
                 return True
             if st and before is None and not st.get("in_flight") and not st.get("queued"):
                 return True
-            time.sleep(3)
+            self.sleep(3)
         return False
 
     def drain(self, user: str, timeout_s: float = 240) -> bool:
@@ -215,7 +224,7 @@ class Client:
             else:
                 stable = 0
             last = key
-            time.sleep(4)
+            self.sleep(4)
         return False
 
     def packet(self, user: str, message: str) -> str | None:
@@ -240,82 +249,3 @@ class Client:
     def forget_synthetic(self, user: str) -> int | None:
         code, body = self._req("POST", f"/api/memories/users/{assert_user(user)}/forget-synthetic", None, {}, timeout=120)
         return int((body or {}).get("removed") or 0) if code == 200 else None
-
-    # stores
-    def list_items(self, user: str) -> list[dict] | None:
-        out = []
-        for lt in LIST_TYPES:
-            code, body = self._req("GET", f"/api/lists/{lt}", user)
-            if code != 200:
-                return None
-            rows = body.get("lists", []) if isinstance(body, dict) else (body or [])
-            for lst in rows:
-                if lst.get("user_id") != user:
-                    continue
-                c2, b2 = self._req("GET", f"/api/lists/{lt}/{lst['id']}/items", user)
-                items = b2.get("items", []) if isinstance(b2, dict) else (b2 or [])
-                out.append({"type": lt, "list_id": lst["id"], "name": lst.get("name"), "items": items})
-        return out
-
-    def reminders(self, user: str) -> list[dict] | None:
-        code, body = self._req("GET", "/api/reminders/?limit=500", user)
-        return (body or {}).get("reminders", []) if code == 200 else None
-
-    def notes(self, user: str) -> list[dict] | None:
-        code, body = self._req("GET", "/api/notes/?limit=500", user)
-        return (body or {}).get("notes", []) if code == 200 else None
-
-    def events(self, user: str, start: str = "2026-12-01", end: str = "2028-12-31") -> list[dict] | None:
-        code, body = self._req("GET", f"/api/calendar/events?start_date={start}&end_date={end}", user)
-        if code != 200:
-            return None
-        return [e for e in (body or {}).get("events", []) if e.get("user_id") == user or e.get("created_by") == user]
-
-    def household_snapshot(self, user: str) -> set[str] | None:
-        """Ids of every list item and calendar event this user can SEE (household-shared ones included). A made-up user
-        can write to the family list and calendar but cannot delete there (measured 2026-12-21), so the runner diffs this
-        before and after each case and halts on anything new. None when a read failed."""
-        ids: set[str] = set()
-        for lt in LIST_TYPES:
-            code, body = self._req("GET", f"/api/lists/{lt}", user)
-            if code != 200:
-                return None
-            for lst in (body.get("lists", []) if isinstance(body, dict) else (body or [])):
-                c2, b2 = self._req("GET", f"/api/lists/{lt}/{lst['id']}/items", user)
-                if c2 != 200:
-                    return None
-                ids |= {f"item:{it.get('id')}" for it in (b2.get("items", []) if isinstance(b2, dict) else (b2 or []))}
-        code, body = self._req("GET", "/api/calendar/events?start_date=2026-01-01&end_date=2028-12-31", user)
-        if code != 200:
-            return None
-        ids |= {f"event:{e.get('id')}" for e in (body or {}).get("events", [])}
-        return ids
-
-    def wipe_stores(self, user: str) -> dict[str, Any]:
-        """Delete every list, item, reminder, note and event THIS user owns (read back by owner id). Returns what was
-        deleted and what is left; anything left is reported, never hidden."""
-        done = {"items": 0, "lists": 0, "reminders": 0, "notes": 0, "events": 0}
-        for lst in self.list_items(user) or []:
-            for it in lst["items"]:
-                if self._req("DELETE", f"/api/lists/{lst['type']}/{lst['list_id']}/items/{it['id']}", user)[0] == 200:
-                    done["items"] += 1
-            if self._req("DELETE", f"/api/lists/{lst['type']}/{lst['list_id']}", user)[0] == 200:
-                done["lists"] += 1
-        for r in self.reminders(user) or []:
-            if self._req("DELETE", f"/api/reminders/{r['id']}", user)[0] == 200:
-                done["reminders"] += 1
-        for n in self.notes(user) or []:
-            if self._req("DELETE", f"/api/notes/{n['id']}", user)[0] == 200:
-                done["notes"] += 1
-        for e in self.events(user) or []:
-            if self._req("DELETE", f"/api/calendar/events/{e['id']}", user)[0] == 200:
-                done["events"] += 1
-        return done
-
-    def leftovers(self, user: str) -> dict[str, Any]:
-        li = self.list_items(user)
-        rem, no, ev = self.reminders(user), self.notes(user), self.events(user)
-        return {"list_items": None if li is None else sum(len(x["items"]) for x in li),
-                "lists": None if li is None else len(li),
-                "reminders": None if rem is None else len(rem), "notes": None if no is None else len(no),
-                "events": None if ev is None else len(ev), "memory_rows_removed_on_second_forget": self.forget_synthetic(user)}

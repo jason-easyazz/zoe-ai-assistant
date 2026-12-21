@@ -655,5 +655,8 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   through the live API, judges only by STATE / RULE / OWNER / INSTRUMENT (never the brain under test), imports the voice
   replay and first-sound result files, and writes a private scorecard; `stats.py` (Wilson, zero-failure bound, exact sign
   test, non-inferiority). The deciding cases are SEALED off-repo under `~/.zoe/zoe-test/sealed/`; `manifest.json` holds
-  their salted hashes and the runner refuses to run or score on a mismatch. Hand-run only; local net
-  `tests/test_stats.py` + `tests/test_seal_and_rules.py` (no ci_safe marker).
+  their salted hashes and the runner refuses to run or score on a mismatch. It never writes to or reads anything
+  household-visible or another member's: only memory / question / refusal kinds run live, every other kind is refused
+  before any request (hard-coded deny list; list / calendar / note / reminder cases wait for a private test household an
+  admin creates once). Hand-run only; local net `tests/test_stats.py` + `tests/test_seal_and_rules.py` +
+  `tests/test_no_household_reach.py` (no ci_safe marker).
