@@ -650,3 +650,10 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
 - [speed-loop/AGENTS.md](speed-loop/AGENTS.md) — unwired single-knob response-speed
   search with a numeric ledger, declared windows, safe surface loader, fake backend
   and refusing replay stub. Local net: `test_speed_loop.py` (no ci_safe marker).
+- [zoe-test/AGENTS.md](zoe-test/AGENTS.md) — **Zoe's test v1** (lane 10 of `docs/research/zoe-evolution-2026-12-21`): an
+  independent instrument for "is she still Zoe, and is she better?". `runner.py` drives made-up users (`demo_ztest_*`)
+  through the live API, judges only by STATE / RULE / OWNER / INSTRUMENT (never the brain under test), imports the voice
+  replay and first-sound result files, and writes a private scorecard; `stats.py` (Wilson, zero-failure bound, exact sign
+  test, non-inferiority). The deciding cases are SEALED off-repo under `~/.zoe/zoe-test/sealed/`; `manifest.json` holds
+  their salted hashes and the runner refuses to run or score on a mismatch. Hand-run only; local net
+  `tests/test_stats.py` + `tests/test_seal_and_rules.py` (no ci_safe marker).

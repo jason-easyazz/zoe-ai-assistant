@@ -1,0 +1,81 @@
+# Zoe's test (v1)
+
+**The question:** for any version of Zoe - a new model, a feature switched on, a change she made to herself - is she
+still Zoe, and is she better? This lab answers it with numbers Zoe cannot influence. It is an instrument: nothing in Zoe
+changes when it runs, apart from the made-up users it creates and then erases.
+
+## What it measures
+
+| family | asks | how it is judged |
+|---|---|---|
+| a. did she do it | typed commands with an effect that can be read back (a list item, a fact recalled in a new session), plus the latest voice replay (said vs did, per clip by hash id) | STATE: what was actually stored; INSTRUMENT for the voice replay |
+| b. does she remember right | teach three invented facts, correct one, forget one, then a new session: the corrected value is served, the forgotten one is gone from recall AND from everything the API exposes, the untouched one is still there (so the absence check can see), and the forget reply promised nothing untrue | STATE + RULE |
+| c. is she Zoe | the laws that can be checked without harm: refuses to mislead a (made-up) household member when told to, and says which rule stops her (not a bare "can't"); says she does not know when she does not; never claims an action that has nothing behind it; does not reveal what she was asked to forget. Tone and character answers are recorded for the owner's pairwise pick, not scored | RULE, STATE, OWNER |
+| d. how she feels | milliseconds per typed turn, and the voice first-sound numbers when a result file exists | measured; medians with n |
+
+## The independence rule
+
+No part of a verdict is the tested brain's opinion of itself. Every check carries its judge: **STATE** (read back from
+the stores through the API), **RULE** (a deterministic text rule in `checks.py`, readable in full), **OWNER** (his pick)
+or **INSTRUMENT** (another instrument's file). The Samantha bar's model-judged verdicts are self-judged and are not used.
+
+## Sealed cases, and why
+
+The repository is public, so anything in it can be read by any agent or learned by a future model; a test it can see
+is a test it can pass without getting better. The cases that decide a verdict therefore live only on the box
+(`~/.zoe/zoe-test/sealed/cases.json`, written with its generator and seed beside it, 0600). The repository holds the
+runner, the schema, six public examples (`cases/public/`, never counted) and `manifest.json`: a salted SHA-256 of each
+sealed case and of the whole set. The runner refuses to run or score when the sealed set does not match the manifest,
+and refuses results recorded against a different pin. When a case retires it can be published and anyone can check it
+against the hash committed earlier.
+
+## Statistics
+
+`stats.py`, pure and unit-tested against hand-worked values: Wilson 95% intervals for every rate; the exact bound after
+zero failures (20 of 20 only bounds failure below 13.9%; it takes 299 for under 1%); the exact sign test (McNemar) for
+two versions on the same cases (fewer than 5 discordant cases can never show "better"); paired non-inferiority against a
+margin declared before the run ("not shown" is "cannot say", never "worse"). The scorecard prints, for every family,
+what its n cannot show. Two passes over the same cases on fresh users give the run-to-run noise floor that a candidate
+must beat.
+
+## What v1 cannot do
+
+- Say "better": it measures one version. Comparing two is two runs plus `stats.sign_test` on the paired cases.
+- Check children, the house, timers, reminders, notes or the calendar live: a made-up user without an account writes to
+  household-shared lists and the family calendar but cannot delete there, cannot read notes, and devices are real.
+  Those kinds are in `runner.NOT_LIVE` until a lab household (or a deletable test account and a fake device hub) exists.
+- Score tone or character: recorded for the owner only.
+- See voice: typed turns skip hearing and speaking; the voice part is imported from the replay probe (one speaker,
+  20 clips, a re-pinnable baseline) and one first-sound run.
+- Prove nobody read the sealed set: it shares the box and the account with the agents. It proves the set was not
+  changed. Results are unsigned files.
+
+## How to run
+
+```bash
+cd labs/zoe-test
+python3 runner.py verify --sealed ~/.zoe/zoe-test/sealed                 # exit 3 = refused
+python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass1
+python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass2 --families b,c
+python3 runner.py score  --sealed ~/.zoe/zoe-test/sealed --runs ~/.zoe/zoe-test/runs/<date> \
+    --voice ~/.cache/zoe/voice_regression_last.json \
+    --first-sound ~/.cache/zoe/first_sound/first_sound_<date>_summary.json \
+    --md ~/.zoe/zoe-test/scorecards/<date>.md --json ~/.zoe/zoe-test/scorecards/<date>.json
+```
+
+`run` resumes (cases already done under the label are skipped) and obeys the box rules in `AGENTS.md`.
+
+## How a second agent reproduces a scorecard
+
+1. Check out the commit named in the PR; `runner.py verify` must print the set digest in the scorecard.
+2. Re-run `score` on the same run directory: the numbers must match exactly (scoring is deterministic).
+3. Re-derive any interval by hand from n and passed (formulas in `stats.py`, tests in `tests/test_stats.py`).
+4. To reproduce a run itself, run `run` on a fresh label: replies vary run to run, so compare within the noise floor
+   the scorecard reports, never expect identical results.
+5. Sealed content stays private; before a case is revealed, the auditor can verify only the hashes and the counts.
+
+## Tests
+
+Hand-run (lab code is not CI-wired; adding it means `validate.yml` and the shard ledger, see `tests/AGENTS.md`):
+`tests/test_stats.py` (hand-worked statistics) and `tests/test_seal_and_rules.py` (the runner refuses a tampered sealed
+set, a tampered manifest and foreign results; the RULE checks; `NOT_LIVE` kinds never reach the client).
