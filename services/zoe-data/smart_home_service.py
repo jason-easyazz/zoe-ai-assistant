@@ -1293,7 +1293,7 @@ async def _climate_devices() -> list[dict[str, Any]]:
 
 
 async def resolve_smart_home(
-    intent: Any, room_eids: set[str] | None = None, *, bounded: bool = False
+    intent: Any, room_eids: set[str] | None = None, *, bounded: bool = False, peek: bool = False, climate_only: bool = False
 ) -> dict[str, Any]:
     """The Skybridge smart_home domain resolver. `intent` has .action, .query,
     and (for brightness) .duration_seconds carrying the target percent.
@@ -1301,6 +1301,10 @@ async def resolve_smart_home(
     ``room_eids`` is the entity ids of the room the speaker is standing in, used
     only to break an otherwise-ambiguous bare singular ("the light") — see
     `_select_targets`. None/empty leaves every decision exactly as it was.
+
+    ``peek`` / ``climate_only`` (an on / off only; ``resolves_to_climate``): once the targets of an on / off are chosen, ``peek``
+    returns ``{"peek_climate": <every target is a climate unit>}`` and sends nothing; ``climate_only`` goes on only when every
+    target is a climate unit, and is otherwise not Zoe's turn (``_not_a_device_command``), nothing sent.
     """
     action = getattr(intent, "action", "status")
     query = (getattr(intent, "query", "") or "").strip()
@@ -1477,6 +1481,8 @@ async def resolve_smart_home(
                 return _not_a_device_command()
             if units:
                 devices, wants_climate = devices + units, True
+                if peek:
+                    return {"peek_climate": True}     # the targets are among these climate units, or Zoe asks which of them
                 rooms = await _rooms_of({str(d.get("entity_id")) for d in units}) if _climate_words(query) else {}
                 if rooms is None:      # a named room that cannot be checked: nothing is sent
                     return _result(ROOMS_UNREADABLE, _home_card(devices, scenes, status="Home", summary="Rooms unavailable."), action)
@@ -1489,6 +1495,13 @@ async def resolve_smart_home(
                         rooms = await _rooms_of({str(d.get("entity_id")) for d in targets}) or {}
                     return _result(_which_room(targets, rooms),
                                    _home_card(devices, scenes, status="Home", summary="Which one?"), action)
+        if peek or climate_only:
+            # the device the words RESOLVE to decides, never the words (a switch named "Air Con" is a switch)
+            all_climate = bool(targets) and all(d.get("domain") == "climate" for d in targets)
+            if peek:
+                return {"peek_climate": all_climate}
+            if not all_climate:
+                return _not_a_device_command()
         # "Turn on the heating" / "the cooling": a climate unit is asked for THAT mode (``set_hvac_mode`` turns it on in that
         # mode), never switched on in whatever mode it was last in. "The air con" alone keeps ``turn_on`` (the last mode).
         mode_word = _MODE_WORD.search(query or "") if action == "turn_on" and not entity_id and not entity_ids else None
@@ -1654,12 +1667,29 @@ async def resolve_smart_home(
     return _result(summary, _home_card(devices, scenes, status="Home", summary=summary, climate=climate), "status")
 
 
-async def resolve_smart_home_bounded(intent: Any, room_eids: set[str] | None = None) -> dict[str, Any]:
+async def resolves_to_climate(action: str, query: str, room_eids: set[str] | None = None) -> bool:
+    """Would the on / off ``action`` of the device words ``query`` go to CLIMATE units only? The resolver's own choice of
+    targets (``resolve_smart_home(peek=True)``: the same listing, matching and permission check as the command; nothing is
+    sent), under the turn's budget. False when it would go to anything else, finds nothing, is refused, or cannot tell. Asked
+    only for a sentence in ``skybridge_service.climate_switch``'s closed grammar."""
+    intent = types.SimpleNamespace(action=action, query=query, entity_id="", entity_ids=(), device_unverified=False,
+                                   duration_seconds=0)
+    try:
+        out = await asyncio.wait_for(resolve_smart_home(intent, room_eids, peek=True), turn_budget_s())
+    except Exception as exc:  # noqa: BLE001 - cannot tell = not climate: main's behaviour
+        logger.debug("resolves_to_climate: %s", type(exc).__name__)
+        return False
+    return bool((out or {}).get("peek_climate"))
+
+
+async def resolve_smart_home_bounded(intent: Any, room_eids: set[str] | None = None, *, climate_only: bool = False
+                                     ) -> dict[str, Any]:
     """``resolve_smart_home`` under ONE whole-turn budget (ZOE_HA_TURN_BUDGET_S). On expiry the answer is honest: the
     command may or may not have landed, so it says so rather than "done" or "failed"."""
     try:
         # bounded=True: an offline climate unit is answered at once, never retried inside the turn's budget (``_back_online``)
-        return await asyncio.wait_for(resolve_smart_home(intent, room_eids, bounded=True), turn_budget_s())
+        return await asyncio.wait_for(resolve_smart_home(intent, room_eids, bounded=True, climate_only=climate_only),
+                                      turn_budget_s())
     except asyncio.TimeoutError:
         action = getattr(intent, "action", "status")
         logger.warning("smart_home %s exceeded the %.1fs turn budget", action, turn_budget_s())

@@ -1919,7 +1919,8 @@ async def chat_stream_generator(
         _intent_vetoed = False
         if intent is not None:
             import fast_tiers as _ft_gate
-            if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat"):
+            if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat",
+                                                    slots=getattr(intent, "slots", None)):
                 intent, _intent_vetoed = None, True
         if intent:
             _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
@@ -2747,7 +2748,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             # Samantha bar S1 was answered here by the "who is <X>" contacts lookup.
             if intent is not None:
                 import fast_tiers as _ft_gate
-                if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat"):
+                if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat",
+                                                    slots=getattr(intent, "slots", None)):
                     intent = None
             # Save original message before appending voice suffix; run_zoe_agent needs the
             # clean text so _check_fast_response (greetings/acks) still matches correctly.

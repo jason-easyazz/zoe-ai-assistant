@@ -2882,6 +2882,8 @@ async def _detect_and_extract_intent(
     started = time.perf_counter()
     intent = detect_intent(text, context=context, user_id=user_id)
     detect_latency_ms = (time.perf_counter() - started) * 1000
+    if _CLIMATE_HINT_RE.search(text or ""):
+        intent = await _climate_switch_intent(text, intent)
     if intent is not None and await ack_answers_offer(intent, user_id):
         # "Sounds good" to "...how about the history of coffee?" ACCEPTS the offer: the canned "Okay." would swallow it and the
         # offer would never be delivered. No intent -> both lanes fall through to the brain, which has the conversation.
@@ -7673,6 +7675,31 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     return " ".join(said) or None
 
 
+async def _climate_switch_intent(text: str, intent: Optional[Intent]) -> Optional[Intent]:
+    """A plain on / off of the air con in ``skybridge_service.climate_switch``'s closed grammar, decided on the device the
+    resolver picks for it (``smart_home_service.resolves_to_climate``, asked only for a sentence in the grammar): a CLIMATE unit
+    = the ``smart_home`` on / off, marked ``climate_switch`` (the head's veto does not hold, ``fast_tiers.keyword_intent_allowed``;
+    the executor sends to climate units only); anything else = ``intent``, main's reading, unchanged. Covers the forms the
+    detector does not read ("stop the air con", "air con off", "put the air con on")."""
+    try:
+        import skybridge_service as _sky_home
+
+        said = _sky_home.climate_switch(text or "")
+        if said is None:
+            return intent
+        slots = (intent.slots or {}) if intent is not None else {}
+        if intent is not None and not (intent.name == "smart_home" and slots.get("action") == said[0] and slots.get("query")
+                                       and not slots.get("entity_ids")):
+            return intent               # main reads it as something else (or the other way round): main's
+        from smart_home_service import resolves_to_climate
+
+        if not await resolves_to_climate(*said):
+            return intent
+        return Intent("smart_home", {"action": said[0], "entity": "device", "room": None, "query": said[1], "climate_switch": True})
+    except Exception:  # noqa: BLE001 - never break intent detection over a device check
+        return intent
+
+
 def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:
     """The ``smart_home`` intent for a climate setting / question the Skybridge parser reads from ``text`` (None when it reads
     none). ``unit``: the climate unit "it" is for this person in this conversation (``conversation_context``, #3035), for words that name
@@ -7800,7 +7827,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
             i.entity_ids, i.query = tuple(str(e) for e in slots["entity_ids"]), ""
         i.duration_seconds = 25 if action == "dim" else (100 if action == "brighten" else 0)
 
-        result = await resolve_smart_home(i)
+        # (``climate_switch``: the device check said climate unit; the resolver sends to climate units only, or it is not Zoe's turn)
+        result = await resolve_smart_home(i, climate_only=bool(slots.get("climate_switch")))
         # a brain home-tool call reaches here through /api/system/intent-dispatch: its receipt backs "I've turned it on"
         record_device_receipt(user_id, result, "intent_router")
         # The resolver already phrases the outcome — including "which one?" when
