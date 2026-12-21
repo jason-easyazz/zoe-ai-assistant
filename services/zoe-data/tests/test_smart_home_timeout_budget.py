@@ -62,7 +62,7 @@ async def test_plain_failure_is_still_a_failure_and_success_still_success(monkey
 
 @pytest.mark.asyncio
 async def test_turn_budget_bounds_a_hung_resolver(monkeypatch):
-    async def hung(intent, room_eids=None):
+    async def hung(intent, room_eids=None, **_k):        # (bounded=: the voice turn marks itself bounded)
         await asyncio.sleep(30)
 
     monkeypatch.setattr(shs, "resolve_smart_home", hung)

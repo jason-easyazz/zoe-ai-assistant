@@ -3689,6 +3689,36 @@ _CLIMATE_STATUS_RES = (
     re.compile(_CLIMATE_LEAD + r"what\s+(?:temperature|temp)\s+is\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})"
                + r"(?:\s+(?:set\s+(?:to|at|on)|on|at))?" + _CLIMATE_TAIL),
 )
+# The INDOOR temperature ("what's the temperature in the house?", "what's the temp inside", "how warm is it in here"): read from
+# the climate unit's own MEASURED temperature, never its set point (``smart_home_service``, action ``indoor_temperature``).
+_INDOOR_PLACE = (r"(?:in\s+(?:here|the\s+(?:house|home|flat|apartment))|inside(?:\s+the\s+(?:house|home|flat|apartment))?"
+                 r"|indoors|at\s+home)(?:\s+(?:right\s+)?now)?")
+_INDOOR_TEMP_RES = (
+    re.compile(_CLIMATE_LEAD + r"what(?:'s|\s+is)\s+the\s+(?:temperature|temp)\s+" + _INDOOR_PLACE + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"how\s+(?:warm|hot|cold|cool)\s+is\s+it\s+" + _INDOOR_PLACE + _CLIMATE_TAIL),
+)
+# A temperature in words ("set the air con to twenty three", "twenty two and a half degrees"): 10 to 39, read as digits.
+_SPOKEN_UNITS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9}
+_SPOKEN_TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+                 "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_SPOKEN_DEGREES_RE = re.compile(
+    r"\b(?:(?P<teen>" + "|".join(_SPOKEN_TEENS) + r")|(?P<tens>twenty|thirty)(?:[\s-](?P<unit>" + "|".join(_SPOKEN_UNITS) + r"))?)"
+    r"(?P<half>\s+(?:point\s+five|and\s+a\s+half))?\b")
+
+
+def _spoken_degrees(text: str) -> str:
+    """``text`` with a temperature said in words turned into digits ("to twenty three" -> "to 23", "twenty two and a half
+    degrees" -> "22.5 degrees"): only a number right after "to" / "it" or right before "degrees", so nothing else is touched."""
+    def sub(m: "re.Match[str]") -> str:
+        if not (re.search(r"\b(?:to|it)\s+$", text[:m.start()]) or re.match(r"\s*(?:°|degrees?\b|celsius\b)", text[m.end():])):
+            return m.group(0)
+        n = _SPOKEN_TEENS[m.group("teen")] if m.group("teen") else (
+            (20 if m.group("tens") == "twenty" else 30) + _SPOKEN_UNITS.get(m.group("unit") or "", 0))
+        return f"{n}.5" if m.group("half") else str(n)
+
+    return _SPOKEN_DEGREES_RE.sub(sub, text)
+
+
 _HVAC_MODE_OF = {"cool": "cool", "cooling": "cool", "heat": "heat", "heating": "heat", "dry": "dry", "fan": "fan_only",
                  "fan only": "fan_only", "auto": "auto", "automatic": "auto"}
 _FAN_MODE_OF = {"quiet": "quiet", "low": "low", "medium": "medium", "mid": "medium", "high": "high", "auto": "auto",
@@ -3793,6 +3823,10 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
 
 
 def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
+    if _SPOKEN_DEGREES_RE.search(text):
+        text = _spoken_degrees(text)
+    if any(rx.match(text) for rx in _INDOOR_TEMP_RES):
+        return ClimateIntent(domain="smart_home", action="indoor_temperature")
     for rx in _CLIMATE_STATUS_RES:
         m = rx.match(text)
         if m:
