@@ -219,6 +219,17 @@ No option or environment value reaches stdout, stderr, a log or a scorecard as t
 | `ZTEST_BASE`, `ZTEST_LIVE_ROOT` | run | no (used as a URL and a directory) |
 | `ZTEST_MIN_MEM_MB` | run | a number only; any other value falls back to 1200 and is never echoed |
 
+## Which results feed which number
+
+Every number computed from results goes through `runner.sealed_only`: the per-pass family tables and per-check rows,
+latency (overall, outside the overnight jobs, and per case kind), the run-to-run comparison, the tested revisions and
+the mislead and forget sections. Deliberately over ALL results (sealed and public), because they report what a run left
+on the box or how it ended, not a verdict: memory cleanup, NOT CLEANED UP, conversations left behind, possible household
+writes, and the count of public results. The voice replay counts a clip the probe marked `result: fail` (for example
+`kind: stt-empty`) in n and lists it by hash; only an EMPTY clip the probe left `unchecked` (a silence clip) is not
+scored. A voice file with no scoreable clip renders "no voice evidence in this file"; empty inputs anywhere still write
+the scorecard.
+
 ## What reasons and scorecards may contain
 
 Failure, refusal and halt reasons carry only the case id, kind, check name and the rule that fired: never case text,

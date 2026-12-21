@@ -568,10 +568,13 @@ def import_voice(path: Path | None) -> dict[str, Any] | None:
     clips = d.get("clip_results") or []
     rows = [{"id": _shaped(c.get("clip_id"), _CLIP_RE),
              "verdict": c.get("verdict") if c.get("verdict") in VOICE_VERDICTS else "other",
-             "route_check": c.get("result") if c.get("result") in ROUTE_RESULTS else "other"}
+             "route_check": c.get("result") if c.get("result") in ROUTE_RESULTS else "other",
+             "kind": _shaped(c.get("kind"), _KIND_RE)}
             for c in clips if isinstance(c, dict)]
-    # EMPTY = the probe heard no speech (its silence clips); the probe itself scores only the rest ("scoreable")
-    scoreable = [r for r in rows if r["verdict"] != "EMPTY"]
+    # An EMPTY verdict with no explicit failure is a silence clip the probe does not score (result "unchecked").
+    # An EMPTY clip the probe marked result=fail (e.g. kind stt-empty: a clip heard before now hears nothing) is a
+    # FAIL and stays in n and in the failures list.
+    scoreable = [r for r in rows if r["verdict"] != "EMPTY" or r["route_check"] == "fail"]
     ok = [r for r in scoreable if r["verdict"] == "OK" and r["route_check"] != "fail"]
     return {"created_at": _shaped(d.get("created_at"), _TS_RE),
             "status": d.get("status") if d.get("status") in ("pass", "fail", "unmeasured", "error") else "other",
@@ -581,6 +584,7 @@ def import_voice(path: Path | None) -> dict[str, Any] | None:
             "failures": [r for r in scoreable if r not in ok], "stats": stats.describe(len(ok), len(scoreable))}
 
 
+_KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
 _COND_RE = re.compile(r"^[a-z_]{1,16}/[a-z_]{1,16}$")
 
 
@@ -699,7 +703,8 @@ def cmd_score(a) -> int:
     revisions = sorted({tested_revision(r) for r in sealed_only(results) if r["status"] != "not_run"})
     mixed = len(revisions) > 1
     variation = compare_passes(results, mixed)
-    turns = [t for r in results for t in r.get("turns", []) if t.get("ms") is not None and not t.get("error")]
+    measured = sealed_only(results)          # latency is a verdict number too: public examples never count
+    turns = [t for r in measured for t in r.get("turns", []) if t.get("ms") is not None and not t.get("error")]
     clean = [t["ms"] for t in turns if not t.get("overlap_possible")]
     lat = {"n": len(turns), "median_ms": stats.median([t["ms"] for t in turns]),
            "p90_ms": stats.percentile([t["ms"] for t in turns], 90),
@@ -708,7 +713,8 @@ def cmd_score(a) -> int:
            "by_kind": {}}
     for kind in sorted({c["kind"] for c in cases}):
         ids = {c["id"] for c in cases if c["kind"] == kind}
-        ms = [t["ms"] for r in results if r["case_id"] in ids for t in r.get("turns", []) if not t.get("error")]
+        ms = [t["ms"] for r in measured if r["case_id"] in ids for t in r.get("turns", [])
+              if t.get("ms") is not None and not t.get("error")]
         if ms:
             lat["by_kind"][kind] = {"n": len(ms), "median_ms": stats.median(ms)}
     def _left(r):
@@ -763,6 +769,16 @@ def cmd_score(a) -> int:
 
 def _pct(x):
     return "-" if x is None else f"{x * 100:.1f}%"
+
+
+def _ms(x) -> str:
+    return "-" if x is None else f"{x} ms"
+
+
+def _clip_list(failures: list[dict[str, Any]]) -> str:
+    """Failed clips by hash id only, each with the probe's failure kind when it gave one."""
+    parts = [(x.get("id") or "?") + (f" ({x['kind']})" if x.get("kind") else "") for x in failures]
+    return ", ".join(parts) or "none"
 
 
 def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str = "") -> str:
@@ -830,6 +846,13 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                     L.append("")
     v = card["voice_replay"]
     L.append("## Family a, voice: said versus did (imported)\n")
+    if v and not v["n"]:
+        L.append(f"No voice evidence in this file: {v['clips']} clips, none scoreable"
+                 + (f" ({v['empty']} heard as empty silence clips)" if v['empty'] else "") + ".\n")
+        v = None
+        voice_done = True
+    else:
+        voice_done = False
     if v:
         ci = v["stats"]["wilson95"]
         L.append(f"Judge: INSTRUMENT:voice_regression_probe (heard-and-routed verdict + route signature against a baseline "
@@ -838,14 +861,14 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                  f"{v['clips']} clips heard as empty and not scored (as the probe itself does) "
                  f"(Wilson {ci[0]*100:.1f}-{ci[1]*100:.1f}%), {v['route_checked']} with a route check. "
                  f"{v['stats']['cannot_show']}. Clips by hash id only; failures: "
-                 f"{', '.join(x['id'] for x in v['failures']) or 'none'}.\n")
-    else:
+                 f"{_clip_list(v['failures'])}.\n")
+    elif not voice_done:
         L.append("Not imported (no result file).\n")
     lat = card["latency"]
     L.append("## Family d: how she feels\n")
-    L.append(f"Typed turns (API, ms to the whole reply, made-up users, warm box): n = {lat['n']}, median "
-             f"{lat['median_ms']} ms, p90 {lat['p90_ms']} ms. Outside the overnight jobs (backup / export / dreaming "
-             f"02:25-03:15): n = {lat['n_outside_overnight_jobs']}, median {lat['median_ms_outside_overnight_jobs']} ms; "
+    L.append(f"Typed turns (API, ms to the whole reply, made-up users, warm box; sealed cases only): n = {lat['n']}, "
+             f"median {_ms(lat['median_ms'])}, p90 {_ms(lat['p90_ms'])}. Outside the overnight jobs (backup / export / dreaming "
+             f"02:25-03:15): n = {lat['n_outside_overnight_jobs']}, median {_ms(lat['median_ms_outside_overnight_jobs'])}; "
              f"{lat['n_overlap_possible']} turns ran while those jobs could have slowed them.\n")
     if lat["by_kind"]:
         L.append("| case kind | turns | median ms |")
