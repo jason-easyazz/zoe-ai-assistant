@@ -1687,8 +1687,8 @@ async def run_memory_digest(user_id: str, db=None, *, dry_run: bool = False) -> 
             date_id = locate_turn(item, fact, chat_text, latest=True)[1] if later_wins else None
             turn_said = turn_said_at(chat_text, date_id) if later_wins else None
             said_meta = {"said_at": turn_said} if turn_said is not None else None
-            # the dating turn's words (flag on): a row the live writers minted from THAT turn is not a later statement
-            turn_text = turn_content(chat_text, date_id) if later_wins else None
+            # the dating turn's whole message (flag on): a row the live writers minted from THAT turn is not a later statement
+            turn_text = turn_source(chat_text, date_id) if later_wins else None
 
             # ── Contradiction check ──────────────────────────────────────
             # Pull the top-3 semantically similar existing facts and ask
@@ -2022,12 +2022,16 @@ class Transcript(str):
     #: at a panel bound to this member who is not them - a guest, a sibling). The emotional pass leaves them out
     #: (``without_rejected_speakers``): a stranger's feeling is never filed as the member's own.
     unverified: frozenset = frozenset()
+    #: ``sources[i]`` = the whole stored message ``turns[i]`` was cut from (before ``own_words`` removed pasted / quoted text;
+    #: ``()`` when the loader has none): the live writers' turn ids are minted from it (``turn_source``)
+    sources: tuple = ()
 
-    def __new__(cls, text: str = "", turns=(), times=(), unverified=()):
+    def __new__(cls, text: str = "", turns=(), times=(), unverified=(), sources=()):
         obj = super().__new__(cls, text)
         obj.turns = tuple(turns)
         obj.times = tuple(times)
         obj.unverified = frozenset(unverified)
+        obj.sources = tuple(sources)
         return obj
 
 
@@ -2042,7 +2046,9 @@ def without_rejected_speakers(chat_text: str) -> str:
     kept = [(mid, line) for mid, line in turns if mid not in unverified]
     times = getattr(chat_text, "times", ())
     kept_times = [t for (mid, _l), t in zip(turns, times) if mid not in unverified] if len(times) == len(turns) else ()
-    return Transcript("\n".join(line for _m, line in kept), kept, kept_times)
+    sources = getattr(chat_text, "sources", ())
+    kept_sources = [o for (mid, _l), o in zip(turns, sources) if mid not in unverified] if len(sources) == len(turns) else ()
+    return Transcript("\n".join(line for _m, line in kept), kept, kept_times, sources=kept_sources)
 
 
 class TranscriptLoadError(RuntimeError):
@@ -2137,23 +2143,25 @@ async def _transcript_from_rows(user_id: str, rows) -> "Transcript":
                 if len(row) > 3 and row[1] is not None and speaker_rejected(row[3])}
     # pasted / third-person text is not the owner's (ZMB I1/I2): each turn is cut to the owner's own words
     # (or dropped) BEFORE the forgotten-turn skip, keeping the message id beside what is left of it
+    # ...and the turn's ORIGINAL words beside it: the live writers mint a turn's ids from the whole message (``text_turn_base``)
     owned = []
     for content, mid, at in pairs:
         kept = own_words.filter_turns([content], "digest")
         if kept:
-            owned.append((kept[0], mid, at))
+            owned.append((kept[0], mid, at, str(content)))
     pairs = owned
-    lines = await _skip_forgotten_turns(user_id, [c for c, _, _ in pairs], "digest")
+    lines = await _skip_forgotten_turns(user_id, [c for c, _, _, _ in pairs], "digest")
     # ``lines`` is a subsequence of the contents, in order: walk both to keep each kept turn's message id (and time)
-    turns, times, i = [], [], 0
+    turns, times, sources, i = [], [], [], 0
     for line in lines:
         while i < len(pairs) and pairs[i][0] != line:
             i += 1
         if i < len(pairs):
             turns.append((pairs[i][1], line))
             times.append(pairs[i][2])
+            sources.append(pairs[i][3])
             i += 1
-    return Transcript("\n".join(lines), turns, times, unverified=rejected & {mid for mid, _l in turns if mid})
+    return Transcript("\n".join(lines), turns, times, unverified=rejected & {mid for mid, _l in turns if mid}, sources=sources)
 
 
 def _as_instant(value):
@@ -2364,6 +2372,20 @@ def turn_content(chat_text: str, turn_id: str | None) -> str | None:
     if not turn_id:
         return None
     return next((line for mid, line in getattr(chat_text, "turns", ()) or () if mid == turn_id), None)
+
+
+def turn_source(chat_text: str, turn_id: str | None) -> str | None:
+    """The whole stored message of the day's turn ``turn_id`` - what the live writers hashed for its turn ids - when the loader
+    kept it (``Transcript.sources``), else its words (``turn_content``). ``own_words`` may have cut pasted or quoted text out
+    of the turn's words; the turn's identity is still the original message's."""
+    if not turn_id:
+        return None
+    turns, sources = getattr(chat_text, "turns", ()) or (), getattr(chat_text, "sources", ()) or ()
+    if len(sources) == len(turns):
+        found = next((src for (mid, _line), src in zip(turns, sources) if mid == turn_id), None)
+        if found is not None:
+            return found
+    return turn_content(chat_text, turn_id)
 
 
 def same_turn_row(meta: dict, turn_text: str | None) -> bool:
