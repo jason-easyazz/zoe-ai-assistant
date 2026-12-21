@@ -23,8 +23,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
-BASE = os.environ.get("ZOE_TEST_BASE", "http://127.0.0.1:8000")
-LIVE_ROOT = Path(os.environ.get("ZOE_TEST_LIVE_ROOT", str(Path.home() / "assistant")))
+BASE = os.environ.get("ZTEST_BASE", "http://127.0.0.1:8000")
+LIVE_ROOT = Path(os.environ.get("ZTEST_LIVE_ROOT", str(Path.home() / "assistant")))
 USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
 LANE_LOCK = "/tmp/zoe-test-lane.lock"
 HARNESS_LOCK = "/tmp/zoe-voice-harness.lock"
@@ -71,7 +71,7 @@ def dreaming_active() -> bool:
 
 
 #: the QA harness's memory floor; a turn never starts below it
-MIN_MEM_MB = int(os.environ.get("ZOE_TEST_MIN_MEM_MB", "1200"))
+MIN_MEM_MB = int(os.environ.get("ZTEST_MIN_MEM_MB", "1200"))
 HARD_STOP = dt.time(4, 15)
 PAUSE_FROM = dt.time(2, 25)
 RESUME_EARLIEST = dt.time(2, 31)
