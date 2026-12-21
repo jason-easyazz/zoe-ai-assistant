@@ -33,6 +33,9 @@ def svc(monkeypatch):
     monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
     s = MemoryService(data_dir="/nonexistent/zoe-test-qa8-memory")
     col = _Col()
+    # the semantic search answers "no hits" (#3115: a forget asks recall before saying nothing is saved; a stand-in with no
+    # ``query`` would be a FAILED search, which the forget rightly never reads as "nothing")
+    col.query = lambda **_kw: {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
     s._collection = lambda: col
 
     async def no_audit(**_kw):
