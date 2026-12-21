@@ -5494,6 +5494,21 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
             if not _cascade_ok:
                 return _FORGET_CASCADE_INCOMPLETE
+            # "forget everything about Marlo's savings" names a person's THING, and the fact may be stored in other words ("Marlo
+            # is saving up for a kayak", #3115): the same words as a TOPIC forget, and "nothing saved" only when that and recall
+            # find nothing too. A true name ("Marlo", "Marlo Finch") keeps main's strict whole-name forget exactly.
+            import forget_topic
+            if forget_topic.is_possessive_thing(name):
+                _as_topic = await forget_topic.forget_reworded(user_id, name, acting=acting)
+                if _as_topic is not None:
+                    return _as_topic + _cascade + _forget_permanence_note()
+            else:
+                # a TRUE name: the erasure above is main's, unchanged; only the reply is checked against recall - what it serves
+                # the member about that name in other words is read back (never erased), and "nothing saved" only when it serves nothing
+                _back = await forget_topic.read_back(svc, user_id, name)
+                if _back:
+                    return (_back + _cascade + _forget_permanence_note()
+                            + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
             return (f"I don't have anything saved about {name}." + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden
@@ -5542,13 +5557,20 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "a pending contact offer may resurface until it expires",
                 user_id, type(exc).__name__,
             )
-        things = "thing" if forgotten == 1 else "things"
         suffix = "" if forgotten == len(matches) else (
             f" ({len(matches) - forgotten} I couldn't reach just now.)")
+        # a person's THING ("Marlo's savings") may also be saved in other words ("Marlo is saving up for a kayak", #3115): those
+        # siblings go too, by the topic forget's WORD match only; an unfinished pass says so (its own honest sentence), never "Okay"
+        # about rows it did not remove. A true name keeps main's reply exactly.
+        _sib, _sib_tail = 0, ""
+        import forget_topic
+        if forget_topic.is_possessive_thing(name):
+            _sib, _sib_tail = await forget_topic.forget_siblings(user_id, name, acting=acting)
+        things = "thing" if forgotten + _sib == 1 else "things"
         _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
         if not _cascade_ok:
             return _FORGET_CASCADE_INCOMPLETE
-        return (f"Okay — I've forgotten {forgotten} {things} about {name}.{suffix}" + _cascade + _forget_permanence_note()
+        return (f"Okay — I've forgotten {forgotten + _sib} {things} about {name}.{suffix}{_sib_tail}" + _cascade + _forget_permanence_note()
                 + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
 
     # "memory_retire" — the Flue brain's quote-backed retirement tool (memory_retire.py): a change of state the owner
