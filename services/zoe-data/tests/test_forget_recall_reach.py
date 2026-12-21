@@ -162,6 +162,59 @@ def test_a_corrected_earlier_value_with_no_topic_word_goes_through_the_history_w
     assert svc._col.rows["r-control"][1]["status"] == "approved"
 
 
+OLD_SAID = "I drink lapsang souchong every morning"
+
+
+def _old_turn_world(svc, monkeypatch) -> list:
+    """The corrected pair WITH the turns they came from: the old row's own sentence (no topic word) is indexed under its turn id and
+    sits in the saved transcript. Returns the texts ``exact_words.forget_transcript`` (the saved transcript's off-record flag, what
+    the night digest and idle consolidation honour) was handed."""
+    import time
+
+    import exact_words
+
+    flagged: list = []
+
+    async def flag(_uid, text):
+        flagged.append(text)
+        return 1
+
+    monkeypatch.setattr(exact_words, "forget_transcript", flag)
+    backend = exact_words.get_backend()
+    asyncio.run(backend.add(A, "turn-old", time.time() - 86400, OLD_SAID, " i drink lapsang souchong every morning ", "chat"))
+    asyncio.run(backend.add(A, "turn-new", time.time() - 3600, SAID, " my favourite tea is earl grey ", "chat"))
+    asyncio.run(backend.add(A, "turn-control", time.time() - 60, "my dog is named teddy", " my dog is named teddy ", "chat"))
+    asyncio.run(backend.add(B, "turn-b", time.time() - 60, OLD_SAID, " i drink lapsang souchong every morning ", "chat"))
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new",
+          user_turn_id="turn-old", source_excerpt=OLD_SAID)
+    _seed(svc, "r-new", SAID, supersedes_id="r-old", user_turn_id="turn-new", source_excerpt=SAID)
+    _seed(svc, "r-control", CONTROL)
+    return flagged
+
+
+def _indexed(user: str, needle: str) -> list:
+    import exact_words
+
+    return asyncio.run(exact_words.get_backend().rows_matching(user, needle))
+
+
+def test_a_topic_forget_erases_the_old_turn_behind_a_corrected_earlier_version(svc, monkeypatch):
+    """Review thread on #2826 (forget_topic's words plan): the walk archived the corrected earlier version, but its SOURCE TURN ("I drink
+    lapsang souchong every morning") holds no topic word, so the topic-matched words erase never reached it: the sentence stayed in
+    the exact-words index (verbatim recall) and in the saved transcript the night digest mines, while the reply said Done. Now each
+    row the forget takes has its own turn id, quote and text erased, as the row forget does. Another member's identical turn and
+    the member's unrelated turn stay. Control: with the per-row step removed the old turn stays indexed and is never flagged."""
+    flagged = _old_turn_world(svc, monkeypatch)
+    assert _indexed(A, "lapsang")                                               # the instrument sees the old turn first
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 2 and not res.store_down, res
+    assert forget_topic.reply(res, TOPIC).startswith("Done")
+    assert _indexed(A, "lapsang") == [], "the old turn is still recallable word for word"
+    assert any("lapsang" in t.lower() for t in flagged), flagged                # the saved transcript turn is taken off the record
+    assert _indexed(A, "teddy") and _indexed(B, "lapsang")                      # nothing else of theirs, nothing of another member
+    assert not any("teddy" in t.lower() for t in flagged)
+
+
 def test_the_history_walk_is_what_takes_the_earlier_value(svc, monkeypatch):
     """Control for the test above: with the walk not consulted, the corrected earlier value stays."""
     import memory_space

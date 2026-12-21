@@ -403,6 +403,29 @@ async def _erase_words(user_id: str, groups: list) -> tuple:
     return retracted, erased
 
 
+def _rows_words(rows: list, hidden: list) -> tuple:
+    """``(texts, turn ids)`` of the rows a topic forget takes, for its parked words plan: the row forget's own lists
+    (``memory_space._chain_words`` / ``_chain_turns``). Pure (run in ``_spend``)."""
+    import memory_space
+
+    taken = [*rows, *hidden]
+    return memory_space._chain_words(taken), memory_space._chain_turns(taken)
+
+
+async def _erase_row_words(user_id: str, rows: list, plan: Any) -> int:
+    """The words behind each row a topic forget takes - its saved turn by id, its quote (``source_excerpt``) and its text - through
+    the row forget's per-row step (``provenance_answers._erase_history_words`` on ``memory_space._explained_for``, exactly as
+    ``memory_space.forget_row`` runs it), then every words id the parked plan holds (``_apply_parked_words``). RAISES on a store
+    failure (the forget is then not confirmed)."""
+    import memory_space
+    import provenance_answers as pa
+
+    n = 0
+    for r in rows:
+        n += await pa._erase_history_words(user_id, memory_space._explained_for(r.id, r), getattr(r, "text", "") or "")
+    return n + await pa._apply_parked_words(user_id, plan)
+
+
 def fold_name_text(text: str) -> str:
     """ONE fold for both sides of a name comparison: JSON / unicode escapes undone, accents stripped, NFKC, casefold, and every
     apostrophe / hyphen variant made the plain one ("Zo\\u00eb" / "Zoë" / "zoe", "O’Neil" / "O'Neil", "Anne‑Marie"). Pure."""
@@ -617,7 +640,10 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         import value_correction
 
         indexed = list(hits.values())
-        found = await exact_words.words_plan(user_id, [*said, *indexed], list(hits), night=True)
+        # ... and every row this attempt takes, by its OWN words and saved turn (``memory_space._chain_words`` / ``_chain_turns``, the
+        # row forget's lists): an earlier version or twin the walk found holds no topic word, and neither may the turn it came from
+        row_words, row_turns = await _spend(inline, len(rows) + len(hidden_history), _rows_words, rows, hidden_history)
+        found = await exact_words.words_plan(user_id, [*said, *indexed, *row_words], [*hits, *row_turns], night=True)
         found["notes"] = await conversation_notes.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
         import ambient_forget
 
@@ -708,6 +734,11 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     try:
         # the words before the rows, like every forget: the in-flight capture of those turns cannot land
         res.turns_retracted, res.words_erased = await _erase_words(user_id, groups)
+        # ... and the words BEHIND every row this attempt takes: its saved turn (by id), its quote and its text, the row forget's own
+        # step (``provenance_answers._erase_history_words``, as ``memory_space.forget_row`` runs it for each history row). A corrected
+        # earlier version ("I drink lapsang every morning") or a twin holds no topic word, so the topic match above never reaches the
+        # turn it came from; without this its sentence stayed recallable and minable while the row went. Then every parked words id.
+        res.words_erased += await _erase_row_words(user_id, [*rows, *hidden_history], plan)
     except Exception as exc:  # noqa: BLE001
         plan.failed()
         logger.warning("forget_topic: words erase failed (%s)", type(exc).__name__)
