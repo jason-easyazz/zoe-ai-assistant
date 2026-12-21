@@ -5326,7 +5326,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             # above already keep the name off every read; saying it again redoes the whole (idempotent) forget.
             logger.warning("memory_forget_entity: exact-words erase failed (%s)", type(exc).__name__)
             return ("I couldn't finish erasing my copy of your own words about that just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         # ... and what the night mind noticed from those words (observations + threads naming the entity): same rule, fail closed
         try:
             import night_mind
@@ -5336,7 +5336,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_forget_entity: night-mind erase failed (%s)", type(exc).__name__)
             return ("I couldn't finish erasing what I'd noticed about that just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         # ... and the now card that names it (one row per member, rebuilt next night without the name): same rule, fail closed
         try:
             import now_card
@@ -5344,7 +5344,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_forget_entity: now-card erase failed (%s)", type(exc).__name__)
             return ("I couldn't finish erasing what I'd noticed about that just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         # ... and a liked-topic label in the speaking register that names it (member_register): same rule, fail closed
         try:
             import member_register
@@ -5352,7 +5352,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_forget_entity: register erase failed (%s)", type(exc).__name__)
             return ("I couldn't finish clearing my notes about how you like to talk just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         # ... and the struggle detector's summaries of turns that named it (struggle_events): same rule, fail closed
         try:
             import struggle_detector
@@ -5362,7 +5362,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_forget_entity: struggle-row erase failed (%s)", type(exc).__name__)
             return ("I couldn't finish clearing my notes about that conversation just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         # ... and the short notes about past conversations that rest on turns naming it (conversation_notes). BEFORE the transcript redaction below:
         # a note that paraphrases the name ("a friend") is found through its source turns' words, which the redaction is about to overwrite.
         try:
@@ -5372,7 +5372,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_forget_entity: conversation-note erase failed (%s)", type(exc).__name__)
             return ("I couldn't finish clearing my notes about our past conversations just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         # ... and the verbatim transcript (chat_messages: the digest's source, the session history): the name's span becomes a fixed
         # marker in place (ids and timestamps kept), plus the in-process turn marks. Same rule: a failure is not "forgotten".
         try:
@@ -5381,7 +5381,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_forget_entity: transcript redaction failed (%s)", type(exc).__name__)
             return ("I couldn't finish clearing the name from my record of our conversations just now, so I can't say it's forgotten yet. "
-                    "I won't bring it up meanwhile - please tell me again in a moment.")
+                    "Until that's finished it could still come up - please tell me again in a moment.")
         try:
             svc = get_memory_service()
             # Semantic search surfaces the ranked rows; the approved list makes

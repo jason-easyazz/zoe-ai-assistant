@@ -2346,7 +2346,7 @@ PLAN_PROCESS_STEPS = {"os_shadow.forget_for_erase", "os_shadow.erase_topic", "tu
 PLAN_SEQUENCES = {
     "provenance_answers": ("_erase_words", "_erase_history_words", "forget_it", "_forget_turn"),
     "intent_router": ("_execute_forget_last",),
-    "forget_topic": ("_forget", "_erase_words", "_withdraw_offers"),
+    "forget_topic": ("_forget", "_erase_words", "_erase_row_words", "_withdraw_offers"),
     "memory_space": ("forget_row", "guardian_forget"),
     "memory_curation": ("_forget_locked",),
     "memory_service": ("erase_rows",),

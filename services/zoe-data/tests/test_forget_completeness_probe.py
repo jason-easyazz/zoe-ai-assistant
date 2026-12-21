@@ -1295,6 +1295,52 @@ async def _drive_crash(path: str, svc, monkeypatch, request, *, owe: bool) -> tu
         await probe.teardown()
 
 
+async def _drive_topic_crash_between_passes(svc, monkeypatch, request) -> tuple:
+    """A topic forget ("tea") takes the row "My favourite tea is Earl Grey" (its own words go through the row forget's per-row step)
+    while an open loop "Tea helps me relax" matches only the TOPIC, not that row. The process dies at the TOPIC-WIDE derived pass
+    (the one call with the topic predicate, ``also``). Returns (pending before the retry, served loops after the retry)."""
+    import forget_topic
+
+    _offers_unpooled()
+    probe = OpenLoops()
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    monkeypatch.setattr(memory_forget_cascade, "RETRY_DELAY_S", 0)
+    await probe.setup(monkeypatch, request)
+    try:
+        await probe.seed()
+        await probe.db.execute("INSERT INTO open_loops (user_id, loop_text, follow_up_hint) VALUES (?, ?, '')", (USER, "Tea helps me relax"))
+        await probe.db.commit()
+        await svc.ingest("My favourite tea is Earl Grey", user_id=USER, source="turn_digest", status="approved",
+                         source_excerpt="My favourite tea is Earl Grey")
+        real = memory_forget_cascade.forget_derived
+
+        async def dies_at_the_topic_pass(user_id, texts, **kw):
+            if kw.get("also") is not None:
+                raise _Crash()
+            return await real(user_id, texts, **kw)
+
+        monkeypatch.setattr(memory_forget_cascade, "forget_derived", dies_at_the_topic_pass)
+        with pytest.raises(_Crash):
+            await forget_topic.forget(svc, USER, "tea")
+        monkeypatch.setattr(memory_forget_cascade, "forget_derived", real)      # the process is back
+        pending = await mf.pending_labels(USER, memory_forget_cascade.DERIVED_LABELS)
+        await memory_forget_cascade.retry_pending(USER)
+        return pending, await probe.served()
+    finally:
+        await probe.teardown()
+
+
+def test_a_topic_forget_crashing_at_its_topic_wide_pass_keeps_its_derived_markers(svc, ledger_env, monkeypatch, request):
+    """Review of #3086 (Codex): the topic forget's per-row words step ran BEFORE its topic-wide derived pass and, through
+    ``owe_derived(join=True)``, cleared the topic forget's markers on a row-local match; a crash between the two left the topic-only
+    loop with no retry obligation. Now the per-row step runs after the topic-wide pass, so the markers are still pending at the crash
+    and the retry removes the loop. Control: with the per-row step back before the topic-wide pass, ``pending`` is empty and the
+    loop is still served after the retry."""
+    pending, served = run(_drive_topic_crash_between_passes(svc, monkeypatch, request))
+    assert "derived_open_loops" in set(pending), f"the topic forget's derived obligation was cleared before its topic-wide pass: {pending}"
+    assert "tea helps me relax" not in served.lower(), served
+
+
 @pytest.mark.parametrize("path", PATHS)
 def test_a_crash_before_the_derived_erase_leaves_a_marker_the_retry_finishes(path, svc, ledger_env, monkeypatch, request):
     pending, after, served = run(_drive_crash(path, svc, monkeypatch, request, owe=True))

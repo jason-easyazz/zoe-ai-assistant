@@ -328,3 +328,51 @@ async def test_forget_entity_withdraws_pending_contact_offer(monkeypatch):
         intent_router.Intent("memory_forget_entity", {"name": "Delia"}), "u1")
     assert "forgotten" in reply.lower()
     assert resolved == [("u1", "Delia")]
+
+
+# ---------------------------------------------------------------------------
+# Forget one-door Stage 0: an unfinished entity forget never promises "I won't bring it up meanwhile"
+# ---------------------------------------------------------------------------
+
+HONEST_TAIL = "Until that's finished it could still come up - please tell me again in a moment."
+STAGE0 = "member-stage0"
+
+
+def _stage0_svc():
+    svc = _seeded_svc()
+    for r in svc.rows:
+        r.metadata["user_id"] = STAGE0
+    return svc
+
+
+@pytest.mark.parametrize("module, step", [
+    ("exact_words", "erase_entity"), ("night_mind", "erase_entity"), ("now_card", "erase_entity"),
+    ("member_register", "erase_entity"), ("struggle_detector", "erase_entity"), ("conversation_notes", "erase_entity"),
+    ("forget_redact", "on_forget"),
+])
+def test_an_unfinished_entity_forget_says_it_could_still_come_up(monkeypatch, module, step):
+    """Each fail-closed step of "forget everything about <name>" that stops the forget: the reply says it is not forgotten yet and
+    that until it is the name COULD still come up (the tombstone is in-process and short, the ledger is best-effort: nothing backs a
+    promise). Driven through ``execute_intent`` with that one step failing; the rows are not archived. Control: with the step
+    healthy the same forget archives the rows and says so (the first test of this block)."""
+    import importlib
+
+    svc = _stage0_svc()
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: svc)
+    mod = importlib.import_module(module)
+
+    async def down(*_a, **_k):
+        raise RuntimeError("synthetic store down")
+
+    monkeypatch.setattr(mod, step, down)
+    out = _run(intent_router.execute_intent(intent_router.Intent("memory_forget_entity", {"name": "Caitlin"}), STAGE0))
+    assert out.endswith(HONEST_TAIL), out
+    assert "won't bring it up" not in out and "can't say it's forgotten yet" in out, out
+    assert svc.archived == [], svc.archived
+
+
+def test_the_healthy_entity_forget_is_the_control(monkeypatch):
+    svc = _stage0_svc()
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: svc)
+    out = _run(intent_router.execute_intent(intent_router.Intent("memory_forget_entity", {"name": "Caitlin"}), STAGE0))
+    assert HONEST_TAIL not in out and sorted(svc.archived) == ["m1", "m2"], (out, svc.archived)

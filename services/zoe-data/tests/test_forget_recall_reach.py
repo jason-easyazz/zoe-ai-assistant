@@ -162,6 +162,59 @@ def test_a_corrected_earlier_value_with_no_topic_word_goes_through_the_history_w
     assert svc._col.rows["r-control"][1]["status"] == "approved"
 
 
+OLD_SAID = "I drink lapsang souchong every morning"
+
+
+def _old_turn_world(svc, monkeypatch) -> list:
+    """The corrected pair WITH the turns they came from: the old row's own sentence (no topic word) is indexed under its turn id and
+    sits in the saved transcript. Returns the texts ``exact_words.forget_transcript`` (the saved transcript's off-record flag, what
+    the night digest and idle consolidation honour) was handed."""
+    import time
+
+    import exact_words
+
+    flagged: list = []
+
+    async def flag(_uid, text):
+        flagged.append(text)
+        return 1
+
+    monkeypatch.setattr(exact_words, "forget_transcript", flag)
+    backend = exact_words.get_backend()
+    asyncio.run(backend.add(A, "turn-old", time.time() - 86400, OLD_SAID, " i drink lapsang souchong every morning ", "chat"))
+    asyncio.run(backend.add(A, "turn-new", time.time() - 3600, SAID, " my favourite tea is earl grey ", "chat"))
+    asyncio.run(backend.add(A, "turn-control", time.time() - 60, "my dog is named teddy", " my dog is named teddy ", "chat"))
+    asyncio.run(backend.add(B, "turn-b", time.time() - 60, OLD_SAID, " i drink lapsang souchong every morning ", "chat"))
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new",
+          user_turn_id="turn-old", source_excerpt=OLD_SAID)
+    _seed(svc, "r-new", SAID, supersedes_id="r-old", user_turn_id="turn-new", source_excerpt=SAID)
+    _seed(svc, "r-control", CONTROL)
+    return flagged
+
+
+def _indexed(user: str, needle: str) -> list:
+    import exact_words
+
+    return asyncio.run(exact_words.get_backend().rows_matching(user, needle))
+
+
+def test_a_topic_forget_erases_the_old_turn_behind_a_corrected_earlier_version(svc, monkeypatch):
+    """Review thread on #2826 (forget_topic's words plan): the walk archived the corrected earlier version, but its SOURCE TURN ("I drink
+    lapsang souchong every morning") holds no topic word, so the topic-matched words erase never reached it: the sentence stayed in
+    the exact-words index (verbatim recall) and in the saved transcript the night digest mines, while the reply said Done. Now each
+    row the forget takes has its own turn id, quote and text erased, as the row forget does. Another member's identical turn and
+    the member's unrelated turn stay. Control: with the per-row step removed the old turn stays indexed and is never flagged."""
+    flagged = _old_turn_world(svc, monkeypatch)
+    assert _indexed(A, "lapsang")                                               # the instrument sees the old turn first
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 2 and not res.store_down, res
+    assert forget_topic.reply(res, TOPIC).startswith("Done")
+    assert _indexed(A, "lapsang") == [], "the old turn is still recallable word for word"
+    assert any("lapsang" in t.lower() for t in flagged), flagged                # the saved transcript turn is taken off the record
+    assert _indexed(A, "teddy") and _indexed(B, "lapsang")                      # nothing else of theirs, nothing of another member
+    assert not any("teddy" in t.lower() for t in flagged)
+
+
 def test_the_history_walk_is_what_takes_the_earlier_value(svc, monkeypatch):
     """Control for the test above: with the walk not consulted, the corrected earlier value stays."""
     import memory_space
@@ -193,7 +246,8 @@ def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is
     assert svc._col.rows["r-new"][1]["status"] == "archived", res
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     assert res.store_down and res.forgotten == 1, res
-    assert forget_topic.reply(res, TOPIC) == "I couldn't finish forgetting that just now. Ask me again in a minute."
+    assert forget_topic.reply(res, TOPIC) == ("I couldn't finish forgetting that just now. "
+                                              "Until that's finished it could still come up - please tell me again in a moment.")
     assert not any(_tea(v) for v in _served(svc).values())
 
 
@@ -232,6 +286,45 @@ def test_a_repeat_after_an_incomplete_walk_resumes_from_where_it_started(svc, mo
     assert not forget_topic._RESUME                                    # a complete walk drops the starting point
 
 
+@pytest.mark.parametrize("erase", (False, True))
+def test_a_repeat_after_a_restart_mid_walk_still_finishes_the_walk(svc, monkeypatch, erase):
+    """Review thread on #2826 (forget_topic's resume state): the walk's resume points lived only in process (``_RESUME``). The first
+    forget's history read fails; zoe-data restarts (``_RESUME`` is empty again); the starting row is archived by then, so the repeat's
+    lookup cannot find it and the corrected earlier value, linked only through that row's history, stayed saved for good. Now the
+    repeat also starts from the member's own rows an unfinished topic forget archived (their review note), so it finishes. With
+    physical erase on, both rows then leave the store. Control: without ``_leftovers`` the earlier value stays superseded."""
+    import memory_space
+
+    erased = _physical_erase(svc, monkeypatch) if erase else None
+    real, calls = memory_space.chain_of, []
+
+    async def fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise memory_space.ChainIncomplete("could not read")
+        return await real(*a, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", fails_once)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    _seed(svc, "r-control", CONTROL)
+    _seed(svc, "r-theirs", "Their favourite tea is Earl Grey.", B, status="archived", review_note="forget_topic")
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert first.store_down and forget_topic.reply(first, TOPIC) == forget_topic.UNFINISHED_REPLY, first
+    assert svc._col.rows["r-new"][1]["status"] == "archived" and svc._col.rows["r-old"][1]["status"] == "superseded"
+    forget_topic._RESUME.clear()                                      # the restart: nothing in process survives
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not second.store_down, second
+    assert forget_topic.reply(second, TOPIC).startswith("Done"), forget_topic.reply(second, TOPIC)
+    if erase:
+        assert "r-old" not in svc._col.rows and "r-new" not in svc._col.rows, sorted(svc._col.rows)
+        assert set(erased) == {"r-old", "r-new"}, erased
+    else:
+        assert svc._col.rows["r-old"][1]["status"] == "archived", second
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert svc._col.rows["r-theirs"][1]["status"] == "archived"        # another member's archived row is never taken
+
+
 def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
     """The plan is not finished on an incomplete walk (the replay and the repeat still have it); a complete one finishes it."""
     import memory_space
@@ -251,8 +344,12 @@ def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
         async def ok(self):
             oks.append(1)
 
-    async def plan_erase(*_a, **_k):
-        return _Plan()
+    class _WordsPlan(_Plan):          # a row's own words erase parks (and finishes) its own plan, as the row forget's does
+        async def ok(self):
+            pass
+
+    async def plan_erase(*_a, **k):
+        return _Plan() if "rows" in k else _WordsPlan()      # only the topic forget's own plan (its rows) is counted
 
     async def broken(*_a, **_k):
         raise memory_space.ChainIncomplete("could not read")
@@ -271,6 +368,27 @@ def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
 def test_mains_own_store_down_reply_is_unchanged():
     """Only the incomplete-walk path (this PR's) says the new line; a store that could not be reached keeps main's wording."""
     assert forget_topic.reply(forget_topic.Result(store_down=True), TOPIC).startswith("I couldn't reach my notes just now")
+
+
+def test_an_unreachable_store_never_promises_the_topic_wont_come_up(svc, monkeypatch):
+    """Forget one-door Stage 0: the store-down reply used to say "I won't bring it up meanwhile", which nothing backs (the lookup did
+    not even run). Driven through the real forget with the member's rows unreadable: not confirmed, and the reply says the topic
+    could still come up until the forget has finished. Control: the same store readable forgets and says Done."""
+    _seed(svc, "r-new", SAID)
+
+    async def down(**_k):
+        raise memory_service.MemoryServiceError("synthetic store down")
+
+    real = svc.list_by_status
+    monkeypatch.setattr(svc, "list_by_status", down)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    said = forget_topic.reply(res, TOPIC)
+    assert res.store_down and svc._col.rows["r-new"][1]["status"] == "approved", res
+    assert said.endswith("Until that's finished it could still come up - please tell me again in a moment."), said
+    assert "won't bring it up" not in said
+    monkeypatch.setattr(svc, "list_by_status", real)
+    ok = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not ok.store_down and forget_topic.reply(ok, TOPIC).startswith("Done"), ok
 
 
 def test_another_members_row_is_never_touched(svc):
