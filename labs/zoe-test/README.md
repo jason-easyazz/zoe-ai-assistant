@@ -16,7 +16,9 @@ changes when it runs, apart from the made-up users it creates and then erases.
 ## Two rules about the household
 
 1. **Never write to anything household-visible.** Only kinds that touch the made-up user's own memory, questions and
-   refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent.
+   refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent. One
+   exception the test cannot avoid today: every chat turn itself leaves a chat session owned by the shared `guest`
+   account, holding only invented words and Zoe's reply; it is counted and reported, never claimed cleaned.
 2. **Never read another member's data or shared household data.** The test reads only its own made-up user's memory
    (capture status, recall packet, forget). It does not list, snapshot or search shared lists, the calendar, notes,
    reminders or people, not even ids. `tests/test_no_household_reach.py` records every request the runner itself makes
@@ -56,11 +58,32 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
   before these rules existed; that scan is not part of the runner.
 
-## Cleanup always runs
+## Cleanup: memory always, chat never (a product gap)
 
-Each case is wrapped so the made-up user's two forgets (the second must remove 0 rows) run whatever happens inside it:
-a failed turn, any exception, a halt. A failed cleanup lists the user id under "NOT CLEANED UP" on the scorecard and the
-run exits non-zero (5).
+Each case is wrapped so the made-up user's two memory forgets (forget-synthetic; the second must remove 0 rows) run
+whatever happens inside it: a failed turn, any exception, a halt. A failed memory cleanup lists the user id under "NOT
+CLEANED UP" on the scorecard and the run exits 5. Before a case's first request the runner writes an `in_progress`
+marker, so a case killed mid-way (kill, power) is also listed there as interrupted.
+
+**Chat rows are left behind, and the test cannot remove them.** Every turn leaves a chat session and its messages. The
+session is owned by the shared `guest` account (`chat_sessions.user_id` stays `guest`; the message carries the made-up
+user in its metadata), so no route lets the made-up user remove it: `DELETE /api/chat/sessions/{id}` answers "Session not
+found", and `GET /api/chat/sessions/` as a made-up user returns 50 sessions that are not its own (measured 2026-12-22,
+read once and not printed; the runner never calls it). The forget-synthetic path deletes memory rows only. The runner
+counts the sessions it sent and every scorecard reports them under "Chat rows left behind". Removing them needs a
+decision: a per-person chat delete in the product (a person cannot delete their own chat today), or an admin clean-up.
+
+## Every way a run can end, and what it leaves
+
+| exit | how | left on the live system | left on disk (private, 0600) | scorecard says |
+|---|---|---|---|---|
+| 0 | normal end, or a refused case, or the hard stop / a guard break | per case run: its chat sessions and messages; memory erased | `results.jsonl` with replies (invented words + Zoe's) | chat rows left; memory cleanup per user |
+| 0 | a case errors (failed turn, any exception) | same as above | the case recorded as `error` | listed under the family's errors |
+| 3 | seal mismatch at `run`, `score` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
+| 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
+| 4 | halt: a reply claimed a household write | chat rows of that case; possibly a household row the test cannot see or delete | the case recorded as `fail` with `halt` | "Possible household writes" section |
+| 5 | memory cleanup failed | that user's memory rows and chat rows | the case recorded with `memory_cleaned: false` | "NOT CLEANED UP" with the user id |
+| none | process killed mid-case | that user's memory and chat rows | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
 
 ## The independence rule
 
@@ -99,6 +122,7 @@ must beat.
 - Score tone or character: recorded for the owner only.
 - See voice: typed turns skip hearing and speaking; the voice part is imported from the replay probe (one speaker,
   20 clips, a re-pinnable baseline) and one first-sound run.
+- Remove its own chat rows: a made-up user has no way to delete them (see "Cleanup: memory always, chat never").
 - Prove nobody read the sealed set: it shares the box and the account with the agents. It proves the set was not
   changed. Results are unsigned files.
 

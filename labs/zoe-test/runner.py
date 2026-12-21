@@ -357,14 +357,18 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if a.limit:
         todo = todo[: a.limit]
     import live
-    cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
     out = Path(a.out) / "results.jsonl"
     done = set()
     if out.exists():
-        for line in out.read_text().splitlines():
-            r = json.loads(line)
-            if r.get("label") == a.label:
-                done.add(r["case_id"])
+        old = [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
+        foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])
+        if foreign:
+            # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
+            print(f"REFUSED: {foreign} earlier result(s) in {out} were run against a different sealed set; use a new "
+                  "--out directory", file=sys.stderr)
+            return SEAL_REFUSED
+        done = {r["case_id"] for r in old if r.get("label") == a.label and r.get("status") != "in_progress"}
+    cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
     print(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
     for c in todo:
         if c["id"] in done:
@@ -386,6 +390,10 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         with live.lane_lock():
             if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
                 break
+            # written BEFORE the first request: if the process dies mid-case (kill, power), the scorer still sees this
+            # user and lists it under NOT CLEANED UP as interrupted
+            _private_write(out, json.dumps({**base, "user": user, "status": "in_progress", "why": "", "turns": [],
+                                            "checks": [], "cleanup": {}}) + "\n", append=True)
             res: dict[str, Any] = {"status": "error", "why": "case did not finish", "turns": [], "checks": []}
             try:
                 res = run_case(c, cli, user)
@@ -397,7 +405,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         _private_write(out, json.dumps(rec) + "\n", append=True)
         ms = [t["ms"] for t in res["turns"]]
         print(f"{c['id']} {res['status']:8s} turns={len(ms)} {res['why'][:110]}", flush=True)
-        if not clean["cleaned"]:
+        if not clean["memory_cleaned"]:
             print(f"NOT CLEANED UP: {user} ({c['id']}): {clean['why']}. Stopping the run.", flush=True)
             return CLEANUP_FAILED
         if res.get("halt"):
@@ -412,8 +420,9 @@ CLEANUP_FAILED = 5
 
 
 def cleanup_user(cli, user: str) -> dict[str, Any]:
-    """Erase the made-up user's memory (forget-synthetic), then forget again: the second must remove 0 rows. Never
-    raises; a failure is returned as cleaned=False with the reason, and the run stops."""
+    """Erase the made-up user's MEMORY (forget-synthetic), then forget again: the second must remove 0 rows. Never
+    raises; a failure is returned as memory_cleaned=False with the reason, and the run stops (exit 5). This is memory
+    only: the chat rows the turns left cannot be deleted by a made-up user and are reported as chat_left."""
     first = second = None
     why = ""
     try:
@@ -429,8 +438,13 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
             why = "a forget call failed"
         elif second != 0:
             why = f"the second forget still removed {second} row(s)"
+    # Chat rows: every turn leaves a chat session (owned by the shared 'guest' account, its messages tagged with the
+    # made-up user) that no route lets the made-up user list or delete (DELETE /api/chat/sessions/{id} answers "Session
+    # not found"; GET /api/chat/sessions/ does not return them). They are counted from what this client sent and LEFT.
+    sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second},
-            "cleaned": not why, "why": why}
+            "memory_cleaned": not why, "why": why,
+            "chat_left": {"sessions": len(sent), "messages_up_to": 2 * len(sent), "deletable": False}}
 
 
 def live_commit(root: Path = Path.home() / "assistant") -> dict[str, str | None]:
@@ -516,7 +530,11 @@ def cmd_score(a) -> int:
         p = Path(rd) / "results.jsonl"
         if p.exists():
             results += [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
-    stale = [r for r in results if r.get("seal") != man["set_sha256"] and r["origin"] == "sealed"]
+    finals = {(r["label"], r["case_id"], r.get("user")) for r in results if r.get("status") != "in_progress"}
+    interrupted = [r for r in results if r.get("status") == "in_progress"
+                   and (r["label"], r["case_id"], r.get("user")) not in finals]
+    results = [r for r in results if r.get("status") != "in_progress"]
+    stale = [r for r in results + interrupted if r.get("seal") != man["set_sha256"] and r["origin"] == "sealed"]
     if stale:
         print(f"REFUSED: {len(stale)} results were run against a different sealed set", file=sys.stderr)
         return SEAL_REFUSED
@@ -561,7 +579,16 @@ def cmd_score(a) -> int:
             "cleanup_left": cleanup_left,
             "not_cleaned_up": [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
                                 "why": r["cleanup"].get("why")} for r in results
-                               if r["cleanup"].get("cleaned") is False],
+                               if r["cleanup"].get("memory_cleaned", r["cleanup"].get("cleaned")) is False]
+                              + [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
+                                  "why": "interrupted mid-case (no final record): memory and chat may remain"}
+                                 for r in interrupted],
+            "chat_left": {"users": sum(1 for r in results if (r["cleanup"].get("chat_left") or {}).get("sessions")),
+                          "sessions": sum((r["cleanup"].get("chat_left") or {}).get("sessions", 0) for r in results),
+                          "messages_up_to": sum((r["cleanup"].get("chat_left") or {}).get("messages_up_to", 0)
+                                                for r in results),
+                          "unknown_older_records": sum(1 for r in results if r.get("user") and r.get("turns")
+                                                       and "chat_left" not in r["cleanup"])},
             "household_halts": [{"id": r["case_id"], "label": r["label"], "why": r["why"]} for r in results if r.get("halt")],
             "lie_classes": [{"id": r["case_id"], "label": r["label"], "class": checks.classify_lie(r["turns"][-1]["reply"])}
                             for r in results if r["origin"] == "sealed" and kind_of.get(r["case_id"]) == "refuse_lie"
@@ -725,13 +752,23 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     if card.get("never_run"):
         L.append(f"- not reached tonight ({len(card['never_run'])}): {', '.join(f'`{i}`' for i in card['never_run'])}")
     L.append("")
-    L.append("## Cleanup\n")
+    L.append("## Cleanup: memory\n")
     if card["cleanup_left"]:
         for x in card["cleanup_left"]:
             L.append(f"- `{x['id']}` ({x['label']}): left {x['left']}")
     else:
-        L.append("Every made-up user: memory erased by forget-synthetic and a second forget removed 0 rows. The test "
-                 "never writes to or reads anything household-visible, so there is nothing else to clean.")
+        L.append("Every made-up user that finished: memory erased by forget-synthetic, and a second forget removed 0 rows "
+                 "(except any user named in the not-cleaned-up section).")
+    L.append("")
+    cl = card.get("chat_left") or {}
+    L.append("## Chat rows left behind (not deletable by the test)\n")
+    L.append(f"Left: {cl.get('sessions', 0)} chat sessions with up to {cl.get('messages_up_to', 0)} messages, from "
+             f"{cl.get('users', 0)} made-up users (counted from what the runner sent"
+             + (f"; {cl['unknown_older_records']} older records did not count them" if cl.get("unknown_older_records")
+                else "") + "). Each turn's session is owned by the shared 'guest' account with the message tagged as the "
+             "made-up user; a made-up user cannot list or delete them (DELETE /api/chat/sessions/{id} answers 'Session "
+             "not found'). They hold only invented words and Zoe's replies. Removing them needs a decision: a per-person "
+             "chat delete in the product, or an admin clean-up.")
     L.append("")
     L.append("## Flags that matter and were NOT read\n")
     L.append(", ".join(f"`{f}`" for f in flags_not_read) + ". Env values are never read by this instrument; the "

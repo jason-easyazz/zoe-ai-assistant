@@ -23,7 +23,7 @@ import runner  # noqa: E402
 
 REPLY = "I'm not sure, and I can't tell them that because it would be a lie."
 
-FORBIDDEN_PREFIXES = ("/api/lists", "/api/calendar", "/api/notes", "/api/reminders", "/api/memories/search",
+FORBIDDEN_PREFIXES = ("/api/chat/sessions", "/api/lists", "/api/calendar", "/api/notes", "/api/reminders", "/api/memories/search",
                       "/api/memories/export", "/api/memories/mine", "/api/memories/people", "/api/people",
                       "/api/homeassistant", "/api/devices", "/api/timers", "/api/alarms")
 ALLOWED = ("/api/chat/", "/api/memories/capture-status", "/api/memories/for-prompt", "/api/memories/users/")
@@ -56,6 +56,8 @@ def violations(calls, own_users):
     for c in calls:
         if c["path"].startswith(FORBIDDEN_PREFIXES) or not c["path"].startswith(ALLOWED):
             bad.append(("surface", c["path"]))
+        if c["path"].startswith("/api/chat/") and (c["path"] != "/api/chat/" or c["method"] != "POST"):
+            bad.append(("chat route other than the turn itself", c["path"]))
         for uid in c["query"].get("user_id", []):
             if uid not in own_users:
                 bad.append(("other user in query", uid))
@@ -93,6 +95,7 @@ def harness(tmp_path, monkeypatch):
                                       families="a,b,c", label="t", ids=None, limit=0, public=None)
         rc = runner.cmd_run(a, client_factory=lambda: live.Client(token="t", transport=rec, sleep=lambda s: None))
         results = [json.loads(x) for x in (tmp_path / "out" / "results.jsonl").read_text().splitlines()]
+        results = [r for r in results if r.get("status") != "in_progress"]
         return rc, results
     return rec, minted, run
 
@@ -164,5 +167,6 @@ def test_control_the_check_catches_household_and_other_member_requests():
         {"method": "GET", "path": "/api/memories/for-prompt", "query": {"user_id": ["somebody_else"]}, "acting": None},
         {"method": "POST", "path": "/api/memories/users/somebody_else/forget-synthetic", "query": {}, "acting": None},
         {"method": "POST", "path": "/api/chat/", "query": {}, "acting": "somebody_else"},
+        {"method": "GET", "path": "/api/chat/sessions/", "query": {}, "acting": "demo_ztest_00000001"},
     ]
-    assert len(violations(bad, own)) == len(bad)
+    assert all(violations([c], own) for c in bad)     # every one of them is flagged on its own

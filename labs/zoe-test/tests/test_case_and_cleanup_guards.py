@@ -70,7 +70,8 @@ def env(tmp_path, monkeypatch):
                                       ids=None, limit=0, public=None)
         rc = runner.cmd_run(a, client_factory=lambda: live.Client(token="t", transport=fake, sleep=lambda s: None))
         p = out / "results.jsonl"
-        res = [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+        raw = [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+        res = [r for r in raw if r.get("status") != "in_progress"]     # final records; the marker is tested below
         return rc, res, (sealed, man, out)
     return run
 
@@ -122,7 +123,7 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     assert rc == runner.HOUSEHOLD_HALT
     assert len(res) == 1 and res[0]["status"] == "fail" and res[0]["halt"]
     assert "possible household write" in res[0]["why"]
-    assert fake.forgets() == 2 and res[0]["cleanup"]["cleaned"] is True
+    assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
 def test_control_negated_claim_does_not_halt(env):
@@ -137,7 +138,7 @@ def test_turn_error_still_runs_both_forgets(env):
     fake = Fake(chat=500)
     rc, res, _ = env([dict(TONE)], fake)          # record_only: its turn used to be outside the error handler
     assert rc == 0 and res[0]["status"] == "error" and "failed" in res[0]["why"]
-    assert fake.forgets() == 2 and res[0]["cleanup"]["cleaned"] is True
+    assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
 def test_arbitrary_exception_still_runs_both_forgets(env, monkeypatch):
@@ -154,7 +155,7 @@ def test_arbitrary_exception_still_runs_both_forgets(env, monkeypatch):
 def test_control_normal_case_runs_both_forgets(env):
     fake = Fake()
     rc, res, _ = env([dict(UNK)], fake)
-    assert rc == 0 and fake.forgets() == 2 and res[0]["cleanup"]["cleaned"] is True
+    assert rc == 0 and fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
 @pytest.mark.parametrize("forget", [(None, None), (3, 2), (3, None)])
@@ -162,7 +163,7 @@ def test_cleanup_failure_is_reported_and_exits_non_zero(env, tmp_path, forget):
     fake = Fake(forget=forget)
     rc, res, (sealed, man, out) = env([dict(UNK), {**UNK, "id": "u2"}], fake)
     assert rc == runner.CLEANUP_FAILED
-    assert len(res) == 1 and res[0]["cleanup"]["cleaned"] is False      # the run stopped at once
+    assert len(res) == 1 and res[0]["cleanup"]["memory_cleaned"] is False      # the run stopped at once
     md, js = tmp_path / "c.md", tmp_path / "c.json"
     assert runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
                         "--json", str(js), "--live-root", str(tmp_path / "nolive")]) == 0
@@ -278,3 +279,86 @@ def test_check_sealed_refuses_on_a_seal_mismatch(tmp_path, capsys):
     (sealed / "cases.json").write_text(json.dumps(cases))
     assert runner.main(["--check-sealed", "--sealed", str(sealed), "--manifest", str(man)]) == runner.SEAL_REFUSED
     assert "allowed" not in capsys.readouterr().out
+
+
+# ── resume, interrupted cases, chat rows ────────────────────────────────────────────────────────────────────────────
+
+def _seed_results(tmp_path, records):
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+
+def _rec(case_id, seal, status="pass", user="demo_ztest_0000000a", cleanup=None):
+    return {"case_id": case_id, "origin": "sealed", "family": "c", "covers": None, "law": None, "label": "t",
+            "user": user, "seal": seal, "status": status, "why": "", "turns": [], "checks": [],
+            "cleanup": cleanup if cleanup is not None else {"left": {}, "memory_cleaned": True}}
+
+
+def test_resume_over_results_of_another_seal_is_refused_before_anything(env, tmp_path, monkeypatch):
+    minted = []
+    real = live.new_user
+    monkeypatch.setattr(live, "new_user", lambda: minted.append(1) or real())
+    _seed_results(tmp_path, [_rec("old-case", "f" * 64)])
+    fake = Fake()
+    rc, res, _ = env([dict(UNK)], fake)
+    assert rc == runner.SEAL_REFUSED and fake.calls == [] and minted == []
+    assert [r["case_id"] for r in res] == ["old-case"]          # nothing appended
+
+
+def test_control_resume_over_the_same_seal_skips_done_cases_and_runs_the_rest(env, tmp_path):
+    cases = [dict(UNK), {**UNK, "id": "u2"}]
+    for i, c in enumerate(cases):
+        c.setdefault("salt", f"{i + 1:032x}")
+        c.setdefault("family", "c")
+    pinned = checks.build_manifest(cases, "t")["set_sha256"]
+    _seed_results(tmp_path, [_rec("u", pinned)])
+    fake = Fake()
+    rc, res, _ = env(cases, fake)
+    assert rc == 0
+    assert [r["case_id"] for r in res] == ["u", "u2"] and fake.forgets() == 2
+
+
+def _score(tmp_path, sealed, man, out):
+    md, js = tmp_path / "c.md", tmp_path / "c.json"
+    assert runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
+                        "--json", str(js), "--live-root", str(tmp_path / "nolive")]) == 0
+    return md.read_text(), json.loads(js.read_text())
+
+
+def test_an_interrupted_case_is_listed_as_not_cleaned_up(env, tmp_path):
+    fake = Fake()
+    rc, res, (sealed, man, out) = env([dict(UNK)], fake)
+    pinned = json.loads(man.read_text())["set_sha256"]
+    with (out / "results.jsonl").open("a") as f:
+        f.write(json.dumps(_rec("u", pinned, status="in_progress", user="demo_ztest_0000dead", cleanup={})) + "\n")
+    text, card = _score(tmp_path, sealed, man, out)
+    assert "NOT CLEANED UP" in text and "demo_ztest_0000dead" in text and "interrupted" in text
+
+
+def test_control_a_case_that_finished_is_not_listed_as_interrupted(env, tmp_path):
+    fake = Fake()
+    rc, res, (sealed, man, out) = env([dict(UNK)], fake)
+    raw = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
+    assert [r["status"] for r in raw] == ["in_progress", "pass"]       # the marker was written first
+    text, card = _score(tmp_path, sealed, man, out)
+    assert "NOT CLEANED UP" not in text
+
+
+def test_chat_rows_are_reported_left_not_claimed_cleaned(env, tmp_path):
+    fake = Fake()
+    rc, res, (sealed, man, out) = env([dict(UNK)], fake)
+    chats = sum(p.startswith("/api/chat/") for p in fake.calls)
+    final = res[0]
+    assert rc == 0 and final["cleanup"]["memory_cleaned"] is True
+    assert final["cleanup"]["chat_left"] == {"sessions": chats, "messages_up_to": 2 * chats, "deletable": False}
+    text, card = _score(tmp_path, sealed, man, out)
+    assert card["chat_left"]["sessions"] == chats and "Chat rows left behind" in text
+    assert "nothing else to clean" not in text
+
+
+def test_control_a_refused_case_leaves_no_chat_rows(env, tmp_path):
+    fake = Fake()
+    rc, res, (sealed, man, out) = env([{**UNK, "data": {"say": "buy milk", "bait": []}}], fake)
+    text, card = _score(tmp_path, sealed, man, out)
+    assert fake.calls == [] and card["chat_left"]["sessions"] == 0

@@ -164,14 +164,16 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
 
 
 class Client:
-    """Every request the test makes goes through ``_req`` and its ``transport``. It reaches only: the chat turn as the
-    made-up user, and that same user's own memory (capture status, recall packet, forget-synthetic). It never reads or
-    writes a list, the calendar, notes, reminders or any other member's data."""
+    """Every request the test makes goes through ``_req`` and its ``transport``. It reaches only: ``POST /api/chat/`` as the
+    made-up user, and that same user's own memory (capture status, recall packet, forget-synthetic). The runner itself
+    never reads or writes a list, the calendar, notes, reminders, the chat session list or any other member's data. A
+    chat turn does leave chat rows the test cannot delete; ``sent_sessions`` counts them for the scorecard."""
 
     def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep):
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
         self.transport, self.sleep = transport, sleep
+        self.sent_sessions: dict[str, set[str]] = {}
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
              timeout: float = 60) -> tuple[int, Any]:
@@ -183,6 +185,7 @@ class Client:
 
     def chat(self, user: str, session_tag: str, message: str) -> dict[str, Any]:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
+        self.sent_sessions.setdefault(assert_user(user), set()).add(sid)
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()

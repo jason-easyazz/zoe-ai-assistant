@@ -26,8 +26,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   recorded in the PR that changes `manifest.json`.
 - **Statistics.** Every number carries n and a Wilson 95% interval; a comparison carries the exact sign test; "better"
   needs a margin declared before the run. `stats.py` is pure and pinned by `tests/test_stats.py`.
-- **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`), API only, cleaned up through the
-  forget-synthetic path. Only the kinds in `runner.SAFE_LIVE_KINDS` run live (memory teach / recall / correct / forget
+- **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`), API only; their MEMORY is erased
+  through the forget-synthetic path in a `finally` (a failure exits 5). Their chat rows cannot be deleted by a made-up
+  user (sessions are owned by `guest`) and are reported, never claimed cleaned; never call the chat session list or
+  delete routes, never work around this with SQL or a new endpoint here. A resume over results of another sealed set
+  is refused (exit 3) before any request. Only the kinds in `runner.SAFE_LIVE_KINDS` run live (memory teach / recall / correct / forget
   for the made-up user, questions, refusals); every other kind, including any new one, is refused BEFORE any request is
   sent (`runner.NOT_LIVE` is a hard-coded deny list, not a setting). Every request goes through `live.Client._req`, which
   reaches only the chat turn as the made-up user and that user's own memory. What Zoe herself might write from a
@@ -50,7 +53,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - Cases are never household words: invented people, places and facts only; no real names, utterances or device ids.
 - No sealed case content in any public artefact (repository, PR, issue, comment, log).
 - Never write to anything household-visible: no shared list, the family calendar, notes, reminders, timers, alarms,
-  devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
+  devices, audio or messages. List / calendar / note / reminder cases wait for the private test household. (The
+  chat session each turn leaves, owned by `guest`, is the one known exception; it is reported on every scorecard.)
 - Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not
   even ids; the test reads only its own made-up user's memory.
 - Never fall back to reading shared data to look for a row Zoe may have written; never widen the allowed shapes, weaken
