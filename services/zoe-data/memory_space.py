@@ -618,7 +618,16 @@ async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: 
         frontier = nxt
 
 
-async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
+async def history_index(user_id: str, svc: Any, *, inline_budget: list) -> tuple:
+    """The owner's history index (:func:`_retired_index`: reverse links, every approved row, own ids), read ONCE for a forget that
+    walks several rows (a topic forget): pass it to :func:`chain_of` as ``index`` and its ``approved`` rows to ``pa.twins_of`` as
+    ``candidates`` with the SAME ``inline_budget`` - the way :func:`history_of` shares one allowance - so the index and every twin
+    scan hold the event loop for at most one ``pa.TWIN_INLINE_WORK`` in total; the rest runs in worker threads. RAISES
+    :class:`ChainIncomplete` when the listing cannot be read in full."""
+    return await _retired_index(user_id, svc, inline_budget=inline_budget)
+
+
+async def chain_of(user_id: str, ref: Any, *, svc: Any, index: Optional[tuple] = None) -> list:
     """Every OTHER row of ``user_id`` in ``ref``'s history - the earlier versions a correction kept (``superseded_by_id`` forward,
     ``supersedes_id`` back), any later version, and the duplicates consolidation archived into it (``duplicate_of``) - whatever
     their status. A forget must take them all: forgotten means forever, and a corrected fact's old value is the same fact. Own rows
@@ -630,7 +639,8 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
     timed-out read, or a history larger than :data:`CHAIN_WALK_LIMIT` raises BEFORE the caller changes anything - a forget never
     takes part of a history and says it took it all."""
     seen = {ref.id: ref}
-    by_successor, _approved, own_ids = await _retired_index(user_id, svc)
+    # ``index`` (:func:`history_index`, read once by a caller walking several rows); None = this call reads its own, as before
+    by_successor, _approved, own_ids = index if index is not None else await _retired_index(user_id, svc)
     await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
     return [r for rid, r in seen.items() if rid != ref.id]
 

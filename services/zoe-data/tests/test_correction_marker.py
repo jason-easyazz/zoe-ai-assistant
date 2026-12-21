@@ -336,7 +336,7 @@ async def test_topic_forget_clears_markers_after_its_body_flagged_the_transcript
 
     seen = []
 
-    async def rows(svc, user_id, groups):                     # inside the body, before the transcript rows are flagged
+    async def rows(svc, user_id, groups, *_a):                # inside the body, before the transcript rows are flagged
         seen.append(len(cm.pending(user_id)))
         raise RuntimeError("store down")
     monkeypatch.setattr(forget_topic, "_owned_rows", rows)
@@ -436,7 +436,7 @@ async def test_topic_forget_flags_the_transcript_before_its_final_clear(monkeypa
         return real_clear(user_id, reason)
     monkeypatch.setattr(forget_topic, "_owned_rows", lambda *a: _ret([]))
     monkeypatch.setattr(forget_topic, "_index_hits", lambda *a: _ret({}))
-    monkeypatch.setattr(forget_topic, "_withdraw_offers", lambda *a: _ret(0))
+    monkeypatch.setattr(forget_topic, "_withdraw_offers", lambda *a, **k: _ret(0))
     monkeypatch.setattr(forget_topic, "_erase_words", erase_words)
     monkeypatch.setattr(conversation_notes, "erase_topic", lambda *a: _ret(0))
     monkeypatch.setattr(cm, "forget_user", clear)

@@ -416,9 +416,16 @@ async def keep_unerased(user_id: str, ids: list, exc: BaseException) -> bool:
 
 async def clear_unerased(user_id: str, ids: Optional[list] = None) -> None:
     """The rows were erased (by the member's repeat, or by ``finish_parked``): forget them here and in the durable park. Touches the
-    disk only when something was remembered. Never raises (a stale parked id erases nothing: the replay is idempotent)."""
+    disk only when something was remembered. Never raises (a stale parked id erases nothing: the replay is idempotent). ``ids``: only
+    those were erased - the member's other remembered rows stay remembered."""
     with _LOCK:
         had = _unerased.pop(user_id, None)
+        if ids is not None:
+            erased = set(ids)
+            rest = [i for i in had or () if i not in erased]
+            if rest:
+                _unerased[user_id] = rest
+            had = None
     if not had and not ids:
         return
     try:
