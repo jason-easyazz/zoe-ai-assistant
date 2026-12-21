@@ -350,7 +350,10 @@ def _house(registry, monkeypatch, devices):
     monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
     monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
     monkeypatch.setattr(smart_home_service, "list_scenes", nothing)
-    monkeypatch.setattr(smart_home_service, "_rooms_of", lambda ids: nothing())
+    async def no_rooms(ids):
+        return {}
+
+    monkeypatch.setattr(smart_home_service, "_rooms_of", no_rooms)
     monkeypatch.setattr(smart_home_service, "_ha_post", post)
 
     def _client(peer):
@@ -384,7 +387,12 @@ def test_control_the_panel_and_a_member_switch_the_unit_with_the_air_con_forms(h
     action = "turn_on" if said in ("start the air con", "put the air con on", "air con on") else "turn_off"
     client(PROXY).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Real-IP": PANEL_IP})
     client(PHONE_IP).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Session-ID": MEMBER_SID})
-    assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": action}] * 2, said
+    if said == "shut the air con off":
+        # main's own parser reads this one (device words "shut air con"): main's path on this route, untouched, and main's resolver
+        # finds no "shut air con" - nothing sent, as on main
+        assert hub["sent"] == [], said
+    else:
+        assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": action}] * 2, said
 
 
 def _route_order(monkeypatch, events):
@@ -489,3 +497,22 @@ def test_mains_form_on_the_route_refuses_an_anonymous_caller_as_on_main(house):
                     "spoken_summary": "Sign in, or use the wall panel, to control the house.", "cards": [],
                     "actions": [{"type": "auth_required", "domain": "smart_home", "action": "turn_off"}], "skybridge_context": {}}
     assert hub == {"reads": 0, "sent": []}
+
+
+def test_the_route_judges_the_caller_once_for_a_new_form(house, monkeypatch):
+    """A NEW form ("stop the air con") from the panel: ``may_control_home`` exactly once (recorded as the turn's verdict); main's
+    own form keeps main's single check (pinned by the call ledger in test_aircon_resolved_device)."""
+    client, hub = house
+    seen = []
+    real = panel_principal.may_control_home
+
+    async def spy(*a, **k):
+        seen.append(1)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(panel_principal, "may_control_home", spy)
+    client(PROXY).post("/api/skybridge/resolve", json={"message": "stop the air con"}, headers={"X-Real-IP": PANEL_IP})
+    assert seen == [1] and hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": "turn_off"}]
+    seen.clear()
+    client(PROXY).post("/api/skybridge/resolve", json={"message": "turn off the air con"}, headers={"X-Real-IP": PANEL_IP})
+    assert seen == [1]

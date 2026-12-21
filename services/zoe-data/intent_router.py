@@ -7659,35 +7659,48 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     return " ".join(said) or None
 
 
-async def _climate_switch_intent(text: str, intent: Optional[Intent]) -> Optional[Intent]:
+async def _climate_switch_intent(text: str, intent: Optional[Intent], *, after_veto: bool = False) -> Optional[Intent]:
     """A plain on / off of the air con in ``skybridge_service.climate_switch``'s closed grammar, decided on the device the
-    resolver picks for it (``smart_home_service.resolves_to_climate``, asked only for a sentence in the grammar): a CLIMATE unit
-    = the ``smart_home`` on / off, marked ``climate_switch`` (the head's veto does not hold, ``fast_tiers.keyword_intent_allowed``;
-    the executor sends to climate units only); anything else = ``intent``, main's reading, unchanged. Covers the forms the
-    detector does not read ("stop the air con", "air con off", "put the air con on")."""
+    resolver picks for it (``smart_home_service.resolves_to_climate``, asked only for a sentence in the grammar, and only for a
+    caller this turn judged allowed to drive the house): a CLIMATE unit = the ``smart_home`` on / off, marked ``climate_switch``
+    (the executor then sends to climate units only).
+
+    Detection (``after_veto`` False) covers only the forms the detector does not read ("stop the air con", "air con off", "put
+    the air con on", which main reads as a list item): ``intent`` otherwise, main's reading, untouched and with no extra call.
+    ``after_veto`` (``climate_veto_exemption``): main's own form ("turn off the air con") that the router head vetoed; None keeps
+    the veto."""
+    keep = None if after_veto else intent
     try:
         import panel_principal as _pp
 
         if _pp.home_control_verdict() is not True:
-            return intent               # STEP 1: a caller not judged allowed to drive the house: main's reading, nothing read
+            return keep                 # STEP 1: a caller not judged allowed to drive the house: main's reading, nothing read
         import skybridge_service as _sky_home
 
         said = _sky_home.climate_switch(text or "")
         if said is None:
-            return intent
+            return keep
         slots = (intent.slots or {}) if intent is not None else {}
-        if intent is not None and intent.name != "list_add" and not (
-                intent.name == "smart_home" and slots.get("action") == said[0] and slots.get("query") and not slots.get("entity_ids")):
-            return intent               # main reads it as something else (or the other way round): main's
-        # (main's implicit list add reads the whole "put the air con on" as an item: a climate unit takes it, anything else
-        # leaves main's list add)
+        mains_form = (intent is not None and intent.name == "smart_home" and slots.get("action") == said[0] and slots.get("query")
+                      and not slots.get("entity_ids"))
+        if (after_veto and not mains_form) or (not after_veto and intent is not None and intent.name != "list_add"):
+            return keep                 # main reads it as something else, or it is main's own form on its normal path
         from smart_home_service import resolves_to_climate
 
         if not await resolves_to_climate(*said):
-            return intent
+            return keep
         return Intent("smart_home", {"action": said[0], "entity": "device", "room": None, "query": said[1], "climate_switch": True})
     except Exception:  # noqa: BLE001 - never break intent detection over a device check
-        return intent
+        return keep
+
+
+async def climate_veto_exemption(intent: Optional[Intent], text: str) -> Optional[Intent]:
+    """The chat routes' one step after the router head VETOED a keyword claim (``fast_tiers.keyword_intent_allowed``): main's
+    own plain on / off of the air con ("turn off the air con") that the resolver puts on a CLIMATE unit is not vetoed (the
+    marked intent comes back); anything else = None, the veto stands. The device check is made only here, after a veto."""
+    if intent is None or intent.name != "smart_home":
+        return None
+    return await _climate_switch_intent(text, intent, after_veto=True)
 
 
 def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:

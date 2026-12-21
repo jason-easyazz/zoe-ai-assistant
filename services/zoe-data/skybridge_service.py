@@ -3064,22 +3064,23 @@ async def resolve_skybridge_request(
     if said is not None and intent is not None and intent.action != said[0]:
         said = None                 # the parse and the grammar disagree on the direction: main's
     climate_said = False            # the resolver puts this turn's on / off on climate units only
-    asked = False                   # the resolver has been asked (at most once a turn)
-    # the resolver's inputs, built ONCE: the device check and the command itself get the very same (the speaker's room, and the
-    # turn's ONE hub budget: what the check spends, the command does not get again)
+    # the resolver's inputs (the speaker's room, and the turn's ONE hub budget: what the check spends, the command does not get
+    # again), built LAZILY: only when the device check is really asked (a new form, or main's own form under a veto), and then
+    # reused by the command. Main's own forms on their normal path make exactly main's calls (the room lookup happens where main
+    # makes it, in the smart-home branch below).
     home_kw: "dict[str, Any] | None" = None
-    if said is not None:
-        from smart_home_service import HomeBudget
 
-        home_kw = {"room_eids": await _room_eids_for_context(context, db), "budget": HomeBudget()}
-    if said is not None and (intent is None or intent.query != said[1]):
-        # a form the parse does not read, or reads with other words in the device name ("shut the air con off" -> "shut air
-        # con"): only a climate unit makes it the grammar's on / off; anything else stays main's reading
-        from smart_home_service import resolves_to_climate
+    async def _is_climate() -> bool:
+        nonlocal home_kw
+        from smart_home_service import HomeBudget, resolves_to_climate
 
-        asked = True
-        if await resolves_to_climate(*said, **home_kw):
-            intent, climate_said = SkybridgeIntent(domain="smart_home", action=said[0], query=said[1]), True
+        if home_kw is None:
+            home_kw = {"room_eids": await _room_eids_for_context(context, db), "budget": HomeBudget()}
+        return await resolves_to_climate(*said, **home_kw)
+
+    if said is not None and intent is None and await _is_climate():
+        # a form the parse does not read ("stop the air con"): only a climate unit makes it the grammar's on / off
+        intent, climate_said = SkybridgeIntent(domain="smart_home", action=said[0], query=said[1]), True
     if intent is None:
         return {
             "handled": False,
@@ -3093,13 +3094,13 @@ async def resolve_skybridge_request(
         decision, reason, router_domain, conf = skybridge_router_gate(
             message, intent, router_decision, context=context
         )
-        if decision == "veto" and said is not None and intent.domain == "smart_home":
-            from smart_home_service import resolves_to_climate
-
-            if climate_said or (not asked and await resolves_to_climate(*said, **home_kw)):
-                # explicit command syntax for a device the resolver puts on a climate unit: the head's bare-word guess has nothing
-                # to add (live: "turn off the air con", head chat). Who may switch it is still the resolver's and the sender's.
-                decision, reason, climate_said = "allow", "climate_switch", True
+        if decision == "veto" and said is not None and intent.domain == "smart_home" and (climate_said or await _is_climate()):
+            # explicit command syntax for a device the resolver puts on a climate unit: the head's bare-word guess has nothing to
+            # add (live: "turn off the air con", head chat). Who may switch it is still the resolver's and the sender's. The device
+            # words are the grammar's ("shut the air con off" is "air con"; "in the study" is "study air con").
+            decision, reason = "allow", "climate_switch"
+            if not climate_said:
+                intent, climate_said = SkybridgeIntent(domain="smart_home", action=said[0], query=said[1]), True
         _log_router_gate(intent, decision, reason, router_domain, conf)
         try:  # the struggle detector: what Skybridge recognised and whether the router let it (an O(1) append, never raises)
             import struggle_detector

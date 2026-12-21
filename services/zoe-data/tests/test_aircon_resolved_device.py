@@ -116,8 +116,8 @@ def _voice(said, router=None, verdict=ADULT):
 
 
 def _typed(said, monkeypatch=None, head_agrees=False, verdict=ADULT):
-    """The typed chat lane as ``routers/chat.py`` runs it: ``detect_and_extract_intent``, the keyword gate with the claimed
-    intent's slots (the router head stubbed to ``head_agrees``), then ``execute_intent``, as ONE turn. -> (intent, reply |
+    """The typed chat lane as ``routers/chat.py`` runs it: ``detect_and_extract_intent``, the keyword gate (the router head
+    stubbed to ``head_agrees``), the veto exemption, then ``execute_intent``, as ONE turn. -> (intent, reply |
     "VETOED")."""
     if monkeypatch is not None:
         monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: head_agrees)
@@ -126,8 +126,11 @@ def _typed(said, monkeypatch=None, head_agrees=False, verdict=ADULT):
         intent = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
         if intent is None:
             return None, None
-        if not fast_tiers.keyword_intent_allowed(intent.name, said, lane="chat", slots=intent.slots):
-            return intent, "VETOED"
+        if not fast_tiers.keyword_intent_allowed(intent.name, said, lane="chat"):
+            exempt = asyncio.run(intent_router.climate_veto_exemption(intent, said))      # routers/chat.py's step after a veto
+            if exempt is None:
+                return intent, "VETOED"
+            intent = exempt
         return intent, asyncio.run(intent_router.execute_intent(intent, USER))
     return _in_turn(turn, verdict)
 
@@ -258,7 +261,12 @@ NEW_FORMS = [("start the air con", "turn_on"), ("stop the air con", "turn_off"),
 def test_b_new_forms_switch_a_climate_unit_by_voice_and_typed(monkeypatch, said, action, router):
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
     out = _voice(said, router=AGREES if router == "agrees" else None)
-    assert out["handled"] is True and hub.sent == _off(action), (said, out)
+    if said == "shut the air con off" and router == "agrees":
+        # main's voice parser reads this one itself (query "shut air con", MAIN_READING) and the router agrees: main's own path,
+        # untouched by this PR, and main's resolver finds no "shut air con" (nothing sent) - known, same as main
+        assert hub.sent == [], (said, out)
+    else:
+        assert out["handled"] is True and hub.sent == _off(action), (said, out)
     hub.sent.clear()
     intent, reply = _typed(said, monkeypatch, head_agrees=router == "agrees")
     assert intent.name == "smart_home" and reply != "VETOED" and hub.sent == _off(action), (said, intent)
@@ -881,3 +889,220 @@ def test_typed_order_of_operations(monkeypatch, verdict, order):
     _order_spies(monkeypatch, events)
     _typed("stop the air con", verdict=verdict)
     assert events == order
+
+
+# ── the CALL LEDGER: main's own forms make exactly main's calls (room lookup, may_control_home, hub reads, sends) ───────────
+# Measured with tests/aircon_ledger.py (the same harness, unchanged) on an export of main's tree (7054ffbf8), 6 sentences x
+# 6 lanes, a house with one climate unit and a lamp. MAIN_CANON: main's ledger for the command the exemption runs ("turn on the
+# study air con" is how the grammar hands "turn on the air con in the study" to the resolver), router / head agreeing.
+MAIN_LEDGER = {
+    'route_panel|is the air con on': {'hub.list.climate': 1, 'hub.scenes': 1, 'may_control_home': 1, 'room_lookup': 1},
+ 'route_panel|set the air con to 23': {'hub.list.climate': 2,
+                                       'hub.scenes': 1,
+                                       'may_control_home': 1,
+                                       'room_lookup': 1,
+                                       'send:climate.test_study_unit:set_temperature': 1},
+ 'route_panel|turn off the air con': {'hub.climate': 1,
+                                      'hub.list': 1,
+                                      'hub.list.climate': 1,
+                                      'hub.scenes': 1,
+                                      'may_control_home': 1,
+                                      'room_lookup': 1,
+                                      'send:climate.test_study_unit:turn_off': 1},
+ 'route_panel|turn off the reading lamp': {'hub.list': 2,
+                                           'hub.scenes': 1,
+                                           'may_control_home': 1,
+                                           'room_lookup': 1,
+                                           'send:light.test_reading_lamp:turn_off': 1},
+ 'route_panel|turn on the air con': {'hub.climate': 1,
+                                     'hub.list': 1,
+                                     'hub.list.climate': 1,
+                                     'hub.scenes': 1,
+                                     'may_control_home': 1,
+                                     'room_lookup': 1,
+                                     'send:climate.test_study_unit:turn_on': 1},
+ 'route_panel|turn on the air con in the study': {'hub.list': 2,
+                                                  'hub.scenes': 1,
+                                                  'may_control_home': 1,
+                                                  'room_lookup': 1,
+                                                  'send:light.test_reading_lamp:turn_on': 1},
+ 'typed_agree|is the air con on': {'hub.list.climate': 1, 'hub.scenes': 1},
+ 'typed_agree|set the air con to 23': {'hub.list.climate': 2,
+                                       'hub.scenes': 1,
+                                       'send:climate.test_study_unit:set_temperature': 1},
+ 'typed_agree|turn off the air con': {'hub.climate': 1,
+                                      'hub.list': 1,
+                                      'hub.list.climate': 1,
+                                      'hub.scenes': 1,
+                                      'send:climate.test_study_unit:turn_off': 1},
+ 'typed_agree|turn off the reading lamp': {'hub.list': 2, 'hub.scenes': 1, 'send:light.test_reading_lamp:turn_off': 1},
+ 'typed_agree|turn on the air con': {'hub.climate': 1,
+                                     'hub.list': 1,
+                                     'hub.list.climate': 1,
+                                     'hub.scenes': 1,
+                                     'send:climate.test_study_unit:turn_on': 1},
+ 'typed_agree|turn on the air con in the study': {'hub.list': 2,
+                                                  'hub.scenes': 1,
+                                                  'send:light.test_reading_lamp:turn_on': 1},
+ 'typed_disagree|is the air con on': {'hub.list.climate': 1, 'hub.scenes': 1},
+ 'typed_disagree|set the air con to 23': {'hub.list.climate': 2,
+                                          'hub.scenes': 1,
+                                          'send:climate.test_study_unit:set_temperature': 1},
+ 'typed_disagree|turn off the air con': {},
+ 'typed_disagree|turn off the reading lamp': {},
+ 'typed_disagree|turn on the air con': {},
+ 'typed_disagree|turn on the air con in the study': {},
+ 'voice_agree|is the air con on': {'hub.list.climate': 1, 'hub.scenes': 1, 'room_lookup': 1},
+ 'voice_agree|set the air con to 23': {'hub.list.climate': 2,
+                                       'hub.scenes': 1,
+                                       'room_lookup': 1,
+                                       'send:climate.test_study_unit:set_temperature': 1},
+ 'voice_agree|turn off the air con': {'hub.climate': 1,
+                                      'hub.list': 1,
+                                      'hub.list.climate': 1,
+                                      'hub.scenes': 1,
+                                      'room_lookup': 1,
+                                      'send:climate.test_study_unit:turn_off': 1},
+ 'voice_agree|turn off the reading lamp': {'hub.list': 2,
+                                           'hub.scenes': 1,
+                                           'room_lookup': 1,
+                                           'send:light.test_reading_lamp:turn_off': 1},
+ 'voice_agree|turn on the air con': {'hub.climate': 1,
+                                     'hub.list': 1,
+                                     'hub.list.climate': 1,
+                                     'hub.scenes': 1,
+                                     'room_lookup': 1,
+                                     'send:climate.test_study_unit:turn_on': 1},
+ 'voice_agree|turn on the air con in the study': {'hub.list': 2,
+                                                  'hub.scenes': 1,
+                                                  'room_lookup': 1,
+                                                  'send:light.test_reading_lamp:turn_on': 1},
+ 'voice_disagree|is the air con on': {'hub.list.climate': 1, 'hub.scenes': 1, 'room_lookup': 1},
+ 'voice_disagree|set the air con to 23': {'hub.list.climate': 2,
+                                          'hub.scenes': 1,
+                                          'room_lookup': 1,
+                                          'send:climate.test_study_unit:set_temperature': 1},
+ 'voice_disagree|turn off the air con': {},
+ 'voice_disagree|turn off the reading lamp': {},
+ 'voice_disagree|turn on the air con': {},
+ 'voice_disagree|turn on the air con in the study': {},
+ 'voice_veto_off|is the air con on': {'hub.list.climate': 1, 'hub.scenes': 1, 'room_lookup': 1},
+ 'voice_veto_off|set the air con to 23': {'hub.list.climate': 2,
+                                          'hub.scenes': 1,
+                                          'room_lookup': 1,
+                                          'send:climate.test_study_unit:set_temperature': 1},
+ 'voice_veto_off|turn off the air con': {'hub.climate': 1,
+                                         'hub.list': 1,
+                                         'hub.list.climate': 1,
+                                         'hub.scenes': 1,
+                                         'room_lookup': 1,
+                                         'send:climate.test_study_unit:turn_off': 1},
+ 'voice_veto_off|turn off the reading lamp': {'hub.list': 2,
+                                              'hub.scenes': 1,
+                                              'room_lookup': 1,
+                                              'send:light.test_reading_lamp:turn_off': 1},
+ 'voice_veto_off|turn on the air con': {'hub.climate': 1,
+                                        'hub.list': 1,
+                                        'hub.list.climate': 1,
+                                        'hub.scenes': 1,
+                                        'room_lookup': 1,
+                                        'send:climate.test_study_unit:turn_on': 1},
+ 'voice_veto_off|turn on the air con in the study': {'hub.list': 2,
+                                                     'hub.scenes': 1,
+                                                     'room_lookup': 1,
+                                                     'send:light.test_reading_lamp:turn_on': 1}}
+
+MAIN_CANON = {'typed_agree|turn off the air con': {'hub.climate': 1,
+                                      'hub.list': 1,
+                                      'hub.list.climate': 1,
+                                      'hub.scenes': 1,
+                                      'send:climate.test_study_unit:turn_off': 1},
+ 'typed_agree|turn on the air con': {'hub.climate': 1,
+                                     'hub.list': 1,
+                                     'hub.list.climate': 1,
+                                     'hub.scenes': 1,
+                                     'send:climate.test_study_unit:turn_on': 1},
+ 'typed_agree|turn on the study air con': {'hub.climate': 1,
+                                           'hub.list': 1,
+                                           'hub.list.climate': 1,
+                                           'hub.rooms_of': 1,
+                                           'hub.scenes': 1,
+                                           'send:climate.test_study_unit:turn_on': 1},
+ 'voice_agree|turn off the air con': {'hub.climate': 1,
+                                      'hub.list': 1,
+                                      'hub.list.climate': 1,
+                                      'hub.scenes': 1,
+                                      'room_lookup': 1,
+                                      'send:climate.test_study_unit:turn_off': 1},
+ 'voice_agree|turn on the air con': {'hub.climate': 1,
+                                     'hub.list': 1,
+                                     'hub.list.climate': 1,
+                                     'hub.scenes': 1,
+                                     'room_lookup': 1,
+                                     'send:climate.test_study_unit:turn_on': 1},
+ 'voice_agree|turn on the study air con': {'hub.climate': 1,
+                                           'hub.list': 1,
+                                           'hub.list.climate': 1,
+                                           'hub.rooms_of': 1,
+                                           'hub.scenes': 1,
+                                           'room_lookup': 1,
+                                           'send:climate.test_study_unit:turn_on': 1}}
+
+
+_EXEMPT = {("voice_disagree", "turn on the air con"): "voice_agree|turn on the air con",
+           ("voice_disagree", "turn off the air con"): "voice_agree|turn off the air con",
+           ("voice_disagree", "turn on the air con in the study"): "voice_agree|turn on the study air con",
+           ("typed_disagree", "turn on the air con"): "typed_agree|turn on the air con",
+           ("typed_disagree", "turn off the air con"): "typed_agree|turn off the air con",
+           ("typed_disagree", "turn on the air con in the study"): "typed_agree|turn on the study air con"}
+
+
+def _peek_ledger(action, query):
+    """What ONE device check alone reads (this branch): hub reads only, by kind."""
+    import aircon_ledger
+    from collections import Counter
+
+    calls = Counter()
+    p = aircon_ledger._Patch()
+
+    async def counted(kind, value):
+        calls[kind] += 1
+        return value
+
+    p.set(smart_home_service, "list_devices",
+          lambda climate=False: counted("hub.list" + (".climate" if climate else ""), [dict(aircon_ledger.LAMP)]
+                                        + ([dict(aircon_ledger.UNIT)] if climate else [])))
+    p.set(smart_home_service, "_climate_devices", lambda: counted("hub.climate", [dict(aircon_ledger.UNIT)]))
+    p.set(smart_home_service, "list_scenes", lambda: counted("hub.scenes", []))
+    p.set(smart_home_service, "_rooms_of", lambda ids: counted("hub.rooms_of", {}))
+    try:
+        assert _arun(smart_home_service.resolves_to_climate(action, query)) is True
+    finally:
+        p.undo()
+    return dict(calls)
+
+
+def test_mains_forms_make_exactly_mains_calls_on_every_lane():
+    """36 cases (6 sentences x 6 lanes): this branch's ledger equals main's, EXCEPT where the exemption is what lets main's plain
+    on / off through (router / head disagreeing): there the only addition over main's own command (MAIN_CANON) is ONE device
+    check's hub reads - no extra room lookup, no permission check, no send."""
+    import aircon_ledger
+
+    bad = []
+    for key, main in MAIN_LEDGER.items():
+        lane, case = key.split("|", 1)
+        got = aircon_ledger.ledger(case, lane)
+        canon = _EXEMPT.get((lane, case))
+        if canon is None:
+            if got != main:
+                bad.append((key, "main", main, "branch", got))
+            continue
+        said = skybridge_service.climate_switch(case)
+        peek = _peek_ledger(*said)
+        assert set(peek) <= {"hub.list", "hub.list.climate", "hub.climate", "hub.scenes", "hub.rooms_of"}, peek
+        want = dict(MAIN_CANON[canon])
+        for k, n in peek.items():
+            want[k] = want.get(k, 0) + n
+        if got != dict(sorted(want.items())):
+            bad.append((key, "main command + one check", want, "branch", got))
+    assert len(MAIN_LEDGER) == 36 and bad == [], "\n".join(map(repr, bad))

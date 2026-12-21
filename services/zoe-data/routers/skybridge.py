@@ -145,11 +145,13 @@ async def resolve_skybridge_command(
             logger.warning("skybridge resolve: smart-home %s refused for a caller that is neither a member nor the panel",
                            intent.action)
             return _home_control_refused(intent.action, context)
-    # A plain air-con on / off in the closed grammar ("stop the air con"): the parse above does not read the newer forms, so the
-    # caller is judged here and the verdict recorded for this turn, exactly as a voice or chat entry point does. The device check
+    # A NEW plain air-con on / off form in the closed grammar ("stop the air con"): the parse above does not read it, so the caller
+    # is judged here (once) and the verdict recorded for this turn, exactly as a voice or chat entry point does. The device check
     # behind those forms answers only on a recorded POSITIVE verdict (``smart_home_service.resolves_to_climate``: none recorded =
     # refused), so this is what lets a member or the panel use them here; anyone else gets the same refusal as above.
     switch = climate_switch(message)
+    if switch is not None and classify_skybridge_intent(message, context) is not None:
+        switch = None               # main's own form ("turn off the air con"): main's path above, no second caller check
     if switch is not None and not await panel_principal.record_turn_home_control(request, user, db):
         on_off = switch[0]          # "turn_on" / "turn_off": the action only, never the words
         logger.warning("skybridge resolve: smart-home %s refused for a caller that is neither a member nor the panel", on_off)

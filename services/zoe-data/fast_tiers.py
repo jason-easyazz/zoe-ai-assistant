@@ -364,19 +364,17 @@ def intent_gate(intent_name: str, text: str, *, lane: str) -> bool:
         return True
 
 
-def keyword_intent_allowed(intent_name: str, text: str, *, lane: str, slots: Optional[dict] = None) -> bool:
+def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
     """INTENT_GATE for a caller holding an intent from detect_and_extract_intent
     (routers/chat.py, after resolve() fell through). Only a KEYWORD claim is
     gated — the bare detector (no conversation context) must produce the same
     intent. A context follow-up ("add eggs" with a list on screen) or a
     classifier-derived intent is not the keyword detector's claim, and the head,
     which sees only the bare words, has no information about it → allow.
-    ``slots``: the claimed intent's own slots (``climate_switch``: the device check put this air-con on / off on a climate unit).
     NEVER raises."""
     try:
         from intent_router import detect_intent
 
-        slots_in = slots
         bare = detect_intent(text, log_miss=False)
         if bare is None or bare.name != intent_name:
             return True
@@ -386,15 +384,6 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str, slots: Opt
             # 2026-12-20): explicit command syntax, like "forget that"; the head's bare-word guess has nothing to add
             logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=named_climate_device", lane, intent_name)
             return True
-        if intent_name == "smart_home" and (slots_in or {}).get("climate_switch"):
-            import skybridge_service as _sky
-
-            said = _sky.climate_switch(text)
-            if said is not None and said[0] == (slots_in or {}).get("action") == slots.get("action"):
-                # a plain on / off of the air con in the closed grammar, and the device the resolver picks for it is a CLIMATE unit
-                # (``intent_router._climate_switch_intent``): explicit command syntax; who may switch it is still the sender's
-                logger.info("INTENT_GATE lane=%s intent=%s decision=allow reason=climate_switch", lane, intent_name)
-                return True
         if intent_name == "smart_home" and slots.get("entity_ids"):
             # "turn it off" where "it" RESOLVED to the device this person controlled in this conversation (only
             # ``conversation_context.device_followup_slots`` sets entity_ids, and only from that record): the head sees two bare
