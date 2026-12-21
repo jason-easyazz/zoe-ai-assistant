@@ -149,10 +149,11 @@ async def resolve_skybridge_command(
     # caller is judged here and the verdict recorded for this turn, exactly as a voice or chat entry point does. The device check
     # behind those forms answers only on a recorded POSITIVE verdict (``smart_home_service.resolves_to_climate``: none recorded =
     # refused), so this is what lets a member or the panel use them here; anyone else gets the same refusal as above.
-    said = climate_switch(message)
-    if said is not None and not await panel_principal.record_turn_home_control(request, user, db):
-        logger.warning("skybridge resolve: smart-home %s refused for a caller that is neither a member nor the panel", said[0])
-        return _home_control_refused(said[0], context)
+    switch = climate_switch(message)
+    if switch is not None and not await panel_principal.record_turn_home_control(request, user, db):
+        on_off = switch[0]          # "turn_on" / "turn_off": the action only, never the words
+        logger.warning("skybridge resolve: smart-home %s refused for a caller that is neither a member nor the panel", on_off)
+        return _home_control_refused(on_off, context)
     # the action doors (music, home): who acts. Without it a typed command was AUTOMATIC: a child's typed home command skipped the level check, an opening
     # command was sent with the kernel down, music skipped the ask (review #2703).
     panel_principal._note_actor(user)
