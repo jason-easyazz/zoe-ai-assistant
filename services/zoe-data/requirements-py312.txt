@@ -126,7 +126,7 @@ py-vapid==1.9.6
 # guest_policy.py) that no manifest declared — found by an AST scan of every
 # third-party import in zoe-data against this venv (the only way to find what a
 # transitive install has been carrying). 0.26.0 since 2026-09-27.
-prometheus-client==0.26.0
+prometheus-client==0.27.0
 # drift-optional: mcp_server.py imports it inside try/except for the status tool.
 psutil==7.2.2
 
@@ -136,7 +136,7 @@ psutil==7.2.2
 scipy==1.17.1
 
 # ── WebRTC / LiveKit ──────────────────────────────────────────────────────
-livekit==1.3.0
+livekit==1.4.0
 # `livekit_aiortc.py` does `from livekit.protocol import rtc` — a SEPARATE
 # distribution (`livekit-protocol`) that `livekit` does not depend on; it only
 # ever arrived via the unused livekit-agents. CI already installs it by hand
@@ -150,5 +150,5 @@ av==17.1.0
 # ── A2A federation + skill discovery + web search ─────────────────────────
 ddgs==9.16.1
 cloakbrowser==0.3.32
-PyYAML==6.0.4
+PyYAML==6.0.5
 segno==1.6.6
