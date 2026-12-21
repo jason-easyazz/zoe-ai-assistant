@@ -30,7 +30,7 @@ import panel_principal
 import untrusted_content
 import user_erase_gate as _erase_gate
 import voice_phrases
-from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
+from intent_router import climate_veto_exemption, detect_intent, detect_and_extract_intent, execute_intent, Intent
 from intent_router import in_conversation as _in_conversation
 from intent_router import settled_on_reply as _settled_on_reply
 from intent_router import is_settled_on_question as _is_settled_on_question
@@ -1920,7 +1920,9 @@ async def chat_stream_generator(
         if intent is not None:
             import fast_tiers as _ft_gate
             if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat"):
-                intent, _intent_vetoed = None, True
+                # (a plain air-con on / off the resolver puts on a climate unit is not vetoed: intent_router.climate_veto_exemption)
+                intent = await climate_veto_exemption(intent, message_for_processing)
+                _intent_vetoed = intent is None
         if intent:
             _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
             _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
@@ -2748,7 +2750,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             if intent is not None:
                 import fast_tiers as _ft_gate
                 if not _ft_gate.keyword_intent_allowed(intent.name, message_for_processing, lane="chat"):
-                    intent = None
+                    intent = await climate_veto_exemption(intent, message_for_processing)
             # Save original message before appending voice suffix; run_zoe_agent needs the
             # clean text so _check_fast_response (greetings/acks) still matches correctly.
             _original_message_for_agent = message_for_processing

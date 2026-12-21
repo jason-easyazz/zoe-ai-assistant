@@ -3050,6 +3050,37 @@ async def resolve_skybridge_request(
     if acting is None:
         acting = memory_actor.Member(str(user_id or ""), stamps_at)
     intent = classify_skybridge_intent(message, context, speaker=str(user_id or ""))
+    # A plain on / off of the air con in the closed grammar (``climate_switch``): when the device the resolver picks for it is a
+    # CLIMATE unit, the forms the parse does not read ("stop the air con") are read, and the router's veto does not hold. The
+    # resolver is asked only for a sentence in the grammar; every other turn, and any target that is not a climate unit, is
+    # main's exactly.
+    said = climate_switch(message) if intent is None or (
+        intent.domain == "smart_home" and intent.action in ("turn_on", "turn_off") and not intent.entity_id
+        and not intent.entity_ids) else None
+    if said is not None and panel_principal.home_control_verdict() is not True:
+        # STEP 1, before anything about the house is touched (room table, hub): only a caller this turn's entry point judged
+        # allowed to drive the house reaches the new forms or the exemption; anyone else gets main's reading, with no read at all
+        said = None
+    if said is not None and intent is not None and intent.action != said[0]:
+        said = None                 # the parse and the grammar disagree on the direction: main's
+    climate_said = False            # the resolver puts this turn's on / off on climate units only
+    # the resolver's inputs (the speaker's room, and the turn's ONE hub budget: what the check spends, the command does not get
+    # again), built LAZILY: only when the device check is really asked (a new form, or main's own form under a veto), and then
+    # reused by the command. Main's own forms on their normal path make exactly main's calls (the room lookup happens where main
+    # makes it, in the smart-home branch below).
+    home_kw: "dict[str, Any] | None" = None
+
+    async def _is_climate() -> bool:
+        nonlocal home_kw
+        from smart_home_service import HomeBudget, resolves_to_climate
+
+        if home_kw is None:
+            home_kw = {"room_eids": await _room_eids_for_context(context, db), "budget": HomeBudget()}
+        return await resolves_to_climate(*said, **home_kw)
+
+    if said is not None and intent is None and await _is_climate():
+        # a form the parse does not read ("stop the air con"): only a climate unit makes it the grammar's on / off
+        intent, climate_said = SkybridgeIntent(domain="smart_home", action=said[0], query=said[1]), True
     if intent is None:
         return {
             "handled": False,
@@ -3063,6 +3094,13 @@ async def resolve_skybridge_request(
         decision, reason, router_domain, conf = skybridge_router_gate(
             message, intent, router_decision, context=context
         )
+        if decision == "veto" and said is not None and intent.domain == "smart_home" and (climate_said or await _is_climate()):
+            # explicit command syntax for a device the resolver puts on a climate unit: the head's bare-word guess has nothing to
+            # add (live: "turn off the air con", head chat). Who may switch it is still the resolver's and the sender's. The device
+            # words are the grammar's ("shut the air con off" is "air con"; "in the study" is "study air con").
+            decision, reason = "allow", "climate_switch"
+            if not climate_said:
+                intent, climate_said = SkybridgeIntent(domain="smart_home", action=said[0], query=said[1]), True
         _log_router_gate(intent, decision, reason, router_domain, conf)
         try:  # the struggle detector: what Skybridge recognised and whether the router let it (an O(1) append, never raises)
             import struggle_detector
@@ -3156,9 +3194,10 @@ async def resolve_skybridge_request(
         # ids so the resolver can break a tie it would otherwise have to ask
         # about. Empty set = no room context = unchanged behaviour, which is
         # every install that has not created a room.
-        room_eids = await _room_eids_for_context(context, db)
+        if home_kw is None:
+            home_kw = {"room_eids": await _room_eids_for_context(context, db)}
         try:
-            out = _attach_skybridge_context(await resolve_smart_home(intent, room_eids))
+            out = _attach_skybridge_context(await resolve_smart_home(intent, **home_kw, climate_only=climate_said))
         except kernel_door.Refused as exc:      # the Zoe OS kernel refused (ZOE_OS_HOME=kernel): final, nothing was sent
             return _action_refused("smart_home", intent, exc.line(), "I haven't done that")
         _remember_smart_home_target(intent, out)
@@ -3605,6 +3644,63 @@ def _repair_light_mishear(value: str) -> str:
 
 
 _AC_DOTTED_RE = re.compile(r"(?<![a-z0-9])a\.c\.?(?![a-z0-9])", re.IGNORECASE)
+
+# A plain on / off of the AIR CON as a CLOSED grammar (``climate_switch``): an optional polite opener from a fixed list, ONE
+# switch form (``CLIMATE_SWITCH_ADVERTISED``), an optional "the" / "my" / "our", an air-con noun, an optional fixed closer - and
+# no other word anywhere (no room: main's parsers keep "in the <room>" in the device words, which the resolver cannot match),
+# so a negation, a question or report frame, a delay, a connective or a second request can never match. It only says what the WORDS ask; the
+# callers act on it only when the device the resolver picks for them is a CLIMATE unit (``smart_home_service.
+# resolves_to_climate``): a switch that is named "Air Con" keeps main's behaviour exactly.
+_CS_OPEN = r"(?:(?:hey|ok|okay|zoe|zoey|please|can\s+you|could\s+you|would\s+you|will\s+you)[,\s]+){0,3}"
+_CS_NOUN = r"(?:(?:the|my|our)\s+)?(?P<noun>air[\s-]?con(?:ditioner|ditioning)?|ac|a/c)"
+_CS_CLOSE = r"(?:[,\s]+(?:please|thanks|thank\s+you))?"
+# (form, action): {dev} / {noun} is the air-con noun
+_CS_FORMS = (
+    (r"(?:turn|switch)\s+on\s+{dev}", "turn_on"), (r"(?:turn|switch)\s+off\s+{dev}", "turn_off"),
+    (r"turn\s+{dev}\s+on", "turn_on"), (r"turn\s+{dev}\s+off", "turn_off"),
+    (r"put\s+{noun}\s+on", "turn_on"), (r"put\s+{noun}\s+off", "turn_off"),
+    (r"start\s+{noun}", "turn_on"), (r"(?:stop|kill)\s+{noun}", "turn_off"),
+    (r"{dev}\s+on", "turn_on"), (r"{dev}\s+off", "turn_off"),
+)
+#: the forms this grammar ADVERTISES, one example each (docs and ``tests/test_aircon_resolved_device.py`` read this list): each
+#: switches the resolved climate unit on EVERY live path - voice with the router agreeing, disagreeing and the veto off, typed
+#: chat with the head agreeing and disagreeing, and the ``/api/skybridge/resolve`` route. A form that does not is not in the grammar.
+CLIMATE_SWITCH_ADVERTISED = (
+    ("turn on the air con", "turn_on"), ("turn off the air con", "turn_off"), ("switch on the air con", "turn_on"),
+    ("switch off the air con", "turn_off"), ("turn the air con on", "turn_on"), ("turn the air con off", "turn_off"),
+    ("put the air con on", "turn_on"), ("put the air con off", "turn_off"), ("start the air con", "turn_on"),
+    ("stop the air con", "turn_off"), ("kill the air con", "turn_off"), ("air con on", "turn_on"), ("air con off", "turn_off"),
+)
+_CS_RES: "list[tuple[re.Pattern[str], str]] | None" = None
+#: a question that is a polite REQUEST ("can you turn on the air con?"): every other "?" asks, it does not tell
+_CS_POLITE_RE = re.compile(r"^(?:(?:hey|ok|okay|zoe|zoey|please)[,\s]+)*(?:can|could|would|will)\s+you\b")
+
+
+def _climate_switch_res() -> "list[tuple[re.Pattern[str], str]]":
+    """The closed grammar, compiled once."""
+    global _CS_RES
+    if _CS_RES is None:
+        _CS_RES = [(re.compile(rf"^{_CS_OPEN}{form.replace('{dev}', _CS_NOUN).replace('{noun}', _CS_NOUN)}{_CS_CLOSE}$"), action)
+                   for form, action in _CS_FORMS]
+    return _CS_RES
+
+
+def climate_switch(message: str) -> "tuple[str, str] | None":
+    """``(action, device words)`` when the WHOLE of ``message`` is a plain on / off of the air con in the closed grammar above
+    ("turn off the air con" -> ("turn_off", "air con"), "stop the AC please" -> ("turn_off", "ac")); else None. Pure. The grammar is CLOSED: a negation,
+    a question, a report, a delay or a second request has no place in any of its forms, so none can match. Decided on the RAW
+    words: a trailing "?" asks (refused) unless the sentence opens "can / could / would / will you"."""
+    raw = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("\u2019", "'")).split())
+    if raw.rstrip(" .!").endswith("?") and not _CS_POLITE_RE.match(raw):
+        return None
+    words = raw.strip(" .!?")
+    if not words:
+        return None
+    for rx, action in _climate_switch_res():
+        m = rx.match(words)
+        if m:
+            return action, " ".join(m.group("noun").split())
+    return None
 
 
 def _classify_home(raw_message: str, text: str) -> "SkybridgeIntent | None":
