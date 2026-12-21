@@ -70,6 +70,8 @@ def dreaming_active() -> bool:
     return r.stdout.strip() in ("active", "activating", "reloading")
 
 
+#: the QA harness's memory floor; a turn never starts below it
+MIN_MEM_MB = int(os.environ.get("ZOE_TEST_MIN_MEM_MB", "1200"))
 HARD_STOP = dt.time(4, 15)
 PAUSE_FROM = dt.time(2, 25)
 RESUME_EARLIEST = dt.time(2, 31)
@@ -113,8 +115,8 @@ def wait_for_quiet(log=print) -> bool:
             log("voice probe running; waiting 60s")
             time.sleep(60)
             continue
-        if mem_available_mb() < 1200:
-            log("MemAvailable < 1200 MiB; waiting 30s")
+        if mem_available_mb() < MIN_MEM_MB:
+            log(f"MemAvailable < {MIN_MEM_MB} MiB; waiting 30s")
             time.sleep(30)
             continue
         return True
