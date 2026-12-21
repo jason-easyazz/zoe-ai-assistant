@@ -156,6 +156,21 @@ reported, never erased); unlinked idle / digest rows in the same session are rep
 (`MemoryService.review(archive)` then `erase_rows`). Still open: a topic forget reaches less than an entity forget
 ([open-problems.md](open-problems.md)).
 
+## A person's thing, and "nothing saved" (2026-12-21, #3115)
+
+What happened, by shape (invented wording): a fact stored in Zoe's words ("Marlo is saving up for a kayak"); "forget everything
+about Marlo's savings" was routed as an ENTITY forget of the name "Marlo's savings", the strict whole-name match found no row, and
+the reply was "I don't have anything saved about Marlo's savings" while recall kept serving the row. Now an entity forget of a
+possessive phrase that finds no row runs the TOPIC forget on the same words (`forget_topic.forget_reworded`), and "nothing saved"
+is said only when the word match AND recall (the packet's own semantic search, the member's own rows within the recall gate's near
+bar) find nothing. When recall serves something near under other words, Zoe says one fixed sentence ("I do have something close to it",
+pointing to "What Zoe knows about you" on the Memories page) and erases nothing; the read-back never quotes a memory, because a
+forget may be spoken in a shared room. A row naming something already forgotten (the ledger and the tombstone, the same serve wall
+as every "what do you know" read) never triggers it. For possessive phrases only: when the strict match DID find rows, a topic
+word-match sweep also removes their reworded siblings (with their history and source turns). A recall search that fails is never
+read as "nothing served" (the forget path searches with `strict=True`). A true name keeps the strict entity forget; when it
+matches nothing its reply is checked against recall the same way, and so is the voice "forget that I ..." (`memories_voice`). Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
+
 ## Calendar events (2026-12-13)
 
 - **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and

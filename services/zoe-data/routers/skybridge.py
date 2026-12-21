@@ -11,7 +11,7 @@ import panel_kiosk_credential
 import panel_principal
 from auth import get_current_user
 from database import get_db
-from skybridge_service import active_timers_for, all_active_timers, cancel_any_timer, cancel_timer_by_id, classify_skybridge_intent, resolve_skybridge_request
+from skybridge_service import active_timers_for, all_active_timers, cancel_any_timer, cancel_timer_by_id, classify_skybridge_intent, climate_switch, resolve_skybridge_request
 
 
 logger = logging.getLogger(__name__)
@@ -145,6 +145,17 @@ async def resolve_skybridge_command(
             logger.warning("skybridge resolve: smart-home %s refused for a caller that is neither a member nor the panel",
                            intent.action)
             return _home_control_refused(intent.action, context)
+    # A NEW plain air-con on / off form in the closed grammar ("stop the air con"): the parse above does not read it, so the caller
+    # is judged here (once) and the verdict recorded for this turn, exactly as a voice or chat entry point does. The device check
+    # behind those forms answers only on a recorded POSITIVE verdict (``smart_home_service.resolves_to_climate``: none recorded =
+    # refused), so this is what lets a member or the panel use them here; anyone else gets the same refusal as above.
+    switch = climate_switch(message)
+    if switch is not None and classify_skybridge_intent(message, context) is not None:
+        switch = None               # main's own form ("turn off the air con"): main's path above, no second caller check
+    if switch is not None and not await panel_principal.record_turn_home_control(request, user, db):
+        on_off = switch[0]          # "turn_on" / "turn_off": the action only, never the words
+        logger.warning("skybridge resolve: smart-home %s refused for a caller that is neither a member nor the panel", on_off)
+        return _home_control_refused(on_off, context)
     # the action doors (music, home): who acts. Without it a typed command was AUTOMATIC: a child's typed home command skipped the level check, an opening
     # command was sent with the kernel down, music skipped the ask (review #2703).
     panel_principal._note_actor(user)

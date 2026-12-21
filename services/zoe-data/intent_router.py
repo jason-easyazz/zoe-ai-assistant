@@ -2878,6 +2878,8 @@ async def _detect_and_extract_intent(
     started = time.perf_counter()
     intent = detect_intent(text, context=context, user_id=user_id)
     detect_latency_ms = (time.perf_counter() - started) * 1000
+    if _CLIMATE_HINT_RE.search(text or ""):
+        intent = await _climate_switch_intent(text, intent)
     if intent is not None and await ack_answers_offer(intent, user_id):
         # "Sounds good" to "...how about the history of coffee?" ACCEPTS the offer: the canned "Okay." would swallow it and the
         # offer would never be delivered. No intent -> both lanes fall through to the brain, which has the conversation.
@@ -5492,6 +5494,21 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
             if not _cascade_ok:
                 return _FORGET_CASCADE_INCOMPLETE
+            # "forget everything about Marlo's savings" names a person's THING, and the fact may be stored in other words ("Marlo
+            # is saving up for a kayak", #3115): the same words as a TOPIC forget, and "nothing saved" only when that and recall
+            # find nothing too. A true name ("Marlo", "Marlo Finch") keeps main's strict whole-name forget exactly.
+            import forget_topic
+            if forget_topic.is_possessive_thing(name):
+                _as_topic = await forget_topic.forget_reworded(user_id, name, acting=acting)
+                if _as_topic is not None:
+                    return _as_topic + _cascade + _forget_permanence_note()
+            else:
+                # a TRUE name: the erasure above is main's, unchanged; only the reply is checked against recall - what it serves
+                # the member about that name in other words is read back (never erased), and "nothing saved" only when it serves nothing
+                _back = await forget_topic.read_back(svc, user_id, name)
+                if _back:
+                    return (_back + _cascade + _forget_permanence_note()
+                            + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
             return (f"I don't have anything saved about {name}." + _cascade + _forget_permanence_note()
                     + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
         try:    # PARK FIRST (os_shadow.plan_erase): the rows about to be archived, durable before the first one is hidden
@@ -5540,13 +5557,20 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "a pending contact offer may resurface until it expires",
                 user_id, type(exc).__name__,
             )
-        things = "thing" if forgotten == 1 else "things"
         suffix = "" if forgotten == len(matches) else (
             f" ({len(matches) - forgotten} I couldn't reach just now.)")
+        # a person's THING ("Marlo's savings") may also be saved in other words ("Marlo is saving up for a kayak", #3115): those
+        # siblings go too, by the topic forget's WORD match only; an unfinished pass says so (its own honest sentence), never "Okay"
+        # about rows it did not remove. A true name keeps main's reply exactly.
+        _sib, _sib_tail = 0, ""
+        import forget_topic
+        if forget_topic.is_possessive_thing(name):
+            _sib, _sib_tail = await forget_topic.forget_siblings(user_id, name, acting=acting)
+        things = "thing" if forgotten + _sib == 1 else "things"
         _cascade, _cascade_ok = await _forget_cascade_note(user_id, name)
         if not _cascade_ok:
             return _FORGET_CASCADE_INCOMPLETE
-        return (f"Okay — I've forgotten {forgotten} {things} about {name}.{suffix}" + _cascade + _forget_permanence_note()
+        return (f"Okay — I've forgotten {forgotten + _sib} {things} about {name}.{suffix}{_sib_tail}" + _cascade + _forget_permanence_note()
                 + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
 
     # "memory_retire" — the Flue brain's quote-backed retirement tool (memory_retire.py): a change of state the owner
@@ -7657,6 +7681,52 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     return " ".join(said) or None
 
 
+async def _climate_switch_intent(text: str, intent: Optional[Intent], *, after_veto: bool = False) -> Optional[Intent]:
+    """A plain on / off of the air con in ``skybridge_service.climate_switch``'s closed grammar, decided on the device the
+    resolver picks for it (``smart_home_service.resolves_to_climate``, asked only for a sentence in the grammar, and only for a
+    caller this turn judged allowed to drive the house): a CLIMATE unit = the ``smart_home`` on / off, marked ``climate_switch``
+    (the executor then sends to climate units only).
+
+    Detection (``after_veto`` False) covers only the forms the detector does not read ("stop the air con", "air con off", "put
+    the air con on", which main reads as a list item): ``intent`` otherwise, main's reading, untouched and with no extra call.
+    ``after_veto`` (``climate_veto_exemption``): main's own form ("turn off the air con") that the router head vetoed; None keeps
+    the veto."""
+    keep = None if after_veto else intent
+    try:
+        import panel_principal as _pp
+
+        if _pp.home_control_verdict() is not True:
+            return keep                 # STEP 1: a caller not judged allowed to drive the house: main's reading, nothing read
+        import skybridge_service as _sky_home
+
+        said = _sky_home.climate_switch(text or "")
+        if said is None:
+            return keep
+        slots = (intent.slots or {}) if intent is not None else {}
+        mains_form = (intent is not None and intent.name == "smart_home" and slots.get("action") == said[0] and slots.get("query")
+                      and not slots.get("entity_ids"))
+        if (after_veto and not mains_form) or (not after_veto and intent is not None and intent.name != "list_add"):
+            return keep                 # main reads it as something else, or it is main's own form on its normal path
+        from smart_home_service import resolves_to_climate
+
+        if not await resolves_to_climate(*said):
+            return keep
+        return Intent("smart_home", {"action": said[0], "entity": "device", "room": None, "query": said[1], "climate_switch": True})
+    except Exception:  # noqa: BLE001 - never break intent detection over a device check
+        return keep
+
+
+async def climate_veto_exemption(intent: Optional[Intent], text: str) -> Optional[Intent]:
+    """The chat routes' one step after the router head VETOED a keyword claim (``fast_tiers.keyword_intent_allowed``): main's
+    own plain on / off of the air con ("turn off the air con") that the resolver puts on a CLIMATE unit is not vetoed (the
+    marked intent comes back); anything else = None, the veto stands. The device check is made only here, after a veto."""
+    if intent is None or intent.name != "smart_home":
+        return None
+    # (an intent detection already put on a climate unit this turn gets that same answer back: the check is made once per turn,
+    # ``smart_home_service.resolves_to_climate``; the slot itself is never trusted, and the command still revalidates)
+    return await _climate_switch_intent(text, intent, after_veto=True)
+
+
 def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:
     """The ``smart_home`` intent for a climate setting / question the Skybridge parser reads from ``text`` (None when it reads
     none). ``unit``: the climate unit "it" is for this person in this conversation (``conversation_context``, #3035), for words that name
@@ -7784,7 +7854,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
             i.entity_ids, i.query = tuple(str(e) for e in slots["entity_ids"]), ""
         i.duration_seconds = 25 if action == "dim" else (100 if action == "brighten" else 0)
 
-        result = await resolve_smart_home(i)
+        # (``climate_switch``: the device check said climate unit; the resolver sends to climate units only, or it is not Zoe's turn)
+        result = await resolve_smart_home(i, climate_only=bool(slots.get("climate_switch")))
         # a brain home-tool call reaches here through /api/system/intent-dispatch: its receipt backs "I've turned it on"
         record_device_receipt(user_id, result, "intent_router")
         # The resolver already phrases the outcome — including "which one?" when

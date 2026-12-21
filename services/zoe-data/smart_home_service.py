@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import re
+import time
 from typing import Any, Optional
 
 import httpx
@@ -1293,7 +1294,7 @@ async def _climate_devices() -> list[dict[str, Any]]:
 
 
 async def resolve_smart_home(
-    intent: Any, room_eids: set[str] | None = None, *, bounded: bool = False
+    intent: Any, room_eids: set[str] | None = None, *, bounded: bool = False, peek: bool = False, climate_only: bool = False
 ) -> dict[str, Any]:
     """The Skybridge smart_home domain resolver. `intent` has .action, .query,
     and (for brightness) .duration_seconds carrying the target percent.
@@ -1301,6 +1302,12 @@ async def resolve_smart_home(
     ``room_eids`` is the entity ids of the room the speaker is standing in, used
     only to break an otherwise-ambiguous bare singular ("the light") — see
     `_select_targets`. None/empty leaves every decision exactly as it was.
+
+    ``peek`` / ``climate_only`` (an on / off only; ``resolves_to_climate``): the SAME selection as the command, to the point where
+    its targets are final; there ``peek`` returns ``{"peek_climate": <the targets are one unambiguous set of climate units>}`` and
+    sends nothing, and ``climate_only`` goes on only in that case (otherwise not Zoe's turn, ``_not_a_device_command``). Any
+    earlier answer (a question, a refusal, a room that cannot be checked, nothing found) is returned as it is: for ``peek``,
+    "not climate". The availability check after that point is the command's own (an offline unit is said, nothing sent).
     """
     action = getattr(intent, "action", "status")
     query = (getattr(intent, "query", "") or "").strip()
@@ -1489,6 +1496,16 @@ async def resolve_smart_home(
                         rooms = await _rooms_of({str(d.get("entity_id")) for d in targets}) or {}
                     return _result(_which_room(targets, rooms),
                                    _home_card(devices, scenes, status="Home", summary="Which one?"), action)
+        if peek or climate_only:
+            # the device the words RESOLVE to decides, never the words (a switch named "Air Con" is a switch). This is the ONE
+            # point where this resolver's own selection is final: every question, refusal, room that cannot be checked or "not in
+            # that room" above has already returned (without ``peek_climate``, so the peek reads it as "not climate"), and an
+            # ambiguous choice ("which one?") is not a target either.
+            all_climate = bool(targets) and not ambiguous and all(d.get("domain") == "climate" for d in targets)
+            if peek:
+                return {"peek_climate": all_climate}
+            if not all_climate:
+                return _not_a_device_command()
         # "Turn on the heating" / "the cooling": a climate unit is asked for THAT mode (``set_hvac_mode`` turns it on in that
         # mode), never switched on in whatever mode it was last in. "The air con" alone keeps ``turn_on`` (the last mode).
         mode_word = _MODE_WORD.search(query or "") if action == "turn_on" and not entity_id and not entity_ids else None
@@ -1654,17 +1671,77 @@ async def resolve_smart_home(
     return _result(summary, _home_card(devices, scenes, status="Home", summary=summary, climate=climate), "status")
 
 
-async def resolve_smart_home_bounded(intent: Any, room_eids: set[str] | None = None) -> dict[str, Any]:
+class HomeBudget:
+    """ONE turn's home-hub budget (``turn_budget_s``), shared by the device check (``resolves_to_climate``) and the command
+    (``resolve_smart_home_bounded``): what the check spends is gone, so the two together never wait on the hub longer than the
+    one bound."""
+
+    def __init__(self) -> None:
+        self.left_s = turn_budget_s()
+
+
+async def resolves_to_climate(action: str, query: str, room_eids: set[str] | None = None, *,
+                              budget: "HomeBudget | None" = None) -> bool:
+    """Would the on / off ``action`` of the device words ``query`` go to CLIMATE units only? The resolver's own choice of
+    targets (``resolve_smart_home(peek=True)``: the same listing, matching and permission check as the command; nothing is
+    sent), under the turn's budget. False when it would go to anything else, finds nothing, is refused, or cannot tell. Asked
+    only for a sentence in ``skybridge_service.climate_switch``'s closed grammar.
+
+    FAILS CLOSED on the caller: it answers only when THIS turn's entry point recorded a POSITIVE home-control verdict for the
+    caller (``panel_principal.home_control_verdict() is True``: a member or the panel). No verdict recorded, or a refused one, is
+    False at once, with no hub read: the new air-con forms and the exemption exist only for a caller already allowed to drive
+    the house, on every entry point, and the check never reads the house for anyone else."""
+    import panel_principal
+
+    if panel_principal.home_control_verdict() is not True:
+        return False
+    # ONE check per sentence per turn (``panel_principal.turn_climate_check``): asked again in the same turn - the voice turn's
+    # fall-through to the typed detector, a chat route's veto step - it answers what it answered, a timeout included ("not
+    # climate"), and never reads the house or spends a fresh budget again. (Keyed on the words: a speaker-room input only narrows
+    # the choice, so an answer made with it is never less climate than one made without it.)
+    key = (action, query)
+    earlier = panel_principal.turn_climate_check(key)
+    if earlier is not None:
+        return earlier
+    intent = types.SimpleNamespace(action=action, query=query, entity_id="", entity_ids=(), device_unverified=False,
+                                   duration_seconds=0)
+    started = time.monotonic()
+    climate = False
+    try:
+        out = await asyncio.wait_for(resolve_smart_home(intent, room_eids, peek=True),
+                                     max(0.0, budget.left_s) if budget is not None else turn_budget_s())
+        climate = bool((out or {}).get("peek_climate"))
+    except Exception as exc:  # noqa: BLE001 - cannot tell = not climate: main's behaviour
+        logger.debug("resolves_to_climate: %s", type(exc).__name__)
+    finally:
+        if budget is not None:
+            budget.left_s -= time.monotonic() - started
+    panel_principal.note_turn_climate_check(key, climate)
+    return climate
+
+
+def _slow_result(intent: Any) -> dict[str, Any]:
+    """The answer when the turn's budget ran out: the command may or may not have landed (main's wording)."""
+    action = getattr(intent, "action", "status")
+    logger.warning("smart_home %s exceeded the %.1fs turn budget", action, turn_budget_s())
+    return _result(
+        "That's taking longer than usual, so I can't confirm it went through. Give it a moment and check.",
+        {"component": "status", "props": {
+            "title": "Taking a while", "body": "The home hub is slow to answer.", "status": "Slow",
+            "tone": "warn", "wide": True}}, action)
+
+
+async def resolve_smart_home_bounded(intent: Any, room_eids: set[str] | None = None, *, climate_only: bool = False,
+                                     budget: "HomeBudget | None" = None) -> dict[str, Any]:
     """``resolve_smart_home`` under ONE whole-turn budget (ZOE_HA_TURN_BUDGET_S). On expiry the answer is honest: the
-    command may or may not have landed, so it says so rather than "done" or "failed"."""
+    command may or may not have landed, so it says so rather than "done" or "failed". ``budget``: the turn's shared budget
+    when a device check already spent part of it (the command gets what is left; none left = the expiry answer, as on main)."""
+    limit = budget.left_s if budget is not None else turn_budget_s()
+    if limit <= 0:
+        return _slow_result(intent)
     try:
         # bounded=True: an offline climate unit is answered at once, never retried inside the turn's budget (``_back_online``)
-        return await asyncio.wait_for(resolve_smart_home(intent, room_eids, bounded=True), turn_budget_s())
+        return await asyncio.wait_for(resolve_smart_home(intent, room_eids, bounded=True, climate_only=climate_only), limit)
     except asyncio.TimeoutError:
-        action = getattr(intent, "action", "status")
-        logger.warning("smart_home %s exceeded the %.1fs turn budget", action, turn_budget_s())
-        return _result(
-            "That's taking longer than usual, so I can't confirm it went through. Give it a moment and check.",
-            {"component": "status", "props": {
-                "title": "Taking a while", "body": "The home hub is slow to answer.", "status": "Slow",
-                "tone": "warn", "wide": True}}, action)
+        return _slow_result(intent)
+

@@ -75,6 +75,25 @@ class _Sqlite:
         self.conn.commit()
 
 
+class _NearCol(_Col):
+    """``_Col`` plus a ranked ``query`` (the semantic search a forget's read-back asks, #3115): every row at the distance ``dist``
+    gives it by a word of its text, else far beyond recall's bars - so recall is really asked, and serves nothing unless a test says."""
+
+    def __init__(self):
+        super().__init__()
+        self.dist: dict = {}
+
+    def query(self, *, n_results=10, where=None, include=None, **_kw):
+        from test_memory_authority import _match
+
+        def d(k):
+            return min([v for w, v in self.dist.items() if w in self.rows[k][0]] or [1.5])
+
+        keys = sorted((k for k in self.rows if where is None or _match(self.rows[k][1], where)), key=d)[:n_results]
+        return {"ids": [keys], "documents": [[self.rows[k][0] for k in keys]],
+                "metadatas": [[dict(self.rows[k][1]) for k in keys]], "distances": [[d(k) for k in keys]]}
+
+
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
@@ -83,7 +102,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
     monkeypatch.delenv("ZOE_MEMORY_AUTHORITY", raising=False)
     s = MemoryService(data_dir="/nonexistent/zoe-test-memories-voice")
-    col = _Col()
+    col = _NearCol()
     s._collection = lambda: col
     audit: list = []
 
@@ -347,6 +366,55 @@ def test_a_guest_cannot_forget_and_nothing_changes(seeded):
 def test_forgetting_another_members_words_finds_nothing(seeded):
     assert say("forget that I keep a parrot called Biscuit", ME) == mv.NOT_FOUND_REPLY
     assert any("Biscuit" in t for t in approved(seeded, OTHER))
+
+
+def test_words_that_match_nothing_but_are_near_a_row_get_the_one_close_sentence(seeded):
+    """#3115: "nothing to forget" only when recall serves nothing near the words either; a near row is never quoted or erased."""
+    import forget_topic
+
+    seeded.col.dist["walk the dog"] = 0.4
+    reply = say("forget that I take the pup out at dawn", ME)
+    assert reply == forget_topic.CLOSE_REPLY and "dog" not in reply, reply
+    assert any("walk the dog" in t for t in approved(seeded))
+
+
+def test_words_with_nothing_near_still_find_nothing(seeded):
+    assert say("forget that I take the pup out at dawn", ME) == mv.NOT_FOUND_REPLY       # control: recall asked, nothing near
+
+
+def test_a_stop_word_only_forget_never_says_nothing_to_forget(seeded):
+    """ "forget that I am": no word to match, so recall is asked; nothing near -> ask again, never NOT_FOUND."""
+    reply = say("forget that I am", ME)
+    assert reply == mv.REPHRASE_REPLY and reply != mv.NOT_FOUND_REPLY, reply
+
+
+def test_a_stop_word_only_forget_with_something_near_gets_the_close_sentence(seeded):
+    import forget_topic
+
+    seeded.col.dist["walk the dog"] = 0.4
+    assert say("forget that I am", ME) == forget_topic.CLOSE_REPLY
+
+
+def test_a_stop_word_only_forget_whose_search_fails_says_it_could_not_check(seeded, monkeypatch):
+    import forget_topic
+
+    def boom(*_a, **_k):
+        raise RuntimeError("vector index unreadable")
+
+    monkeypatch.setattr(seeded.svc, "_semantic_search", boom)
+    assert say("forget that I am", ME) == forget_topic.RECALL_UNREADABLE
+
+
+def test_a_private_or_off_the_wall_near_row_gets_the_same_sentence(seeded):
+    import forget_topic
+
+    seeded.col.dist["migraines"] = 0.4
+    private = say("forget that I get bad headaches", ME)
+    seeded.col.dist.clear()
+    seeded.col.dist["huge fight"] = 0.4                                  # a family-conflict row: no sensitive class, never on the wall
+    wall = say("forget that I argued with my sibling", ME)
+    assert private == wall == forget_topic.CLOSE_REPLY, (private, wall)
+    assert not any(w in (private + wall).lower() for w in ("migraine", "doctor", "brother", "fight", "speaking"))
 
 
 def test_a_dry_turn_never_forgets(seeded):

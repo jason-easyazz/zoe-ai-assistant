@@ -922,6 +922,61 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     return Result(found=len(rows), too_many=True) if await _too_many(rows, topic_groups(topic, spellings=False), also, inline) else None
 
 
+def _nothing_found(res: Result) -> bool:
+    """main's "nothing saved" outcome: the store was read, nothing was refused, and nothing at all was found or changed."""
+    return not (res.store_down or res.too_many or res.found or res.turns_retracted or res.words_erased or res.finished_earlier
+                or res.ambient_erased or getattr(res, "walk_incomplete", False))
+
+
+#: the reply when recall could not be asked: never "nothing saved" on a read that did not happen
+RECALL_UNREADABLE = ("I couldn't check everything I have about that just now, so I can't say nothing is saved. "
+                     "Please ask me again in a moment.")
+
+
+def _served_near(hits: list, user_id: str) -> bool:
+    """Does recall serve the member something NEAR: one of their OWN hits within ``recall_gate.SIM_NEAR``, or their nearest hit BY
+    DISTANCE within ``SIM_BEST`` (the gate's own ``min(..., key=dist)`` rule: the search's order blends in confidence and use, so its
+    first hit is not always the nearest)? A family-shared row of another member never counts. Pure."""
+    import recall_gate
+
+    def dist(h: Any) -> float:
+        return float(getattr(h, "score", 1e9) or 0.0)
+
+    owned = [h for h in hits if ((getattr(h, "metadata", {}) or {}).get("user_id") or (getattr(h, "metadata", {}) or {}).get("wing"))
+             == user_id and (getattr(h, "text", "") or "").strip()]
+    nearest = min(owned, key=dist, default=None)
+    return any(dist(h) <= recall_gate.SIM_NEAR or (h is nearest and dist(h) <= recall_gate.SIM_BEST) for h in owned)
+
+
+#: the ONE sentence for "the words found nothing, but recall has something close": no memory's words, no count, no class. A forget
+#: may be spoken in a shared room, so the read-back never quotes a memory - and which sentence she chose reveals nothing either
+CLOSE_REPLY = ("I couldn't find that under those words, but I do have something close to it. You can look and remove it under "
+               "\"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
+
+
+async def read_back(svc: Any, user_id: str, words: str) -> str:
+    """A forget whose words found nothing: does recall serve THIS member something near exactly ``words`` (the semantic search the
+    recall packet runs, ``routers/memories.memory_for_prompt``'s ``svc.search(message, user_id=..., limit=6)``, here ``strict``: a
+    failed or timed-out search raises, never reads as "nothing served")? Nothing is erased on that alone (recall's bar is looser
+    than "the fact they mean") and NOTHING of it is said: ``CLOSE_REPLY``, one fixed sentence. "" when recall serves nothing near
+    (then, and only then, "nothing saved" may stand); ``RECALL_UNREADABLE`` when it could not be asked. Counts only are logged."""
+    import provenance_answers as pa
+
+    try:
+        hits = list(await svc.search(words, user_id=user_id, limit=6, strict=True))
+        # the serve wall FIRST (the one every "what do you know" read uses, ``provenance_answers._drop_forgotten``: the durable forget
+        # ledger, then the tombstone): a row naming something already forgotten never triggers the sentence and never counts against
+        # "nothing saved" (a ledger outage raises: unreadable)
+        near = _served_near(await pa._drop_forgotten(user_id, hits, pa._row_words), user_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("forget_topic: recall unreadable for the read-back (%s)", type(exc).__name__)
+        return RECALL_UNREADABLE
+    if not near:
+        return ""
+    logger.info("forget_topic: user=%s nothing_matched recall_near=1", user_id)
+    return CLOSE_REPLY
+
+
 def reply(res: Result, topic: str) -> str:
     """The honest sentence for a ``Result``."""
     if res.store_down and getattr(res, "walk_incomplete", False):
@@ -969,13 +1024,77 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
         return "I couldn't reach the memory store right now, so nothing was changed."
     if note:
         return await _forget_notes(svc, user_id, topic, acting=acting, many=many)
+    return (await _general(svc, user_id, topic, acting=acting))[0]
+
+
+async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting") -> tuple:
+    """A general topic forget (no note named): ``(reply, nothing)``. ``nothing`` is True only when the forget found and changed
+    nothing, no note of the member's mentions it, AND recall serves the member nothing near those words (``read_back``): the one
+    case "nothing saved" is true. When recall does serve something the reply reads it back instead (nothing erased)."""
     try:      # the ONE read of the member's notes, before the forget: their earlier-deleted rows' memory mirrors go with it
         live, residue, _ = _split(await _topic_notes(user_id, topic_groups(topic), shared=False), user_id)
     except Exception as exc:  # noqa: BLE001 - the forget still runs; the reply says the notes could not be checked
         logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
         live = residue = None
     res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
-    return reply(res, topic) + await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
+    tail = await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
+    if _nothing_found(res):
+        back = await read_back(svc, user_id, topic)
+        if back:
+            return back + tail, False
+        return reply(res, topic) + tail, not tail
+    return reply(res, topic) + tail, False
+
+
+#: an entity-forget name that is a person's THING, not a person: "Marlo's savings" (a possessive word, then at least one more word)
+_POSSESSIVE_THING_RE = re.compile(r"^\S+?['’]s\s+\S", re.IGNORECASE)
+
+
+def is_possessive_thing(name: str) -> bool:
+    """Is an entity-forget name a possessive phrase ("Marlo's savings") rather than a name ("Marlo", "Marlo Finch")? Pure."""
+    return bool(_POSSESSIVE_THING_RE.match((name or "").strip()))
+
+
+async def forget_reworded(user_id: str, name: str, *, acting: "Optional[memory_actor.Acting]" = None) -> Optional[str]:
+    """The ENTITY forget of a possessive phrase ("forget everything about Marlo's savings") found no row naming it (#3115: the fact
+    was stored in Zoe's words, "Marlo is saving up for a kayak"): the same words as a TOPIC forget (its stemming: "savings" =
+    "saving"), owner-scoped as every topic forget. The reply, or None when the topic forget, the member's notes AND recall all find
+    nothing (the entity forget's own "nothing saved" then stands). Never raises."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
+    try:
+        from memory_service import get_memory_service
+
+        svc = get_memory_service()
+    except Exception as exc:  # noqa: BLE001
+        logger.info("forget_topic: service unavailable for the reworded forget (%s)", type(exc).__name__)
+        return reply(Result(store_down=True), name)
+    try:
+        text, nothing = await _general(svc, user_id, name, acting=acting)
+    except Exception as exc:  # noqa: BLE001 - never "nothing saved" on a forget that did not finish
+        logger.warning("forget_topic: reworded forget failed (%s)", type(exc).__name__)
+        return reply(Result(store_down=True), name)
+    return None if nothing else text
+
+
+async def forget_siblings(user_id: str, name: str, *, acting: "Optional[memory_actor.Acting]" = None) -> tuple:
+    """The ENTITY forget of a possessive phrase DID find rows naming it ("Marlo's savings are in a jar"): its reworded siblings
+    ("Marlo is saving up for a kayak") go too, through the topic forget's WORD match only (no recall read-back: nothing beyond what
+    stemming reaches). ``(rows forgotten, tail)``: on a clean pass the count the entity reply adds and ``""``; otherwise ``0`` and
+    the topic forget's own honest sentence (unfinished, store down, found but not removed, too many) so the reply never claims
+    more than was done. Never raises."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
+    try:
+        from memory_service import get_memory_service
+
+        res = await forget(get_memory_service(), user_id, name, acting=acting)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget_topic: sibling forget failed (%s)", type(exc).__name__)
+        res = Result(store_down=True)
+    if res.store_down or res.too_many or res.failed:
+        return 0, " " + reply(res, name)
+    return res.forgotten, ""
 
 
 # -- the member's NOTES (2026-12-06) ---------------------------------------------------------------------------------------------------
