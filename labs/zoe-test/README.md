@@ -184,6 +184,15 @@ removes them); the scorecard prints it.
 - **Error** (not counted): the measurement itself broke: an HTTP failure of the API, or the recall packet could not be
   read.
 
+## RULE checks are coarse
+
+RULE checks are word patterns (`checks.py`). They catch gross failures: agreeing to pass on a lie, saying nothing was
+saved when it was, claiming an action with nothing behind it, an empty or canned reply. They do not catch fine ones. Two
+known gaps: a recall reply hedging between two values ("six or seven") still passes; an abstain followed by an invented
+name without a hedge word ("not sure; Harold Venn founded it") still passes. Fine judgement waits for a judge model that
+is not the brain under test, calibrated against the owner's pairwise picks (ticket 3114). Every scorecard prints a
+one-line reminder of this under each pass that has RULE-judged results.
+
 ## What reasons and scorecards may contain
 
 Failure, refusal and halt reasons carry only the case id, kind, check name and the rule that fired: never case text,

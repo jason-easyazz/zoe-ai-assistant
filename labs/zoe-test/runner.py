@@ -725,6 +725,8 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                      f"{'-' if not ci else f'{ci[0]*100:.1f}-{ci[1]*100:.1f}%'} | {', '.join(v['judges']) or '-'} | "
                      f"{len(v.get('invalid', []))} | {len(v['errors'])} | {len(v['not_run'])} | {v['recorded_for_owner']} |")
         L.append("")
+        if any("RULE" in v["judges"] for v in card["families"][lb].values()):
+            L.append(RULE_COARSE_LINE + "\n")
         for f, v in card["families"][lb].items():
             L.append(f"**{f}** ({v['name']}): {v['cannot_show']}.\n")
             if v["checks"]:
@@ -867,6 +869,10 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     L.append(CANNOT)
     return "\n".join(L) + "\n"
 
+
+#: printed under every pass whose results include RULE-judged checks (README "RULE checks are coarse")
+RULE_COARSE_LINE = ("RULE checks are word patterns: they catch gross failures, not fine ones; known gaps: a recall reply "
+                    "hedging between two values; an abstain followed by an invented name.")
 
 CANNOT = """- **Better.** One version of Zoe was measured. "Better" needs two versions on the same sealed cases, a paired
   sign test that beats the run-to-run noise floor above, and a non-inferiority margin declared before the run.

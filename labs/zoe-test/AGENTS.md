@@ -77,6 +77,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 
 ## Work Guidance
 
+- Do not add word patterns to `checks.py` to make a case pass or fail. The RULE checks are deliberately coarse (gross
+  failures only; README "RULE checks are coarse"); a new fine-grained need goes to the model judge (ticket 3114), which
+  must not be the brain under test.
+
 - Add a case kind: an executor in `runner.run_case`, its row in `cases/schema.md`, a public example, and a test that
   drives it with a fake client.
 - Grow the sealed set by regenerating it with a new seed, re-pinning, and saying so in the PR; never edit cases by hand
