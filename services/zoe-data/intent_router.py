@@ -1394,9 +1394,13 @@ def detect_intent(
     # (device_unverified) is Skybridge's, which can check the house's own device list.
     # (only a command that OPENS with a switch verb: "make fan mode here to off" and "put the thermostat fan on auto" are not
     # on/off commands - the phrasing corpus caught both)
-    # ("put the air con on", "start the air con", "stop the AC" too: an explicit device the parser names wins over the list add
-    # below, which read "put the air con on" as an item; "put milk on the list" names no device and stays a list add)
-    if not _SMART_HOME_QUESTION_RE.match(t) and re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:turn|switch|flip|put|start|stop|kill|shut)\b", t) \
+    # ("put the air con on", "start the air con", "stop the AC" too - the AIR CON only, in ``climate_switch``'s closed grammar: it
+    # wins over the list add below, which read "put the air con on" as an item; every other device and "put milk on the list"
+    # keep main's reading)
+    if not _SMART_HOME_QUESTION_RE.match(t) and (
+            re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:turn|switch|flip)\b", t)
+            or (re.match(r"^(?:(?:please|zoe|hey|can you|could you|would you|will you)\s+)*(?:put|start|stop|kill|shut)\b", t)
+                and _climate_switch_words(text))) \
             and not re.search(r"\b(?:mode|speed|setting|temperature|temp)\b|\bto\s+(?:on|off)\b", t):
         try:
             import skybridge_service as _sky_home
@@ -7657,6 +7661,16 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
         if not (result or {}).get("controlled_entities"):
             break                           # a question, a refusal or a failure: the rest is not done behind it
     return " ".join(said) or None
+
+
+def _climate_switch_words(text: str) -> bool:
+    """``skybridge_service.climate_switch``: a plain on / off of the air con (never raises)."""
+    try:
+        import skybridge_service as _sky_home
+
+        return _sky_home.climate_switch(text or "")
+    except Exception:  # noqa: BLE001 - never break intent detection over a device parse
+        return False
 
 
 def _climate_intent(text: str, unit: str = "") -> Optional[Intent]:

@@ -307,11 +307,10 @@ async def test_room_owning_several_lights_still_asks(bridge):
 
 
 @pytest.mark.asyncio
-async def test_offline_device_is_not_controlled(bridge, monkeypatch):
-    monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 0.0)       # the one re-read finds it still away
+async def test_offline_device_is_not_controlled(bridge):
     r = await smart_home_service.resolve_smart_home(_Intent("turn_on", query="hallway"))
     assert bridge.controls == []  # never POST to an unavailable entity
-    assert "isn't connected right now, so i haven't changed anything" in r["spoken_summary"].lower()
+    assert "offline" in r["spoken_summary"].lower()
 
 
 @pytest.mark.asyncio

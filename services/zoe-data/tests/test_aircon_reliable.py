@@ -299,6 +299,28 @@ def test_put_the_air_con_on_switches_the_unit(monkeypatch):
     assert reply == f"Turned {NAME} on."
 
 
+# Main's typed reading of these, measured on an export of main's tree (intent_router on main: the lights pattern reads "put the
+# light on" / "shut the lights off"; only turn / switch / flip open the general device switch, so "put the kettle on" is a list
+# add and "start / stop the fan" are claimed by nothing). The air con alone gained put / start / stop / kill / shut, through
+# ``climate_switch``; these must read exactly as on main.
+@pytest.mark.parametrize("said, name, slots", [
+    ("put the light on", "smart_home", {"action": "turn_on", "entity": "light", "room": None}),
+    ("shut the lights off", "smart_home", {"action": "turn_off", "entity": "light", "room": None}),
+    ("put the kettle on", "list_add", {"item": "the kettle on", "list_type": "shopping"}),
+    ("start the fan", None, None), ("stop the fan", None, None)])
+def test_typed_other_devices_read_as_on_main(said, name, slots):
+    intent = intent_router.detect_intent(said, log_miss=False)
+    assert (intent.name if intent is not None else None) == name, (said, intent)
+    assert (intent.slots if intent is not None else None) == slots, (said, intent)
+
+
+@pytest.mark.parametrize("said, action", [("put the air con on", "turn_on"), ("start the air con", "turn_on"),
+                                          ("stop the AC", "turn_off"), ("kill the aircon", "turn_off")])
+def test_control_typed_air_con_verbs_switch(said, action):
+    intent = intent_router.detect_intent(said, log_miss=False)
+    assert intent is not None and intent.name == "smart_home" and intent.slots.get("action") == action, (said, intent)
+
+
 @pytest.mark.parametrize("said, item", [("put milk on the list", "milk"), ("put eggs on my shopping list", "eggs"),
                                         ("put lamp oil on the list", "lamp oil")])
 def test_put_something_on_the_list_stays_a_list_add(said, item):
@@ -326,7 +348,6 @@ class _WaitSpy:
 @pytest.mark.parametrize("said, sent", [
     ("turn on the air con", {"entity_id": UNIT, "action": "turn_on"}),
     ("set the air con to 23", {"entity_id": UNIT, "action": "set_temperature", "data": {"temperature": 23.0}}),
-    ("turn on the reading lamp", {"entity_id": LAMP["entity_id"], "action": "turn_on"}),
 ])
 def test_back_on_the_re_read_the_command_goes_through(monkeypatch, said, sent):
     hub = _Hub(monkeypatch, [_unit(**OFFLINE), dict(LAMP, **OFFLINE)])
@@ -337,8 +358,7 @@ def test_back_on_the_re_read_the_command_goes_through(monkeypatch, said, sent):
     assert "isn't connected" not in out["spoken_summary"]
 
 
-@pytest.mark.parametrize("said, name", [("turn on the air con", NAME), ("set the air con to 23", NAME),
-                                        ("turn off the reading lamp", "Reading Lamp")])
+@pytest.mark.parametrize("said, name", [("turn on the air con", NAME), ("set the air con to 23", NAME)])
 def test_still_away_is_one_plain_sentence_and_nothing_sent(monkeypatch, said, name):
     monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: True)       # the head agrees: the gate is not under test here
     lamp_off = dict(LAMP, **OFFLINE)
@@ -396,24 +416,53 @@ def _dim(level):
     return intent
 
 
-def test_a_dim_of_an_offline_light_fails_at_once_as_on_main(monkeypatch):
-    """The re-read is for an on / off (and a climate setting) only: a dim shares the branch and keeps main's behaviour."""
-    hub = _Hub(monkeypatch, [_unit(), dict(LAMP, **OFFLINE)])
-    spy = _WaitSpy(hub, [_unit(), LAMP])
-    monkeypatch.setattr(smart_home_service, "asyncio", spy)
-    out = asyncio.run(smart_home_service.resolve_smart_home(_dim(40)))
-    assert out["spoken_summary"] == "Reading Lamp looks offline right now."
-    assert spy.marks == [] and hub.reads == 1 and hub.sent == []
-
-
-def test_control_the_same_light_switched_off_is_re_read(monkeypatch):
-    """Control: the same offline light and the same spy, but an OFF: the one wait happens and the command goes through."""
+@pytest.mark.parametrize("said", ["dim the reading lamp to 40%", "turn off the reading lamp", "turn on the reading lamp"])
+def test_any_other_device_offline_fails_at_once_as_on_main(monkeypatch, said):
+    """The re-read is for the AIR CON only: an offline light, switched or dimmed, keeps main's immediate reply - no wait, no
+    second read, nothing sent (main: ``f"{name} looks offline right now."``, smart_home_service on main)."""
     hub = _Hub(monkeypatch, [_unit(), dict(LAMP, **OFFLINE)])
     spy = _WaitSpy(hub, [_unit(), dict(LAMP, on=True, state="on")])
     monkeypatch.setattr(smart_home_service, "asyncio", spy)
-    intent = skybridge_service.classify_skybridge_intent("turn off the reading lamp", None)
+    intent = skybridge_service.classify_skybridge_intent(said, None)
+    assert intent is not None and intent.domain == "smart_home", said
+    out = asyncio.run(smart_home_service.resolve_smart_home(intent))
+    assert out["spoken_summary"] == "Reading Lamp looks offline right now.", said
+    assert spy.marks == [] and hub.reads == 1 and hub.sent == [], said
+
+
+def test_control_the_air_con_offline_is_re_read(monkeypatch):
+    """Control: the same spy and an offline AIR CON: the one wait happens and the command goes through."""
+    hub = _Hub(monkeypatch, [_unit(**OFFLINE), LAMP])
+    spy = _WaitSpy(hub, [_unit(), LAMP])
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
+    intent = skybridge_service.classify_skybridge_intent("turn off the air con", None)
     asyncio.run(smart_home_service.resolve_smart_home(intent))
-    assert len(spy.marks) == 1 and hub.sent == [{"entity_id": LAMP["entity_id"], "action": "turn_off"}]
+    assert len(spy.marks) == 1 and hub.sent == [{"entity_id": UNIT, "action": "turn_off"}]
+
+
+HALL = {"entity_id": "light.test_hall", "name": "Hall Light", "domain": "light", "state": "on", "on": True, "available": True,
+        "dimmable": True, "brightness": 100}
+PORCH = {"entity_id": "light.test_porch", "name": "Porch Light", "domain": "light", "state": "on", "on": True,
+         "available": True, "dimmable": True, "brightness": 100}
+UNIT_B = "climate.test_unit_r"
+
+
+@pytest.mark.parametrize("devices, intent, live_eid", [
+    ([HALL, dict(PORCH, **OFFLINE)], skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_off", query="lights"),
+     HALL["entity_id"]),
+    # two air-con units, one offline ("turn them off" right after both were controlled: the follow-up's exact ids)
+    ([_unit(), _unit(entity_id=UNIT_B, name="Rook Air Conditioner", **OFFLINE)],
+     skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_off", entity_ids=(UNIT, UNIT_B)), UNIT),
+])
+def test_a_partly_offline_group_keeps_mains_behaviour(monkeypatch, devices, intent, live_eid):
+    """Only when EVERY target is offline is there a re-read: a group with one target offline drops it as on main - no wait, no
+    second read, the live target switched."""
+    hub = _Hub(monkeypatch, devices)
+    spy = _WaitSpy(hub, devices)
+    monkeypatch.setattr(smart_home_service, "asyncio", spy)
+    out = asyncio.run(smart_home_service.resolve_smart_home(intent))
+    assert spy.marks == [] and hub.sent == [{"entity_id": live_eid, "action": "turn_off"}], out["spoken_summary"]
+    assert "isn't connected" not in out["spoken_summary"]
 
 
 def test_the_wait_is_about_three_seconds():

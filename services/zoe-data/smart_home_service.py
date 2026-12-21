@@ -1508,9 +1508,10 @@ async def resolve_smart_home(
         # Never send control to an offline device — the bridge 200s regardless, so
         # we'd otherwise falsely report success on something that isn't there.
         live = [d for d in targets if d.get("available")]
-        if not live and action in ("turn_on", "turn_off"):
-            # often a unit's adapter dropping off for a moment: ONE re-read after a short wait, and only what is back is sent
-            # (an on / off only: a dim, which shares this branch, fails at once in main's words below)
+        if not live and action in ("turn_on", "turn_off") and all(d.get("domain") == "climate" for d in targets):
+            # a climate unit's adapter often drops off for a moment: ONE re-read after a short wait, and only what is back is sent.
+            # ONLY an on / off, ONLY of climate units, and ONLY when EVERY target is offline: a dim, any other device, and a
+            # partly offline group (its offline target is simply dropped, below) keep main's behaviour exactly
             live = await _back_online(targets)
             if not live:
                 nm = targets[0].get("name") or "that device"
