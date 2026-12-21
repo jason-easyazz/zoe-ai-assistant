@@ -312,8 +312,21 @@ AIRCON_FORMS = ["start the air con", "stop the air con", "kill the aircon", "shu
                 "shut the air con off", "put the air con on", "air con on", "air con off", "turn off the air con"]
 
 
+AIR_CON_SWITCH = {"entity_id": "switch.test_air_con_plug", "name": "Air Con", "domain": "switch", "state": "on", "on": True,
+                  "available": True, "dimmable": False, "brightness": None}
+
+
 @pytest.fixture
 def house(registry, monkeypatch):
+    return _house(registry, monkeypatch, [AIRCON])
+
+
+@pytest.fixture
+def switch_house(registry, monkeypatch):
+    return _house(registry, monkeypatch, [AIR_CON_SWITCH])
+
+
+def _house(registry, monkeypatch, devices):
     """The REAL skybridge resolver behind the route, over a fake home hub: what it reads and what it sends are recorded."""
     import smart_home_service
 
@@ -321,11 +334,11 @@ def house(registry, monkeypatch):
 
     async def list_devices(climate=False):
         hub["reads"] += 1
-        return [dict(AIRCON)] if climate else []
+        return [dict(d) for d in devices if climate or d["domain"] != "climate"]
 
     async def climate_devices():
         hub["reads"] += 1
-        return [dict(AIRCON)]
+        return [dict(d) for d in devices if d["domain"] == "climate"]
 
     async def nothing(*_a, **_k):
         return []
@@ -427,3 +440,52 @@ def test_skybridge_route_order_of_operations(house, monkeypatch, who, order):
     assert events == order
     if who == "anonymous":
         assert hub == {"reads": 0, "sent": []}
+
+
+# ---- main's OWN form on this route ("turn off the air con") is main's path exactly: no device check, no climate-only ----------
+# Measured on an export of main's tree (7054ffbf8) and on this branch, the resolver driven with the panel's turn: ONE command
+# resolution (no device check, no climate-only narrowing), the listing, the climate read, then the send - to the climate unit in
+# a house with one, and to the SWITCH named "Air Con" in a house with that switch. Identical on both trees.
+def _resolver_calls(monkeypatch):
+    import smart_home_service
+
+    calls = []
+    real = smart_home_service.resolve_smart_home
+
+    async def spy(intent, room_eids=None, **kw):
+        calls.append(("peek" if kw.get("peek") else "command", bool(kw.get("climate_only"))))
+        return await real(intent, room_eids, **kw)
+
+    monkeypatch.setattr(smart_home_service, "resolve_smart_home", spy)
+    return calls
+
+
+def test_mains_form_on_the_route_is_mains_path_for_the_panel(house, monkeypatch):
+    client, hub = house
+    calls = _resolver_calls(monkeypatch)
+    client(PROXY).post("/api/skybridge/resolve", json={"message": "turn off the air con"}, headers={"X-Real-IP": PANEL_IP})
+    assert calls == [("command", False)]                       # no device check, no climate-only narrowing: main's path
+    assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": "turn_off"}]
+
+
+def test_mains_form_on_the_route_switches_a_switch_named_air_con_as_on_main(switch_house, monkeypatch):
+    """The difference from the NEW forms on this route: main's form reaches the SWITCH named "Air Con" (main's result); a new
+    form ("stop the air con") does not, because its device check finds no climate unit."""
+    client, hub = switch_house
+    calls = _resolver_calls(monkeypatch)
+    client(PROXY).post("/api/skybridge/resolve", json={"message": "turn off the air con"}, headers={"X-Real-IP": PANEL_IP})
+    assert calls == [("command", False)]
+    assert hub["sent"] == [{"entity_id": AIR_CON_SWITCH["entity_id"], "action": "turn_off"}]
+    calls.clear()
+    hub["sent"].clear()
+    body = client(PROXY).post("/api/skybridge/resolve", json={"message": "stop the air con"}, headers={"X-Real-IP": PANEL_IP}).json()
+    assert calls == [("peek", False)] and hub["sent"] == [] and body["handled"] is False
+
+
+def test_mains_form_on_the_route_refuses_an_anonymous_caller_as_on_main(house):
+    client, hub = house
+    body = client(PHONE_IP).post("/api/skybridge/resolve", json={"message": "turn off the air con"}).json()
+    assert body == {"handled": True, "auth_required": True, "intent": {"domain": "smart_home", "action": "turn_off"},
+                    "spoken_summary": "Sign in, or use the wall panel, to control the house.", "cards": [],
+                    "actions": [{"type": "auth_required", "domain": "smart_home", "action": "turn_off"}], "skybridge_context": {}}
+    assert hub == {"reads": 0, "sent": []}
