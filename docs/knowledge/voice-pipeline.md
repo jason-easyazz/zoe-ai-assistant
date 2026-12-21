@@ -89,6 +89,14 @@ Live 2026-09-28 18:26 it answered the statement "…and just get updates from th
   `reason=router_unavailable` means the router was off/similarity-only (no veto, pre-fix
   behaviour). A `decision=veto` on a legitimate ask is a router miss worth mining for the
   self-training loop, not a reason to flip the flag. Kill switch: `ZOE_SKYBRIDGE_ROUTER_VETO=false`.
+- **A plain air-con on / off is not vetoed when it resolves to a climate unit (2026-12-21).** "turn off the air con", "stop the
+  AC", "air con off" in a CLOSED grammar (`skybridge_service.climate_switch`: fixed opener, one switch form, an air-con noun,
+  optional known room, fixed closer, no other word) whose target the resolver itself picks as CLIMATE units only
+  (`smart_home_service.resolves_to_climate`, asked only for such a sentence) is allowed through any veto, `reason=climate_switch`;
+  the typed keyword gate does the same from the intent's `climate_switch` slot. A switch named "Air Con", every other device and
+  any other wording keep the veto exactly. Negated, reported and questioned switches ("don't air con off", "I already had the
+  lights on", "did you turn off the fan") are never commands on any lane (`command_shapes.switch_refused`). Pinned by
+  `services/zoe-data/tests/test_aircon_resolved_device.py`.
 
 **The replay harness does not exercise Skybridge.** `replay_samples.py` runs STT → `semantic_router`
 → `fast_tiers.resolve` → brain; it never calls `resolve_skybridge_request`, and its verdicts come

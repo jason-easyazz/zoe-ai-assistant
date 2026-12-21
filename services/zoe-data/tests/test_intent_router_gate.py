@@ -310,7 +310,9 @@ def test_both_chat_keyword_lanes_are_gated():
     gate as the non-stream lane (tested end-to-end above) and that a veto also
     skips the Tier 0.5 LLM classifier (which could otherwise re-claim the turn)."""
     src = (SVC / "routers" / "chat.py").read_text()
-    assert src.count('keyword_intent_allowed(intent.name, message_for_processing, lane="chat")') == 2
+    # (with the claimed intent's own slots: a climate on / off the device check put on a climate unit, test_aircon_resolved_device)
+    assert src.count('keyword_intent_allowed(intent.name, message_for_processing, lane="chat",\n'
+                     '                                                    slots=getattr(intent, "slots", None))') == 2
     # (a "Which device?" ask intent is the last claim: the classifier still gets that turn first, #3040)
     assert "if (intent is None or _asks_which) and not _intent_vetoed and use_intent_fast_path" in src
 
