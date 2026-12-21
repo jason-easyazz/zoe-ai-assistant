@@ -286,6 +286,45 @@ def test_a_repeat_after_an_incomplete_walk_resumes_from_where_it_started(svc, mo
     assert not forget_topic._RESUME                                    # a complete walk drops the starting point
 
 
+@pytest.mark.parametrize("erase", (False, True))
+def test_a_repeat_after_a_restart_mid_walk_still_finishes_the_walk(svc, monkeypatch, erase):
+    """Review thread on #2826 (forget_topic's resume state): the walk's resume points lived only in process (``_RESUME``). The first
+    forget's history read fails; zoe-data restarts (``_RESUME`` is empty again); the starting row is archived by then, so the repeat's
+    lookup cannot find it and the corrected earlier value, linked only through that row's history, stayed saved for good. Now the
+    repeat also starts from the member's own rows an unfinished topic forget archived (their review note), so it finishes. With
+    physical erase on, both rows then leave the store. Control: without ``_leftovers`` the earlier value stays superseded."""
+    import memory_space
+
+    erased = _physical_erase(svc, monkeypatch) if erase else None
+    real, calls = memory_space.chain_of, []
+
+    async def fails_once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise memory_space.ChainIncomplete("could not read")
+        return await real(*a, **k)
+
+    monkeypatch.setattr(memory_space, "chain_of", fails_once)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    _seed(svc, "r-control", CONTROL)
+    _seed(svc, "r-theirs", "Their favourite tea is Earl Grey.", B, status="archived", review_note="forget_topic")
+    first = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert first.store_down and forget_topic.reply(first, TOPIC) == forget_topic.UNFINISHED_REPLY, first
+    assert svc._col.rows["r-new"][1]["status"] == "archived" and svc._col.rows["r-old"][1]["status"] == "superseded"
+    forget_topic._RESUME.clear()                                      # the restart: nothing in process survives
+    second = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not second.store_down, second
+    assert forget_topic.reply(second, TOPIC).startswith("Done"), forget_topic.reply(second, TOPIC)
+    if erase:
+        assert "r-old" not in svc._col.rows and "r-new" not in svc._col.rows, sorted(svc._col.rows)
+        assert set(erased) == {"r-old", "r-new"}, erased
+    else:
+        assert svc._col.rows["r-old"][1]["status"] == "archived", second
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+    assert svc._col.rows["r-theirs"][1]["status"] == "archived"        # another member's archived row is never taken
+
+
 def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
     """The plan is not finished on an incomplete walk (the replay and the repeat still have it); a complete one finishes it."""
     import memory_space

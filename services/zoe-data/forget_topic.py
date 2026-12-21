@@ -250,6 +250,27 @@ async def _spend(budget: Optional[list], work: int, fn: Any, *args: Any) -> Any:
     return await asyncio.to_thread(fn, *args)
 
 
+#: the review note on every row a topic forget archives (``svc.review(..., note=ARCHIVE_NOTE)``): what ``_leftovers`` finds them by
+ARCHIVE_NOTE = "forget_topic"
+
+
+def _leftovers(archived: list, user_id: str, groups: list, erase_on: bool) -> list:
+    """The member's rows an earlier topic forget archived and did not finish (``ARCHIVE_NOTE``): with physical erase on, every such row
+    still in the store (a finished forget erases each one, so these are what an interrupted walk held back - the topic's own rows
+    and the un-walked versions or twins it had found, whatever the topic); with it off, those holding this topic (the rows a walk
+    starts from: nothing was erased, so the rest is found again from them). Pure (run in ``_spend``)."""
+    out = []
+    for r in archived:
+        md = getattr(r, "metadata", {}) or {}
+        if (md.get("user_id") or md.get("wing")) != user_id or str(md.get("status") or "").lower() != "archived":
+            continue
+        if str(md.get("review_note") or "") != ARCHIVE_NOTE:
+            continue
+        if erase_on or row_is_topic(groups, getattr(r, "text", "") or "", md):
+            out.append(r)
+    return out
+
+
 def _walk_start(rows: list) -> tuple:
     """The walk's visited order, its set and the rows by id, from the found rows. Pure (run in ``_spend``)."""
     order = [r.id for r in rows]
@@ -533,14 +554,33 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     # history row's own twin - until nothing new is found. The work cap (``TWIN_WORK_LIMIT``) bounds each ATTEMPT (every attempt
     # walks at least one row, and a walked row is never walked again), so a closure of any size finishes in a bounded number of
     # repeats; a walk past it this time is the incomplete path above.
+    # A RESTART loses ``_RESUME`` (in process only), and the rows an unfinished walk started from are archived by then, so the lookup
+    # above cannot find them again. Its other durable trace is the rows themselves: every row a topic forget archives carries
+    # ``ARCHIVE_NOTE``, and with physical erase on a finished forget erases every one, so one still in the store is a leftover of a
+    # forget that did not finish (``_leftovers``). The walk starts from them too, as from a remembered row: after a restart, saying
+    # the forget again finishes it. Nothing new is stored. An unreadable listing: nothing changed, not confirmed.
+    from memory_service import physical_erase_enabled
+
+    erase_on = physical_erase_enabled()
     reach_incomplete = False
     hidden_history: list = []          # history rows already archived / rejected: not archived again, erased with the rest
     resume_key = (user_id, _topic_key(groups))
     state = _RESUME.get(resume_key) or {}
     walked_ids: set = set()
-    resumed = bool(state.get("known"))
+    leftovers: list = []
+    if hasattr(svc, "list_all_rows_strict") and hasattr(svc, "list_all_by_status_strict"):
+        try:
+            archived_rows = await svc.list_all_by_status_strict(user_id=user_id, status="archived", include_expired=True)
+            leftovers = await _spend(inline, len(archived_rows), _leftovers, archived_rows, user_id, groups, erase_on)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("forget_topic: archived rows unreadable (%s) - nothing changed", type(exc).__name__)
+            res.store_down = True
+            return res
+    # with erase on a leftover is erased by this forget (something changes: never "nothing was changed"); with it off it is only a
+    # starting point (it stays archived either way)
+    resumed = bool(state.get("known")) or bool(leftovers and erase_on)
     order: list = []                   # every row the walk knows (found, resumed or discovered), in order: its visited set
-    walk_ran = bool(rows or resumed) and hasattr(svc, "list_all_rows_strict")
+    walk_ran = bool(rows or resumed or leftovers) and hasattr(svc, "list_all_rows_strict")
     if walk_ran:
         try:
             import memory_space
@@ -550,6 +590,9 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
             todo, walked_ids = await _spend(inline, len(state.get("known") or ()), _resume_todo, state, have)
             fetched = [a for a in [await svc.get(aid, strict=True) for aid in todo] if a is not None]
             await _spend(inline, len(fetched), _admit_resumed, fetched, have, order, by_id, rows, hidden_history)
+            # ... and the leftovers of a forget a restart interrupted (``_leftovers``): archived, so they join as hidden history
+            await _spend(inline, len(leftovers), lambda: _admit_resumed([a for a in leftovers if a.id not in have], have, order,
+                                                                        by_id, rows, hidden_history))
             # ONE index of the member's store and ONE on-loop allowance for every row's walk and twin scan (memory_space.history_of's
             # sharing): the twins are tested against the complete approved listing in a worker thread once the allowance is spent,
             # never up to MAX_ROWS scans of a SCAN_LIMIT listing on the event loop (``inline``: the allowance the lookup
@@ -592,9 +635,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         res.found = len(rows)
     # every per-row list below (ids, texts, their name keys, the parked ids, the held set, the resume entry), built ONCE in ``_spend``.
     # An already-hidden row's only step left is the physical erase: with erase off it has none, so it is not handed downstream
-    from memory_service import physical_erase_enabled
-
-    erase_on = physical_erase_enabled()
     hidden_history = hidden_history if erase_on else []
     carried_all = turn_forget.unerased(user_id) if erase_on else []    # rows an earlier, unconfirmed forget of this member already hid
     facts = await _spend(inline, len(order) + len(rows) + len(hidden_history) + len(carried_all), _row_facts, rows, hidden_history,
@@ -776,7 +816,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     archived: list = []
     for r in rows:
         try:
-            ref = await svc.review(r.id, decision="archive", actor=user_id, note="forget_topic", acting=acting)
+            ref = await svc.review(r.id, decision="archive", actor=user_id, note=ARCHIVE_NOTE, acting=acting)
         except Exception as exc:  # noqa: BLE001
             plan.failed()
             logger.warning("forget_topic: archive failed (%s)", type(exc).__name__)
