@@ -437,8 +437,13 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     for c in todo:
         if c["id"] in done:
             continue
+        live_rev = live_commit(live.LIVE_ROOT)        # re-read per case: a run can span a deploy
         base = {"case_id": c["id"], "origin": c["_origin"], "family": c["family"], "covers": c.get("covers"),
-                "law": c.get("law"), "label": a.label, "seal": man["set_sha256"]}
+                "law": c.get("law"), "label": a.label, "seal": man["set_sha256"],
+                # the deployed data service runs from the live checkout; it publishes no revision of its own that can
+                # be read without an env read, so the checkout commit is the recorded revision
+                "tested_revision": {"checkout_head": live_rev.get("head"), "checkout_commit": live_rev.get("commit"),
+                                    "service_revision": None}}
         refused = live_refusal(c)
         if refused:
             # refused BEFORE anything is sent: no user is minted, no lock, no guard, no request of any kind
@@ -571,8 +576,20 @@ def failed_checks(r: dict[str, Any]) -> str:
     return "failed: " + (", ".join(names) if names else safe_reason(r.get("why")))
 
 
+def sealed_only(results: list[dict[str, Any]], label: str | None = None) -> list[dict[str, Any]]:
+    """The ONE filter every verdict uses: sealed-case results only (public examples never count), optionally one label.
+    aggregate() and the paired comparison both go through it."""
+    return [r for r in results if r.get("origin") == "sealed" and (label is None or r["label"] == label)]
+
+
+def tested_revision(r: dict[str, Any]) -> str:
+    """The revision a result was measured against, as recorded at run time ('unrecorded' for older results)."""
+    rev = r.get("tested_revision") or {}
+    return rev.get("checkout_commit") or "unrecorded"
+
+
 def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
-    rs = [r for r in results if r["label"] == label and r["origin"] == "sealed"]
+    rs = sealed_only(results, label)
     fam: dict[str, Any] = {}
     for f in ("a", "b", "c"):
         fr = [r for r in rs if r["family"] == f]
@@ -599,6 +616,24 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
     return fam
 
 
+def compare_passes(results: list[dict[str, Any]], mixed: bool) -> dict[str, Any]:
+    """Run-to-run variation: the same sealed cases scored in two passes (fresh users each time). Sealed results only
+    (sealed_only), and never across results measured on different revisions."""
+    sealed = sealed_only(results)
+    labels = sorted({r["label"] for r in sealed})
+    if len(labels) < 2:
+        return {}
+    if mixed:
+        return {"refused": "results were measured on different revisions; no comparison across them"}
+    l1, l2 = labels[0], labels[1]
+    m1 = {r["case_id"]: r["status"] == "pass" for r in sealed_only(sealed, l1) if r["status"] in ("pass", "fail")}
+    m2 = {r["case_id"]: r["status"] == "pass" for r in sealed_only(sealed, l2) if r["status"] in ("pass", "fail")}
+    pc = stats.paired_counts(m1, m2)
+    return {"pair": [l1, l2], **pc, "discordance": (pc["wins"] + pc["losses"]) / pc["n"] if pc["n"] else None,
+            "sign_test": stats.sign_test(pc["wins"], pc["losses"]),
+            "flipped": sorted(i for i in set(m1) & set(m2) if m1[i] != m2[i])}
+
+
 def cmd_score(a) -> int:
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
@@ -621,16 +656,9 @@ def cmd_score(a) -> int:
     labels = sorted({r["label"] for r in results})
     kind_of = {c["id"]: c["kind"] for c in cases}
     by_label = {lb: aggregate(results, lb) for lb in labels}
-    # run-to-run variation: cases scored in two passes (fresh users each time)
-    variation = {}
-    if len(labels) >= 2:
-        l1, l2 = labels[0], labels[1]
-        m1 = {r["case_id"]: r["status"] == "pass" for r in results if r["label"] == l1 and r["status"] in ("pass", "fail")}
-        m2 = {r["case_id"]: r["status"] == "pass" for r in results if r["label"] == l2 and r["status"] in ("pass", "fail")}
-        pc = stats.paired_counts(m1, m2)
-        variation = {"pair": [l1, l2], **pc, "discordance": (pc["wins"] + pc["losses"]) / pc["n"] if pc["n"] else None,
-                     "sign_test": stats.sign_test(pc["wins"], pc["losses"]),
-                     "flipped": sorted(i for i in set(m1) & set(m2) if m1[i] != m2[i])}
+    revisions = sorted({tested_revision(r) for r in sealed_only(results) if r["status"] != "not_run"})
+    mixed = len(revisions) > 1
+    variation = compare_passes(results, mixed)
     turns = [t for r in results for t in r.get("turns", []) if t.get("ms") is not None and not t.get("error")]
     clean = [t["ms"] for t in turns if not t.get("overlap_possible")]
     lat = {"n": len(turns), "median_ms": stats.median([t["ms"] for t in turns]),
@@ -650,7 +678,8 @@ def cmd_score(a) -> int:
         return left
     cleanup_left = [{"id": r["case_id"], "label": r["label"], "left": _left(r)} for r in results
                     if r["status"] != "not_run" and _left(r)]
-    card = {"generated": dt.datetime.now().isoformat(timespec="seconds"), "live": live_commit(Path(a.live_root)),
+    card = {"generated": dt.datetime.now().isoformat(timespec="seconds"),
+            "tested_revisions": revisions, "mixed_revisions": mixed,
             "seal": {"set_sha256": man["set_sha256"], "pinned_at": man["pinned_at"], "count": man["count"]},
             "sealed_by_family": {f: sum(c["family"] == f for c in cases) for f in "abc"},
             "labels": labels, "families": by_label, "variation": variation, "latency": lat,
@@ -697,8 +726,15 @@ def _pct(x):
 def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str = "") -> str:
     L = []
     L.append(f"# Zoe's test: scorecard {card['generated'][:10]} (v1)\n")
-    L.append(f"Generated {card['generated']}. Live checkout `{card['live'].get('head')}` at commit "
-             f"`{card['live'].get('commit')}` (read as plain files). Sealed set: {card['seal']['count']} cases, set digest "
+    if card.get("mixed_revisions"):
+        L.append(f"**MIXED REVISIONS: these results were measured on {len(card['tested_revisions'])} different "
+                 f"revisions ({', '.join(f'`{x[:12]}`' for x in card['tested_revisions'])}). Each pass describes the "
+                 "revision its results recorded; no comparison is computed across them.**\n")
+    revs = card.get("tested_revisions") or []
+    L.append(f"Generated {card['generated']}. Tested revision (recorded with each result at run time, the live checkout "
+             f"read as plain files): {', '.join(f'`{x}`' for x in revs) or 'none'}"
+             + (" - results from before revision recording do not say which Zoe they measured"
+                if "unrecorded" in revs else "") + ". Sealed set: {card['seal']['count']} cases, set digest "
              f"`{card['seal']['set_sha256'][:16]}`, pinned {card['seal']['pinned_at']}; per family "
              f"{card['sealed_by_family']}. Passes: {', '.join(card['labels'])}.\n")
     L.append("Judges: **STATE** = read back from what was stored; **RULE** = deterministic text rule (conservative: "
@@ -786,6 +822,9 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     else:
         L.append("Voice first sound: not measured tonight.\n")
     var = card["variation"]
+    if var.get("refused"):
+        L.append(f"## Run-to-run variation\n\nNot computed: {var['refused']}.\n")
+        var = {}
     if var:
         L.append("## Run-to-run variation (same cases, fresh users, same Zoe)\n")
         L.append(f"Passes {var['pair'][0]} vs {var['pair'][1]}: {var['n']} cases scored in both; {var['wins']} passed "
@@ -915,7 +954,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--first-sound")
             p.add_argument("--md", required=True)
             p.add_argument("--json", required=True)
-            p.add_argument("--live-root", default=str(Path.home() / "assistant"))
+            p.add_argument("--live-root", default=str(Path.home() / "assistant"),
+                           help="unused for attribution: the scorecard names the revision each result RECORDED at run time")
             p.add_argument("--flags-not-read", nargs="*")
             p.add_argument("--pause-note", help="one plain sentence on why the run stopped early, if it did")
     a = ap.parse_args(argv)

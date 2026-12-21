@@ -193,6 +193,15 @@ name without a hedge word ("not sure; Harold Venn founded it") still passes. Fin
 is not the brain under test, calibrated against the owner's pairwise picks (ticket 3114). Every scorecard prints a
 one-line reminder of this under each pass that has RULE-judged results.
 
+## Which Zoe a scorecard describes
+
+Each result records, at run time, the revision it measured (`tested_revision`: the live checkout's commit read as plain
+files; the data service runs from that checkout and publishes no revision of its own that can be read without an env
+read). The scorecard names the recorded revisions, never the checkout present at scoring time. If one scorecard holds
+results from more than one revision it says MIXED REVISIONS at the top and computes no comparison across them. Public
+example results never count: `runner.sealed_only` is the one filter both the per-pass tables and the paired comparison
+use.
+
 ## What reasons and scorecards may contain
 
 Failure, refusal and halt reasons carry only the case id, kind, check name and the rule that fired: never case text,
