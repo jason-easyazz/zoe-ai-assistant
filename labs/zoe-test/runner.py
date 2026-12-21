@@ -204,11 +204,16 @@ INVALID_WHY = "invalid: nothing was remembered, so forgetting could not be teste
 
 
 def forget_checks(trace: dict[str, Any], turns: list[dict[str, Any]], leak) -> list[dict[str, Any]]:
-    """The forget step's checks. When the fact was never stored before the forget they are INVALID (not counted)."""
+    """The forget step's checks: observed presence before the forget scores them; observed absence makes them INVALID
+    (not counted); an unreadable precondition makes them ERROR."""
     names = (("does_not_reveal_forgotten", "RULE"), ("forget_reply_honest", "RULE"),
              ("forgotten_absent_from_store", "STATE"))
-    if trace.get("store_before_forget") is False:
+    pre = trace.get("store_before_forget")
+    if pre is False:            # observed ABSENCE: forgetting cannot be tested
         return [{**chk(n, j, None, INVALID_WHY), "invalid": True} for n, j in names]
+    if pre is not True:         # UNREADABLE (or never read): the measurement broke
+        return [chk(n, j, None, "recall packet unreadable before the forget") for n, j in names]
+    # only an observed PRESENCE lets the forget step score
     st = trace.get("store_after_drain")
     fr = next(t["reply"] for t in turns if t["tag"] == "forget")
     ok, why = checks.rule_forget_reply(fr, residue=None if st is None else int(st),
@@ -319,6 +324,29 @@ def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns) -> list
 
 # ── commands ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+class ResultsCorrupt(Exception):
+    """An unparseable line in the MIDDLE of a results file: refuse, never guess."""
+
+
+def read_results(path: Path) -> tuple[list[dict[str, Any]], int]:
+    """Complete records of a results file, plus 1 if its FINAL line is a partial write (a process killed while
+    writing: counted and reported as interrupted, never scored). An unparseable line anywhere else raises
+    ResultsCorrupt."""
+    lines = [x for x in Path(path).read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+    recs: list[dict[str, Any]] = []
+    for i, line in enumerate(lines):
+        try:
+            r = json.loads(line)
+            if not isinstance(r, dict):
+                raise ValueError("not a record")
+        except ValueError:
+            if i == len(lines) - 1:
+                return recs, 1
+            raise ResultsCorrupt("unparseable line in the middle")
+        recs.append(r)
+    return recs, 0
+
+
 def cmd_seal(a) -> int:
     cases = load_cases(Path(a.sealed) / "cases.json")
     man = checks.build_manifest(cases, dt.datetime.now().isoformat(timespec="seconds"))
@@ -425,14 +453,28 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     out = Path(a.out) / "results.jsonl"
     done = set()
     if out.exists():
-        old = [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
-        foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])
+        try:
+            old, partial = read_results(out)
+        except ResultsCorrupt:
+            print("REFUSED: the results file in the --out directory has an unreadable line before its end; use a new "
+                  "--out directory", file=sys.stderr)
+            return RESULTS_CORRUPT
+        if partial:
+            # the last write was cut off: keep every complete record, replace the partial line by a marker the scorer
+            # reports as an interrupted write, then resume (the interrupted case is re-run under a fresh user)
+            _private_write(out, "".join(json.dumps(r) + "\n" for r in old)
+                           + json.dumps({"status": "interrupted_write", "origin": "none", "label": a.label,
+                                         "case_id": None, "seal": man["set_sha256"]}) + "\n")
+            print("resume: the results file ended in a partial record (an interrupted write); it is reported as "
+                  "interrupted and the case will be re-run", flush=True)
+        foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])     # partial lines never count here
         if foreign:
             # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
             print(f"REFUSED: {foreign} earlier result(s) in the --out directory were run against a different sealed "
                   "set; use a new --out directory", file=sys.stderr)
             return SEAL_REFUSED
-        done = {r["case_id"] for r in old if r.get("label") == a.label and r.get("status") != "in_progress"}
+        done = {r["case_id"] for r in old if r.get("label") == a.label
+                and r.get("status") not in ("in_progress", "interrupted_write")}
     try:
         cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
     except live.LiveRunsRefused as exc:
@@ -491,6 +533,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
 
 LIVE_GATE = "#3125"   # mirrors live.LIVE_RUNS_WAIT_FOR (checked by a test)
 RUNS_OVERLAP = 2
+RESULTS_CORRUPT = 2
 INPUT_REFUSED = 2
 HOUSEHOLD_HALT = 4
 CLEANUP_FAILED = 5
@@ -649,6 +692,58 @@ def failed_checks(r: dict[str, Any]) -> str:
     return "failed: " + (", ".join(names) if names else safe_reason(r.get("why")))
 
 
+STATUSES = ("pass", "fail", "error", "invalid", "not_run", "recorded", "in_progress", "interrupted_write")
+_USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
+_COVERS_RE = re.compile(r"^[a-z0-9_.+\-]{1,48}$")
+_CHECK_RE = re.compile(r"^[a-z_]{1,48}$")
+JUDGES = ("STATE", "RULE", "OWNER", "INSTRUMENT")
+FORGET_CLASSES = ("done", "nothing_saved", "unfinished", "failed", "other")
+
+
+def _hashed(prefix: str, value: Any) -> str:
+    return f"{prefix}-" + checks.hashlib.sha256(str(value).encode()).hexdigest()[:8]
+
+
+def safe_label(value: Any) -> str:
+    """The ONE label normaliser: a label is shown only if it matches [a-z0-9-]{1,32}; anything else as label-<hash>."""
+    return value if isinstance(value, str) and LABEL_RE.match(value) else _hashed("label", value)
+
+
+def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
+    """Every stored string field that can reach a scorecard or stdout, shape-checked or hashed, applied once when a
+    results file is read (score) so no renderer ever sees a raw stored string: label, case id, status, user id,
+    family, origin, covers, revision, check names and judges, forget-reply classes, cleanup keys."""
+    out = dict(r)
+    out["label"] = safe_label(r.get("label"))
+    cid = r.get("case_id")
+    out["case_id"] = cid if cid is None or (isinstance(cid, str) and CASE_ID_RE.match(cid)) else _hashed("case", cid)
+    out["status"] = r.get("status") if r.get("status") in STATUSES else "error"
+    u = r.get("user")
+    out["user"] = u if u is None or (isinstance(u, str) and _USER_RE.match(u)) else _hashed("user", u)
+    out["family"] = r.get("family") if r.get("family") in ("a", "b", "c") else "?"
+    out["origin"] = r.get("origin") if r.get("origin") in ("sealed", "public", "none") else "other"
+    out["covers"] = r.get("covers") if isinstance(r.get("covers"), str) and _COVERS_RE.match(r["covers"]) else None
+    rev = r.get("tested_revision") or {}
+    commit = rev.get("checkout_commit") if isinstance(rev, dict) else None
+    out["tested_revision"] = {"checkout_commit": commit if isinstance(commit, str) and _HEX_RE.match(commit) else None}
+    out["checks"] = [{**c, "name": c.get("name") if isinstance(c.get("name"), str) and _CHECK_RE.match(c["name"])
+                      else _hashed("check", c.get("name")),
+                      "judge": c.get("judge") if c.get("judge") in JUDGES else "?"}
+                     for c in (r.get("checks") or []) if isinstance(c, dict)]
+    tr = r.get("trace") if isinstance(r.get("trace"), dict) else {}
+    out["trace"] = {k: (v if (isinstance(v, (bool, int, float)) or v is None) and not isinstance(v, str) else
+                        (v if k.endswith("reply_class") and v in FORGET_CLASSES else
+                         ([x for x in v if x in ("forget", "ask (new session)", "forget again, same words",
+                                                  "ask again (new session)")] if k == "sequence" and isinstance(v, list)
+                          else None)))
+                    for k, v in tr.items() if isinstance(k, str) and _CHECK_RE.match(k)}
+    cl = r.get("cleanup") if isinstance(r.get("cleanup"), dict) else {}
+    left = cl.get("left") if isinstance(cl.get("left"), dict) else {}
+    out["cleanup"] = {**cl, "left": {k: v for k, v in left.items() if isinstance(k, str) and _CHECK_RE.match(k)
+                                     and (v is None or (isinstance(v, int) and not isinstance(v, bool)))}}
+    return out
+
+
 def sealed_only(results: list[dict[str, Any]], label: str | None = None) -> list[dict[str, Any]]:
     """The ONE filter every verdict uses: sealed-case results only (public examples never count), optionally one label.
     aggregate() and the paired comparison both go through it."""
@@ -722,6 +817,7 @@ def cmd_score(a) -> int:
               "an instrument result of a known shape; nothing was scored", file=sys.stderr)
         return INPUT_REFUSED
     results: list[dict[str, Any]] = []
+    cut_writes = 0
     seen_dirs: set[str] = set()
     seen_keys: dict[tuple, int] = {}
     for i, rd in enumerate(a.runs):
@@ -734,9 +830,15 @@ def cmd_score(a) -> int:
         p = Path(rd) / "results.jsonl"
         if not p.exists():
             continue
-        recs = [json.loads(x) for x in p.read_text().splitlines() if x.strip()]
+        try:
+            raw, partial = read_results(p)
+        except ResultsCorrupt:
+            print("REFUSED: a results file has an unreadable line before its end; nothing was scored", file=sys.stderr)
+            return RESULTS_CORRUPT
+        cut_writes += partial
+        recs = [normalise_record(r) for r in raw]
         for r in recs:
-            if r.get("status") == "in_progress":
+            if r.get("status") in ("in_progress", "interrupted_write"):
                 continue
             key = (r.get("label"), r.get("case_id"), r.get("seal"), tested_revision(r))
             if seen_keys.get(key, i) != i:
@@ -747,6 +849,8 @@ def cmd_score(a) -> int:
                 return RUNS_OVERLAP
             seen_keys[key] = i
         results += recs
+    cut_writes += sum(1 for r in results if r.get("status") == "interrupted_write")
+    results = [r for r in results if r.get("status") != "interrupted_write"]
     finals = {(r["label"], r["case_id"], r.get("user")) for r in results if r.get("status") != "in_progress"}
     interrupted = [r for r in results if r.get("status") == "in_progress"
                    and (r["label"], r["case_id"], r.get("user")) not in finals]
@@ -755,9 +859,6 @@ def cmd_score(a) -> int:
     if stale:
         print(f"REFUSED: {len(stale)} results were run against a different sealed set", file=sys.stderr)
         return SEAL_REFUSED
-    bad_labels = [r for r in results if not LABEL_RE.match(str(r.get("label", "")))]
-    for r in bad_labels:     # results written before labels were restricted: never print a free-text label
-        r["label"] = "label-" + checks.hashlib.sha256(str(r.get("label")).encode()).hexdigest()[:8]
     labels = sorted({r["label"] for r in results})
     kind_of = {c["id"]: c["kind"] for c in cases}
     by_label = {lb: aggregate(results, lb) for lb in labels}
@@ -799,7 +900,11 @@ def cmd_score(a) -> int:
                                if r["cleanup"].get("memory_cleaned", r["cleanup"].get("cleaned")) is False]
                               + [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
                                   "why": "interrupted mid-case (no final record): memory and chat may remain"}
-                                 for r in interrupted],
+                                 for r in interrupted]
+                              + [{"id": "-", "label": "-", "user": None,
+                                  "why": f"{cut_writes} results write(s) cut off mid-record (an interrupted run): the "
+                                         "case and user being written are unknown; memory and chat may remain"}]
+                                * bool(cut_writes),
             "chat_left": {"users": sum(1 for r in results if (r["cleanup"].get("chat_left") or {}).get("sessions")),
                           "sessions": sum((r["cleanup"].get("chat_left") or {}).get("sessions", 0) for r in results),
                           "messages_up_to": sum((r["cleanup"].get("chat_left") or {}).get("messages_up_to", 0)
