@@ -1350,9 +1350,7 @@ def detect_intent(
         return Intent("smart_home", {"action": _asked, "entity": "device", "room": None, "query": "", "which_declined": True})
     # --- SMART HOME LIGHTS (ZOE-9) ---
     # A QUESTION about the lights ("are any lights on") is not a command: it used to switch them ON.
-    # (nor is a negated or reported one: "don't lights off", "I had the lights on" - ``command_shapes.switch_refused``, the ONE check
-    # the voice matcher asks too)
-    if _SMART_HOME_RE.search(t) and not _SMART_HOME_QUESTION_RE.match(t) and not command_shapes.switch_refused(t):
+    if _SMART_HOME_RE.search(t) and not _SMART_HOME_QUESTION_RE.match(t):
         # Determine action from the FIRST clause ("turn on the lights and turn off the tv" is an ON), and in it OFF
         # words first: "turn off the lights on the first floor" contains "lights on".
         first = re.split(r"\s(?:and|then|but)\s|[,;]", t, maxsplit=1)[0]
@@ -1487,9 +1485,6 @@ def detect_intent(
     ]:
         m = re.match(pattern, lt)
         if m:
-            _put = re.match(r"^(?:(?:can|could) you |please )?put (.+)$", lt)
-            if _put and _device_on_off(_put.group(1)):
-                continue            # "put the air con on and tell me the list": a device and its on / off, not this list's item
             item, lst = _sanitize_list_item(m.group(1)), m.group(2).strip()
             if not _list_item_ok(item):
                 continue            # a sentence, not an item: never stored, never claimed
@@ -1539,8 +1534,6 @@ def detect_intent(
         ]:
             m = re.match(pattern, lt)
             if m:
-                if "put" in pattern and _device_on_off(m.group(1)):
-                    continue        # "put the air con on and tell me a joke": a device and its on / off, never a list item
                 item = _sanitize_list_item(m.group(1))
                 if not _list_item_ok(item):
                     continue
@@ -3171,24 +3164,6 @@ def _sanitize_list_item(raw: str) -> str:
     from list_service import clean_item_text
 
     return clean_item_text(item.strip())
-
-
-#: the put's own DESTINATION is a list ("the fan on the list", "... onto my shopping list"): one clause, no connective before it.
-#: A "list" in another clause ("... and list the options", "... and put milk on the shopping list") is not where THIS goes.
-_LIST_DESTINATION_RE = re.compile(r"^(?:(?!\b(?:and|then|but|also|plus)\b)[^,;&])+?\s(?:on|onto|to|in)\s+(?:the|my|our)\s+"
-                                  r"(?:[a-z'-]+\s+){0,2}?list(?:\s+please)?\s*[.!?]*$", re.IGNORECASE)
-
-
-def _device_on_off(words: str) -> bool:
-    """Do ``words`` (what follows "put") open with a household device the smart-home parser knows, of any kind, and then its
-    on / off ("the air con on and tell me a joke", "the fan off in ten minutes")? Then "put <words>" is not a list item. Pure;
-    "milk on the list" and "eggs and bread on the shopping list" name no device."""
-    if _LIST_DESTINATION_RE.search(words or ""):
-        return False                # the list IS where it goes ("put the fan on the list"): a list add, as on main
-    import skybridge_service as _sky
-
-    m = re.match(r"^\s*(?:(?:the|my|our)\s+)?(?P<dev>(?:[a-z'/.-]+\s+){0,3}?[a-z'/.-]+)\s+(?:on|off)\b", (words or "").lower())
-    return bool(m and _sky._HOME_DEVICE_NOUN.search(m.group("dev")))
 
 
 def _list_item_ok(item: str) -> bool:
@@ -7697,9 +7672,11 @@ async def _climate_switch_intent(text: str, intent: Optional[Intent]) -> Optiona
         if said is None:
             return intent
         slots = (intent.slots or {}) if intent is not None else {}
-        if intent is not None and not (intent.name == "smart_home" and slots.get("action") == said[0] and slots.get("query")
-                                       and not slots.get("entity_ids")):
+        if intent is not None and intent.name != "list_add" and not (
+                intent.name == "smart_home" and slots.get("action") == said[0] and slots.get("query") and not slots.get("entity_ids")):
             return intent               # main reads it as something else (or the other way round): main's
+        # (main's implicit list add reads the whole "put the air con on" as an item: a climate unit takes it, anything else
+        # leaves main's list add)
         from smart_home_service import resolves_to_climate
 
         if not await resolves_to_climate(*said):

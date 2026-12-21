@@ -1,14 +1,13 @@
-"""Home-control sentences, part 2 (2026-12-21): air-con on / off decided on the device the resolver PICKS, and negated or reported
-sentences are never commands. Every test drives the REAL parsers, gates and resolver against a fake home hub (only the hub's
-listings and its one send are faked):
+"""Air-con on / off decided on the device the resolver PICKS (2026-12-21). Every test drives the REAL parsers, gates and resolver
+against a fake home hub (only the hub's listings and its one send are faked):
 
   A. a plain "turn off the air con" is not vetoed by a "chat" router verdict (voice) or the head (typed) when the device the
      resolver picks is a CLIMATE unit; a SWITCH named "Air Con" keeps main's veto exactly;
   B. "start / stop / kill / shut off / shut down the air con", typed "put the air con on" and "air con off" switch a CLIMATE
-     unit; for any other device they read exactly as on main;
-  C. a sentence that opens with a negation, a report or a question about what was done is never a device command, for every
-     device ("don't air con off", "I had the lights on", "did you turn off the air con");
-  D. typed "put the air con on and tell me a joke" is not a list item; "put milk on the list" still is.
+     unit; for any other device they read exactly as on main.
+
+The closed grammar refuses negations, questions, reports, delays and second requests by its own form. Negated / reported
+sentences for other devices and typed list adds are main's, pinned as "known, same as main".
 
 Values said to be "measured on main" were measured on an export of main's tree (``git archive`` at 7054ffbf8) in a separate
 process, and are stated literally. Every device, entity id, room and person here is invented.
@@ -20,7 +19,6 @@ import logging
 
 import pytest
 
-import command_shapes
 import fast_tiers
 import home_control
 import intent_router
@@ -259,7 +257,7 @@ MAIN_READING = {
 def test_b_new_forms_aimed_at_a_switch_named_air_con_read_as_on_main(monkeypatch, said, action):
     """A SWITCH named "Air Con": a form main does not parse stays unparsed (nothing claimed, nothing sent); a form main's voice
     parser reads ("air con off", "put the air con on") does what main does with the router agreeing (switches the SWITCH);
-    typed, nothing claims it (main's list add of "put the air con on" is part D's fix: a device and its on / off)."""
+    typed, main's own reading (nothing, or main's list add of "put the air con on"; that list add is not run here)."""
     hub = _Hub(monkeypatch, AC_SWITCH, LAMP)
     voice_main, typed_main = MAIN_READING[said]
     i = skybridge_service.classify_skybridge_intent(said, None)
@@ -271,9 +269,8 @@ def test_b_new_forms_aimed_at_a_switch_named_air_con_read_as_on_main(monkeypatch
     else:
         assert hub.sent == [{"entity_id": AC_SWITCH["entity_id"], "action": action}]
     hub.sent.clear()
-    assert _typed(said, monkeypatch, head_agrees=True) == (None, None) and hub.sent == []
-    if typed_main is not None:
-        assert said == "put the air con on"        # the one typed reading that changed: part D (not a list item)
+    t = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+    assert ((t.name, t.slots) if t else None) == typed_main and hub.sent == []
 
 
 def test_b_new_forms_in_a_house_with_no_air_con_read_as_on_main(monkeypatch):
@@ -281,7 +278,8 @@ def test_b_new_forms_in_a_house_with_no_air_con_read_as_on_main(monkeypatch):
     for said, _ in NEW_FORMS:
         out = _voice(said, router=AGREES)
         assert out["handled"] is False or out["spoken_summary"].startswith("I couldn't find"), (said, out)
-        assert _typed(said, monkeypatch, head_agrees=True) == (None, None), said
+        t = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+        assert ((t.name, t.slots) if t else None) == MAIN_READING[said][1], said
     assert hub.sent == []
 
 
@@ -403,8 +401,6 @@ _PAST_OF_MAIN = {"turn on the air con": "turned on the air con", "turn off the a
                  "turn the air con off": "turned the air con off", "turn the air con on": "turned the air con on"}
 _FRAMES = ["{cmd}", "did you {cmd}", "don't {cmd}", "never {cmd}", "{cmd}?", "i already {past}", "{cmd} in ten minutes",
            "{cmd} and tell me a joke", "tell me if you {cmd}", "can you {cmd} please", "he used to {cmd}", "why did you {cmd}"]
-#: frames that are not a command at all (part C): main's own form must send nothing in them, by any lane, router agreeing or not
-_NOT_A_COMMAND = {"did you {cmd}", "don't {cmd}", "never {cmd}", "i already {past}", "he used to {cmd}", "why did you {cmd}"}
 
 
 def _sends(monkeypatch, hub, lane, said, agrees):
@@ -416,9 +412,31 @@ def _sends(monkeypatch, hub, lane, said, agrees):
     return [p.get("action") for p in hub.sent]
 
 
+# Sentences in these frames that MAIN itself reads as a command by voice (its bare toggle, ``(.+?)\s+(on|off)$``, reads a
+# negated / reported "... air con off" whose verb its negation check does not list: "shut", "put", "had", none), measured on an
+# export of main's tree: the voice parse recorded here. Such a sentence is not in the climate grammar, so this PR never touches it;
+# it is accepted only when the parse is still EXACTLY main's (known, same as main).
+_MAIN_SAME = {
+    "don't shut the air con off": ("smart_home", "turn_off", "don't shut air con"),
+    "i already shut the air con off": ("smart_home", "turn_off", "i already shut air con"),
+    "i already put the air con on": ("smart_home", "turn_on", "i already air con"),
+    "don't air con on": ("smart_home", "turn_on", "don't air con"),
+    "i already had the air con on": ("smart_home", "turn_on", "i already had air con"),
+    "don't air con off": ("smart_home", "turn_off", "don't air con"),
+    "i already had the air con off": ("smart_home", "turn_off", "i already had air con"),
+}
+
+
+def _mains_own_reading(lane, said):
+    i = skybridge_service.classify_skybridge_intent(said, None)
+    return (lane == "voice" and said in _MAIN_SAME and skybridge_service.climate_switch(said) is None
+            and ((i.domain, i.action, i.query) if i else None) == _MAIN_SAME[said])
+
+
 def test_no_new_form_is_more_permissive_than_mains_turn_on_off(monkeypatch):
     """For each frame, by voice and typed, with the router agreeing and disagreeing: a new form sends no more than main's own
-    form in the same frame, and the same direction when both send; and in a negation / report / question frame neither sends."""
+    form in the same frame, and the same direction when both send; the only exceptions are main's own voice misreads of that
+    exact sentence (``_MAIN_SAME``), still read exactly as main reads them."""
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
     bad = []
     for new, main_form, past in _PAIRS:
@@ -429,7 +447,7 @@ def test_no_new_form_is_more_permissive_than_mains_turn_on_off(monkeypatch):
                 for agrees in (True, False):
                     n = _sends(monkeypatch, hub, lane, said_new, agrees)
                     m = _sends(monkeypatch, hub, lane, said_main, agrees)
-                    if (n and n != m) or (frame in _NOT_A_COMMAND and (n or m)):
+                    if n and n != m and not _mains_own_reading(lane, said_new):
                         bad.append((lane, agrees, said_new, n, said_main, m))
     assert bad == [], "\n".join(map(repr, bad))
 
@@ -441,98 +459,46 @@ def test_control_the_parity_check_sees_a_command(monkeypatch):
     assert _sends(monkeypatch, hub, "typed", "turn off the air con", True) == ["turn_off"]
 
 
-# ── C. negated, reported and questioned sentences are never commands, for every device ───────────────────────────────────────
-# (said, main's voice parse, main's typed detect) - measured on main: each of these WAS a command on at least one lane
-MAIN_MISREADS = [
-    ("don't shut the air con off", ("smart_home", "turn_off", "don't shut air con"), None),
-    ("never shut the air con off", ("smart_home", "turn_off", "never shut air con"), None),
-    ("I already shut the air con off", ("smart_home", "turn_off", "i already shut air con"), None),
-    ("I already put the air con on", ("smart_home", "turn_on", "i already air con"), None),
-    ("don't air con off", ("smart_home", "turn_off", "don't air con"), None),
-    ("I already had the air con on", ("smart_home", "turn_on", "i already had air con"), None),
-    ("did you turn off the air con", ("smart_home", "turn_off", "air con"), None),
-    ("why did you turn off the air con", ("smart_home", "turn_off", "air con"), None),
-    ("he used to turn on the air con", ("smart_home", "turn_on", "air con"), None),
+# ── known, same as main (part C / D were taken out of this PR): pinned so a change is seen ─────────────────────────────────
+@pytest.mark.parametrize("said, voice_main, typed_main", [
+    # main's bare toggle reads these negated / reported sentences as commands (measured on main)
     ("don't lights off", ("smart_home", "turn_off", "don't lights"), ("smart_home", "turn_off")),
     ("i had the lights on", ("smart_home", "turn_on", "i had lights"), ("smart_home", "turn_on")),
     ("did you leave the lights on", ("smart_home", "turn_on", "did you leave lights"), None),
-    ("please don't turn the fan on", None, None),
-    ("no don't turn the lamp off", None, None),
-]
-
-
-@pytest.mark.parametrize("said, voice_main, typed_main", MAIN_MISREADS)
-def test_c_never_a_command_by_either_parser(monkeypatch, said, voice_main, typed_main):
-    hub = _Hub(monkeypatch, CLIMATE, LAMP, FAN)
-    assert command_shapes.switch_refused(said) is True
-    assert skybridge_service.classify_skybridge_intent(said, None) is None
-    assert intent_router.detect_intent(said, log_miss=False) is None
-    _voice(said, router=AGREES)
-    _typed(said, monkeypatch, head_agrees=True)
-    assert hub.sent == []
-
-
-# A device NAMED with such words, and plain commands: still commands (the opening is what is read)
-@pytest.mark.parametrize("said, entity, action", [
-    ("turn on the do not disturb light", DND["entity_id"], "turn_on"),
-    ("turn off the reading lamp", LAMP["entity_id"], "turn_off"),
-    ("no, turn off the reading lamp", LAMP["entity_id"], "turn_off"),
-    ("never mind, turn on the desk fan", FAN["entity_id"], "turn_on"),
+    # main's own negation guard
+    ("don't turn the heater on", None, None),
 ])
-def test_c_control_real_commands_still_run(monkeypatch, said, entity, action):
-    hub = _Hub(monkeypatch, LAMP, FAN, DND)
-    assert command_shapes.switch_refused(said) is False
-    _voice(said, router=AGREES)
-    assert hub.sent == [{"entity_id": entity, "action": action}], said
-
-
-# ── D. a device and its on / off is never a typed list item ──────────────────────────────────────────────────────────────────
-@pytest.mark.parametrize("said", ["put the air con on and list the options", "put the air con on and tell me the list",
-                                  "put the air con on and put milk on the shopping list", "put the air con on and buy groceries",
-                                  "put the air con on and add a note", "put the air con on shopping"])
-def test_d_a_later_list_word_does_not_make_it_a_list_add(monkeypatch, said):
-    """Only the put's OWN destination counts ("<thing> on the list"); a "list" / "shopping" / "groceries" / "note" in another
-    clause or after the on / off does not defeat the guard (main read the first, third and later ones as list adds)."""
-    hub = _Hub(monkeypatch, CLIMATE, LAMP, FAN)
+def test_known_negated_and_reported_readings_are_mains(said, voice_main, typed_main):
+    i = skybridge_service.classify_skybridge_intent(said, None)
+    assert ((i.domain, i.action, i.query) if i else None) == voice_main
     t = intent_router.detect_intent(said, log_miss=False)
-    assert t is None, (said, t)
-    _typed(said, monkeypatch, head_agrees=True)
-    assert hub.sent == []
+    assert ((t.name, t.slots.get("action")) if t else None) == typed_main
 
 
-# (said, typed detect measured on main): main's reading is kept. ("put it on my list" names no item, main claims nothing.)
 @pytest.mark.parametrize("said, typed", [
+    ("put the air con on and tell me a joke", ("list_add", {"item": "the air con on and tell me a joke", "list_type": "shopping"})),
+    ("put the fan on the list and tell me a joke", ("list_add", {"item": "the fan on the list and tell me a joke",
+                                                                  "list_type": "shopping"})),
     ("put milk on the list", ("list_add", {"item": "milk", "list_type": "shopping"})),
     ("put eggs and bread on the shopping list", ("list_add", {"item": "eggs and bread", "list_type": "shopping"})),
-    ("put the fan on my shopping list", ("list_add", {"item": "the fan", "list_type": "shopping"})),
-    ("put the lamp on the list please", ("list_add", {"item": "the lamp", "list_type": "shopping"})),
-    ("put it on my list", None),
 ])
-def test_d_control_a_list_destination_is_still_a_list_add(said, typed):
-    t = intent_router.detect_intent(said, log_miss=False)
-    assert ((t.name, t.slots) if t else None) == typed
-
-
-@pytest.mark.parametrize("said, main_item", [
-    ("put the air con on and tell me a joke", "the air con on and tell me a joke"),
-    ("put the air con on in ten minutes", "the air con on in ten minutes"),
-    ("put the fan off and play some music", "the fan off and play some music"),
-])
-def test_d_a_device_and_its_on_off_is_not_a_list_item(monkeypatch, said, main_item):
-    """Main read each as a list add of ``main_item`` (measured on main); now no list add, and nothing is sent either (two
-    requests, or a command for later: the brain's turn)."""
+def test_known_list_adds_are_mains(monkeypatch, said, typed):
+    """Typed list adds read exactly as on main, including main's limitation: "put the air con on and tell me a joke" is a list
+    item (two requests: never the climate grammar). Values measured on main. Nothing is sent to the house."""
     hub = _Hub(monkeypatch, CLIMATE, LAMP, FAN)
-    t = intent_router.detect_intent(said, log_miss=False)
-    assert t is None or t.name != "list_add", (said, t)
-    _typed(said, monkeypatch, head_agrees=True)
-    assert hub.sent == []
+    assert skybridge_service.climate_switch(said) is None
+    t = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+    assert ((t.name, t.slots) if t else None) == typed
+    assert hub.sent == [] and hub.reads == 0
 
 
-@pytest.mark.parametrize("said, item", [("put milk on the list", "milk"), ("put eggs and bread on the shopping list", "eggs and bread"),
-                                        ("put lamp oil on the list", "lamp oil"), ("put bread on", "bread on")])
-def test_d_control_list_adds_stay_list_adds(said, item):
-    t = intent_router.detect_intent(said, log_miss=False)
-    assert t is not None and t.name == "list_add" and t.slots["item"] == item, (said, t)
+@pytest.mark.parametrize("said", ["put the air con on", "air con on", "put the AC off please"])
+def test_typed_put_and_bare_forms_reach_the_unit_before_the_list_add(monkeypatch, said):
+    """Main's typed list add would take "put the air con on" as an item; with a climate unit resolved, the climate path takes it."""
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    intent, reply = _typed(said)
+    assert intent.name == "smart_home" and intent.slots.get("climate_switch") is True and reply != "VETOED", said
+    assert hub.sent == _off("turn_off" if said.endswith(("off", "off please")) else "turn_on")
 
 
 # ── the device check is the resolver's FINAL choice: a question, a refusal or "not there" is never an exemption ──────────────
@@ -613,39 +579,6 @@ def test_peek_says_climate_iff_the_real_resolver_sends_to_climate_only(monkeypat
                 if peek != real:
                     bad.append((home, speaker_room, action, query, peek, list(hub.sent)))
     assert len(said_set) == 36 and runs == 540 and bad == [], bad[:20]
-
-
-MAIN_REFUSED = [
-    "do not switch the kettle off", "don't forget to put milk on the list", "don't put friday's alarm back to normal",
-    "don't put it on cool", "don't turn off the alarm", "don't turn off the watch.", "don't turn on the lot",
-    "don't turn the heater on", "don't turn the watch on", "done, i've turned the porch light on.", "i already turned off the lies.",
-    "i cant see right now, someone turned the light off", "i just switched the heater on", "i turned the heater off",
-    "i turned the white off yesterday", "i've switched the lamp off.", "i've turned the lamp off.", "never mind, don't put it on cool",
-    "never turn it on", "no need to put it on the calendar", "set the den aircon to 22 but don't turn it on", "someone turned the heater off",
-    "we made pancakes for breakfast and i flipped them", "you switched this kind of offer off.", "tell me why you dont turn on the lights",
-]
-
-
-@pytest.mark.parametrize("said", MAIN_REFUSED)
-def test_c_everything_main_refused_is_still_refused(said):
-    """Superset: every sentence in main's own tests that main's refusal (``_NEGATED_OR_REPORTED_SWITCH_RE``) matched - 37 of them,
-    measured by running main's regex over every string literal in main's test files; the switch-shaped ones are listed here -
-    and "tell me why you dont turn on the lights" is refused by the new check too. (All 37: 0 missed.)"""
-    assert command_shapes.switch_refused(f" {said} ") is True
-
-
-@pytest.mark.parametrize("said, sent", [
-    ("turn on the rock and do not disturb light", [{"entity_id": "light.test_rock_and_dnd", "action": "turn_on"}]),
-    ("turn the do not disturb light on", [{"entity_id": "light.test_rock_and_dnd", "action": "turn_on"}]),
-    ("turn on the do not turn light", []),      # main's limitation, kept: a name holding a negated verb is refused (main: None)
-    ("don't turn on the lamp", []),
-])
-def test_c_device_names_read_as_on_main(monkeypatch, said, sent):
-    hub = _Hub(monkeypatch, dict(DND, entity_id="light.test_rock_and_dnd", name="Rock And Do Not Disturb Light"),
-               dict(DND, entity_id="light.test_do_not_turn", name="Do Not Turn Light"), LAMP)
-    assert command_shapes.switch_refused(said) is (not sent)
-    _voice(said, router=AGREES)
-    assert hub.sent == sent, said
 
 
 # ── the device check and the command get the SAME selection inputs (the speaker's room) ────────────────────────────────────

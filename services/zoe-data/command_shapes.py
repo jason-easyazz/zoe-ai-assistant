@@ -10,8 +10,6 @@ the words of a command, so both matchers read a command the same way:
 * ``timer_pause_resume`` - "pause the 5 minute timer" / "resume the timer".
 * ``delayed_command`` - "turn off the lights in 5 minutes", "at 10pm", "when I get home": a command for LATER, which a
   fast path must not run now.
-* ``switch_refused`` - "don't turn the air con off", "I already had the lights on", "did you turn off the fan": the words
-  of a device switch that ask for no switch.
 
 Measured by the HA/OVOS phrasing corpus (``tests/test_ha_phrasing_corpus.py``); the research behind them is
 ``docs/research/common-questions-ha-intents-2026-10.md`` section 5.
@@ -419,37 +417,6 @@ def asks_or_mentions(text: str, *, destructive: bool = False) -> bool:
 
 # "don't cancel the timer", "do not remove milk from the list": a delete that is explicitly NOT wanted.
 _NEGATED_RE = re.compile(r"\b(?:don'?t|do\s+not|never|no\s+need\s+to|not\s+to)\b", re.IGNORECASE)
-
-
-# ── Not a device command ─────────────────────────────────────────────────────
-# A switch verb anywhere after a negation, or a report of a switch ("don't turn the heater on", "I turned the heater off").
-# The first three alternatives are main's ``skybridge_service._NEGATED_OR_REPORTED_SWITCH_RE`` EXACTLY; the rest extend it, in
-# the same anywhere-in-the-sentence style, with what it missed (2026-12-21):
-#  * "shut" and the "-ing" form after a negation ("don't shut the air con off", "stop turning the lights off");
-#  * an utterance that OPENS with a negation and then a device and its on / off, no verb ("don't air con off"; not "never
-#    mind", not "do not": at the opening only, so "turn the do not disturb light on" and "do not disturb light on" stay
-#    commands, as on main);
-#  * a report with no "turned": "I already shut / put ...", "I had the lights on", "he used to turn ...";
-#  * a question about what was done: "did you turn off ...", "why did you ...", "did you leave the lights on".
-# Limitation kept from main: a device whose NAME holds such words ("turn on the do not turn light") is refused too.
-_SWITCH_NEGATED_OR_REPORTED_RE = re.compile(
-    r"\b(?:don'?t|do\s+not|never|didn'?t|won'?t|no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:turn|switch|flip|put|dim|brighten)\b"
-    r"|\b(?:i|we|you|he|she|they|someone|somebody|who|nobody)\s+(?:(?:just|already|have|had|'ve)\s+)*(?:turned|switched|flipped)\b"
-    r"|\b(?:i|we)'ve\s+(?:(?:just|already)\s+)*(?:turned|switched|flipped)\b"
-    r"|\b(?:don'?t|dont|do\s+not|never|didn'?t|won'?t|no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:shut|turning|switching|flipping|putting|shutting)\b"
-    r"|^\s*(?:(?:please|no|oh|ok|okay|zoe)[,\s]+)*(?:don'?t|dont|never(?!\s+mind))\s+(?:(?:the|my|our)\s+)?(?:[a-z'-]+\s+){1,3}?(?:on|off)\b"
-    r"|\b(?:i|we|you|he|she|they|someone|somebody)\s+(?:just|already)\s+(?:(?:just|already)\s+)*(?:shut|put|had|left|turned|switched)\b"
-    r"|\b(?:i|we|he|she|they|someone|somebody)\s+had\s+(?:the|my|our)\b"
-    r"|\b(?:i|we|you|he|she|they|someone|somebody)\s+used\s+to\s+(?:turn|switch|flip|put|shut)\b"
-    r"|\b(?:did|didn'?t)\s+(?:you|i|we|he|she|they|someone|anyone)\s+(?:\w+\s+){0,1}?(?:turn|switch|flip|put|shut|leave)\b")
-
-
-def switch_refused(text: str) -> bool:
-    """Is ``text`` NOT a device switch command, whatever on / off words it holds? The ONE check every switch / toggle pattern
-    of both matchers asks (``skybridge_service._classify_smart_home``, ``intent_router.detect_intent``): a negated or reported
-    switch, or a question about one, anywhere in the sentence (main's rule, extended above). Pure."""
-    t = (text or "").lower().replace("\u2019", "'")
-    return _SWITCH_NEGATED_OR_REPORTED_RE.search(t) is not None
 
 
 # ── Delayed commands ─────────────────────────────────────────────────────────

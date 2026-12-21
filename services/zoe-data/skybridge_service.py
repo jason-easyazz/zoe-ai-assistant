@@ -3674,14 +3674,14 @@ def _climate_switch_res() -> "list[tuple[re.Pattern[str], str]]":
 def climate_switch(message: str) -> "tuple[str, str] | None":
     """``(action, device words)`` when the WHOLE of ``message`` is a plain on / off of the air con in the closed grammar above
     ("turn off the air con" -> ("turn_off", "air con"), "stop the AC please" -> ("turn_off", "ac"), "turn on the air con in the
-    study" -> ("turn_on", "air con in study")); else None. Pure. Decided on the RAW words: a trailing "?" asks (refused) unless
-    the sentence opens "can / could / would / will you"; a negated, reported or questioned switch is refused by the same check
-    every switch pattern asks (``command_shapes.switch_refused``)."""
-    raw = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("’", "'")).split())
+    study" -> ("turn_on", "study air con"), the resolver's own room form); else None. Pure. The grammar is CLOSED: a negation,
+    a question, a report, a delay or a second request has no place in any of its forms, so none can match. Decided on the RAW
+    words: a trailing "?" asks (refused) unless the sentence opens "can / could / would / will you"."""
+    raw = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("\u2019", "'")).split())
     if raw.rstrip(" .!").endswith("?") and not _CS_POLITE_RE.match(raw):
         return None
     words = raw.strip(" .!?")
-    if not words or command_shapes.switch_refused(words):
+    if not words:
         return None
     for rx, action in _climate_switch_res():
         m = rx.match(words)
@@ -3726,6 +3726,12 @@ def _classify_home_parse(raw_message: str, text: str) -> "SkybridgeIntent | None
     if stripped == text:
         return original
     return _classify_smart_home(stripped) or original
+
+
+_NEGATED_OR_REPORTED_SWITCH_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|never|didn'?t|won'?t|no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:turn|switch|flip|put|dim|brighten)\b"
+    r"|\b(?:i|we|you|he|she|they|someone|somebody|who|nobody)\s+(?:(?:just|already|have|had|'ve)\s+)*(?:turned|switched|flipped)\b"
+    r"|\b(?:i|we)'ve\s+(?:(?:just|already)\s+)*(?:turned|switched|flipped)\b")
 
 
 # ── Climate settings: "set the air con to 24", "put the air con on heat", "set the air con fan to low" ───────────────────────
@@ -3977,11 +3983,9 @@ def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     m = re.search(r"\bscene\s+(?:called\s+)?(.+?)\s*$", text)
     if m:
         return SkybridgeIntent(domain="smart_home", action="activate_scene", query=m.group(1).strip())
-    # A NEGATED or REPORTED switch, or a question about one ("don't turn the heater on", "I turned the heater off", "I already
-    # had the air con on", "don't air con off", "did you turn off the fan") is not a command: the toggle shapes below are
-    # unanchored and would otherwise act on it. It goes on to the brain. (``command_shapes.switch_refused``: the ONE check the
-    # typed matcher asks too.)
-    if command_shapes.switch_refused(text):
+    # A NEGATED or REPORTED switch ("don't turn the heater on", "I turned the heater off") is not a command: the toggle shapes
+    # below are unanchored and would otherwise act on it. It goes on to the brain.
+    if _NEGATED_OR_REPORTED_SWITCH_RE.search(text):
         return None
     climate = _classify_climate_setting(text)
     if climate is not None:
