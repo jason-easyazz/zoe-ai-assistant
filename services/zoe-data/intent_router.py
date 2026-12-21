@@ -1536,6 +1536,8 @@ def detect_intent(
         ]:
             m = re.match(pattern, lt)
             if m:
+                if "put" in pattern and _device_on_off(m.group(1)):
+                    continue        # "put the air con on and tell me a joke": a device and its on / off, never a list item
                 item = _sanitize_list_item(m.group(1))
                 if not _list_item_ok(item):
                     continue
@@ -3164,6 +3166,18 @@ def _sanitize_list_item(raw: str) -> str:
     from list_service import clean_item_text
 
     return clean_item_text(item.strip())
+
+
+def _device_on_off(words: str) -> bool:
+    """Do ``words`` (what follows "put") open with a household device the smart-home parser knows, of any kind, and then its
+    on / off ("the air con on and tell me a joke", "the fan off in ten minutes")? Then "put <words>" is not a list item. Pure;
+    "milk on the list" and "eggs and bread on the shopping list" name no device."""
+    if re.search(r"\blists?\b", words or ""):
+        return False
+    import skybridge_service as _sky
+
+    m = re.match(r"^\s*(?:(?:the|my|our)\s+)?(?P<dev>(?:[a-z'/.-]+\s+){0,3}?[a-z'/.-]+)\s+(?:on|off)\b", (words or "").lower())
+    return bool(m and _sky._HOME_DEVICE_NOUN.search(m.group("dev")))
 
 
 def _list_item_ok(item: str) -> bool:

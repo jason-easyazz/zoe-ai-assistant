@@ -3644,12 +3644,6 @@ def _classify_home_parse(raw_message: str, text: str) -> "SkybridgeIntent | None
     return _classify_smart_home(stripped) or original
 
 
-_NEGATED_OR_REPORTED_SWITCH_RE = re.compile(
-    r"\b(?:don'?t|do\s+not|never|didn'?t|won'?t|no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:turn|switch|flip|put|dim|brighten)\b"
-    r"|\b(?:i|we|you|he|she|they|someone|somebody|who|nobody)\s+(?:(?:just|already|have|had|'ve)\s+)*(?:turned|switched|flipped)\b"
-    r"|\b(?:i|we)'ve\s+(?:(?:just|already)\s+)*(?:turned|switched|flipped)\b")
-
-
 # ── Climate settings: "set the air con to 24", "put the air con on heat", "set the air con fan to low" ───────────────────────
 # Each is the WHOLE utterance (after polite filler), opening with the verb: "I set the air con to 24 earlier" (a report), "don't
 # set the air con to 24" (a negation) and "what is the air con set to" (a question) match none of them. The device words go to
