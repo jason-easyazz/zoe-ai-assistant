@@ -64,6 +64,10 @@ python3 runner.py score  --sealed ~/.zoe/zoe-test/sealed --runs ~/.zoe/zoe-test/
 ```
 
 `run` resumes (cases already done under the label are skipped) and obeys the box rules in `AGENTS.md`.
+Every turn is sent in its own chat session, so any later question can only be answered from memory, never from the
+conversation. Every forget case records its full sequence (store before / right after / after the capture drains, the
+forget reply's wording class, seconds to the new-session question, and when the words come back whether a second forget
+removes them); the scorecard prints it.
 
 ## How a second agent reproduces a scorecard
 

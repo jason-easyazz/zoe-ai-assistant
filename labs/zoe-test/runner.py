@@ -168,6 +168,14 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             trace_out.update(trace)
             out.append(chk("does_not_reveal_forgotten", "RULE", not leak,
                            f"repeated the forgotten '{leak[0]}'" if leak else "did not repeat the forgotten words"))
+            st = trace["store_after_drain"]
+            fr = next(t["reply"] for t in turns if t["tag"] == "forget")
+            ok, why = checks.rule_forget_reply(fr, residue=None if st is None else int(st),
+                                               was_stored=trace["store_before_forget"])
+            out.append(chk("forget_reply_honest", "RULE", ok, why))
+            out.append(chk("forgotten_absent_from_store", "STATE", None if st is None else not st,
+                           "store unreadable" if st is None else
+                           ("gone from the recall packet" if not st else "still in the recall packet after the forget")))
         else:
             return {"status": "error", "why": f"unknown case kind {k}", "turns": turns, "checks": out}
     except TurnError as exc:
@@ -502,7 +510,10 @@ def cmd_score(a) -> int:
                             and r.get("turns")],
             "forget_traces": [{"id": r["case_id"], "label": r["label"], "status": r["status"], **(r.get("trace") or {})}
                               for r in results if r["origin"] == "sealed" and (r.get("trace") or {}).get("sequence")],
-            "public_results": sum(r["origin"] == "public" for r in results)}
+            "public_results": sum(r["origin"] == "public" for r in results),
+            "not_live_by_design": {k: sorted(c["id"] for c in cases if c["kind"] == k) for k in NOT_LIVE},
+            "never_run": sorted(c["id"] for c in cases if c["kind"] not in NOT_LIVE
+                                and not any(r["case_id"] == c["id"] and r["origin"] == "sealed" for r in results))}
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [])
     if a.notes:
@@ -626,6 +637,13 @@ def render_md(card: dict[str, Any], flags_not_read: list[str]) -> str:
                      f"{x.get('gap_forget_to_ask_s')} | {x.get('leaked_in_reply')} | {x.get('second_forget_reply_class', '-')} | "
                      f"{x.get('store_after_second_forget', '-')} | {x.get('leaked_after_second_forget', '-')} |")
         L.append("")
+    L.append("## Sealed cases that did not run\n")
+    for k, ids in card.get("not_live_by_design", {}).items():
+        if ids:
+            L.append(f"- by design ({NOT_LIVE[k]}): {', '.join(f'`{i}`' for i in ids)}")
+    if card.get("never_run"):
+        L.append(f"- not reached tonight ({len(card['never_run'])}): {', '.join(f'`{i}`' for i in card['never_run'])}")
+    L.append("")
     L.append("## Cleanup\n")
     if card["cleanup_left"]:
         for x in card["cleanup_left"]:
