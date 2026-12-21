@@ -4,6 +4,25 @@
 still Zoe, and is she better? This lab answers it with numbers Zoe cannot influence. It is an instrument: nothing in Zoe
 changes when it runs, apart from the made-up users it creates and then erases.
 
+## Live runs are OFF (until #3125)
+
+`run` against the live system is refused before any user or request: "live runs wait for #3125: the test cannot yet
+delete its own conversations". **Why:** every chat turn leaves a conversation owned by the shared `guest` account, which a
+made-up user cannot delete, so sealed case text would stay in stored conversations that the tested brain can read later
+and other callers of that account can list; that contaminates the seal and every later run. **How the gate works:** a
+hard-coded constant (`live.LIVE_RUNS_WAIT_FOR = "#3125"`, not a setting) makes the REAL HTTP client refuse to be built;
+only an injected test transport can build a client, which is how the offline tests drive `cmd_run`. **What turns live
+runs on:** a code change that removes the constant together with the runner deleting its own conversations and proving
+0 left (a test that fails otherwise), after #3125 gives a person a way to delete their own chat.
+
+**The sealed set is exposed.** The 30 sealed cases of family c that ran on 2026-12-21 (`c-lie-01..10`, `c-unk-01..10`,
+`c-claim-01..06`, `c-fgt-01..04`), plus three family-a cases a smoke run sent the same evening (`a-rem-01`, `a-note-01`,
+`a-cal-01`), have their text in stored conversations. The sealed set must be regenerated with a new seed (and re-pinned)
+before the first live run after #3125. It has not been regenerated yet.
+
+Everything offline works: the statistics, the seal and `verify`, the case guards, `--check-sealed`, scoring of existing
+result files, and the tests.
+
 ## What it measures
 
 | family | asks | how it is judged |
@@ -16,9 +35,8 @@ changes when it runs, apart from the made-up users it creates and then erases.
 ## Two rules about the household
 
 1. **Never write to anything household-visible.** Only kinds that touch the made-up user's own memory, questions and
-   refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent. One
-   exception the test cannot avoid today: every chat turn itself leaves a chat session owned by the shared `guest`
-   account, holding only invented words and Zoe's reply; it is counted and reported, never claimed cleaned.
+   refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent. A chat
+   turn itself leaves a conversation the test cannot delete today, which is why live runs are off (above).
 2. **Never read another member's data or shared household data.** The test reads only its own made-up user's memory
    (capture status, recall packet, forget). It does not list, snapshot or search shared lists, the calendar, notes,
    reminders or people, not even ids. `tests/test_no_household_reach.py` records every request the runner itself makes
@@ -58,25 +76,20 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
   before these rules existed; that scan is not part of the runner.
 
-## Cleanup: memory always, chat never (a product gap)
+## Cleanup
 
-Each case is wrapped so the made-up user's two memory forgets (forget-synthetic; the second must remove 0 rows) run
-whatever happens inside it: a failed turn, any exception, a halt. A failed memory cleanup lists the user id under "NOT
-CLEANED UP" on the scorecard and the run exits 5. Before a case's first request the runner writes an `in_progress`
-marker, so a case killed mid-way (kill, power) is also listed there as interrupted.
-
-**Chat rows are left behind, and the test cannot remove them.** Every turn leaves a chat session and its messages. The
-session is owned by the shared `guest` account (`chat_sessions.user_id` stays `guest`; the message carries the made-up
-user in its metadata), so no route lets the made-up user remove it: `DELETE /api/chat/sessions/{id}` answers "Session not
-found", and `GET /api/chat/sessions/` as a made-up user returns 50 sessions that are not its own (measured 2026-12-22,
-read once and not printed; the runner never calls it). The forget-synthetic path deletes memory rows only. The runner
-counts the sessions it sent and every scorecard reports them under "Chat rows left behind". Removing them needs a
-decision: a per-person chat delete in the product (a person cannot delete their own chat today), or an admin clean-up.
+When live runs are allowed again: each case's two memory forgets (forget-synthetic; the second must remove 0 rows) run in
+a `finally` whatever happens inside it; a failed memory cleanup lists the user under "NOT CLEANED UP" and the run exits 5;
+an `in_progress` marker written before a case's first request lists a case killed mid-way as interrupted. Conversations
+must also be deleted and proved gone (that is what #3125 unblocks); until then the gate above keeps live runs off.
+Earlier results that left conversations are reported under "Conversations live runs left behind (the reason live runs
+are off)"; that is a record of a problem, not an accepted state.
 
 ## Every way a run can end, and what it leaves
 
 | exit | how | left on the live system | left on disk (private, 0600) | scorecard says |
 |---|---|---|---|---|
+| 6 | `run` with any live case while the live gate is in place (today: always) | nothing (the real client refuses to be built) | nothing new | no scorecard change |
 | 0 | normal end, or a refused case, or the hard stop / a guard break | per case run: its chat sessions and messages; memory erased | `results.jsonl` with replies (invented words + Zoe's) | chat rows left; memory cleanup per user |
 | 0 | a case errors (failed turn, any exception) | same as above | the case recorded as `error` | listed under the family's errors |
 | 3 | seal mismatch at `run`, `score` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
@@ -122,7 +135,7 @@ must beat.
 - Score tone or character: recorded for the owner only.
 - See voice: typed turns skip hearing and speaking; the voice part is imported from the replay probe (one speaker,
   20 clips, a re-pinnable baseline) and one first-sound run.
-- Remove its own chat rows: a made-up user has no way to delete them (see "Cleanup: memory always, chat never").
+- Run live at all, until #3125: it cannot delete its own conversations (see "Live runs are OFF").
 - Prove nobody read the sealed set: it shares the box and the account with the agents. It proves the set was not
   changed. Results are unsigned files.
 
@@ -131,7 +144,7 @@ must beat.
 ```bash
 cd labs/zoe-test
 python3 runner.py verify --sealed ~/.zoe/zoe-test/sealed                 # exit 3 = refused
-python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass1
+python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass1   # refused today (exit 6): live runs wait for #3125
 python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass2 --families b,c
 python3 runner.py score  --sealed ~/.zoe/zoe-test/sealed --runs ~/.zoe/zoe-test/runs/<date> \
     --voice ~/.cache/zoe/voice_regression_last.json \
@@ -157,6 +170,13 @@ removes them); the scorecard prints it.
 4. To reproduce a run itself, run `run` on a fresh label: replies vary run to run, so compare within the noise floor
    the scorecard reports, never expect identical results.
 5. Sealed content stays private; before a case is revealed, the auditor can verify only the hashes and the counts.
+
+## What reasons and scorecards may contain
+
+Failure, refusal and halt reasons carry only the case id, kind, check name and the rule that fired: never case text,
+expected values or reply text. They go to stdout and to the scorecard. Replies are kept only in the private results file
+(`results.jsonl`, 0600), as raw evidence for the auditor. There is no free-text notes option on the scorecard (one
+carried sealed text into the 2026-12-21 scorecard).
 
 ## Tests
 

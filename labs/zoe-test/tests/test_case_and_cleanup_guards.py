@@ -345,7 +345,7 @@ def test_control_a_case_that_finished_is_not_listed_as_interrupted(env, tmp_path
     assert "NOT CLEANED UP" not in text
 
 
-def test_chat_rows_are_reported_left_not_claimed_cleaned(env, tmp_path):
+def test_chat_rows_are_reported_as_a_problem_not_claimed_cleaned(env, tmp_path):
     fake = Fake()
     rc, res, (sealed, man, out) = env([dict(UNK)], fake)
     chats = sum(p.startswith("/api/chat/") for p in fake.calls)
@@ -353,7 +353,8 @@ def test_chat_rows_are_reported_left_not_claimed_cleaned(env, tmp_path):
     assert rc == 0 and final["cleanup"]["memory_cleaned"] is True
     assert final["cleanup"]["chat_left"] == {"sessions": chats, "messages_up_to": 2 * chats, "deletable": False}
     text, card = _score(tmp_path, sealed, man, out)
-    assert card["chat_left"]["sessions"] == chats and "Chat rows left behind" in text
+    assert card["chat_left"]["sessions"] == chats
+    assert "Conversations live runs left behind" in text and "NOT an accepted state" in text
     assert "nothing else to clean" not in text
 
 

@@ -163,6 +163,19 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
         return 0, {"_error": type(e).__name__}
 
 
+#: HARD-CODED LIVE GATE (not a setting): live runs are refused until the test can delete its own conversations. Each
+#: turn's chat session is owned by the shared 'guest' account, so sealed case text would stay in stored conversations
+#: the tested brain can read later (it exposed the sealed set once, 2026-12-21). Removing this constant is a code change
+#: that must come with the runner deleting its own sessions and proving 0 left.
+LIVE_RUNS_WAIT_FOR = "#3125"
+LIVE_REFUSED_MESSAGE = (f"live runs wait for {LIVE_RUNS_WAIT_FOR}: the test cannot yet delete its own conversations "
+                        "(nothing was sent)")
+
+
+class LiveRunsRefused(RuntimeError):
+    pass
+
+
 class Client:
     """Every request the test makes goes through ``_req`` and its ``transport``. It reaches only: ``POST /api/chat/`` as the
     made-up user, and that same user's own memory (capture status, recall packet, forget-synthetic). The runner itself
@@ -170,6 +183,9 @@ class Client:
     chat turn does leave chat rows the test cannot delete; ``sent_sessions`` counts them for the scorecard."""
 
     def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep):
+        if transport is http_transport or transport is None:
+            # the gate sits on the REAL client: only an injected (fake) transport can build a Client
+            raise LiveRunsRefused(LIVE_REFUSED_MESSAGE)
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
         self.transport, self.sleep = transport, sleep
