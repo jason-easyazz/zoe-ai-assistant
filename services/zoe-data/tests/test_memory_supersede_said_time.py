@@ -27,6 +27,11 @@ Negative controls run (break the code, see the named test fail, restore):
   (the key lands as ``candidate_said_at`` and ``valid_from`` is the arrival).
 * ``said_after_turn`` inventing an arrival lag -> ``test_nightly_digest_said_after_turn`` fails (a correction 2 minutes after the turn
   reads as not later).
+* the nightly digest identifying the dating turn by its own-words cut (``turn_content``) instead of its whole message
+  (``turn_source``) -> ``test_nightly_same_turn_survives_the_own_words_cut`` fails (the regex row of a turn with quoted words
+  reads as said later and the fact is dropped as stale).
+* ``_build_metadata`` reading a said instant on the UTC calendar again -> ``test_a_said_time_rows_yesterday_is_the_households_day_either_side_of_midnight``
+  fails (a turn said just after local midnight in a UTC+8 home files "yesterday" two days back).
 """
 from __future__ import annotations
 
@@ -426,6 +431,56 @@ def test_pendant_candidate_said_at(monkeypatch):
     for bad in ({"day_local": "", "evidence": [{"at": "07:45"}]}, {"day_local": "2026-09-27", "evidence": []},
                 {"day_local": "2026-09-27", "evidence": [{"at": "7 o'clock"}]}):
         assert ora.said_at(bad) is None and ora._said(bad) == {}
+
+
+def _job_started(said_local=None, *, processed_local):
+    """``valid_from`` (a UTC calendar day) of "I started the new job yesterday", written at ``processed_local`` (pinned through
+    ``captured_at``: no real clock is read); ``said_local`` = the ``said_at`` a flag-on writer stamps, None = an unstamped write."""
+    md = MemoryService._build_metadata(
+        user_id=UID, source="turn_digest", session_id=None, user_turn_id=None, memory_type="event", confidence=0.9,
+        status="approved", tags=[], entity_type=None, entity_id=None, expires_at=None, text="User started a new job.",
+        validity_span="I started the new job yesterday.",
+        extra_metadata={"said_at": said_local.timestamp()} if said_local is not None else None,
+        captured_at=processed_local.astimezone(dt.timezone.utc).isoformat())
+    assert md.get("valid_from_precision") == "day", md                  # precondition: the phrase was read as a day
+    return dt.datetime.fromtimestamp(md["valid_from"], dt.timezone.utc).date()
+
+
+def test_a_said_time_rows_yesterday_is_the_households_day_either_side_of_midnight(monkeypatch):
+    """Flag on, a stamped row (the live turn digest's): "yesterday" is the household's day before the moment it was SAID, on both
+    sides of local midnight, whenever the write is processed. Old code read the said instant on the UTC calendar, so a turn said
+    just after local midnight in a UTC+8 home ("00:00:10, Tuesday") filed "yesterday" as Sunday. Control: convert the said
+    instant to UTC again (``memory_service._build_metadata``) and the after-midnight case reads Sunday."""
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
+    home = ZoneInfo("Australia/Perth")
+    monday, tuesday = dt.date(2026, 10, 5), dt.date(2026, 10, 6)
+    before = dt.datetime(2026, 10, 5, 23, 59, 50, tzinfo=home)               # Monday, ten seconds before midnight
+    after = dt.datetime(2026, 10, 6, 0, 0, 10, tzinfo=home)                  # Tuesday, ten seconds after
+    late = dt.datetime(2026, 10, 6, 0, 2, 0, tzinfo=home)                    # a lagging write, processed on Tuesday
+    assert _job_started(before, processed_local=late) == monday - dt.timedelta(days=1)    # said Monday: Sunday
+    assert _job_started(after, processed_local=late) == monday                            # said Tuesday: Monday
+    morning = dt.datetime(2026, 10, 6, 7, 59, 50, tzinfo=home)               # still the UTC day before: Tuesday all the same
+    assert _job_started(morning, processed_local=late.replace(hour=8, minute=0)) == monday
+    assert tuesday - _job_started(after, processed_local=late) == dt.timedelta(days=1)
+
+
+def test_an_unstamped_rows_yesterday_keeps_mains_reference(monkeypatch):
+    """Flag off nothing stamps ``said_at``: the row's "yesterday" is read exactly as on main, from the capture instant on the UTC
+    calendar - including main's own early-morning answer in a UTC+8 home. Paired with the stamped case so the assertion is not
+    vacuous: the same write WITH a said time reads the household's day."""
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.delenv("ZOE_MEMORY_IMPLICIT_SUPERSEDE", raising=False)
+    monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
+    home = ZoneInfo("Australia/Perth")
+    processed = dt.datetime(2026, 10, 6, 0, 0, 10, tzinfo=home)              # Tuesday 00:00:10 local = Monday 16:00:10 UTC
+    mains = mt.parse_validity("I started the new job yesterday.", "User started a new job.",
+                              now=processed.astimezone(dt.timezone.utc).replace(tzinfo=None))
+    assert _job_started(None, processed_local=processed) == dt.datetime.fromtimestamp(mains.start, dt.timezone.utc).date()
+    assert _job_started(None, processed_local=processed) == dt.date(2026, 10, 4)          # main's answer, unchanged
+    assert _job_started(processed, processed_local=processed) == dt.date(2026, 10, 5)     # stamped: the household's day
 
 
 def test_pendant_merged_fact_is_dated_by_its_latest_evidence():
@@ -914,6 +969,62 @@ def test_nightly_enriches_the_same_turns_unstamped_regex_row(monkeypatch, tmp_pa
     other = _NightSvc([regex_row(mt.text_turn_base("Something else entirely."))])
     assert _night(monkeypatch, tmp_path, other, USER_ITEM, contradiction=branch == "contradiction",
                   reconcile=("update", LATER_ID))["stale_said_earlier"] == 1
+
+
+QUOTED_TURN = 'I live in Dunedin. My brother texted me: "I live in Perth now, call me."'
+
+
+def _quoted_day():
+    """The day through the REAL loader (``_transcript_from_rows``): own_words cuts the brother's quoted words out of turn m-1."""
+    rows = [(QUOTED_TURN, "m-1", BASE.isoformat()), (FILLER, "m-2", (BASE + dt.timedelta(minutes=1)).isoformat())]
+    tx = asyncio.run(memory_digest._transcript_from_rows(UID, rows))
+    assert tx.turns[0] == ("m-1", NIGHT_TURN)                         # precondition: the cut changed the turn's words
+    return tx
+
+
+def _regex_row_of(message):
+    """The live regex capture of ``message``: unstamped, arrived 40 s after the turn, its id minted from the WHOLE message."""
+    row = _later(ma.USER_STATED_DERIVED, said=False, after_s=40)
+    row.metadata["user_turn_id"] = f"{mt.text_turn_base(message)}-0"
+    return row
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_same_turn_survives_the_own_words_cut(monkeypatch, tmp_path, branch):
+    """Flag on, a turn holding the member's own fact AND someone else's quoted words: the live regex row's id is minted from the
+    whole message, the nightly loader cuts the quote away before the digest reads the turn. The same-turn match uses the turn's
+    original message, so the regex row is still this turn's own and the nightly fact reaches ``review`` (enrichment kept). Old
+    code hashed the cut words, missed the match, read the regex row as said later and dropped the fact as stale. Control: a row
+    minted from ANOTHER message is a later statement and the fact is dropped."""
+    svc = _NightSvc([_regex_row_of(QUOTED_TURN)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID), tx=_quoted_day())
+    assert [i for i, _kw in svc.reviewed] == [LATER_ID] and "stale_said_earlier" not in result
+    assert not mt.said_before(svc.reviewed[0][1]["metadata"], svc.rows[0].metadata)
+    other = _NightSvc([_regex_row_of("I live in Dunedin. Something else entirely.")])
+    assert _night(monkeypatch, tmp_path, other, USER_ITEM, contradiction=branch == "contradiction",
+                  reconcile=("update", LATER_ID), tx=_quoted_day())["stale_said_earlier"] == 1
+
+
+@pytest.mark.parametrize("branch", ["contradiction", "reconcile"])
+def test_nightly_flag_off_quoted_turn_is_mains_walk(monkeypatch, tmp_path, branch):
+    """Flag off, the same quoted turn and regex row: main's nightly edit - reviewed, nothing dated or stamped, no stored row fetched
+    for a time check."""
+    svc = _NightSvc([_regex_row_of(QUOTED_TURN)])
+    result = _night(monkeypatch, tmp_path, svc, USER_ITEM, contradiction=branch == "contradiction",
+                    reconcile=("update", LATER_ID), tx=_quoted_day(), flag=False)
+    assert [i for i, _kw in svc.reviewed] == [LATER_ID] and "stale_said_earlier" not in result
+    assert svc.gets == [] and svc.reviewed[0][1]["metadata"] is None
+
+
+def test_the_loader_keeps_each_turns_original_message_through_the_speaker_cut():
+    """``Transcript.sources`` stays parallel to ``turns`` when the speaker gate removes a turn (``without_rejected_speakers``)."""
+    tx = memory_digest.Transcript("a\nb", turns=(("m-1", "a"), ("m-2", "b")), times=("t1", "t2"), unverified={"m-1"},
+                                  sources=("a plus quote", "b plus quote"))
+    kept = memory_digest.without_rejected_speakers(tx)
+    assert kept.turns == (("m-2", "b"),) and kept.sources == ("b plus quote",)
+    assert memory_digest.turn_source(kept, "m-2") == "b plus quote"
+    assert memory_digest.turn_source(memory_digest.Transcript("b", turns=(("m-2", "b"),)), "m-2") == "b"   # no sources: the words
 
 
 def test_conflict_pairs_order_a_turns_two_rows_by_arrival():
