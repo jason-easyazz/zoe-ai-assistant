@@ -376,14 +376,16 @@ _SCALE = 0.2
 GENERIC_TIMEOUT = "That's taking longer than usual"
 
 
-def _bounded_hub(monkeypatch, *, budget_s, back_after_s=None, first_read_s=0.0):
+def _bounded_hub(monkeypatch, *, budget_s, back_after_s=None, first_read_s=0.0, reread_s=0.0, refresh_s=0.0, send_s=0.0,
+                 call_timeout_s=4.0):
     """The bridge faked with REAL delays: the unit is offline until ``back_after_s`` (scaled) after the turn starts (None = never
     back); the first listing takes ``first_read_s`` (scaled). Budget, wait and allowances scaled the same way."""
     hub = _Hub(monkeypatch, [_unit(**OFFLINE)])
     monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: budget_s * _SCALE)
     monkeypatch.setattr(smart_home_service, "OFFLINE_REREAD_S", 3.0 * _SCALE)
-    for name in ("OFFLINE_RETRY_READ_S", "OFFLINE_RETRY_SEND_S", "OFFLINE_RETRY_MARGIN_S", "_REFRESH_BUDGET_S"):
+    for name in ("OFFLINE_RETRY_READ_S", "OFFLINE_RETRY_MARGIN_S", "_REFRESH_BUDGET_S"):
         monkeypatch.setattr(smart_home_service, name, getattr(smart_home_service, name) * _SCALE)
+    monkeypatch.setattr(smart_home_service, "_call_timeout_s", lambda: call_timeout_s * _SCALE)
     state = {"t0": None, "reads": 0}
 
     def unit_now():
@@ -395,9 +397,19 @@ def _bounded_hub(monkeypatch, *, budget_s, back_after_s=None, first_read_s=0.0):
     async def list_devices(climate=False):
         unit_now()
         state["reads"] += 1
-        if state["reads"] == 1 and first_read_s:
-            await asyncio.sleep(first_read_s * _SCALE)
+        state["lists"] = state.get("lists", 0) + 1     # listings only: 1st = the turn's, 2nd = the re-read, 3rd = the refresh
+        delay = {1: first_read_s, 2: reread_s}.get(state["lists"], refresh_s)
+        if delay:
+            await asyncio.sleep(delay * _SCALE)
         return [unit_now()] if climate else []
+
+    async def post(path, payload, **asked):
+        if send_s:
+            await asyncio.sleep(send_s * _SCALE)
+        hub.sent.append(payload)
+        return {"message": "Successfully executed"}
+
+    monkeypatch.setattr(smart_home_service, "_ha_post", post)
 
     async def climate_devices():
         state["reads"] += 1
@@ -424,7 +436,8 @@ def test_a_short_turn_says_not_connected_at_once(monkeypatch, said, budget_s):
 
 @pytest.mark.parametrize("said", list(_SENT))
 def test_the_default_turn_retries_and_carries_the_command_out(monkeypatch, said):
-    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=1.0)
+    """At the defaults the 8 s reserve leaves the wait under a second: a unit back within that is switched."""
+    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=0.2)
     out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
     assert hub.sent == [_SENT[said]] and GENERIC_TIMEOUT not in out["spoken_summary"], out
 
@@ -456,6 +469,50 @@ def test_control_without_the_budget_fit_a_short_turn_times_out(monkeypatch):
     monkeypatch.setattr(smart_home_service, "_back_online", no_fit)
     out = _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
     assert GENERIC_TIMEOUT in out["spoken_summary"]
+
+
+# The worst case: the re-read slow (1 s), the after-send refresh cut off at its 2 s cap (the hub takes 3 s), the send taking
+# 3.9 of its 4 s timeout, a first read of 0 / 0.5 / 1 s, the default budget: the command done or the honest sentence, never the
+# turn-budget timeout.
+@pytest.mark.parametrize("said", list(_SENT))
+@pytest.mark.parametrize("first_read_s", [0.0, 0.5, 1.0])
+def test_a_slow_send_and_refresh_never_end_in_the_timeout(monkeypatch, said, first_read_s):
+    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=0.1, first_read_s=first_read_s, reread_s=1.0, refresh_s=3.0,
+                       send_s=3.9)
+    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
+    assert GENERIC_TIMEOUT not in out["spoken_summary"], out
+    honest = out["spoken_summary"] == f"{NAME} isn't connected right now, so I haven't changed anything."
+    assert honest or hub.sent == [_SENT[said]], out
+    assert not (honest and hub.sent), out
+
+
+@pytest.mark.parametrize("said", list(_SENT))
+def test_a_shorter_call_timeout_leaves_a_longer_retry(monkeypatch, said):
+    """ZOE_HA_CALL_TIMEOUT_S 2 s: the reserve is 6 s, so a 9 s voice turn waits up to ~3 s and a unit back after 2 s is switched."""
+    hub = _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=2.0, call_timeout_s=2.0)
+    out = _voice(said, router=_verdict("smart_home", head_top="smart_home"))
+    assert hub.sent == [_SENT[said]] and GENERIC_TIMEOUT not in out["spoken_summary"], out
+
+
+def test_the_reserve_reads_the_real_call_timeout(monkeypatch):
+    """The reserve follows ZOE_HA_CALL_TIMEOUT_S through the same accessor the send uses: a 2 s call timeout leaves room for the
+    retry where the default 4 s does not (9 s turn, a 1 s first read)."""
+    monkeypatch.setattr(smart_home_service, "_call_timeout_s", lambda: 4.0)
+    assert smart_home_service._retry_allowance_s() == pytest.approx(1.5 + 4.0 + 2.0 + 0.5)
+    assert smart_home_service._retry_allowance_s(2) == pytest.approx(1.5 + 8.0 + 2.0 + 0.5)
+    monkeypatch.setattr(smart_home_service, "_call_timeout_s", lambda: 2.0)
+    assert smart_home_service._retry_allowance_s() == pytest.approx(1.5 + 2.0 + 2.0 + 0.5)
+
+
+def test_control_with_the_old_fixed_send_reserve_the_timeout_appears(monkeypatch):
+    """Control: the reserve put back to the fixed 2 s send (and no check before the send): the same slow send and refresh run
+    past the turn and the generic timeout is what she says."""
+    _bounded_hub(monkeypatch, budget_s=9.0, back_after_s=0.1, reread_s=1.0, refresh_s=3.0, send_s=3.9)
+    monkeypatch.setattr(smart_home_service, "_retry_allowance_s",
+                        lambda n=1: (1.5 + 2.0 + 2.0 + 0.5) * _SCALE)
+    monkeypatch.setattr(smart_home_service, "_send_and_refresh_s", lambda n=1: -100.0)
+    out = _voice("turn on the air con", router=_verdict("smart_home", head_top="smart_home"))
+    assert GENERIC_TIMEOUT in out["spoken_summary"], out
 
 
 def test_no_deadline_keeps_the_full_wait(monkeypatch):

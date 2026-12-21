@@ -1259,26 +1259,36 @@ def not_connected(name: str) -> str:
     return f"{name} isn't connected right now, so I haven't changed anything."
 
 
-#: what the rest of a retried command needs AFTER the wait, inside a bounded turn (``resolve_smart_home_bounded``): the one
-#: re-read (itself cut off at ``OFFLINE_RETRY_READ_S``), the send, the after-send card refresh (``_REFRESH_BUDGET_S``) and a
-#: margin. The wait is shortened to leave this much of the turn; a turn without that much left skips the wait and says
-#: ``not_connected`` at once, so an offline unit is never answered by the turn-budget timeout.
+#: what the rest of a retried command needs AFTER the wait, inside a bounded turn (``resolve_smart_home_bounded``), from the REAL
+#: configured values read at call time: the one re-read (cut off at ``OFFLINE_RETRY_READ_S``), each send at its own worst case
+#: (``_call_timeout_s()``, the accessor ``_ha_post`` uses), the after-send card refresh (``_REFRESH_BUDGET_S``) and a margin.
+#: The wait is shortened to leave this much of the turn; a turn without that much left skips the wait and says ``not_connected``
+#: at once. At the defaults (9 s turn, 4 s call timeout) the reserve is 1.5 + 4 + 2 + 0.5 = 8 s, so a voice turn has under a
+#: second for the wait (none if the first reads took longer): there the gain is the immediate honest sentence; typed chat (no
+#: deadline) keeps the full ``OFFLINE_REREAD_S`` wait.
 OFFLINE_RETRY_READ_S = 1.5
-OFFLINE_RETRY_SEND_S = 2.0
 OFFLINE_RETRY_MARGIN_S = 0.5
 
 
-def _retry_allowance_s() -> float:
-    return OFFLINE_RETRY_READ_S + OFFLINE_RETRY_SEND_S + _REFRESH_BUDGET_S + OFFLINE_RETRY_MARGIN_S
+def _send_and_refresh_s(n_sends: int = 1) -> float:
+    """The worst case of the sends (one per target, each at the send's own timeout) and the card refresh after them."""
+    return max(1, n_sends) * _call_timeout_s() + _REFRESH_BUDGET_S
+
+
+def _retry_allowance_s(n_sends: int = 1) -> float:
+    return OFFLINE_RETRY_READ_S + _send_and_refresh_s(n_sends) + OFFLINE_RETRY_MARGIN_S
 
 
 async def _back_online(targets: list[dict[str, Any]], deadline: float | None = None) -> list[dict[str, Any]]:
     """ONE re-read of ``targets`` after ``OFFLINE_REREAD_S`` (``asyncio.sleep``: the event loop runs on meanwhile). Returns the
     ones available again, in their fresh state; [] when none is back, the read failed, or (``deadline``: the bounded turn's end,
-    event-loop time) the turn has no room left for the wait, the read and the send - then without waiting."""
+    event-loop time) the turn has no room for the wait, the read, the sends and the refresh at their worst - then without
+    waiting - or, after the read, no room left for the sends and the refresh: nothing is sent then, and the caller says
+    ``not_connected``. So an offline unit on a bounded turn ends in the command done or the honest sentence, never the timeout."""
     wait = OFFLINE_REREAD_S
+    loop = asyncio.get_running_loop()
     if deadline is not None:
-        spare = deadline - asyncio.get_running_loop().time() - _retry_allowance_s()
+        spare = deadline - loop.time() - _retry_allowance_s(len(targets))
         if spare <= 0:
             return []                   # no time to retry inside this turn: say it is not connected now
         wait = min(wait, spare)
@@ -1289,6 +1299,8 @@ async def _back_online(targets: list[dict[str, Any]], deadline: float | None = N
                                        OFFLINE_RETRY_READ_S if deadline is not None else None)
     except asyncio.TimeoutError:
         return []
+    if deadline is not None and deadline - loop.time() < _send_and_refresh_s(len(targets)) + OFFLINE_RETRY_MARGIN_S:
+        return []                       # the send could outlive the turn: never risk the timeout reply
     by_id = {str(d.get("entity_id") or ""): d for d in fresh or []}
     return [by_id[i] for i in ids if i in by_id and by_id[i].get("available")]
 
