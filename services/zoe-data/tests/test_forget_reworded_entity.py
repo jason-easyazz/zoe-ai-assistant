@@ -236,7 +236,7 @@ def test_the_members_own_fact_is_the_control_for_owner_scope(svc):
     _seed(svc, "r-b-aside", ASIDE, owner=B, dist=NEAR, visibility="family")
     _seed(svc, "r-a-aside", ASIDE, owner=A, dist=NEAR)
     reply = _say(ASK)
-    assert "kayak" in reply and not reply.startswith(NOTHING), reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY) and "kayak" not in reply, reply
 
 
 # ── (f) a store that cannot be read is never "nothing saved" ──────────────────────────────────────────────────────────────────────
@@ -278,7 +278,7 @@ def test_a_paraphrase_beyond_stemming_is_read_back_and_kept(svc):
     _seed(svc, "r-job", JOB)
     reply = _say(ASK)
     assert "anything saved" not in reply, reply
-    assert "I do have this" in reply and ASIDE in reply and JOB not in reply, reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY) and "aside" not in reply and "library" not in reply, reply
     assert _status(svc, "r-aside") == "approved"                    # nothing deleted on a recall hit alone
     # ... and the member's forget in those words takes it through the normal word path
     again = _say("forget what I told you about Marlo putting money aside")
@@ -286,11 +286,28 @@ def test_a_paraphrase_beyond_stemming_is_read_back_and_kept(svc):
     assert _status(svc, "r-aside") == "archived"
 
 
-def test_at_most_three_served_facts_are_read_back(svc):
-    for i in range(5):
-        _seed(svc, f"r-p{i}", f"Marlo keeps coins in jar number {i}", dist=0.30 + i * 0.05)
-    reply = _say(ASK)
-    assert sum(f"jar number {i}" in reply for i in range(5)) == 3, reply
+# ── the read-back NEVER quotes a memory: one fixed sentence whatever is near (Codex review of 82af4069d) ───────────────────────────
+# each stored row carries a UNIQUE invented marker word; no marker may reach the reply, and the reply is byte-identical in every case
+
+ORDINARY = ("r-ord", "Marlo zorbquill is putting coins in a jar", {})
+PRIVATE = ("r-priv", "Marlo vexmorrow has a heart condition and sees a cardiologist", {"memory_type": "health"})
+OFF_WALL = ("r-wall", "Marlo and his brother had a blazzwick fight and are not speaking", {})     # no sensitive class
+MARKERS = ("zorbquill", "vexmorrow", "blazzwick")
+CASES = {"ordinary": [ORDINARY], "private": [PRIVATE], "off_the_wall": [OFF_WALL], "mixed": [ORDINARY, PRIVATE, OFF_WALL]}
+
+
+def test_the_read_back_is_one_fixed_sentence_with_no_memory_words_in_every_case(svc):
+    replies = {}
+    for case, rows in CASES.items():
+        svc._col.rows.clear()
+        svc._col.dist.clear()
+        for rid, text, extra in rows:
+            _seed(svc, rid, text, dist=NEAR, **extra)
+        replies[case] = _say(ASK)
+        assert replies[case].startswith(forget_topic.CLOSE_REPLY), (case, replies[case])
+        assert not any(m in replies[case].lower() for m in MARKERS), (case, replies[case])
+        assert all(_status(svc, rid) == "approved" for rid, _t, _e in rows)
+    assert len(set(replies.values())) == 1, replies        # byte-identical: which sentence she chose reveals nothing
 
 
 # ── the topic forget's own "nothing found" reply follows the same rule ────────────────────────────────────────────────────────────
@@ -298,7 +315,7 @@ def test_at_most_three_served_facts_are_read_back(svc):
 def test_the_topic_forget_reads_back_what_recall_serves_instead_of_nothing_found(svc):
     _seed(svc, "r-aside", ASIDE, dist=NEAR)
     reply = _say("forget what I told you about the kayak fund")
-    assert "couldn't find anything saved" not in reply and ASIDE in reply, reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY), reply
     assert _status(svc, "r-aside") == "approved"
 
 
@@ -332,7 +349,7 @@ def test_a_true_name_with_nothing_saved_never_runs_the_topic_forget(svc, monkeyp
     monkeypatch.setattr(forget_topic, "forget", spy)
     reply = _say("forget everything about Zelda")
     # the reply is checked against recall (review of a097f581e): what it serves is read back, never "nothing saved", never erased
-    assert not reply.startswith("I don't have anything saved") and ASIDE in reply, reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY) and "aside" not in reply, reply
     assert calls == [] and _status(svc, "r-aside") == "approved"
     _say(ASK)                                        # control: the possessive phrase does reach the topic forget
     assert calls == ["Marlo's savings"]
@@ -370,8 +387,8 @@ def test_a_search_that_times_out_inside_the_forget_is_never_nothing_saved(svc, m
 def test_a_private_near_row_is_never_read_out(svc):
     _seed(svc, "r-health", "Marlo has a heart condition and sees a cardiologist", dist=NEAR, memory_type="health")
     reply = _say(ASK)
-    assert not reply.startswith(NOTHING) and reply.startswith(forget_topic.PRIVATE_NEAR_REPLY), reply
-    assert "cardiologist" not in reply and _status(svc, "r-health") == "approved"
+    assert reply.startswith(forget_topic.CLOSE_REPLY) and "cardiologist" not in reply and "private" not in reply, reply
+    assert _status(svc, "r-health") == "approved"
 
 
 # ── a search that FAILS inside the forget path is never "nothing saved" (review of a097f581e) ──────────────────────────────────────
@@ -469,7 +486,7 @@ def test_the_nearest_owned_hit_by_distance_qualifies_even_when_ranked_second(svc
     first_ranked_rule = [h for i, h in enumerate(hits) if h.score <= recall_gate.SIM_NEAR or (i == 0 and h.score <= recall_gate.SIM_BEST)]
     assert first_ranked_rule == []          # control: the old first-ranked rule served nothing here -> it would have said "nothing saved"
     reply = _say(ASK)
-    assert not reply.startswith(NOTHING) and ASIDE in reply and JOB not in reply, reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY), reply
     assert _status(svc, "r-aside") == "approved"
 
 
@@ -513,23 +530,23 @@ def test_a_ledger_forgotten_near_row_is_never_quoted_and_the_reply_is_mains(svc,
     assert _status(svc, "r-left") == "approved"
 
 
-def test_a_ledger_forgotten_private_row_is_not_even_hinted_at(svc, monkeypatch):
+def test_a_ledger_forgotten_private_row_does_not_even_trigger_the_close_sentence(svc, monkeypatch):
     _forgot_quillon_earlier(monkeypatch)
     _seed(svc, "r-left-private", LEFT_PRIVATE, dist=NEAR, memory_type="health")
     reply = _say(ASK)
-    assert reply.startswith(NOTHING) and "private" not in reply, reply
+    assert reply.startswith(NOTHING) and "close to it" not in reply, reply
 
 
-def test_a_forgotten_row_beside_a_live_one_only_the_live_one_is_read_back(svc, monkeypatch):
+def test_a_forgotten_row_beside_a_live_one_the_live_one_alone_decides(svc, monkeypatch):
     _forgot_quillon_earlier(monkeypatch)
     _seed(svc, "r-left", LEFT, dist=0.30)
     _seed(svc, "r-aside", ASIDE, dist=NEAR)
     reply = _say(ASK)
-    assert ASIDE in reply and "Quillon" not in reply, reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY) and "Quillon" not in reply, reply
 
 
-def test_a_not_forgotten_near_row_is_read_back_which_is_the_control(svc, monkeypatch):
+def test_a_not_forgotten_near_row_gives_the_close_sentence_which_is_the_control(svc, monkeypatch):
     monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)        # the ledger is on, but nothing about Quillon was forgotten
     _seed(svc, "r-left", LEFT, dist=NEAR)
     reply = _say(ASK)
-    assert LEFT in reply, reply
+    assert reply.startswith(forget_topic.CLOSE_REPLY) and "Quillon" not in reply, reply

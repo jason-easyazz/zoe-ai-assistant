@@ -368,11 +368,13 @@ def test_forgetting_another_members_words_finds_nothing(seeded):
     assert any("Biscuit" in t for t in approved(seeded, OTHER))
 
 
-def test_words_that_match_nothing_read_back_what_recall_serves_and_erase_nothing(seeded):
-    """#3115: "nothing to forget" only when recall serves nothing near the words either; a near row is read back, kept."""
+def test_words_that_match_nothing_but_are_near_a_row_get_the_one_close_sentence(seeded):
+    """#3115: "nothing to forget" only when recall serves nothing near the words either; a near row is never quoted or erased."""
+    import forget_topic
+
     seeded.col.dist["walk the dog"] = 0.4
     reply = say("forget that I take the pup out at dawn", ME)
-    assert reply != mv.NOT_FOUND_REPLY and "walk the dog" in reply, reply
+    assert reply == forget_topic.CLOSE_REPLY and "dog" not in reply, reply
     assert any("walk the dog" in t for t in approved(seeded))
 
 
@@ -380,10 +382,16 @@ def test_words_with_nothing_near_still_find_nothing(seeded):
     assert say("forget that I take the pup out at dawn", ME) == mv.NOT_FOUND_REPLY       # control: recall asked, nothing near
 
 
-def test_a_private_near_row_is_never_read_out(seeded):
+def test_a_private_or_off_the_wall_near_row_gets_the_same_sentence(seeded):
+    import forget_topic
+
     seeded.col.dist["migraines"] = 0.4
-    reply = say("forget that I get bad headaches", ME)
-    assert reply != mv.NOT_FOUND_REPLY and "migraine" not in reply.lower() and "private" in reply, reply
+    private = say("forget that I get bad headaches", ME)
+    seeded.col.dist.clear()
+    seeded.col.dist["huge fight"] = 0.4                                  # a family-conflict row: no sensitive class, never on the wall
+    wall = say("forget that I argued with my sibling", ME)
+    assert private == wall == forget_topic.CLOSE_REPLY, (private, wall)
+    assert not any(w in (private + wall).lower() for w in ("migraine", "doctor", "brother", "fight", "speaking"))
 
 
 def test_a_dry_turn_never_forgets(seeded):

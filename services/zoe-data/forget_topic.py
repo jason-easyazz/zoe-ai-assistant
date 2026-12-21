@@ -928,74 +928,53 @@ def _nothing_found(res: Result) -> bool:
                 or res.ambient_erased or getattr(res, "walk_incomplete", False))
 
 
-#: at most this many of the memories recall serves are read back when the words found nothing (#3115)
-READ_BACK_MAX = 3
 #: the reply when recall could not be asked: never "nothing saved" on a read that did not happen
 RECALL_UNREADABLE = ("I couldn't check everything I have about that just now, so I can't say nothing is saved. "
                      "Please ask me again in a moment.")
 
 
-def _served_near(hits: list, user_id: str) -> tuple:
-    """``(texts, withheld)``: the hits recall's relevance gate counts as NEAR (``recall_gate.SIM_NEAR``, or the nearest hit under
-    ``SIM_BEST``: the gate's own similarity bar, on the distance the search leaves in ``score``), the member's OWN rows only (a
-    family-shared row of another member is never read back), nearest first. ``texts``: at most ``READ_BACK_MAX`` ordinary rows to
-    quote; ``withheld``: how many near rows are in a private class (``provenance_answers.sensitive_classes``: health, money,
-    private, mood), which are never read out (a forget may be spoken in a shared room). Pure."""
-    import provenance_answers
+def _served_near(hits: list, user_id: str) -> bool:
+    """Does recall serve the member something NEAR: one of their OWN hits within ``recall_gate.SIM_NEAR``, or their nearest hit BY
+    DISTANCE within ``SIM_BEST`` (the gate's own ``min(..., key=dist)`` rule: the search's order blends in confidence and use, so its
+    first hit is not always the nearest)? A family-shared row of another member never counts. Pure."""
     import recall_gate
 
+    def dist(h: Any) -> float:
+        return float(getattr(h, "score", 1e9) or 0.0)
+
     owned = [h for h in hits if ((getattr(h, "metadata", {}) or {}).get("user_id") or (getattr(h, "metadata", {}) or {}).get("wing"))
-             == user_id]
-    # the NEAREST by distance, as the gate picks it (``recall_gate``: ``min(..., key=dist)``; the search's order blends in confidence,
-    # age and use, so its first hit is not always the nearest)
-    nearest = min(owned, key=lambda h: float(getattr(h, "score", 1e9) or 0.0), default=None)
-    out: list = []
-    withheld = 0
-    for h in sorted(owned, key=lambda h: float(getattr(h, "score", 1e9) or 0.0)):
-        md = getattr(h, "metadata", {}) or {}
-        dist = float(getattr(h, "score", 1e9) or 0.0)
-        if dist <= recall_gate.SIM_NEAR or (h is nearest and dist <= recall_gate.SIM_BEST):
-            text = " ".join((getattr(h, "text", "") or "").split())
-            if not text or text in out:
-                continue
-            if provenance_answers.sensitive_classes(text, md):
-                withheld += 1
-            elif len(out) < READ_BACK_MAX:
-                out.append(text)
-    return out, withheld
+             == user_id and (getattr(h, "text", "") or "").strip()]
+    nearest = min(owned, key=dist, default=None)
+    return any(dist(h) <= recall_gate.SIM_NEAR or (h is nearest and dist(h) <= recall_gate.SIM_BEST) for h in owned)
 
 
-#: the read-back when every near row is private: said without its words
-PRIVATE_NEAR_REPLY = ("I didn't find that under those words, so nothing was changed, but I do have something private that's close "
-                      "to it. You can see it and remove it under \"What Zoe knows about you\" on the Memories page.")
+#: the ONE sentence for "the words found nothing, but recall has something close": no memory's words, no count, no class. A forget
+#: may be spoken in a shared room, so the read-back never quotes a memory - and which sentence she chose reveals nothing either
+CLOSE_REPLY = ("I couldn't find that under those words, but I do have something close to it. You can look and remove it under "
+               "\"What Zoe knows about you\" on the Memories page, or tell me again in different words.")
 
 
 async def read_back(svc: Any, user_id: str, words: str) -> str:
-    """A forget whose words found nothing: what recall serves THIS member for a narrow question in exactly ``words`` (the semantic
-    search the recall packet runs, ``routers/memories.memory_for_prompt``'s ``svc.search(message, user_id=..., limit=6)``, here
-    ``strict``: a failed or timed-out search raises, never reads as "nothing served"), read back and never erased - recall's bar is
-    looser than "the fact they mean", so a wrong delete is never risked on it. "" when recall serves nothing (then, and only then,
-    "nothing saved" may stand); ``RECALL_UNREADABLE`` when it could not be asked; ``PRIVATE_NEAR_REPLY`` when all it serves is
-    private. Counts only are logged."""
+    """A forget whose words found nothing: does recall serve THIS member something near exactly ``words`` (the semantic search the
+    recall packet runs, ``routers/memories.memory_for_prompt``'s ``svc.search(message, user_id=..., limit=6)``, here ``strict``: a
+    failed or timed-out search raises, never reads as "nothing served")? Nothing is erased on that alone (recall's bar is looser
+    than "the fact they mean") and NOTHING of it is said: ``CLOSE_REPLY``, one fixed sentence. "" when recall serves nothing near
+    (then, and only then, "nothing saved" may stand); ``RECALL_UNREADABLE`` when it could not be asked. Counts only are logged."""
     import provenance_answers as pa
 
     try:
         hits = list(await svc.search(words, user_id=user_id, limit=6, strict=True))
         # the serve wall FIRST (the one every "what do you know" read uses, ``provenance_answers._drop_forgotten``: the durable forget
-        # ledger, then the tombstone): a row naming something already forgotten is never quoted, never hinted at, and never
-        # counts against "nothing saved" (a ledger outage raises: unreadable, never the rows)
-        texts, withheld = _served_near(await pa._drop_forgotten(user_id, hits, pa._row_words), user_id)
+        # ledger, then the tombstone): a row naming something already forgotten never triggers the sentence and never counts against
+        # "nothing saved" (a ledger outage raises: unreadable)
+        near = _served_near(await pa._drop_forgotten(user_id, hits, pa._row_words), user_id)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: recall unreadable for the read-back (%s)", type(exc).__name__)
         return RECALL_UNREADABLE
-    if not texts and not withheld:
+    if not near:
         return ""
-    logger.info("forget_topic: user=%s nothing_matched read_back=%d withheld=%d", user_id, len(texts), withheld)
-    if not texts:
-        return PRIVATE_NEAR_REPLY
-    quoted = "; ".join(f'"{_preview(t)}"' for t in texts)
-    return ("I didn't find that under those words, so nothing was changed, but I do have this: " + quoted + ". "
-            "Tell me which to forget in those words, or remove it under \"What Zoe knows about you\" on the Memories page.")
+    logger.info("forget_topic: user=%s nothing_matched recall_near=1", user_id)
+    return CLOSE_REPLY
 
 
 def reply(res: Result, topic: str) -> str:
