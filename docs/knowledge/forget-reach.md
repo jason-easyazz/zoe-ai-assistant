@@ -164,8 +164,9 @@ the reply was "I don't have anything saved about Marlo's savings" while recall k
 possessive phrase that finds no row runs the TOPIC forget on the same words (`forget_topic.forget_reworded`), and "nothing saved"
 is said only when the word match AND recall (the packet's own semantic search, the member's own rows within the recall gate's near
 bar) find nothing. What recall serves under other words is read back, at most three, and never erased on a recall hit alone: the
-member's next forget in those words takes it, or the row's forget under "What Zoe knows about you". A true name keeps the strict
-entity forget. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
+member's next forget in those words takes it, or the row's forget under "What Zoe knows about you". When the strict match DID find rows, their reworded
+siblings go too, by the topic word match only. A recall search that fails is never read as "nothing served" (the forget path
+searches with `strict=True`). A true name keeps the strict entity forget. Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
 
 ## Calendar events (2026-12-13)
 

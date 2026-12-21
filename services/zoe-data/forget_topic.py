@@ -935,13 +935,17 @@ RECALL_UNREADABLE = ("I couldn't check everything I have about that just now, so
                      "Please ask me again in a moment.")
 
 
-def _served_near(hits: list, user_id: str) -> list:
-    """The texts of the hits recall's relevance gate counts as NEAR (``recall_gate.SIM_NEAR``, or the nearest hit under
+def _served_near(hits: list, user_id: str) -> tuple:
+    """``(texts, withheld)``: the hits recall's relevance gate counts as NEAR (``recall_gate.SIM_NEAR``, or the nearest hit under
     ``SIM_BEST``: the gate's own similarity bar, on the distance the search leaves in ``score``), the member's OWN rows only (a
-    family-shared row of another member is never read back), nearest first, at most ``READ_BACK_MAX``. Pure."""
+    family-shared row of another member is never read back), nearest first. ``texts``: at most ``READ_BACK_MAX`` ordinary rows to
+    quote; ``withheld``: how many near rows are in a private class (``provenance_answers.sensitive_classes``: health, money,
+    private, mood), which are never read out (a forget may be spoken in a shared room). Pure."""
+    import provenance_answers
     import recall_gate
 
     out: list = []
+    withheld = 0
     for i, h in enumerate(hits):
         md = getattr(h, "metadata", {}) or {}
         if (md.get("user_id") or md.get("wing")) != user_id:
@@ -949,26 +953,37 @@ def _served_near(hits: list, user_id: str) -> list:
         dist = float(getattr(h, "score", 1e9) or 0.0)
         if dist <= recall_gate.SIM_NEAR or (i == 0 and dist <= recall_gate.SIM_BEST):
             text = " ".join((getattr(h, "text", "") or "").split())
-            if text and text not in out:
+            if not text or text in out:
+                continue
+            if provenance_answers.sensitive_classes(text, md):
+                withheld += 1
+            elif len(out) < READ_BACK_MAX:
                 out.append(text)
-        if len(out) >= READ_BACK_MAX:
-            break
-    return out
+    return out, withheld
 
 
-async def _read_back(svc: Any, user_id: str, words: str) -> str:
-    """The words found nothing: what recall serves THIS member for a narrow question in exactly ``words`` (the semantic search the
-    recall packet runs, ``routers/memories.memory_for_prompt``'s ``svc.search(message, user_id=..., limit=6)``), read back and never
-    erased - recall's bar is looser than "the fact they mean", so a wrong delete is never risked on it. "" when recall serves
-    nothing (then, and only then, "nothing saved" may stand); ``RECALL_UNREADABLE`` when it could not be asked. Counts only are logged."""
+#: the read-back when every near row is private: said without its words
+PRIVATE_NEAR_REPLY = ("I didn't find that under those words, so nothing was changed, but I do have something private that's close "
+                      "to it. You can see it and remove it under \"What Zoe knows about you\" on the Memories page.")
+
+
+async def read_back(svc: Any, user_id: str, words: str) -> str:
+    """A forget whose words found nothing: what recall serves THIS member for a narrow question in exactly ``words`` (the semantic
+    search the recall packet runs, ``routers/memories.memory_for_prompt``'s ``svc.search(message, user_id=..., limit=6)``, here
+    ``strict``: a failed or timed-out search raises, never reads as "nothing served"), read back and never erased - recall's bar is
+    looser than "the fact they mean", so a wrong delete is never risked on it. "" when recall serves nothing (then, and only then,
+    "nothing saved" may stand); ``RECALL_UNREADABLE`` when it could not be asked; ``PRIVATE_NEAR_REPLY`` when all it serves is
+    private. Counts only are logged."""
     try:
-        texts = _served_near(list(await svc.search(words, user_id=user_id, limit=6)), user_id)
+        texts, withheld = _served_near(list(await svc.search(words, user_id=user_id, limit=6, strict=True)), user_id)
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: recall unreadable for the read-back (%s)", type(exc).__name__)
         return RECALL_UNREADABLE
-    if not texts:
+    if not texts and not withheld:
         return ""
-    logger.info("forget_topic: user=%s nothing_matched read_back=%d", user_id, len(texts))
+    logger.info("forget_topic: user=%s nothing_matched read_back=%d withheld=%d", user_id, len(texts), withheld)
+    if not texts:
+        return PRIVATE_NEAR_REPLY
     quoted = "; ".join(f'"{_preview(t)}"' for t in texts)
     return ("I didn't find that under those words, so nothing was changed, but I do have this: " + quoted + ". "
             "Tell me which to forget in those words, or remove it under \"What Zoe knows about you\" on the Memories page.")
@@ -1026,7 +1041,7 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
 
 async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting") -> tuple:
     """A general topic forget (no note named): ``(reply, nothing)``. ``nothing`` is True only when the forget found and changed
-    nothing, no note of the member's mentions it, AND recall serves the member nothing near those words (``_read_back``): the one
+    nothing, no note of the member's mentions it, AND recall serves the member nothing near those words (``read_back``): the one
     case "nothing saved" is true. When recall does serve something the reply reads it back instead (nothing erased)."""
     try:      # the ONE read of the member's notes, before the forget: their earlier-deleted rows' memory mirrors go with it
         live, residue, _ = _split(await _topic_notes(user_id, topic_groups(topic), shared=False), user_id)
@@ -1036,7 +1051,7 @@ async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.
     res = await forget(svc, user_id, topic, acting=acting, **({"also": _mirrors(residue)} if residue else {}))
     tail = await _notes_still_saying(user_id, res, topic, live, residue, stamps_at=getattr(acting, "stamps", None))
     if _nothing_found(res):
-        back = await _read_back(svc, user_id, topic)
+        back = await read_back(svc, user_id, topic)
         if back:
             return back + tail, False
         return reply(res, topic) + tail, not tail
@@ -1072,6 +1087,26 @@ async def forget_reworded(user_id: str, name: str, *, acting: "Optional[memory_a
         logger.warning("forget_topic: reworded forget failed (%s)", type(exc).__name__)
         return reply(Result(store_down=True), name)
     return None if nothing else text
+
+
+async def forget_siblings(user_id: str, name: str, *, acting: "Optional[memory_actor.Acting]" = None) -> tuple:
+    """The ENTITY forget of a possessive phrase DID find rows naming it ("Marlo's savings are in a jar"): its reworded siblings
+    ("Marlo is saving up for a kayak") go too, through the topic forget's WORD match only (no recall read-back: nothing beyond what
+    stemming reaches). ``(rows forgotten, tail)``: on a clean pass the count the entity reply adds and ``""``; otherwise ``0`` and
+    the topic forget's own honest sentence (unfinished, store down, found but not removed, too many) so the reply never claims
+    more than was done. Never raises."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
+    try:
+        from memory_service import get_memory_service
+
+        res = await forget(get_memory_service(), user_id, name, acting=acting)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget_topic: sibling forget failed (%s)", type(exc).__name__)
+        res = Result(store_down=True)
+    if res.store_down or res.too_many or res.failed:
+        return 0, " " + reply(res, name)
+    return res.forgotten, ""
 
 
 # -- the member's NOTES (2026-12-06) ---------------------------------------------------------------------------------------------------

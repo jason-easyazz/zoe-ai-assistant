@@ -330,7 +330,127 @@ def test_a_true_name_with_nothing_saved_never_runs_the_topic_forget(svc, monkeyp
         return await real(*a, **k)
 
     monkeypatch.setattr(forget_topic, "forget", spy)
-    assert _say("forget everything about Zelda").startswith("I don't have anything saved about Zelda.")
+    reply = _say("forget everything about Zelda")
+    # the reply is checked against recall (review of a097f581e): what it serves is read back, never "nothing saved", never erased
+    assert not reply.startswith("I don't have anything saved") and ASIDE in reply, reply
     assert calls == [] and _status(svc, "r-aside") == "approved"
     _say(ASK)                                        # control: the possessive phrase does reach the topic forget
     assert calls == ["Marlo's savings"]
+
+
+def test_a_true_name_with_nothing_near_still_says_nothing_saved(svc):
+    _seed(svc, "r-job", JOB)                          # recall asked, nothing near: the one case "nothing saved" is true
+    assert _say("forget everything about Zelda").startswith("I don't have anything saved about Zelda.")
+    assert _status(svc, "r-job") == "approved"
+
+
+def test_a_true_name_whose_search_fails_is_never_nothing_saved(svc, monkeypatch):
+    _seed(svc, "r-job", JOB)
+    _search_breaks(svc, monkeypatch)
+    reply = _say("forget everything about Zelda")
+    assert reply.startswith(forget_topic.RECALL_UNREADABLE), reply
+
+
+def test_a_search_that_times_out_inside_the_forget_is_never_nothing_saved(svc, monkeypatch):
+    """The REAL search timing out inside ``MemoryService.search`` (its ``asyncio.wait_for``), not a stub of the search."""
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    real = svc._run_sync
+
+    async def slow(fn, *a, **k):
+        if getattr(fn, "__name__", "") == "_semantic_search":
+            await asyncio.sleep(5)
+        return await real(fn, *a, **k)
+
+    monkeypatch.setattr(svc, "_run_sync", slow)
+    reply = _say(ASK)
+    assert not reply.startswith(NOTHING) and reply.startswith(forget_topic.RECALL_UNREADABLE), reply
+    assert _status(svc, "r-aside") == "approved"
+
+
+def test_a_private_near_row_is_never_read_out(svc):
+    _seed(svc, "r-health", "Marlo has a heart condition and sees a cardiologist", dist=NEAR, memory_type="health")
+    reply = _say(ASK)
+    assert not reply.startswith(NOTHING) and reply.startswith(forget_topic.PRIVATE_NEAR_REPLY), reply
+    assert "cardiologist" not in reply and _status(svc, "r-health") == "approved"
+
+
+# ── a search that FAILS inside the forget path is never "nothing saved" (review of a097f581e) ──────────────────────────────────────
+
+def _search_breaks(svc, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("vector index unreadable")
+
+    monkeypatch.setattr(svc, "_semantic_search", boom)
+
+
+def test_a_failed_recall_search_is_never_nothing_saved_and_erases_nothing(svc, monkeypatch):
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    _search_breaks(svc, monkeypatch)
+    reply = _say(ASK)
+    assert not reply.startswith(NOTHING) and reply.startswith(forget_topic.RECALL_UNREADABLE), reply
+    assert _status(svc, "r-aside") == "approved"
+
+
+def test_the_swallowing_search_is_the_control_it_would_have_said_nothing_saved(svc, monkeypatch):
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    _search_breaks(svc, monkeypatch)
+    real = svc.search
+
+    async def swallowing(*a, strict=False, **k):       # the default every other caller keeps: a failure reads as no hits
+        return await real(*a, **k)
+
+    monkeypatch.setattr(svc, "search", swallowing)
+    assert _say(ASK).startswith(NOTHING)
+
+
+def test_other_callers_keep_the_swallowing_search(svc, monkeypatch):
+    _search_breaks(svc, monkeypatch)
+    assert asyncio.run(svc.search("anything", user_id=A, limit=6)) == []
+    with pytest.raises(RuntimeError):
+        asyncio.run(svc.search("anything", user_id=A, limit=6, strict=True))
+
+
+# ── the exact match went: its reworded siblings go too (word match only) ──────────────────────────────────────────────────────────
+
+EXACT = "Marlo's savings are kept in a glass jar"
+PIP = "Pip is saving up for a bike"
+
+
+def test_an_exact_row_and_its_reworded_sibling_both_go(svc):
+    _seed(svc, "r-exact", EXACT)
+    _seed(svc, "r-save", SAVE)
+    _seed(svc, "r-job", JOB)
+    _seed(svc, "r-pip", PIP)
+    reply = _say(ASK)
+    assert reply.startswith("Okay — I've forgotten 2 things about Marlo's savings."), reply
+    assert _status(svc, "r-exact") == "archived" and _status(svc, "r-save") == "archived"
+    assert _status(svc, "r-job") == "approved" and _status(svc, "r-pip") == "approved"     # one shared word only: kept
+    assert "kayak" not in _packet() and "glass jar" not in _packet()
+
+
+def test_an_unfinished_sibling_pass_claims_only_the_exact_row(svc, monkeypatch):
+    _seed(svc, "r-exact", EXACT)
+    _seed(svc, "r-save", SAVE)
+
+    async def down(*_a, **_k):
+        raise memory_service.MemoryServiceError("store down")
+
+    monkeypatch.setattr(svc, "list_all_by_status_strict", down)
+    reply = _say(ASK)
+    assert reply.startswith("Okay — I've forgotten 1 thing about Marlo's savings.") and forget_topic.UNTIL_FINISHED in reply, reply
+    assert _status(svc, "r-exact") == "archived" and _status(svc, "r-save") == "approved"
+
+
+def test_a_true_name_with_a_similarly_worded_row_is_mains_forget_exactly(svc, monkeypatch):
+    _seed(svc, "r-exact", EXACT)
+    _seed(svc, "r-marla", "Marla is saving up for a kayak")
+    calls = []
+
+    async def spy(*a, **k):
+        calls.append(a[2])
+        return forget_topic.Result()
+
+    monkeypatch.setattr(forget_topic, "forget", spy)
+    reply = _say("forget everything about Marlo")
+    assert reply.startswith("Okay — I've forgotten 1 thing about Marlo."), reply
+    assert calls == [] and _status(svc, "r-marla") == "approved" and _status(svc, "r-exact") == "archived"

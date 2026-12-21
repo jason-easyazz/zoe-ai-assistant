@@ -2989,6 +2989,7 @@ class MemoryService:
         timeout_s: float = 2.0,
         as_of: Any = None,
         history: Optional[bool] = None,
+        strict: bool = False,
     ) -> list[MemoryRef]:
         """Semantic recall of this user's current facts.
 
@@ -2997,7 +2998,9 @@ class MemoryService:
         replaced is history, not gone). ``history``: ``None`` = automatic - when the QUESTION asks how things used
         to be ("where did I live before?", ``memory_temporal.is_history_question``) the facts that were replaced
         are added, each labelled "Before that (...)" so it cannot be read as current; ``False`` = never (the write
-        path's own lookups); ``True`` = always. A plain question never sees history."""
+        path's own lookups); ``True`` = always. A plain question never sees history. ``strict``: a failed or timed-out search RAISES
+        instead of returning ``[]`` (a forget must never read "nothing served" from a search that did not happen, #3115); every
+        other caller keeps the swallowing default."""
         if is_guest_memory_user(user_id):
             return []
         self._require(user_id, "user_id is required")
@@ -3026,9 +3029,13 @@ class MemoryService:
                 )
         except asyncio.TimeoutError:
             logger.debug("memory_service: search timed out after %.1fs", timeout_s)
+            if strict:
+                raise
             return []
         except Exception as exc:
             logger.warning("memory_service: search failed user=%s: %s", user_id, exc)
+            if strict:
+                raise
             return []
         finally:
             if _METRICS_OK:

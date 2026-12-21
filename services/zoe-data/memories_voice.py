@@ -673,7 +673,11 @@ async def forget_fact(member: str, words: str, *, svc: Any = None) -> str:
     pool = list(known.items) + [i for lst in known.private.values() for i in lst]
     covered = [i for i in pool if _covers(want, _tokens(i.text))]
     if not covered:
-        return NOT_FOUND_REPLY
+        # "nothing to forget" only when recall serves nothing near those words either (#3115): what it serves is read back
+        # (never erased; a private row is never read out, forget_topic.read_back), a search that failed is never "nothing"
+        import forget_topic
+
+        return await forget_topic.read_back(svc or pa._svc_default(), member, words) or NOT_FOUND_REPLY
     hits = [i for i in covered if _norm(i.text) == said or _same_claim(words, i.text)]
     if not hits:
         return DIFFERENT_REPLY
