@@ -172,8 +172,10 @@ labels:
     accept: ["sky:smart_home/set_brightness", "ir:smart_home/dim", "ir:smart_home/brighten"]
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateGetTemperature:
-    # The INDOOR thermostat. The outdoor weather is a wrong fact. A named unit's own state answers it (2026-12-20).
-    accept: ["sky:smart_home/climate_status", "ir:smart_home/climate_status"]
+    # The INDOOR thermostat. The outdoor weather is a wrong fact. A named unit's own state answers it (2026-12-20); the indoor
+    # temperature read ("what is the temperature in here?") answers it from the climate unit's measured temperature (2026-12-21).
+    accept: ["sky:smart_home/climate_status", "ir:smart_home/climate_status",
+             "sky:smart_home/indoor_temperature", "ir:smart_home/indoor_temperature"]
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateSetTemperature:
     # Supported since 2026-12-01 (the climate resolver: a unit's range clamps what is asked, the reply says so).
