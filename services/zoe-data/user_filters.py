@@ -129,11 +129,29 @@ def synthetic_forget_refusal(user_id: str | None) -> str | None:
 
 
 def message_owner_expr() -> str:
-    """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row.
+    """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row: the SERVER-recorded owner.
 
-    The per-turn ``metadata.user_id`` wins (a kiosk session is ``guest``-owned but
-    each turn names the identified speaker); the session owner is the fallback;
-    guest sentinels resolve to NULL.
+    The owner is the conversation's owner (``chat_sessions.user_id``, written by the server from the authenticated caller);
+    a conversation of a caller without an account (a guest sentinel or a ``guest-<id>`` principal, :func:`is_unidentified`)
+    resolves to NULL, so no memory pass, context reader or recipient list takes it. A per-turn ``metadata.user_id`` is
+    never trusted here: a client can write one into a row it saves.
+    """
+    guests = ", ".join("'" + user.replace("'", "''") + "'" for user in GUEST_USERS)
+    owner = "LOWER(TRIM(COALESCE(cs.user_id, '')))"
+    return (
+        "CASE "
+        f"WHEN {owner} NOT IN ({guests}) AND {owner} NOT LIKE '{GUEST_PREFIX}%' "
+        "THEN cs.user_id "
+        "ELSE NULL END"
+    )
+
+
+def message_forget_reach_expr() -> str:
+    """SQL expression for whose FORGET reaches a ``chat_messages cm JOIN chat_sessions cs`` row (erase / redact only).
+
+    The per-turn ``metadata.user_id`` wins and the session owner is the fallback; guest sentinels resolve to NULL. A forget may
+    reach a row by a per-turn id (legacy shared-identity rows carry one), so this is never narrower than before; it decides only
+    what a forget may erase, never whose memory, context or recipients a row feeds (that is :func:`message_owner_expr`).
     """
     guests = ", ".join("'" + user.replace("'", "''") + "'" for user in GUEST_USERS)
     # chat_messages.metadata is TEXT and legacy rows may contain non-JSON.

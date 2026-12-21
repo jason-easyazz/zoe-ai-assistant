@@ -61,12 +61,13 @@ async def _with_db(fn: Callable[..., Any]) -> "tuple[int, int]":
 
 
 def _owner_expr(db) -> str:
-    """The owner of a ``chat_messages cm JOIN chat_sessions cs`` row: the production expression (per-turn metadata first), or the
-    session owner on the SQLite the test suite runs these statements on (the production one uses Postgres regexes)."""
+    """Whose forget reaches a ``chat_messages cm JOIN chat_sessions cs`` row: the production forget-reach expression (per-turn
+    metadata first - a forget is never narrower than the owner rule), or the session owner on the SQLite the test suite runs
+    these statements on (the production one uses Postgres regexes)."""
     if type(db).__module__.startswith("aiosqlite"):
         return "cs.user_id"
-    from user_filters import message_owner_expr
-    return message_owner_expr()
+    from user_filters import message_forget_reach_expr
+    return message_forget_reach_expr()
 
 
 async def _candidates(db, user_id: str, needle: str, after: str) -> list:

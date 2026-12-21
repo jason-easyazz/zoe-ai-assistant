@@ -23,14 +23,12 @@ import hashlib
 import json
 import logging
 import os
-from collections import Counter
 from typing import Any, Optional
 
 import user_erase_gate as erase_gate
 from user_filters import is_unidentified
 
 logger = logging.getLogger(__name__)
-
 
 
 def _is_real_user(user_id: Any) -> bool:
@@ -52,44 +50,14 @@ def _speaker_rejected(meta: Any) -> bool:
     return isinstance(meta, dict) and meta.get("speaker_verified") is False
 
 
-def _user_from_metadata(meta: Any) -> Optional[str]:
-    """Extract a user_id from a chat_messages.metadata value (text JSON or dict)."""
-    if not meta:
-        return None
-    if isinstance(meta, str):
-        try:
-            meta = json.loads(meta)
-        except (ValueError, TypeError):
-            return None
-    if isinstance(meta, dict):
-        uid = meta.get("user_id")
-        return str(uid) if _is_real_user(uid) else None
-    return None
-
-
 def _resolve_owner(rows: list, session_user_id: Any = None) -> Optional[str]:
-    """Resolve the conversation owner from the per-turn metadata.
+    """The conversation's owner: the SERVER-recorded session owner, or None (the caller skips the session).
 
-    Auth is recorded per-turn in chat_messages.metadata {"user_id": ...} even
-    though chat_sessions.user_id stays 'guest'. Pick the most-recent non-guest
-    user, breaking ties by frequency. Falls back to the session user_id only
-    when it is itself a real (non-guest) identity. Returns None when no real
-    user can be resolved — caller skips the session.
+    ``chat_sessions.user_id`` is written by the server from the authenticated caller. A per-turn ``metadata.user_id`` in
+    ``rows`` is NOT trusted (a client can write one into a row it saves), and a conversation of a caller without an account
+    (``user_filters.is_unidentified``) has no owner - its words are never filed as anyone's memory. ``rows`` is kept in the
+    signature for the callers; it no longer decides the owner.
     """
-    counts: Counter = Counter()
-    most_recent: Optional[str] = None
-    # rows arrive oldest→newest, so the last real user seen wins recency.
-    for r in rows:
-        uid = _user_from_metadata(r["metadata"] if "metadata" in r else None)
-        if uid:
-            counts[uid] += 1
-            most_recent = uid
-    if most_recent:
-        # If one user dominates by count, prefer them; else use most recent.
-        top, n = counts.most_common(1)[0]
-        if n > counts.get(most_recent, 0):
-            return top
-        return most_recent
     if _is_real_user(session_user_id):
         return str(session_user_id)
     return None
@@ -204,10 +172,8 @@ async def _ensure_state_table(conn) -> None:
 async def find_idle_sessions(conn) -> list[dict]:
     """Sessions that have gone idle and carry NEW turns since the last consolidation.
 
-    The owning user is resolved from the per-turn message metadata (auth is recorded
-    per-turn even though chat_sessions.user_id stays 'guest'), falling back to a real
-    chat_sessions.user_id only when present. Sessions with no resolvable real user are
-    skipped. created_at is stored as text → cast to timestamptz for the time math.
+    The owning user is the server-recorded session owner (``_resolve_owner``); a session of a
+    caller without an account has none and is skipped. created_at is stored as text → cast to timestamptz for the time math.
     """
     rows = await conn.fetch(
         """
@@ -228,13 +194,7 @@ async def find_idle_sessions(conn) -> list[dict]:
                s.user_id    AS session_user_id,
                c.last_at    AS last_at,
                c.n          AS n,
-               st.last_consolidated_at AS since,
-               (
-                   SELECT array_agg(m2.metadata ORDER BY m2.created_at::timestamptz)
-                   FROM chat_messages m2
-                   WHERE m2.session_id = c.session_id
-                     AND m2.metadata IS NOT NULL
-               ) AS metas
+               st.last_consolidated_at AS since
         FROM candidate c
         LEFT JOIN chat_sessions s ON s.id = c.session_id
         LEFT JOIN memory_consolidation_state st ON st.session_id = c.session_id
@@ -243,9 +203,7 @@ async def find_idle_sessions(conn) -> list[dict]:
     )
     out: list[dict] = []
     for r in rows:
-        metas = r["metas"] or []
-        meta_rows = [{"metadata": m} for m in metas]
-        owner = _resolve_owner(meta_rows, r["session_user_id"])
+        owner = _resolve_owner([], r["session_user_id"])
         if not owner:
             continue  # no real user → don't know whose memory to write
         out.append({
@@ -402,9 +360,8 @@ async def consolidate_session(session_id: str, user_id: str,
     if len(rows) < MIN_TURNS:
         return 0
 
-    # Re-resolve the owner from per-turn metadata (the session's user_id is the
-    # caller's fallback). Skip if no real user can be determined — we must never
-    # write one user's facts under 'guest' or someone else.
+    # The owner is the server-recorded one (_resolve_owner); skip if there is none — we must
+    # never write one user's facts under 'guest' or someone else.
     owner = _resolve_owner(rows, user_id)
     if not owner:
         logger.debug("idle consolidation: no real user for session=%s — skipped", session_id)

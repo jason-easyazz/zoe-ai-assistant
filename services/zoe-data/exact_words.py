@@ -671,7 +671,7 @@ async def _transcript_candidates(user_id: str, needle: str) -> list[tuple]:
     """The owner's saved user turns (``chat_messages``) that hold ``needle``: ``(id, content, metadata)``. Postgres only; tests replace
     this seam."""
     from db_pool import get_db_ctx  # type: ignore[import]
-    from user_filters import message_owner_expr
+    from user_filters import message_forget_reach_expr as message_owner_expr  # an erase reaches no less than before
     from memory_provenance import off_record_sql
     sql = ("SELECT cm.id, cm.content, cm.metadata FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id "
            "WHERE " + message_owner_expr() + " = ? AND cm.role = 'user' AND " + off_record_sql("cm") + " "
@@ -686,7 +686,7 @@ async def _transcript_rows(user_id: str, ids: list) -> list[tuple]:
     if not ids:
         return []                    # "IN ()" is not SQL
     from db_pool import get_db_ctx  # type: ignore[import]
-    from user_filters import message_owner_expr
+    from user_filters import message_forget_reach_expr as message_owner_expr  # an erase reaches no less than before
     sql = ("SELECT cm.id, cm.content, cm.metadata FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id "
            "WHERE " + message_owner_expr() + " = ? AND cm.role = 'user' AND cm.id IN (" + ", ".join("?" for _ in ids) + ")")
     async with get_db_ctx() as db:

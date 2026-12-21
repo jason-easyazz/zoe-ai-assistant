@@ -1,0 +1,465 @@
+"""Every conversation route identifies the caller the same way, and a conversation is reachable only by its owner.
+
+The rule, by caller class:
+
+* a signed-in account (a member, a child profile, the trusted internal caller acting for a named user): lists, reads, carries on
+  and deletes exactly its OWN conversations, and nothing else - the same as before for a member;
+* a caller WITHOUT an account (the panel's guest sign-in, a device token, no credentials at all): lists nothing, reads / adds to /
+  deletes nothing, and carries on ONLY the conversation its current sitting is in - the sitting is the credential the server
+  issued to that client, so a conversation id replayed from another client, or guessed, is refused;
+* only the server records who wrote a row: an author id a client puts in a saved row is dropped, and the memory passes take a
+  conversation's owner from the server-recorded owner and skip conversations of callers without an account.
+
+Real HTTP through ``routers.chat.router`` with the REAL ``auth.resolve_chat_caller`` (only zoe-auth's session validation is
+faked), the REAL conversation SQL over SQLite, and the REAL ownership expression. The brain turn itself is replaced at its far
+edge (``locked_chat_stream``): what is asserted is which conversation a turn was allowed to enter. Every user, id and word is
+invented.
+
+Negative controls (run by hand when written): the refusal cases were run against an export of main (all red there; every
+control case green there), and with ``resolve_chat_caller``'s accountless marking removed (the refusals go red again).
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+for p in (ROOT, ROOT / "tests"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+import auth  # noqa: E402
+import db_pool  # noqa: E402
+import routers.chat as chat_router  # noqa: E402
+import routers.panel_auth as panel_auth  # noqa: E402
+import user_filters  # noqa: E402
+
+pytestmark = pytest.mark.ci_safe
+
+A, B, KID = "member-ada", "member-bo", "kid-cy"
+SID_A, SID_B, SID_KID = "sid-ada-7f3e", "sid-bo-91c2", "sid-cy-44d0"
+SITTING_1, SITTING_2 = "sid-guest-sitting-one-5be1", "sid-guest-sitting-two-0c7a"
+TOKEN = "tok-internal-test"
+NAMED = "test_owner_0a1b2c"          # the trusted internal caller acts for this invented id
+PANEL_TOKEN = "tok-hall-panel-test"
+
+MEMBER_A = {"X-Session-ID": SID_A}
+MEMBER_B = {"X-Session-ID": SID_B}
+CHILD = {"X-Session-ID": SID_KID}
+GUEST_1 = {"X-Session-ID": SITTING_1}
+GUEST_2 = {"X-Session-ID": SITTING_2}
+NOBODY: dict = {}
+PANEL = {"X-Device-Token": PANEL_TOKEN}
+INTERNAL = {"X-Internal-Token": TOKEN, "X-Zoe-User-Id": NAMED}
+
+ACCOUNTLESS = {"guest-sitting-1": GUEST_1, "guest-sitting-2": GUEST_2, "no-credentials": NOBODY, "panel-token": PANEL}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(sep=" ")
+
+
+class _Cur:
+    def __init__(self, cur):
+        self._rows = cur.fetchall() if cur.description else []
+
+    async def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    async def fetchall(self):
+        return list(self._rows)
+
+
+class Db:
+    """The AsyncpgCompat surface the chat routes use, over synchronous SQLite (``NOW()::text`` is the one Postgres-only bit)."""
+
+    def __init__(self, path):
+        self.con = sqlite3.connect(str(path), check_same_thread=False)
+        self.con.row_factory = sqlite3.Row
+        self.con.create_function("NOW", 0, _now)
+        self.con.executescript(
+            """
+            CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, role TEXT);
+            CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'New Chat',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                metadata TEXT);
+            CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+                metadata TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO users (id, name, role) VALUES ('member-ada', 'Ada', 'member'), ('member-bo', 'Bo', 'member'),
+                ('kid-cy', 'Cy', 'member'), ('guest', 'guest', 'member');
+            INSERT INTO chat_sessions (id, user_id, title) VALUES ('web_ada00001', 'member-ada', 'Ada plans'),
+                ('web_bo000001', 'member-bo', 'Bo plans'), ('web_cy000001', 'kid-cy', 'Cy plans'),
+                ('ask_legacy01', 'guest', 'Old unsigned chat');
+            INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES
+                ('m-a1', 'web_ada00001', 'user', 'invented words of ada', NULL),
+                ('m-b1', 'web_bo000001', 'user', 'invented words of bo', NULL),
+                ('m-c1', 'web_cy000001', 'user', 'invented words of cy', NULL),
+                ('m-g1', 'ask_legacy01', 'user', 'invented unsigned words', '{"user_id": "member-ada"}'),
+                ('m-g2', 'ask_legacy01', 'assistant', 'invented reply', NULL);
+            """
+        )
+        self.con.commit()
+
+    async def execute(self, sql, params=()):
+        return _Cur(self.con.execute(sql.replace("NOW()::text", "NOW()"), tuple(params or ())))
+
+    async def execute_fetchall(self, sql, params=()):
+        return await (await self.execute(sql, params)).fetchall()
+
+    async def commit(self):
+        self.con.commit()
+
+    def sessions(self, owner=None):
+        sql, args = "SELECT id FROM chat_sessions", ()
+        if owner is not None:
+            sql, args = sql + " WHERE user_id = ?", (owner,)
+        return sorted(r[0] for r in self.con.execute(sql, args))
+
+    def messages(self, session_id):
+        return [dict(r) for r in self.con.execute(
+            "SELECT id, role, content, metadata FROM chat_messages WHERE session_id = ? ORDER BY id", (session_id,))]
+
+    def snapshot(self):
+        return (self.con.execute("SELECT * FROM chat_sessions ORDER BY id").fetchall(),
+                self.con.execute("SELECT * FROM chat_messages ORDER BY id").fetchall())
+
+    def age(self, session_id, minutes):
+        when = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(sep=" ")
+        self.con.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (when, session_id))
+        self.con.commit()
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    d = Db(tmp_path / "chat.db")
+
+    @asynccontextmanager
+    async def _ctx():
+        yield d
+
+    async def _gen():
+        yield d
+
+    monkeypatch.setattr(chat_router, "get_db_ctx", _ctx)
+    monkeypatch.setattr(chat_router, "get_db", _gen)
+    monkeypatch.setattr(db_pool, "get_db_ctx", _ctx)
+    return d
+
+
+@pytest.fixture
+def turns(monkeypatch):
+    """The brain turn's far edge: records which conversation each allowed turn entered, and as whom."""
+    seen: list[tuple[str, str]] = []
+
+    async def _stream(message, session_id, user, **_kw):
+        seen.append((session_id, user["user_id"]))
+        yield f"data: {json.dumps({'type': 'RUN_STARTED', 'threadId': session_id})}\n\n"
+
+    async def _never(*_a, **_k):
+        return False
+
+    monkeypatch.setattr(chat_router, "locked_chat_stream", _stream)
+    monkeypatch.setattr(chat_router.panel_principal, "mark_if_panel", _never)
+    monkeypatch.setattr(chat_router.panel_principal, "record_turn_home_control", _never)
+    return seen
+
+
+@pytest.fixture(autouse=True)
+def _auth(monkeypatch):
+    monkeypatch.setattr(auth, "_UNAUTH_ROLE", "guest")
+    monkeypatch.setattr(auth, "_ZOE_INTERNAL_TOKEN", TOKEN)
+    monkeypatch.delenv("ZOE_DEVICE_TOKEN_BINDS_MEMBER", raising=False)
+    monkeypatch.delenv("ZOE_STICKY_SESSION_MINUTES", raising=False)
+    monkeypatch.delenv("ZOE_PERMISSIONS", raising=False)
+    auth._session_cache.clear()
+    accounts = {SID_A: (A, "user"), SID_B: (B, "user"), SID_KID: (KID, "child"),
+                SITTING_1: ("guest", "guest"), SITTING_2: ("guest", "guest")}
+
+    async def _validate(session_id):
+        if session_id not in accounts:
+            return None
+        uid, role = accounts[session_id]
+        return {"user_id": uid, "role": role, "username": uid, "permissions": []}
+
+    monkeypatch.setattr(auth, "_validate_with_auth_service", _validate)
+    monkeypatch.setitem(panel_auth._token_cache, panel_auth._hash_token(PANEL_TOKEN),
+                        {"panel_id": "hall-panel", "role": "voice-daemon", "expires_at": None, "revoked": 0})
+    yield
+    auth._session_cache.clear()
+
+
+def _client():
+    app = FastAPI()
+    app.include_router(chat_router.router)
+    return TestClient(app)
+
+
+def _ids(resp):
+    assert resp.status_code == 200, resp.text
+    return sorted(s["id"] for s in resp.json()["sessions"])
+
+
+def _send(client, headers, session_id=None):
+    body = {"message": "invented question"}
+    if session_id:
+        body["session_id"] = session_id
+    return client.post("/api/chat/", json=body, headers=headers)
+
+
+# ── listing ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("headers, own", [(MEMBER_A, ["web_ada00001"]), (MEMBER_B, ["web_bo000001"]), (CHILD, ["web_cy000001"])])
+def test_an_account_lists_exactly_its_own_conversations(db, headers, own):
+    assert _ids(_client().get("/api/chat/sessions/", headers=headers)) == own
+
+
+@pytest.mark.parametrize("who", sorted(ACCOUNTLESS))
+def test_a_caller_without_an_account_lists_nothing(db, who):
+    assert db.sessions(owner="guest") == ["ask_legacy01"]          # control: there IS a stored shared-identity conversation
+    assert _ids(_client().get("/api/chat/sessions/", headers=ACCOUNTLESS[who])) == []
+
+
+# ── reading, adding to, deleting someone else's ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("who", sorted(ACCOUNTLESS))
+@pytest.mark.parametrize("target", ["ask_legacy01", "web_ada00001"])
+def test_a_caller_without_an_account_reads_adds_to_and_deletes_nothing(db, who, target):
+    c, h, before = _client(), ACCOUNTLESS[who], db.snapshot()
+    assert c.get(f"/api/chat/sessions/{target}/messages/", headers=h).status_code == 403
+    assert c.post(f"/api/chat/sessions/{target}/messages/", json={"role": "user", "content": "planted"},
+                  headers=h).status_code == 403
+    assert c.delete(f"/api/chat/sessions/{target}", headers=h).status_code == 403
+    assert c.post("/api/chat/sessions/", json={"title": "x"}, headers=h).status_code == 403
+    assert db.snapshot() == before
+
+
+def test_an_account_reads_its_own_but_not_anothers(db):
+    c = _client()
+    own = c.get("/api/chat/sessions/web_ada00001/messages/", headers=MEMBER_A).json()
+    assert [m["content"] for m in own["messages"]] == ["invented words of ada"]          # control
+    for target in ("web_bo000001", "web_cy000001", "ask_legacy01"):
+        assert c.get(f"/api/chat/sessions/{target}/messages/", headers=MEMBER_A).json() == {"messages": [], "count": 0}
+
+
+def test_an_account_deletes_its_own_but_not_anothers(db):
+    c = _client()
+    for target in ("web_bo000001", "web_cy000001", "ask_legacy01"):
+        before = db.snapshot()
+        assert c.delete(f"/api/chat/sessions/{target}", headers=MEMBER_A).json()["status"] == "error"
+        assert db.snapshot() == before
+    assert c.delete("/api/chat/sessions/web_ada00001", headers=MEMBER_A).json() == {"status": "ok"}      # control
+    assert "web_ada00001" not in db.sessions() and db.messages("web_ada00001") == []
+
+
+def test_an_account_cannot_add_to_anothers_conversation(db):
+    c = _client()
+    r = c.post("/api/chat/sessions/web_bo000001/messages/", json={"role": "user", "content": "planted"}, headers=MEMBER_A)
+    assert r.json()["status"] == "error" and len(db.messages("web_bo000001")) == 1
+    r = c.post("/api/chat/sessions/web_ada00001/messages/", json={"role": "user", "content": "more"}, headers=MEMBER_A)
+    assert r.json()["status"] == "ok" and len(db.messages("web_ada00001")) == 2                     # control
+
+
+# ── carrying on a conversation (the send route) ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("who", sorted(ACCOUNTLESS))
+@pytest.mark.parametrize("target", ["ask_legacy01", "web_ada00001"])
+def test_a_caller_without_an_account_cannot_carry_on_a_stored_conversation(db, turns, who, target):
+    before = db.snapshot()
+    assert _send(_client(), ACCOUNTLESS[who], target).status_code == 403
+    assert turns == [] and db.snapshot() == before
+
+
+def test_an_accountless_sitting_carries_on_only_its_own_conversation(db, turns):
+    c = _client()
+    assert _send(c, GUEST_1).status_code == 200
+    (thread, as_whom), = turns
+    assert thread not in ("ask_legacy01",) and as_whom == "guest"
+    assert _send(c, GUEST_1, thread).status_code == 200 and turns[-1] == (thread, "guest")     # control: the same sitting
+
+    before = db.snapshot()
+    for replay in (GUEST_2, NOBODY, PANEL):                       # the id replayed from another client
+        assert _send(c, replay, thread).status_code == 403
+    assert len(turns) == 2 and db.snapshot() == before
+
+
+def test_a_guessed_conversation_id_is_refused_and_a_new_id_is_bound_to_its_sitting(db, turns):
+    c = _client()
+    assert _send(c, GUEST_2, "ask_guessed1").status_code == 200        # an id nobody holds: a NEW conversation for sitting 2
+    assert _send(c, GUEST_1, "ask_guessed1").status_code == 403        # ... which sitting 1 cannot then enter
+    assert [t for t, _ in turns] == ["ask_guessed1"]
+
+
+def test_a_sitting_conversation_expires_after_the_sitting_window(db, turns):
+    c = _client()
+    assert _send(c, GUEST_1).status_code == 200
+    thread = turns[0][0]
+    db.age(thread, 21)                                                  # quiet for longer than the 20-minute window
+    assert _send(c, GUEST_1, thread).status_code == 403
+    db.age(thread, 5)
+    assert _send(c, GUEST_1, thread).status_code == 200                 # control: inside the window
+
+
+def test_a_caller_with_no_credentials_never_returns_to_a_conversation(db, turns):
+    c = _client()
+    assert _send(c, NOBODY).status_code == 200
+    thread = turns[0][0]
+    assert _send(c, NOBODY, thread).status_code == 403                  # nothing the server issued: a sitting of one turn
+
+
+@pytest.mark.parametrize("headers, uid, own, other", [(MEMBER_A, A, "web_ada00001", "web_bo000001"),
+                                                     (CHILD, KID, "web_cy000001", "web_ada00001")])
+def test_an_account_carries_on_its_own_conversation_and_no_one_elses(db, turns, headers, uid, own, other):
+    c = _client()
+    assert _send(c, headers, own).status_code == 200 and turns == [(own, uid)]     # control: unchanged
+    before = db.snapshot()
+    assert _send(c, headers, other).status_code == 403 and len(turns) == 1 and db.snapshot() == before
+
+
+# ── only the server records who wrote a row ─────────────────────────────────────────────────────────────────────────────────
+
+def test_a_client_supplied_author_id_is_dropped(db):
+    meta = {"user_id": B, "speaker_id": "spk-9", "Author": B, "speaker_verified": True, "note": "kept"}
+    r = _client().post("/api/chat/sessions/web_ada00001/messages/",
+                       json={"role": "user", "content": "invented line", "metadata": meta}, headers=MEMBER_A)
+    assert r.json()["status"] == "ok"
+    saved = json.loads(next(m for m in db.messages("web_ada00001") if m["content"] == "invented line")["metadata"])
+    assert saved.get("note") == "kept" and "traffic_class" in saved                         # control: the rest is kept
+    assert not {"user_id", "speaker_id", "Author", "speaker_verified"} & set(saved)
+
+
+def _owners(db):
+    sql = ("SELECT cm.id, " + user_filters.message_owner_expr()
+           + " FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id ORDER BY cm.id")
+    return dict(db.con.execute(sql).fetchall())
+
+
+def test_the_owner_of_a_row_is_the_server_recorded_owner(db):
+    db.con.execute("INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES "
+                   "('m-a2', 'web_ada00001', 'user', 'planted', '{\"user_id\": \"member-bo\"}')")
+    db.con.execute("INSERT INTO chat_sessions (id, user_id, metadata) VALUES ('ask_sit00001', 'guest', '{\"sitting\": \"ab\"}'),"
+                   " ('ask_gid00001', 'guest-7e1f', NULL)")
+    db.con.execute("INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES "
+                   "('m-s1', 'ask_sit00001', 'user', 'x', '{\"user_id\": \"member-ada\"}'),"
+                   " ('m-s2', 'ask_gid00001', 'user', 'x', '{\"user_id\": \"member-ada\"}')")
+    owners = _owners(db)
+    assert owners["m-a1"] == A and owners["m-b1"] == B and owners["m-c1"] == KID                 # control: real owners
+    assert owners["m-a2"] == A                         # a row claiming another member is still the conversation owner's
+    assert owners["m-g1"] is None and owners["m-s1"] is None and owners["m-s2"] is None          # accountless: nobody's
+
+
+# ── the trusted internal caller acting for a named user ─────────────────────────────────────────────────────────────────────
+
+def test_the_trusted_internal_caller_lists_and_deletes_the_named_users_conversations(db, turns):
+    c = _client()
+    assert _send(c, INTERNAL, "ask_named001").status_code == 200 and turns == [("ask_named001", NAMED)]
+    assert _ids(c.get("/api/chat/sessions/", headers=INTERNAL)) == ["ask_named001"]
+    assert c.delete("/api/chat/sessions/ask_named001", headers=INTERNAL).json() == {"status": "ok"}
+    assert _ids(c.get("/api/chat/sessions/", headers=INTERNAL)) == [] and "ask_named001" not in db.sessions()
+    # control: the same named id WITHOUT the internal token is ignored - an accountless caller, which lists nothing
+    assert _send(c, INTERNAL, "ask_named002").status_code == 200
+    assert _ids(c.get("/api/chat/sessions/", headers={"X-Zoe-User-Id": NAMED})) == []
+    assert c.delete("/api/chat/sessions/ask_named002", headers={"X-Zoe-User-Id": NAMED}).status_code == 403
+    assert "ask_named002" in db.sessions(owner=NAMED)
+
+
+# ── memory passes ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+class _IdleConn:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def fetch(self, _sql, *_args):
+        return self.rows
+
+
+def test_idle_consolidation_takes_the_server_recorded_owner_and_skips_accountless(monkeypatch):
+    import asyncio
+
+    import memory_idle_consolidation as mic
+
+    planted = [json.dumps({"user_id": B})]
+    rows = [{"session_id": "web_ada00001", "session_user_id": A, "last_at": None, "n": 4, "since": None, "metas": planted},
+            {"session_id": "ask_legacy01", "session_user_id": "guest", "last_at": None, "n": 4, "since": None,
+             "metas": [json.dumps({"user_id": A})]},
+            {"session_id": "ask_gid00001", "session_user_id": "guest-7e1f", "last_at": None, "n": 4, "since": None,
+             "metas": [json.dumps({"user_id": A})]},
+            {"session_id": "web_cy000001", "session_user_id": KID, "last_at": None, "n": 4, "since": None, "metas": []}]
+    found = asyncio.run(mic.find_idle_sessions(_IdleConn(rows)))
+    assert [(s["session_id"], s["user_id"]) for s in found] == [("web_ada00001", A), ("web_cy000001", KID)]
+
+
+def test_the_night_self_review_takes_the_server_recorded_owner_only():
+    import self_review
+
+    rows = [{"id": "r1", "session_id": "ask_sit00001", "role": "user", "content": "x", "ts": 1.0, "owner": None,
+             "metadata": json.dumps({"user_id": A})},
+            {"id": "r2", "session_id": "web_ada00001", "role": "user", "content": "y", "ts": 2.0, "owner": A,
+             "metadata": json.dumps({"user_id": B})}]
+    assert [t.user_id for t in self_review.pair_rows(rows)] == ["guest", A]
+
+
+# ── one identity for every conversation route (the route table itself) ─────────────────────────────────────────────────────
+
+def _resolves_with(route: APIRoute, dep) -> bool:
+    stack = list(route.dependant.dependencies)
+    while stack:
+        d = stack.pop()
+        if d.call is dep:
+            return True
+        stack.extend(d.dependencies)
+    return False
+
+
+def test_every_conversation_route_uses_the_one_caller_identity():
+    routes = [r for r in chat_router.router.routes if isinstance(r, APIRoute) and r.path.startswith("/api/chat")]
+    assert len(routes) >= 10, [r.path for r in routes]          # the table really was read
+    assert {"/api/chat/", "/api/chat/sessions/", "/api/chat/sessions/{session_id}/messages/",
+            "/api/chat/sessions/{session_id}"} <= {r.path for r in routes}
+    off = [f"{sorted(r.methods)} {r.path}" for r in routes if not _resolves_with(r, auth.resolve_chat_caller)]
+    assert not off, off
+
+
+def test_the_route_table_check_sees_a_route_on_another_identity():
+    from fastapi import Depends
+
+    app = FastAPI()
+
+    @app.get("/api/chat/elsewhere")
+    async def _elsewhere(user: dict = Depends(auth.get_current_user)):
+        return user
+
+    route = next(r for r in app.routes if isinstance(r, APIRoute) and r.path == "/api/chat/elsewhere")
+    assert not _resolves_with(route, auth.resolve_chat_caller)
+    assert _resolves_with(route, auth.get_current_user)
+
+
+# ── room voice is out of scope: its carry-over is exactly main's (owner decision 2026-12-20, pending his panel test) ──────────
+
+def test_room_voice_carry_over_is_unchanged(db, monkeypatch):
+    """Two different speakers at one panel inside its session window share one voice conversation with the per-speaker setting
+    off, and the second speaker's turn loads that conversation's last three turns. Measured on main; this change leaves it."""
+    import asyncio
+
+    from routers import voice_tts
+
+    monkeypatch.delenv("ZOE_VOICE_SESSION_PER_SPEAKER", raising=False)
+    monkeypatch.setattr(voice_tts, "_VOICE_SESSIONS", {})
+    first = voice_tts._get_or_create_voice_session("hall-panel")
+    second = voice_tts._get_or_create_voice_session("hall-panel")
+    assert first == second
+    db.con.execute("INSERT INTO chat_sessions (id, user_id) VALUES (?, ?)", (first, A))
+    for i, (role, text) in enumerate([("user", "t1"), ("assistant", "t2"), ("user", "t3"), ("assistant", "t4")]):
+        db.con.execute("INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
+                       (f"v{i}", first, role, text, f"2026-12-22 00:00:0{i}"))
+    db.con.commit()
+    history = asyncio.run(voice_tts._load_voice_history(second, limit=3))
+    assert [h["content"] for h in history] == ["t2", "t3", "t4"]
