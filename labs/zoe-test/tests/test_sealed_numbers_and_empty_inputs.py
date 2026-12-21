@@ -32,9 +32,9 @@ def _score(tmp_path, records, voice=None, first=None):
     man.write_text(json.dumps(m))
     out = tmp_path / "o"
     out.mkdir()
-    if records is not None:
-        (out / "results.jsonl").write_text("".join(json.dumps({**r, "seal": m["set_sha256"]}) + "\n"
-                                                   for r in records))
+    # records None = an existing but EMPTY results file (accepted); a missing file is refused (tests below)
+    (out / "results.jsonl").write_text("".join(json.dumps({**r, "seal": m["set_sha256"]}) + "\n"
+                                               for r in (records or [])))
     argv = ["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out),
             "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")]
     for opt, payload, name in (("--voice", voice, "v.json"), ("--first-sound", first, "f.json")):
@@ -165,6 +165,8 @@ def test_an_unknown_shape_is_refused_never_imported_as_empty(tmp_path, capsys, o
     man.write_text(json.dumps(checks.build_manifest(CASES, "t")))
     f = tmp_path / "in.json"
     f.write_text(json.dumps(payload))
+    (tmp_path / "none").mkdir()
+    (tmp_path / "none" / "results.jsonl").write_text("")
     rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(tmp_path / "none"),
                       opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
     assert rc == runner.INPUT_REFUSED and not (tmp_path / "c.md").exists()
@@ -181,6 +183,8 @@ def test_a_missing_or_unreadable_instrument_file_is_refused(tmp_path, opt):
     man = tmp_path / "m.json"
     man.write_text(json.dumps(checks.build_manifest(CASES, "t")))
     (tmp_path / "bad.json").write_text("{not json")
+    (tmp_path / "none").mkdir()
+    (tmp_path / "none" / "results.jsonl").write_text("")
     for f in (tmp_path / "missing.json", tmp_path / "bad.json"):
         rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(tmp_path / "none"),
                           opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
@@ -190,3 +194,44 @@ def test_a_missing_or_unreadable_instrument_file_is_refused(tmp_path, opt):
 def test_control_a_real_shaped_voice_file_imports(tmp_path):
     md, card = _score(tmp_path, BASE, voice=VOICE)
     assert card["voice_replay"]["n"] == 2
+
+
+# ── a missing --runs input is refused, never silently skipped ──────────────────────────────────────────────────────
+
+def _runs_box(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    (sealed / "cases.json").write_text(json.dumps(CASES))
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps(checks.build_manifest(CASES, "t")))
+    return sealed, man
+
+
+def _score_runs(tmp_path, sealed, man, runs):
+    md, js = tmp_path / "c.md", tmp_path / "c.json"
+    rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(runs),
+                      "--md", str(md), "--json", str(js)])
+    return rc, md, js
+
+
+@pytest.mark.parametrize("make", ["missing-dir", "dir-without-results"])
+def test_a_missing_runs_input_is_refused_before_any_scorecard(tmp_path, capsys, make):
+    sealed, man = _runs_box(tmp_path)
+    runs = tmp_path / "Zorblatt-runs"
+    if make == "dir-without-results":
+        runs.mkdir()
+    rc, md, js = _score_runs(tmp_path, sealed, man, runs)
+    cap = capsys.readouterr()
+    assert rc == runner.RUNS_MISSING == 2 and not md.exists() and not js.exists()
+    assert runner.REASONS["runs_input_missing"] in cap.err
+    assert str(tmp_path) not in cap.out + cap.err and "zorblatt" not in (cap.out + cap.err).lower()
+
+
+def test_control_an_existing_empty_results_file_is_accepted(tmp_path):
+    sealed, man = _runs_box(tmp_path)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "results.jsonl").write_text("")
+    rc, md, js = _score_runs(tmp_path, sealed, man, runs)
+    assert rc == 0 and md.exists() and json.loads(js.read_text())["labels"] == []

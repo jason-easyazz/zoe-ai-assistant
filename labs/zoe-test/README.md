@@ -234,7 +234,8 @@ string reaches a scorecard or stdout unshaped: labels (`[a-z0-9-]{1,32}`, else `
 (fixed set), made-up user ids (`demo_ztest_<8 hex>`, else hashed), families, origins, `covers`, revisions (hex),
 check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write is read up to that line; the cut is reported
 under NOT CLEANED UP and never scored (a resume replaces the partial line by an interrupted-write marker and re-runs
-that case); an unreadable line before the end refuses (exit 2). Overlapping `--runs` inputs are refused (exit 2) before any aggregation: the same directory twice (by any path), or two
+that case); an unreadable line before the end refuses (exit 2). A `--runs` input that is missing, or holds no `results.jsonl`, is refused (exit 2) before any scorecard is written; an
+existing but empty results file is accepted. Overlapping `--runs` inputs are refused (exit 2) before any aggregation: the same directory twice (by any path), or two
 inputs holding the same result (label, case, sealed set and revision), which would count a measurement twice. `--first-sound` accepts the instrument's own file (`measure_first_sound.py --json`: `when` + `summary` with
 `brain_turns` and a nested `median_s`) and the hand-made summary (`measured_at` + `medians`); `--voice` accepts the
 probe's result file (a `clip_results` list). A missing, unreadable or unknown-shape file is refused (exit 2), never

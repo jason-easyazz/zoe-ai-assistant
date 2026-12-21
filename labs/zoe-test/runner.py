@@ -60,6 +60,7 @@ REASONS = {
     "forget_raised": "a memory forget call raised an exception",
     "second_forget_nonzero": "the second forget still removed memory rows",
     "interrupted": "interrupted mid-case (no final record): memory and chat may remain",
+    "runs_input_missing": "a --runs input is missing or holds no results file",
     "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
                        "are unknown; memory and chat may remain",
 }
@@ -573,6 +574,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
 
 LIVE_GATE = "#3125"   # mirrors live.LIVE_RUNS_WAIT_FOR (checked by a test)
 RUNS_OVERLAP = 2
+RUNS_MISSING = 2
 RESULTS_CORRUPT = 2
 INPUT_REFUSED = 2
 HOUSEHOLD_HALT = 4
@@ -869,8 +871,10 @@ def cmd_score(a) -> int:
             return RUNS_OVERLAP
         seen_dirs.add(d)
         p = Path(rd) / "results.jsonl"
-        if not p.exists():
-            continue
+        if not p.is_file():
+            # a misspelled or empty-handed --runs input must never quietly shrink the evidence
+            print(f"REFUSED: {REASONS['runs_input_missing']}; nothing was scored", file=sys.stderr)
+            return RUNS_MISSING
         try:
             raw, partial = read_results(p)
         except ResultsCorrupt:
