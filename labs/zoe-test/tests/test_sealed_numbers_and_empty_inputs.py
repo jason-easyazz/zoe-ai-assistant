@@ -114,3 +114,79 @@ def test_zero_n_in_every_family_and_an_empty_second_pass_still_render(tmp_path):
         assert [(fams[f]["n"], fams[f]["passed"]) for f in "abc"] == [(0, 0), (0, 0), (0, 0)]
     assert [x["id"] for x in card["families"]["p1"]["c"]["not_run"]] == ["s0"]
     assert [x["id"] for x in card["families"]["p2"]["c"]["errors"]] == ["s1"]
+
+
+# ── instrument files: the instrument's own shape, the summary shape, and nothing else ─────────────────────────────
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+def _instrument_file():
+    """A first-sound file in the instrument's OWN shape: the per-shape summary comes from its summarize()."""
+    sys.path.insert(0, str(REPO / "scripts" / "perf"))
+    import measure_first_sound as mfs
+    rows = [{"cond": "now", "shape": "chat", "path": "brain", "first_audio_s": a, "first_sound_s": s}
+            for a, s in ((2.0, 2.5), (3.0, 3.5), (4.0, 4.5))]
+    summary = mfs.summarize(rows)
+    return {"when": "2026-12-21T14:27:43", "conditions": {"now": {}}, "summary": summary, "rows": rows}, summary
+
+
+def test_the_instruments_own_file_yields_its_medians(tmp_path):
+    payload, summary = _instrument_file()
+    md, card = _score(tmp_path, BASE, first=payload)
+    got = card["first_sound"]["medians"]["now/chat"]
+    assert got == {"n": summary["now/chat"]["brain_turns"],
+                   "first_sound_s": summary["now/chat"]["median_s"]["first_sound_s"],
+                   "first_audio_s": summary["now/chat"]["median_s"]["first_audio_s"]}
+    assert got == {"n": 3, "first_sound_s": 3.5, "first_audio_s": 3.0}
+    assert "| now/chat | 3 | 3.5 | 3.0 |" in md
+
+
+def test_control_the_summary_shape_still_imports(tmp_path):
+    md, card = _score(tmp_path, BASE, first={"measured_at": "2026-12-21T14:23", "medians": {
+        "now/all": {"n": 32, "first_sound_s": 3.51, "first_audio_s": 2.697}}})
+    assert card["first_sound"]["medians"]["now/all"]["n"] == 32 and "| now/all | 32 | 3.51 | 2.697 |" in md
+
+
+@pytest.mark.parametrize("opt,payload", [
+    ("--first-sound", {"results": [1, 2]}),
+    ("--first-sound", {"summary": {"now/chat": {"p50": 3}}}),
+    ("--first-sound", ["not", "a", "dict"]),
+    ("--voice", {"clips": []}),
+    ("--voice", {"clip_results": "none"}),
+    ("--voice", [1, 2]),
+])
+def test_an_unknown_shape_is_refused_never_imported_as_empty(tmp_path, capsys, opt, payload):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    (sealed / "cases.json").write_text(json.dumps(CASES))
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps(checks.build_manifest(CASES, "t")))
+    f = tmp_path / "in.json"
+    f.write_text(json.dumps(payload))
+    rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(tmp_path / "none"),
+                      opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
+    assert rc == runner.INPUT_REFUSED and not (tmp_path / "c.md").exists()
+    err = capsys.readouterr().err
+    assert "REFUSED" in err and str(tmp_path) not in err
+
+
+@pytest.mark.parametrize("opt", ["--voice", "--first-sound"])
+def test_a_missing_or_unreadable_instrument_file_is_refused(tmp_path, opt):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    (sealed / "cases.json").write_text(json.dumps(CASES))
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps(checks.build_manifest(CASES, "t")))
+    (tmp_path / "bad.json").write_text("{not json")
+    for f in (tmp_path / "missing.json", tmp_path / "bad.json"):
+        rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(tmp_path / "none"),
+                          opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
+        assert rc == runner.INPUT_REFUSED and not (tmp_path / "c.md").exists()
+
+
+def test_control_a_real_shaped_voice_file_imports(tmp_path):
+    md, card = _score(tmp_path, BASE, voice=VOICE)
+    assert card["voice_replay"]["n"] == 2

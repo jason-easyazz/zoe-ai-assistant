@@ -491,6 +491,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
 
 LIVE_GATE = "#3125"   # mirrors live.LIVE_RUNS_WAIT_FOR (checked by a test)
 RUNS_OVERLAP = 2
+INPUT_REFUSED = 2
 HOUSEHOLD_HALT = 4
 CLEANUP_FAILED = 5
 LIVE_REFUSED = 6
@@ -557,16 +558,28 @@ def _shaped(value, pattern) -> str | None:
     return value if isinstance(value, str) and pattern.match(value) else None
 
 
-def import_voice(path: Path | None) -> dict[str, Any] | None:
-    """The voice replay result file. Only shaped fields reach the scorecard: verdict words, hex clip ids and commit,
-    a timestamp, counts. The file's name and any free text in it are dropped."""
-    if not path or not path.exists():
-        return None
+class InputShapeError(Exception):
+    """An instrument file given on the command line that is missing, unreadable or of an unknown shape. Never imported
+    as empty: score refuses (exit 2) with a fixed message."""
+
+
+def _read_json(path: Path) -> Any:
     try:
-        d = json.loads(path.read_text())
+        return json.loads(Path(path).read_text())
     except (OSError, ValueError):
+        raise InputShapeError("unreadable")
+
+
+def import_voice(path: Path | None) -> dict[str, Any] | None:
+    """The voice replay result file (scripts/maintenance/voice_regression_probe.py output: a ``clip_results`` list of
+    per-clip rows). Only shaped fields reach the scorecard: verdict words, hex clip ids and commit, a timestamp, counts;
+    the file's name and any free text in it are dropped. A missing, unreadable or unknown-shape file is REFUSED."""
+    if not path:
         return None
-    clips = d.get("clip_results") or []
+    d = _read_json(path)
+    if not isinstance(d, dict) or not isinstance(d.get("clip_results"), list):
+        raise InputShapeError("voice")
+    clips = d["clip_results"]
     rows = [{"id": _shaped(c.get("clip_id"), _CLIP_RE),
              "verdict": c.get("verdict") if c.get("verdict") in VOICE_VERDICTS else "other",
              "route_check": c.get("result") if c.get("result") in ROUTE_RESULTS else "other",
@@ -586,23 +599,41 @@ def import_voice(path: Path | None) -> dict[str, Any] | None:
 
 
 _KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
-_COND_RE = re.compile(r"^[a-z_]{1,16}/[a-z_]{1,16}$")
+_COND_RE = re.compile(r"^[a-z_+\-]{1,24}/[a-z_]{1,16}$")
+
+
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
 def import_first_sound(path: Path | None) -> dict[str, Any] | None:
-    """The first-sound summary file: shaped condition names and numbers only; its name and its free text are dropped."""
-    if not path or not path.exists():
+    """First-sound numbers, from either shape:
+      * the instrument's own file (scripts/perf/measure_first_sound.py --json): ``when`` and ``summary``, each
+        condition/shape holding ``brain_turns`` and a nested ``median_s``;
+      * the hand-made summary file: ``measured_at`` and ``medians`` with ``n`` / ``first_sound_s`` / ``first_audio_s``.
+    Shaped condition names and numbers only; the file's name and free text are dropped. Anything else is REFUSED."""
+    if not path:
         return None
-    try:
-        d = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    meds = {}
-    for k, m in (d.get("medians") or {}).items():
-        if _shaped(k, _COND_RE) and isinstance(m, dict):
-            meds[k] = {f: m.get(f) for f in ("n", "first_sound_s", "first_audio_s")
-                       if isinstance(m.get(f), (int, float)) and not isinstance(m.get(f), bool)}
-    return {"measured_at": _shaped(d.get("measured_at"), _TS_RE), "medians": meds}
+    d = _read_json(path)
+    if not isinstance(d, dict):
+        raise InputShapeError("first-sound")
+    meds: dict[str, Any] = {}
+    if isinstance(d.get("summary"), dict) and all(isinstance(v, dict) and isinstance(v.get("median_s"), dict)
+                                                  for v in d["summary"].values()):
+        for k, v in d["summary"].items():
+            if _shaped(k, _COND_RE):
+                ms = v["median_s"]
+                meds[k] = {"n": _num(v.get("brain_turns")), "first_sound_s": _num(ms.get("first_sound_s")),
+                           "first_audio_s": _num(ms.get("first_audio_s"))}
+        when = d.get("when")
+    elif isinstance(d.get("medians"), dict) and all(isinstance(v, dict) for v in d["medians"].values()):
+        for k, m in d["medians"].items():
+            if _shaped(k, _COND_RE):
+                meds[k] = {f: _num(m.get(f)) for f in ("n", "first_sound_s", "first_audio_s")}
+        when = d.get("measured_at")
+    else:
+        raise InputShapeError("first-sound")
+    return {"measured_at": _shaped(when, _TS_RE), "medians": meds}
 
 
 def safe_reason(why: str | None) -> str:
@@ -682,6 +713,14 @@ def cmd_score(a) -> int:
     except SealError as exc:
         print(f"REFUSED: no verdict, the sealed set does not match the manifest: {exc}", file=sys.stderr)
         return SEAL_REFUSED
+    try:
+        voice_in = import_voice(Path(a.voice) if a.voice else None)
+        first_in = import_first_sound(Path(a.first_sound) if a.first_sound else None)
+    except InputShapeError as exc:
+        which = {"voice": "--voice", "first-sound": "--first-sound"}.get(str(exc), "an instrument file")
+        print(f"REFUSED: {which if str(exc) != 'unreadable' else 'an instrument file'} is missing, unreadable or not "
+              "an instrument result of a known shape; nothing was scored", file=sys.stderr)
+        return INPUT_REFUSED
     results: list[dict[str, Any]] = []
     seen_dirs: set[str] = set()
     seen_keys: dict[tuple, int] = {}
@@ -753,8 +792,7 @@ def cmd_score(a) -> int:
                      "count": man["count"] if isinstance(man.get("count"), int) else len(cases)},
             "sealed_by_family": {f: sum(c["family"] == f for c in cases) for f in "abc"},
             "labels": labels, "families": by_label, "variation": variation, "latency": lat,
-            "voice_replay": import_voice(Path(a.voice) if a.voice else None),
-            "first_sound": import_first_sound(Path(a.first_sound) if a.first_sound else None),
+            "voice_replay": voice_in, "first_sound": first_in,
             "cleanup_left": cleanup_left,
             "not_cleaned_up": [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
                                 "why": r["cleanup"].get("why")} for r in results
@@ -791,6 +829,10 @@ def cmd_score(a) -> int:
 
 def _pct(x):
     return "-" if x is None else f"{x * 100:.1f}%"
+
+
+def _dash(x) -> str:
+    return "-" if x is None else str(x)
 
 
 def _ms(x) -> str:
@@ -905,7 +947,7 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
         L.append("| condition | n | first sound s | first audio s |")
         L.append("|---|---|---|---|")
         for k, m in (fs["medians"] or {}).items():
-            L.append(f"| {k} | {m.get('n')} | {m.get('first_sound_s')} | {m.get('first_audio_s')} |")
+            L.append(f"| {k} | {_dash(m.get('n'))} | {_dash(m.get('first_sound_s'))} | {_dash(m.get('first_audio_s'))} |")
         L.append("\nMedians from one run; no interval is possible from a summary of one run.\n")
     else:
         L.append("Voice first sound: not measured tonight.\n")
