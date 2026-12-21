@@ -1311,7 +1311,7 @@ def test_a_failed_queue_sentence_write_leaves_the_template_summary_and_the_retry
     pid = rows_of(env)[0]["id"]
     before = env.db.rows("SELECT summary, summary_source FROM struggle_proposals WHERE id = ?", (pid,))[0]
 
-    async def fake_summarise(items, llm, budget_s=0):
+    async def fake_summarise(items, llm, budget_s=0, **_kw):
         return {pid: "A model sentence."}
     monkeypatch.setattr(sp, "summarise", fake_summarise)
     real = sp.eq.update_text
@@ -1325,6 +1325,20 @@ def test_a_failed_queue_sentence_write_leaves_the_template_summary_and_the_retry
     monkeypatch.setattr(sp.eq, "update_text", real)
     run(sp._write_summaries({}, object(), 1.0))
     assert env.db.rows("SELECT summary, summary_source FROM struggle_proposals WHERE id = ?", (pid,))[0]["summary_source"] == "model"
+
+
+def test_the_night_windows_per_call_bound_reaches_summarise_and_the_default_stays_90(env, monkeypatch):
+    """``run_pass(per_call_s=)`` (the window's scaled ``--per-call-s`` on a slower night model) reaches ``summarise``; without it, main's 90 s and 240 s."""
+    store(*wide())
+    seen = []
+
+    async def fake_summarise(items, llm, budget_s=0, per_call_s=None):
+        seen.append((budget_s, per_call_s))
+        return {}
+    monkeypatch.setattr(sp, "summarise", fake_summarise)
+    run(sp.run_pass(now=NOW, llm=object()))
+    run(sp.run_pass(now=NOW + 60, llm=object(), budget_s=400.0, per_call_s=330.0))
+    assert seen == [(240.0, 90.0), (400.0, 330.0)]
 
 
 def _lock_order_log(env, monkeypatch):

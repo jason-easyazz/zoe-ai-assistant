@@ -79,6 +79,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
     ap.add_argument("--days", type=float, default=0.0)
     ap.add_argument("--min-episodes", type=int, default=0)
     ap.add_argument("--budget-s", type=float, default=240.0)
+    ap.add_argument("--per-call-s", type=float, default=90.0, help="one model call's bound (the night window scales it, with --budget-s, for a slower night model)")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--status", default="")
     ap.add_argument("--kind", default="")
@@ -115,7 +116,7 @@ async def amain(argv: "list[str] | None" = None) -> "tuple[int, dict]":
                            args.prefill_tok_s or 150.0)
         try:
             res = await sp.run_pass(llm=llm, dry_run=args.dry_run, days=args.days or None, min_ep=args.min_episodes or None,
-                                    budget_s=args.budget_s)
+                                    budget_s=args.budget_s, **({"per_call_s": args.per_call_s} if args.per_call_s != 90.0 else {}))
         except Exception as exc:  # noqa: BLE001
             if sp._missing_table(exc):       # migration 0057 has not run yet (deploy order): nothing to do tonight, not a failed night
                 return 0, {"status": "table_missing"}

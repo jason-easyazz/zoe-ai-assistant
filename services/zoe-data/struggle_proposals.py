@@ -1102,7 +1102,7 @@ async def reconcile() -> int:
 # ── the nightly pass ─────────────────────────────────────────────────────────
 
 async def run_pass(*, now: Optional[float] = None, llm: Optional[LLM] = None, dry_run: bool = False,
-                   days: Optional[float] = None, min_ep: Optional[int] = None, budget_s: float = 240.0) -> dict[str, Any]:
+                   days: Optional[float] = None, min_ep: Optional[int] = None, budget_s: float = 240.0, per_call_s: float = 90.0) -> dict[str, Any]:
     """Cluster the last ``days`` of ``struggle_events`` into proposals and (unless ``dry_run``) store them. COUNTS ONLY in the result.
 
     Idempotent: a rerun updates the same proposals by fingerprint. A rejected proposal stays suppressed for ``REJECT_SUPPRESS_DAYS`` and
@@ -1153,7 +1153,7 @@ async def run_pass(*, now: Optional[float] = None, llm: Optional[LLM] = None, dr
         await db.commit()
     # evidence that vanished between the read and the write (a forget racing this pass) is taken back out before anything is summarised
     res["reconciled"] += await reconcile()
-    await _write_summaries(res, llm, budget_s)
+    await _write_summaries(res, llm, budget_s, per_call_s)
     return res
 
 
@@ -1235,7 +1235,7 @@ async def _upsert(db, c: Cluster, old: Optional[dict], now: float, m: str) -> tu
     return counter, old["id"]
 
 
-async def _write_summaries(res: dict, llm: Optional[LLM], budget_s: float) -> None:
+async def _write_summaries(res: dict, llm: Optional[LLM], budget_s: float, per_call_s: float = 90.0) -> None:
     """Ask the night model for a one-sentence rewording of each proposal still on its template (live ones only), validate, store."""
     async with _ctx() as db:
         cur = await db.execute(
@@ -1248,7 +1248,7 @@ async def _write_summaries(res: dict, llm: Optional[LLM], budget_s: float) -> No
     for r in rows[:12]:
         st = {"signals": _json(r["signals"]), "episodes": r["episode_count"], "user_days": r["day_count"], "users": r["user_count"]}
         items.append((r["id"], facts_of(r["kind"], r["pattern"], r["domain"], r["label"], st, r["label_source"])))
-    got = await summarise(items, llm, budget_s=budget_s)
+    got = await summarise(items, llm, budget_s=budget_s, per_call_s=per_call_s)
     if not got:
         return
     async with _ctx() as db:
