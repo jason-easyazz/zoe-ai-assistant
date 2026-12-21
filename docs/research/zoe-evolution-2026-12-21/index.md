@@ -2,7 +2,7 @@
 type: research-evidence
 title: Zoe long-term evolution 2026-12-21 - lane reports (evidence bundle)
 date: 2026-12-21
-status: evidence for ../zoe-evolution-2026-12-21.md (synthesis, in progress); read-only research, nothing built or changed; lane reports not yet spot-checked
+status: evidence for ../zoe-evolution-2026-12-21.md (synthesis written); read-only research, nothing built or changed; sample-checked in spot-check.md; awaiting an independent challenge
 description: Ten lane reports on what Zoe can become in 1, 3, 5 and 10 years, written by sub-agents under one shared brief; every claim carries an evidence label; tracked on the map issue 3089.
 ---
 
@@ -22,3 +22,4 @@ Lives on the throwaway branch `research/zoe-evolution-2026-12-21` (never merged)
 | 8 | [Local and distributed hardware](lane-08-hardware.md) | 3097 |
 | 9 | [Model-independent identity and continuity](lane-09-identity-and-continuity.md) | 3098 |
 | 10 | [Independent evaluation and validation](lane-10-independent-evaluation.md) | 3099 |
+| - | [Adversarial spot-check of the ten lanes](spot-check.md) | 3100 |
