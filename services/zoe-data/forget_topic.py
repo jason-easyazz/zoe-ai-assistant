@@ -228,9 +228,11 @@ class Result:
     ambient_erased: int = field(default=0, repr=False)   # ambient rows about the topic, deleted (ambient_forget.erase_topic)
 
 
-#: the reply when a forget did what it found but its history walk did not finish (this PR's path): no shield backs "I won't bring it
-#: up meanwhile" here, so it is not said; main's own store-down paths keep main's wording
-UNFINISHED_REPLY = "I couldn't finish forgetting that just now. Ask me again in a minute."
+#: the honest tail of every unfinished forget: nothing can promise the words stay out of a reply until the forget has finished, so
+#: no reply says it will (forget one-door Stage 0: the old "I won't bring it up meanwhile" was not always true)
+UNTIL_FINISHED = "Until that's finished it could still come up - please tell me again in a moment."
+#: the reply when a forget did what it found but its history walk (or the next batch) did not finish
+UNFINISHED_REPLY = "I couldn't finish forgetting that just now. " + UNTIL_FINISHED
 
 
 def _preview(text: str) -> str:
@@ -673,7 +675,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     except Exception as exc:  # noqa: BLE001 - not confirmed: an offer about the topic may still be pending
         plan.failed()
         logger.warning("forget_topic: pending offers not withdrawn (%s) - not confirmed", type(exc).__name__)
-        try:        # "I won't bring it up meanwhile": the offer reads (pending_suggestions) withhold what a tombstone names
+        try:        # a short in-process shield: the offer reads (pending_suggestions) withhold what a tombstone names (never promised)
             import memory_tombstones
 
             for word in min(groups, key=len):
@@ -868,7 +870,7 @@ def reply(res: Result, topic: str) -> str:
         return UNFINISHED_REPLY
     if res.store_down:
         return ("I couldn't reach my notes just now, so I can't say that's forgotten. "
-                "I won't bring it up meanwhile - please tell me again in a moment.")
+                + UNTIL_FINISHED)
     if res.too_many:
         return (f"That touches {res.found} things I've saved, so I haven't forgotten any of it. "
                 "Tell me which part (a few more words) and I'll forget just that.")
@@ -1101,7 +1103,7 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
         return head + ". " + UNFINISHED_REPLY + kept
     if res.store_down and head:
         return (head + ", but I couldn't reach my memory just now, so I can't say the rest is forgotten. "
-                "I won't bring it up meanwhile - please tell me again in a moment." + kept)
+                + UNTIL_FINISHED + kept)
     if res.store_down or res.too_many or res.failed:
         return (head + ". " if head else "") + reply(res, topic) + kept
     remembered = res.forgotten or res.turns_retracted or res.words_erased or res.finished_earlier

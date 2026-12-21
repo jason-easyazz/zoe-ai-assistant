@@ -246,7 +246,8 @@ def test_a_history_walk_that_cannot_complete_still_forgets_what_was_found_and_is
     assert svc._col.rows["r-new"][1]["status"] == "archived", res
     assert svc._col.rows["r-control"][1]["status"] == "approved"
     assert res.store_down and res.forgotten == 1, res
-    assert forget_topic.reply(res, TOPIC) == "I couldn't finish forgetting that just now. Ask me again in a minute."
+    assert forget_topic.reply(res, TOPIC) == ("I couldn't finish forgetting that just now. "
+                                              "Until that's finished it could still come up - please tell me again in a moment.")
     assert not any(_tea(v) for v in _served(svc).values())
 
 
@@ -324,6 +325,27 @@ def test_an_incomplete_walk_leaves_the_parked_plan_parked(svc, monkeypatch):
 def test_mains_own_store_down_reply_is_unchanged():
     """Only the incomplete-walk path (this PR's) says the new line; a store that could not be reached keeps main's wording."""
     assert forget_topic.reply(forget_topic.Result(store_down=True), TOPIC).startswith("I couldn't reach my notes just now")
+
+
+def test_an_unreachable_store_never_promises_the_topic_wont_come_up(svc, monkeypatch):
+    """Forget one-door Stage 0: the store-down reply used to say "I won't bring it up meanwhile", which nothing backs (the lookup did
+    not even run). Driven through the real forget with the member's rows unreadable: not confirmed, and the reply says the topic
+    could still come up until the forget has finished. Control: the same store readable forgets and says Done."""
+    _seed(svc, "r-new", SAID)
+
+    async def down(**_k):
+        raise memory_service.MemoryServiceError("synthetic store down")
+
+    real = svc.list_by_status
+    monkeypatch.setattr(svc, "list_by_status", down)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    said = forget_topic.reply(res, TOPIC)
+    assert res.store_down and svc._col.rows["r-new"][1]["status"] == "approved", res
+    assert said.endswith("Until that's finished it could still come up - please tell me again in a moment."), said
+    assert "won't bring it up" not in said
+    monkeypatch.setattr(svc, "list_by_status", real)
+    ok = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert not ok.store_down and forget_topic.reply(ok, TOPIC).startswith("Done"), ok
 
 
 def test_another_members_row_is_never_touched(svc):
