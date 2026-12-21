@@ -3061,8 +3061,13 @@ async def resolve_skybridge_request(
         said = None                 # the parse and the grammar disagree on the direction: main's
     climate_said = False            # the resolver puts this turn's on / off on climate units only
     asked = False                   # the resolver has been asked (at most once a turn)
-    # the resolver's selection inputs, built ONCE: the device check and the command itself get the very same (the speaker's room)
-    home_kw: "dict[str, Any] | None" = {"room_eids": await _room_eids_for_context(context, db)} if said is not None else None
+    # the resolver's inputs, built ONCE: the device check and the command itself get the very same (the speaker's room, and the
+    # turn's ONE hub budget: what the check spends, the command does not get again)
+    home_kw: "dict[str, Any] | None" = None
+    if said is not None:
+        from smart_home_service import HomeBudget
+
+        home_kw = {"room_eids": await _room_eids_for_context(context, db), "budget": HomeBudget()}
     if said is not None and (intent is None or intent.query != said[1]):
         # a form the parse does not read, or reads with other words in the device name ("shut the air con off" -> "shut air
         # con"): only a climate unit makes it the grammar's on / off; anything else stays main's reading

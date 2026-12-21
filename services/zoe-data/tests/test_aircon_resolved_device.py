@@ -15,6 +15,7 @@ process, and are stated literally. Every device, entity id, room and person here
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 
 import pytest
@@ -92,22 +93,43 @@ def _verdict(domain="chat", conf=0.82):
 AGREES = _verdict("smart_home", 0.95)
 
 
-def _voice(said, router=None):
+ADULT = True        # the turn's entry point recorded a member / the panel (``panel_principal.record_turn_home_control``)
+
+
+def _in_turn(fn, verdict=ADULT):
+    """Run ``fn`` as ONE turn in a fresh context: ``verdict`` is the home-control verdict its entry point recorded (True: a member
+    or the panel; False: refused; None: an entry point that recorded none). Nothing leaks to the next test."""
+    def turn():
+        if verdict is not None:
+            panel_principal.record_home_control(verdict)
+        return fn()
+    return contextvars.Context().run(turn)
+
+
+def _arun(coro, verdict=ADULT):
+    return _in_turn(lambda: asyncio.run(coro), verdict)
+
+
+def _voice(said, router=None, verdict=ADULT):
     """The spoken Skybridge lane: the real parse, the real router gate with this verdict, the real resolver."""
-    return asyncio.run(skybridge_service.resolve_skybridge_request(said, USER, router_decision=router or _verdict()))
+    return _arun(skybridge_service.resolve_skybridge_request(said, USER, router_decision=router or _verdict()), verdict)
 
 
-def _typed(said, monkeypatch=None, head_agrees=False):
+def _typed(said, monkeypatch=None, head_agrees=False, verdict=ADULT):
     """The typed chat lane as ``routers/chat.py`` runs it: ``detect_and_extract_intent``, the keyword gate with the claimed
-    intent's slots (the router head stubbed to ``head_agrees``), then ``execute_intent``. -> (intent, reply | "VETOED")."""
+    intent's slots (the router head stubbed to ``head_agrees``), then ``execute_intent``, as ONE turn. -> (intent, reply |
+    "VETOED")."""
     if monkeypatch is not None:
         monkeypatch.setattr(fast_tiers, "intent_gate", lambda *a, **k: head_agrees)
-    intent = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
-    if intent is None:
-        return None, None
-    if not fast_tiers.keyword_intent_allowed(intent.name, said, lane="chat", slots=intent.slots):
-        return intent, "VETOED"
-    return intent, asyncio.run(intent_router.execute_intent(intent, USER))
+
+    def turn():
+        intent = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+        if intent is None:
+            return None, None
+        if not fast_tiers.keyword_intent_allowed(intent.name, said, lane="chat", slots=intent.slots):
+            return intent, "VETOED"
+        return intent, asyncio.run(intent_router.execute_intent(intent, USER))
+    return _in_turn(turn, verdict)
 
 
 @pytest.fixture(autouse=True)
@@ -207,7 +229,8 @@ def test_a_control_a_refused_caller_with_the_router_agreeing_is_told_so(monkeypa
     assert hub.sent == []
 
 
-@pytest.mark.parametrize("said", ["turn off the air con", "stop the air con"])
+@pytest.mark.parametrize("said", ["turn off the air con", "stop the air con", "start the air con", "kill the aircon",
+                                  "shut off the air con", "shut down the AC", "put the air con on", "air con on", "air con off"])
 def test_a_the_devices_own_who_may_use_setting_still_decides(monkeypatch, said):
     """The one sender refuses this speaker: said, nothing switched, by voice and typed, on the exempted path."""
     _Hub(monkeypatch, CLIMATE, LAMP, real_post=True)
@@ -269,7 +292,7 @@ def test_b_new_forms_aimed_at_a_switch_named_air_con_read_as_on_main(monkeypatch
     else:
         assert hub.sent == [{"entity_id": AC_SWITCH["entity_id"], "action": action}]
     hub.sent.clear()
-    t = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+    t = _arun(intent_router.detect_and_extract_intent(said, USER))
     assert ((t.name, t.slots) if t else None) == typed_main and hub.sent == []
 
 
@@ -278,7 +301,7 @@ def test_b_new_forms_in_a_house_with_no_air_con_read_as_on_main(monkeypatch):
     for said, _ in NEW_FORMS:
         out = _voice(said, router=AGREES)
         assert out["handled"] is False or out["spoken_summary"].startswith("I couldn't find"), (said, out)
-        t = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+        t = _arun(intent_router.detect_and_extract_intent(said, USER))
         assert ((t.name, t.slots) if t else None) == MAIN_READING[said][1], said
     assert hub.sent == []
 
@@ -300,7 +323,7 @@ def test_b_other_sentences_parse_exactly_as_on_main(monkeypatch, said, voice, ty
     assert ((t.name, t.slots) if t else None) == typed
     assert skybridge_service.climate_switch(said) is None
     if typed is None:
-        assert asyncio.run(intent_router.detect_and_extract_intent(said, USER)) is None
+        assert _arun(intent_router.detect_and_extract_intent(said, USER)) is None
     assert hub.reads == 0
 
 
@@ -487,7 +510,7 @@ def test_known_list_adds_are_mains(monkeypatch, said, typed):
     item (two requests: never the climate grammar). Values measured on main. Nothing is sent to the house."""
     hub = _Hub(monkeypatch, CLIMATE, LAMP, FAN)
     assert skybridge_service.climate_switch(said) is None
-    t = asyncio.run(intent_router.detect_and_extract_intent(said, USER))
+    t = _arun(intent_router.detect_and_extract_intent(said, USER))
     assert ((t.name, t.slots) if t else None) == typed
     assert hub.sent == [] and hub.reads == 0
 
@@ -517,14 +540,14 @@ STUDY_AC_SWITCH = dict(AC_SWITCH, entity_id="switch.test_study_air_con", name="S
 ], ids=["unit_elsewhere", "rooms_unreadable", "two_units"])
 def test_peek_no_exemption_when_the_resolver_would_not_send_to_one_unit(monkeypatch, said, house, readable, agreeing_reply):
     hub = _Hub(monkeypatch, *house, LAMP, rooms_readable=readable)
-    assert asyncio.run(smart_home_service.resolves_to_climate("turn_off", skybridge_service.climate_switch(said)[1])) is False
+    assert _arun(smart_home_service.resolves_to_climate("turn_off", skybridge_service.climate_switch(said)[1])) is False
     out = _voice(said)
     assert out["vetoed"] is True and out["gate"]["reason"] == "router_chat", out          # main's veto
     assert _typed(said)[1] == "VETOED"
     assert hub.sent == []
     # control: the real resolver, run for real on the same device words, answers without sending (its question / refusal)
     intent = skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_off", query=skybridge_service.climate_switch(said)[1])
-    out = asyncio.run(smart_home_service.resolve_smart_home(intent))
+    out = _arun(smart_home_service.resolve_smart_home(intent))
     assert out["spoken_summary"].startswith(agreeing_reply) and hub.sent == [], out
 
 
@@ -533,7 +556,7 @@ def test_peek_a_room_with_a_unit_and_a_same_named_switch_is_the_switch(monkeypat
     router agreeing the SWITCH is switched, as on main."""
     hub = _Hub(monkeypatch, CLIMATE, STUDY_AC_SWITCH, LAMP)
     said = "turn off the air con in the study"
-    assert asyncio.run(smart_home_service.resolves_to_climate("turn_off", "study air con")) is False
+    assert _arun(smart_home_service.resolves_to_climate("turn_off", "study air con")) is False
     assert _voice(said)["vetoed"] is True and _typed(said)[1] == "VETOED" and hub.sent == []
     _voice(said, router=AGREES)
     assert hub.sent and all(p["entity_id"] == STUDY_AC_SWITCH["entity_id"] for p in hub.sent)
@@ -542,7 +565,7 @@ def test_peek_a_room_with_a_unit_and_a_same_named_switch_is_the_switch(monkeypat
 def test_control_peek_a_room_with_its_own_unit_is_exempt(monkeypatch):
     hub = _Hub(monkeypatch, CLIMATE, DEN_UNIT, LAMP)
     said = "turn off the air con in the study"
-    assert asyncio.run(smart_home_service.resolves_to_climate("turn_off", "study air con")) is True
+    assert _arun(smart_home_service.resolves_to_climate("turn_off", "study air con")) is True
     _voice(said)
     assert hub.sent == _off("turn_off")
 
@@ -571,10 +594,10 @@ def test_peek_says_climate_iff_the_real_resolver_sends_to_climate_only(monkeypat
         for speaker_room in (None, {DEN_UNIT["entity_id"]}, {STUDY_AC_SWITCH["entity_id"]}):
             for action, query in said_set:
                 runs += 1
-                peek = asyncio.run(smart_home_service.resolves_to_climate(action, query, speaker_room))
+                peek = _arun(smart_home_service.resolves_to_climate(action, query, speaker_room))
                 hub.sent.clear()
                 intent = skybridge_service.SkybridgeIntent(domain="smart_home", action=action, query=query)
-                asyncio.run(smart_home_service.resolve_smart_home(intent, speaker_room))
+                _arun(smart_home_service.resolve_smart_home(intent, speaker_room))
                 real = bool(hub.sent) and all(str(p["entity_id"]).startswith("climate.") for p in hub.sent)
                 if peek != real:
                     bad.append((home, speaker_room, action, query, peek, list(hub.sent)))
@@ -626,3 +649,106 @@ def test_the_check_and_the_command_get_identical_inputs(monkeypatch, lane):
     commands = [r for p, r in calls if not p]
     assert len(peeks) == 1 and len(commands) == 1 and peeks == commands, calls
     assert peeks[0] == ({DEN_UNIT["entity_id"]} if lane == "voice" else None)
+
+
+# ── who may use the new forms: the caller's home-control verdict, on EVERY entry point (fails closed) ──────────────────────────
+EVERY_FORM = ["start the air con", "stop the air con", "kill the aircon", "shut off the air con", "shut down the AC",
+              "shut the air con off", "put the air con on", "air con on", "air con off", "turn off the air con", "turn on the air con"]
+
+
+@pytest.mark.parametrize("verdict", [None, False], ids=["no_verdict_recorded", "refused_caller"])
+@pytest.mark.parametrize("said", EVERY_FORM)
+def test_an_unrecognised_caller_gets_nothing_by_voice(monkeypatch, said, verdict):
+    """A turn whose entry point recorded no positive home-control verdict: no new form, no exemption, nothing sent, and the
+    house is never read on its behalf (the device check sits behind the verdict). Main's own reading stays as it is."""
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    out = _voice(said, verdict=verdict)
+    assert hub.sent == [] and hub.reads == 0, (said, out)
+    assert out["handled"] is False, out
+
+
+@pytest.mark.parametrize("verdict", [None, False], ids=["no_verdict_recorded", "refused_caller"])
+@pytest.mark.parametrize("said", EVERY_FORM)
+def test_an_unrecognised_caller_gets_nothing_typed(monkeypatch, said, verdict):
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    intent, reply = _typed(said, monkeypatch, head_agrees=False, verdict=verdict)
+    assert intent is None or "climate_switch" not in (intent.slots or {}), (said, intent)
+    assert hub.reads == 0 and hub.sent == [], (said, reply)
+
+
+@pytest.mark.parametrize("said", EVERY_FORM)
+def test_control_the_same_sentences_switch_for_an_allowed_caller(monkeypatch, said):
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    _voice(said)
+    assert hub.sent and all(p["entity_id"] == UNIT for p in hub.sent), said
+
+
+# ── one hub budget for the device check and the command ───────────────────────────────────────────────────────────────────
+class _SlowHub(_Hub):
+    """``_Hub`` whose device listings wait: ``delays[i]`` seconds for the i-th listing (the last repeats)."""
+
+    def __init__(self, monkeypatch, delays):
+        super().__init__(monkeypatch, CLIMATE, LAMP)
+        fast_list, fast_climate = smart_home_service.list_devices, smart_home_service._climate_devices
+        calls = [0]
+
+        async def wait():
+            await asyncio.sleep(delays[min(calls[0], len(delays) - 1)])
+            calls[0] += 1
+
+        async def list_devices(climate=False):
+            await wait()
+            return await fast_list(climate)
+
+        async def climate_devices():
+            await wait()
+            return await fast_climate()
+
+        monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
+        monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
+
+
+BUDGET_S = 0.4
+
+
+def _timed_turn(monkeypatch, delays):
+    import time as _time
+
+    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: BUDGET_S)
+    hub = _SlowHub(monkeypatch, delays)
+    started = _time.monotonic()
+    out = _voice("stop the air con")
+    return _time.monotonic() - started, out, hub
+
+
+@pytest.mark.parametrize("delays", [[0.25, 0.0], [0.0, 0.0, 0.5], [0.15, 0.15, 0.15]],
+                         ids=["slow_check", "slow_command", "slow_both"])
+def test_the_check_and_the_command_share_one_budget(monkeypatch, delays):
+    """Through the real voice entry and the real bounded resolver, a slow hub on the check, on the command, or on both: the
+    whole turn waits on the hub for no longer than ONE budget (plus a small margin)."""
+    took, out, _ = _timed_turn(monkeypatch, delays)
+    assert took <= BUDGET_S + 0.15, (took, out)
+
+
+def test_control_two_independent_budgets_break_the_bound(monkeypatch):
+    """Control: give the command a fresh full budget after the check (two budgets) and the slow-both turn overruns."""
+    real = smart_home_service.resolve_smart_home_bounded
+
+    async def fresh_budget(intent, room_eids=None, *, climate_only=False, budget=None):
+        return await real(intent, room_eids, climate_only=climate_only)
+
+    monkeypatch.setattr(smart_home_service, "resolve_smart_home_bounded", fresh_budget)
+    took, _, _ = _timed_turn(monkeypatch, [0.15, 0.15, 0.15])
+    assert took > BUDGET_S + 0.15, took
+
+
+def test_no_budget_left_after_the_check_is_mains_timeout_answer(monkeypatch):
+    """The check used the whole budget (and still said climate): the command gets main's timeout answer, nothing invented."""
+    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: BUDGET_S)
+    hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    budget = smart_home_service.HomeBudget()
+    budget.left_s = 0.0
+    intent = skybridge_service.SkybridgeIntent(domain="smart_home", action="turn_off", query="air con")
+    out = _arun(smart_home_service.resolve_smart_home_bounded(intent, None, climate_only=True, budget=budget))
+    assert out["spoken_summary"] == ("That's taking longer than usual, so I can't confirm it went through. Give it a moment "
+                                     "and check.") and hub.sent == []

@@ -302,3 +302,73 @@ def test_the_kiosk_credential_is_the_panel_from_any_address_but_not_over_the_tun
     registry.con.execute("UPDATE panels SET allow_guest = 0")
     assert _control(PROXY, {"X-Real-IP": PHONE_IP}).status_code == 403       # the row still decides
     assert len(bridge) == 1
+
+
+# ---- the plain air-con on / off forms (closed grammar, #3111): the same caller rule on this route -----------------------------
+AIRCON = {"entity_id": "climate.test_hall_unit", "name": "Hall Air Conditioner", "domain": "climate", "state": "cool", "on": True,
+          "available": True, "dimmable": False, "brightness": None, "target": 22.0, "current": 24.0, "min": 16.0, "max": 30.0,
+          "step": 0.5, "modes": ["off", "cool", "heat"], "fan_modes": ["auto"]}
+AIRCON_FORMS = ["start the air con", "stop the air con", "kill the aircon", "shut off the air con", "shut down the AC",
+                "shut the air con off", "put the air con on", "air con on", "air con off", "turn off the air con"]
+
+
+@pytest.fixture
+def house(registry, monkeypatch):
+    """The REAL skybridge resolver behind the route, over a fake home hub: what it reads and what it sends are recorded."""
+    import smart_home_service
+
+    hub = {"reads": 0, "sent": []}
+
+    async def list_devices(climate=False):
+        hub["reads"] += 1
+        return [dict(AIRCON)] if climate else []
+
+    async def climate_devices():
+        hub["reads"] += 1
+        return [dict(AIRCON)]
+
+    async def nothing(*_a, **_k):
+        return []
+
+    async def post(path, payload, **asked):
+        hub["sent"].append(payload)
+        return {"message": "Successfully executed"}
+
+    monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
+    monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
+    monkeypatch.setattr(smart_home_service, "list_scenes", nothing)
+    monkeypatch.setattr(smart_home_service, "_rooms_of", lambda ids: nothing())
+    monkeypatch.setattr(smart_home_service, "_ha_post", post)
+
+    def _client(peer):
+        app = FastAPI()
+        app.include_router(skybridge.router)
+
+        async def _db():
+            yield registry
+
+        app.dependency_overrides[skybridge.get_db] = _db
+        return TestClient(app, client=(peer, 50000))
+
+    return _client, hub
+
+
+@pytest.mark.parametrize("said", AIRCON_FORMS)
+def test_skybridge_refuses_the_air_con_forms_to_an_anonymous_caller(house, said):
+    """Anonymous LAN callers (and spoofed / tunnelled panel addresses): the same refusal as every other home command, nothing
+    sent, and the house is never read on their behalf."""
+    client, hub = house
+    for peer, headers in [(PHONE_IP, {}), (PHONE_IP, {"X-Real-IP": PANEL_IP}), (PROXY, {"X-Real-IP": PANEL_IP, **CF}),
+                          (PROXY, {"X-Session-ID": GUEST_SID, "X-Real-IP": PHONE_IP})]:
+        body = client(peer).post("/api/skybridge/resolve", json={"message": said}, headers=headers).json()
+        assert body["auth_required"] is True and body["intent"]["domain"] == "smart_home", (said, headers, body)
+    assert hub == {"reads": 0, "sent": []}
+
+
+@pytest.mark.parametrize("said", AIRCON_FORMS)
+def test_control_the_panel_and_a_member_switch_the_unit_with_the_air_con_forms(house, said):
+    client, hub = house
+    action = "turn_on" if said in ("start the air con", "put the air con on", "air con on") else "turn_off"
+    client(PROXY).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Real-IP": PANEL_IP})
+    client(PHONE_IP).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Session-ID": MEMBER_SID})
+    assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": action}] * 2, said
