@@ -783,12 +783,6 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     try:
         # the words before the rows, like every forget: the in-flight capture of those turns cannot land
         res.turns_retracted, res.words_erased = await _erase_words(user_id, groups)
-        # ... and the words BEHIND every row this attempt takes: its saved turn (by id), its quote and its text, the row forget's own
-        # step (``provenance_answers._erase_history_words``, as ``memory_space.forget_row`` runs it for each history row). A corrected
-        # earlier version ("I drink lapsang every morning") or a twin holds no topic word, so the topic match above never reaches the
-        # turn it came from; without this its sentence stayed recallable and minable while the row went. Then every parked words id.
-        explained = await _spend(inline, len(rows) + len(hidden_history), _rows_explained, [*rows, *hidden_history])
-        res.words_erased += await _erase_row_words(user_id, explained, plan)
     except Exception as exc:  # noqa: BLE001
         plan.failed()
         logger.warning("forget_topic: words erase failed (%s)", type(exc).__name__)
@@ -819,6 +813,22 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if not (await memory_forget_cascade.forget_derived(user_id, turn_texts + row_texts,
                                                        also=lambda text: row_matches(groups, text))).complete:
         plan.failed()
+        res.store_down = True
+        return res
+    # ... and the words BEHIND every row this attempt takes: its saved turn (by id), its quote and its text, the row forget's own
+    # step (``provenance_answers._erase_history_words``, as ``memory_space.forget_row`` runs it for each history row). A corrected
+    # earlier version ("I drink lapsang every morning") or a twin holds no topic word, so the topic match above never reaches the
+    # turn it came from; without this its sentence stayed recallable and minable while the row went. Then every parked words id.
+    # ORDER: AFTER the topic-wide derived pass above has settled what this forget owed, BEFORE the rows go (they are its leads). Each
+    # row's step owes and settles its OWN derived markers (``owe_derived(join=True)`` finds no hold left to join); run before the
+    # topic-wide pass it joined this forget's hold and cleared the topic's markers on its row-local match, so a crash between the two
+    # left a topic-only derived copy ("Tea helps me relax") with no retry obligation.
+    try:
+        explained = await _spend(inline, len(rows) + len(hidden_history), _rows_explained, [*rows, *hidden_history])
+        res.words_erased += await _erase_row_words(user_id, explained, plan)
+    except Exception as exc:  # noqa: BLE001 - not confirmed; the rows are still here, so the repeat finds them and finishes
+        plan.failed()
+        logger.warning("forget_topic: row words erase failed (%s)", type(exc).__name__)
         res.store_down = True
         return res
     archived: list = []
