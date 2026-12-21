@@ -3533,9 +3533,25 @@ def named_device_switch(message: str) -> bool:
     """Is ``message`` a whole-utterance on / off that names its device by a device noun (``_NAMED_SWITCH_RE``)? Pure. The
     router head's bare-word guess has nothing to add to such a command, so neither router gate vetoes it (the Skybridge gate,
     ``skybridge_router_gate``, and the typed keyword gate, ``fast_tiers.keyword_intent_allowed``). Who may switch the device is
-    decided later, by the resolver and the one sender, exactly as for any other command."""
+    decided later, by the resolver and the one sender, exactly as for any other command.
+
+    Exactly ONE switch clause: a connective ("and", "then", "but", "also", "plus"), a comma inside the command, a second on / off
+    word or a second switch verb means two requests ("lights off and fan on", "fan on, lights off"), or several devices whose
+    direction the two parsers need not read alike ("lights and fan off"): never exempted, the router decides as on main."""
     words = _AC_DOTTED_RE.sub("ac", (message or "").strip().lower())
-    return bool(words) and _NAMED_SWITCH_RE.match(words) is not None
+    if not words or _NAMED_SWITCH_RE.match(words) is None:
+        return False
+    core = _NAMED_SWITCH_LEAD_RE.sub("", _NAMED_SWITCH_TAIL_RE.sub("", words))
+    return not (_SWITCH_CONNECTIVE_RE.search(core) or "," in core or len(_ON_OFF_WORD_RE.findall(core)) > 1
+                or len(_SWITCH_VERB_RE.findall(core)) > 1)
+
+
+_NAMED_SWITCH_LEAD_RE = re.compile(
+    r"^\s*(?:(?:hey|ok|okay|zoe|zoey|please|kindly|just|can\s+you|could\s+you|would\s+you|will\s+you)[,\s]+)*")
+_NAMED_SWITCH_TAIL_RE = re.compile(r"(?:[,\s]+(?:please|now|thanks|thank\s+you))?\s*[.!?]*\s*$")
+_SWITCH_CONNECTIVE_RE = re.compile(r"\b(?:and|then|but|also|plus)\b|&")
+_ON_OFF_WORD_RE = re.compile(r"\b(?:on|off)\b")
+_SWITCH_VERB_RE = re.compile(r"\b(?:turn|switch|flip|put|shut|start|stop|kill)\b")
 
 
 def _home_text(raw_message: str, text: str) -> str:

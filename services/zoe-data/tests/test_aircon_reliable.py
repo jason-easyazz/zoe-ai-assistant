@@ -201,6 +201,35 @@ def test_the_devices_who_may_use_setting_still_decides_on_the_exempted_path(monk
     assert reply == kernel_door.Refused("adults_only").line() and len(tried) == 2
 
 
+TWO_REQUESTS = ["lights off and fan on", "turn on the light and turn off the fan", "fan on, lights off",
+                "turn off the reading lamp then turn on the air con", "lights and fan off"]
+
+
+@pytest.mark.parametrize("said", TWO_REQUESTS)
+def test_two_switch_clauses_are_never_exempted(monkeypatch, said):
+    """Two requests (or several devices the two parsers need not read alike) keep the router's veto on BOTH lanes: a part of
+    the request, or the wrong direction, must never run on a chat verdict."""
+    hub = _Hub(monkeypatch, [_unit(), LAMP])
+    assert skybridge_service.named_device_switch(said) is False, said
+    intent = skybridge_service.classify_skybridge_intent(said, None)
+    if intent is not None:
+        decision, reason, *_ = skybridge_service.skybridge_router_gate(said, intent, _verdict())
+        assert decision == "veto" and reason != "named_device_switch", (said, reason)
+        out = _voice(said)
+        assert out["handled"] is False and out.get("vetoed") is True, said
+    typed = intent_router.detect_intent(said, log_miss=False)
+    if typed is not None and typed.name == "smart_home":
+        assert fast_tiers.keyword_intent_allowed("smart_home", said, lane="chat") is False, said
+    assert hub.sent == []
+
+
+@pytest.mark.parametrize("said", ["lights off", "turn on the light, please", "hey zoe, turn off the fan",
+                                  "stop the air con", "shut off the air conditioner"])
+def test_control_one_switch_clause_still_passes(said):
+    """Control: one clause, polite frame and all, is still exempted."""
+    assert skybridge_service.named_device_switch(said) is True, said
+
+
 # ── 2. the missing verbs and numbers ─────────────────────────────────────────────────────────────────────────────────────────
 VERBS = [("start the air con", "turn_on"), ("stop the air con", "turn_off"), ("shut off the air conditioner", "turn_off"),
          ("kill the aircon", "turn_off"), ("shut the AC off", "turn_off"), ("please stop the air con", "turn_off")]
