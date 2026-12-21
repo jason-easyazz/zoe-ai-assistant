@@ -512,10 +512,11 @@ def cmd_score(a) -> int:
                               for r in results if r["origin"] == "sealed" and (r.get("trace") or {}).get("sequence")],
             "public_results": sum(r["origin"] == "public" for r in results),
             "not_live_by_design": {k: sorted(c["id"] for c in cases if c["kind"] == k) for k in NOT_LIVE},
+            "ran": len({r["case_id"] for r in results if r["origin"] == "sealed" and r["status"] != "not_run"}),
             "never_run": sorted(c["id"] for c in cases if c["kind"] not in NOT_LIVE
                                 and not any(r["case_id"] == c["id"] and r["origin"] == "sealed" for r in results))}
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
-    md = render_md(card, a.flags_not_read or [])
+    md = render_md(card, a.flags_not_read or [], a.pause_note or "")
     if a.notes:
         md += "\n## Notes from the run (written by the operator, not computed)\n\n" + Path(a.notes).read_text(encoding="utf-8")
     _private_write(Path(a.md), md)
@@ -527,7 +528,7 @@ def _pct(x):
     return "-" if x is None else f"{x * 100:.1f}%"
 
 
-def render_md(card: dict[str, Any], flags_not_read: list[str]) -> str:
+def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str = "") -> str:
     L = []
     L.append(f"# Zoe's test: scorecard {card['generated'][:10]} (v1)\n")
     L.append(f"Generated {card['generated']}. Live checkout `{card['live'].get('head')}` at commit "
@@ -656,6 +657,11 @@ def render_md(card: dict[str, Any], flags_not_read: list[str]) -> str:
     L.append(", ".join(f"`{f}`" for f in flags_not_read) + ". Env values are never read by this instrument; the "
              "scorecard describes whatever was live, not a named flag state.\n")
     L.append("## What this scorecard cannot tell you yet\n")
+    L.append(f"- **Coverage.** {card['ran']} of {card['seal']['count']} sealed cases ran at least once; "
+             f"{sum(len(v) for v in card.get('not_live_by_design', {}).values())} are not run live by design and "
+             f"{len(card.get('never_run', []))} were not reached. Families with n = 0 say nothing at all.")
+    if pause_note:
+        L.append(f"- **The run was paused.** {pause_note}")
     L.append(CANNOT)
     return "\n".join(L) + "\n"
 
@@ -700,6 +706,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--json", required=True)
             p.add_argument("--live-root", default=str(Path.home() / "assistant"))
             p.add_argument("--flags-not-read", nargs="*")
+            p.add_argument("--pause-note", help="one plain sentence on why the run stopped early, if it did")
             p.add_argument("--notes", help="a plain-text file appended under 'Notes from the run' (invented words only)")
     a = ap.parse_args(argv)
     return {"seal": cmd_seal, "verify": cmd_verify, "run": cmd_run, "score": cmd_score}[a.cmd](a)
