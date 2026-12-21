@@ -591,32 +591,105 @@ HOMES = {
 
 
 def test_peek_says_climate_iff_the_real_resolver_sends_to_climate_only(monkeypatch):
-    """Property over every grammar sentence (plus "in the loft", a room with no unit) in five invented homes: the device check
+    """Property over every grammar sentence (plus "in the loft", a room with no unit) in five invented homes, with no speaker
+    room, the speaker in the den, and the speaker by the "Study Air Con" switch: the device check
     says "climate" exactly when the real resolver, run for real on the same action and device words, sends to climate units
     only (and at least one)."""
     sentences = list(_grammar_sentences()) + [(s.replace(" in the study", " in the loft"), a) for s, a in _grammar_sentences()
                                                if " in the study" in s]
     said_set = sorted({skybridge_service.climate_switch(s) for s, _ in sentences})
     bad = []
+    runs = 0
     for home, devices in HOMES.items():
         hub = _Hub(monkeypatch, *devices)
-        for action, query in said_set:
-            peek = asyncio.run(smart_home_service.resolves_to_climate(action, query))
-            hub.sent.clear()
-            intent = skybridge_service.SkybridgeIntent(domain="smart_home", action=action, query=query)
-            asyncio.run(smart_home_service.resolve_smart_home(intent))
-            real = bool(hub.sent) and all(str(p["entity_id"]).startswith("climate.") for p in hub.sent)
-            if peek != real:
-                bad.append((home, action, query, peek, list(hub.sent)))
-    assert len(said_set) == 36 and bad == [], bad[:20]
+        for speaker_room in (None, {DEN_UNIT["entity_id"]}, {STUDY_AC_SWITCH["entity_id"]}):
+            for action, query in said_set:
+                runs += 1
+                peek = asyncio.run(smart_home_service.resolves_to_climate(action, query, speaker_room))
+                hub.sent.clear()
+                intent = skybridge_service.SkybridgeIntent(domain="smart_home", action=action, query=query)
+                asyncio.run(smart_home_service.resolve_smart_home(intent, speaker_room))
+                real = bool(hub.sent) and all(str(p["entity_id"]).startswith("climate.") for p in hub.sent)
+                if peek != real:
+                    bad.append((home, speaker_room, action, query, peek, list(hub.sent)))
+    assert len(said_set) == 36 and runs == 540 and bad == [], bad[:20]
 
 
-@pytest.mark.parametrize("said, sent", [("turn on the do not turn light", [{"entity_id": "light.test_do_not_turn", "action": "turn_on"}]),
-                                        ("don't turn on the lamp", [])])
-def test_c_a_device_named_with_refusal_words_still_works(monkeypatch, said, sent):
-    """The refusal reads a clause's OPENING only: a device NAMED "Do Not Turn Light" is switched; "don't turn on the lamp" is
-    still refused (both measured: the first is refused by main's anywhere-in-the-sentence check)."""
-    hub = _Hub(monkeypatch, dict(DND, entity_id="light.test_do_not_turn", name="Do Not Turn Light"), LAMP)
+MAIN_REFUSED = [
+    "do not switch the kettle off", "don't forget to put milk on the list", "don't put friday's alarm back to normal",
+    "don't put it on cool", "don't turn off the alarm", "don't turn off the watch.", "don't turn on the lot",
+    "don't turn the heater on", "don't turn the watch on", "done, i've turned the porch light on.", "i already turned off the lies.",
+    "i cant see right now, someone turned the light off", "i just switched the heater on", "i turned the heater off",
+    "i turned the white off yesterday", "i've switched the lamp off.", "i've turned the lamp off.", "never mind, don't put it on cool",
+    "never turn it on", "no need to put it on the calendar", "set the den aircon to 22 but don't turn it on", "someone turned the heater off",
+    "we made pancakes for breakfast and i flipped them", "you switched this kind of offer off.", "tell me why you dont turn on the lights",
+]
+
+
+@pytest.mark.parametrize("said", MAIN_REFUSED)
+def test_c_everything_main_refused_is_still_refused(said):
+    """Superset: every sentence in main's own tests that main's refusal (``_NEGATED_OR_REPORTED_SWITCH_RE``) matched - 37 of them,
+    measured by running main's regex over every string literal in main's test files; the switch-shaped ones are listed here -
+    and "tell me why you dont turn on the lights" is refused by the new check too. (All 37: 0 missed.)"""
+    assert command_shapes.switch_refused(f" {said} ") is True
+
+
+@pytest.mark.parametrize("said, sent", [
+    ("turn on the rock and do not disturb light", [{"entity_id": "light.test_rock_and_dnd", "action": "turn_on"}]),
+    ("turn the do not disturb light on", [{"entity_id": "light.test_rock_and_dnd", "action": "turn_on"}]),
+    ("turn on the do not turn light", []),      # main's limitation, kept: a name holding a negated verb is refused (main: None)
+    ("don't turn on the lamp", []),
+])
+def test_c_device_names_read_as_on_main(monkeypatch, said, sent):
+    hub = _Hub(monkeypatch, dict(DND, entity_id="light.test_rock_and_dnd", name="Rock And Do Not Disturb Light"),
+               dict(DND, entity_id="light.test_do_not_turn", name="Do Not Turn Light"), LAMP)
     assert command_shapes.switch_refused(said) is (not sent)
     _voice(said, router=AGREES)
-    assert hub.sent == sent
+    assert hub.sent == sent, said
+
+
+# ── the device check and the command get the SAME selection inputs (the speaker's room) ────────────────────────────────────
+def test_the_speakers_room_picks_one_of_two_units_and_is_exempt(monkeypatch):
+    """Two units, the speaking panel in the den: "turn off the air con" resolves to the den's unit, so the check agrees with
+    the command (same room input) and the chat verdict does not drop it; only the den's unit is switched."""
+    hub = _Hub(monkeypatch, CLIMATE, DEN_UNIT, LAMP)
+
+    async def den(context, db):
+        return {DEN_UNIT["entity_id"]}
+
+    monkeypatch.setattr(skybridge_service, "_room_eids_for_context", den)
+    out = _voice("turn off the air con")
+    assert out["handled"] is True and hub.sent == [{"entity_id": DEN_UNIT["entity_id"], "action": "turn_off"}], out
+
+
+def test_control_without_the_speakers_room_two_units_keep_the_veto(monkeypatch):
+    hub = _Hub(monkeypatch, CLIMATE, DEN_UNIT, LAMP)
+    out = _voice("turn off the air con")
+    assert out["vetoed"] is True and hub.sent == []
+
+
+@pytest.mark.parametrize("lane", ["voice", "typed"])
+def test_the_check_and_the_command_get_identical_inputs(monkeypatch, lane):
+    """Spy on the resolver: the device check (peek) and the command are called with the same room input on each lane (typed
+    chat has no room: None both times, so its house has one unit)."""
+    _Hub(monkeypatch, *((CLIMATE, DEN_UNIT, LAMP) if lane == "voice" else (CLIMATE, LAMP)))
+    calls = []
+    real = smart_home_service.resolve_smart_home
+
+    async def spy(intent, room_eids=None, **kw):
+        calls.append((bool(kw.get("peek")), room_eids))
+        return await real(intent, room_eids, **kw)
+
+    async def den(context, db):
+        return {DEN_UNIT["entity_id"]}
+
+    monkeypatch.setattr(smart_home_service, "resolve_smart_home", spy)
+    monkeypatch.setattr(skybridge_service, "_room_eids_for_context", den)
+    if lane == "voice":
+        _voice("stop the air con")
+    else:
+        _typed("stop the air con", monkeypatch, head_agrees=True)
+    peeks = [r for p, r in calls if p]
+    commands = [r for p, r in calls if not p]
+    assert len(peeks) == 1 and len(commands) == 1 and peeks == commands, calls
+    assert peeks[0] == ({DEN_UNIT["entity_id"]} if lane == "voice" else None)

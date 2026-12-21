@@ -422,30 +422,34 @@ _NEGATED_RE = re.compile(r"\b(?:don'?t|do\s+not|never|no\s+need\s+to|not\s+to)\b
 
 
 # ── Not a device command ─────────────────────────────────────────────────────
-# Read at the START of the utterance or of a clause in it (after a comma / full stop, or "and" / "but" / "then" / "so"), after an
-# optional wake word or polite opener - never in the middle of a device name ("turn on the do not turn light" is a command):
-#  * a negation ("don't", "do not", "never" - not "never mind"), whatever follows, verb or none ("don't air con off");
-#  * a negated switch verb ("no need to turn ...", "stop turning ..."), a report of a switch ("I turned the heater off", "I already
-#    ...", "I had ...", "he used to ..."), or a question about what was done ("did you ...", "why did you ...", "have you ...").
-# "is / are ..." questions are not here: they are the device's status question.
-_SWITCH_CLAUSE = (r"(?:^|[,.;!?]|\b(?:and|but|then|so)\b)\s*"
-                  r"(?:(?:hey|ok|okay|oh|so|well|zoe|zoey|please|no|and|but|actually|maybe|i\s+think|i\s+guess)\b[\s,.!]*)*")
-_SWITCH_NOT_A_COMMAND_RE = re.compile(
-    _SWITCH_CLAUSE + r"(?:don'?t|dont|do\s+not|never(?!\s+mind)|didn'?t|won'?t"
-    r"|(?:no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:turn|switch|flip|put|dim|brighten)\w*"
-    r"|(?:why\s+|when\s+|how\s+)?(?:did|have|has|had|was|were)\s+(?:you|i|we|he|she|they|it|someone|somebody|anyone)"
-    r"|(?:i|we|you|he|she|they|someone|somebody|who|nobody)(?:'ve|\s+(?:already|just|had|have|has|was|were|did|used\s+to"
-    r"|turned|switched|flipped)))\b",
-    re.IGNORECASE)
+# A switch verb anywhere after a negation, or a report of a switch ("don't turn the heater on", "I turned the heater off").
+# The first three alternatives are main's ``skybridge_service._NEGATED_OR_REPORTED_SWITCH_RE`` EXACTLY; the rest extend it, in
+# the same anywhere-in-the-sentence style, with what it missed (2026-12-21):
+#  * "shut" and the "-ing" form after a negation ("don't shut the air con off", "stop turning the lights off");
+#  * an utterance that OPENS with a negation and then a device and its on / off, no verb ("don't air con off"; not "never
+#    mind", not "do not": at the opening only, so "turn the do not disturb light on" and "do not disturb light on" stay
+#    commands, as on main);
+#  * a report with no "turned": "I already shut / put ...", "I had the lights on", "he used to turn ...";
+#  * a question about what was done: "did you turn off ...", "why did you ...", "did you leave the lights on".
+# Limitation kept from main: a device whose NAME holds such words ("turn on the do not turn light") is refused too.
+_SWITCH_NEGATED_OR_REPORTED_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|never|didn'?t|won'?t|no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:turn|switch|flip|put|dim|brighten)\b"
+    r"|\b(?:i|we|you|he|she|they|someone|somebody|who|nobody)\s+(?:(?:just|already|have|had|'ve)\s+)*(?:turned|switched|flipped)\b"
+    r"|\b(?:i|we)'ve\s+(?:(?:just|already)\s+)*(?:turned|switched|flipped)\b"
+    r"|\b(?:don'?t|dont|do\s+not|never|didn'?t|won'?t|no\s+need\s+to|stop)\s+(?:\w+\s+){0,2}?(?:shut|turning|switching|flipping|putting|shutting)\b"
+    r"|^\s*(?:(?:please|no|oh|ok|okay|zoe)[,\s]+)*(?:don'?t|dont|never(?!\s+mind))\s+(?:(?:the|my|our)\s+)?(?:[a-z'-]+\s+){1,3}?(?:on|off)\b"
+    r"|\b(?:i|we|you|he|she|they|someone|somebody)\s+(?:just|already)\s+(?:(?:just|already)\s+)*(?:shut|put|had|left|turned|switched)\b"
+    r"|\b(?:i|we|he|she|they|someone|somebody)\s+had\s+(?:the|my|our)\b"
+    r"|\b(?:i|we|you|he|she|they|someone|somebody)\s+used\s+to\s+(?:turn|switch|flip|put|shut)\b"
+    r"|\b(?:did|didn'?t)\s+(?:you|i|we|he|she|they|someone|anyone)\s+(?:\w+\s+){0,1}?(?:turn|switch|flip|put|shut|leave)\b")
 
 
 def switch_refused(text: str) -> bool:
     """Is ``text`` NOT a device switch command, whatever on / off words it holds? The ONE check every switch / toggle pattern
-    of both matchers asks (``skybridge_service._classify_smart_home``, ``intent_router.detect_intent``): the utterance, or a
-    clause of it, opens with a negation, a negated or reported switch, or a question about what was done. Pure. Only a clause's
-    OPENING is read, so a device whose NAME holds such words ("turn on the do not disturb light") is still a command."""
+    of both matchers asks (``skybridge_service._classify_smart_home``, ``intent_router.detect_intent``): a negated or reported
+    switch, or a question about one, anywhere in the sentence (main's rule, extended above). Pure."""
     t = (text or "").lower().replace("\u2019", "'")
-    return _SWITCH_NOT_A_COMMAND_RE.search(t) is not None
+    return _SWITCH_NEGATED_OR_REPORTED_RE.search(t) is not None
 
 
 # ── Delayed commands ─────────────────────────────────────────────────────────

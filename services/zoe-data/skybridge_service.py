@@ -3061,13 +3061,15 @@ async def resolve_skybridge_request(
         said = None                 # the parse and the grammar disagree on the direction: main's
     climate_said = False            # the resolver puts this turn's on / off on climate units only
     asked = False                   # the resolver has been asked (at most once a turn)
+    # the resolver's selection inputs, built ONCE: the device check and the command itself get the very same (the speaker's room)
+    home_kw: "dict[str, Any] | None" = {"room_eids": await _room_eids_for_context(context, db)} if said is not None else None
     if said is not None and (intent is None or intent.query != said[1]):
         # a form the parse does not read, or reads with other words in the device name ("shut the air con off" -> "shut air
         # con"): only a climate unit makes it the grammar's on / off; anything else stays main's reading
         from smart_home_service import resolves_to_climate
 
         asked = True
-        if await resolves_to_climate(*said):
+        if await resolves_to_climate(*said, **home_kw):
             intent, climate_said = SkybridgeIntent(domain="smart_home", action=said[0], query=said[1]), True
     if intent is None:
         return {
@@ -3085,7 +3087,7 @@ async def resolve_skybridge_request(
         if decision == "veto" and said is not None and intent.domain == "smart_home":
             from smart_home_service import resolves_to_climate
 
-            if climate_said or (not asked and await resolves_to_climate(*said)):
+            if climate_said or (not asked and await resolves_to_climate(*said, **home_kw)):
                 # explicit command syntax for a device the resolver puts on a climate unit: the head's bare-word guess has nothing
                 # to add (live: "turn off the air con", head chat). Who may switch it is still the resolver's and the sender's.
                 decision, reason, climate_said = "allow", "climate_switch", True
@@ -3182,9 +3184,10 @@ async def resolve_skybridge_request(
         # ids so the resolver can break a tie it would otherwise have to ask
         # about. Empty set = no room context = unchanged behaviour, which is
         # every install that has not created a room.
-        room_eids = await _room_eids_for_context(context, db)
+        if home_kw is None:
+            home_kw = {"room_eids": await _room_eids_for_context(context, db)}
         try:
-            out = _attach_skybridge_context(await resolve_smart_home(intent, room_eids, climate_only=climate_said))
+            out = _attach_skybridge_context(await resolve_smart_home(intent, **home_kw, climate_only=climate_said))
         except kernel_door.Refused as exc:      # the Zoe OS kernel refused (ZOE_OS_HOME=kernel): final, nothing was sent
             return _action_refused("smart_home", intent, exc.line(), "I haven't done that")
         _remember_smart_home_target(intent, out)
