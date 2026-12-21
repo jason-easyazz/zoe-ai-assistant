@@ -382,6 +382,29 @@ def test_words_with_nothing_near_still_find_nothing(seeded):
     assert say("forget that I take the pup out at dawn", ME) == mv.NOT_FOUND_REPLY       # control: recall asked, nothing near
 
 
+def test_a_stop_word_only_forget_never_says_nothing_to_forget(seeded):
+    """ "forget that I am": no word to match, so recall is asked; nothing near -> ask again, never NOT_FOUND."""
+    reply = say("forget that I am", ME)
+    assert reply == mv.REPHRASE_REPLY and reply != mv.NOT_FOUND_REPLY, reply
+
+
+def test_a_stop_word_only_forget_with_something_near_gets_the_close_sentence(seeded):
+    import forget_topic
+
+    seeded.col.dist["walk the dog"] = 0.4
+    assert say("forget that I am", ME) == forget_topic.CLOSE_REPLY
+
+
+def test_a_stop_word_only_forget_whose_search_fails_says_it_could_not_check(seeded, monkeypatch):
+    import forget_topic
+
+    def boom(*_a, **_k):
+        raise RuntimeError("vector index unreadable")
+
+    monkeypatch.setattr(seeded.svc, "_semantic_search", boom)
+    assert say("forget that I am", ME) == forget_topic.RECALL_UNREADABLE
+
+
 def test_a_private_or_off_the_wall_near_row_gets_the_same_sentence(seeded):
     import forget_topic
 

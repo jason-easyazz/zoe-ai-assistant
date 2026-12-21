@@ -68,6 +68,8 @@ DIFFERENT_REPLY = ("I have a note that says something a little different from th
                    "Say it the way I have it, or tell me more.")
 RETRY_TTL_S = 300.0
 WHICH_REPLY = "I've got more than one note like that. Say a bit more about which one."
+#: a forget whose words hold nothing to match ("forget that I am") and recall has nothing near: never "nothing to forget"
+REPHRASE_REPLY = "I didn't catch what to forget there. Tell me again in different words."
 CURATED_REPLY = "A grown-up added that one for you, so I'll leave it as it is. Ask them to change it."
 NOTHING_REPLY = pa.NOTHING_KNOWN_REPLY
 SCREEN_TAIL = "It's on the screen. Tap one to fix it or forget it."
@@ -654,7 +656,12 @@ async def forget_fact(member: str, words: str, *, svc: Any = None) -> str:
     A private row is never read back."""
     want = _tokens(words)
     if not want:
-        return NOT_FOUND_REPLY
+        # only stop words ("forget that I am"): no row can be matched by them, but "nothing to forget" is said only after recall
+        # was asked (#3115) - something near gets the one fixed sentence, else she asks for other words, never NOT_FOUND
+        import forget_topic
+
+        back = await forget_topic.read_back(svc or pa._svc_default(), member, words) if (words or "").strip() else ""
+        return back or REPHRASE_REPLY
     said = _norm(words)
     key = (str(member), said)
     pend = _RETRY.pop(key, None)

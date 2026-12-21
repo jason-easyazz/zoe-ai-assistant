@@ -550,3 +550,11 @@ def test_a_not_forgotten_near_row_gives_the_close_sentence_which_is_the_control(
     _seed(svc, "r-left", LEFT, dist=NEAR)
     reply = _say(ASK)
     assert reply.startswith(forget_topic.CLOSE_REPLY) and "Quillon" not in reply, reply
+
+
+def test_a_typed_topic_of_only_stop_words_still_asks_recall(svc):
+    """The typed topic forget has no stop-word shortcut: an empty topic finds nothing and recall is asked like any other."""
+    _seed(svc, "r-aside", ASIDE, dist=NEAR)
+    assert asyncio.run(forget_topic.execute(A, "all of the things")).startswith(forget_topic.CLOSE_REPLY)
+    svc._col.dist["r-aside"] = FAR                     # control: nothing near -> the topic forget's own "nothing saved"
+    assert asyncio.run(forget_topic.execute(A, "all of the things")).startswith("I couldn't find anything saved about that")
