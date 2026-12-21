@@ -471,7 +471,7 @@ def test_the_head_cannot_veto_a_named_climate_command(monkeypatch):
     assert fast_tiers.keyword_intent_allowed("smart_home", "set the air con to 23", lane="chat") is True
     assert fast_tiers.keyword_intent_allowed("smart_home", "is the air con on?", lane="chat") is True
     assert fast_tiers.keyword_intent_allowed("smart_home", "make it cooler", lane="chat") is False   # names no unit: gated
-    assert fast_tiers.keyword_intent_allowed("smart_home", "turn on the air con", lane="chat") is True   # a climate on/off (2026-12-21)
+    assert fast_tiers.keyword_intent_allowed("smart_home", "turn on the air con", lane="chat") is False  # on/off: as on main
 
 
 # ── (d) never a command read back as the reply ───────────────────────────────────────────────────────────────────────────────

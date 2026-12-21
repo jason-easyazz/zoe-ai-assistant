@@ -2888,11 +2888,6 @@ def skybridge_router_gate(
         # head lists @ 0.98, live 2026-11-06): no list word, no list noun, and a switch verb with its on/off particle. A
         # lists verdict on words that name nothing a list could hold is the router guessing; the parse is the evidence.
         return "allow", "device_command_not_list", router_domain, conf
-    if (intent.domain == "smart_home" and intent.action in ("turn_on", "turn_off") and not intent.device_unverified
-            and not intent.entity_id and climate_switch(message)):
-        # a plain on / off of the AIR CON in the closed grammar ("turn on the air con", head chat @ 0.82 live): explicit command
-        # syntax, like a named climate setting; every other device, and any other wording, keeps main's veto
-        return "allow", "climate_switch", router_domain, conf
     if (
         not decision.get("gated")
         and str(decision.get("reason") or "") not in _QUESTION_PRECEDENCE_REASONS
@@ -3520,68 +3515,6 @@ _HOME_DEVICE_NOUN = re.compile(
     r"|(?<![a-z0-9])a[./]?c(?![a-z0-9])")
 _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|colou?r|humidity|mode)\b")
 
-# A plain on / off of the AIR CON, as a CLOSED grammar (``climate_switch``): a polite opener from a fixed list, ONE switch form,
-# "the" / "my" / "our", an air-con noun, optionally "in the <room>" for a room the resolver knows, a polite closer - and nothing
-# else. No free word may appear anywhere, so a negation ("don't turn the air con off"), a question ("did you turn off the AC"),
-# a report ("he turned on the air con"), a delay or a second request can never match. Every other device keeps main's veto.
-_CLIMATE_SWITCH_OPEN = r"(?:(?:hey|ok|okay|zoe|zoey|please|can\s+you|could\s+you|would\s+you|will\s+you)[,\s]+){0,3}"
-_CLIMATE_SWITCH_NOUN = r"(?:(?:the|my|our)\s+)?(?:air[\s-]?con(?:ditioner|ditioning)?|ac|a/c)"
-_CLIMATE_SWITCH_CLOSE = r"(?:[,\s]+(?:please|thanks|thank\s+you|now))?"
-# ({dev}: the noun with an optional room; {noun}: the noun alone - the start / stop / kill / shut parser takes no room)
-_CLIMATE_SWITCH_FORMS = (
-    r"(?:turn|switch)\s+(?:on|off)\s+{dev}",
-    r"(?:turn|switch|put)\s+{dev}\s+(?:on|off)",
-    r"(?:start|stop|kill)\s+{noun}",
-    r"shut\s+(?:off|down)\s+{noun}",
-    r"shut\s+{noun}\s+(?:off|down)",
-    r"{dev}\s+(?:on|off)",
-)
-# refused whatever the grammar says (a second line of defence): a negation, a question / report frame, past tense
-_CLIMATE_SWITCH_REFUSE_RE = re.compile(
-    r"\b(?:don'?t|do\s+not|does\s+not|doesn'?t|never|not|no|did|didn'?t|was|were|had|has|have|if|whether|why|how|when|what"
-    r"|turned|switched|started|stopped|killed|shutting|turning|switching)\b")
-_SWITCH_CONNECTIVE_RE = re.compile(r"\b(?:and|then|but|also|plus)\b|&")
-_CLIMATE_SWITCH_RE: "re.Pattern[str] | None" = None
-
-
-def _climate_switch_re() -> "re.Pattern[str]":
-    """The closed grammar, built once: the rooms are the resolver's own fixed room words (``smart_home_service``)."""
-    global _CLIMATE_SWITCH_RE
-    if _CLIMATE_SWITCH_RE is None:
-        import smart_home_service as _shs
-
-        rooms = "|".join(re.escape(r) for r in sorted({*_shs._ROOM_PHRASES, *_shs._ROOM_WORDS}, key=len, reverse=True))
-        dev = _CLIMATE_SWITCH_NOUN + rf"(?:\s+in\s+(?:the\s+)?(?:{rooms}))?"
-        forms = "|".join(f.replace("{dev}", dev).replace("{noun}", _CLIMATE_SWITCH_NOUN) for f in _CLIMATE_SWITCH_FORMS)
-        _CLIMATE_SWITCH_RE = re.compile(rf"^{_CLIMATE_SWITCH_OPEN}(?:{forms}){_CLIMATE_SWITCH_CLOSE}$")
-    return _CLIMATE_SWITCH_RE
-
-
-def climate_switch(message: str) -> bool:
-    """Is ``message`` a plain on / off of the air con, in the closed grammar above? Pure. The router head's bare-word guess has
-    nothing to add to such a command, so neither router gate vetoes it (``skybridge_router_gate``, reason ``climate_switch``,
-    and ``fast_tiers.keyword_intent_allowed``). Who may switch the unit is decided later, by the resolver and the one sender,
-    exactly as for any other command. A negation, a question or report frame, a connective (two requests) and a command for
-    later (``command_shapes.delayed_command``) are refused outright, whatever the grammar says."""
-    raw = " ".join(_AC_DOTTED_RE.sub("ac", (message or "").lower().replace("\u2019", "'")).split())
-    if raw.rstrip(" .!").endswith("?") and not _POLITE_REQUEST_RE.match(raw):
-        return False            # "air con off?" ASKS whether it is off; only "can you / could you ... ?" is a request
-    words = raw.strip(" .!?")
-    if not words or _switch_refused(words):
-        return False
-    return _climate_switch_re().match(words) is not None
-
-
-#: a question that is a polite REQUEST: "can you / could you / would you / will you" (after a wake word or "please")
-_POLITE_REQUEST_RE = re.compile(r"^(?:(?:hey|ok|okay|zoe|zoey|please)[,\s]+)*(?:can|could|would|will)\s+you\b")
-
-
-def _switch_refused(words: str) -> bool:
-    """The refusals ``climate_switch`` applies before its grammar (a second line of defence; the closed grammar admits none of
-    these on its own): a negation, a question / report frame or past tense, "stop turning", a connective, a command for later."""
-    return bool(_CLIMATE_SWITCH_REFUSE_RE.search(words) or re.search(r"\bstop\s+(?:turning|switching)\b", words)
-                or _SWITCH_CONNECTIVE_RE.search(words) or command_shapes.delayed_command(words))
-
 
 def _home_text(raw_message: str, text: str) -> str:
     """The smart-home matcher's input: ``text`` with the polite / wake / modal frame off ("can you turn the light on?" ->
@@ -3763,14 +3696,6 @@ _INDOOR_PLACE = (r"(?:in\s+(?:here|the\s+(?:house|home|flat|apartment))|inside(?
 _INDOOR_TEMP_RES = (
     re.compile(_CLIMATE_LEAD + r"what(?:'s|\s+is)\s+the\s+(?:temperature|temp)\s+" + _INDOOR_PLACE + _CLIMATE_TAIL),
     re.compile(_CLIMATE_LEAD + r"how\s+(?:warm|hot|cold|cool)\s+is\s+it\s+" + _INDOOR_PLACE + _CLIMATE_TAIL),
-)
-# On / off by a climate unit's own verbs: "start the air con", "stop the AC", "shut off the air conditioner", "kill the aircon",
-# "shut the air con off". The whole utterance, like the settings above.
-_CLIMATE_ONOFF_RES = (
-    re.compile(_CLIMATE_LEAD + r"(?:(?P<on>start(?:\s+up)?)|(?P<off>stop|kill|shut\s+(?:off|down)))\s+(?:the\s+|my\s+|our\s+)?"
-               + rf"(?P<dev>{_AIRCON_PHRASE})" + _CLIMATE_TAIL),
-    re.compile(_CLIMATE_LEAD + r"shut\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE})" + r"\s+(?P<off>off|down)"
-               + _CLIMATE_TAIL),
 )
 # A temperature in words ("set the air con to twenty three", "twenty two and a half degrees"): 10 to 39, read as digits.
 _SPOKEN_UNITS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9}
@@ -3981,11 +3906,6 @@ def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     climate = _classify_climate_setting(text)
     if climate is not None:
         return climate
-    for rx in _CLIMATE_ONOFF_RES:
-        m = rx.match(text)
-        if m:
-            return SkybridgeIntent(domain="smart_home", action="turn_off" if m.group("off") else "turn_on",
-                                   query=_clean_device(m.group("dev")))
     has_device = bool(_HOME_DEVICE_NOUN.search(text))
     # Brightness: "dim the kitchen lamp to 40%", "set the lights to 80 percent".
     # (No trailing \b after % — a "%" before a space is not a word boundary.)
