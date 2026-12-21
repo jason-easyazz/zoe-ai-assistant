@@ -7666,6 +7666,10 @@ async def _climate_switch_intent(text: str, intent: Optional[Intent]) -> Optiona
     the executor sends to climate units only); anything else = ``intent``, main's reading, unchanged. Covers the forms the
     detector does not read ("stop the air con", "air con off", "put the air con on")."""
     try:
+        import panel_principal as _pp
+
+        if _pp.home_control_verdict() is not True:
+            return intent               # STEP 1: a caller not judged allowed to drive the house: main's reading, nothing read
         import skybridge_service as _sky_home
 
         said = _sky_home.climate_switch(text or "")

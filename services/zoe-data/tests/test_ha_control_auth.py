@@ -372,3 +372,58 @@ def test_control_the_panel_and_a_member_switch_the_unit_with_the_air_con_forms(h
     client(PROXY).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Real-IP": PANEL_IP})
     client(PHONE_IP).post("/api/skybridge/resolve", json={"message": said}, headers={"X-Session-ID": MEMBER_SID})
     assert hub["sent"] == [{"entity_id": AIRCON["entity_id"], "action": action}] * 2, said
+
+
+def _route_order(monkeypatch, events):
+    """Spies on the route's steps for a grammar sentence: 1 the caller's verdict, 2 the speaker's room, 3 the device check,
+    5 the command, 6 the send (the route has no router verdict: no step 4)."""
+    import skybridge_service
+    import smart_home_service
+
+    def mark(label):
+        if label not in events:
+            events.append(label)
+
+    real_record = panel_principal.record_turn_home_control
+
+    async def record(*a, **k):
+        mark("1 verdict")
+        return await real_record(*a, **k)
+
+    monkeypatch.setattr(panel_principal, "record_turn_home_control", record)
+
+    async def rooms(context, db):
+        mark("2 inputs")
+        return set()
+
+    monkeypatch.setattr(skybridge_service, "_room_eids_for_context", rooms)
+    real_resolve = smart_home_service.resolve_smart_home
+
+    async def resolve(intent, room_eids=None, **kw):
+        mark("3 peek" if kw.get("peek") else "5 command")
+        return await real_resolve(intent, room_eids, **kw)
+
+    monkeypatch.setattr(smart_home_service, "resolve_smart_home", resolve)
+    real_send = smart_home_service._ha_post
+
+    async def send(path, payload, **asked):
+        mark("6 send")
+        return await real_send(path, payload, **asked)
+
+    monkeypatch.setattr(smart_home_service, "_ha_post", send)
+
+
+@pytest.mark.parametrize("who, order", [
+    ("member", ["1 verdict", "2 inputs", "3 peek", "5 command", "6 send"]),
+    ("anonymous", ["1 verdict"]),
+])
+def test_skybridge_route_order_of_operations(house, monkeypatch, who, order):
+    """An anonymous caller stops at the verdict: no room lookup, no hub read, nothing sent."""
+    client, hub = house
+    events: list = []
+    _route_order(monkeypatch, events)
+    headers = {"X-Session-ID": MEMBER_SID} if who == "member" else {}
+    client(PHONE_IP).post("/api/skybridge/resolve", json={"message": "stop the air con"}, headers=headers)
+    assert events == order
+    if who == "anonymous":
+        assert hub == {"reads": 0, "sent": []}

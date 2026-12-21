@@ -3057,6 +3057,10 @@ async def resolve_skybridge_request(
     said = climate_switch(message) if intent is None or (
         intent.domain == "smart_home" and intent.action in ("turn_on", "turn_off") and not intent.entity_id
         and not intent.entity_ids) else None
+    if said is not None and panel_principal.home_control_verdict() is not True:
+        # STEP 1, before anything about the house is touched (room table, hub): only a caller this turn's entry point judged
+        # allowed to drive the house reaches the new forms or the exemption; anyone else gets main's reading, with no read at all
+        said = None
     if said is not None and intent is not None and intent.action != said[0]:
         said = None                 # the parse and the grammar disagree on the direction: main's
     climate_said = False            # the resolver puts this turn's on / off on climate units only

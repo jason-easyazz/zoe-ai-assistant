@@ -656,14 +656,27 @@ EVERY_FORM = ["start the air con", "stop the air con", "kill the aircon", "shut 
               "shut the air con off", "put the air con on", "air con on", "air con off", "turn off the air con", "turn on the air con"]
 
 
+def _room_spy(monkeypatch):
+    """Count the speaker-room lookups (the room table read) the voice lane makes."""
+    seen = []
+
+    async def rooms(context, db):
+        seen.append(1)
+        return set()
+
+    monkeypatch.setattr(skybridge_service, "_room_eids_for_context", rooms)
+    return seen
+
+
 @pytest.mark.parametrize("verdict", [None, False], ids=["no_verdict_recorded", "refused_caller"])
 @pytest.mark.parametrize("said", EVERY_FORM)
 def test_an_unrecognised_caller_gets_nothing_by_voice(monkeypatch, said, verdict):
-    """A turn whose entry point recorded no positive home-control verdict: no new form, no exemption, nothing sent, and the
-    house is never read on its behalf (the device check sits behind the verdict). Main's own reading stays as it is."""
+    """A turn whose entry point recorded no positive home-control verdict: no new form, no exemption, nothing sent, and nothing
+    about the house is read on its behalf - no room lookup, no hub read (the verdict is checked FIRST). Main's own reading stays."""
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    rooms = _room_spy(monkeypatch)
     out = _voice(said, verdict=verdict)
-    assert hub.sent == [] and hub.reads == 0, (said, out)
+    assert hub.sent == [] and hub.reads == 0 and rooms == [], (said, out, rooms)
     assert out["handled"] is False, out
 
 
@@ -671,9 +684,10 @@ def test_an_unrecognised_caller_gets_nothing_by_voice(monkeypatch, said, verdict
 @pytest.mark.parametrize("said", EVERY_FORM)
 def test_an_unrecognised_caller_gets_nothing_typed(monkeypatch, said, verdict):
     hub = _Hub(monkeypatch, CLIMATE, LAMP)
+    rooms = _room_spy(monkeypatch)
     intent, reply = _typed(said, monkeypatch, head_agrees=False, verdict=verdict)
     assert intent is None or "climate_switch" not in (intent.slots or {}), (said, intent)
-    assert hub.reads == 0 and hub.sent == [], (said, reply)
+    assert hub.reads == 0 and hub.sent == [] and rooms == [], (said, reply)
 
 
 @pytest.mark.parametrize("said", EVERY_FORM)
@@ -752,3 +766,118 @@ def test_no_budget_left_after_the_check_is_mains_timeout_answer(monkeypatch):
     out = _arun(smart_home_service.resolve_smart_home_bounded(intent, None, climate_only=True, budget=budget))
     assert out["spoken_summary"] == ("That's taking longer than usual, so I can't confirm it went through. Give it a moment "
                                      "and check.") and hub.sent == []
+
+
+def test_control_with_the_verdict_after_the_room_lookup_the_spy_fires(monkeypatch):
+    """Control for the zero-read tests: the room lookup DOES run for an allowed caller's grammar sentence, so a spy that stays
+    empty for an unrecognised caller is evidence of the order, not of a lookup that never happens."""
+    _Hub(monkeypatch, CLIMATE, LAMP)
+    rooms = _room_spy(monkeypatch)
+    _voice("stop the air con")
+    assert rooms == [1]
+
+
+# ── typed turns: what main bounds, and the cap on what this PR adds ───────────────────────────────────────────────────────
+# Main's typed command (``intent_router._execute_smart_home_intent`` -> ``resolve_smart_home``) has NO turn budget: only each
+# hub call's own timeout. So the typed command is left exactly as main runs it, and only the device check is bounded (one turn
+# budget): a typed turn takes at most main's command time plus one budget.
+def _typed_timed(monkeypatch, delays, head_agrees=True):
+    import time as _time
+
+    hub = _SlowHub(monkeypatch, delays)
+    started = _time.monotonic()
+    intent, reply = _typed("stop the air con", monkeypatch, head_agrees=head_agrees)
+    return _time.monotonic() - started, intent, hub
+
+
+def _command_only(monkeypatch, delays):
+    """Main's own typed command time for the same house (no device check): the executor alone."""
+    import time as _time
+
+    _SlowHub(monkeypatch, delays)
+    intent = intent_router.Intent("smart_home", {"action": "turn_off", "entity": "device", "room": None, "query": "air con",
+                                                 "climate_switch": True})
+    started = _time.monotonic()
+    _arun(intent_router.execute_intent(intent, USER))
+    return _time.monotonic() - started
+
+
+@pytest.mark.parametrize("delays, command_delays", [([1.2, 0.0], [0.0]), ([0.0, 0.0, 0.3], [0.3]), ([0.2], [0.2])],
+                         ids=["slow_check", "slow_command", "slow_both"])
+def test_typed_adds_at_most_one_budget_to_mains_command(monkeypatch, delays, command_delays):
+    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: BUDGET_S)
+    took, _, _ = _typed_timed(monkeypatch, delays)
+    main_took = _command_only(monkeypatch, command_delays)
+    assert took <= main_took + BUDGET_S + 0.2, (took, main_took)
+
+
+def test_control_an_unbounded_typed_check_adds_more(monkeypatch):
+    monkeypatch.setattr(smart_home_service, "turn_budget_s", lambda: 10.0)     # the check effectively unbounded
+    took, _, _ = _typed_timed(monkeypatch, [1.2, 0.0])
+    assert took > BUDGET_S + 0.2, took
+
+
+# ── the ORDER of operations on each lane, recorded with spies (PR body table) ──────────────────────────────────────────────
+def _order_spies(monkeypatch, events):
+    import panel_principal as pp
+
+    def mark(label):
+        if label not in events:
+            events.append(label)
+
+    real_verdict = pp.home_control_verdict
+    monkeypatch.setattr(pp, "home_control_verdict", lambda: (mark("1 verdict"), real_verdict())[1])
+    real_record = pp.record_turn_home_control
+
+    async def record(*a, **k):
+        mark("1 verdict")
+        return await real_record(*a, **k)
+
+    monkeypatch.setattr(pp, "record_turn_home_control", record)
+    real_rooms = skybridge_service._room_eids_for_context
+
+    async def rooms(context, db):
+        mark("2 inputs")
+        return await real_rooms(context, db)
+
+    monkeypatch.setattr(skybridge_service, "_room_eids_for_context", rooms)
+    real_resolve = smart_home_service.resolve_smart_home
+
+    async def resolve(intent, room_eids=None, **kw):
+        mark("3 peek" if kw.get("peek") else "5 command")
+        return await real_resolve(intent, room_eids, **kw)
+
+    monkeypatch.setattr(smart_home_service, "resolve_smart_home", resolve)
+    real_gate = skybridge_service.skybridge_router_gate
+    monkeypatch.setattr(skybridge_service, "skybridge_router_gate", lambda *a, **k: (mark("4 gate"), real_gate(*a, **k))[1])
+    real_kw = fast_tiers.keyword_intent_allowed
+    monkeypatch.setattr(fast_tiers, "keyword_intent_allowed", lambda *a, **k: (mark("4 gate"), real_kw(*a, **k))[1])
+    real_send = smart_home_service._ha_post
+
+    async def send(path, payload, **asked):
+        mark("6 send")
+        return await real_send(path, payload, **asked)
+
+    monkeypatch.setattr(smart_home_service, "_ha_post", send)
+
+
+@pytest.mark.parametrize("verdict, order", [
+    (True, ["1 verdict", "2 inputs", "3 peek", "4 gate", "5 command", "6 send"]),
+    (None, ["1 verdict"]), (False, ["1 verdict"])], ids=["allowed", "no_verdict", "refused"])
+def test_voice_order_of_operations(monkeypatch, verdict, order):
+    _Hub(monkeypatch, CLIMATE, LAMP)
+    events: list = []
+    _order_spies(monkeypatch, events)
+    _voice("stop the air con", verdict=verdict)
+    assert events == order
+
+
+@pytest.mark.parametrize("verdict, order", [
+    (True, ["1 verdict", "3 peek", "4 gate", "5 command", "6 send"]),       # typed chat has no room input (no step 2)
+    (None, ["1 verdict"]), (False, ["1 verdict"])], ids=["allowed", "no_verdict", "refused"])
+def test_typed_order_of_operations(monkeypatch, verdict, order):
+    _Hub(monkeypatch, CLIMATE, LAMP)
+    events: list = []
+    _order_spies(monkeypatch, events)
+    _typed("stop the air con", verdict=verdict)
+    assert events == order
