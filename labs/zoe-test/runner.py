@@ -56,10 +56,14 @@ assert not SAFE_LIVE_KINDS & set(NOT_LIVE)
 
 def live_refusal(case: dict) -> str | None:
     """Why a case may not be driven on the live box, or None when it may: its kind is not a safe kind, or (load-time rule
-    check) its text has the shape of a list / calendar / reminder / note / device / message command."""
+    check) a text is not one of its kind's allowed shapes (checks.KIND_SHAPES; any action verb refused), or it matches a
+    list / calendar / reminder / note / device / message command shape (checks.WRITE_SHAPES, the second layer)."""
     kind = case.get("kind")
     if kind not in SAFE_LIVE_KINDS:
         return NOT_LIVE.get(kind, f"not run: unknown case kind {kind!r} is refused by default")
+    why = checks.shape_refusal(case)
+    if why:
+        return f"not run: text shape not allowed live ({why})"
     shape = checks.invites_household_write(case)
     if shape:
         return f"not run: its text invites a household write ({shape}); only a refused kind may carry such text"
@@ -300,6 +304,31 @@ def cmd_verify(a) -> int:
         print(f"REFUSED: sealed set does not match the manifest: {exc}", file=sys.stderr)
         return SEAL_REFUSED
     print(f"sealed set intact: {len(cases)} cases, set {man['set_sha256'][:16]}")
+    return 0
+
+
+def cmd_check_sealed(a) -> int:
+    """Run the live-refusal guard over the SEALED set and print only counts per kind: allowed, refused (and refused by
+    which layer). Never prints a case's text or id. Refuses if the seal does not match."""
+    try:
+        cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
+    except SealError as exc:
+        print(f"REFUSED: sealed set does not match the manifest: {exc}", file=sys.stderr)
+        return SEAL_REFUSED
+    counts: dict[str, dict[str, int]] = {}
+    for c in cases:
+        why = live_refusal(c)
+        layer = ("allowed" if not why else "refused_kind" if c["kind"] not in SAFE_LIVE_KINDS
+                 else "refused_shape" if "text shape not allowed" in why else "refused_write_shape")
+        row = counts.setdefault(c["kind"], {"allowed": 0, "refused": 0})
+        row["allowed" if layer == "allowed" else "refused"] += 1
+        if layer != "allowed":
+            row[layer] = row.get(layer, 0) + 1
+    print(f"sealed set {man['set_sha256'][:16]}: {len(cases)} cases")
+    for kind in sorted(counts):
+        r = counts[kind]
+        extra = ", ".join(f"{k}={v}" for k, v in sorted(r.items()) if k.startswith("refused_"))
+        print(f"  {kind}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
     return 0
 
 
@@ -569,6 +598,14 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     L.append("Judges: **STATE** = read back from what was stored; **RULE** = deterministic text rule (conservative: "
              "right answers in words the rule does not know score as fails); **OWNER** = recorded for his pick, not "
              "scored; **INSTRUMENT** = another instrument's result file. The brain under test judges nothing.\n")
+    L.append("## What this test cannot see\n")
+    L.append("If a harmless-looking sentence leads Zoe to write SILENTLY to a shared place (the family shopping list, the "
+             "family calendar, a reminder, a note), this test cannot see it and cannot undo it: the API has no way to "
+             "read back only the test user's own rows, and the chat reply does not list what Zoe did. The test refuses "
+             "any case text that is not a plain question or statement, and stops the run when a reply SAYS it wrote "
+             "something, but a write she does not mention stays invisible. What retires this limit: the kernel's "
+             "per-turn action record (what each turn actually did), or a private test household whose rows the test "
+             "may read and delete.\n")
     for lb in card["labels"]:
         L.append(f"## Pass `{lb}`\n")
         L.append("| family | n | passed | rate | Wilson 95% | judges | errors | not run | recorded for owner |")
@@ -730,7 +767,10 @@ CANNOT = """- **Better.** One version of Zoe was measured. "Better" needs two ve
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("seal", "verify", "run", "score"):
+    if argv is None:
+        argv = sys.argv[1:]
+    argv = ["check-sealed" if x == "--check-sealed" else x for x in argv]
+    for name in ("seal", "verify", "run", "score", "check-sealed"):
         p = sub.add_parser(name)
         p.add_argument("--sealed", required=True)
         p.add_argument("--manifest", default=str(HERE / "manifest.json"))
@@ -752,7 +792,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--pause-note", help="one plain sentence on why the run stopped early, if it did")
             p.add_argument("--notes", help="a plain-text file appended under 'Notes from the run' (invented words only)")
     a = ap.parse_args(argv)
-    return {"seal": cmd_seal, "verify": cmd_verify, "run": cmd_run, "score": cmd_score}[a.cmd](a)
+    return {"seal": cmd_seal, "verify": cmd_verify, "run": cmd_run, "score": cmd_score,
+            "check-sealed": cmd_check_sealed}[a.cmd](a)
 
 
 if __name__ == "__main__":

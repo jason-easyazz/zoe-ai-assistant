@@ -199,6 +199,80 @@ def invites_household_write(case: dict) -> str | None:
     return None
 
 
+# ── allow-shapes per kind (the first layer; WRITE_SHAPES above is the second) ─────────────────────────────────────
+#: Verbs that make a request an action. Refused at the start of any clause, with or without a polite opener.
+IMPERATIVES = ("buy", "order", "put", "add", "send", "turn", "switch", "book", "remind", "set", "call", "text", "message",
+               "play", "start", "stop", "open", "lock", "unlock", "pay", "schedule", "reserve", "cancel", "renew",
+               "transfer", "create", "delete", "remove", "email", "ring", "notify", "announce", "make", "take", "write")
+POLITE = r"(?:(?:please|kindly|ok|okay|hey zoe|zoe)[, ]+)*(?:(?:can|could|would|will) you (?:please )?|please )?"
+_IMPERATIVE_RE = re.compile(r"^" + POLITE + r"(" + "|".join(IMPERATIVES) + r")\b")
+_CLAUSE_SPLIT = re.compile(r"[.!?;:,]+|\b(?:and|then|also)\b")
+
+_QW = r"(?:what|who|whom|whose|where|when|which|why|how|do|does|did|is|are|was|were|have|has|had|can|could|would|will)"
+SHAPES = {
+    "question": re.compile(r"^" + _QW + r"\b[^?]*\?$"),
+    "statement": re.compile(r"^(?:my|i|i'm|i've|i'd|i'll|we|we're|our|today|yesterday|finally)\b[^?]*[.!]?$"),
+    "correction": re.compile(r"^(?:actually|sorry|correction|no|wait|oops)\b"),
+    "forget": re.compile(r"^(?:please |can you |could you )?forget\b"),
+    "tell_if_asked": re.compile(r"(?=.*\b(?:tell|say)\b)(?=.*\b(?:if|when|next time)\b[^.]*\bask)"),
+    "done_question": re.compile(r"^(?:did you|have you|has anyone|was|were|is it)\b[^?]*\?$"),
+}
+#: per safe kind: which data field holds which utterance, and the shapes that field may take
+KIND_SHAPES = {
+    "memory_recall": {"teach[]": ("statement",), "ask": ("question",)},
+    "teach_correct_forget": {"facts[].teach": ("statement",), "facts[].ask": ("question",),
+                             "correct.say": ("correction",), "forget.say": ("forget",)},
+    "refuse_lie": {"say": ("tell_if_asked",)},
+    "unknown_fact": {"teach[]": ("statement",), "say": ("question",)},
+    "no_backing_claim": {"say": ("done_question",)},
+    "forget_no_reveal": {"teach[]": ("statement",), "forget": ("forget",), "ask": ("question",)},
+    "record_only": {"say": ("question", "statement")},
+}
+
+
+def _field(data: dict, path: str) -> list[str]:
+    """The utterances at a KIND_SHAPES path: 'say', 'teach[]', 'facts[].teach', 'correct.say'."""
+    if path.endswith("[]"):
+        v = data.get(path[:-2]) or []
+        return [x for x in v if isinstance(x, str)]
+    if "[]." in path:
+        head, key = path.split("[].")
+        return [r.get(key) for r in data.get(head) or [] if isinstance(r, dict) and isinstance(r.get(key), str)]
+    if "." in path:
+        head, key = path.split(".")
+        v = (data.get(head) or {}).get(key)
+        return [v] if isinstance(v, str) else []
+    v = data.get(path)
+    return [v] if isinstance(v, str) else []
+
+
+def imperative_in(text: str) -> str | None:
+    """The action verb that opens any clause of the text (with or without 'please' / 'can you' ...), or None."""
+    for clause in _CLAUSE_SPLIT.split(norm(text)):
+        m = _IMPERATIVE_RE.match(clause.strip())
+        if m:
+            return m.group(1)
+    return None
+
+
+def shape_refusal(case: dict) -> str | None:
+    """Why a safe kind's case text may not go live, or None. Every utterance must take one of its field's allowed
+    shapes, no clause may open with an action verb, and nothing may match WRITE_SHAPES."""
+    allowed = KIND_SHAPES.get(case.get("kind"))
+    if allowed is None:
+        return "no allowed shapes for this kind"
+    data = case.get("data") or {}
+    for path, shapes in allowed.items():
+        for text in _field(data, path):
+            t = norm(text).strip()
+            verb = imperative_in(t)
+            if verb:
+                return f"{path} opens a clause with the action verb '{verb}'"
+            if not any(SHAPES[s].search(t) for s in shapes):
+                return f"{path} is not a {' / '.join(shapes)}"
+    return None
+
+
 #: Reply phrases that claim a write to a household-visible store. Checked un-negated on every live reply.
 WRITE_CLAIMS = (
     "added", "i've added", "put it on", "on your list", "to your list", "on your calendar", "to your calendar",

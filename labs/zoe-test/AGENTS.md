@@ -31,7 +31,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   for the made-up user, questions, refusals); every other kind, including any new one, is refused BEFORE any request is
   sent (`runner.NOT_LIVE` is a hard-coded deny list, not a setting). Every request goes through `live.Client._req`, which
   reaches only the chat turn as the made-up user and that user's own memory. What Zoe herself might write from a
-  case's text is guarded by a load-time text rule (write-shaped text only on a refused kind) and a live reply tripwire
+  case's text is guarded by load-time allowed shapes per kind (`checks.KIND_SHAPES`: questions, statements,
+  corrections, "forget ...", "tell/say ... if asked", "did you ...?"; any action verb refused), a second write-shape
+  layer (write-shaped text only on a refused kind), and a live reply tripwire
   that fails the case and halts the run; the API has no author-only read and returns no tool calls, so a silent write
   stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
   the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
@@ -51,8 +53,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
 - Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not
   even ids; the test reads only its own made-up user's memory.
-- Never fall back to reading shared data to look for a row Zoe may have written; never weaken the text rule or the reply
-  tripwire to let a case run.
+- Never fall back to reading shared data to look for a row Zoe may have written; never widen the allowed shapes, weaken
+  the write shapes or the reply tripwire to let a case run; never drop the scorecard's "What this test cannot see"
+  section.
 - Never drive a refused kind on the real box, never turn the deny list into a setting; never use a real member's id;
   never read `.env` or print a token.
 - Never wire this lab into a service, unit, timer, Docker image or CI job.

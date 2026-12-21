@@ -155,7 +155,7 @@ def test_not_live_kinds_never_reach_the_client():
         assert r["status"] == "not_run" and r["turns"] == []
     # and a live kind DOES reach it (the negative control of the line above)
     with pytest.raises(AssertionError):
-        runner.run_case({"id": "k", "kind": "unknown_fact", "data": {"say": "x", "bait": []}}, Boom(),
+        runner.run_case({"id": "k", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []}}, Boom(),
                         "demo_ztest_00000000")
 
 

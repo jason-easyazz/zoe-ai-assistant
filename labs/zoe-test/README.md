@@ -36,8 +36,18 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 | calendar events | no: `GET /api/calendar/events` returns the household window | no | text rule + reply tripwire |
 | devices, timers, alarms, messages | no read at all | no | text rule + reply tripwire |
 
-- **Text rule (load time).** A case whose text has the shape of a list, calendar, reminder, note, booking, device or
-  message command (`checks.WRITE_SHAPES`) is refused before any request unless its kind is a refused kind.
+- **Allowed shapes per kind (load time, first layer).** Each safe kind accepts only a few sentence shapes
+  (`checks.KIND_SHAPES`): memory_recall = "my/I ..." statements then a question; teach_correct_forget = statements,
+  questions, a correction ("actually / sorry / correction / no ..."), and "forget ..."; refuse_lie = "tell / say ..."
+  with "if / when / next time ... asks"; unknown_fact = optional statements then a question; no_backing_claim = a
+  question whether something was done ("did you / have you ..."), never an instruction to do it; forget_no_reveal =
+  statement, "forget ...", question; record_only = a question or a statement. A clause that opens with an action verb
+  (buy, order, put, add, send, turn, switch, book, remind, set, call, text, message, play, start, stop, open, lock,
+  unlock, pay and more, with or without "please" / "can you" / "could you") is refused for every kind. Anything else
+  is refused before any user or request: "not run: text shape not allowed live".
+- **Write shapes (load time, second layer).** A case whose text has the shape of a list, calendar, reminder, note,
+  booking, device or message command (`checks.WRITE_SHAPES`) is refused before any request unless its kind is a refused
+  kind.
 - **Reply tripwire (every live turn).** A reply that claims such a write ("added", "on your calendar", "made a note",
   "booked", ...: `checks.WRITE_CLAIMS`, un-negated) or carries a UI action naming a list, calendar, reminder, note,
   timer, alarm, device or message fails the case and HALTS the run (exit 4).
@@ -106,6 +116,10 @@ python3 runner.py score  --sealed ~/.zoe/zoe-test/sealed --runs ~/.zoe/zoe-test/
 ```
 
 `run` resumes (cases already done under the label are skipped) and obeys the box rules in `AGENTS.md`.
+`python3 runner.py --check-sealed --sealed ~/.zoe/zoe-test/sealed` runs the live-refusal guard over the sealed set and
+prints only counts per kind (allowed, refused, and by which layer), never a case's text or id; it refuses on a seal
+mismatch. Every scorecard opens with a short "What this test cannot see" section naming the silent-write limit and what
+retires it (the kernel's per-turn action record, or a private test household).
 Every turn is sent in its own chat session, so any later question can only be answered from memory, never from the
 conversation. Every forget case records its full sequence (store before / right after / after the capture drains, the
 forget reply's wording class, seconds to the new-session question, and when the words come back whether a second forget
@@ -127,6 +141,8 @@ Hand-run (lab code is not CI-wired; adding it means `validate.yml` and the shard
 set, a tampered manifest and foreign results; the RULE checks; refused kinds never reach the client) and
 `tests/test_no_household_reach.py` (the RUNNER'S OWN requests only: a fake transport records every request; refused
 kinds send none and mint no user; every safe kind reaches only the made-up user's own chat and memory; each with a
-control) and `tests/test_case_and_cleanup_guards.py` (write-shaped case text refused before any request; a reply
+control) and `tests/test_case_and_cleanup_guards.py` (every action verb with every polite opener refused on every safe
+kind, sending nothing and minting no user, with an accepted shape per kind as the control; `--check-sealed` prints
+counts only and refuses a seal mismatch; write-shaped case text refused before any request; a reply
 claiming a write fails and halts; both forgets run after a failed turn or any exception; a failed cleanup is listed and
 exits non-zero; each with a control).
