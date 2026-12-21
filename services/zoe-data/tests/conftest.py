@@ -107,6 +107,7 @@ os.environ["ZOE_OS_SHADOW_VERBS"] = "list_add"
 # ``~/.zoe/data``, the memory-loop log and palace-compaction backups. A path found leaking goes in ``_STATE_PINS`` + the test's ``_STATE_VARS``.
 _STATE_PINS = (
     ("ZOE_WARM_SPEAKER_STATE", "warm-speaker.json"),
+    ("ZOE_WARM_MEMO_STATE", "warm-memo.json"),
     ("ZOE_OMI_AUDIT_PATH", "omi-audit.jsonl"),
     ("ZOE_OMI_AUDIO_DIR", "omi-recordings"),
     ("ZOE_CHANGE_NOTICES_STATE_DIR", "change-notices"),
@@ -140,6 +141,17 @@ _forget_session._PATH = type(_forget_session._PATH)(ZOE_TEST_STORE_DIR) / "forge
 
 
 import pytest  # noqa: E402
+
+# No test may reach the LIVE brain's llama-server (:11434): the nightly runner and agent worktrees share this box with it, and a
+# test's prompt swaps the household's voice prefix out of the one slot (2026-12-05 deep dive). Real transports only; fakes untouched.
+# Found the same way as ``forget_session`` above (services/zoe-data on the path): this conftest is also loaded from a copy outside the
+# tree (tests/unit/test_capture_erase_isolation.py), where its own directory is not services/zoe-data/tests.
+_SUITE_TESTS_DIR = os.path.join(os.path.dirname(os.path.abspath(_forget_session.__file__)), "tests")
+if _SUITE_TESTS_DIR not in sys.path:
+    sys.path.append(_SUITE_TESTS_DIR)
+import live_brain_guard  # noqa: E402
+
+live_brain_guard.install(os.path.join(ZOE_TEST_STORE_DIR, "live-brain-offenders.txt"))
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
@@ -607,3 +619,17 @@ def reminder_scan_unlocked_shim(monkeypatch):
     unlocked, LOUDLY (a CRITICAL log). The service never sets this; the suites that prove the lock turn it back off."""
     import proactive.triggers.reminder_scan as _scan
     monkeypatch.setattr(_scan, "UNLOCKED_SHIM_FOR_TESTS", True)
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):  # noqa: ARG001
+    """Name every test the live-brain guard refused (tests/live_brain_guard.py), so the offender is visible in a CI log."""
+    path = os.path.join(ZOE_TEST_STORE_DIR, "live-brain-offenders.txt")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            rows = sorted(set(fh.read().splitlines()))
+    except OSError:
+        return
+    if rows:
+        terminalreporter.section("live brain guard: requests refused")
+        for row in rows:
+            terminalreporter.write_line(row)

@@ -966,6 +966,50 @@ def test_a_failing_in_lock_step_still_runs_the_gate_erasers_and_the_delete_still
     assert ran == ["reply_ledger", "commitments"]
 
 
+def test_a_member_delete_with_the_prewarm_flag_off_removes_their_warm_memo_row_and_keeps_another_members(tmp_path, monkeypatch):
+    """Owner forget rules (2026-12-16): the wake-warm memo a ZOE_PREFIX_PREWARM_MEMBERS=1 run left is still the member's after the flag
+    is turned off. The REAL ``delete_user`` (every other store stubbed, nothing on the box touched) removes their row; another member's
+    row stays."""
+    import importlib
+    import json
+
+    import memory_service
+    import warm_memo
+
+    async def ok(*_a, **_k):
+        return 0
+
+    def ok_sync(*_a, **_k):
+        return 0
+
+    for mod, fn in (("omi_day_review", "forget_user"), ("conversation_notes", "forget_user"), ("memory_value_registry", "forget_user"),
+                    ("notifications_store", "forget_user"), ("reminder_delivery", "forget_user"), ("connected_accounts", "forget_user"),
+                    ("member_identities", "forget_user"), ("calendar_forget", "forget_user"), ("exact_words", "delete_user"),
+                    ("night_mind", "delete_user"), ("now_card", "forget_user"), ("struggle_detector", "delete_user"),
+                    ("restraint", "erase_user"), ("proactive.outcome_edges", "erase_user"), ("member_register", "forget_user"),
+                    ("contacts_store", "forget_user"), ("reply_ledger", "forget_user"), ("commitments", "forget_user"),
+                    ("omi_recordings", "forget_user"), ("alarms", "forget_user")):
+        monkeypatch.setattr(importlib.import_module(mod), fn, ok)
+    for mod, fn in (("local_text_logs", "erase_all_text"), ("warm_speaker", "forget_user"), ("forget_redact", "clear_turn_caches")):
+        monkeypatch.setattr(importlib.import_module(mod), fn, ok_sync)
+    state = tmp_path / "warm-memo.json"
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(state))
+    monkeypatch.setenv(warm_memo.ENV, "1")                       # a flag-on run wrote both members' rows
+    warm_memo.reset()
+    for uid in (A, "demo_member_other_02"):
+        warm_memo.note(uid, system=4000, card="c", manner_line="m", persona_line="p", sync=True)
+    monkeypatch.delenv(warm_memo.ENV)                            # turned off since; a fresh process
+    warm_memo.reset()
+    svc = memory_service.MemoryService(data_dir=str(tmp_path / "palace"))
+    monkeypatch.setattr(svc, "_list_ids_for_user", lambda uid: [])
+    monkeypatch.setattr(svc, "_delete_audit_for_user_sync", lambda uid: 0)
+    try:
+        run(svc.delete_user(A, actor=A))
+        assert set(json.loads(state.read_text())) == {"demo_member_other_02"}
+    finally:
+        warm_memo.reset()
+
+
 OMI_CANDIDATES = ("CREATE TABLE omi_day_candidates (id TEXT PRIMARY KEY, review_id TEXT, user_id TEXT NOT NULL, day_local TEXT, "
                   "kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}', evidence TEXT NOT NULL DEFAULT '[]', "
                   "recording_ids TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'pending', written_ref TEXT, created_at TEXT)")

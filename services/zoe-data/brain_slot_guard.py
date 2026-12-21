@@ -116,8 +116,52 @@ def _hold_past_max(now: float, waited_since: float) -> bool:
     return hold_while_hot() and is_hot(now) and (now - waited_since) < hold_max_s()
 
 
+# A forget (``note_forget``) bumps this. A generation that STARTED before it may still be about to fill slot 0 with the forgotten prompt after
+# the slot was erased, so when such a generation ends the hooks run (the prefix keeper re-pends its erase).
+_forget_epoch = 0
+_open_turns: "dict[int, int]" = {}   # turn token -> the forget epoch THAT turn started in (never matched by order)
+_next_token = 0
+FORGET_HOOKS: "list[Callable[[], None]]" = []
+
+
+ROSTER_ENV = "ZOE_PREFIX_PREWARM_MEMBERS"   # brain_prefix_keeper.ROSTER_ENV: only its forgets move the epoch
+
+
+def roster_on() -> bool:
+    """The member roster's flag, readable from the turn path without importing the keeper. With it off no forget moves the epoch, so a
+    turn is not tracked at all (``turn_started(track=False)``): one flag read per turn and nothing else, as main."""
+    return env_bool(ROSTER_ENV, default=False)
+
+
+def forget_epoch() -> int:
+    """The forget epoch NOW. A turn records it when it STARTS."""
+    return _forget_epoch
+
+
+def open_turn_before(epoch: int) -> bool:
+    """True while a household turn that started before ``epoch`` (a forget's epoch) is still open."""
+    return any(v < epoch for v in _open_turns.values())
+
+
+def note_forget() -> None:
+    global _forget_epoch
+    _forget_epoch += 1
+
+
+def _generation_ended(started_epoch: int) -> None:
+    if _forget_epoch != started_epoch:
+        for hook in list(FORGET_HOOKS):
+            try:
+                hook()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def reset() -> None:
     """Test hook."""
+    global _forget_epoch
+    _forget_epoch = 0
+    _open_turns.clear()
     global _active, _last_activity, _lock, _waiters, _flush, _keeper_activity, _household, _preempted_at, _post_turn_stamp
     _post_turn_stamp = 0.0
     _active = 0
@@ -133,17 +177,30 @@ def reset() -> None:
         STATS[k] = 0
 
 
-def turn_started(keeper: bool = False) -> None:
+def turn_started(keeper: bool = False, track: "Optional[bool]" = None) -> int:
     """A brain turn is about to fill the slot. Always paired with ``turn_finished`` (try/finally).
 
     ``keeper=True`` (the idle-time prefix keeper's throwaway warm, no person speaking) is in flight like any turn but does
     not stamp the conversation's quiet timer, so another member's wake is not told the slot is 'hot'.
 
-    A household turn (``keeper=False``) also preempts every background call holding the slot (``run_background``)."""
-    global _active, _last_activity, _starts, _household
+    A household turn (``keeper=False``) also preempts every background call holding the slot (``run_background``).
+
+    ``track``: record the forget epoch this household turn started in (returns its token; 0 = untracked). The caller passes the
+    ``roster_on()`` it already read; None reads it here. Untracked (flag off) is main's bookkeeping exactly."""
+    global _active, _last_activity, _starts, _household, _next_token
     _active += 1
     _starts += 1
-    if not keeper:
+    token = 0
+    if keeper:
+        if track:   # a keeper warm (the single-speaker fallback) can refill slot 0 after a forget's erase too: tracked when the caller says so
+            _next_token += 1
+            token = _next_token
+            _open_turns[token] = _forget_epoch
+    else:
+        if track if track is not None else roster_on():
+            _next_token += 1
+            token = _next_token
+            _open_turns[token] = _forget_epoch
         _household += 1
         _last_activity = _clock()
         _preempt_holders()
@@ -152,16 +209,24 @@ def turn_started(keeper: bool = False) -> None:
                 hook()
             except Exception:  # noqa: BLE001 - a hook must never break a turn
                 pass
+    return token
 
 
-def turn_finished(keeper: bool = False) -> None:
+def turn_finished(keeper: bool = False, token: "Optional[int]" = None) -> None:
+    """Pass the token ``turn_started`` returned: the turn is judged against the forget epoch IT started in, whatever order turns end in.
+    No token (or an unknown one) fails closed: the turn counts as having started before every forget. Token 0 (an untracked turn,
+    roster flag off) does nothing more, as main."""
     global _active, _last_activity, _keeper_activity, _household
     _active = max(0, _active - 1)
     if keeper:
         _keeper_activity = _clock()   # keep the post-turn helpers off the prefix just loaded, without 'hot' for wakes
+        if token:   # tracked keeper warm: if a forget landed while it ran, it may have refilled slot 0 after the erase
+            _generation_ended(_open_turns.pop(token, 0))
     else:
         _household = max(0, _household - 1)
         _last_activity = _clock()
+        if token != 0:
+            _generation_ended(_open_turns.pop(token, 0) if token is not None else 0)
 
 
 def _fire(fut: "asyncio.Future") -> None:
@@ -294,7 +359,11 @@ async def background_slot(label: str = "", hold_since: "Optional[float]" = None)
                 STATS["deferred"] += 1
                 logger.info("BRAIN_SLOT_GUARD label=%s released=%s waited_ms=%d", label or "-", released,
                             int((_clock() - waited_since) * 1000))
-            yield
+            started_epoch = _forget_epoch
+            try:
+                yield
+            finally:
+                _generation_ended(started_epoch)
     finally:
         _waiters -= 1
         if _waiters <= 0:

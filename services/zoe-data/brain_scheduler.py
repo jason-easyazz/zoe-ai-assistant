@@ -70,6 +70,7 @@ DECLARED: dict[str, tuple[str, str]] = {
     "quote_retire_judge": (POST_TURN, "post-turn retirement judge for the turn"),
     "wake_prewarm": (EXCEPTION, "loads the household prefix when a person wakes the panel"),
     "prefix_keeper": (EXCEPTION, "re-loads the household prefix a helper batch displaced, so the next wake is warm"),
+    "brain_prefix_keeper._spill": (EXCEPTION, "the member roster's one-token spill: makes llama-server save each member's warmed prefix"),
     "contact_backfill._llm_extract_people": (REQUEST, "explicit person-triggered contact backfill"),
     "conversation_notes": (REQUEST, "the nightly conversation-note pass and the owner-run guest backfill (never a daytime idle call)"),
 }
