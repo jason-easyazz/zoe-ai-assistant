@@ -85,9 +85,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   chosen subset (a subset missed a regression once). A file the lane could not run is reported NOT RUN, not pushed past.
 - A new exception that must stop a run subclasses `halts.HaltRun`; a new generic `except Exception` handles `HaltRun`
   first.
-- Every check is recorded through the case's one `runner.Recorder` (`rec.check(...)`) the moment it is observed. No
-  helper builds checks in a local list or returns them; `tests/test_recorder_injection.py` breaks every request of
-  every kind and fails if an observed failure goes missing.
+- Every check is recorded through the case's one `runner.Recorder` (`rec.check(...)`), and every verdict is
+  recorded as soon as its data is in hand, BEFORE the next request. No helper builds checks in a local list or
+  returns them. A new check is registered in `runner.CHECKS` (name, judge, verdict source; `rec.check` refuses
+  anything else) and gets a failing behaviour in `tests/test_recorder_injection.py` `FAILING_BEHAVIOUR`. That test
+  measures each verdict's source and injects breaks at every later request.
 - Every verdict (better / worse / not worse) goes through `stats._gate`, the minimum-evidence rule (README
   "The minimum-evidence rule"); a new verdict function uses it and adds its boundary rows to `tests/test_stats.py`.
 
@@ -96,7 +98,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   must not be the brain under test.
 
 - Add a case kind: an executor in `runner.run_case`, its row in `cases/schema.md`, a public example, and a test that
-  drives it with a fake client.
+  drives it with a fake client; a live kind also gets a case in `tests/test_recorder_injection.py` `CASES` (the test refuses a
+  live kind it has no case for).
 - Grow the sealed set by regenerating it with a new seed, re-pinning, and saying so in the PR; never edit cases by hand
   after a result exists for them.
 

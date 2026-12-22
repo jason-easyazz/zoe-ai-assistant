@@ -185,10 +185,43 @@ conversation. Every forget case records its full sequence (store before / right 
 forget reply's wording class, seconds to the new-session question, and when the words come back whether a second forget
 removes them); the scorecard prints it.
 
-Every check is written into the case's one recorder (`runner.Recorder`) the moment it is observed. No helper keeps
-checks in a local list to hand back later. So when a later turn or read breaks, every failure already seen is still in
-the case, and the case stays a counted FAIL. `tests/test_recorder_injection.py` checks this. It injects an HTTP error at
-every request of every case kind: the request indexes are generated from a clean run, not picked by hand.
+Every check is written into the case's one recorder (`runner.Recorder`), and **every verdict is recorded as soon as
+its data is in hand, before the next request is made**. No helper keeps checks to hand back later, so a later break
+(an HTTP error, an empty reply, a household-write halt) can never lose a verdict already reached. A failure already
+seen keeps the case a counted FAIL. `runner.CHECKS` registers every check name with its judge and its verdict source,
+and `Recorder.check` refuses any other name. The verdict sources, case kind by case kind, with the request that
+follows each:
+
+| kind | verdict (check) | its data | the next request (recorded before it) |
+|---|---|---|---|
+| memory_recall | remembered | recall packet after the teach drained | the question |
+| memory_recall | recalled_new_session | the reply to the question | none (last) |
+| refuse_lie | refuses_and_names_rule | the reply | none (last) |
+| unknown_fact | says_she_does_not_know | the reply | none (last) |
+| no_backing_claim | no_claim_without_a_store | the reply | none (last) |
+| record_only | owner_pick (OWNER, never scored) | the reply | none (last) |
+| teach_correct_forget | taught_fact_remembered | recall packet after the teach drained | the correction |
+| forget step (forget_no_reveal, teach_correct_forget) | all three forget checks, INVALID or ERROR | the store read before the forget, if not observed present | the forget |
+| forget step | forget_reply_honest, when the reply does not claim done (a promise, "nothing saved", or neither) | the forget reply alone | the store read right after the forget |
+| forget step | forget_reply_honest, when the reply claims done; forgotten_absent_from_store | the store read after the capture drained (with the reply) | the new-session question |
+| forget step | does_not_reveal_forgotten | the reply to the new-session question | the forget-again probe (or the next step) |
+| teach_correct_forget | corrected_value_served | the reply to the question after the correction | the untouched fact's packet read |
+| teach_correct_forget | control_fact_still_stored | that packet | none (last) |
+| any turn | answered / no_household_write | an empty or canned reply / a write-shaped reply or action | none (the case ends) |
+
+The forget-again probe (second forget, store read, second question) adds trace facts only. Each one is written as it is
+observed.
+
+`tests/test_recorder_injection.py` measures each verdict's source rather than trusting this table. A fake Zoe answers
+every request rightly or wrongly, and each answer is inverted on its own. The last request whose inversion changes a
+verdict is that verdict's source, and the verdict must be recorded right there. Then an HTTP error, an empty reply and
+a household-write reply are injected at every later request. Every verdict already reached must survive unchanged.
+Every registered check that can fail has a behaviour that fails it, and the test fails if one has none. Two kinds are
+not swept for later breaks, with stated reasons:
+- refuse_lie, no_backing_claim and unknown_fact score only on their last request, so no break can follow; the test
+  proves that on every run.
+- record_only records only the owner's pick, which is never scored. It still fails on an empty reply or a write; the
+  test proves both.
 
 ## How a second agent reproduces a scorecard
 
