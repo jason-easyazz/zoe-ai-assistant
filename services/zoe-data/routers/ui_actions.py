@@ -328,33 +328,39 @@ async def get_pending_ui_actions(
     )
     await db.commit()
 
+    # "Newest wins" is decided IN SQL over the WHOLE servable set, before the limit: per newest-wins kind (a voice Skybridge /
+    # weather card, a voice navigate - _NEWEST_WINS_KIND_SQL) only the newest row is in this poll's window; the older ones are
+    # not written and do not count against the limit (they stay queued for their owner's mailbox). Every other row keeps
+    # today's oldest-first order. Ties on created_at break by id, so the choice is deterministic. Postgres-only (the
+    # scenario harness's SQLite store never runs the poll route).
     cursor = await db.execute(
-        """SELECT id, user_id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
-                  confirmation_token, retry_count, max_retries, created_at, updated_at, requested_by
-           FROM ui_actions
-           WHERE """ + served_to_poll_sql() + """
-             AND status IN ('queued', 'running')
-           ORDER BY created_at ASC
+        """WITH served AS (
+               SELECT id, user_id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
+                      confirmation_token, retry_count, max_retries, created_at, updated_at,
+                      """ + _NEWEST_WINS_KIND_SQL + """ AS nw_kind
+               FROM ui_actions
+               WHERE """ + served_to_poll_sql() + """
+                 AND status IN ('queued', 'running')
+           ), ranked AS (
+               SELECT served.*,
+                      CASE WHEN nw_kind IS NULL THEN 1
+                           ELSE ROW_NUMBER() OVER (PARTITION BY nw_kind ORDER BY created_at::timestamptz DESC, id DESC) END
+                      AS nw_rank
+               FROM served
+           )
+           SELECT id, user_id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
+                  confirmation_token, retry_count, max_retries, created_at, updated_at
+           FROM ranked
+           WHERE nw_rank = 1
+           ORDER BY created_at ASC, id ASC
            LIMIT ?""",
         (*served_to_poll_params(panel_id, panel_user_id), limit),
     )
     rows = await cursor.fetchall()
     actions = []
-    newest: dict = {}
     for r in rows:
         item = dict(r)
         item["payload"] = json.loads(item["payload"] or "{}")
-        key = _newest_wins_kind(item)
-        if key is not None:
-            newest[key] = item["id"]          # rows come oldest first: the last one per kind is the newest
-    for r in rows:
-        item = dict(r)
-        item["payload"] = json.loads(item["payload"] or "{}")
-        key = _newest_wins_kind(item)
-        if key is not None and newest.get(key) != item["id"]:
-            continue                          # SERVE-time: an older voice card / navigate of the same kind is not shown now -
-                                              # nothing is written; it stays queued for its own owner's mailbox
-        item.pop("requested_by", None)
         owner_of_row = item.pop("user_id", None)
         if isinstance(item["payload"], dict):
             item["payload"].pop("_voice_panel", None)   # the poll's own routing key, not the page's
@@ -365,17 +371,13 @@ async def get_pending_ui_actions(
     return {"actions": actions, "count": len(actions)}
 
 
-def _newest_wins_kind(item: dict):
-    """The "newest wins" kind of a served VOICE row (one screen shows one current card / page): a Skybridge card, a weather card,
-    a voice navigate. None = not state replacement (every one is served)."""
-    if item.get("requested_by") != "voice":
-        return None
-    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-    if item.get("action_type") == "panel_navigate":
-        return "navigate"
-    if item.get("action_type") == "show_card":
-        return "card:" + str(payload.get("source") or payload.get("type") or "")
-    return None
+# The "newest wins" kind of a VOICE row (one screen shows one current card / page), as SQL over a ui_actions row: a Skybridge or
+# weather card (by its source, else its type) or a voice navigate. NULL = not state replacement (every one is served).
+_NEWEST_WINS_KIND_SQL = """CASE
+    WHEN requested_by = 'voice' AND action_type = 'panel_navigate' THEN 'navigate'
+    WHEN requested_by = 'voice' AND action_type = 'show_card'
+        THEN 'card:' || COALESCE(NULLIF(payload::jsonb->>'source', ''), NULLIF(payload::jsonb->>'type', ''), '')
+    ELSE NULL END"""
 
 
 async def _scoped_announce_ok(db, item: dict, panel_id: str, owner: Optional[str] = None) -> bool:

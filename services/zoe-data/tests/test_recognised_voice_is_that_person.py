@@ -574,3 +574,110 @@ def test_voice_command_passes_the_turns_identity_to_every_delivery():
     for c in calls:
         kw = {k.arg: k.value for k in c.keywords}
         assert isinstance(kw.get("deliver_to"), ast.Name) and kw["deliver_to"].id == "_deliver_to", (c.func.id, c.lineno)
+
+
+# --------------------------------------------------------------------------- #
+# A claim the model gate refuses is settled AT THE CLAIM: no sink records the claimed member
+# --------------------------------------------------------------------------- #
+# Every identity-dependent writer and in-memory ledger a voice turn reaches is spied (only the outermost sink): the clip label
+# (voice_clips.record), the home door's note, the day review / transcript check / notification tail notes, the likely-speaker
+# memo (warm_speaker.note), the named-guest match input, the panel's binding mirror, the voice session, the confirmation
+# window, the heartbeat, the queued deliveries, the transcript / memory / feedback / actor / Skybridge / conversation gates,
+# and every log line. With the gate forced to refuse, the claimed member's id is in NONE of them; with it accepting, it is in
+# each one the turn reaches (the control proves the spies see it).
+#
+# Negative control (run by hand when written): with the claim settled only at the voice session (the order before this
+# change), the refused case fails: the clip is labelled ("member", <claimed>) and the day review / home door notes carry it.
+
+def _sinks(monkeypatch):
+    import day_review_raise
+    import home_opening
+    import named_guests
+    import notification_tail
+    import transcript_check
+    import voice_clips
+    import warm_speaker
+
+    rec: dict = {k: [] for k in ("clip", "home", "day_review", "transcript", "tail", "warm", "guest_accept")}
+
+    def spy(key, real=None, ret=None):
+        def f(*a, **k):
+            rec[key].append((a, k))
+            return real(*a, **k) if real else ret
+        return f
+
+    monkeypatch.setattr(voice_clips, "record", spy("clip", ret=True))
+    monkeypatch.setattr(home_opening, "note_voice_turn", spy("home", home_opening.note_voice_turn))
+    monkeypatch.setattr(day_review_raise, "note_voice_turn", spy("day_review"))
+    monkeypatch.setattr(transcript_check, "note_voice_turn", spy("transcript"))
+    monkeypatch.setattr(notification_tail, "note_voice_turn", spy("tail"))
+    monkeypatch.setattr(warm_speaker, "note", spy("warm"))
+    real_accept = named_guests.accept
+
+    async def accept(payload, caller, *, member_identified):
+        rec["guest_accept"].append(((), {"member_identified": member_identified}))
+        return await real_accept(payload, caller, member_identified=member_identified)
+
+    monkeypatch.setattr(named_guests, "accept", accept)
+    return rec
+
+
+def _everything(rec, store, seen, ddb, caplog):
+    import voice_session
+
+    # (store.session_reads is left out on purpose: the one keyed read asks whether the CLAIMED member's own sign-in is here - a
+    # query parameter, not a record; test_a_refused_claim_reads_only_the_claimed_members_own_row pins it)
+    return repr((rec, store.heartbeats, store.session, {k: v for k, v in seen.items() if k != "spawned"},
+                 [(r["user_id"], r["payload"]) for r in ddb.rows], voice_tts._VOICE_SESSIONS, voice_tts._PENDING_CONFIRMATIONS,
+                 voice_session.active_member(PANEL), [r.getMessage() for r in caplog.records]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin", [ALICE, None])
+async def test_a_refused_claim_leaves_the_claimed_member_in_no_sink(monkeypatch, caplog, pin):
+    import logging
+
+    store, seen = _rig(monkeypatch, vs_on=True, pin=pin)
+    ddb, _frames = _real_deliveries(monkeypatch, store)
+    rec = _sinks(monkeypatch)
+    _gate(monkeypatch, False)
+    with caplog.at_level(logging.DEBUG):
+        await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
+        for _ in range(3):
+            await asyncio.sleep(0)
+    assert rec["clip"] == [], rec["clip"]                                  # unlabelled: no verdict that places the voice
+    assert len(rec["home"]) == 1 and rec["home"][0][0][1] is None          # the home door: no speaker
+    assert rec["guest_accept"] == [((), {"member_identified": False})]
+    assert len(rec["day_review"]) == 1 and rec["day_review"][0][1]["claimed"] is None
+    assert len(ddb.rows) == 2 and len(seen["skybridge_user"]) == 1         # the turn ran and delivered (presence) ...
+    assert seen["saved_users"] == []                                       # (a guest turn's transcript is not kept)
+    assert BOB not in _everything(rec, store, seen, ddb, caplog)           # ... and nowhere is the claimed member
+    assert store.session_reads == [(PANEL, BOB)]                           # the one read: keyed by the claimed member
+
+
+@pytest.mark.asyncio
+async def test_control_an_accepted_claim_is_in_every_sink_the_turn_reaches(monkeypatch, caplog):
+    import logging
+
+    store, seen = _rig(monkeypatch, vs_on=True, pin=ALICE)
+    ddb, _frames = _real_deliveries(monkeypatch, store)
+    rec = _sinks(monkeypatch)
+    _gate(monkeypatch, True)
+    with caplog.at_level(logging.DEBUG):
+        await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
+    assert rec["clip"] == [(("member", BOB), {})]                          # labelled as the speaker
+    assert len(rec["home"]) == 1 and rec["home"][0][0][1] == BOB
+    assert rec["guest_accept"] == [((), {"member_identified": True})]
+    assert len(rec["day_review"]) == 1 and rec["day_review"][0][1]["claimed"] == BOB
+    assert rec["warm"] and all(a[1] == BOB for a, _k in rec["warm"])
+    assert _mailboxes(ddb) == {BOB} and set(seen["saved_users"]) == {BOB}
+
+
+
+@pytest.mark.asyncio
+async def test_a_refused_claim_reads_only_the_claimed_members_own_row(monkeypatch):
+    store, seen = _rig(monkeypatch, vs_on=True, pin=ALICE)
+    reads = _spy_reads(monkeypatch)
+    _gate(monkeypatch, False)
+    await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
+    assert reads == [(BOB, None)] and store.session_reads == [(PANEL, BOB)]   # keyed by the claimed member; the holder's row unread

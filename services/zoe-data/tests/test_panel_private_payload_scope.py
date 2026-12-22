@@ -267,7 +267,7 @@ class _PollDb:
     async def execute(self, sql, params=()):
         if "status = 'skipped', error_code = 'presence_lapsed'" in sql:
             self.skipped.append(params[-1])          # update_ui_actions: (owner, id)
-        rows = self.rows if "FROM ui_actions" in sql and sql.lstrip().startswith("SELECT") else []
+        rows = self.rows if "FROM ui_actions" in sql and sql.lstrip().startswith(("SELECT", "WITH")) else []   # the poll's select
         owner = {"user_id": "casey"} if "FROM ui_panel_sessions" in sql else None
 
         class _C:

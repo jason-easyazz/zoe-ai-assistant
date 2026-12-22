@@ -4235,6 +4235,7 @@ async def voice_command(
 
     _by_claim = False
     _voice_member: Optional[str] = None      # the member the speaker gate matched THIS turn (composed-card viewer check)
+    _unproven_member: Optional[str] = None   # a claim the voice session's model gate refused: NOT recognised (see below)
     if not identified_user_id:
         # Panels that match speaker profiles locally send a claim + score; the
         # threshold decision stays server-side so a panel can never lower it,
@@ -4247,6 +4248,16 @@ async def voice_command(
             _voice_member = _claimed
             _by_claim = True
         _speaker_verified = _speaker_verdict(payload, caller, identified_by_claim=_by_claim)
+        # THE SETTLE POINT for a claim, before anything records who spoke (the clip label, the named-guest and voice-learning
+        # observations, the text-log tag, the restraint verdict, and everything after): with ZOE_VOICE_SESSION on, the voice
+        # session's model gate is what makes a voice count as a password. A claim it refuses is NOT recognised for this turn -
+        # the claimed member is dropped here as a claim, a verdict and an identity, so every later reader and writer sees a
+        # voice Zoe cannot place. The only thing kept is whose OWN fresh sign-in may stand in (``_unproven_member``, read keyed
+        # by them below): never the panel holder's. The gate reads only the payload, so it is decided here, once.
+        if _by_claim and _voice_session.enabled() and not _voice_session.model_gate(payload)[0]:
+            _unproven_member = identified_user_id
+            identified_user_id, _voice_member, _by_claim, _speaker_verified = None, None, False, None
+            logger.info("voice identity: panel=%s the voice session's model gate refused the claim - not recognised", panel_id[:40])
         if _speaker_verified is not None:
             logger.info("voice speaker verdict panel=%s verified=%s", panel_id[:40], _speaker_verified)
     # ZOE_NAMED_GUESTS (flag-dark, named_guests.py): a voice the server matched to a NAMED GUEST - a person in a member's own layer,
@@ -4441,6 +4452,9 @@ async def voice_command(
         _panel_recent_user = None
     elif _voice_principal.member:
         _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db, only_user=_voice_principal.member)
+    elif _unproven_member:
+        # a claim the model gate refused: only the claimed member's OWN sign-in may stand in (keyed) - never the holder's
+        _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db, only_user=_unproven_member)
     else:
         _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db)
     # Keep the panel's login alive while its MEMBER is actively using it (#1349): ui_panel_sessions
@@ -4466,13 +4480,13 @@ async def voice_command(
     # voice on this panel that member until a restart. Only a REAL user is ever stored (a sentinel poisoned it once).
     _bound_user = _recent_real_user
     # a recognised voice leaves the panel's binding mirror alone (it did not read the panel's sign-in to mirror it)
-    _ses = _VOICE_SESSIONS.get(panel_id) if (_panel_caller and not _voice_principal.member) else None
+    _ses = _VOICE_SESSIONS.get(panel_id) if (_panel_caller and not _voice_principal.member and not _unproven_member) else None
     if _ses is not None:
         if _bound_user:
             _ses["bound_user_id"] = _bound_user
         else:
             _ses.pop("bound_user_id", None)
-    if _cached_binding and _cached_binding != _bound_user and not _voice_principal.member:
+    if _cached_binding and _cached_binding != _bound_user and not _voice_principal.member and not _unproven_member:
         logger.info(
             "voice identity: panel=%s binding to %s dropped - no fresh panel session backs it (fresh=%s)",
             panel_id, _cached_binding, _bound_user,

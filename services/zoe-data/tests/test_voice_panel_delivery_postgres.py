@@ -446,3 +446,86 @@ def test_expiry_by_age_still_applies_to_every_owner_through_their_own_mailbox(wo
     w.run(_sign_in(w, P1, CHILD))
     assert w.poll(P1, _device(P1, CHILD))["actions"] == []
     assert _row(w, b_stale)["status"] == "failed"                                                # B's: expired by B's own poll
+
+
+
+# -- "newest wins" is chosen in SQL over the whole servable set, BEFORE the limit ----------------------------------------------
+
+def _poll_ids(w, limit):
+    async def go():
+        async with w.ctx() as db:
+            got = await ui_actions.get_pending_ui_actions(panel_id=P1, limit=limit, user=_device(P1, HOLDER), db=db)
+        return [a["id"] for a in got["actions"]]
+    return w.run(go())
+
+
+def test_twelve_cards_and_a_limit_of_five_serve_the_newest_and_drain_without_starving(world):
+    w = world
+    a_cards = [w.run(_raw(w, HOLDER, "skybridge", f"a{i}", 600 - i, marked=True)) for i in range(11)]   # older A cards first
+    b_card = w.run(_raw(w, CHILD, "skybridge", "b", 5, marked=True))                                 # the newest, last
+    served = []
+    while (ids := _poll_ids(w, 5)) and len(served) < 20:                 # each poll shows the newest; the screen acks it
+        assert len(ids) == 1, ids
+        served.append(ids[0])
+        assert w.ack(ids[0], _device(P1, HOLDER), P1)["status"] == "ok"
+    # B first (newest, beyond any oldest-first window of 5); then A's own newest. A's ten older cards were superseded by A's
+    # OWN newest at the first poll (same owner, as today) - B never wrote to any of them.
+    assert served == [b_card, a_cards[-1]], served
+    status = {r["id"]: r["status"] for r in w.fetch("SELECT id, status FROM ui_actions")}
+    assert [status[i] for i in a_cards[:-1]] == ["skipped"] * 10 and status[a_cards[-1]] == "success" and status[b_card] == "success"
+    assert _poll_ids(w, 5) == []                                         # drained: every row in a final state
+
+
+def test_mixed_kinds_each_get_their_newest_and_other_rows_keep_their_order(world):
+    w = world
+    sky = [w.run(_raw(w, HOLDER, "skybridge", f"s{i}", 500 - i, marked=True)) for i in range(3)]
+    wea = [w.run(_raw(w, HOLDER, "weather", f"w{i}", 400 - i, marked=True)) for i in range(3)]
+    nav = [w.run(_raw(w, HOLDER, "navigate", f"n{i}", 300 - i, marked=True)) for i in range(3)]
+    w.run(_enqueue_plain(w, HOLDER, P1, "plain-a"))
+    w.run(_enqueue_plain(w, HOLDER, P1, "plain-b"))
+    ids = _poll_ids(w, 10)
+    plains = [r["id"] for r in w.fetch("SELECT id FROM ui_actions WHERE idempotency_key LIKE 'plain-%' ORDER BY created_at")]
+    assert ids == [sky[-1], wea[-1], nav[-1]] + plains, ids              # oldest first among what is in the window
+    assert _poll_ids(w, 1) == [sky[-1]]                                  # a limit of 1: the oldest row of that window
+
+
+def test_equal_timestamps_break_by_id(world):
+    import json
+
+    w = world
+
+    async def same_time():
+        async with w.ctx() as db:
+            stamp = (await (await db.execute("SELECT (NOW() - INTERVAL '30 seconds')::TEXT AS t")).fetchone())["t"]
+            for rid in ("card-aaa", "card-zzz"):
+                await db.execute(
+                    "INSERT INTO ui_actions (id, user_id, panel_id, action_type, payload, status, requested_by, created_at)"
+                    " VALUES (?, ?, ?, 'show_card', ?, 'queued', 'voice', ?)",
+                    (rid, HOLDER, P1, json.dumps({"source": "voice:skybridge"}), stamp))
+            await db.commit()
+
+    w.run(same_time())
+    assert _poll_ids(w, 5) == ["card-zzz"] and _poll_ids(w, 5) == ["card-zzz"]   # deterministic: the larger id, every time
+
+
+def test_a_limit_of_one_still_serves_the_newest_card(world):
+    w = world
+    for i in range(11):
+        w.run(_raw(w, HOLDER, "skybridge", f"a{i}", 600 - i, marked=True))
+    b_card = w.run(_raw(w, CHILD, "skybridge", "b", 5, marked=True))
+    assert _poll_ids(w, 1) == [b_card]
+
+
+def test_twelve_peoples_cards_with_a_limit_of_five_drain_newest_first_and_none_starves(world):
+    """Eleven other members' cards made at this panel within the window (oldest first), then B's newest: nobody's row is
+    superseded by anyone else's, so all twelve stay servable - and each poll shows the newest still queued."""
+    w = world
+    others = [w.run(_raw(w, f"member-{i:02d}", "skybridge", f"o{i}", 100 - i * 5, marked=True)) for i in range(11)]
+    b_card = w.run(_raw(w, CHILD, "skybridge", "b", 2, marked=True))
+    served = []
+    while (ids := _poll_ids(w, 5)) and len(served) < 20:
+        assert len(ids) == 1, ids
+        served.append(ids[0])
+        assert w.ack(ids[0], _device(P1, HOLDER), P1)["status"] == "ok"
+    assert served == [b_card] + others[::-1], served                     # B, then each other member's, newest to oldest
+    assert {r["status"] for r in w.fetch("SELECT status FROM ui_actions")} == {"success"}   # all twelve shown, none skipped
