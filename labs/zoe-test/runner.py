@@ -69,6 +69,8 @@ REASONS = {
     "finish_count_failed": "the request counter could not be read at the end of the run",
     "finish_print_failed": "the end-of-run total could not be printed",
     "finish_record_failed": "the end-of-run record could not be written",
+    "record_not_written": "the run's record could not be written (or closed): no trustworthy record, so the run never "
+                          "reports success; the exit is raised to at least 5 by rank",
     "output_failed": "stdout or stderr could not be written (closed or broken); the record holds the results",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
@@ -380,6 +382,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     except TurnError:
         return _broke(out, turns, trace_out, "turn_error")
     except HaltRun as exc:      # EVERY halting exception, handled before the generic catch below
+        _block(_RUN)            # held until the case's record is written (the case loop releases)
+        _window("case-halt")
         return _halted(exc, rec, turns)
     except UnregisteredCheck:   # an instrument bug: fail loudly, never scored as a break
         raise
@@ -733,14 +737,36 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
     private_dir(path.parent)
     flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
     fd = os.open(path, flags, 0o600)
+    start = os.fstat(fd).st_size if append else 0
+    written = False
     try:
         os.fchmod(fd, 0o600)
         data = text.encode("utf-8")
         while data:
             n = os.write(fd, data)
             data = data[n:]
+        written = True
     finally:
-        os.close(fd)
+        if not written:
+            _truncate_back(path, start, fd)       # a partial line never stays behind to be read back
+            os.close(fd)
+    try:
+        os.close(fd)                              # the record counts as written only once it is closed
+    except OSError:
+        _truncate_back(path, start, None)
+        raise
+
+
+def _truncate_back(path: Path, size: int, fd: int | None) -> None:
+    """Best effort: cut the file back to `size`, dropping what a failed write left. Never raises."""
+    try:
+        if fd is not None:
+            os.ftruncate(fd, size)
+        else:
+            with open(path, "r+b") as fh:
+                fh.truncate(size)
+    except OSError:
+        pass
 
 
 #: what the preflight sends when everything is healthy: create, append, own list, own read, other list, other read (6);
@@ -769,16 +795,15 @@ def _preflight_only(a, client_factory, held: dict) -> int:
     """`run --preflight-only`'s own work: build the real client, run exactly the preflight (no chat turn, no case).
     Returns its exit code; the end-of-run cleanup, the record and the total are the one exit point's (_finish)."""
     import live
-    held["record"] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
-                      "verdict": None, "residue_users_rows": None, "cleanup": None, "requests": None}
-    held["record_path"] = Path(a.out) / "preflight.jsonl"
     try:
         cli = client_factory() if client_factory else live.Client(preflight=True)
         held["cli"] = cli
-    except live.LiveRunsRefused as exc:
+    except live.LiveRunsRefused as exc:   # refused before any client exists: NO record, as for a run
         refuse(exc.reason)
-        held["record"]["verdict"] = exc.reason if exc.reason in REASONS else "live_gate"
         return LIVE_REFUSED
+    held["record"] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
+                      "verdict": None, "residue_users_rows": None, "cleanup": None, "requests": None}
+    held["record_path"] = Path(a.out) / "preflight.jsonl"
     verdict = guarded_preflight(cli)
     held["record"]["verdict"] = verdict or "pass"
     held["record"]["residue_users_rows"] = getattr(cli, "preflight_users_rows_left", None)      # expected 0
@@ -831,19 +856,28 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         try:
             st.rc = body(a, client_factory, held)
         except HaltRun as exc:                   # FIRST: a halt keeps its own code (4, 7, 6, ...)
+            _block(st)                           # no signal may land between catching the halt and keeping it
+            _window("top-halt")                  # (the window itself: the halt caught, its label not yet kept)
             st.halt = exc
         except StopRun as exc:                   # a signal, raised out of the body by the handler
+            _block(st)
             st.stop = st.stop or exc.code
         except KeyboardInterrupt:                # Ctrl-C without our handler (not the main thread)
+            _block(st)
             st.stop = st.stop or EXIT_INTERRUPTED
         except SystemExit as exc:                # its code, as the OS reports it (os_exit_code, in the finish)
+            _block(st)
             st.exited, st.exit = True, exc.code
         except BaseException as exc:             # unexpected: its TYPE only (a message can carry a reply or an id)
+            _block(st)
             st.unexpected = type(exc).__name__
             if not isinstance(exc, Exception):
                 st.foreign = exc                 # not ours (a test's guard): re-raised after the record
         finally:
+            _block(st)                           # the body is over: no signal is raised from here on
             st.phase = "finish"
+            _window("finish-start")
+            _release(st)                         # a pending stop is recorded (before the freeze: counted, ranked)
             _DEFERRED = None
             try:
                 final = _finish(held, mode, st)
@@ -890,6 +924,47 @@ class RunState:
         self.foreign: BaseException | None = None   # a BaseException that is not the instrument's, re-raised last
         self.freeze: tuple[int, int | None] | None = None   # (final code, the stop it counted): set in ONE assignment
         self.late_stop = False                   # a stop arrived after the freeze (recorded; the code is unchanged)
+        self.mask_old = None                     # the signal mask before _block (None: not blocked)
+
+
+_STOP_SIGNALS = ("SIGINT", "SIGTERM")
+
+
+def _window(name: str) -> None:
+    """A named point inside a masked window (a seam: real-process tests gate here). Does nothing."""
+
+
+def _block(st: "RunState | None") -> None:
+    """Block SIGINT / SIGTERM (pthread_sigmask) until `_release`: a signal arriving now stays PENDING, so it cannot
+    land between a halt being caught and its label being kept, or inside the freeze. Idempotent. Where
+    pthread_sigmask is unavailable (no such call, not the main thread) it does nothing: today's behaviour."""
+    import signal
+    import threading
+    if st is None or st.mask_old is not None or not hasattr(signal, "pthread_sigmask") \
+            or threading.current_thread() is not threading.main_thread():
+        return
+    sigs = {getattr(signal, n) for n in _STOP_SIGNALS}
+    st.mask_old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+
+
+def _release(st: "RunState | None") -> int | None:
+    """Lift the mask at a DEFINED point. A pending stop is first recorded by the existing rules (before the freeze:
+    the first stop's code, ranked; after it: late_stop) and marked as already raised, so its delivery when the mask
+    lifts only records data. Returns the pending stop's code (None when none was pending)."""
+    import signal
+    if st is None or st.mask_old is None:
+        return None
+    pending = signal.sigpending() if hasattr(signal, "sigpending") else set()
+    code = (EXIT_INTERRUPTED if signal.SIGINT in pending else EXIT_TERMINATED if signal.SIGTERM in pending else None)
+    if code is not None:
+        if st.frozen:
+            st.late_stop = True
+        elif st.stop is None:
+            st.stop = code
+        st.raised = True                         # delivery now only records: nothing is raised out of this point
+    old, st.mask_old = st.mask_old, None
+    signal.pthread_sigmask(signal.SIG_SETMASK, old)
+    return code
 
 
 @contextlib.contextmanager
@@ -927,12 +1002,17 @@ def _freeze(st: RunState, compute: Callable[[int | None], int]) -> int:
     ranked) or after both (late_stop, no change). A stop that landed between the read and the assignment was BEFORE
     the freeze (the handler saw it unfrozen), so the code is computed again with it; after the assignment the handler
     can no longer change `st.stop`, so this settles in one more step."""
-    seen = st.stop
-    code = compute(seen)
-    st.freeze = (code, seen)
-    if st.stop != seen:
-        code = compute(st.stop)
-        st.freeze = (code, st.stop)
+    _block(st)                                   # nothing lands inside the freeze: before both or after both
+    try:
+        seen = st.stop
+        code = compute(seen)
+        _window("freeze")
+        st.freeze = (code, seen)
+        if st.stop != seen:                      # (no mask available: a stop that landed in between counts)
+            code = compute(st.stop)
+            st.freeze = (code, st.stop)
+    finally:
+        _release(st)                             # a stop pending from inside the freeze is a late stop
     return code
 
 
@@ -946,6 +1026,8 @@ def os_exit_code(code: Any) -> int:
     return 1
 
 
+#: the exit a failed RECORD write raises a run to (by rank, never lowering): the freeze's one exception
+RECORD_NOT_WRITTEN = 5
 #: a finish step that raised (anything, BaseException included): its reason code and the exit it adds by rank BEFORE
 #: the freeze (cleanup, count); after it (report, record) a failure is recorded but never changes the code
 FINISH_STEPS = {"cleanup": ("finish_cleanup_failed", 5), "count": ("finish_count_failed", 1),
@@ -983,7 +1065,8 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     record's text is not yet composed, and on stderr;
     3. the report: the deferred refusals, the halt / stop / exception line, the pass line;
     4. the record, in its own guard (a record that cannot be written prints a fixed-code line with the exit);
-       after the freeze a failure of 3. or 4. is recorded (or noted on stderr) and NEVER changes the code;
+       after the freeze a failure of 3. is recorded and NEVER changes the code; a failure of 4. (the record) is the
+       freeze's ONE exception: it may only RAISE the exit, to worst(frozen, 5) (record_not_written);
     5. LAST the total line, so the last total line printed always carries the process exit.
     All output goes through the one writer (never raises); a stream that could not be written is recorded
     (`output_failed`), not an exit change.
@@ -1050,8 +1133,9 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
                                        "cleanup_exit": end, "requests": rq, **common}) + "\n", append=True)
     n = len(problems)
     _finish_step("record", write, problems, st)
-    if len(problems) > n:                        # noted on stderr; the frozen code stands
-        say(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}", err=True)
+    if len(problems) > n:                        # THE ONE EXCEPTION to the freeze: it may only RAISE the exit
+        final = worst(final, RECORD_NOT_WRITTEN)  # a run with no trustworthy record never reports success
+        say(f"NOT RECORDED [record_not_written]: {reason_text('record_not_written')}; exit {final}", err=True)
     if st.late_stop:
         say("a stop arrived after the run concluded (cleanup done, exit computed): the exit is unchanged", err=True)
     # LAST, so the last total line printed always carries the process exit (also after a failed record). A failure
@@ -1186,6 +1270,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             try:
                 res = run_case(c, cli, user)
             except HaltRun as exc:    # handled BEFORE the generic catch: a halt is never a plain error
+                _block(_RUN)
                 res = _halted(exc, Recorder(), [])
             except UnregisteredCheck:  # an instrument bug: stop loudly (the finally below still erases the user)
                 raise
@@ -1217,6 +1302,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             stop_codes.append(res.get("exit_code", HOUSEHOLD_HALT))
         if clean.get("stop"):                    # a stop during this case's cleanup: the run stops, ranked with the rest
             stop_codes.append(clean["stop"])
+        pending = _release(_RUN)                 # the record is written: a stop held since a halt is recorded now
+        if pending:
+            stop_codes.append(pending)
         if stop_codes:
             return worst(*stop_codes)
     return 0

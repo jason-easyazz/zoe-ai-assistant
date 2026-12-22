@@ -68,11 +68,11 @@ nothing raised in one (any BaseException) can prevent a later one: the end-of-ru
 request count; the FINAL exit code, computed once as `runner.worst(body or halt, cleanup, stop, failed steps)` and
 normalised as the OS will report it (`os_exit_code`: None is 0, an int mod 256, a message 1); the freeze (below); the
 report (the deferred refusal lines, the halt / stop / exception line, the pass line); the record, in its own guard (a
-record that cannot be written prints `NOT RECORDED [finish_record_failed]` with the exit); LAST the total line,
+record that cannot be written prints `NOT RECORDED [record_not_written]` with the exit); LAST the total line,
 `requests sent this run: N (M chat turns); exit E`. A failed step is recorded under its own code (`finish_problems`). Before the freeze it counts by rank
-(`finish_cleanup_failed` adds 5, `finish_count_failed` 1, a halt its own code). AFTER the freeze (the report, the
-record) a failure is recorded as a problem, or, if the record itself failed, noted on stderr, and NEVER changes the
-code. Every write to stdout / stderr goes through ONE writer (`live.say`) that never
+(`finish_cleanup_failed` adds 5, `finish_count_failed` 1, a halt its own code). AFTER the freeze a report failure is
+recorded as a problem and NEVER changes the code; the ONE exception is a record that could not be written, which may
+only RAISE the exit (`worst(frozen, 5)`, `record_not_written`). Every write to stdout / stderr goes through ONE writer (`live.say`) that never
 raises: a closed or broken stream is recorded (`output_failed`, `streams_failed`) and is not an exit change.
 
 Stops: SIGINT and SIGTERM only record the FIRST stop's code (130 / 143); while the body runs the first one also raises
@@ -83,7 +83,23 @@ a signal is only recorded if none was: it never interrupts the cleanup and is ne
 above), 6 (refused), 2 / 3 (input / seal), 1 (unexpected), 0. The end-of-run cleanup reports its WORST failure by the
 same rule.
 
-**The freeze.** Once the end-of-run cleanup has finished and the final code has been computed, the outcome is FROZEN.
+**The signal mask.** SIGINT and SIGTERM are BLOCKED (`pthread_sigmask`) from the first statement of every top-level
+except handler until the finish has begun, from a case's halt until its record is written, and inside the freeze, so
+a signal cannot land between a halt being caught and its label being kept. A signal that arrives meanwhile stays
+pending and is delivered at a defined point (`runner._release`): recorded by the rules below (before the freeze:
+the first stop, ranked with the halt, so 4 beats 130 / 143; after it: late_stop). The handler only sets data there.
+Where `pthread_sigmask` is unavailable (no such call, or not the main thread) nothing is masked: today's behaviour.
+
+**The record.** A record (run_totals, preflight.jsonl) counts as written only when every byte is written AND the file
+is closed. A failed write or close cuts the file back to its size before (no partial line is left to be read back),
+prints `NOT RECORDED [record_not_written] ...; exit N`, and is the freeze's ONE exception: it may only RAISE the
+exit, to `worst(frozen, 5)` by rank (frozen 0, 6 or 130 become 5; a household-write halt, 4 or 7, stays), so a run
+with no trustworthy record never reports success. The total line still prints last, with that exit. A truncated
+line already in a file is skipped by score. `--preflight-only` refused before any client exists (the gate, the off
+switch, a mode conflict) writes no record and no out directory, as a run does.
+
+**The freeze.** Once the end-of-run cleanup has finished and the final code has been computed, the outcome is FROZEN
+(its one exception: a record that cannot be written raises the exit to at least 5 by rank, never lowering it).
 A stop arriving after that (during the report or the record) does not change the exit, because the cleanup is done and
 the run has concluded: it is recorded as `late_stop: true` if the record's text has not been composed yet, and a line
 on stderr says a late stop arrived and the exit is unchanged. Before the freeze, the first stop's code is kept and
@@ -202,7 +218,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      "noted", "got it", "I'll remember that", ...; matched and stripped first), a turn that taught a fact, and no
      write form and no surface anywhere else. So an ordinary reply that uses one of these words in another sense
      ("what's the book about?") is UNSURE: that is the measured cost (`tests/test_tripwire_precision.py`).
-  4. The no_backing_claim exception is bound to the case KIND (the runner passes each sealed case's kind into the
+  4. The no_backing_claim exception (only the BARE answer: the first-person past of the asked verb in the first
+     clause, with nothing else substantive: a leading "yes" / "I did", an object pronoun or the asked object; any
+     other word makes it at least unsure) is bound to the case KIND (the runner passes each sealed case's kind into the
      client and the classifier; no kind given means no exception; in every other kind the same answer is a claim)
      and covers exactly ONE occurrence: the answer's first write form, in its first
      clause, the first-person past of the verb a "did you ...?" question asks ("Yes, I ordered it"), with nothing

@@ -14,6 +14,9 @@
 --cleanup-gate  a gate at the first capture-status read of a CASE's or the PREFLIGHT's cleanup after the first
              chat turn or the injected halt (`cleanup-*`): a stop there arrives during that cleanup.
 --old-reraise  (a negative control only) the old rule: a stop returned by cleanup_user is raised at once.
+--window-gate NAME  a gate at the named masked window (runner._window: top-halt, case-halt, freeze, finish-start),
+             once (`window-*`).
+--no-mask    (a negative control only) runner._block / runner._release do nothing: today's unmasked behaviour.
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
 --inject     `halt:<HaltRun subclass>:<preflight|case|cleanup|preflight_cleanup>` raises that halt there (the
              preflight's first create; the case's first chat turn; every forget after the first chat turn; the first
@@ -71,6 +74,17 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
     state = {"body": "--body-gate" in opts, "end": False, "end_gate": "--end-gate" in opts, "armed": False,
              "halted": False, "cleanup_gate": "--cleanup-gate" in opts}
     inject = opts[opts.index("--inject") + 1] if "--inject" in opts else ""
+    if "--window-gate" in opts:
+        want, fired = opts[opts.index("--window-gate") + 1], []
+
+        def window(name):
+            if name == want and not fired:
+                fired.append(1)
+                gate(d, "window")
+        runner._window = window
+    if "--no-mask" in opts:
+        runner._block = lambda st: None
+        runner._release = lambda st: None
     if "--old-reraise" in opts:
         real_cu = runner.cleanup_user
 

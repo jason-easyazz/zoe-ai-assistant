@@ -226,7 +226,9 @@ def test_a_stop_during_a_halted_cases_cleanup_keeps_the_halt_and_its_record(tmp_
     assert rc == rec["exit"] == 4 and out.rstrip().splitlines()[-1].endswith("; exit 4")
     assert rec["stop"] == code                    # the stop is noted, and ranked below the halt
     case = each([r for r in _results(pr.d) if r.get("status") != "in_progress"], exactly=1, what="case results")[0]
-    assert case["halt"] is True and case["reason"] == "tripwire_halt" and case["cleanup"]["stop"] == code
+    # after a case's halt the signals are MASKED until its record is written (tests/test_signal_mask.py): the stop
+    # waits, the cleanup runs untouched (no stop inside it), and the run notes the stop when the mask lifts
+    assert case["halt"] is True and case["reason"] == "tripwire_halt" and case["cleanup"]["stop"] is None
     _cleaned(fake)
 
 
@@ -269,8 +271,8 @@ def test_control_a_stop_during_a_cases_cleanup_with_no_halt_is_the_stop(tmp_path
 
 @pytest.mark.parametrize("sig,code", SIGS)
 def test_negative_control_the_old_re_raise_loses_the_halt_and_its_record(tmp_path, sig, code):
-    pr = Proc(tmp_path / "w", "run", "--cleanup-gate", "--old-reraise", "--inject",
-              "halt:HouseholdWriteSuspected:case")
+    pr = Proc(tmp_path / "w", "run", "--cleanup-gate", "--old-reraise", "--no-mask", "--inject",
+              "halt:HouseholdWriteSuspected:case")                      # unmasked, so the stop lands in the cleanup
     pr.at("cleanup")
     pr.p.send_signal(sig)
     pr.go("cleanup")
