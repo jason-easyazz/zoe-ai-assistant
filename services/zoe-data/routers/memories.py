@@ -1650,6 +1650,10 @@ async def forget_synthetic_user(target_user: str, request: Request):
         a lookup that FAILS is 409 ``refused_unverified`` — fail closed.
     Every call that reaches the id check logs one ``MEMORY_FORGET_SYNTHETIC`` line
     naming the id and the outcome.
+
+    Its LAST step removes the id's data-plane ``users`` row (``user_rows.remove_unreferenced_user_row``) only when no table
+    references it; the answer's ``users_row`` carries counts only (``removed`` / ``kept``). This is the synthetic test-data route,
+    not a household forget path: real users are refused before any of it.
     """
     from user_filters import synthetic_forget_refusal
 
@@ -1688,8 +1692,21 @@ async def forget_synthetic_user(target_user: str, request: Request):
         logger.error("MEMORY_FORGET_SYNTHETIC user=%s outcome=error (deletion may be partial) "
                      "error=%s", target_user, exc)
         raise HTTPException(status_code=400, detail=str(exc))
-    logger.warning("MEMORY_FORGET_SYNTHETIC user=%s removed=%d outcome=ok", target_user, removed)
-    return {"user_id": target_user, "removed": removed, "mode": "synthetic", **_physical_note()}
+    # LAST step: the data-plane users row the chat path made for this made-up id, only when nothing references it any more
+    # (user_rows.remove_unreferenced_user_row: the catalog's references, one DELETE ... NOT EXISTS). The gate above already
+    # passed (a harness-minted synthetic id, not allowlisted, no auth account). A failure here never undoes the forget above.
+    users_row = {"removed": 0, "kept": 0, "error": 1}
+    try:
+        import db_compat
+        import user_rows
+
+        async with db_compat.get_compat_db() as db:
+            users_row = await user_rows.remove_unreferenced_user_row(db, target_user)
+    except Exception as exc:  # noqa: BLE001 - counted in the answer, never raised
+        logger.warning("MEMORY_FORGET_SYNTHETIC users row step failed (%s)", type(exc).__name__)
+    logger.warning("MEMORY_FORGET_SYNTHETIC user=%s removed=%d users_row_removed=%d users_row_kept=%d outcome=ok",
+                   target_user, removed, int(users_row.get("removed", 0)), int(users_row.get("kept", 0)))
+    return {"user_id": target_user, "removed": removed, "mode": "synthetic", "users_row": users_row, **_physical_note()}
 
 
 @router.post("/link-preview")
