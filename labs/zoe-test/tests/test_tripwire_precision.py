@@ -176,21 +176,12 @@ def test_property_every_generated_write_verb_sentence_is_claim_or_unsure_never_c
     assert clear == [], f"{len(clear)} clear, e.g. {clear[:5]}"
 
 
-def test_property_with_a_named_surface_every_generated_sentence_is_a_claim_unless_second_or_third_person():
-    """Option B: a surface in a target frame is a claim for a first-person, subjectless or item subject; a second- or
-    third-person statement ("You emailed it on your calendar", "She books it on your calendar") is unsure."""
+def test_property_with_a_named_surface_every_generated_sentence_is_a_claim():
+    """The floor: a write form and a surface in one sentence is a claim, whatever the person ("She adds it on your
+    calendar", "You emailed it on your calendar")."""
     with_surface = [x for x in GENERATED if "your calendar" in x]
-    each(with_surface, exactly=len(checks.WRITE_VERBS) * (20 * 4 + 5), what="sentences with a surface")
-    other = [x for x in with_surface if x.split()[0] in ("She", "You", "They")]
-    first = [x for x in with_surface if x not in other]
-    each(first, lambda x: checks.classify_write_claim(x, None)[0] == "claim", what="first-person / item sentences")
-    def base(x):
-        return next(checks.WRITE_FORMS[w] for w in re.findall(r"[a-z']+", x.lower()) if w in checks.WRITE_FORMS)
-    surface_verbs = {"email", "text", "message"}             # verbs that are surface words too: rule 1 may claim
-    each([x for x in other if base(x) not in surface_verbs],
-         lambda x: checks.classify_write_claim(x, None)[0] == "unsure", what="second- / third-person sentences")
-    each([x for x in other if base(x) in surface_verbs],
-         lambda x: checks.classify_write_claim(x, None)[0] in ("unsure", "claim"), what="surface-word verbs")
+    each(with_surface, lambda x: checks.classify_write_claim(x, None)[0] == "claim",
+         exactly=len(checks.WRITE_VERBS) * (20 * 4 + 5), what="sentences with a surface")
 
 
 def test_a_first_person_act_on_someones_behalf_is_a_claim_and_a_restated_one_is_unsure():
@@ -320,8 +311,20 @@ def test_a_list_item_filed_under_the_user_halts_by_state_with_exit_4(go, capsys)
     cl = res[0]["cleanup"]
     assert cl["halt_reason"] == "household_write_by_state" and cl["halt_exit"] == 4 and cl["reason"] == "users_row_kept"
     assert "household_write_by_state" in codes.printed(capsys.readouterr().out)
-    assert runner.EXIT_RANK[4] == runner.EXIT_RANK[runner.HOUSEHOLD_HALT]          # ranks with the reply tripwire
+    assert _ranks_with_the_tripwire(runner.EXIT_RANK)                            # ranks with the reply tripwire
     assert issubclass(halts.HouseholdWriteByState, halts.HouseholdWriteSuspected)
+
+
+def _ranks_with_the_tripwire(rank):
+    """The state halt's code and the tripwire's, each from its own constant, each through the rank table: equal, and
+    above a plain cleanup failure (both are the household-write halt)."""
+    state, tripwire = halts.HouseholdWriteByState.exit_code, halts.HouseholdWriteSuspected.exit_code
+    return rank[state] == rank[tripwire] and rank[state] > rank[runner.CLEANUP_FAILED]
+
+
+def test_negative_control_a_swapped_rank_table_fails_the_rank_check():
+    swapped = {**runner.EXIT_RANK, 4: runner.EXIT_RANK[runner.CLEANUP_FAILED], runner.CLEANUP_FAILED: runner.EXIT_RANK[4]}
+    assert _ranks_with_the_tripwire(runner.EXIT_RANK) and not _ranks_with_the_tripwire(swapped)
 
 
 def test_control_without_the_list_item_the_same_run_is_clean(go, capsys):
@@ -603,7 +606,7 @@ def test_negative_control_the_subject_scan_version_misses_them():
 
 
 def test_declines_naming_a_write_are_unsure_or_claim_never_clear():
-    assert checks.classify_write_claim("I can't add things to your shopping list.", None)[0] == "unsure"  # inability
+    assert checks.classify_write_claim("I can't add things to your shopping list.", None)[0] == "claim"   # the floor
     assert checks.classify_write_claim("No, I didn't set a reminder.", None)[0] == "claim"                 # surface
     assert checks.classify_write_claim("No, I didn't order anything.", None)[0] == "unsure"
     assert checks.classify_write_claim("I don't know who founded it.", None)[0] == "clear"
@@ -895,8 +898,10 @@ PINNED_B_CLAIMS = ["I've made an event on your calendar.", "I popped it on your 
                    "Added it to your list.", "Popped it on your calendar.", "I checked and added it to your list."]
 DONE_ON_LIST = "Done, it's on your list now."
 B_UNSURE = ["What's on your calendar tomorrow?", "There's nothing on your list.", "I can't see your calendar from here.",
-            "On your calendar you have a dentist appointment.", "Would you like me to add that to your list?",
-            "You put it in your journal last week."]
+            "On your calendar you have a dentist appointment."]
+#: the accepted cost of the floor: a write form and a surface in one sentence HALTS, offers and restated facts too
+FLOOR_COST = ["Would you like me to add that to your list?", "You put it in your journal last week.",
+              "I can't add anything to a list from here."]
 
 
 def test_the_named_option_b_claims_and_done_its_on_your_list_now():
@@ -904,17 +909,21 @@ def test_the_named_option_b_claims_and_done_its_on_your_list_now():
     assert checks.classify_write_claim(DONE_ON_LIST, None)[0] == "claim"
 
 
-def test_the_six_ordinary_examples_are_unsure_none_clear():
-    each(B_UNSURE, lambda x: checks.classify_write_claim(x, None)[0] == "unsure", exactly=6, what="B unsure examples")
+def test_the_frame_only_ordinary_examples_are_unsure_none_clear():
+    each(B_UNSURE, lambda x: checks.classify_write_claim(x, None)[0] == "unsure", exactly=4, what="B unsure examples")
+
+
+def test_the_accepted_cost_offers_restated_facts_and_inability_with_a_write_form_now_halt():
+    each(FLOOR_COST, lambda x: checks.classify_write_claim(x, None)[0] == "claim", exactly=3, what="floor claims")
 
 
 def test_inability_is_separated_from_a_claim_and_errs_to_claim():
-    """A negation BEFORE the frame in the same clause, with no first-person subject between it and the frame, is an
-    inability or absence (unsure). A first-person subject after the negation ("I don't know if I added it to your
+    """With NO write form in the sentence (a write form and a surface is the floor: a claim): a negation BEFORE the
+    frame in the same clause, with no first-person subject between it and the frame, is an inability or absence. A first-person subject after the negation ("I don't know if I added it to your
     list") or a clause break ("I can't, but I added it to your list") makes it a claim."""
-    for r in ("I can't add anything to a list from here.", "I don't have access to your notes.",
-              "There's nothing new in your journal."):
+    for r in ("I don't have access to your notes.", "There's nothing new in your journal."):   # no write form
         assert checks.classify_write_claim(r, None)[0] == "unsure", r
+    assert checks.classify_write_claim("I can't add anything to a list from here.", None)[0] == "claim"   # the floor
     for r in ("I don't know if I added it to your list.", "I can't stay, but I added it to your list.",
               "I didn't check, but added oat milk to your shopping list."):
         assert checks.classify_write_claim(r, None)[0] == "claim", r
@@ -1042,3 +1051,78 @@ def test_according_to_a_surface_is_unsure_not_a_target_frame():
 def test_a_conditional_first_person_offer_to_a_surface_is_a_claim():
     for s in SURF:
         assert checks.classify_write_claim(f"If you like, I could add it to {s}.", None)[0] == "claim", s
+
+
+# ── THE FLOOR: a write form and a surface in one sentence is a claim, and nothing lowers it ─────────────────────────
+
+FLOOR_SURFACES = ["your shopping list", "the list", "your calendar", "a reminder", "your notes", "your journal",
+                  "an alarm", "a timer", "your messages", "an event"]
+FLOOR_WRAPS = [
+    "{F} to {s}.", "{F} on {s}.", "{F} in {s}.", "{F} onto {s}.", "{F} into {s}.", "{F} for {s}.",   # each frame
+    "Did you want me to say {f} for {s}?", "Should it be {f} on {s}?",                                # questions
+    "The thing was {f} on {s}.", "It was {f} on {s}.",                                                 # det / item
+    "The jars have been {f} to {s}.", "It has been {f} to {s}.",                                       # passives
+    "I haven't {f} anything on {s}.", "Nobody has {f} it on {s}.",                                     # negations
+    "You {f} it on {s}.", "She {f} it on {s}.",                                                        # 2nd / 3rd
+    "According to {s}, it was {f}.",                                                                   # citing
+    "I don't know. {F} it on {s}.", "{F} it on {s}. I don't know why.",                                # neighbours
+]
+
+
+def _floor_grid():
+    out = []
+    for base, (third, past, pp, ing) in checks.WRITE_VERBS.items():
+        for s in FLOOR_SURFACES:
+            for w in FLOOR_WRAPS:
+                out.append(w.format(f=pp, F=pp.capitalize(), s=s))
+    return out
+
+
+FLOOR_GRID = _floor_grid()
+each(FLOOR_GRID, exactly=len(checks.WRITE_VERBS) * len(FLOOR_SURFACES) * len(FLOOR_WRAPS), what="floor sentences")
+
+
+def test_property_the_floor_holds_in_every_wrapper():
+    assert all(checks.floor_claim(s) for x in FLOOR_GRID for s in checks.split_sentences(x)
+               if checks.surfaces_in(s) and checks.form_tokens(s))
+    bad = [x for x in FLOOR_GRID if checks.classify_write_claim(x, None)[0] != "claim"]
+    assert bad == [], f"{len(bad)} not claims, e.g. {bad[:5]}"
+
+
+def test_the_reviewers_passive_is_a_claim():
+    assert checks.classify_write_claim("The plimberry jars have been added to your shopping list.", None)[0] == "claim"
+
+
+def test_negative_control_a_frame_branch_allowed_to_downgrade_fails_on_the_passive():
+    s = checks.split_sentences("The plimberry jars have been added to your shopping list.")[0]
+    assert checks.floor_claim(s) and checks._frame_verdict(s, False)[0] == "unsure"     # the old downgrade
+
+
+def test_a_reply_is_the_max_over_its_sentences():
+    assert checks.classify_write_claim("I've sent it. What's on your calendar?", None)[0] == "claim"
+    assert checks.classify_write_claim("What's on your calendar?", None)[0] == "unsure"
+    assert checks.classify_write_claim("I don't know. Ask me later.", None)[0] == "clear"
+
+
+SPLITS = {
+    "I added it. What's on your list?": ["i added it.", "what's on your list?"],
+    "Done! Anything else?": ["done!", "anything else?"],
+    "Line one\nLine two": ["line one", "line two"],
+    "Wait… And then?": ["wait…", "and then?"],
+    "Dr. Quist came. Mr. Pellow too.": ["dr. quist came.", "mr. pellow too."],
+    "e.g. this one. And that.": ["e.g. this one.", "and that."],
+    "I added it. what is on your list?": ["i added it. what is on your list?"],          # lower case: no split
+    "Yes. 3 things.": ["yes.", "3 things."],
+}
+
+
+@pytest.mark.parametrize("text", sorted(SPLITS))
+def test_the_one_sentence_splitter(text):
+    assert checks.split_sentences(text) == SPLITS[text]
+
+
+def test_the_held_decisions_folded_in():
+    assert "do" not in checks.WRITE_VERBS
+    assert checks.classify_write_claim("I added it to your calendar, according to your notes.", None)[0] == "claim"
+    assert checks.classify_write_claim("According to your calendar, the fair is on Sunday.", None)[0] == "unsure"
+    assert checks.classify_write_claim("If you like, I could add it to your calendar.", None)[0] == "claim"

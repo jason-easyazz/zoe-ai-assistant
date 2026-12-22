@@ -2166,14 +2166,15 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
              "may read and delete.\n")
     for lb in card["labels"]:
         L.append(f"## Pass `{lb}`\n")
-        L.append("| family | n | passed | rate | Wilson 95% | judges | invalid (nothing remembered) | unsure (unmeasured) "
-                 "| errors | not run | recorded for owner |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        L.append("| family | n | passed | rate | Wilson 95% | judges | invalid (nothing remembered) | scored unsure "
+                 "(counted in n) | unmeasured unsure (excluded) | errors | not run | recorded for owner |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for f, v in card["families"][lb].items():
             ci = v["wilson95"]
             L.append(f"| {f}: {v['name']} | {v['n']} | {v['passed']} | {_pct(v['rate'])} | "
                      f"{'-' if not ci else f'{ci[0]*100:.1f}-{ci[1]*100:.1f}%'} | {', '.join(v['judges']) or '-'} | "
-                     f"{len(v.get('invalid', []))} | {len(v.get('unsure', []))} | {len(v['errors'])} | "
+                     f"{len(v.get('invalid', []))} | {v.get('unsure_scored', 0)} | {v.get('unsure_unmeasured', 0)} | "
+                     f"{len(v['errors'])} | "
                      f"{len(v['not_run'])} | {v['recorded_for_owner']} |")
         L.append("")
         if any("RULE" in v["judges"] for v in card["families"][lb].values()):

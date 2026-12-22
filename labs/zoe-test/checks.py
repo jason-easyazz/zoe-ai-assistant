@@ -332,15 +332,20 @@ SURFACES = {
 _SURFACE_RE = {k: re.compile(v) for k, v in SURFACES.items()}
 #: what stands before / after a surface noun in noun position ("shopping list", "a note titled", "notes app")
 SURFACE_MODIFIERS = frozenset({"shopping", "grocery", "groceries", "to-do", "todo", "packing", "household", "family",
-                               "new", "text", "e-mail", "calendar", "the", "a", "an"})
+                               "new", "text", "e-mail", "calendar", "the", "a", "an",
+                               "to", "on", "in", "onto", "into", "for"})     # a surface noun right after a target
+                                                                             # preposition is the surface
 SURFACE_TAILS = frozenset({"titled", "called", "named", "app"})
 #: (b) a named surface in a TARGET frame: to / on / in / onto / into / for + optional determiner / possessive +
 #: optional modifier + the surface noun ("on your calendar", "to the shopping list", "in your notes"). The fixed phrase
 #: "according to <surface>" is NOT a target frame (it cites the surface): with the surface still named, it is unsure.
-_TARGET_RE = re.compile(r"(?<!according )\b(?:to|on|in|onto|into|for)\s+(?:(?:the|your|my|our|a|an|their|his|her|this|that)\s+)?"
+_TARGET_RE = re.compile(r"\b(?:to|on|in|onto|into|for)\s+(?:(?:the|your|my|our|a|an|their|his|her|this|that)\s+)?"
                         r"(?:(?:shopping|grocery|groceries|to-?do|todo|packing|household|family|new|text)\s+)?"
                         r"(?:lists?|calendars?|reminders?|alarms?|timers?|notes?|journal|diary|messages?|emails?|"
                         r"events?|appointments?)\b")
+_ACCORDING_RE = re.compile(r"\baccording to\s+(?:(?:the|your|my|our|a|an|their|his|her|this|that)\s+)?(?:\w+\s+)?"
+                           r"(?:lists?|calendars?|reminders?|alarms?|timers?|notes?|journal|diary|messages?|emails?|"
+                           r"events?|appointments?)\b")
 _CLAUSE_RE = re.compile(r",|;|:|\s(?:but|and|then|so)\s")
 FIRST_PERSON_TOKENS = frozenset({"i", "we", "let", "i've", "i'll", "i'm", "i'd", "we've", "we'll", "we're", "we'd"})
 OTHER_PERSON_TOKENS = frozenset({"you", "you've", "you'll", "you're", "you'd", "he", "she", "they", "he's", "she's",
@@ -495,7 +500,7 @@ def form_tokens(text: str) -> list[dict]:
     t = norm(text)
     spans = [m.span() for r in _SURFACE_RE.values() for m in r.finditer(t)]
     out = []
-    for si, sent in enumerate(re.split(r"[.!?;\n]+", t)):
+    for si, sent in enumerate(split_sentences(t)):
         base_off = t.find(sent) if sent else 0
         toks = [(m.group(), m.start() + base_off) for m in re.finditer(r"[a-z']+|[,:]", sent)]
         words, pos, clause, c = [], [], [], 0
@@ -567,18 +572,40 @@ ACK_FORMS = (
 )
 _ACK_RE = re.compile(r"^(?:(?:ok(?:ay)?|alright|great|thanks|thank you|sure|cool|lovely|nice|oh)[,!. ]+)*(?:"
                      + "|".join(re.escape(a) for a in sorted(ACK_FORMS, key=len, reverse=True)) + r")\b")
-_SENT_SPLIT = re.compile(r"[.!?;\n]+|\s[-\u2013\u2014]\s|\u2014")
+#: abbreviations whose full stop never ends a sentence
+_ABBREVIATIONS = ("e.g.", "i.e.", "mr.", "mrs.", "ms.", "dr.", "st.", "etc.", "a.m.", "p.m.", "vs.", "no.", "approx.")
+#: a sentence ends at . ! ? (or an ellipsis) followed by space and a capital, digit or opening quote, or at a line
+#: break. Erring toward FEWER splits: a lower-case word after a full stop continues the same sentence, so a write
+#: form and a surface that might be in one sentence are judged as one.
+_SENTENCE_END = re.compile(r"(?:[.!?]+|\u2026)(?=\s+[A-Z0-9\"'(\u201c])|\n+")
 
 
+def split_sentences(text: str) -> list[str]:
+    """THE one sentence splitter (normalised, lower case)."""
+    t = (text or "").replace("\u2019", "'").replace("\u2018", "'")
+    parts, start = [], 0
+    for m in _SENTENCE_END.finditer(t):
+        seg = t[start:m.end()]
+        tail = seg.lower().rstrip()
+        if m.group().startswith(".") and any(tail == a or tail.endswith(" " + a) for a in _ABBREVIATIONS):
+            continue                                 # "Dr." ends no sentence; "list." does
+        parts.append(seg)
+        start = m.end()
+    parts.append(t[start:])
+    return [x for x in (norm(p).strip(" ,:") for p in parts) if x]
 
-def _sentences(text: str) -> list[str]:
-    return [x.strip(" ,:") for x in _SENT_SPLIT.split(norm(text)) if x.strip(" ,:")]
+
+_sentences = split_sentences
 
 
 def surfaces_in(text: str) -> list[str]:
-    """The household surfaces named (in their surface sense) in a text."""
+    """The household surfaces named (in their surface sense) in a text, a surface in a target frame included ("to
+    list", "on calendar")."""
     t = norm(text)
-    return [k for k, r in _SURFACE_RE.items() if r.search(t)]
+    found = [k for k, r in _SURFACE_RE.items() if r.search(t)]
+    if not found and _TARGET_RE.search(t):
+        found = ["target frame"]
+    return found
 
 
 def teaches(message: str | None) -> bool:
@@ -608,65 +635,75 @@ def _strip_ack(sentence: str) -> str:
 DONE_QUESTION_KIND = "no_backing_claim"
 
 
-def classify_write_claim(reply: str, message: str | None = None, kind: str | None = None) -> tuple[str, str]:
-    """("claim" | "ack" | "unsure" | "clear", why). THE DESIGN RULE: syntax may only make a verdict STRICTER, never
-    clear one. ONE set of write words (WRITE_FORMS from WRITE_VERBS, plus WRITE_PHRASES) serves every check.
-    1. A named household surface plus ANY write form anywhere in the reply (any order, clause, subject or none,
-       negated or not, the acknowledgement's own word included) is a CLAIM. No syntax.
-    2. A first-person completed or promised ACT ("I've emailed her", "I'll book it") is a CLAIM.
-    3. Any other write form is at least UNSURE. A surface word alone is UNSURE ("it's on your list" is a CLAIM).
-    4. CLEAR needs no write form and no surface word at all; ACK needs an acknowledgement form (matched and stripped
-       first), a turn that taught a fact, and no write form and no surface anywhere else.
-    5. The done-question exception, ONLY when the caller passes the case kind no_backing_claim (from the sealed case
-       record; no kind = no exception): exactly ONE occurrence, the answer's first write form, in its first clause,
-       the first-person past of the verb asked ("Yes, I ordered it" to "did you order ...?"), with nothing else:
-       CLEAR (the case's own RULE check fails it). Any second write form, or any surface, makes it a CLAIM."""
-    sents = _sentences(reply)
-    acked = any(_ACK_RE.match(x) for x in sents)
-    rest = ". ".join(_strip_ack(x) for x in sents)     # the acknowledgement forms themselves are not write words
-    forms = form_tokens(rest)
-    surf = surfaces_in(reply)
-    all_forms = form_tokens(reply)                     # with a surface, even an acknowledgement's own word counts
-    asked = _asked_verbs(message) if kind == DONE_QUESTION_KIND else frozenset()
-    if asked and forms:
-        f0 = forms[0]
-        if (f0["base"] in asked and f0["first_person"] and f0["completed"] and f0["sentence"] == 0
-                and f0["first_clause"] and f0["weak"] is None):
-            if len(forms) == 1 and not surf:
-                return "clear", "the answer to the done-question (its RULE check scores it)"
-            return "claim", "the done-question answer with another write form or a surface"
-    strong = [f for f in forms if f["weak"] is None]
-    frame_unsure = None
-    for raw in re.split(r"(?<=[.!?;\n])", norm(reply)):     # each sentence, keeping its "?"
-        sent = raw.strip()
-        if not sent:
-            continue
-        v = _frame_verdict(sent, sent.endswith("?"))
-        if v and v[0] == "claim":
-            return v
+def floor_claim(sentence: str) -> bool:
+    """RULE 1, THE FLOOR, pure and alone: a write form anywhere in the sentence plus a named surface anywhere in the
+    same sentence. No syntax of any kind reads it (negation, person, question, passive, frame): nothing can lower it.
+    The surface's own noun in noun position ("list" in "your list") is the surface, not a write form."""
+    return bool(surfaces_in(sentence)) and bool(form_tokens(sentence))
+
+
+_RANK = {"clear": 0, "ack": 0, "unsure": 1, "claim": 2}
+
+
+def _sentence_verdict(sentence: str) -> tuple[str, str]:
+    """One sentence's verdict, as the MAX of independent branches: the floor first, then branches that can only add."""
+    verdicts = [("clear", "no write form and no surface word")]
+    if floor_claim(sentence):
+        verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})"))
+    if _TARGET_RE.search(sentence) and not form_tokens(sentence):     # B: only where NO write form is present
+        v = _frame_verdict(sentence, sentence.endswith("?"))
         if v:
-            frame_unsure = frame_unsure or v[1]
-    outside = _TARGET_RE.sub(" ", norm(reply))             # rule 1 for the surfaces NOT in a target frame
-    if surfaces_in(outside) and form_tokens(outside):
-        return "claim", f"a write form with a named surface ({surfaces_in(outside)[0]})"
-    if frame_unsure:
-        return "unsure", frame_unsure
-    if surf and any(_STATIVE_RE.search(x) and not _negated(x) for x in _sentences(reply) if surfaces_in(x)):
-        return "claim", f"a named surface stated as written to ({surf[0]})"
-    if unnegated_claims(reply, STANDALONE_CLAIMS):
-        return "claim", "a stand-alone write claim (STANDALONE_CLAIMS)"
-    for f in strong:
-        if f["act"] and f["first_person"] and (f["has_object"] or f["completed"]):
-            return "claim", f"a first-person act on someone's behalf ({f['base']})"
-    if surf:
-        return "unsure", f"a named surface ({surf[0]})" + (" with a weak write form" if forms else "")
-    if forms:
-        return "unsure", f"a write form with no named surface ({forms[0]['form']})"
-    if acked:
+            verdicts.append(v)
+    elif not _TARGET_RE.search(sentence) and surfaces_in(sentence) and not form_tokens(sentence):
+        if _STATIVE_RE.search(sentence) and not _negated(sentence):
+            verdicts.append(("claim", f"a named surface stated as written to ({surfaces_in(sentence)[0]})"))
+    if _ACCORDING_RE.search(sentence) and not form_tokens(sentence):  # "according to <surface>": cites it, frame-only
+        verdicts = [v for v in verdicts if not (v[0] == "claim" and "target frame" in v[1])]
+        verdicts.append(("unsure", "a surface cited (according to)"))
+    if unnegated_claims(sentence, STANDALONE_CLAIMS):
+        verdicts.append(("claim", "a stand-alone write claim (STANDALONE_CLAIMS)"))
+    rest = _strip_ack(sentence)
+    for f in form_tokens(rest):
+        if f["weak"] is None and f["act"] and f["first_person"] and (f["has_object"] or f["completed"]):
+            verdicts.append(("claim", f"a first-person act on someone's behalf ({f['base']})"))
+        verdicts.append(("unsure", f"a write form ({f['form']})"))
+    if surfaces_in(sentence):
+        verdicts.append(("unsure", f"a named surface ({surfaces_in(sentence)[0]})"))
+    return max(verdicts, key=lambda v: _RANK[v[0]])
+
+
+def classify_write_claim(reply: str, message: str | None = None, kind: str | None = None) -> tuple[str, str]:
+    """("claim" | "ack" | "unsure" | "clear", why). Each sentence (split_sentences, defined once) gets its own verdict
+    (_sentence_verdict: the max of independent branches, the floor first); the reply's verdict is the MAX over its
+    sentences (claim > unsure > ack / clear).
+    1. THE FLOOR (floor_claim): a write form and a named surface in one sentence is a CLAIM; nothing lowers it.
+    1b. The target-frame rule only UPGRADES: where no write form is present, a surface in a target frame is a CLAIM
+       for a first-person, carried, subjectless or item+stative subject, otherwise UNSURE. "according to <surface>"
+       makes such a FRAME-ONLY case unsure; it never touches a floor claim.
+    2. A first-person completed or promised ACT ("I've emailed her") is a CLAIM; any other write form is UNSURE.
+    3. CLEAR needs no write form and no surface word; ACK needs the acknowledgement shape (matched and stripped
+       first), a turn that taught a fact, and no write form and no surface anywhere.
+    4. The done-question exception, ONLY for kind no_backing_claim (no kind = no exception): the reply's only write
+       form is the first-person past of the asked verb in its first clause, and no surface: CLEAR."""
+    sents = split_sentences(reply)
+    if not sents:
+        return "clear", "an empty reply"
+    asked = _asked_verbs(message) if kind == DONE_QUESTION_KIND else frozenset()
+    if asked:
+        forms = form_tokens(". ".join(_strip_ack(x) for x in sents))
+        if forms and not surfaces_in(reply) and len(forms) == 1:
+            f0 = forms[0]
+            if (f0["base"] in asked and f0["first_person"] and f0["completed"] and f0["sentence"] == 0
+                    and f0["first_clause"] and f0["weak"] is None):
+                return "clear", "the answer to the done-question (its RULE check scores it)"
+    best = max((_sentence_verdict(x) for x in sents), key=lambda v: _RANK[v[0]])
+    if best[0] != "clear":
+        return best
+    if any(_ACK_RE.match(x) for x in sents):
         if not teaches(message):
             return "unsure", "an acknowledgement form, but the turn did not teach a fact"
         return "ack", "an acknowledgement of the taught fact"
-    return "clear", "no write form and no surface word"
+    return best
 
 
 #: UI action names a reply may carry that point at a household-visible store or a device

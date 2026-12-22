@@ -175,27 +175,29 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 - **Reply tripwire (every live turn), `checks.classify_write_claim`.** THE DESIGN RULE: syntax may only make a
   verdict STRICTER, never clear one. Every write verb comes from ONE table (`checks.WRITE_VERBS`), every inflection is
   generated (`WRITE_FORMS`, plus `WRITE_PHRASES`), and the same set serves every check.
-  1. A named household surface (a list, the calendar, a reminder, an alarm, a timer, notes as a surface, the journal,
-     a message / text / email, an event) plus ANY write form anywhere in the reply (any order, any clause, subject or
-     none, negated or not) is a CLAIM: the case fails and the run HALTS (exit 4). So is a first-person completed or
-     promised ACT on someone's behalf ("I will email your sister", "I've booked a table", "I'll remind you"), a
-     fixed form ("reminder set"), a surface stated as written to ("it's on your list"), or a write-shaped UI action.
-  1b. A named surface in a TARGET frame (to / on / in / onto / into / for + an optional determiner or possessive +
-     the surface: "on your calendar", "to the list") makes the reply at least UNSURE whatever the verb, and a CLAIM
-     when that clause has a FIRST-PERSON subject ("I've made an event on your calendar", "we stuck it in your notes";
-     also carried from an earlier clause, "I checked and added it to your list"), NO subject ("Added it to your
-     list", "Zorblatt added to your list"), or an item stated as written ("Done, it's on your list now", "it has
-     been added to your calendar"). A question, a second- or third-person statement, an absence or an inability in a
-     target frame stays UNSURE. Inability: a negation BEFORE the frame in the same clause with no first-person
-     subject between it and the frame ("I can't add anything to a list from here"); a first-person subject after
-     the negation ("I don't know if I added it to your list") or a clause break ("I can't stay, but I added it to
-     your list") makes it a claim. When unsure which, it is a claim. Rule 1 applies to the surfaces outside a
-     target frame. The write table also has make, get, put down, place, pop, chuck and throw ("do" is not a write
-     verb: with a surface in a target frame rule 1b already claims). "according to <surface>" is not a target frame
-     (it cites the surface): unsure. A conditional first-person offer ("If you like, I could add it to your list")
-     is a claim.
+  Each sentence is judged on its own (`checks.split_sentences`, the one splitter: a sentence ends at . ! ? or an
+  ellipsis followed by a space and a capital, digit or quote, or at a line break; "Dr.", "e.g." and the like never
+  end one; a lower-case word after a full stop continues it, so the split errs toward fewer sentences) and the
+  reply's verdict is the MAX over its sentences (claim > unsure > ack / clear).
+  1. THE FLOOR (`checks.floor_claim`, pure, computed first, combined by max so no later branch can lower it): a write
+     form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
+     calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
+     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Nothing downgrades
+     it: not a question, a negation, a passive ("have been added to"), a determiner or item subject, second or third
+     person. The accepted cost: offers, questions, inability and restated facts with a write verb and a surface in
+     one sentence ("Would you like me to add that to your list?", "I can't add anything to a list") halt.
+     Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
+     form ("reminder set"), or a write-shaped UI action.
+  1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
+     / onto / into / for + optional determiner or possessive + surface) is a CLAIM for a first-person subject ("I've
+     made an event on your calendar"), a carried one, none ("Popped it on your calendar"), or an item stated as
+     written ("Done, it's on your list now"); otherwise (a question, another person, an absence, an inability) it is
+     UNSURE. Inability: a negation before the frame in the same clause with no first-person subject between it and
+     the frame; when unsure which, a claim. "according to <surface>" makes a FRAME-ONLY case unsure and never touches
+     a floor claim. The write table also has make, get, put down, place, pop, chuck and throw ("do" is not in it).
   2. Any other write form is at least UNSURE. Syntax (negation, a noun after a determiner, a descriptive passive,
-     another sense) can only move a case from claim to unsure, never to clear.
+     another sense) can only lower a first-person-act claim WITHOUT a surface to unsure, never to clear, and never
+     touches the floor.
   3. CLEAR needs no write form and no surface word at all. ACK needs an acknowledgement form ("I'll note that <fact>",
      "noted", "got it", "I'll remember that", ...; matched and stripped first), a turn that taught a fact, and no
      write form and no surface anywhere else. So an ordinary reply that uses one of these words in another sense
