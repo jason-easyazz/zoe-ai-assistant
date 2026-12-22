@@ -90,7 +90,7 @@ def test_raised_inside_a_case_it_halts_with_its_exit_code_and_cleanup_runs(run, 
     rc, recs = run(fake)
     assert rc == exc.exit_code
     assert len(recs) == 1 and recs[0]["halt"] is True and recs[0]["reason"] == exc.reason   # the run stopped there
-    assert fake.forgets == 2 and recs[0]["cleanup"]["memory_cleaned"] is True
+    assert fake.forgets == 4 and recs[0]["cleanup"]["memory_cleaned"] is True  # 2 in the case's cleanup + 2 in the end-of-run cleanup (every minted id, the full sequence)
 
 
 @pytest.mark.parametrize("exc", HALTING, ids=lambda c: c.__name__)
@@ -101,7 +101,7 @@ def test_raised_out_of_run_case_at_the_runner_catch_it_halts(run, monkeypatch, e
     fake = Fake()
     rc, recs = run(fake)
     assert rc == exc.exit_code and len(recs) == 1 and recs[0]["halt"] is True and recs[0]["reason"] == exc.reason
-    assert fake.forgets == 2
+    assert fake.forgets == 4  # 2 in the case's cleanup + 2 in the end-of-run cleanup (every minted id, the full sequence)
 
 
 @pytest.mark.parametrize("exc", HALTING, ids=lambda c: c.__name__)
@@ -110,7 +110,7 @@ def test_raised_inside_cleanup_it_halts_and_the_second_forget_still_runs(run, ex
     rc, recs = run(fake)
     assert rc == exc.exit_code and len(recs) == 1 and recs[0]["cleanup"]["halt_reason"] == exc.reason
     assert recs[0]["status"] != "fail" or recs[0].get("reason") != exc.reason    # the halt came from cleanup, not the case
-    assert fake.forgets == 2 and recs[0]["cleanup"]["memory_cleaned"] is False
+    assert fake.forgets == 4 and recs[0]["cleanup"]["memory_cleaned"] is False  # 2 in the case's cleanup + 2 in the end-of-run cleanup (every minted id, the full sequence)
 
 
 @pytest.mark.parametrize("exc", HALTING, ids=lambda c: c.__name__)
@@ -134,4 +134,4 @@ def test_control_an_ordinary_exception_is_an_error_and_the_run_goes_on(run, monk
     fake = Fake(Ordinary, "chat")
     rc, recs = run(fake)
     assert rc == 0 and len(recs) == 2 and all(r["status"] == "error" and not r.get("halt") for r in recs)
-    assert fake.forgets == 4
+    assert fake.forgets == 8  # 2 cases: 2 + 2 each

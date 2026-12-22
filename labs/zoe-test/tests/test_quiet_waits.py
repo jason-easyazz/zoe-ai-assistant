@@ -267,7 +267,9 @@ def test_the_hard_stop_mid_run_stops_before_the_next_case_and_still_cleans_up(ru
     chats = [e for e in box.events if e == ("request", fakeconv.CHAT)]
     assert rc == 0 and len(chats) == 1 and calls["n"] == 3                       # case 2 never started
     lists = [r for r, _w in conv.log if r == fakeconv.LIST]
-    assert conv.rows == {} and conv.log[-1][0] == fakeconv.LIST and len(lists) == 3   # case: list, list; end proof: 1
+    tail = [r for r, _w in conv.log[-6:]]
+    assert conv.rows == {} and len(lists) == 3                                   # case: list, list; end of run: 1
+    assert tail == [("GET", "/api/memories/capture-status")] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]
 
 
 def test_each_case_runs_inside_the_lane_lock(runbox):

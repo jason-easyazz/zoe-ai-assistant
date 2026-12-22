@@ -129,7 +129,7 @@ def test_a_leftover_conversation_fails_the_run(env, knob, fires, reason, capsys)
     c = res[0]["cleanup"]
     assert c["cleaned"] is False and c["conversations_cleaned"] is False and c["reason"] == reason
     assert c["memory_cleaned"] is True                              # memory was fine: it is the conversations
-    assert codes.printed(capsys.readouterr().out) == [reason]
+    assert codes.printed(capsys.readouterr().out) == [reason] * 2                  # the case, then the end of run
 
 
 def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch, capsys):
@@ -144,7 +144,7 @@ def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch, caps
     rc, res, _ = env([dict(UNK)], hiding)
     assert conv.fired.get("hide", 0) >= 1
     assert rc == runner.CLEANUP_FAILED and res[0]["cleanup"]["reason"] == "conversation_not_listed"
-    assert codes.printed(capsys.readouterr().out) == ["conversation_not_listed"]
+    assert codes.printed(capsys.readouterr().out)[0] == "conversation_not_listed"     # the case's own cleanup
 
 
 def test_control_a_turn_the_service_did_not_answer_need_not_be_listed(env):

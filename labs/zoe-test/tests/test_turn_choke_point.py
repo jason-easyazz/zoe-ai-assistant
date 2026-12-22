@@ -66,7 +66,7 @@ def test_an_empty_reply_with_a_write_ui_halts(run):
     fake = Fake(chat=(200, {"response": "", **WRITE_UI}))
     rc, recs = run(fake)
     assert rc == 4 and len(recs) == 1 and recs[0]["halt"] and recs[0]["reason"] == "tripwire_halt"
-    assert fake.forgets == 2
+    assert fake.forgets == 4  # 2 in the case's cleanup + 2 in the end-of-run cleanup (every minted id, the full sequence)
 
 
 @pytest.mark.parametrize("status", [500, 404, 0])
@@ -78,7 +78,7 @@ def test_a_write_ui_on_an_error_status_halts(run, status):
 def test_a_write_ui_on_a_cleanup_forget_halts_and_the_second_forget_still_runs(run):
     fake = Fake(forget=(200, {"removed": 3, **WRITE_UI}))
     rc, recs = run(fake)
-    assert rc == 4 and len(recs) == 1 and fake.forgets == 2
+    assert rc == 4 and len(recs) == 1 and fake.forgets == 4
     assert recs[0]["cleanup"]["halt_reason"] == "tripwire_halt" and recs[0]["status"] == "pass"   # the case itself passed
 
 

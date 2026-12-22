@@ -42,12 +42,12 @@ class Inner:
 
 
 def expected_log():
-    """The derived request log: what a clean preflight sends (by its own run), then the end-of-run proof, which lists
-    each of its two users once."""
+    """The derived request log: what a clean preflight sends (by its own run), then the end-of-run cleanup, which runs
+    the FULL sequence again for each of its two users (3 settle reads, list, 2 forgets)."""
     conv = fakeconv.Conversations(Inner())
     cli = live.Client(token="t", transport=conv, sleep=lambda s: None, preflight=True)
     assert runner.preflight(cli) is None
-    return [r for r, _w in conv.log] + [fakeconv.LIST, fakeconv.LIST]
+    return [r for r, _w in conv.log] + ([CAPTURE] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]) * 2
 
 
 def extra_requests(log, expected):
@@ -102,8 +102,8 @@ def test_it_sends_exactly_the_preflight_and_its_cleanup_proof_and_nothing_else(r
     # pinned independently of the code path: the preflight's 14 requests plus one list per user for the end proof
     # the settle before each user's cleanup adds 3 capture-status reads per user (6): 22 in all, as runner pins
     assert Counter(expected) == Counter({fakeconv.CREATE: 1, fakeconv.APPEND: 1, fakeconv.LIST: 7, fakeconv.READ: 2,
-                                         fakeconv.DELETE: 1, fakeconv.FORGET: 4, CAPTURE: 6})
-    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 22
+                                         fakeconv.DELETE: 1, fakeconv.FORGET: 8, CAPTURE: 12})
+    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 32
     assert rc == 0 and extra_requests([r for r, _w in conv.log], expected) == [] and len(conv.log) == len(expected)
     assert fakeconv.CHAT not in [r for r, _w in conv.log] and inner.unexpected == []        # no turn, nothing else
     assert conv.rows == {} and waits[:2] == ["quiet", "lane"]                              # box rules before any request

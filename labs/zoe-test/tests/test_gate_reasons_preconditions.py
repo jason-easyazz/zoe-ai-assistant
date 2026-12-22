@@ -113,11 +113,12 @@ def test_a_production_run_with_the_service_unreachable_is_refused_by_the_preflig
     monkeypatch.setattr(urllib.request, "urlopen", down)
     monkeypatch.setattr(live, "_token", lambda: "t")
     rc, res, (_, _, out) = env([dict(UNK)], factory=False)
-    # refused at the create step; the end-of-run proof cannot read the (absent) service either: not proved, exit 5
+    # refused at the create step; the end-of-run cleanup cannot reach the absent service either, so nothing is proved
+    # gone: exit 5 outranks the refusal (runner.EXIT_RANK)
     assert rc == runner.CLEANUP_FAILED and res == [] and not (out / "results.jsonl").exists()
     assert sent and not any("/api/chat/?" in u or u.endswith("/api/chat/") for _m, u in sent)    # never a turn
     io = capsys.readouterr()
-    assert codes.printed(io.err) == ["preflight_create_failed"] and codes.printed(io.out) == ["capture_unreadable"]   # the first cleanup step (the settle) cannot reach it
+    assert codes.printed(io.err) == ["preflight_create_failed"] and set(codes.printed(io.out)) == {"capture_unreadable"}   # the end-of-run settle cannot reach it
 
 
 def test_control_an_injected_test_transport_passes_the_gate(env):

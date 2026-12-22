@@ -40,8 +40,8 @@ and chat turns per kind, the routes it may call, the memory floor, the pauses an
 
 `run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (20
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
-and overnight waits, the lane lock), then the end-of-run cleanup proof for its two users (one list each): 22 requests
-in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
+and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
+(3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
 refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
 `<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
 
@@ -59,8 +59,12 @@ scorecard and the preflight's pass line print the total, and a kept row is a fai
 
 **The request counter.** The client counts every request it actually sends, at its one choke point, by route template
 and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
-preflight, 22 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers), each case's results record
-carries its own counts, and the scorecard header the totals.
+preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
+carries its own counts. Every `run` ends through ONE exit point (`runner._finish_run`, also on an exception): the
+end-of-run cleanup, then one total for the whole run (preflight, cases, cleanup) printed as `requests sent this run: N
+(M chat turns)` and recorded in `<out>/run_totals.jsonl` (0600) with the by-route counts; the scorecard header shows
+those totals. A run refused before any client is built prints 0. With two exit codes the worse one wins
+(`runner.EXIT_RANK`: a halt, then something left behind, then a refusal).
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -130,7 +134,11 @@ After every case, in a `finally` whatever happened inside it (a halt, a turn err
 and the end-of-run proof, the made-up user is erased in THIS order:
 1. **settle the capture:** wait until the user's memory capture is idle and stable (3 capture-status reads when it
    already is), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
-   `capture_unreadable` on an unreadable read);
+   `capture_unreadable` on an unreadable read). A capture status is read only as a typed, validated
+   `live.CaptureStatus`: a missing, null, non-integer, negative or boolean `completed`, `in_flight` or `queued` is
+   unreadable, never 0. The same holds for every service reply the runner reads: counts go through `live.count`, a
+   recall packet must be text, a forget's `removed` and `users_row` counts must be valid counts (a malformed
+   `users_row` is a failed step), a 2xx chat reply without a `response` field halts as unjudgeable;
 2. **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
    remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
    anything (`conversation_not_listed`). A conversation references the users row, so it must be gone before the forget;
@@ -140,8 +148,9 @@ and the end-of-run proof, the made-up user is erased in THIS order:
    (`users_row_kept`); a failed step is `users_row_step_failed`; a live run against a service that does not report the
    counts (older than #3142) fails closed (`users_row_unreported`).
 
-At the end of the run every id the client minted is listed again and must show 0 (a user whose case never reached its
-own cleanup is erased then). Any failure is recorded with a reason code, lists the user under "NOT CLEANED UP", and the
+At the end of every run, on every exit path, EVERY id the client minted (by the preflight, by a case, by a case that
+broke before its first turn) goes through the whole sequence above again, whatever its listing shows: no shortcut on
+"nothing listed", so a user with only memory or only a users row is erased too. Any failure is recorded with a reason code, lists the user under "NOT CLEANED UP", and the
 run exits 5. An `in_progress` marker written before a case's first request lists a case killed mid-way as interrupted.
 Earlier results that left conversations are reported under "Conversations live runs left behind"; that is a record of a
 problem, not an accepted state.
