@@ -24,7 +24,7 @@
 torch==2.8.0
 kokoro==0.9.4
 misaki==0.9.4
-transformers==5.17.0
+transformers==5.25.0
 huggingface-hub==1.11.0
 safetensors==0.8.0
 numpy==1.26.4
