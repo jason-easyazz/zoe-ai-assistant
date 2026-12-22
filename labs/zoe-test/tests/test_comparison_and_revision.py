@@ -12,6 +12,8 @@ import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 
 CASES = [{"id": f"s{i}", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
@@ -146,12 +148,13 @@ def _two_inputs(tmp_path, second):
 def test_the_same_run_directory_twice_is_refused(tmp_path, capsys):
     rc, md, js = _two_inputs(tmp_path, lambda o, m: [o])
     assert rc == runner.RUNS_OVERLAP and not md.exists() and not js.exists()
-    assert str(tmp_path) not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert str(tmp_path) not in err and codes.printed(err) == ["runs_duplicate_input"]
 
 
-def test_the_same_directory_by_another_path_is_refused(tmp_path):
+def test_the_same_directory_by_another_path_is_refused(tmp_path, capsys):
     rc, md, _ = _two_inputs(tmp_path, lambda o, m: [o.parent / "." / "o"])
-    assert rc == runner.RUNS_OVERLAP and not md.exists()
+    assert rc == runner.RUNS_OVERLAP and not md.exists() and codes.printed(capsys.readouterr().err) == ["runs_duplicate_input"]
 
 
 def test_a_copy_of_a_results_file_in_another_directory_is_refused(tmp_path, capsys):
@@ -162,7 +165,8 @@ def test_a_copy_of_a_results_file_in_another_directory_is_refused(tmp_path, caps
         return [c]
     rc, md, _ = _two_inputs(tmp_path, copy)
     assert rc == runner.RUNS_OVERLAP and not md.exists()
-    assert str(tmp_path) not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert str(tmp_path) not in err and codes.printed(err) == ["runs_overlap"]      # not the duplicate-input refusal
 
 
 def test_control_two_distinct_runs_are_accepted_and_counted_once_each(tmp_path):

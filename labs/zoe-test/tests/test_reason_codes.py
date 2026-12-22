@@ -14,6 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
 
 MARK = "Zorblatt"
 CASES = [{"id": f"c-{i}", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
@@ -139,3 +141,4 @@ def test_a_seal_mismatch_message_carries_counts_not_case_ids(tmp_path, capsys):
     assert runner.main(["verify", "--sealed", str(sealed), "--manifest", str(man)]) == runner.SEAL_REFUSED
     err = capsys.readouterr().err
     assert MARK.lower() not in err.lower() and "1 added" in err and "1 missing" in err
+    assert codes.printed(err) == ["seal_mismatch"]

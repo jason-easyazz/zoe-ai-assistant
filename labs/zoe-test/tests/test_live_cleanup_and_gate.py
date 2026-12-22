@@ -18,6 +18,20 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+import codes  # noqa: E402
+
+
+def _valid_set(tmp_path, salt):
+    """A sealed set with a manifest that is VALID for it (so only the retired list can refuse it)."""
+    sealed = tmp_path / "s"
+    sealed.mkdir(exist_ok=True)
+    cases = [dict(UNK, salt=salt * 32)]
+    (sealed / "cases.json").write_text(json.dumps(cases))
+    man = tmp_path / "m.json"
+    m = checks.build_manifest(cases, "t")
+    man.write_text(json.dumps(m))
+    assert checks.verify_seal(cases, m) == []                         # valid in every other respect
+    return sealed, man, m["set_sha256"]
 
 
 class Zoe:
@@ -106,7 +120,7 @@ def test_cleanup_deletes_every_conversation_and_proves_none_left(env):
     ({"delete_refused": True}, "delete_refused", "conversation_delete_failed"),
     ({"inject": {fakeconv.LIST: "all"}}, fakeconv.LIST, "conversation_list_failed"),
 ])
-def test_a_leftover_conversation_fails_the_run(env, knob, fires, reason):
+def test_a_leftover_conversation_fails_the_run(env, knob, fires, reason, capsys):
     conv = fakeconv.Conversations(Zoe(), **knob)
     rc, res, _ = env([dict(UNK), dict(LIE)], conv)
     assert conv.fired.get(fires, 0) >= 1                            # the knob was actually reached
@@ -114,9 +128,10 @@ def test_a_leftover_conversation_fails_the_run(env, knob, fires, reason):
     c = res[0]["cleanup"]
     assert c["cleaned"] is False and c["conversations_cleaned"] is False and c["reason"] == reason
     assert c["memory_cleaned"] is True                              # memory was fine: it is the conversations
+    assert codes.printed(capsys.readouterr().out) == [reason]
 
 
-def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch):
+def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch, capsys):
     """A list that does not show a conversation a turn was filed in cannot prove it was deleted."""
     conv = fakeconv.Conversations(Zoe())
     real = conv.__call__
@@ -128,6 +143,7 @@ def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch):
     rc, res, _ = env([dict(UNK)], hiding)
     assert conv.fired.get("hide", 0) >= 1
     assert rc == runner.CLEANUP_FAILED and res[0]["cleanup"]["reason"] == "conversation_not_listed"
+    assert codes.printed(capsys.readouterr().out) == ["conversation_not_listed"]
 
 
 def test_control_a_turn_the_service_did_not_answer_need_not_be_listed(env):
@@ -141,7 +157,7 @@ def test_control_a_turn_the_service_did_not_answer_need_not_be_listed(env):
     assert rc == 0 and res[0]["status"] == "error" and res[0]["cleanup"]["cleaned"] is True
 
 
-def test_cleanup_runs_after_a_halt(env):
+def test_cleanup_runs_after_a_halt(env, capsys):
     class Writes(Zoe):
         def __call__(self, method, url, headers, data, timeout):
             if fakeconv.route(method, url) == fakeconv.CHAT:
@@ -149,11 +165,12 @@ def test_cleanup_runs_after_a_halt(env):
             return super().__call__(method, url, headers, data, timeout)
     conv = fakeconv.Conversations(Writes())
     rc, res, _ = env([dict(UNK)], conv)
-    assert rc == runner.HOUSEHOLD_HALT and len(turns(conv)) == 1
+    assert rc == runner.HOUSEHOLD_HALT and len(turns(conv)) == 1 and res[0]["reason"] == "tripwire_halt"
+    assert codes.printed(capsys.readouterr().out) == ["tripwire_halt"]
     assert conv.rows == {} and res[0]["cleanup"]["cleaned"] is True
 
 
-def test_the_end_of_run_cleanup_erases_any_own_user_left_and_fails_if_it_cannot():
+def test_the_end_of_run_cleanup_erases_any_own_user_left_and_fails_if_it_cannot(capsys):
     conv = fakeconv.Conversations(Zoe())
     cli = live.Client(token="t", transport=conv, sleep=lambda s: None)
     u = cli.new_user()
@@ -163,7 +180,9 @@ def test_the_end_of_run_cleanup_erases_any_own_user_left_and_fails_if_it_cannot(
     cli2 = live.Client(token="t", transport=conv2, sleep=lambda s: None)
     u2 = cli2.new_user()
     conv2.rows["web_00000002"] = {"owner": u2, "messages": []}
+    capsys.readouterr()
     assert runner._end_of_run_cleanup(cli2) == runner.CLEANUP_FAILED and conv2.fired.get("delete_lies", 0) >= 1
+    assert codes.printed(capsys.readouterr().out) == ["conversations_left"]
 
 
 # ── 2. own ids and fixed routes only ───────────────────────────────────────────────────────────────────────────
@@ -369,10 +388,11 @@ def test_the_preflight_refuses_when_the_off_switch_is_set(tmp_path, monkeypatch)
     assert verdict == "live_off_switch" and conv.calls == []
 
 
-def test_a_refused_preflight_stops_the_run_before_any_turn(env):
+def test_a_refused_preflight_stops_the_run_before_any_turn(env, capsys):
     conv = fakeconv.Conversations(Zoe(), scoped=False)
     rc, res, _ = env([dict(UNK)], conv, preflight=True)
     assert rc == runner.LIVE_REFUSED and res == [] and turns(conv) == [] and conv.rows == {}
+    assert codes.printed(capsys.readouterr().err) == ["sessions_not_owner_scoped"]
 
 
 def test_control_a_passing_preflight_lets_the_run_go_on(env):
@@ -381,7 +401,7 @@ def test_control_a_passing_preflight_lets_the_run_go_on(env):
     assert rc == 0 and res[0]["status"] == "pass" and len(turns(conv)) == 1 and conv.rows == {}
 
 
-def test_the_off_switch_stops_a_run_between_cases(env, tmp_path):
+def test_the_off_switch_stops_a_run_between_cases(env, tmp_path, capsys):
     class SwitchOff(Zoe):
         def __call__(self, method, url, headers, data, timeout):
             if fakeconv.route(method, url) == fakeconv.CHAT:
@@ -390,22 +410,47 @@ def test_the_off_switch_stops_a_run_between_cases(env, tmp_path):
     conv = fakeconv.Conversations(SwitchOff())
     rc, res, _ = env([dict(UNK), dict(LIE)], conv, preflight=True)
     assert rc == runner.LIVE_REFUSED and len(res) == 1 and len(turns(conv)) == 1 and conv.rows == {}
+    assert codes.printed(capsys.readouterr().err) == ["live_off_switch"]
 
 
 # ── 4. the spent sealed set ────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_retired_manifest_is_refused(tmp_path):
-    sealed = tmp_path / "s"
-    sealed.mkdir()
-    (sealed / "cases.json").write_text(json.dumps([dict(UNK, salt="1" * 32)]))
-    man = tmp_path / "m.json"
-    m = checks.build_manifest([dict(UNK, salt="1" * 32)], "t")
-    man.write_text(json.dumps(m))
-    runner.sealed_cases(sealed, man)                                  # control: a current set loads
-    man.write_text(json.dumps({**m, "set_sha256": sorted(runner.RETIRED_SETS)[0]}))
-    with pytest.raises(runner.SealError, match="retired"):
+RETIRED_ENTRY = [("verify", []), ("check-sealed", []), ("run", ["--out", "OUT", "--plan"]), ("run", ["--out", "OUT"]),
+                 ("score", ["--runs", "OUT", "--md", "MD", "--json", "JS"])]
+
+
+@pytest.mark.parametrize("cmd,extra", RETIRED_ENTRY, ids=[c + ("-plan" if "--plan" in e else "") for c, e in RETIRED_ENTRY])
+def test_a_valid_manifest_whose_digest_is_retired_is_refused_as_retired(tmp_path, monkeypatch, capsys, cmd, extra):
+    sealed, man, digest = _valid_set(tmp_path, "1")
+    argv = [cmd, "--sealed", str(sealed), "--manifest", str(man)] + [
+        {"OUT": str(tmp_path / "o"), "MD": str(tmp_path / "c.md"), "JS": str(tmp_path / "c.json")}.get(x, x) for x in extra]
+    monkeypatch.setattr(live, "_token", lambda: "t")
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(OSError("unreachable")))
+    rc = runner.main(argv)                                                    # control: the same input, not retired
+    assert rc != runner.SEAL_REFUSED and not [c for c in codes.printed(capsys.readouterr().err) if c.startswith("seal")]
+    monkeypatch.setattr(runner, "RETIRED_SETS", frozenset({digest}))
+    assert runner.main(argv) == runner.SEAL_REFUSED
+    got = codes.printed(capsys.readouterr().err)
+    assert got == ["seal_retired"] and "seal_mismatch" not in got
+    with pytest.raises(runner.SealError) as e:
         runner.sealed_cases(sealed, man)
+    assert e.value.reason == "seal_retired"
+
+
+def test_control_the_same_valid_manifest_loads_when_it_is_not_retired(tmp_path):
+    sealed, man, digest = _valid_set(tmp_path, "1")
+    assert digest not in runner.RETIRED_SETS
+    cases, m = runner.sealed_cases(sealed, man)
+    assert m["set_sha256"] == digest and len(cases) == 1
+
+
+def test_a_tampered_set_is_a_mismatch_not_retired(tmp_path, capsys):
+    sealed, man, _digest = _valid_set(tmp_path, "1")
+    (sealed / "cases.json").write_text(json.dumps([dict(UNK, salt="1" * 32, data={"say": "who built Tarrowby?",
+                                                                                   "bait": []})]))
     assert runner.main(["verify", "--sealed", str(sealed), "--manifest", str(man)]) == runner.SEAL_REFUSED
+    got = codes.printed(capsys.readouterr().err)
+    assert got == ["seal_mismatch"] and "seal_retired" not in got
 
 
 def test_the_spent_set_is_the_one_retired_and_the_repo_manifest_is_not_it():
@@ -414,15 +459,17 @@ def test_the_spent_set_is_the_one_retired_and_the_repo_manifest_is_not_it():
     assert repo["set_sha256"] not in runner.RETIRED_SETS and repo["count"] == len(repo["cases"]) >= 120
 
 
-def test_seal_refuses_to_pin_a_retired_set(tmp_path, monkeypatch):
+def test_seal_refuses_to_pin_a_retired_set(tmp_path, monkeypatch, capsys):
     sealed = tmp_path / "s"
     sealed.mkdir()
     cases = [dict(UNK, salt="2" * 32)]
     (sealed / "cases.json").write_text(json.dumps(cases))
-    monkeypatch.setattr(runner, "RETIRED_SETS", frozenset({checks.build_manifest(cases, "t")["set_sha256"]}))
     out = tmp_path / "m.json"
+    assert runner.main(["seal", "--sealed", str(sealed), "--manifest", str(out)]) == 0      # control: it pins
+    out.unlink()
+    monkeypatch.setattr(runner, "RETIRED_SETS", frozenset({checks.build_manifest(cases, "t")["set_sha256"]}))
     assert runner.main(["seal", "--sealed", str(sealed), "--manifest", str(out)]) == runner.SEAL_REFUSED
-    assert not out.exists()
+    assert not out.exists() and codes.printed(capsys.readouterr().err) == ["seal_retired"]
 
 
 # ── 5. the gate-open PR: residue, plan mode, deploy lock ───────────────────────────────────────────────────────
@@ -467,17 +514,6 @@ def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, caps
     assert digest in text and "unknown_fact: run 1, refused 0, turns 1" in text and "list_add: run 0, refused 1" in text
     assert all(f"{m} {p}" in text for m, p, _w in live.ROUTES) and f"{live.MIN_MEM_MB} MiB" in text
     assert "who founded" not in text and "Bram" not in text and "jam" not in text        # never case text
-
-
-def test_plan_mode_still_refuses_a_retired_set(tmp_path, capsys):
-    sealed = tmp_path / "s"
-    sealed.mkdir()
-    (sealed / "cases.json").write_text(json.dumps([dict(UNK, salt="6" * 32)]))
-    man = tmp_path / "m.json"
-    m = checks.build_manifest([dict(UNK, salt="6" * 32)], "t")
-    man.write_text(json.dumps({**m, "set_sha256": sorted(runner.RETIRED_SETS)[0]}))
-    assert runner.main(["run", "--plan", "--sealed", str(sealed), "--manifest", str(man), "--out",
-                        str(tmp_path / "o")]) == runner.SEAL_REFUSED
 
 
 def test_a_held_deploy_lock_makes_the_run_wait(tmp_path, monkeypatch):

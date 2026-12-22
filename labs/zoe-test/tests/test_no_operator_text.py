@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
 
 MARK = "Zorblatt"
 
@@ -179,6 +181,8 @@ def test_free_text_run_options_are_refused_before_anything_runs(box, capsys, opt
 
 
 def test_control_a_safe_label_is_accepted(box, capsys):
-    # accepted by the parser; the run itself then stops at the preflight (exit 6: the service is unreachable here)
+    # accepted by the parser (no input refusal); the run then stops at the preflight: the service is unreachable here,
+    # so the create step refuses and the cleanup proof cannot be made (exit 5)
     assert runner.main(["run", "--sealed", str(box["sealed"]), "--manifest", str(box["man"]), "--out",
-                        str(box["tmp"] / "r"), "--label", "pass-2"]) == runner.LIVE_REFUSED
+                        str(box["tmp"] / "r"), "--label", "pass-2"]) == runner.CLEANUP_FAILED
+    assert codes.printed(capsys.readouterr().err) == ["preflight_create_failed"]

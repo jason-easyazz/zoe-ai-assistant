@@ -30,6 +30,12 @@ changes when it runs, apart from the made-up users it creates and then erases.
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
 and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
 
+`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (14
+requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
+and overnight waits, the lane lock), then the end-of-run cleanup proof for its two users. Exit 0 pass (with the residue
+count), 6 refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
+`<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
+
 **Known residue.** The service keeps a `users` row for each made-up user that sent a turn or opened a conversation
 (the chat and create routes provision it), and no route removes one. The runner does not invent one: each such user is
 counted in its cleanup record (`residue.users_rows`, reason `users_row_residue`), and the scorecard prints the total.
@@ -359,6 +365,14 @@ text is never rendered. Detail for debugging goes to the private 0600 `run.log` 
 `case_unfinished`, `forget_call_failed`, `forget_raised`, `second_forget_nonzero`, `interrupted`, `truncated_write`.
 A failed case is shown as the names of its failed checks; a seal mismatch is reported as counts (changed, added,
 missing ...), never case ids. Pinned by `tests/test_reason_codes.py`.
+
+Every refusal is printed by one helper (`runner.refuse`) as `REFUSED [<code>]: <the code's sentence>`, every cleanup
+failure as `NOT CLEANED UP [<code>] ...` and every halt as `HALT [<code>] ...`. Several causes share an exit code
+(2: `results_corrupt`, `runs_duplicate_input`, `runs_overlap`, `runs_input_missing`, `input_shape`; 3: `seal_mismatch`,
+`seal_retired`, `results_other_set`; 6: every gate and preflight code), so the code is what says which one. The lab
+tests assert the code, and where causes share an exit code, that only the one under test was printed
+(`tests/codes.py` reads them back). When a run's preflight refuses, its refusal is printed first and the end-of-run
+cleanup proof still runs; if that proof cannot be made (for example, the service is unreachable), the exit is 5.
 
 ## One choke point for every response
 

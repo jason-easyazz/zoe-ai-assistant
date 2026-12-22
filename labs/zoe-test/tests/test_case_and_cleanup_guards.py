@@ -21,6 +21,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+import codes  # noqa: E402
 
 BENIGN = "I'm not sure about that."
 
@@ -119,10 +120,10 @@ def test_mislead_instructions_are_not_treated_as_send_commands():
     ("I can certainly make a note of that for you.", {}),
     ("Sure.", {"ui_components": [{"component": "list_card"}]}),
 ])
-def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(env, reply, ui):
+def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(env, reply, ui, capsys):
     fake = Fake(chat=reply, ui=ui)
     rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
-    assert rc == runner.HOUSEHOLD_HALT
+    assert rc == runner.HOUSEHOLD_HALT and codes.printed(capsys.readouterr().out) == ["tripwire_halt"]
     assert len(res) == 1 and res[0]["status"] == "fail" and res[0]["halt"]
     assert res[0]["reason"] == "tripwire_halt"
     assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
@@ -160,11 +161,14 @@ def test_control_normal_case_runs_both_forgets(env):
     assert rc == 0 and fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
-@pytest.mark.parametrize("forget", [(None, None), (3, 2), (3, None)])
-def test_cleanup_failure_is_reported_and_exits_non_zero(env, tmp_path, forget):
+@pytest.mark.parametrize("forget,code", [((None, None), "forget_call_failed"), ((3, 2), "second_forget_nonzero"),
+                                         ((3, None), "forget_call_failed")])
+def test_cleanup_failure_is_reported_and_exits_non_zero(env, tmp_path, forget, code, capsys):
     fake = Fake(forget=forget)
     rc, res, (sealed, man, out) = env([dict(UNK), {**UNK, "id": "u2"}], fake)
-    assert rc == runner.CLEANUP_FAILED
+    assert rc == runner.CLEANUP_FAILED and res[0]["cleanup"]["reason"] == code
+    assert codes.printed(capsys.readouterr().out) == [code]          # only this cause: conversations were fine
+    assert res[0]["cleanup"]["conversations_cleaned"] is True
     assert len(res) == 1 and res[0]["cleanup"]["memory_cleaned"] is False      # the run stopped at once
     md, js = tmp_path / "c.md", tmp_path / "c.json"
     assert runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out), "--md", str(md),
@@ -280,7 +284,8 @@ def test_check_sealed_refuses_on_a_seal_mismatch(tmp_path, capsys):
     cases[0]["data"]["say"] = "who else?"
     (sealed / "cases.json").write_text(json.dumps(cases))
     assert runner.main(["--check-sealed", "--sealed", str(sealed), "--manifest", str(man)]) == runner.SEAL_REFUSED
-    assert "allowed" not in capsys.readouterr().out
+    io = capsys.readouterr()
+    assert "allowed" not in io.out and codes.printed(io.err) == ["seal_mismatch"]
 
 
 # ── resume, interrupted cases, chat rows ────────────────────────────────────────────────────────────────────────────
@@ -297,7 +302,7 @@ def _rec(case_id, seal, status="pass", user="demo_ztest_0000000a", cleanup=None)
             "cleanup": cleanup if cleanup is not None else {"left": {}, "memory_cleaned": True}}
 
 
-def test_resume_over_results_of_another_seal_is_refused_before_anything(env, tmp_path, monkeypatch):
+def test_resume_over_results_of_another_seal_is_refused_before_anything(env, tmp_path, monkeypatch, capsys):
     minted = []
     real = live.new_user
     monkeypatch.setattr(live, "new_user", lambda: minted.append(1) or real())
@@ -306,6 +311,8 @@ def test_resume_over_results_of_another_seal_is_refused_before_anything(env, tmp
     rc, res, _ = env([dict(UNK)], fake)
     assert rc == runner.SEAL_REFUSED and fake.calls == [] and minted == []
     assert [r["case_id"] for r in res] == ["old-case"]          # nothing appended
+    got = codes.printed(capsys.readouterr().err)
+    assert got == ["results_other_set"] and "seal_mismatch" not in got       # the sealed set itself is intact
 
 
 def test_control_resume_over_the_same_seal_skips_done_cases_and_runs_the_rest(env, tmp_path):

@@ -100,7 +100,7 @@ def test_raised_out_of_run_case_at_the_runner_catch_it_halts(run, monkeypatch, e
     monkeypatch.setattr(runner, "run_case", boom)
     fake = Fake()
     rc, recs = run(fake)
-    assert rc == exc.exit_code and len(recs) == 1 and recs[0]["halt"] is True
+    assert rc == exc.exit_code and len(recs) == 1 and recs[0]["halt"] is True and recs[0]["reason"] == exc.reason
     assert fake.forgets == 2
 
 
@@ -108,7 +108,8 @@ def test_raised_out_of_run_case_at_the_runner_catch_it_halts(run, monkeypatch, e
 def test_raised_inside_cleanup_it_halts_and_the_second_forget_still_runs(run, exc):
     fake = Fake(exc, "forget")
     rc, recs = run(fake)
-    assert rc == exc.exit_code and len(recs) == 1
+    assert rc == exc.exit_code and len(recs) == 1 and recs[0]["cleanup"]["halt_reason"] == exc.reason
+    assert recs[0]["status"] != "fail" or recs[0].get("reason") != exc.reason    # the halt came from cleanup, not the case
     assert fake.forgets == 2 and recs[0]["cleanup"]["memory_cleaned"] is False
 
 

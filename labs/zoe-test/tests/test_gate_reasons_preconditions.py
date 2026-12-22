@@ -20,6 +20,8 @@ import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 
 MARKER = "zorblatt"
@@ -110,9 +112,11 @@ def test_a_production_run_with_the_service_unreachable_is_refused_by_the_preflig
     monkeypatch.setattr(urllib.request, "urlopen", down)
     monkeypatch.setattr(live, "_token", lambda: "t")
     rc, res, (_, _, out) = env([dict(UNK)], factory=False)
-    assert rc == runner.LIVE_REFUSED and res == [] and not (out / "results.jsonl").exists()
+    # refused at the create step; the end-of-run proof cannot read the (absent) service either: not proved, exit 5
+    assert rc == runner.CLEANUP_FAILED and res == [] and not (out / "results.jsonl").exists()
     assert sent and not any("/api/chat/?" in u or u.endswith("/api/chat/") for _m, u in sent)    # never a turn
-    assert runner.REASONS["preflight_create_failed"] in capsys.readouterr().err
+    io = capsys.readouterr()
+    assert codes.printed(io.err) == ["preflight_create_failed"] and codes.printed(io.out) == ["forget_call_failed"]   # the first cleanup step that cannot reach it
 
 
 def test_control_an_injected_test_transport_passes_the_gate(env):

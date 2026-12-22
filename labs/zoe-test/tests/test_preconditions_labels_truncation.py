@@ -16,6 +16,8 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
 
 MARK = "Zorblatt"
 
@@ -199,7 +201,9 @@ def test_a_truncated_final_line_is_reported_as_an_interrupted_write_and_never_sc
 def test_a_corrupt_middle_line_is_refused(tmp_path, capsys):
     sealed, man, out = _box(tmp_path, lambda seal: json.dumps(_rec(seal)) + "\n{broken\n" + json.dumps(_rec(seal)) + "\n")
     rc, md, js = _score(tmp_path, sealed, man, out)
-    assert rc == runner.RESULTS_CORRUPT and not md.exists() and str(tmp_path) not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert rc == runner.RESULTS_CORRUPT and not md.exists() and str(tmp_path) not in err
+    assert codes.printed(err) == ["results_corrupt"]                 # not another exit-2 cause
 
 
 def test_control_a_clean_file_scores_normally(tmp_path):
@@ -253,7 +257,9 @@ def test_resume_over_a_truncated_final_line_keeps_the_record_and_reports_the_cut
     assert any(runner.REASONS["truncated_write"] in x["why"] for x in json.loads(js.read_text())["not_cleaned_up"])
 
 
-def test_resume_over_a_corrupt_middle_line_is_refused_before_any_request(tmp_path, quiet):
+def test_resume_over_a_corrupt_middle_line_is_refused_before_any_request(tmp_path, quiet, capsys):
     rc, out, calls, _, _ = _run_resume(tmp_path, lambda seal: json.dumps(_rec(seal)) + "\n{bad\n"
                                        + json.dumps(_rec(seal)) + "\n")
     assert rc == runner.RESULTS_CORRUPT and calls == []
+    got = codes.printed(capsys.readouterr().err)
+    assert got == ["results_corrupt"] and "results_other_set" not in got

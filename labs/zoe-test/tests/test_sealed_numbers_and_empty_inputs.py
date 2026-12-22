@@ -9,6 +9,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
 
 CASES = [{"id": f"s{i}", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
           "salt": f"{i + 1:032x}"} for i in range(2)]
@@ -171,11 +173,11 @@ def test_an_unknown_shape_is_refused_never_imported_as_empty(tmp_path, capsys, o
                       opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
     assert rc == runner.INPUT_REFUSED and not (tmp_path / "c.md").exists()
     err = capsys.readouterr().err
-    assert "REFUSED" in err and str(tmp_path) not in err
+    assert codes.printed(err) == ["input_shape"] and str(tmp_path) not in err
 
 
 @pytest.mark.parametrize("opt", ["--voice", "--first-sound"])
-def test_a_missing_or_unreadable_instrument_file_is_refused(tmp_path, opt):
+def test_a_missing_or_unreadable_instrument_file_is_refused(tmp_path, opt, capsys):
     tmp_path.mkdir(parents=True, exist_ok=True)
     sealed = tmp_path / "s"
     sealed.mkdir()
@@ -189,6 +191,7 @@ def test_a_missing_or_unreadable_instrument_file_is_refused(tmp_path, opt):
         rc = runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(tmp_path / "none"),
                           opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
         assert rc == runner.INPUT_REFUSED and not (tmp_path / "c.md").exists()
+        assert codes.printed(capsys.readouterr().err) == ["input_shape"]     # not runs_input_missing (also exit 2)
 
 
 def test_control_a_real_shaped_voice_file_imports(tmp_path):
@@ -224,7 +227,7 @@ def test_a_missing_runs_input_is_refused_before_any_scorecard(tmp_path, capsys, 
     rc, md, js = _score_runs(tmp_path, sealed, man, runs)
     cap = capsys.readouterr()
     assert rc == runner.RUNS_MISSING == 2 and not md.exists() and not js.exists()
-    assert runner.REASONS["runs_input_missing"] in cap.err
+    assert runner.REASONS["runs_input_missing"] in cap.err and codes.printed(cap.err) == ["runs_input_missing"]
     assert str(tmp_path) not in cap.out + cap.err and "zorblatt" not in (cap.out + cap.err).lower()
 
 

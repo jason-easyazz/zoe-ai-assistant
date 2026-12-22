@@ -79,6 +79,7 @@ def test_a_write_ui_on_a_cleanup_forget_halts_and_the_second_forget_still_runs(r
     fake = Fake(forget=(200, {"removed": 3, **WRITE_UI}))
     rc, recs = run(fake)
     assert rc == 4 and len(recs) == 1 and fake.forgets == 2
+    assert recs[0]["cleanup"]["halt_reason"] == "tripwire_halt" and recs[0]["status"] == "pass"   # the case itself passed
 
 
 @pytest.mark.parametrize("body", [live.UNPARSEABLE, ["a", "list"], {"response": {"nested": "x"}}])
