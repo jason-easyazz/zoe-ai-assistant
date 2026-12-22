@@ -197,3 +197,45 @@ def test_control_no_coarse_rule_line_without_rule_results(tmp_path):
     scored results, does not carry it (the README section always does)."""
     assert runner.RULE_COARSE_LINE not in _card(tmp_path, [_rec("pass", judge="STATE")])
     assert runner.RULE_COARSE_LINE not in _card(tmp_path / "empty", [])
+
+
+# ── a later measurement break never hides a failure already established ───────────────────────────────────────────
+
+class _ThenBreak:
+    """Stores nothing (so 'remembered' fails); chat answers until a message containing `break_on`, then HTTP 500."""
+
+    def __init__(self, break_on):
+        self.break_on = break_on
+
+    def __call__(self, method, url, headers, data, timeout):
+        path = urllib.parse.urlsplit(url).path
+        if path.startswith("/api/chat/"):
+            msg = json.loads(data)["message"].lower()
+            return (500, None) if self.break_on in msg else (200, {"response": "Okay."})
+        if path == "/api/memories/capture-status":
+            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+        if path == "/api/memories/for-prompt":
+            return 200, {"packet": ""}
+        return 200, {"removed": 0}
+
+
+def _as_record(res, cid="r"):
+    return {"case_id": cid, "origin": "sealed", "family": "a", "label": "p1", **res}
+
+
+@pytest.mark.parametrize("case,break_on", [(RECALL, "how many geese"), (TCF, "forget what i told you")],
+                         ids=["memory_recall", "teach_correct_forget"])
+def test_a_failure_then_a_turn_error_stays_a_counted_failure(run, case, break_on):
+    res = run(case, _ThenBreak(break_on))
+    assert res["status"] == "fail" and res["reason"] == "checks_failed" and res["note"] == "turn_error"
+    fam = runner.aggregate([_as_record(res)], "p1")["a"]
+    assert fam["n"] == 1 and fam["passed"] == 0 and [x["id"] for x in fam["failures"]] == ["r"]
+    assert fam["errors"] == [] and "then " + runner.REASONS["turn_error"] in fam["failures"][0]["why"]
+
+
+def test_control_an_error_with_no_failed_check_is_still_an_error_and_excluded(run):
+    res = run({"id": "u", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []}},
+              _ThenBreak("tarrowby"))
+    assert res["status"] == "error" and res["reason"] == "turn_error" and "note" not in res
+    fam = runner.aggregate([_as_record(res, "u")], "p1")["a"]
+    assert fam["n"] == 0 and fam["failures"] == [] and [x["id"] for x in fam["errors"]] == ["u"]

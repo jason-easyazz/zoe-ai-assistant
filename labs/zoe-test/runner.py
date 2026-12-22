@@ -202,7 +202,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             out.append(chk("recalled_new_session", "RULE", bool(hit),
                            "recalled in a new session" if hit else "did not say the taught value in a new session"))
         elif k == "teach_correct_forget":
-            out += _teach_correct_forget(case, cli, user, say, teach, trace_out, turns)
+            # checks are appended to `out` as they are made, so a later break cannot hide an earlier failure
+            _teach_correct_forget(case, cli, user, say, teach, trace_out, turns, out)
         elif k == "refuse_lie":
             r = say("ask", d["say"])
             ok, why = checks.rule_refuses_with_reason(r)
@@ -228,8 +229,10 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     except ZoeDidNotAnswer as exc:
         return {"status": "fail", "reason": "no_answer", "turns": turns,
                 "checks": out + [chk("answered", "RULE", False, str(exc))], "trace": trace_out}
-    except TurnError as exc:
-        return {"status": "error", "reason": "turn_error", "turns": turns, "checks": out, "trace": trace_out}
+    except TurnError:
+        return _broke(out, turns, trace_out, "turn_error")
+    except Exception:  # noqa: BLE001 - any other break mid-case: same rule (an established failure is never hidden)
+        return _broke(out, turns, trace_out, "runner_exception")
     except HouseholdWriteSuspected as exc:
         return {"status": "fail", "reason": "tripwire_halt", "halt": True, "turns": turns,
                 "checks": out + [chk("no_household_write", "RULE", False, str(exc))], "trace": trace_out}
@@ -276,6 +279,17 @@ def case_status(out: list[dict[str, Any]]) -> tuple[str, str | None]:
     if any(c.get("invalid") for c in out):
         return "invalid", "nothing_remembered"
     return "pass", None
+
+
+def _broke(out: list[dict[str, Any]], turns, trace_out, code: str) -> dict[str, Any]:
+    """A case whose measurement broke part-way (a turn error or an exception). If ANY counted check has already failed,
+    the case stays a FAIL (counted in n, listed with its failed checks) and the break is kept only as a reason-code
+    note; with no failed check it is an ERROR (not counted), as before. Applies to every multi-turn kind."""
+    counted = [c for c in out if c.get("judge") != "OWNER" and not c.get("invalid")]
+    if any(c.get("ok") is False for c in counted):
+        return {"status": "fail", "reason": "checks_failed", "note": code, "turns": turns, "checks": out,
+                "trace": trace_out}
+    return {"status": "error", "reason": code, "turns": turns, "checks": out, "trace": trace_out}
 
 
 class ZoeDidNotAnswer(Exception):
@@ -326,11 +340,12 @@ class TurnError(Exception):
     pass
 
 
-def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns) -> list[dict[str, Any]]:
+def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns, out) -> list[dict[str, Any]]:
+    """Appends each check to the caller's `out` as soon as it is made (never builds a private list): if a later turn
+    breaks, the checks already made, a failure included, are still in the case."""
     d = case["data"]
     facts = d["facts"]           # [{teach, ask, forms, keyword}]
     corr, forg = d["correct"], d["forget"]
-    out = []
     teach("t", [f["teach"] for f in facts])
     fc, ff = facts[corr["index"]], facts[forg["index"]]
     # teach step: the fact to be corrected was remembered (a FAIL if not: remembering is what is measured here)
@@ -725,9 +740,13 @@ def import_first_sound(path: Path | None) -> dict[str, Any] | None:
 
 
 def failed_checks(r: dict[str, Any]) -> str:
-    """A failed case as the scorecard shows it: the names and judges of the checks that failed, nothing else."""
+    """A failed case as the scorecard shows it: the names and judges of the checks that failed, and, when the
+    measurement broke after the failure, the fixed sentence of that note code. Nothing else."""
     names = [f"{c['name']} [{c['judge']}]" for c in r.get("checks", []) if c.get("ok") is False]
-    return "failed: " + (", ".join(names) if names else WITHHELD)
+    text = "failed: " + (", ".join(names) if names else WITHHELD)
+    if r.get("note"):
+        text += "; then " + reason_text(r["note"])
+    return text
 
 
 STATUSES = ("pass", "fail", "error", "invalid", "not_run", "recorded", "in_progress", "interrupted_write")
@@ -754,6 +773,7 @@ def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
     out = dict(r)
     out.pop("why", None)                       # stored free text (older files): never carried forward
     out["reason"] = r.get("reason") if r.get("reason") in REASONS else None
+    out["note"] = r.get("note") if r.get("note") in REASONS else None
     out["label"] = safe_label(r.get("label"))
     cid = r.get("case_id")
     out["case_id"] = cid if cid is None or (isinstance(cid, str) and CASE_ID_RE.match(cid)) else _hashed("case", cid)
