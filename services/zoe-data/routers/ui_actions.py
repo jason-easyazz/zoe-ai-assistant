@@ -31,6 +31,12 @@ router = APIRouter(prefix="/api/ui", tags=["ui"])
 # (``_guest_conflict_guard``) so the check and the write agree on "stale".
 _PANEL_RECLAIM_STALE_AFTER_S = 300
 
+# A voice turn's delivery to a panel's screen (ui_orchestrator.VOICE_PANEL_KEY) is filed under the turn's own speaker. The panel's
+# poll serves such a row filed under SOMEONE ELSE only for this long after it was made: it is the deferred copy of what was just
+# pushed live to that same screen (the reloaded page's card). Past it, the row is served only to its own owner's poll, exactly as
+# every queued row always was - so a guest (or the next member) at a panel never drains another person's backlog.
+_VOICE_PANEL_SERVE_S = 120
+
 # SQL predicate (Postgres): the panel's registered owner has gone stale.
 # ``last_seen_at`` is stored as TEXT (``NOW()::TEXT`` ISO string, see the
 # 0001 schema), so it MUST be cast to timestamptz before arithmetic — a bare
@@ -253,7 +259,8 @@ async def get_pending_ui_actions(
     await _authorize_panel(db, user, panel_id)
     # Resolve the panel's registered user_id from ui_panel_sessions. A VOICE turn's delivery to this panel's screen is filed under
     # the turn's own speaker (or ``guest``), never under whoever is signed in here, and is served by its ``_voice_panel`` mark
-    # below (ui_orchestrator.VOICE_PANEL_KEY): what someone said at this panel shows on this panel, tagged as theirs.
+    # below (ui_orchestrator.VOICE_PANEL_KEY) for ``_VOICE_PANEL_SERVE_S`` only: what someone just said at this panel shows on
+    # this panel, tagged as theirs; their older backlog never reaches another poller (the guest rule below still holds).
     # Actions are stored under the panel's user (who polls for them), which may differ
     # from the caller's user_id when actions are queued by OpenClaw/API on behalf of the panel.
     panel_cursor = await db.execute(
@@ -282,9 +289,9 @@ async def get_pending_ui_actions(
            SET status = 'failed', error_code = 'stale',
                error_message = 'Auto-expired: queued >1 hour without ack',
                updated_at = NOW()
-           WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?) AND status = 'queued'
+           WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second'))) AND status = 'queued'
              AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'""",
-        (panel_id, panel_user_id, panel_id),
+        (panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S),
     )
     await db.commit()
 
@@ -296,7 +303,7 @@ async def get_pending_ui_actions(
            SET status = 'skipped', error_code = 'superseded',
                error_message = 'Superseded by newer Skybridge voice card',
                updated_at = NOW()
-           WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?)
+           WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))
              AND requested_by = 'voice'
              AND action_type = 'show_card'
              AND status IN ('queued', 'running')
@@ -304,13 +311,13 @@ async def get_pending_ui_actions(
              AND created_at::timestamptz < (
                  SELECT MAX(created_at::timestamptz)
                  FROM ui_actions
-                 WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?)
+                 WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))
                    AND requested_by = 'voice'
                    AND action_type = 'show_card'
                    AND status IN ('queued', 'running')
                    AND payload::jsonb->>'source' = 'voice:skybridge'
              )""",
-        (panel_id, panel_user_id, panel_id, panel_id, panel_user_id, panel_id),
+        (panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S, panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S),
     )
     await db.commit()
 
@@ -318,11 +325,11 @@ async def get_pending_ui_actions(
         """SELECT id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
                   confirmation_token, retry_count, max_retries, created_at, updated_at
            FROM ui_actions
-           WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?)
+           WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))
              AND status IN ('queued', 'running')
            ORDER BY created_at ASC
            LIMIT ?""",
-        (panel_id, panel_user_id, panel_id, limit),
+        (panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S, limit),
     )
     rows = await cursor.fetchall()
     actions = []
