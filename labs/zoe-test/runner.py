@@ -644,11 +644,19 @@ class ResultsCorrupt(HaltRun):
     reason = "results_corrupt"
 
 
+def complete_lines(path: Path) -> tuple[list[str], int]:
+    """THE one reader of a record file's lines: the COMPLETE lines (each ends in a newline; blank ones dropped), plus 1
+    if text follows the last newline (a write cut off). That final segment is never a record, WHETHER OR NOT it
+    parses: a record is a complete line ending in a newline that parses."""
+    *lines, tail = Path(path).read_text(encoding="utf-8", errors="replace").split("\n")
+    return [x for x in lines if x.strip()], int(bool(tail.strip()))
+
+
 def read_results(path: Path) -> tuple[list[dict[str, Any]], int]:
-    """Complete records of a results file, plus 1 if its FINAL line is a partial write (a process killed while
-    writing: counted and reported as interrupted, never scored). An unparseable line anywhere else raises
-    ResultsCorrupt."""
-    lines = [x for x in Path(path).read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+    """Complete records of a results file (complete_lines), plus 1 if it ENDS in a partial write (text after the last
+    newline, or an unparseable last line: a process killed while writing; counted and reported as interrupted, never
+    scored). An unparseable line anywhere else raises ResultsCorrupt."""
+    lines, tail = complete_lines(path)
     recs: list[dict[str, Any]] = []
     for i, line in enumerate(lines):
         try:
@@ -656,11 +664,11 @@ def read_results(path: Path) -> tuple[list[dict[str, Any]], int]:
             if not isinstance(r, dict):
                 raise ValueError("not a record")
         except ValueError:
-            if i == len(lines) - 1:
+            if i == len(lines) - 1 and not tail:
                 return recs, 1
             raise ResultsCorrupt("unparseable line in the middle")
         recs.append(r)
-    return recs, 0
+    return recs, tail
 
 
 def cmd_seal(a) -> int:
@@ -732,19 +740,23 @@ def private_dir(d: Path) -> None:
 def _private_write(path: Path, text: str, append: bool = False) -> None:
     """Write a file that can hold replies, case text, user ids or scores: its directory is 0700 and the file is 0600
     BEFORE any byte is written. ``os.open`` creates it 0600 (a umask can only remove bits); ``fchmod`` fixes the mode of
-    an existing file through the same descriptor before the first write."""
+    an existing file through the same descriptor before the first write.
+    An APPEND (a record line) counts as written only once every byte is written and the file is closed; a failure
+    cuts the file back to its earlier size, so a partial line never stays behind.
+    A REWRITE (the resume rewrite, the scorecard) never truncates the file it replaces: it writes a temp file in the
+    same directory (created exclusively, 0600), fsyncs it, and renames it over the target (then fsyncs the directory),
+    so the earlier content survives any failure; the temp file is removed on failure."""
     path = Path(path)
     private_dir(path.parent)
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
-    fd = os.open(path, flags, 0o600)
-    start = os.fstat(fd).st_size if append else 0
+    if not append:
+        _replace_write(path, text.encode("utf-8"))
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    start = os.fstat(fd).st_size
     written = False
     try:
         os.fchmod(fd, 0o600)
-        data = text.encode("utf-8")
-        while data:
-            n = os.write(fd, data)
-            data = data[n:]
+        _write_all(fd, text.encode("utf-8"))
         written = True
     finally:
         if not written:
@@ -755,6 +767,63 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
     except OSError:
         _truncate_back(path, start, None)
         raise
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:
+        n = os.write(fd, data)
+        data = data[n:]
+
+
+def _replace_write(path: Path, data: bytes) -> None:
+    """The whole file, replaced atomically (temp file + fsync + rename): see _private_write."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    done = False
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        done = True
+    finally:
+        if not done:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    try:
+        dfd = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return                                    # the rename stands; a directory fsync is best effort
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def _write_record(held: dict, kind: str, path: Path, text: str, append: bool = True,
+                  outcome: dict | None = None) -> bool:
+    """THE guarded writer of every record a run writes in its body (the resume rewrite, a case's in_progress marker,
+    its not_run or result record; the finish's run_totals / preflight record have their own guarded step). A write that
+    raises NEVER replaces an outcome already decided: it returns False, and the failure is KEPT as a note in
+    ``held["unrecorded"]`` (which record, the error's type, and the decided outcome's status / reason / exit: codes
+    only, no id), which the run's totals record carries; the caller adds RECORD_NOT_WRITTEN (5) to its stop codes, so
+    the exit is worst(outcome, 5) by the one rank: a household halt stays 4. The NOT RECORDED line goes to stderr."""
+    try:
+        _private_write(path, text, append=append)
+        return True
+    except HaltRun:                              # never raised by a write; a halt is never absorbed here
+        raise
+    except Exception as exc:  # noqa: BLE001 - kept by its type only (a message can carry a path or a reply)
+        held.setdefault("unrecorded", []).append({"record": kind, "error": type(exc).__name__, **(outcome or {})})
+        say(f"NOT RECORDED [record_not_written]: the {kind} record: {reason_text('record_not_written')}", err=True)
+        return False
 
 
 def _truncate_back(path: Path, size: int, fd: int | None) -> None:
@@ -928,6 +997,8 @@ class RunState:
 
 
 _STOP_SIGNALS = ("SIGINT", "SIGTERM")
+#: which of two stops pending at once is reported (_release): SIGINT first, deterministic, whatever the arrival order
+PENDING_ORDER = (("SIGINT", EXIT_INTERRUPTED), ("SIGTERM", EXIT_TERMINATED))
 
 
 def _window(name: str) -> None:
@@ -950,12 +1021,17 @@ def _block(st: "RunState | None") -> None:
 def _release(st: "RunState | None") -> int | None:
     """Lift the mask at a DEFINED point. A pending stop is first recorded by the existing rules (before the freeze:
     the first stop's code, ranked; after it: late_stop) and marked as already raised, so its delivery when the mask
-    lifts only records data. Returns the pending stop's code (None when none was pending)."""
+    lifts only records data. Returns the pending stop's code (None when none was pending).
+    TWO pending stops (both arrived inside the window): SIGINT is reported, whatever the arrival order (PENDING_ORDER).
+    The order cannot be observed: a blocked signal runs no handler (no code of ours sees it arrive) and the kernel
+    keeps a standard signal pending as one bit of a set, so sigpending() says WHICH are pending, never in what order.
+    The rule is therefore fixed rather than guessed: SIGINT (130, an operator's Ctrl-C) first, as Linux itself
+    delivers the lower-numbered of two pending standard signals first. Both rank the same (EXIT_RANK) anyway."""
     import signal
     if st is None or st.mask_old is None:
         return None
     pending = signal.sigpending() if hasattr(signal, "sigpending") else set()
-    code = (EXIT_INTERRUPTED if signal.SIGINT in pending else EXIT_TERMINATED if signal.SIGTERM in pending else None)
+    code = next((c for name, c in PENDING_ORDER if getattr(signal, name) in pending), None)
     if code is not None:
         if st.frozen:
             st.late_stop = True
@@ -1120,7 +1196,7 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
         common = {"exit": final, "finish_problems": failed, "end_cleanup": end_ids, "stop": st.freeze[1],
                   "halt_reason": ((st.halt.reason if st.halt.reason in REASONS else "runner_exception")
                                   if st.halt is not None else None),
-                  "late_stop": st.late_stop,
+                  "late_stop": st.late_stop, "unrecorded": list(held.get("unrecorded") or []),
                   "output_failed": ["output_failed"] if output else [], "streams_failed": output}
         if rec is not None:                      # --preflight-only: its one record, its totals with it
             rec["cleanup"] = ("cleanup_failed" if cleanup_broke or end == CLEANUP_FAILED else
@@ -1202,9 +1278,10 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         if partial:
             # the last write was cut off: keep every complete record, replace the partial line by a marker the scorer
             # reports as an interrupted write, then resume (the interrupted case is re-run under a fresh user)
-            _private_write(out, "".join(json.dumps(r) + "\n" for r in old)
-                           + json.dumps({"status": "interrupted_write", "origin": "none", "label": a.label,
-                                         "case_id": None, "seal": man["set_sha256"]}) + "\n")
+            if not _write_record(held, "resume_rewrite", out, "".join(json.dumps(r) + "\n" for r in old)
+                                 + json.dumps({"status": "interrupted_write", "origin": "none", "label": a.label,
+                                               "case_id": None, "seal": man["set_sha256"]}) + "\n", append=False):
+                return RECORD_NOT_WRITTEN        # nothing built or sent yet; the earlier records survive the failure
             say("resume: the results file ended in a partial record (an interrupted write); it is reported as "
                   "interrupted and the case will be re-run", flush=True)
         foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])     # partial lines never count here
@@ -1248,7 +1325,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             # refused BEFORE anything is sent: no user is minted, no lock, no guard, no request of any kind
             rec = {**base, "user": None, "finished": dt.datetime.now().isoformat(timespec="seconds"),
                    "status": "not_run", "reason": refused, "turns": [], "checks": [], "cleanup": {"left": {}}}
-            _private_write(out, json.dumps(rec) + "\n", append=True)
+            if not _write_record(held, "not_run", out, json.dumps(rec) + "\n",
+                                 outcome={"status": "not_run", "reason": refused, "exit": 0}):
+                return RECORD_NOT_WRITTEN        # nothing was sent for it; a run missing a record never reports 0
             say(f"{shown_id(c['id'])} not_run  {reason_text(refused)}", flush=True)
             continue
         if not live.wait_for_quiet(log=say):
@@ -1264,11 +1343,14 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                 break
             # written BEFORE the first request: if the process dies mid-case (kill, power), the scorer still sees this
             # user and lists it under NOT CLEANED UP as interrupted
-            _private_write(out, json.dumps({**base, "user": user, "status": "in_progress", "turns": [],
-                                            "checks": [], "cleanup": {}}) + "\n", append=True)
+            marked = _write_record(held, "in_progress", out, json.dumps(
+                {**base, "user": user, "status": "in_progress", "turns": [], "checks": [], "cleanup": {}}) + "\n")
             res: dict[str, Any] = {"status": "error", "reason": "case_unfinished", "turns": [], "checks": []}
             try:
-                res = run_case(c, cli, user)
+                if not marked:                   # no marker, no turn: an unrecorded user is never sent anything
+                    res = {"status": "error", "reason": "record_not_written", "turns": [], "checks": []}
+                else:
+                    res = run_case(c, cli, user)
             except HaltRun as exc:    # handled BEFORE the generic catch: a halt is never a plain error
                 _block(_RUN)
                 res = _halted(exc, Recorder(), [])
@@ -1282,7 +1364,11 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         res = settle_unsure(res, clean)          # pending -> scored or unmeasured, in the same record, before writing
         rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res,
                "requests": _requests_since(cli, before)}
-        _private_write(out, json.dumps(rec) + "\n", append=True)       # the result (with any halt) is written FIRST
+        # the result (with any halt) is written FIRST; a write that raises never replaces it (_write_record)
+        recorded = _write_record(held, "case_result", out, json.dumps(rec) + "\n", outcome={
+            "status": res.get("status"), "reason": res.get("reason") if res.get("reason") in REASONS else None,
+            "halt": bool(res.get("halt")), "exit": res.get("exit_code", HOUSEHOLD_HALT) if res.get("halt") else 0,
+            "cleanup_halt_reason": clean.get("halt_reason") if clean.get("halt_reason") in REASONS else None})
         if foreign:
             raise foreign[0]                     # a test's own BaseException, only after the record
         ms = [t["ms"] for t in res["turns"]]
@@ -1302,6 +1388,8 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             stop_codes.append(res.get("exit_code", HOUSEHOLD_HALT))
         if clean.get("stop"):                    # a stop during this case's cleanup: the run stops, ranked with the rest
             stop_codes.append(clean["stop"])
+        if not (recorded and marked):            # a record not written: the run stops, worst(outcome, 5) by the rank
+            stop_codes.append(RECORD_NOT_WRITTEN)
         pending = _release(_RUN)                 # the record is written: a stop held since a halt is recorded now
         if pending:
             stop_codes.append(pending)
@@ -1729,9 +1817,14 @@ def live_off_switch() -> bool:
 
 
 def _run_log(out: Path, line: str) -> None:
-    """Debug detail for the operator: the PRIVATE 0600 run log beside the results; no scorecard ever reads it."""
-    _private_write(Path(out).parent / "run.log", dt.datetime.now().isoformat(timespec="seconds") + " " + line + "\n",
-                   append=True)
+    """Debug detail for the operator: the PRIVATE 0600 run log beside the results; no scorecard ever reads it. Best
+    effort: it is written while an outcome is being decided (a runner exception), so a failure here never replaces
+    that outcome."""
+    try:
+        _private_write(Path(out).parent / "run.log",
+                       dt.datetime.now().isoformat(timespec="seconds") + " " + line + "\n", append=True)
+    except OSError:
+        pass
 
 
 def live_commit(root: Path = Path.home() / "assistant") -> dict[str, str | None]:
@@ -1936,7 +2029,8 @@ def tested_revision(r: dict[str, Any]) -> str:
 def household_halts(results: list[dict[str, Any]], run_totals: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """THE one list of possible household writes, from EVERY halt source: a case that halted with a household reason,
     a case's cleanup halt with a household reason (the state halt included), the end-of-run cleanup's per-id codes,
-    and a run's own halt (the preflight's included), from its totals record. Codes only."""
+    a run's own halt (the preflight's included), from its totals record, and the halt of a case whose own record could
+    not be written (the totals record's `unrecorded` notes). Codes only."""
     out = []
     for r in results:
         if r.get("halt") and r.get("reason") in HOUSEHOLD_REASONS:
@@ -1953,6 +2047,11 @@ def household_halts(results: list[dict[str, Any]], run_totals: list[dict[str, An
                             "code": e["reason"]})
         if t.get("halt_reason") in HOUSEHOLD_REASONS:
             out.append({"id": f"run {i}", "label": "-", "source": "run", "code": t["halt_reason"]})
+        for u in t.get("unrecorded") or []:      # a case whose own record could not be written: its halt is kept here
+            for key in ("reason", "cleanup_halt_reason"):
+                if isinstance(u, dict) and u.get(key) in HOUSEHOLD_REASONS and (key != "reason" or u.get("halt")):
+                    out.append({"id": f"run {i}, unrecorded {u.get('record')}", "label": "-", "source": "unrecorded",
+                                "code": u[key]})
     return [{**x, "why": reason_text(x["code"])} for x in out]
 
 
@@ -2076,6 +2175,7 @@ def cmd_score(a) -> int:
     seen_dirs: set[str] = set()
     seen_keys: dict[tuple, int] = {}
     run_totals: list[dict[str, Any]] = []
+    totals_ignored = 0                                        # run_totals lines that are not records (counted)
     for i, rd in enumerate(a.runs):
         d = os.path.realpath(rd)
         if d in seen_dirs:
@@ -2095,13 +2195,17 @@ def cmd_score(a) -> int:
         cut_writes += partial
         tp = Path(rd) / "run_totals.jsonl"                    # the runs' own counters, beside their results
         if tp.is_file():
-            for line in tp.read_text(encoding="utf-8").splitlines():
+            lines, tail = complete_lines(tp)
+            totals_ignored += tail                            # a final line with no newline is never a record
+            for line in lines:
                 try:
                     t = json.loads(line)
                 except ValueError:
-                    continue
+                    t = None
                 if isinstance(t, dict):
                     run_totals.append(t)
+                else:
+                    totals_ignored += 1
         recs = [normalise_record(r) for r in raw]
         for r in recs:
             if r.get("status") in ("in_progress", "interrupted_write"):
@@ -2195,6 +2299,7 @@ def cmd_score(a) -> int:
         card["requests"] = {"total": sum(int(live_count((t.get("requests") or {}).get("total")) or 0) for t in run_totals),
                             "chat_turns": sum(int(live_count((t.get("requests") or {}).get("chat_turns")) or 0)
                                               for t in run_totals), "runs": len(run_totals)}
+    card["requests"]["totals_lines_ignored"] = totals_ignored
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [], PAUSED_FOR.get(a.paused_for or "", ""))
     _private_write(Path(a.md), md)
@@ -2240,7 +2345,9 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     rq = card.get("requests") or {}
     L.append(f"Requests the runner sent: {rq.get('total', 0)} ({rq.get('chat_turns', 0)} chat turns), counted at the "
              "client's one choke point" + (f" over {rq['runs']} whole run(s), preflight and end-of-run cleanup included"
-                                           if rq.get("runs") else ", for these results") + ".\n")
+                                           if rq.get("runs") else ", for these results") + "."
+             + (f" {rq['totals_lines_ignored']} run-totals line(s) ignored (not a complete, parseable line)."
+                if rq.get("totals_lines_ignored") else "") + "\n")
     L.append("**Live runs are gated.** `run` against the live system needs the gate opened in code, the off switch "
              "absent, and a passing preflight (conversations owner-scoped; the test deletes its own conversations and "
              "proves none left). Every made-up user is erased after its case: conversations, memory and its users row.\n")

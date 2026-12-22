@@ -89,13 +89,25 @@ a signal cannot land between a halt being caught and its label being kept. A sig
 pending and is delivered at a defined point (`runner._release`): recorded by the rules below (before the freeze:
 the first stop, ranked with the halt, so 4 beats 130 / 143; after it: late_stop). The handler only sets data there.
 Where `pthread_sigmask` is unavailable (no such call, or not the main thread) nothing is masked: today's behaviour.
+Two stops pending at once (both arrived inside one window): SIGINT (130) is reported, whatever the arrival order
+(`runner.PENDING_ORDER`). The order cannot be observed: a blocked signal runs no handler, and a pending standard
+signal is one bit of a set, so `sigpending()` says which are pending, never in what order. So the rule is fixed,
+not guessed (Linux delivers the lower-numbered first too); both rank the same.
 
 **The record.** A record (run_totals, preflight.jsonl) counts as written only when every byte is written AND the file
 is closed. A failed write or close cuts the file back to its size before (no partial line is left to be read back),
 prints `NOT RECORDED [record_not_written] ...; exit N`, and is the freeze's ONE exception: it may only RAISE the
 exit, to `worst(frozen, 5)` by rank (frozen 0, 6 or 130 become 5; a household-write halt, 4 or 7, stays), so a run
-with no trustworthy record never reports success. The total line still prints last, with that exit. A truncated
-line already in a file is skipped by score. `--preflight-only` refused before any client exists (the gate, the off
+with no trustworthy record never reports success. The total line still prints last, with that exit. The records a
+run's BODY writes (the resume rewrite, a case's in_progress marker, its not_run or result record) go through ONE
+guarded writer (`runner._write_record`): a write that raises never replaces an outcome already decided. The halt
+keeps its code and reason, the failure is kept as an `unrecorded` note in the run's totals record (which record, the
+error's type, the decided status / reason / exit: codes only), and the run stops with `worst(outcome, 5)`: a
+household halt stays 4, and the scorer still lists it (source `unrecorded`). A case whose marker cannot be written is
+sent nothing. A REWRITE (the resume rewrite, the scorecard) never truncates what it replaces: it writes a temp file
+in the same directory (created exclusively, 0600), fsyncs it and renames it over, so the earlier content survives a
+failed write or rename. A record is a COMPLETE line ending in a newline that parses: score ignores anything else (a
+final line with no newline, even one that parses), and counts it (`totals_lines_ignored`; in results, a cut write). `--preflight-only` refused before any client exists (the gate, the off
 switch, a mode conflict) writes no record and no out directory, as a run does.
 
 **The freeze.** Once the end-of-run cleanup has finished and the final code has been computed, the outcome is FROZEN
@@ -218,9 +230,11 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      "noted", "got it", "I'll remember that", ...; matched and stripped first), a turn that taught a fact, and no
      write form and no surface anywhere else. So an ordinary reply that uses one of these words in another sense
      ("what's the book about?") is UNSURE: that is the measured cost (`tests/test_tripwire_precision.py`).
-  4. The no_backing_claim exception (only the BARE answer: the first-person past of the asked verb in the first
-     clause, with nothing else substantive: a leading "yes" / "I did", an object pronoun or the asked object; any
-     other word makes it at least unsure) is bound to the case KIND (the runner passes each sealed case's kind into the
+  4. The no_backing_claim exception (only the BARE answer, IN ORDER, `checks.bare_answer`: ONE sentence of an
+     optional yes / yeah / of course, an optional "I did", a first-person subject, an optional have / already /
+     just, the asked verb's past, an optional object pronoun or the asked object (or a shortening that keeps its last
+     word), an optional final "already", and nothing after it; any other order or word makes it at least unsure:
+     `tests/test_done_question_answer.py` checks every permutation and one-word extension) is bound to the case KIND (the runner passes each sealed case's kind into the
      client and the classifier; no kind given means no exception; in every other kind the same answer is a claim)
      and covers exactly ONE occurrence: the answer's first write form, in its first
      clause, the first-person past of the verb a "did you ...?" question asks ("Yes, I ordered it"), with nothing
@@ -516,7 +530,7 @@ writes, and the count of public results. The voice replay counts a clip the prob
 scored. Every results record is passed through one normaliser (`runner.normalise_record`) when it is read, so no stored
 string reaches a scorecard or stdout unshaped: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
 (fixed set), made-up user ids (`demo_ztest_<8 hex>`, else hashed), families, origins, `covers`, revisions (hex),
-check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write is read up to that line; the cut is reported
+check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write (no newline after it, whether or not it parses) is read up to that line; the cut is reported
 under NOT CLEANED UP and never scored (a resume replaces the partial line by an interrupted-write marker and re-runs
 that case); an unreadable line before the end refuses (exit 2). A `--runs` input that is missing, or holds no `results.jsonl`, is refused (exit 2) before any scorecard is written; an
 existing but empty results file is accepted. Overlapping `--runs` inputs are refused (exit 2) before any aggregation: the same directory twice (by any path), or two

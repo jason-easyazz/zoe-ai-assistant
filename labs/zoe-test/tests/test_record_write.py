@@ -154,3 +154,114 @@ def test_a_failed_record_raises_the_exit_by_rank_and_never_lowers_it(tmp_path, m
 def test_negative_control_without_the_failure_the_same_run_exits_0(tmp_path, monkeypatch, capsys, mode):
     assert _run_with(tmp_path, monkeypatch, fakeservice.Service(), mode, fail=False) == 0
     assert "NOT RECORDED" not in capsys.readouterr().err
+
+
+# ── a REWRITE never truncates what it replaces: temp file (0600, exclusive, same dir) + fsync + rename ─────────────
+
+def _rewrite_os(how):
+    """runner's view of `os`: a rewrite whose temp-file write (half the bytes, then an error) or whose rename fails."""
+    real = os
+
+    def write(fd, data):
+        if how == "write" and Path(os.readlink(f"/proc/self/fd/{fd}")).name.endswith(".tmp"):
+            real.write(fd, data[: len(data) // 2])
+            raise OSError("disk full")
+        return real.write(fd, data)
+
+    def replace(src, dst):
+        if how == "rename":
+            raise OSError("rename failed")
+        return real.replace(src, dst)
+    ns = types.SimpleNamespace(**{k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    ns.write, ns.replace = write, replace
+    return ns
+
+
+@pytest.mark.parametrize("how", ["write", "rename"])
+def test_a_failed_rewrite_keeps_the_earlier_bytes_and_leaves_no_temp_file(tmp_path, monkeypatch, how):
+    f = tmp_path / "d" / "card.md"
+    runner._private_write(f, "the earlier scorecard\n")
+    before = f.read_bytes()
+    monkeypatch.setattr(runner, "os", _rewrite_os(how))
+    with pytest.raises(OSError):
+        runner._private_write(f, "a new scorecard that is much longer than the earlier one\n")
+    monkeypatch.undo()
+    assert f.read_bytes() == before
+    each(list(f.parent.iterdir()), lambda p: p.name == "card.md", exactly=1, what="files left (no temp file)")
+
+
+def test_control_a_rewrite_replaces_the_content_whole_and_private(tmp_path):
+    f = tmp_path / "d" / "card.md"
+    runner._private_write(f, "the earlier scorecard, longer than the next\n")
+    runner._private_write(f, "new\n")
+    assert f.read_text() == "new\n" and os.stat(f).st_mode & 0o777 == 0o600
+    each(list(f.parent.iterdir()), exactly=1, what="files left")
+
+
+def test_negative_control_an_in_place_truncating_rewrite_loses_the_earlier_bytes(tmp_path, monkeypatch):
+    """The old shape (open O_TRUNC, write in place): the same failing write leaves the earlier bytes gone."""
+    def in_place(path, data):
+        fd = runner.os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            runner._write_all(fd, data)
+        finally:
+            os.close(fd)
+    f = tmp_path / "d" / "card.md"
+    runner._private_write(f, "the earlier scorecard\n")
+    before = f.read_bytes()
+    monkeypatch.setattr(runner, "_replace_write", in_place)
+    os_ = _rewrite_os("write")
+    os_.write = lambda fd, data: (os.write(fd, data[: len(data) // 2]), (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(runner, "os", os_)
+    with pytest.raises(OSError):
+        runner._private_write(f, "a new scorecard\n")
+    monkeypatch.undo()
+    assert f.read_bytes() != before
+
+
+# ── a record is a COMPLETE line ending in a newline that parses; anything else is ignored, counted ────────────────
+
+def _score(tmp_path):
+    md, js = tmp_path / "c.md", tmp_path / "c.json"
+    assert runner.main(["score", "--sealed", str(tmp_path / "s"), "--manifest", str(tmp_path / "m.json"),
+                        "--runs", str(tmp_path / "o"), "--md", str(md), "--json", str(js),
+                        "--live-root", str(tmp_path / "nolive")]) == 0
+    return json.loads(js.read_text()), md.read_text()
+
+
+def test_a_final_totals_line_without_a_newline_is_not_a_record_and_is_counted(tmp_path, capsys):
+    assert _run(tmp_path) == 0
+    p = tmp_path / "o" / "run_totals.jsonl"
+    good = p.read_text()
+    p.write_text(good + "not json\n" + good.rstrip("\n"))         # one unparseable line, one complete but unended
+    card, md = _score(tmp_path)
+    assert card["requests"]["runs"] == 1 and card["requests"]["totals_lines_ignored"] == 2
+    assert "2 run-totals line(s) ignored" in md
+
+
+def test_control_complete_totals_lines_are_all_records(tmp_path, capsys):
+    assert _run(tmp_path) == 0
+    p = tmp_path / "o" / "run_totals.jsonl"
+    p.write_text(p.read_text() * 2)
+    card, md = _score(tmp_path)
+    assert card["requests"]["runs"] == 2 and card["requests"]["totals_lines_ignored"] == 0
+    assert "ignored" not in md.split("Requests the runner sent", 1)[1].split("\n", 1)[0]
+
+
+def test_a_final_results_line_without_a_newline_is_a_cut_write_never_scored(tmp_path, capsys):
+    assert _run(tmp_path) == 0
+    p = tmp_path / "o" / "results.jsonl"
+    lines = p.read_text().splitlines()
+    p.write_text("\n".join(lines))                                # the last record parses but has no newline
+    recs, partial = runner.read_results(p)
+    assert partial == 1 and len(recs) == len(lines) - 1
+    card, _md = _score(tmp_path)
+    each([x for x in card["not_cleaned_up"] if "1 x " in x["why"]], exactly=1, what="cut-write notes")
+
+
+def test_negative_control_splitlines_would_count_the_unended_line(tmp_path, capsys):
+    assert _run(tmp_path) == 0
+    p = tmp_path / "o" / "run_totals.jsonl"
+    p.write_text(p.read_text() + p.read_text().rstrip("\n"))
+    each([json.loads(x) for x in p.read_text().splitlines()], exactly=2, what="lines the old reader took as records")
+    assert len(runner.complete_lines(p)[0]) == 1 and runner.complete_lines(p)[1] == 1
