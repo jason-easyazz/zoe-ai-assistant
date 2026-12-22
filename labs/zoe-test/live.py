@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply  # noqa: E402
+from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402
 import checks  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 
@@ -55,16 +55,51 @@ def _token() -> str:
     return sb.env_file_value(LIVE_ROOT / "services/zoe-data", "ZOE_INTERNAL_TOKEN")
 
 
+# ── the one writer ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+#: the streams a write to has failed this process ("stdout" / "stderr"); the run records them (`output_failed`)
+OUTPUT_FAILED: list[str] = []
+
+
+def say(*parts: Any, err: bool = False, sep: str = " ", end: str = "\n", flush: bool = True) -> None:
+    """THE one way the instrument writes to stdout / stderr. It never raises: a closed or broken stream (a closed pipe,
+    a closed file) is remembered in OUTPUT_FAILED and that stream is pointed at the null device, so nothing later
+    (not even the interpreter's own flush at exit) fails on it. tests/test_except_halts.py flags any other print or
+    stream write in the runner and the live client."""
+    name = "stderr" if err else "stdout"
+    stream = getattr(sys, name)
+    try:
+        stream.write(sep.join(str(p) for p in parts) + end)
+        if flush:
+            stream.flush()
+    except (OSError, ValueError, AttributeError, TypeError):
+        if name not in OUTPUT_FAILED:
+            OUTPUT_FAILED.append(name)
+        _silence(name)
+
+
+def _silence(name: str) -> None:
+    """Point a failed stream at the null device: its file descriptor when it still has one (so the buffered bytes
+    flush harmlessly at exit), else the Python object."""
+    try:
+        fd = getattr(sys, name).fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, fd)
+        os.close(null)
+    except (OSError, ValueError, AttributeError, TypeError):
+        try:
+            setattr(sys, name, open(os.devnull, "w"))
+        except OSError:
+            pass
+
+
 # ── box guards ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def busy(kind: str) -> bool:
     """night_busy.sh <kind>: exit 0 means busy."""
-    try:
+    with catch_unexpected():
         return subprocess.run(["bash", str(NIGHT_BUSY), kind], capture_output=True, timeout=30).returncode == 0
-    except HaltRun:
-        raise
-    except Exception:
-        return True   # cannot tell = busy
+    return True   # cannot tell = busy
 
 
 def deploy_running() -> bool:
@@ -162,7 +197,7 @@ QUIET = (
 HARD_STOP_CODE = "live_hard_stop"
 
 
-def wait_for_quiet(log=print, probes: dict | None = None) -> bool:
+def wait_for_quiet(log=say, probes: dict | None = None) -> bool:
     """Block until a case may start: every round, the FIRST held condition of QUIET is waited on (its pause, then a
     re-check of all of them). True = may start; False = the hard stop (HARD_STOP_CODE). `probes` replaces any of
     DEFAULT_PROBES (tests); defaults unchanged."""
@@ -192,13 +227,10 @@ def lane_lock() -> Iterator[None]:
 def turn_guard() -> Iterator[None]:
     """One chat turn, yielded to the voice probe exactly as the QA harness does (quiet_for_probe.chat_turn when present),
     under the shared harness lock."""
-    try:
+    chat_turn = None
+    with catch_unexpected():
         sys.path.insert(0, str(LIVE_ROOT / "scripts/landing"))
-        from quiet_for_probe import chat_turn  # type: ignore
-    except HaltRun:
-        raise
-    except Exception:
-        chat_turn = None
+        from quiet_for_probe import chat_turn  # type: ignore  # noqa: F811
     with contextlib.ExitStack() as st:
         if chat_turn is not None:
             st.enter_context(chat_turn(announce=lambda m: None))
@@ -240,19 +272,16 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
     """The real edge: one HTTP request. Returns (status, parsed body | UNPARSEABLE | None). An HTTP error that carries a
     body returns that body too (it can still signal a write); a transport failure with no body returns (0, None)."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, _parse(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
+    with catch_unexpected():
         try:
-            raw = e.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, _parse(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
             raw = ""
-        return e.code, (_parse(raw) if raw.strip() else None)
-    except HaltRun:
-        raise
-    except Exception:  # noqa: BLE001
-        return 0, None
+            with catch_unexpected():
+                raw = e.read().decode("utf-8", "replace")
+            return e.code, (_parse(raw) if raw.strip() else None)
+    return 0, None
 
 
 #: THE ONE LINE THAT OPENS LIVE RUNS. While False the real HTTP client refuses to be built (`run` exits 6 before any

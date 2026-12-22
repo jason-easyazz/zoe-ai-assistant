@@ -59,8 +59,36 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   test whose fake drifts (`bad_shape` marks a deliberately malformed reply). The real replies are built with the
   service's code in `services/zoe-data/tests/test_zoe_test_reply_contract.py` and the scratch-Postgres preflight file;
   a new parsed field or route needs its entry there first, never a shape from memory.
-- **One exit point.** `run` and `run --preflight-only` both end through `runner._finish` (also on an exception): the
-  end-of-run cleanup, then the final exit code computed once, then that same code printed and recorded.
+- **One exit structure.** `runner.cmd_run` is try the body / finally `runner._finish`; the body's handlers only note
+  how it ended. The finish runs each step guarded against any BaseException (cleanup, count, report, then the record
+  LAST), computes the final code once (`runner.worst`, the one precedence; `os_exit_code`), and that code is printed,
+  recorded and exited with. Signal handlers only record the first stop (130 / 143) and raise `StopRun` out of the
+  body; never during the finish, never SIG_IGN. Every stdout / stderr write in runner.py and live.py goes through
+  `live.say` (never raises; a failed stream is recorded), enforced by `tests/test_except_halts.py`. Proved against a
+  real process by `tests/test_stop_signals.py` and `tests/test_halt_boundary.py`.
+- **The freeze (decided).** Once the end-of-run cleanup has finished and the final code has been computed, the
+  outcome is FROZEN (`RunState.frozen`). A stop arriving during the report or the record never changes the exit:
+  the cleanup is done and the run has concluded. It is recorded as `late_stop: true` when the record's text is not yet
+  composed (a stop during the write itself is too late even for that, and is said on stderr). Before the freeze the
+  rule stands: the first stop's code (130 / 143) is kept and ranked. The freeze is ONE step (`runner._freeze`): the
+  code is computed into a local, then the code and the frozen state are set in one assignment, which is all the
+  signal handler reads, so a stop lands either before both or after both. The total line is printed LAST, so the last
+  one printed always equals the process exit; a failure writing that final line can only be reported on stderr (best
+  effort), and if stderr is gone too nothing more can be said: the exit code and the record stand.
+- **After the freeze nothing changes the code.** A report or record failure after the freeze is recorded as a problem
+  (or, when the record itself failed, noted on stderr) and never changes the exit.
+- **A stop is data, never thrown over a pending record.** A stop inside a cleanup step is returned with the result
+  (`stop`), the interrupted step is run once more, the caller writes its result (with any halt) first, and the rank
+  decides: 4 beats 130 / 143. The same in the preflight's cleanup and at the end of the run. Only a test's own
+  BaseException is re-raised, after the record.
+- **The rank decides, never the first.** Wherever two exit codes meet (two halts in one user's cleanup, halts across
+  users, a case's halt and its cleanup's, the body and the finish), `runner.worst` decides. A halt is never converted
+  into another code: a halt in the preflight's own cleanup raises with its own code (4, 7), never the self-test
+  refusal (6); only an ordinary failure there is the refusal.
+- **Cleanup never stops at one id.** The end-of-run cleanup guards EACH minted id and `cleanup_user` guards EACH
+  step (settle, conversations, each forget, users row): whatever one raises, the next step and the next id run; a
+  stop raised in a step is re-raised only after every step (and, at the end of the run, every id). Per-id codes go
+  in the record (`end_cleanup`, by place in the sorted mint order: a record never holds an id).
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case
@@ -101,8 +129,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 
 - Every push to this lab runs EVERY file under `labs/zoe-test/tests` through the test lane, one file per run; never a
   chosen subset (a subset missed a regression once). A file the lane could not run is reported NOT RUN, not pushed past.
-- A new exception that must stop a run subclasses `halts.HaltRun`; a new generic `except Exception` handles `HaltRun`
-  first.
+- A new exception that must stop a run subclasses `halts.HaltRun`. Never hand-write a generic catch: use
+  `with halts.catch_unexpected():` (it never catches a halt or a stop). A generic handler that must RECORD a halt
+  handles `HaltRun` first in the same `try`. `tests/test_except_halts.py` scans every module and fails any other
+  generic `except`; its allow-list is exact (file, function, n-th handler), carries a written reason, and fails when
+  stale. A halt keeps its own exit code through every boundary, the top level included.
 - Every check is recorded through the case's one `runner.Recorder` (`rec.check(...)`), and every verdict is
   recorded as soon as its data is in hand, BEFORE the next request. No helper builds checks in a local list or
   returns them. A new check is registered in `runner.CHECKS` (name, judge, verdict source; `rec.check` refuses
