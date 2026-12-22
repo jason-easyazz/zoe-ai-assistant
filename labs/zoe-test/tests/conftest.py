@@ -51,4 +51,5 @@ def _never_the_real_box(monkeypatch, tmp_path):
     monkeypatch.setattr(live, "wait_for_quiet", lambda log=print, probes=None: True)
     monkeypatch.setattr(live, "lane_lock", contextlib.nullcontext)
     monkeypatch.setattr(live, "turn_guard", contextlib.nullcontext)
+    monkeypatch.setattr(live.time, "sleep", lambda s: None)        # a real client's polling sleeps (drain, settle)
     yield

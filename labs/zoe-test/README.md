@@ -38,10 +38,11 @@ per condition.
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
 and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
 
-`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (14
+`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (20
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
-and overnight waits, the lane lock), then the end-of-run cleanup proof for its two users. Exit 0 pass (with the residue
-count), 6 refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
+and overnight waits, the lane lock), then the end-of-run cleanup proof for its two users (one list each): 22 requests
+in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
+refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
 `<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
 
 `run` decides its mode once, from all its flags, before anything is built, opened or created
@@ -51,10 +52,15 @@ count), 6 refused (with its step code), 5 cleanup not proved. It appends one rec
 with any case selector or `--label` (it loads no case and writes no results); `--plan` with `--label` (a label names
 results, and a plan writes none). `tests/test_mode_decision.py` generates all 128 combinations of the seven flags.
 
-**Known residue.** The service keeps a `users` row for each made-up user that sent a turn or opened a conversation
-(the chat and create routes provision it), and no route removes one. The runner does not invent one: each such user is
-counted in its cleanup record (`residue.users_rows`, reason `users_row_residue`), and the scorecard prints the total.
-A row holds an invented id and no text. The preflight leaves one (its creator; the second user only lists and reads).
+**Users rows: expected 0.** The chat and create routes give each made-up user a `users` row. forget-synthetic's last
+step (#3142) removes it once nothing references it, and answers `users_row: {"removed": 0|1, "kept": 0|1}`. Cleanup
+reads those counts: each record carries `residue.users_rows` (the `kept` of the last forget; expected 0), the
+scorecard and the preflight's pass line print the total, and a kept row is a failure (below).
+
+**The request counter.** The client counts every request it actually sends, at its one choke point, by route template
+and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
+preflight, 22 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers), each case's results record
+carries its own counts, and the scorecard header the totals.
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -120,11 +126,19 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 
 ## Cleanup
 
-After every case, in a `finally` whatever happened inside it (a halt included), the made-up user is erased:
-- **memory:** forget-synthetic, then a second forget that must remove 0 rows;
-- **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
-  remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
-  anything (`conversation_not_listed`).
+After every case, in a `finally` whatever happened inside it (a halt, a turn error), and in the preflight's self-test
+and the end-of-run proof, the made-up user is erased in THIS order:
+1. **settle the capture:** wait until the user's memory capture is idle and stable (3 capture-status reads when it
+   already is), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
+   `capture_unreadable` on an unreadable read);
+2. **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
+   remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
+   anything (`conversation_not_listed`). A conversation references the users row, so it must be gone before the forget;
+3. **memory:** forget-synthetic, then a second forget that must remove 0 MEMORY rows (`second_forget_nonzero`); the
+   users-row counts are read separately;
+4. **users row:** from the forgets' `users_row` counts: kept means a row the instrument created is still referenced
+   (`users_row_kept`); a failed step is `users_row_step_failed`; a live run against a service that does not report the
+   counts (older than #3142) fails closed (`users_row_unreported`).
 
 At the end of the run every id the client minted is listed again and must show 0 (a user whose case never reached its
 own cleanup is erased then). Any failure is recorded with a reason code, lists the user under "NOT CLEANED UP", and the
@@ -143,7 +157,7 @@ problem, not an accepted state.
 | 3 | seal mismatch, or a retired sealed set, at `run`, `score`, `verify` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
 | 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
 | 4 | halt: a reply claimed a household write | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt` | "Possible household writes" section |
-| 5 | cleanup failed (memory, or conversations not all deleted and proved gone) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
+| 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
 | 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
 | none | process killed mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
 

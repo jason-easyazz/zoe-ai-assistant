@@ -21,8 +21,12 @@ import codes  # noqa: E402
 import canaries  # noqa: E402
 
 
+CAPTURE = ("GET", "/api/memories/capture-status")
+
+
 class Inner:
-    """The non-conversation routes: two clean forgets; anything else is a request the preflight must not send."""
+    """The non-conversation routes: an idle memory capture, two clean forgets that report no users row left; anything
+    else is a request the preflight must not send."""
 
     def __init__(self):
         self.unexpected = []
@@ -30,7 +34,9 @@ class Inner:
     def __call__(self, method, url, headers, data, timeout):
         r = fakeconv.route(method, url)
         if r == fakeconv.FORGET:
-            return 200, {"removed": 0}
+            return 200, {"removed": 0, "users_row": {"removed": 0, "kept": 0}}     # #3142's answer: no row to remove
+        if r == CAPTURE:
+            return 200, {"completed": 0, "in_flight": 0, "queued": 0}
         self.unexpected.append(r)
         return 404, None
 
@@ -94,15 +100,18 @@ def test_it_sends_exactly_the_preflight_and_its_cleanup_proof_and_nothing_else(r
     expected = expected_log()
     from collections import Counter
     # pinned independently of the code path: the preflight's 14 requests plus one list per user for the end proof
+    # the settle before each user's cleanup adds 3 capture-status reads per user (6): 22 in all, as runner pins
     assert Counter(expected) == Counter({fakeconv.CREATE: 1, fakeconv.APPEND: 1, fakeconv.LIST: 7, fakeconv.READ: 2,
-                                         fakeconv.DELETE: 1, fakeconv.FORGET: 4}) and len(expected) == 16
+                                         fakeconv.DELETE: 1, fakeconv.FORGET: 4, CAPTURE: 6})
+    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 22
     assert rc == 0 and extra_requests([r for r, _w in conv.log], expected) == [] and len(conv.log) == len(expected)
     assert fakeconv.CHAT not in [r for r, _w in conv.log] and inner.unexpected == []        # no turn, nothing else
     assert conv.rows == {} and waits[:2] == ["quiet", "lane"]                              # box rules before any request
     assert "preflight passed" in capsys.readouterr().out
     rec = records(out)
-    assert rec == [{**rec[0], "kind": "preflight_only", "verdict": "pass", "residue_users_rows": 1, "cleanup": "proved",
+    assert rec == [{**rec[0], "kind": "preflight_only", "verdict": "pass", "residue_users_rows": 0, "cleanup": "proved",
                     "exit": 0}]
+    assert rec[0]["requests"]["total"] == len(conv.log) == runner.PREFLIGHT_ONLY_REQUESTS
 
 
 def test_negative_control_the_checker_sees_one_extra_request():

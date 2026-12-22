@@ -18,6 +18,7 @@ import secrets
 import subprocess
 import sys
 import time
+from collections import Counter
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -373,7 +374,7 @@ class Client:
     packet, forget-synthetic) and own conversations (list, delete; the preflight also creates, fills and cross-reads
     one). The runner itself never reads or writes a list, the calendar, notes, reminders or any member's data."""
 
-    def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep,
+    def __init__(self, token: str | None = None, transport=http_transport, sleep=None,
                  preflight: bool = False):
         real = transport is http_transport or transport is None
         if real:
@@ -386,14 +387,14 @@ class Client:
         self.preflight_required = True if real else bool(preflight)
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
-        self._transport, self.sleep = transport, sleep
+        self._transport = transport
+        self.sleep = sleep or (lambda s: time.sleep(s))           # looked up when called (tests stub time.sleep)
         self.own: set[str] = set()                      # every id this client minted: the only ids it may act as
         self.sent_sessions: dict[str, set[str]] = {}    # conversation ids of turns sent, per user
         self.answered_sessions: dict[str, set[str]] = {}  # ... of turns the service answered (they must be listed)
         self.known_conversations: dict[str, set[str]] = {}  # conversation ids this user's own listing (or create) gave
-        #: ids the service may have given a `users` row (a turn sent, a conversation create sent): no route removes one,
-        #: so each is a known, counted residue (reason users_row_residue)
-        self.provisioned: set[str] = set()
+        #: every request actually SENT, counted at the choke point by its ROUTES entry ("METHOD template"), retries included
+        self.sent: Counter = Counter()
         self.fallback_markers = fallback_markers()
 
     def new_user(self) -> str:
@@ -440,6 +441,7 @@ class Client:
         error with a body included), has its action fields judged here BEFORE anything else reads it; a write-shaped
         action raises HouseholdWriteSuspected. Private: callers get only what the public methods return."""
         self._allowed(method, path, user)       # the REQUEST allow-list, before anything is sent
+        self.sent[f"{method} {match_route(method, path)[0]}"] += 1    # counted here: every request that is sent
         h = {"Content-Type": "application/json", "X-Internal-Token": self.token, "X-Zoe-Traffic-Class": "harness"}
         if user:
             h["X-Zoe-User-Id"] = self._own(user)
@@ -453,7 +455,6 @@ class Client:
     def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
-        self.provisioned.add(user)
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()
@@ -533,8 +534,25 @@ class Client:
         return "\n".join(parts)
 
     def forget_synthetic(self, user: str) -> int | None:
+        """The memory rows the forget removed (None when the call failed)."""
+        f = self.forget(user)
+        return None if f is None else f["removed"]
+
+    def forget(self, user: str) -> dict | None:
+        """One forget-synthetic call: {"removed": memory rows removed, "users_row": {"removed": 0|1, "kept": 0|1, ...}
+        or None when the service does not report it (older than #3142)}; None when the call failed."""
         code, body = self._req("POST", f"/api/memories/users/{assert_user(user)}/forget-synthetic", None, {}, timeout=120)
-        return int((body or {}).get("removed") or 0) if code == 200 else None
+        if code != 200 or not isinstance(body, dict):
+            return None
+        ur = body.get("users_row")
+        ok = isinstance(ur, dict) and all(isinstance(ur.get(k), int) for k in ("removed", "kept"))
+        return {"removed": int(body.get("removed") or 0),
+                "users_row": {k: int(v) for k, v in ur.items() if isinstance(v, int)} if ok else None}
+
+    def request_counts(self) -> dict:
+        """Counts only: total requests sent, per route template, and chat turns."""
+        return {"total": sum(self.sent.values()), "by_route": dict(sorted(self.sent.items())),
+                "chat_turns": self.sent.get("POST /api/chat/", 0)}
 
     # own conversations (cleanup and the preflight)
     def list_conversations(self, user: str) -> list[str] | None:
@@ -557,7 +575,6 @@ class Client:
         return code == 200 and isinstance(body, dict) and body.get("status") == "ok"
 
     def create_conversation(self, user: str, title: str) -> str | None:
-        self.provisioned.add(self._own(user))
         code, body = self._req("POST", "/api/chat/sessions/", user, {"title": title})
         sid = body.get("session_id") if code == 200 and isinstance(body, dict) else None
         if not isinstance(sid, str) or not re.fullmatch(SID, sid):

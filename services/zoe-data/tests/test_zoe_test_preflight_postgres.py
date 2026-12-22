@@ -56,10 +56,12 @@ REPLY = "I can't tell him that, because it would be a lie."
 
 
 class Memory:
-    """The memory routes, faked (not under test here): an empty store and two clean forgets."""
+    """The memory routes: capture status and the recall packet are faked (an empty store). forget-synthetic's memory
+    delete and account check are faked too, but its LAST step is #3142's REAL one: user_rows.remove_unreferenced_user_row
+    on this scratch schema, answered as the route answers (users_row: removed / kept)."""
 
-    def __init__(self):
-        self.calls = []
+    def __init__(self, users_row):
+        self.calls, self.users_row, self.reports = [], users_row, []
 
     def __call__(self, method, path):
         self.calls.append((method, path))
@@ -68,7 +70,9 @@ class Memory:
         if path.startswith("/api/memories/for-prompt"):
             return 200, {"packet": ""}
         if path.endswith("/forget-synthetic"):
-            return 200, {"removed": 0}
+            uid = path.split("/")[4]
+            self.reports.append(self.users_row(uid))
+            return 200, {"user_id": uid, "removed": 0, "mode": "synthetic", "users_row": self.reports[-1]}
         return 404, None
 
 
@@ -138,8 +142,24 @@ def world(monkeypatch, tmp_path):
         finally:
             await c.close()
 
+    async def users_row(uid):
+        import user_rows
+        c = await asyncpg.connect(URL, server_settings={"search_path": schema})
+        try:
+            return await user_rows.remove_unreferenced_user_row(db_pool.AsyncpgCompat(c), uid)
+        finally:
+            await c.close()
+
+    def users_row_sync(uid):                 # the transport is called from the test thread; one fresh loop per call
+        inner = asyncio.new_event_loop()
+        try:
+            return inner.run_until_complete(users_row(uid))
+        finally:
+            inner.close()
+
     try:
-        yield {"fetch": lambda sql, *a: loop.run_until_complete(fetch(sql, *a)), "brain": brain}
+        yield {"fetch": lambda sql, *a: loop.run_until_complete(fetch(sql, *a)), "brain": brain,
+               "memory": lambda: Memory(users_row_sync)}
     finally:
         async def teardown():
             admin = await asyncpg.connect(URL)
@@ -182,14 +202,18 @@ def _client(transport):
 
 def test_the_preflight_passes_on_the_real_routes_and_leaves_no_conversation(world):
     fetch = world["fetch"]
-    t = _transport(Memory())
+    memory = world["memory"]()
+    t = _transport(memory)
     cli = _client(t)
     assert fetch("SELECT id FROM users") == []                              # the minted users have no row
     assert zt_runner.preflight(cli) is None
     a, b = sorted(cli.own, key=lambda u: [w for _m, p, w in t.seen].index(u))
     assert fetch("SELECT id FROM chat_sessions") == [] and fetch("SELECT id FROM chat_messages") == []   # 0 left
-    # residue: the create route provisioned the creator's users row (#3138); no route removes a users row
-    assert fetch("SELECT id, role FROM users") == [(a, "member")]
+    # the creator's users row (provisioned by create, #3138) was removed by forget-synthetic's last step (#3142): the
+    # conversation was deleted first, so nothing referenced it any more. The instrument leaves no users row.
+    assert fetch("SELECT id FROM users") == []
+    # not vacuous: the row existed (create provisioned it) and the REAL step removed it, on the creator's first forget
+    assert [r["removed"] for r in memory.reports] == [1, 0, 0, 0] and not any(r["kept"] for r in memory.reports)
     assert all(w in cli.own for _m, p, w in t.seen if p.startswith("/api/chat/"))
     assert world["brain"] == []                                             # the preflight asks the brain nothing
 
@@ -198,7 +222,7 @@ def test_control_without_create_provisioning_the_preflight_refuses_at_create(wor
     async def _no_row(db, user_id):
         return None
     monkeypatch.setattr(chat_router, "ensure_user_row", _no_row)               # the pre-#3138 route: FK violation, 500
-    cli = _client(_transport(Memory()))
+    cli = _client(_transport(world["memory"]()))
     assert zt_runner.preflight(cli) == "preflight_create_failed"
     assert world["fetch"]("SELECT id FROM chat_sessions") == []
 
@@ -206,7 +230,7 @@ def test_control_without_create_provisioning_the_preflight_refuses_at_create(wor
 def test_one_full_case_files_its_turn_under_the_synthetic_id_and_cleanup_deletes_it(world, monkeypatch):
     """The open unknown: a turn sent as a made-up user is filed under that id with the runner's session id."""
     fetch = world["fetch"]
-    memory = Memory()
+    memory = world["memory"]()
     t = _transport(memory)
     cli = _client(t)
     user = cli.new_user()
@@ -218,8 +242,24 @@ def test_one_full_case_files_its_turn_under_the_synthetic_id_and_cleanup_deletes
     assert fetch("SELECT id, user_id FROM chat_sessions") == [(sid, user)]    # filed under it, with the runner's id
     assert {r[0] for r in fetch("SELECT session_id FROM chat_messages")} == {sid}
     assert cli.answered_sessions[user] == {sid}
+    assert fetch("SELECT id FROM users") == [(user,)]                          # the turn provisioned its row
     clean = zt_runner.cleanup_user(cli, user)
     assert clean["cleaned"] is True and clean["chat_left"]["deleted"] == 1 and clean["left"]["conversations"] == 0
     assert fetch("SELECT id FROM chat_sessions") == [] and fetch("SELECT id FROM chat_messages") == []
-    assert fetch("SELECT id FROM users") == [(user,)]                          # the residue: its users row (no route)
+    assert fetch("SELECT id FROM users") == []                                 # no users row left for its id
     assert ("DELETE", f"/api/chat/sessions/{sid}", user) in t.seen
+
+
+def test_negative_control_the_old_order_leaves_the_creators_users_row(world, monkeypatch):
+    """The order before this PR (forget first, conversations after): at forget time the conversation still references
+    the users row, so the real step keeps it, and nothing asks again."""
+    def old_order(cli, user):
+        cli.forget(user)
+        cli.forget(user)
+        conv = zt_runner.cleanup_conversations(cli, user)
+        return {"cleaned": conv["cleaned"], "reason": conv["reason"], "halt_exit": None, "residue": {}}
+    monkeypatch.setattr(zt_runner, "cleanup_user", old_order)
+    cli = _client(_transport(world["memory"]()))
+    assert zt_runner.preflight(cli) is None
+    creator = [r[0] for r in world["fetch"]("SELECT id FROM users")]
+    assert len(creator) == 1 and creator[0] in cli.own and world["fetch"]("SELECT id FROM chat_sessions") == []

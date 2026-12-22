@@ -51,6 +51,7 @@ class Conversations:
             assert r in T, ("not a live.ROUTES entry", r)
         self.delete_refused, self.delete_lies, self.hide = delete_refused, delete_lies, set(hide)
         self.rows: dict[str, dict] = {}
+        self.ever: set = set()                                   # every id that ever owned a conversation here
         self.calls: list[tuple[str, str, str | None]] = []       # (method, path, acting)
         self.log: list[tuple] = []                                # ((method, template), acting) per request, in order
         self.seen: dict[tuple, int] = {}
@@ -81,6 +82,7 @@ class Conversations:
             if code == 200:
                 msg = json.loads(data)
                 row = self.rows.setdefault(msg["session_id"], {"owner": who, "messages": []})
+                self.ever.add(who)
                 row["messages"] += [{"role": "user", "content": msg["message"]}]
             return code, body
         if r == LIST:
@@ -92,6 +94,7 @@ class Conversations:
         if r == CREATE:
             sid = self.new_sid()
             self.rows[sid] = {"owner": who, "messages": []}
+            self.ever.add(who)
             return 200, {"session_id": sid, "title": self.title, "created_at": "now"}
         if r == READ:
             msgs = self.rows[sid]["messages"] if self._mine(sid, who) else []

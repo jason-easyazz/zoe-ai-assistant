@@ -28,9 +28,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   needs a margin declared before the run. `stats.py` is pure and pinned by `tests/test_stats.py`.
 - **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`, minted by `Client.new_user`; the
   client acts as no other id), API only, and only on `live.ROUTES` (checked before a request is sent; anything else is
-  `RequestRefused`, exit 7). After each case, in a `finally`, the user's MEMORY is erased (forget-synthetic) and its
-  CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left; the end of the run lists
-  every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
+  `RequestRefused`, exit 7). After each case, in a `finally`, in this order: its memory capture is settled, its
+  CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left, then its MEMORY is
+  forgotten twice (the second removes 0) and the forget's users-row counts must show no row kept; the end of the run
+  lists every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
 - **The live gate.** `live.LIVE_RUNS_OPEN` is True (opened 2026-12-22; False makes the real HTTP client refuse to be
   built, exit 6); the file
   `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every

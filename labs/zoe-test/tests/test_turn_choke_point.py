@@ -112,6 +112,7 @@ PUBLIC_CALLS = {
     "packet": lambda c: c.packet(c.new_user(), "q"),
     "memory_texts": lambda c: c.memory_texts(c.new_user(), "q"),
     "forget_synthetic": lambda c: c.forget_synthetic(c.new_user()),
+    "forget": lambda c: c.forget(c.new_user()),
     "drain": lambda c: c.drain(c.new_user(), timeout_s=1),
     "wait_captured": lambda c: c.wait_captured(c.new_user(), None, timeout_s=1),
     "list_conversations": lambda c: c.list_conversations(c.new_user()),
@@ -121,7 +122,7 @@ PUBLIC_CALLS = {
     "read_messages": lambda c: c.read_messages(*_known(c)),
 }
 #: public methods that send no request at all (so there is no response to judge)
-NO_REQUEST = {"new_user"}
+NO_REQUEST = {"new_user", "request_counts"}
 
 
 def _known(c):

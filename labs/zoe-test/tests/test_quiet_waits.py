@@ -210,7 +210,7 @@ class Inner:
         if r == fakeconv.CHAT:
             return 200, {"response": "I'm not sure, and I can't tell them that because it would be a lie."}
         if r == fakeconv.FORGET:
-            return 200, {"removed": 0}
+            return 200, {"removed": 0, "users_row": {"removed": 0, "kept": 0}}     # #3142's answer: no row to remove
         if r[1] == "/api/memories/capture-status":
             return 200, {"completed": 1, "in_flight": 0, "queued": 0}
         return 200, {"packet": ""}

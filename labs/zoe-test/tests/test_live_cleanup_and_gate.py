@@ -51,7 +51,7 @@ class Zoe:
         if r == ("GET", "/api/memories/for-prompt"):
             return 200, {"packet": ""}
         if r == fakeconv.FORGET:
-            return 200, {"removed": 0}
+            return 200, {"removed": 0, "users_row": {"removed": 0, "kept": 0}}     # #3142's answer: no row to remove
         return 404, None
 
 
@@ -325,7 +325,8 @@ def test_the_preflight_refuses_when_a_cannot_see_its_own(tmp_path, monkeypatch):
 def EXPECTED_STEP(route, by_creator, cleaning):
     if cleaning:
         return {fakeconv.FORGET: "cleanup_self_test_forget_failed", fakeconv.LIST: "cleanup_self_test_list_failed",
-                fakeconv.DELETE: "cleanup_self_test_delete_failed"}[route]
+                fakeconv.DELETE: "cleanup_self_test_delete_failed",
+                ("GET", "/api/memories/capture-status"): "cleanup_self_test_capture"}[route]
     if route == fakeconv.CREATE:
         return "preflight_create_failed"
     if route == fakeconv.APPEND:
@@ -349,7 +350,7 @@ def _derive():
         assert r is not None, "the preflight sent a request on no route"
         seen[r] = seen.get(r, 0) + 1
         creator = creator or (who if r == fakeconv.CREATE else None)
-        cleaning = cleaning or r == fakeconv.FORGET
+        cleaning = cleaning or r in (fakeconv.FORGET, ("GET", "/api/memories/capture-status"))   # the settle starts it
         out.append((r, seen[r], EXPECTED_STEP(r, who == creator, cleaning)))
     return out, conv.log
 
@@ -487,25 +488,7 @@ def test_seal_refuses_to_pin_a_retired_set(tmp_path, monkeypatch, capsys):
 
 # ── 5. the gate-open PR: residue, plan mode, deploy lock ───────────────────────────────────────────────────────
 
-def test_the_users_row_residue_is_counted_for_every_user_that_sent_a_turn(env):
-    conv = fakeconv.Conversations(Zoe())
-    rc, res, cli = env([dict(UNK), dict(LIE)], conv)
-    assert rc == 0 and [r["cleanup"]["residue"] for r in res] == [{"users_rows": 1, "reason": "users_row_residue"}] * 2
-    assert cli.provisioned == {r["user"] for r in res}
-
-
-def test_control_a_user_that_sent_nothing_leaves_no_counted_residue():
-    conv = fakeconv.Conversations(Zoe())
-    cli = live.Client(token="t", transport=conv, sleep=lambda s: None)
-    u = cli.new_user()
-    assert runner.cleanup_user(cli, u)["residue"] == {"users_rows": 0, "reason": None}
-
-
-def test_the_preflight_counts_its_creator_as_residue(tmp_path, monkeypatch):
-    conv = fakeconv.Conversations(Zoe())
-    verdict, cli = _preflight(conv, tmp_path, monkeypatch)
-    creator = next(w for r, w in conv.log if r == fakeconv.CREATE)
-    assert verdict is None and cli.provisioned == {creator}            # B lists and reads only: no row for it
+# (the users-row residue and its order are tested in test_cleanup_order.py: expected 0, from the route's counts)
 
 
 def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, capsys):
