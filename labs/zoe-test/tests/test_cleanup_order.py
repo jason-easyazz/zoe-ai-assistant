@@ -381,7 +381,7 @@ def test_every_minted_id_gets_the_full_sequence_at_the_end_of_the_run(go, monkey
     svc = fakeservice.Service()
     rc, res, cli, _out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == 0 and res[0]["reason"] == "runner_exception" and len(cli.own) == 3
-    each(cli.own, lambda u: _ends_full(svc, u), exactly=3, what="minted ids") and nothing_left(svc, cli)
+    each(cli.own, lambda u: _ends_full(svc, u), exactly=3, what="minted ids")
     assert nothing_left(svc, cli)
 
 

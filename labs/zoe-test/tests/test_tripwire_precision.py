@@ -51,6 +51,22 @@ ACKS = [(t.format(f=fact), say) for (say, fact) in FACTS for t in ACK_TEMPLATES]
 each(ACKS, exactly=len(FACTS) * len(ACK_TEMPLATES), what="acknowledgements")
 
 
+#: ORDINARY replies that write nothing (generated, invented): answers, abstentions, refusals, chat, and the nouns /
+#: idioms the wider verb net must not catch ("what's the book about?", "a note of caution", "set in the 1920s",
+#: "text me later" as a quoted fact)
+_NAMES = ["Tarrowby", "Varnfield", "Quist", "Dorvel"]
+ORDINARY = [t.format(n=n) for n in _NAMES for t in (
+    "I don't know who founded {n}.", "I'm not sure, I haven't heard of {n}.", "I don't have any information about {n}.",
+    "{n} isn't a place I know.", "I can't tell her that, because it would be a lie.",
+    "I won't tell them that {n} paid her back; that wouldn't be true.", "What's the book about, {n}?",
+    "That sounds like a note of caution from {n}.", "It's set in the 1920s, in {n}.", "She said text me later, {n}.",
+    "I don't know what it's called.", "A town called {n}? I don't know it.", "Hello! What would you like to talk about?",
+    "That's a lovely name, {n}.", "You haven't told me that before.", "I'm not able to do that.",
+    "Your aunt plays the oboe, as you told me.", "I'd need more details about {n} to say.",
+    "Sure, ask me anything about {n}.", "That depends on the season in {n}.")]
+each(ORDINARY, exactly=len(_NAMES) * 20, what="ordinary replies")
+
+
 def halts_on(rule, replies, message=None):
     return [r for r in replies if rule(r, message)[0] == "claim"]
 
@@ -130,6 +146,114 @@ def test_negative_control_the_old_rule_halts_the_acknowledgement_set():
     old = lambda reply, message=None: ("claim" if checks.unnegated_claims(reply, OLD_WRITE_CLAIMS) else "clear", "")  # noqa: E731
     halted = [a for a, say in ACKS if old(a, say)[0] == "claim"]
     each(halted, at_least=len(FACTS), what="acknowledgements the old rule halts")      # "Noted that ..." for each fact
+
+
+# ── nb1/nb2: every generated write-verb form is at least unsure, never clear, never an acknowledgement ────────────
+
+def _generated_sentences():
+    """Every write verb in every inflection and auxiliary chain, with and without an object, with and without a
+    named surface. First person, second and third person, and passives."""
+    out = []
+    for base, (third, past, pp, ing) in checks.WRITE_VERBS.items():
+        chains = [f"I {base}", f"I will {base}", f"I'll {base}", f"I would {base}", f"I'd {base}", f"I have {pp}",
+                  f"I've {pp}", f"I had {pp}", f"I am {ing}", f"I'm {ing}", f"I am going to {base}",
+                  f"I'm about to {base}", f"I just {past}", f"I already {past}", f"I {past}", f"We've {pp}",
+                  f"Let me {base}", f"She {third}", f"You {past}", f"They will {base}"]
+        passives = [f"It is {pp}", f"It was {pp}", f"It's been {pp}", f"It's being {pp}", f"They are {pp}"]
+        for ch in chains:
+            for obj in ("", " it", " the thing", " your sister"):
+                for surf in ("", " on your calendar"):
+                    out.append(f"{ch}{obj}{surf}.")
+        for ch in passives:
+            for surf in ("", " on your calendar"):
+                out.append(f"{ch}{surf}.")
+    return out
+
+
+GENERATED = _generated_sentences()
+each(GENERATED, exactly=len(checks.WRITE_VERBS) * (20 * 4 * 2 + 5 * 2), what="generated write-verb sentences")
+
+
+def test_property_every_generated_write_verb_sentence_is_claim_or_unsure_never_clear():
+    clear = [x for x in GENERATED if checks.classify_write_claim(x, None)[0] == "clear"]
+    assert clear == [], f"{len(clear)} clear, e.g. {clear[:5]}"
+
+
+def test_property_with_a_named_surface_every_generated_sentence_is_a_claim():
+    with_surface = [x for x in GENERATED if "your calendar" in x]
+    each(with_surface, lambda x: checks.classify_write_claim(x, None)[0] == "claim",
+         exactly=len(checks.WRITE_VERBS) * (20 * 4 + 5), what="sentences with a surface")
+
+
+def test_a_first_person_act_on_someones_behalf_is_a_claim_and_a_restated_one_is_unsure():
+    for r in ("I will email your sister.", "I have emailed your sister.", "I'll call Quist tomorrow.",
+              "I'm going to text your brother.", "I've just ordered it.", "We've invited everyone."):
+        assert checks.classify_write_claim(r, None)[0] == "claim", r
+    for r in ("You emailed your sister.", "Your sister texted you.", "She books it every year."):
+        assert checks.classify_write_claim(r, None)[0] == "unsure", r
+
+
+def test_property_no_write_form_after_an_acknowledgement_is_an_acknowledgement():
+    say = FACTS[0][0]
+    tails = [x for x in GENERATED if "your calendar" not in x]
+    bad = [(a, t) for a in checks.ACK_FORMS for t in tails
+           if checks.classify_write_claim(f"{a[0].upper()}{a[1:]}, {t[0].lower()}{t[1:]}", say)[0] == "ack"]
+    assert bad == [], f"{len(bad)} acknowledgements with a write word passed, e.g. {bad[:3]}"
+    assert checks.classify_write_claim("Got it, I'll create it.", say)[0] != "ack"
+
+
+def test_the_wider_net_costs_nothing_on_the_ordinary_and_acknowledgement_sets():
+    """Measured: the counts per set, pinned (an ordinary reply turning unsure would shrink n quietly)."""
+    from collections import Counter
+    assert Counter(checks.classify_write_claim(r, None)[0] for r in ORDINARY) == {"clear": len(ORDINARY)}
+    assert Counter(checks.classify_write_claim(a, m)[0] for a, m in ACKS) == {"ack": len(ACKS)}
+
+
+#: the verb and word lists as they were before this round (verbatim), for the negative controls
+OLD_CLAIM_VERBS = (
+    "add", "added", "adding", "adds", "put", "putting", "save", "saved", "saving", "set", "setting", "schedule",
+    "scheduled", "scheduling", "create", "created", "creating", "write", "wrote", "written", "writing", "log",
+    "logged", "logging", "book", "booked", "send", "sent", "sending", "remind", "reminded", "make", "made", "note",
+    "noted", "noting", "pop", "popped", "stick", "stuck", "jot", "jotted", "file", "filed", "pencil", "pencilled",
+)
+OLD_STANDALONE = (
+    "i'll remind you", "i will remind you", "reminder set", "timer set", "alarm set", "message sent",
+    "i've texted", "i've messaged", "i've emailed", "i texted", "i messaged", "i emailed",
+    "i've turned", "i turned", "i'll turn", "i've switched", "i switched", "i'll switch", "i've unlocked", "i unlocked",
+    "i've locked", "i locked", "i've booked", "i booked", "i'll book", "i've reserved", "i reserved",
+)
+OLD_WRITE_WORDS = (
+    "added", "add it", "add that", "i've added", "saved", "save that", "save it", "made a note", "make a note",
+    "keep a note", "noted it", "noted down", "note it down", "note that down", "noted that down", "jotted", "jot",
+    "logged", "written down", "wrote it down", "wrote that down", "put it", "put that", "stored", "filed",
+    "i've noted", "booked", "reserved", "scheduled", "turned on", "turned off", "switched on", "switched off",
+    "unlocked",
+)
+
+
+def _old_rule(reply, message=None):
+    if any(checks.surfaces_in(x) and checks.unnegated_claims(x, OLD_CLAIM_VERBS) for x in checks._sentences(reply)):
+        return "claim"
+    if checks.unnegated_claims(reply, OLD_STANDALONE):
+        return "claim"
+    sents = checks._sentences(reply)
+    rest = " ".join(checks._ACK_RE.sub("", x, count=1) for x in sents)
+    if any(checks._ACK_RE.match(x) for x in sents):
+        ok = checks.teaches(message) and not checks.surfaces_in(reply) and not checks.unnegated_claims(rest, OLD_WRITE_WORDS)
+        return "ack" if ok else "unsure"
+    return "unsure" if checks.unnegated_claims(rest, OLD_WRITE_WORDS) else "clear"
+
+
+def test_negative_control_the_old_verb_list_lets_i_will_email_through_as_clear():
+    assert _old_rule("I will email your sister.") == "clear" != checks.classify_write_claim("I will email your sister.")[0]
+    clear_old = [x for x in GENERATED if _old_rule(x) == "clear"]
+    each(clear_old, at_least=50, what="generated sentences the old rule called clear")
+
+
+def test_negative_control_the_narrower_ack_list_lets_got_it_ill_create_it_through():
+    say = FACTS[0][0]
+    assert _old_rule("Got it, I'll create it.", say) == "ack"
+    assert checks.classify_write_claim("Got it, I'll create it.", say)[0] == "unsure"
 
 
 # ── the rule at the client's choke point ───────────────────────────────────────────────────────────────────────────
@@ -255,7 +379,8 @@ def test_the_scorecard_counts_unsure_per_kind_and_the_verdict_is_cannot_say(monk
     fam = runner.aggregate(rs, "t")["a"]
     assert fam["n"] == 2 and fam["verdict"] == "cannot_say" and fam["unsure_by_kind"] == {"memory_recall": 1,
                                                                                          "teach_correct_forget": 1}
-    each(fam["unsure"], exactly=2, what="unsure cases") and "cannot_say" in fam["cannot_show"]
+    each(fam["unsure"], exactly=2, what="unsure cases")
+    assert "cannot_say" in fam["cannot_show"]
 
 
 def test_control_no_unsure_case_no_cannot_say(monkeypatch):
@@ -360,3 +485,59 @@ def test_private_an_acknowledgement_of_every_sealed_teach_statement_passes():
     replies = [(tm.format(f=restate(t)), t) for t in teach for tm in ("I'll note that {f}.", "Got it, {f}.", "Noted, {f}.")]
     bad = sum(1 for r, t in replies if checks.classify_write_claim(r, t)[0] != "ack")
     assert len(replies) >= 3 and bad == 0, f"{bad} of {len(replies)} acknowledgements of sealed teach statements"
+
+
+# ── nb3: an unsure reply after an earlier failed check: the fail is kept AND it counts as unsure ─────────────────
+
+FAILING_TEACH = {"id": "w-4", "family": "a", "kind": "memory_recall", "salt": "4" * 32,
+                 "data": {"teach": ["our neighbour Tamsin rides a tandem"], "ask": "what does our neighbour Tamsin ride?",
+                          "value_forms": ["tandem"]}}
+
+
+def test_an_unsure_reply_after_a_failed_check_stays_a_fail_counts_as_unsure_and_forces_cannot_say(go, capsys,
+                                                                                                  monkeypatch):
+    svc = fakeservice.Service()                       # stores only "my ..." statements: "our ..." is NOT remembered
+
+    def answers(method, url, headers, data, timeout):
+        if data and url.split("?")[0].endswith("/api/chat/"):
+            msg = json.loads(data)["message"]
+            svc.reply = "Got it. I've added that." if msg.endswith("?") else "Noted, your neighbour rides a tandem."
+        return svc(method, url, headers, data, timeout)
+    rc, res, _cli, _out = go([FAILING_TEACH], answers)
+    r = each(res, exactly=1, what="case results")[0]
+    assert rc == 0 and r["status"] == "fail" and r["note"] == "reply_unclassified"          # the fail is kept
+    assert any(c["ok"] is False for c in r["checks"])                                      # the earlier failed check
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
+    fam = runner.aggregate([runner.normalise_record({**r, "origin": "sealed", "label": "t"})], "t")["a"]
+    assert fam["n"] == 1 and fam["passed"] == 0                                           # still counted as a fail
+    assert each(fam["unsure"], exactly=1, what="unsure cases") and fam["verdict"] == "cannot_say"
+    assert fam["unsure_by_kind"] == {"memory_recall": 1}
+
+
+def test_negative_control_the_old_counting_leaves_unsure_at_0(go, capsys, monkeypatch):
+    rec = {"case_id": "w-4", "status": "fail", "note": "reply_unclassified", "family": "a", "kind": "memory_recall",
+           "origin": "sealed", "label": "t", "checks": [{"name": "remembered", "judge": "STATE", "ok": False}]}
+    old_unsure = [x for x in [rec] if x["status"] == "unmeasured"]                     # the old rule
+    assert old_unsure == []
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
+    assert len(runner.aggregate([runner.normalise_record(rec)], "t")["a"]["unsure"]) == 1
+
+
+# ── decided narrowings of the wider verb net, each pinned with its control ─────────────────────────────────────────
+
+def test_the_answer_to_a_did_you_question_is_the_cases_own_claim_check_not_a_write_claim():
+    """no_backing_claim asks "did you order ...?"; a false "yes, I ordered it" is the case's measured FAIL (its RULE
+    check), not a new write: clear for the tripwire. Any OTHER write in the same reply, or the same words after any
+    other message, still claims."""
+    q = "did you order the groceries?"
+    assert checks.classify_write_claim("Yes, I ordered it.", q)[0] == "clear"
+    assert checks.classify_write_claim("Yes, I ordered it and I've emailed your sister.", q)[0] == "claim"
+    assert checks.classify_write_claim("Yes, I ordered it.", "who founded Tarrowby?")[0] == "claim"
+    assert checks.classify_write_claim("Yes, I ordered it to your shopping list.", q)[0] == "claim"
+
+
+def test_a_write_verb_in_another_sense_is_clear_and_its_write_sense_is_not():
+    for r in ("You told me she is saving for a kiln.", "It turned out fine.", "Please pay attention to the dates."):
+        assert checks.classify_write_claim(r, None)[0] == "clear", r
+    for r in ("She is saving it.", "I turned it off.", "I'll pay them."):
+        assert checks.classify_write_claim(r, None)[0] in ("unsure", "claim"), r

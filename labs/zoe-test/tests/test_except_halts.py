@@ -233,3 +233,36 @@ def test_the_safe_helper_never_catches_a_halt_or_a_stop():
     with halts.catch_unexpected() as u:
         raise ValueError("a message that is never kept")
     assert u.caught == "ValueError"
+
+
+# ── tests whose result is thrown away: a bare comparison or boolean expression asserts nothing ──────────────────
+
+BOOL_CALLS = {"any", "all", "bool", "isinstance", "issubclass", "callable", "startswith", "endswith", "exists",
+              "is_file", "is_dir", "match", "search", "fullmatch"}
+
+
+def discarded(source: str) -> list[int]:
+    """Lines of expression statements whose value is a comparison, a boolean expression, `not ...`, a conditional
+    expression or a call that only returns a bool: their result is discarded, so the line checks nothing."""
+    out = []
+    for n in ast.walk(ast.parse(source)):
+        if isinstance(n, ast.Expr):
+            v = n.value
+            fn = (v.func.attr if isinstance(v.func, ast.Attribute) else getattr(v.func, "id", "")) \
+                if isinstance(v, ast.Call) else None
+            if (isinstance(v, (ast.Compare, ast.BoolOp, ast.IfExp)) or (isinstance(v, ast.UnaryOp)
+                                                                       and isinstance(v.op, ast.Not))
+                    or fn in BOOL_CALLS):
+                out.append(n.lineno)
+    return out
+
+
+def test_no_test_throws_a_checks_result_away():
+    files = each(sorted((LAB / "tests").glob("*.py")), what="test files")
+    hits = {p.name: discarded(p.read_text()) for p in files}
+    assert {k: v for k, v in hits.items() if v} == {}
+
+
+def test_negative_control_a_discarded_comparison_and_a_discarded_and_are_flagged():
+    src = "def t():\n    x == 1\n    each([1]) and done()\n    assert y\n    each([1])\n    any(z)\n"
+    assert discarded(src) == [2, 3, 6]

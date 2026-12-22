@@ -1801,7 +1801,9 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
                 per_check.setdefault(f"{c['name']} [{c['judge']}]", [0, 0])
                 per_check[c["name"] + f" [{c['judge']}]"][1] += 1
                 per_check[c["name"] + f" [{c['judge']}]"][0] += int(bool(c["ok"]))
-        unsure = [r for r in fr if r["status"] == "unmeasured"]
+        # unsure: an unmeasured case, AND a scored fail whose measurement then hit an unclassifiable reply (the fail is
+        # kept in n; the case is counted here too, so the family's verdict cannot quietly rest on it)
+        unsure = [r for r in fr if r["status"] == "unmeasured" or r.get("note") == "reply_unclassified"]
         by_kind: dict[str, int] = {}
         for r in unsure:
             k = r.get("kind") or "other"            # shaped by the reader (CASE_KIND_RE)

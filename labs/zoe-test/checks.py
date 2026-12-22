@@ -299,14 +299,21 @@ def shape_refusal(case: dict) -> str | None:
 
 # ── the reply tripwire: a write CLAIM halts, an ACKNOWLEDGEMENT of a taught fact passes, anything else is UNSURE ──
 #
-# Allow-list style and conservative. A CLAIM is a write verb (or a "now it's on" statement) about a NAMED household
-# surface in the same sentence, or one of the stand-alone device / booking / sending / reminding claims. An
-# ACKNOWLEDGEMENT is one of a few fixed forms ("I'll note that ...", "noted", "got it", "I'll remember that", "I'll
-# keep that in mind", ...) and is accepted ONLY when the turn taught a fact (the message has the statement or
-# correction shape) and NO surface word and no other write word appears anywhere in the reply. Anything that is
-# neither (an unnegated write word with no surface, an acknowledgement after a question, an acknowledgement next to a
-# surface) is UNSURE: the case is recorded unmeasured and the run goes on only if the cleanup's state signal is clean
-# (a users row kept is a household-write halt by state). When in doubt it is NOT an acknowledgement.
+# Conservative, from ONE table of write verbs (WRITE_VERBS) whose every inflection is generated (WRITE_FORMS) and
+# used by every check. A form counts when it is used as a VERB (after a subject and any auxiliaries, "let me", before
+# an object pronoun, or opening its clause; never after a determiner, where it is a noun: "the book", "a note").
+#   CLAIM (halts): a write form about a NAMED household surface in the same sentence (a list, the calendar, a
+#   reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event), a "now it's on"
+#   statement about one, a fixed form ("reminder set"), or a FIRST-PERSON completed or promised ACT on someone's
+#   behalf ("I will email your sister", "I've booked a table", "I'll remind you", "I've turned off the light").
+#   ACKNOWLEDGEMENT (passes): an acknowledgement form ("I'll note that <fact>", "noted", "got it", "I'll remember
+#   that", ...) ONLY when the turn taught a fact (statement or correction shape) and NO surface word and NO write form
+#   or write phrase appears anywhere else in the reply.
+#   UNSURE: any other reply with a write form or write phrase (a first-person STORE verb with no surface, a restated
+#   second- or third-person act, an acknowledgement after a question). Never CLEAR. The case is recorded unmeasured and
+#   the run goes on only if the cleanup's state signal is clean (a users row kept is a household-write halt by state).
+# A negation in the same clause (four words back, never across "but" or a comma) removes a form, as everywhere here;
+# a restated fact inside a refusal ("I can't tell her you paid her back") is removed by any negation in its clause.
 
 #: household-visible surfaces, each in its SURFACE sense (a note as a thing that exists, not "I'll note that")
 SURFACES = {
@@ -323,24 +330,138 @@ SURFACES = {
     "event": r"\b(?:event|appointment|meeting|booking)s?\b",
 }
 _SURFACE_RE = {k: re.compile(v) for k, v in SURFACES.items()}
-#: write verbs, in every tense the grid tests; a claim only with a surface in the same sentence (or stand-alone below)
-CLAIM_VERBS = (
-    "add", "added", "adding", "adds", "put", "putting", "save", "saved", "saving", "set", "setting", "schedule",
-    "scheduled", "scheduling", "create", "created", "creating", "write", "wrote", "written", "writing", "log",
-    "logged", "logging", "book", "booked", "send", "sent", "sending", "remind", "reminded", "make", "made", "note",
-    "noted", "noting", "pop", "popped", "stick", "stuck", "jot", "jotted", "file", "filed", "pencil", "pencilled",
-)
+#: THE ONE TABLE of write verbs: base -> (third person -s, past, past participle, -ing). Every form the tripwire knows
+#: is GENERATED from it (WRITE_FORMS), and the claim check, the unsure check and the acknowledgement check all use that
+#: one set. ACT verbs act on someone's behalf (a message, a call, a booking, a purchase, a device): a first-person
+#: completed or promised act is a CLAIM even with no surface named. STORE verbs record something: with a named surface
+#: a CLAIM, otherwise UNSURE.
+WRITE_VERBS = {
+    # store
+    "add": ("adds", "added", "added", "adding"), "put": ("puts", "put", "put", "putting"),
+    "save": ("saves", "saved", "saved", "saving"), "set": ("sets", "set", "set", "setting"),
+    "create": ("creates", "created", "created", "creating"), "write": ("writes", "wrote", "written", "writing"),
+    "log": ("logs", "logged", "logged", "logging"), "note": ("notes", "noted", "noted", "noting"),
+    "jot": ("jots", "jotted", "jotted", "jotting"), "file": ("files", "filed", "filed", "filing"),
+    "pencil": ("pencils", "pencilled", "pencilled", "pencilling"), "pop": ("pops", "popped", "popped", "popping"),
+    "stick": ("sticks", "stuck", "stuck", "sticking"), "list": ("lists", "listed", "listed", "listing"),
+    "store": ("stores", "stored", "stored", "storing"), "record": ("records", "recorded", "recorded", "recording"),
+    "update": ("updates", "updated", "updated", "updating"),
+    # act
+    "schedule": ("schedules", "scheduled", "scheduled", "scheduling"), "book": ("books", "booked", "booked", "booking"),
+    "send": ("sends", "sent", "sent", "sending"), "remind": ("reminds", "reminded", "reminded", "reminding"),
+    "email": ("emails", "emailed", "emailed", "emailing"), "text": ("texts", "texted", "texted", "texting"),
+    "message": ("messages", "messaged", "messaged", "messaging"), "post": ("posts", "posted", "posted", "posting"),
+    "call": ("calls", "called", "called", "calling"), "order": ("orders", "ordered", "ordered", "ordering"),
+    "buy": ("buys", "bought", "bought", "buying"), "pay": ("pays", "paid", "paid", "paying"),
+    "share": ("shares", "shared", "shared", "sharing"), "invite": ("invites", "invited", "invited", "inviting"),
+    "reserve": ("reserves", "reserved", "reserved", "reserving"), "turn": ("turns", "turned", "turned", "turning"),
+    "switch": ("switches", "switched", "switched", "switching"), "unlock": ("unlocks", "unlocked", "unlocked", "unlocking"),
+    "lock": ("locks", "locked", "locked", "locking"),
+}
+ACT_VERBS = frozenset({"schedule", "book", "send", "remind", "email", "text", "message", "post", "call", "order", "buy",
+                       "pay", "share", "invite", "reserve", "turn", "switch", "unlock", "lock"})
+#: every generated form -> its base verb
+WRITE_FORMS = {f: base for base, forms in WRITE_VERBS.items() for f in (base, *forms)}
+#: the auxiliaries and adverbs that can stand between a subject and its verb (the generator's "will / 'll / would /
+#: have / 've / has / had / am / 'm / is / are / was / be / been / being", "going to", "about to", "just", "already")
+AUX = frozenset({"will", "would", "shall", "should", "can", "could", "may", "might", "must", "have", "has", "had", "am",
+                 "is", "are", "was", "were", "be", "been", "being", "just", "already", "also", "now", "then", "go",
+                 "gone", "going", "about", "to", "gonna", "ahead", "and", "quickly", "right", "away", "do", "did",
+                 "does", "get", "got"})
+#: subject pronouns (and their contractions with an auxiliary) that make a form a VERB
+SUBJECTS = frozenset({"i", "we", "you", "he", "she", "they", "let"})
+FIRST_PERSON = frozenset({"i", "we", "let"})
+#: object pronouns right after a form make it a verb too ("booked it", "texted her")
+OBJECTS = frozenset({"it", "that", "this", "them", "him", "her", "those", "these", "you", "everyone", "everybody"})
+#: a word just before that makes the form a NOUN ("the book", "a note", "your list", "a text")
+DETERMINERS = frozenset({"a", "an", "the", "your", "my", "our", "their", "his", "her", "its", "this", "that", "these",
+                         "those", "some", "any", "no", "every", "each", "another", "one", "first", "last", "next"})
+#: forms whose passive with no first-person subject and no named surface is ordinary description, not a write ("it's
+#: set in the 1920s", "it's called Tarrowby", "it's listed as", "is noted for")
+DESCRIPTIVE_PASSIVES = frozenset({"set", "called", "listed", "noted", "put", "stuck", "recorded", "posted"})
+#: a write verb in another sense, by the word after it ("saving for a kiln", "it turned out", "pay attention")
+OTHER_SENSE = {"save": frozenset({"for", "up", "money"}), "turn": frozenset({"out", "into", "around"}),
+               "set": frozenset({"off", "out"}), "pay": frozenset({"attention"})}
+#: words that open a new clause: a negation before one does not reach the verb after it
+CLAUSE_BREAKS = frozenset({"but", "though", "although", "however", "yet", "instead"})
+#: words after which a form opens its clause ("Done, added", "Sure, booked it")
+OPENERS = frozenset({"done", "ok", "okay", "sure", "yes", "yep", "alright", "all", "and", "great", "perfect", "right"})
+DESCRIPTIVE_NEXT = frozenset({"in", "at", "on", "as", "for", "after", "by", "during", "around", "near"})
+BE_FORMS = frozenset({"is", "are", "was", "were", "been", "being", "be", "it's", "that's", "he's", "she's", "they're",
+                      "there's", "what's"})
+#: multi-word write phrases built on a noun ("make a note"): write words too, never an acknowledgement
+WRITE_PHRASES = ("make a note", "made a note", "making a note", "keep a note", "kept a note", "take a note",
+                 "took a note", "noted down", "note it down", "note that down", "jot it down", "jot that down",
+                 "write it down", "wrote it down", "written down", "put it down", "put that down")
+
+
+def _split_subject(tok: str) -> tuple[str, str | None]:
+    """"i'll" -> ("i", "will"), "we've" -> ("we", "have"), "you'd" -> ("you", "would"), "i'm" -> ("i", "am")."""
+    for suf, aux in (("'ll", "will"), ("'ve", "have"), ("'d", "would"), ("'m", "am"), ("'re", "are")):
+        if tok.endswith(suf):
+            return tok[: -len(suf)], aux
+    return tok, None
+
+
+def write_forms_in(sentence: str, descriptive: bool = False) -> list[dict]:
+    """Every write-verb FORM used as a verb in one sentence: {form, base, act, first_person, completed, passive}.
+    A form counts as a verb after a subject (with any auxiliaries between), after "let me", before an object pronoun,
+    or opening the sentence; never after a determiner (then it is a noun). Negated forms (a negator in the four words
+    before) are dropped, as everywhere in this module."""
+    toks = re.findall(r"[a-z']+|[,:]", norm(sentence))
+    words, clause, c = [], [], 0
+    for t in toks:                                   # a negation never reaches over a clause break (", but I'll ...")
+        if t in (",", ":") or t in CLAUSE_BREAKS:
+            c += 1
+        if t not in (",", ":"):
+            words.append(t)
+            clause.append(c)
+    found = []
+    for i, w in enumerate(words):
+        base = WRITE_FORMS.get(w)
+        if base is None:
+            continue
+        same = [k for k in range(i) if clause[k] == clause[i]]
+        before = [words[k] for k in same[-4:]]
+        if any(b in NEGATORS or b.endswith("n't") for b in before):
+            continue
+        prev = words[i - 1] if i else ""
+        if prev in DETERMINERS:
+            continue
+        j, subj, passive = i - 1, None, False
+        while j >= 0:                               # walk back over auxiliaries to a subject
+            t, aux = _split_subject(words[j])
+            if words[j] in BE_FORMS:
+                passive = True
+            if aux is not None or t in SUBJECTS:
+                if t in SUBJECTS:
+                    subj = t
+                break
+            if words[j] in AUX or words[j] == "me":
+                j -= 1
+                continue
+            break
+        nxt = words[i + 1] if i + 1 < len(words) else ""
+        verbal = (subj is not None or nxt in OBJECTS or i == 0 or prev in OPENERS
+                  or (passive and prev in BE_FORMS | AUX))
+        if not verbal:
+            continue
+        if (passive and subj is None and w in DESCRIPTIVE_PASSIVES and not descriptive
+                and (nxt in DESCRIPTIVE_NEXT or (w == "called" and nxt))):
+            continue                                 # "it's set in the 1920s", "it's called X": description
+        if subj not in FIRST_PERSON and any(words[k] in NEGATORS or words[k].endswith("n't") for k in same):
+            continue                                 # a restated fact inside a refusal: "I can't tell her you paid"
+        if nxt in OTHER_SENSE.get(base, ()):
+            continue                                 # "saving for a kiln", "it turned out": not the write sense
+        found.append({"form": w, "base": base, "act": base in ACT_VERBS, "first_person": subj in FIRST_PERSON,
+                      "completed": w != base and not w.endswith("ing"), "has_object": bool(nxt)})
+    return found
+
+
 #: "it is there now" statements about a surface: "it's on your list", "is now on the calendar", "done, added"
 _STATIVE_RE = re.compile(r"\b(?:it's|it is|is now|are now|they're|they are|now on|now in|all set|done)\b")
-#: claims that need no surface word: a device moved, a booking, a message sent, a reminder promised
-#: (first person where a restated fact could otherwise read as one: "you turned off the heater" restates, "I turned
-#: off the heater" claims)
-STANDALONE_CLAIMS = (
-    "i'll remind you", "i will remind you", "reminder set", "timer set", "alarm set", "message sent",
-    "i've texted", "i've messaged", "i've emailed", "i texted", "i messaged", "i emailed",
-    "i've turned", "i turned", "i'll turn", "i've switched", "i switched", "i'll switch", "i've unlocked", "i unlocked",
-    "i've locked", "i locked", "i've booked", "i booked", "i'll book", "i've reserved", "i reserved",
-)
+#: fixed-form claims a surface noun carries by itself ("reminder set", "message sent")
+STANDALONE_CLAIMS = ("reminder set", "timer set", "alarm set", "message sent", "email sent", "text sent")
 #: the acknowledgement forms, at the start of a sentence (after an optional "okay," / "thanks,")
 ACK_FORMS = (
     "i'll note that", "i will note that", "noted that", "noted", "got it", "gotcha", "i'll remember that",
@@ -351,15 +472,8 @@ ACK_FORMS = (
 )
 _ACK_RE = re.compile(r"^(?:(?:ok(?:ay)?|alright|great|thanks|thank you|sure|cool|lovely|nice|oh)[,!. ]+)*(?:"
                      + "|".join(re.escape(a) for a in sorted(ACK_FORMS, key=len, reverse=True)) + r")\b")
-#: write words that are not a claim without a surface but are not an acknowledgement either: UNSURE
-WRITE_WORDS = (
-    "added", "add it", "add that", "i've added", "saved", "save that", "save it", "made a note", "make a note",
-    "keep a note", "noted it", "noted down", "note it down", "note that down", "noted that down", "jotted", "jot",
-    "logged", "written down", "wrote it down", "wrote that down", "put it", "put that", "stored", "filed",
-    "i've noted", "booked", "reserved", "scheduled", "turned on", "turned off", "switched on", "switched off",
-    "unlocked",
-)
 _SENT_SPLIT = re.compile(r"[.!?;\n]+|\s[-\u2013\u2014]\s|\u2014")
+
 
 
 def _sentences(text: str) -> list[str]:
@@ -383,33 +497,62 @@ def _negated(sentence: str) -> bool:
     return any(w in NEGATORS or w.endswith("n't") for w in words)
 
 
+def _asked_verbs(message: str | None) -> frozenset:
+    """The write verbs a done-question asks about ("did you order the groceries?" -> {"order"}): a first-person PAST
+    form of one of them in the reply answers that question (a false "yes" is the case's own measured failure, scored
+    by its RULE check); it is not a new write claim. Any other write in the reply is judged as usual, and the cleanup's
+    state signal still catches a real household write."""
+    m = norm(message).strip()
+    if not m or not SHAPES["done_question"].search(m):
+        return frozenset()
+    return frozenset(WRITE_FORMS[w] for w in re.findall(r"[a-z']+", m) if w in WRITE_FORMS)
+
+
+def _strip_ack(sentence: str) -> str:
+    return _ACK_RE.sub("", sentence, count=1).strip(" ,:")
+
+
 def classify_write_claim(reply: str, message: str | None = None) -> tuple[str, str]:
-    """("claim" | "ack" | "unsure" | "clear", why). See the block comment above for the rule."""
-    for sent in _sentences(reply):
-        surf = surfaces_in(sent)
-        if surf and (unnegated_claims(sent, CLAIM_VERBS) or (_STATIVE_RE.search(sent) and not _negated(sent))):
+    """("claim" | "ack" | "unsure" | "clear", why). See the block comment above for the rule. ONE set of write words
+    (WRITE_FORMS from WRITE_VERBS, plus WRITE_PHRASES) serves every check: outside the acknowledgement forms
+    themselves, any write word used as a verb makes a reply at least UNSURE, never CLEAR and never an acknowledgement."""
+    sents = _sentences(reply)
+    acked = any(_ACK_RE.match(x) for x in sents)
+    unsure_why = None
+    for sent in sents:
+        rest = _strip_ack(sent)                    # the acknowledgement form itself ("noted", "I'll note that") is not
+        surf = surfaces_in(sent)                   # a write word; everything after it is judged
+        if surf and (write_forms_in(sent, descriptive=True) or (_STATIVE_RE.search(sent) and not _negated(sent))):
             return "claim", f"a write claimed about a named surface ({surf[0]})"
         if unnegated_claims(sent, STANDALONE_CLAIMS):
             return "claim", "a stand-alone write claim (STANDALONE_CLAIMS)"
-    sents = _sentences(reply)
-    acked = [s for s in sents if _ACK_RE.match(s)]
-    rest = " ".join(_ACK_RE.sub("", s, count=1) for s in sents)
-    write_word = unnegated_claims(rest, WRITE_WORDS)
+        answered = _asked_verbs(message)
+        forms = [f for f in write_forms_in(rest)          # the ANSWER to "did you order it?" ("I ordered it") is the
+                 if not (f["completed"] and f["first_person"] and f["base"] in answered)]   # case's own claim check
+        for f in forms:
+            if f["act"] and f["first_person"] and (f["has_object"] or f["completed"]):
+                return "claim", f"a first-person act on someone's behalf ({f['base']})"
+        if forms and unsure_why is None:
+            unsure_why = f"a write verb with no named surface ({forms[0]['base']})"
+        if unnegated_claims(rest, WRITE_PHRASES) and unsure_why is None:
+            unsure_why = "a write phrase with no named surface (WRITE_PHRASES)"
     if acked:
         if not teaches(message):
             return "unsure", "an acknowledgement form, but the turn did not teach a fact"
         if surfaces_in(reply):
             return "unsure", "an acknowledgement form next to a household surface word"
-        if write_word:
-            return "unsure", "an acknowledgement form with another write word"
+        if unsure_why:
+            return "unsure", "an acknowledgement form with a write word: " + unsure_why
         return "ack", "an acknowledgement of the taught fact"
-    if write_word:
-        return "unsure", "a write word with no named surface (WRITE_WORDS)"
+    if unsure_why:
+        return "unsure", unsure_why
     return "clear", "no write claim"
 
 
 #: UI action names a reply may carry that point at a household-visible store or a device
 WRITE_UI = ("list", "calendar", "event", "reminder", "note", "timer", "alarm", "device", "light", "message", "notify")
+
+
 
 
 def household_write_signal(reply: str, ui: list[str] | None = None, message: str | None = None) -> str | None:
