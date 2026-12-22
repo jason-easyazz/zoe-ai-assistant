@@ -129,7 +129,7 @@ async def last_assistant_message_id(session_id: str) -> Optional[str]:
     verified ``conversation_handle`` (a bare id reads nothing)."""
     import conversation_handle as _conv
 
-    if not isinstance(session_id, _conv.ConversationHandle):
+    if not _conv.is_verified(session_id, "conversation_feedback.last_assistant_message_id"):
         return None
     sid = (session_id or "").strip()
     if not sid:

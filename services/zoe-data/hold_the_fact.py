@@ -465,7 +465,7 @@ async def _history(session_id) -> list:
     ``conversation_handle`` (a bare id reads nothing)."""
     import conversation_handle as _conv
 
-    if not isinstance(session_id, _conv.ConversationHandle):
+    if not _conv.is_verified(session_id, "hold_the_fact._history"):
         return []
     sid = (session_id or "").strip()
     if not sid:

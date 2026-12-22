@@ -24,6 +24,18 @@ class UnverifiedConversation(TypeError):
     """A conversation was addressed by a bare id, not a verified handle."""
 
 
+#: Called with the accessor's name whenever a guard meets a bare id, before it refuses. ``None`` in production (the guard just
+#: refuses); a test sets it to raise, so a bare id reaching ANY guard on a driven path fails the test even where the accessor
+#: swallows its own errors.
+ON_BARE: Optional[Callable[[str], None]] = None
+
+
+def _bare(where: str) -> None:
+    hook = ON_BARE
+    if hook is not None:
+        hook(where)
+
+
 class ConversationHandle(str):
     """The conversation id, verified: ``owner`` (who it was verified for, or None for a room / system handle) and ``how``."""
 
@@ -54,11 +66,20 @@ def system(session_id: str, why: str) -> ConversationHandle:
     return ConversationHandle(session_id, None, "system:" + str(why))
 
 
-def require(session_id) -> ConversationHandle:
+def require(session_id, where: str = "") -> ConversationHandle:
     """The guard: the handle itself, or :class:`UnverifiedConversation` for anything else (a bare id included)."""
     if isinstance(session_id, ConversationHandle):
         return session_id
+    _bare(where)
     raise UnverifiedConversation("a conversation must be addressed by a verified handle")
+
+
+def is_verified(session_id, where: str = "") -> bool:
+    """The soft guard of an accessor that answers "nothing" instead of raising: True only for a handle."""
+    if isinstance(session_id, ConversationHandle):
+        return True
+    _bare(where)
+    return False
 
 
 def accessor(fn: Callable) -> Callable:

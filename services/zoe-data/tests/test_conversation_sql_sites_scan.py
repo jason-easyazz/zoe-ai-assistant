@@ -3,8 +3,10 @@
 ``conversation_handle.ACCESSORS`` only knows the functions that register themselves, so a reader that forgets the decorator
 would pass unnoticed. This scan finds the sites from the source itself: an ``ast`` walk of every ``services/zoe-data/**/*.py``
 (tests and migrations excluded) for every STRING LITERAL holding SQL that reads or writes ``chat_messages`` / ``chat_sessions``
-(``FROM`` / ``JOIN`` / ``INTO`` / ``UPDATE`` / ``DELETE FROM``; docstrings excluded). Each site, identified by file + enclosing
-function, must be EITHER
+(``FROM`` / ``JOIN`` / ``INTO`` / ``UPDATE`` / ``DELETE FROM``; docstrings excluded). SQL built in pieces is a site too: any string
+literal naming either table (a fragment, an f-string part, a ``.format`` / ``%`` argument, a constant), the joined text of an
+``f"..."`` or a ``+`` concatenation that reads as such SQL, and any use of a NAME bound to a string naming a table (a module or class
+constant, wherever it is imported). Each site, identified by file + enclosing function, must be EITHER
 
 * inside a guarded accessor - a function decorated with ``conversation_handle.accessor`` whose body checks its conversation
   argument (``require(...)`` or ``isinstance(..., ConversationHandle)``), so a bare id cannot reach the SQL; or
@@ -26,6 +28,7 @@ pytestmark = pytest.mark.ci_safe
 
 SVC = Path(__file__).resolve().parents[1]
 SQL = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN|DELETE\s+FROM)\s+chat_(?:messages|sessions)\b", re.I)
+TABLE = re.compile(r"\bchat_(?:messages|sessions)\b")
 DECORATOR = "accessor"
 
 # (file relative to services/zoe-data, qualified function) -> why it may touch conversation rows without a verified handle.
@@ -40,7 +43,8 @@ ALLOWED = {
     ("session_continuity.py", "recent_session_id"): "the caller's own ask_ sessions by user_id (never a shared identity)",
     ("proactive/session_utils.py", "claim_pending"): "server-minted uuid4 session, plain INSERT in one transaction",
     # owner-scoped readers (user_filters.message_owner_expr / the forget match), never by a client's id
-    ("forget_reach.py", "<module>"): "the forget inventory's description text",
+    ("forget_reach.py", "<module>"): "the forget inventory's description text and table names (a record, never built into SQL)",
+    ("household_text.py", "<module>"): "the household-text inventory's table names (a record, never built into SQL)",
     ("correction_marker.py", "_sql"): "owner expression",
     ("exact_words.py", "_backfill_page"): "owner expression (night catch-up)",
     ("exact_words.py", "backfill_recent"): "owner expression (night catch-up)",
@@ -84,7 +88,8 @@ def _docstrings(tree: ast.AST) -> set[int]:
 
 
 def _is_accessor(fn: ast.AST) -> bool:
-    """Decorated ``...accessor`` AND its body checks the conversation (``require(...)`` / ``isinstance(.., ConversationHandle)``)."""
+    """Decorated ``...accessor`` AND its body checks the conversation (``require(...)`` / ``is_verified(...)`` /
+    ``isinstance(.., ConversationHandle)``)."""
     decorated = any((isinstance(d, ast.Attribute) and d.attr == DECORATOR) or (isinstance(d, ast.Name) and d.id == DECORATOR)
                     for d in getattr(fn, "decorator_list", []))
     if not decorated:
@@ -92,7 +97,8 @@ def _is_accessor(fn: ast.AST) -> bool:
     for n in ast.walk(fn):
         if isinstance(n, ast.Call):
             f = n.func
-            if (isinstance(f, ast.Attribute) and f.attr == "require") or (isinstance(f, ast.Name) and f.id == "require"):
+            if (isinstance(f, ast.Attribute) and f.attr in ("require", "is_verified")) or (
+                    isinstance(f, ast.Name) and f.id in ("require", "is_verified")):
                 return True
             if isinstance(f, ast.Name) and f.id == "isinstance" and len(n.args) == 2:
                 t = n.args[1]
@@ -102,36 +108,77 @@ def _is_accessor(fn: ast.AST) -> bool:
     return False
 
 
-def scan(root: Path) -> tuple[dict[tuple[str, str], int], set[tuple[str, str]]]:
-    """``({(file, qualname): sql sites}, {(file, qualname) of guarded accessors}``) under ``root``."""
-    sites: dict[tuple[str, str], int] = {}
-    guarded: set[tuple[str, str]] = set()
+def _joined(node: ast.AST) -> str:
+    """The constant text of an ``f"..."`` or a ``+`` chain (formatted holes count as a space)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(_joined(v) if isinstance(v, ast.Constant) else " " for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _joined(node.left) + _joined(node.right)
+    return " "
+
+
+def _files(root: Path):
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(root).as_posix()
         if rel.startswith(("tests/", "alembic/")) or "/tests/" in rel:
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        yield rel, ast.parse(path.read_text(encoding="utf-8"))
+
+
+def _table_names(trees) -> set[str]:
+    """Names bound at module or class level to a string that names either table (a function's own local SQL is a site already)."""
+    names: set[str] = set()
+    for _rel, tree in trees:
+        scopes = [tree] + [c for c in ast.walk(tree) if isinstance(c, ast.ClassDef)]     # module and class level, not locals
+        for node in (stmt for scope in scopes for stmt in scope.body):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                value = node.value
+                if value is not None and TABLE.search(_joined(value)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for t in targets:
+                        if isinstance(t, ast.Name):
+                            names.add(t.id)
+                        elif isinstance(t, ast.Attribute):
+                            names.add(t.attr)
+    return names
+
+
+def scan(root: Path) -> tuple[dict[tuple[str, str], int], set[tuple[str, str]]]:
+    """``({(file, qualname): sql sites}, {(file, qualname) of guarded accessors}``) under ``root``."""
+    trees = list(_files(root))
+    bound = _table_names(trees)
+    sites: dict[tuple[str, str], int] = {}
+    guarded: set[tuple[str, str]] = set()
+    for rel, tree in trees:
         docs = _docstrings(tree)
+
+        def is_site(node: ast.AST) -> bool:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return id(node) not in docs and bool(TABLE.search(node.value))
+            if isinstance(node, (ast.JoinedStr, ast.BinOp)):
+                return bool(SQL.search(_joined(node)) or TABLE.search(_joined(node)))
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                return node.id in bound
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                return node.attr in bound
+            return False
 
         def walk(node: ast.AST, stack: list[str], under_accessor: bool) -> None:
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    acc = under_accessor or _is_accessor(child)
                     if _is_accessor(child):
                         guarded.add((rel, ".".join(stack + [child.name])))
-                    walk(child, stack + [child.name], acc)
+                    walk(child, stack + [child.name], under_accessor or _is_accessor(child))
                     continue
-                if (isinstance(child, ast.Constant) and isinstance(child.value, str) and id(child) not in docs
-                        and SQL.search(child.value)):
+                if is_site(child) and not under_accessor:
                     key = (rel, ".".join(stack) or "<module>")
-                    if not under_accessor:
-                        sites[key] = sites.get(key, 0) + 1
-                    else:
-                        sites.setdefault(("<guarded>", key[0] + "::" + key[1]), 0)
+                    sites[key] = sites.get(key, 0) + 1
                 walk(child, stack, under_accessor)
 
         walk(tree, [], False)
-    return {k: v for k, v in sites.items() if k[0] != "<guarded>"}, guarded
+    return sites, guarded
 
 
 def test_the_scan_sees_the_real_conversation_code():
@@ -168,8 +215,24 @@ def test_the_allow_list_does_not_rot():
      '    return db.execute("SELECT content FROM chat_messages WHERE session_id = ?", (sid,))\n', False),
     ('def doc():\n    """Reads FROM chat_messages, in words only."""\n    return 1\n', False),     # a docstring is not SQL
     ('def write(db):\n    return db.execute("UPDATE chat_sessions SET title = ? WHERE id = ?", ("t", "i"))\n', True),
+    # SQL built in pieces
+    ('def read(db, sid):\n    cols = "content"\n    return db.execute(f"SELECT {cols} FROM chat_messages WHERE session_id = ?", (sid,))\n', True),
+    ('def read(db, sid):\n    return db.execute("SELECT content FROM chat_" + "messages WHERE session_id = ?", (sid,))\n', True),
+    ('def read(db, sid):\n    return db.execute("SELECT content FROM {} WHERE session_id = ?".format("chat_messages"), (sid,))\n', True),
+    ('def read(db, sid):\n    return db.execute("SELECT content FROM %s WHERE session_id = ?" % "chat_sessions", (sid,))\n', True),
+    ('T = "chat_messages"\n', True),                                                           # the constant itself
+    ('def read(db, sid):\n    return db.execute("SELECT content FROM chat_x WHERE session_id = ?", (sid,))\n', False),
 ])
 def test_control_the_scanner(tmp_path, source, flagged):
     (tmp_path / "tempmod.py").write_text(source)
     sites, _ = scan(tmp_path)
     assert bool(sites) is flagged, sites
+
+
+def test_control_a_constant_table_name_is_a_site_where_it_is_used(tmp_path):
+    (tmp_path / "names.py").write_text('MESSAGES = "chat_messages"\n')
+    (tmp_path / "user.py").write_text(
+        "from names import MESSAGES\n\ndef read(db, sid):\n"
+        '    return db.execute(f"SELECT content FROM {MESSAGES} WHERE session_id = ?", (sid,))\n')
+    sites, _ = scan(tmp_path)
+    assert ("user.py", "read") in sites and ("names.py", "<module>") in sites, sites

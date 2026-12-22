@@ -588,7 +588,7 @@ async def _message_id_for(cur: sig.Turn) -> str:
     reply = (cur.reply or "").strip()
     if not reply or cur.is_guest or not cur.session_id:
         return ""
-    if not isinstance(cur.session_id, _conv_handle.ConversationHandle):
+    if not _conv_handle.is_verified(cur.session_id, "struggle_detector._message_id_for"):
         return ""                        # the conversation is read only through the turn's verified handle
 
     async def _look() -> str:

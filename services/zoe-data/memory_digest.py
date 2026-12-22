@@ -773,7 +773,7 @@ async def prev_assistant_question(user_id: str, session_id: str | None, user_mes
     none / on any failure. ``session_id``: a verified ``conversation_handle`` (a bare id reads nothing)."""
     import conversation_handle as _conv
 
-    if not session_id or not user_message or not isinstance(session_id, _conv.ConversationHandle):
+    if not session_id or not user_message or not _conv.is_verified(session_id, "memory_digest.prev_assistant_question"):
         return ""
     sql = """
         SELECT a.content FROM chat_messages a

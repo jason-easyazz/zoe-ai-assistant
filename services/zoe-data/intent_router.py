@@ -2525,7 +2525,7 @@ async def _previous_assistant_turn(user_id: str, current_text: str = "",
             return None, None
         import conversation_handle as _conv
 
-        if session_id and not isinstance(session_id, _conv.ConversationHandle):
+        if session_id and not _conv.is_verified(session_id, "intent_router._previous_assistant_turn"):
             return None, None          # a conversation is read only by its verified handle
         from datetime import datetime, timezone
 
