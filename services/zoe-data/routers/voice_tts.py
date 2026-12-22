@@ -4463,8 +4463,15 @@ async def voice_command(
     # `user_scoped` gates below. Absent identity must be None, not "guest".
     # ``_turn_own_identity``: this turn's own identification (accepted claim / PIN replay) or, for a member's own signed-in
     # session, that member (2026-10-18: the session caller used to need a payload ``identified_user_id`` to count here).
+    # THE turn's speaker, decided ONCE (VoicePrincipal): a voice the speaker gate positively recognises as household member X
+    # (an accepted claim), the replay after a correct PIN, or a member's own session. When there is one, the turn runs as THAT
+    # person everywhere on the voice path - even at a panel where someone else signed in with a PIN (owner decision 2026-12-22:
+    # "Zoe should be smart enough to pick the voice and log that person in"). A voice Zoe cannot place (no verdict, or rejected
+    # with nobody identified) has no principal and follows the fresh PIN sign-in exactly as before.
+    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
+                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
     _scope_identity_user = (
-        _turn_own_identity(caller, identified_user_id) or _bound_user or _recent_real_user
+        _voice_principal.member or _bound_user or _recent_real_user
     )
     # ZOE_VOICE_SESSION: for a panel device's spoken turn the VOICE decides the member scope - an accepted claim that
     # meets the model gate opens / renews the panel's voice session; any other voice closes it and the turn gets only a
@@ -4490,7 +4497,8 @@ async def voice_command(
                 _spawn_bg(_voice_session.publish(list(_vs_decision.events)))
     _has_scope_identity = bool(_scope_identity_user)
     effective_user = (
-        identified_user_id
+        _voice_principal.member
+        or identified_user_id
         or _bound_user
         or _panel_recent_user
         or caller.get("user_id")
@@ -4556,8 +4564,6 @@ async def voice_command(
     # sign-in), and then only if it verifies through routers.chat's get-or-create-then-verify for that member; anything else
     # (an unidentified or rejected voice, a named guest, a borrowed panel identity) gets the panel's own room conversation.
     # The room conversation itself is the server's own (unchanged: owner decision 2026-12-20).
-    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
-                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
     session_id = await _voice_turn_conversation(session_id, explicit_session if not _per_speaker else "", _voice_principal,
                                                 panel_id)
     # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker

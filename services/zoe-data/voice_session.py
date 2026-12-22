@@ -527,11 +527,9 @@ def observe_turn(
     if cur is not None and cur.member_id != member:
         d.events.append(_close(panel_id, "different_voice"))
         cur = None
-    if pin_user and pin_user != member:
-        # A fresh PIN sign-in of ANOTHER member: the voice neither overrides it nor reads it.
-        _audit("refused", member, panel_id, "pin_session_other_member")
-        d.scope_user = None
-        return d
+    # A fresh PIN sign-in of ANOTHER member does not stop a voice the gate positively recognised: the turn is the speaker's
+    # (owner decision 2026-12-22, "pick the voice and log that person in"), under the same rules as with no PIN in play - the
+    # model gate below, then the speaker's own voice session opens. The PIN sign-in itself is not read, consumed or closed.
     if not model_ok:
         _audit("refused", member, panel_id, f"model_gate:{model_reason}")
         d.scope_user = member if pin_user == member else None

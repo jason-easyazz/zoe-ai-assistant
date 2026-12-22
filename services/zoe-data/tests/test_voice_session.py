@@ -133,15 +133,18 @@ def test_ttl_expiry_is_reported_on_the_next_turn(monkeypatch):
     assert ("closed", "timeout") in _states(_turn(verdict=False))
 
 
-def test_a_fresh_pin_sign_in_of_another_member_is_never_overridden(monkeypatch, caplog):
+def test_a_recognised_voice_is_that_member_even_over_another_members_fresh_pin(monkeypatch):
+    """Owner decision 2026-12-22 ("pick the voice and log that person in"): a voice the gate recognised as casey at a panel dana
+    signed in to is casey - casey's own voice session opens (by_session: casey's PIN, not dana's, covers casey's step-ups) - and
+    dana's sign-in is never the turn's. (Before: neither, the turn had no member at all.)"""
     _on(monkeypatch)
-    caplog.set_level(logging.INFO, logger="zoe.voice_session")
     d = _turn(verdict=True, claimed="casey", pin_user="dana")
-    assert d.scope_user is None and not d.by_session      # neither the voice's session nor the signed-in member's data
-    assert vs.active_member(PANEL_ID) is None
-    assert "reason=pin_session_other_member" in caplog.text
+    assert d.scope_user == "casey" and d.by_session
+    assert vs.active_member(PANEL_ID) == "casey"
     d2 = _turn(verdict=True, claimed="casey", pin_user="casey")   # control: the SAME member's sign-in is fine
     assert d2.scope_user == "casey" and not d2.by_session          # (a PIN already covers the step-up tier)
+    d3 = _turn(verdict=True, claimed="robin", pin_user="dana", model_ok=False)
+    assert d3.scope_user is None                                   # the gate's normal acceptance still applies (model gate)
 
 
 def test_lock_and_close_phrases(monkeypatch):
