@@ -85,6 +85,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   chosen subset (a subset missed a regression once). A file the lane could not run is reported NOT RUN, not pushed past.
 - A new exception that must stop a run subclasses `halts.HaltRun`; a new generic `except Exception` handles `HaltRun`
   first.
+- Every check is recorded through the case's one `runner.Recorder` (`rec.check(...)`) the moment it is observed. No
+  helper builds checks in a local list or returns them; `tests/test_recorder_injection.py` breaks every request of
+  every kind and fails if an observed failure goes missing.
+- Every verdict (better / worse / not worse) goes through `stats._gate`, the minimum-evidence rule (README
+  "The minimum-evidence rule"); a new verdict function uses it and adds its boundary rows to `tests/test_stats.py`.
 
 - Do not add word patterns to `checks.py` to make a case pass or fail. The RULE checks are deliberately coarse (gross
   failures only; README "RULE checks are coarse"); a new fine-grained need goes to the model judge (ticket 3114), which

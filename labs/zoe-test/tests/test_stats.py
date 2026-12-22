@@ -71,13 +71,63 @@ def test_paired_counts_only_pairs_shared_ids():
     assert stats.paired_counts(a, b) == {"n": 3, "wins": 1, "losses": 1, "control_passed": 2, "candidate_passed": 2}
 
 
-def test_non_inferiority_half_width_at_zero_difference():
-    # 300 cases, 15% discordant split evenly: half-width 1.645*sqrt(0.15/300) = 3.68 points
-    r = stats.non_inferiority(300, 23, 22, margin=0.05)
-    assert r["lower"] == pytest.approx((1 / 300) - 1.6449 * math.sqrt((45 / 300 - (1 / 300) ** 2) / 300), abs=1e-4)
-    assert r["non_inferior"] is True
-    small = stats.non_inferiority(44, 4, 4, margin=0.05)   # 9.6-point half-width cannot show a 5-point margin
-    assert small["non_inferior"] is False
+def test_minimum_evidence_numbers_are_the_smallest_that_could_ever_reach_95_percent():
+    assert stats.min_discordant_for_superiority() == 5          # 0.5**4 = 0.0625 >= 0.05 > 0.5**5 = 0.03125
+    assert stats.min_n_for_non_inferiority(0.05) == 72          # ln(0.025)/ln(0.95) = 71.92
+    assert 1 - 0.025 ** (1 / 71) >= 0.05 > 1 - 0.025 ** (1 / 72)
+
+
+def test_non_inferiority_one_matching_case_can_never_prove_anything():
+    assert stats.non_inferiority(1, 0, 0, 0.05)["verdict"] == stats.CANNOT_SAY        # the reported bug
+    assert stats.non_inferiority(1, 0, 0, 0.05)["non_inferior"] is False
+
+
+NI_TABLE = [
+    # (n, wins, losses, verdict)                  case
+    (0, 0, 0, "cannot_say"),                     # n = 0
+    (1, 0, 0, "cannot_say"),                     # n = 1
+    (20, 0, 0, "cannot_say"),                    # 0 discordant, small n
+    (71, 0, 0, "cannot_say"),                    # just below the minimum, best possible data
+    (72, 0, 0, "non_inferior"),                  # just at the minimum: all-pass (or all-fail) both arms, exact bound
+    (500, 0, 0, "non_inferior"),                 # 0 discordant, large n: exact Clopper-Pearson, not a collapsed Wald
+    (72, 0, 72, "not_shown"),                    # all losses
+    (300, 23, 22, "not_shown"),                  # balanced flips, too few cases for a 5-point margin exactly
+    (1000, 60, 58, "non_inferior"),
+]
+
+
+@pytest.mark.parametrize("n,w,l,verdict", NI_TABLE)
+def test_non_inferiority_boundary_table(n, w, l, verdict):
+    assert stats.non_inferiority(n, w, l, 0.05)["verdict"] == verdict
+
+
+SUP_TABLE = [
+    (0, 0, "cannot_say"), (1, 0, "cannot_say"), (4, 0, "cannot_say"),   # below 5 discordant pairs
+    (0, 4, "cannot_say"), (5, 0, "better"), (0, 5, "worse"), (3, 3, "no_difference_shown"),
+    (8, 2, "no_difference_shown"), (9, 1, "better"),
+]
+
+
+@pytest.mark.parametrize("w,l,verdict", SUP_TABLE)
+def test_superiority_boundary_table(w, l, verdict):
+    assert stats.superiority(w, l)["verdict"] == verdict
+
+
+def test_no_verdict_but_cannot_say_below_the_minimum_for_any_input():
+    for d in range(0, stats.min_discordant_for_superiority()):
+        for w in range(0, d + 1):
+            assert stats.superiority(w, d - w)["verdict"] == stats.CANNOT_SAY
+    need = stats.min_n_for_non_inferiority(0.05)
+    for n in range(0, need):
+        grid = {(0, 0), (n, 0), (0, n), (n // 2, n // 2), (n // 3, 0), (0, n // 3), (1, 0) if n else (0, 0)}
+        for w, l in grid:
+            if w + l <= n:
+                assert stats.non_inferiority(n, w, l, 0.05)["verdict"] == stats.CANNOT_SAY, (n, w, l)
+
+
+def test_exact_bounds_match_hand_values():
+    assert stats.cp_upper(0, 20, 0.05) == pytest.approx(1 - 0.05 ** (1 / 20), abs=1e-9)
+    assert stats.cp_lower(20, 20, 0.05) == pytest.approx(0.05 ** (1 / 20), abs=1e-9)
 
 
 def test_median_and_percentile():

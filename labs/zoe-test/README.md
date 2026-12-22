@@ -123,6 +123,29 @@ margin declared before the run ("not shown" is "cannot say", never "worse"). The
 what its n cannot show. Two passes over the same cases on fresh users give the run-to-run noise floor that a candidate
 must beat.
 
+### The minimum-evidence rule (one helper, every verdict)
+
+Every function that returns a verdict (better / worse / not worse) passes through ONE helper, `stats._gate`. Below the
+minimum amount of evidence the verdict is `cannot_say`, whatever the data. The minimum is the smallest amount at which
+the exact test could reach 95% confidence **even with the most favourable possible data**. Below it, any positive
+verdict could only come from arithmetic, never from evidence. Numbers at alpha 0.05:
+
+| verdict function | minimum | why this number |
+|---|---|---|
+| `superiority` (better / worse / no difference shown; exact one-sided sign test on discordant pairs) | **5 discordant pairs** | winning all d of d gives p = 0.5^d; 0.5^4 = 0.0625 cannot reach 0.05, 0.5^5 = 0.031 can |
+| `non_inferiority` (not worse by more than a margin declared before the run) | **72 paired cases at margin 0.05**: `floor(ln(alpha/2) / ln(1 - margin)) + 1` | with zero losses the bound is `-(1 - (alpha/2)^(1/n))`; it beats -0.05 only from n = 72 |
+
+Above the minimum, both use exact methods that stay valid with no discordance. Neither uses a Wald interval, whose
+variance and width collapse to zero there (the bug this rule closes: one matching case "proved" non-inferiority).
+Non-inferiority bounds the difference p(win) - p(loss) below by `cp_lower(wins) - cp_upper(losses)`. These are
+one-sided Clopper-Pearson bounds, each at alpha/2: a Bonferroni split, so they hold jointly at 95%. The cost is
+conservatism. With 300 cases and 23 wins against 22 losses the verdict is "not shown", where a Wald interval would
+have said "not worse". The rule prefers a "cannot say" it can defend to a "not worse" it cannot. With zero discordance
+at large n the exact bound is valid and still shrinks with n (n = 300, no discordance: lower bound -1.2%, not
+worse). The degenerate cases all land on `cannot_say` below the minimum: n = 0, n = 1, all-pass or all-fail in both
+arms (zero discordant pairs). `tests/test_stats.py` holds a boundary table for each function and an exhaustive check
+that nothing but `cannot_say` comes back below the minimum.
+
 ## What v1 cannot do
 
 - Say "better": it measures one version. Comparing two is two runs plus `stats.sign_test` on the paired cases.
@@ -161,6 +184,11 @@ Every turn is sent in its own chat session, so any later question can only be an
 conversation. Every forget case records its full sequence (store before / right after / after the capture drains, the
 forget reply's wording class, seconds to the new-session question, and when the words come back whether a second forget
 removes them); the scorecard prints it.
+
+Every check is written into the case's one recorder (`runner.Recorder`) the moment it is observed. No helper keeps
+checks in a local list to hand back later. So when a later turn or read breaks, every failure already seen is still in
+the case, and the case stays a counted FAIL. `tests/test_recorder_injection.py` checks this. It injects an HTTP error at
+every request of every case kind: the request indexes are generated from a clean run, not picked by hand.
 
 ## How a second agent reproduces a scorecard
 

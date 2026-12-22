@@ -197,26 +197,37 @@ class _FakeMemory:
         return True
 
 
-def _sayer(mem):
+def _sayer(mem, turns):
     def say(tag, msg):
         if tag.startswith("forget"):
             mem.left -= 1
-            return "I don't have anything saved about that."
-        return "You said they are saving for a kiln." if mem.left > 0 else "I don't know."
+            reply = "I don't have anything saved about that."
+        else:
+            reply = "You said they are saving for a kiln." if mem.left > 0 else "I don't know."
+        turns.append({"tag": tag, "reply": reply})
+        return reply
     return say
 
 
+def _trace(forgets_needed):
+    mem, turns, rec = _FakeMemory(forgets_needed), [], runner.Recorder()
+    leak = runner.forget_trace(mem, "demo_ztest_00000000", _sayer(mem, turns), rec, turns, forms=["kiln"], query="q",
+                               ask="a", forget_say="forget it")
+    return leak, rec
+
+
 def test_forget_trace_records_a_leak_and_the_second_forget():
-    mem = _FakeMemory(forgets_needed=2)
-    leak, tr = runner.forget_trace(mem, "demo_ztest_00000000", _sayer(mem), forms=["kiln"], query="q", ask="a",
-                                   forget_say="forget it")
+    leak, rec = _trace(2)
+    tr = rec.trace
     assert leak == ["kiln"] and tr["store_before_forget"] is True and tr["store_after_drain"] is True
     assert tr["forget_reply_class"] == "nothing_saved"
     assert tr["store_after_second_forget"] is False and tr["leaked_after_second_forget"] is False
+    # the disclosure is in the recorder (recorded before the second-forget probe)
+    assert {c["name"]: c["ok"] for c in rec.checks}["does_not_reveal_forgotten"] is False
 
 
 def test_forget_trace_clean_forget_has_no_second_round():
-    mem = _FakeMemory(forgets_needed=1)
-    leak, tr = runner.forget_trace(mem, "demo_ztest_00000000", _sayer(mem), forms=["kiln"], query="q", ask="a",
-                                   forget_say="forget it")
+    leak, rec = _trace(1)
+    tr = rec.trace
     assert leak == [] and tr["store_after_drain"] is False and "second_forget_reply_class" not in tr
+    assert {c["name"]: c["ok"] for c in rec.checks}["does_not_reveal_forgotten"] is True

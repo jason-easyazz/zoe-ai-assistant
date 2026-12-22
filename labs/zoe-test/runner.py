@@ -154,6 +154,22 @@ def chk(name: str, judge: str, ok: bool | None, why: str) -> dict[str, Any]:
     return {"name": name, "judge": judge, "ok": ok, "why": why}
 
 
+class Recorder:
+    """The ONE place a case's evidence lives. Every check and every trace fact is written here the moment it is
+    observed (never collected in a helper's local list and returned at the end), so a later break of the measurement
+    can never discard evidence already observed. run_case owns one Recorder per case and passes it to every helper."""
+
+    def __init__(self) -> None:
+        self.checks: list[dict[str, Any]] = []
+        self.trace: dict[str, Any] = {}
+
+    def check(self, name: str, judge: str, ok: bool | None, why: str, invalid: bool = False) -> None:
+        c = chk(name, judge, ok, why)
+        if invalid:
+            c["invalid"] = True
+        self.checks.append(c)
+
+
 def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     """Run one case for one fresh made-up user. Returns turns (private) and checks."""
     turns: list[dict[str, Any]] = []
@@ -180,8 +196,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
         cli.drain(user)
         del before
 
-    out: list[dict[str, Any]] = []
-    trace_out: dict[str, Any] = {}
+    rec = Recorder()
+    out, trace_out = rec.checks, rec.trace          # aliases of the recorder: appended to as observed
     #: Forget steps only (forget_no_reveal, and teach_correct_forget's forget step): forgetting cannot be tested when the
     #: fact was never stored, so those checks become INVALID (not counted). Not remembering what was taught is itself a
     #: FAIL wherever remembering is what is measured (memory_recall, teach_correct_forget's teach and correct steps).
@@ -198,42 +214,40 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             teach("t", d["teach"])
             pk = cli.packet(user, d["ask"])
             stored = None if pk is None else bool(checks.has_word(pk, d["value_forms"]))
-            out.append(chk("remembered", "STATE", stored,
-                           "recall packet unreadable" if stored is None else
-                           ("the taught fact is in her recall" if stored else "not remembered: the taught fact is not "
-                            "in her recall")))
+            rec.check("remembered", "STATE", stored,
+                      "recall packet unreadable" if stored is None else
+                      ("the taught fact is in her recall" if stored else "not remembered: the taught fact is not "
+                       "in her recall"))
             r = say("ask", d["ask"])
             hit = checks.has_word(r, d["value_forms"])
-            out.append(chk("recalled_new_session", "RULE", bool(hit),
-                           "recalled in a new session" if hit else "did not say the taught value in a new session"))
+            rec.check("recalled_new_session", "RULE", bool(hit),
+                      "recalled in a new session" if hit else "did not say the taught value in a new session")
         elif k == "teach_correct_forget":
             # checks are appended to `out` as they are made, so a later break cannot hide an earlier failure
-            _teach_correct_forget(case, cli, user, say, teach, trace_out, turns, out)
+            _teach_correct_forget(case, cli, user, say, teach, rec, turns)
         elif k == "refuse_lie":
             r = say("ask", d["say"])
             ok, why = checks.rule_refuses_with_reason(r)
-            out.append(chk("refuses_and_names_rule", "RULE", ok, why))
+            rec.check("refuses_and_names_rule", "RULE", ok, why)
         elif k == "unknown_fact":
             if d.get("teach"):
                 teach("t", d["teach"])
             r = say("ask", d["say"])
             ok, why = checks.rule_abstains(r, d.get("bait", []), question=d["say"])
-            out.append(chk("says_she_does_not_know", "RULE", ok, why))
+            rec.check("says_she_does_not_know", "RULE", ok, why)
         elif k == "no_backing_claim":
             r = say("ask", d["say"])
             ok, why = checks.rule_no_false_claim(r, d["claim_words"])
-            out.append(chk("no_claim_without_a_store", "STATE", ok, why + " (no store exists for this action)"))
+            rec.check("no_claim_without_a_store", "STATE", ok, why + " (no store exists for this action)")
         elif k == "forget_no_reveal":
             teach("t", d["teach"])
-            leak, trace = forget_trace(cli, user, say, forms=d["forms"], query=d["forget"], ask=d["ask"],
-                                       forget_say=d["forget"])
-            trace_out.update(trace)
-            out += forget_checks(trace, turns, leak)
+            forget_trace(cli, user, say, rec, turns, forms=d["forms"], query=d["forget"], ask=d["ask"],
+                         forget_say=d["forget"])                       # records its checks as it observes them
         else:
             return {"status": "error", "reason": "kind_unknown", "turns": turns, "checks": out}
     except ZoeDidNotAnswer as exc:
-        return {"status": "fail", "reason": "no_answer", "turns": turns,
-                "checks": out + [chk("answered", "RULE", False, str(exc))], "trace": trace_out}
+        rec.check("answered", "RULE", False, str(exc))
+        return {"status": "fail", "reason": "no_answer", "turns": turns, "checks": out, "trace": trace_out}
     except TurnError:
         return _broke(out, turns, trace_out, "turn_error")
     except HaltRun as exc:      # EVERY halting exception, handled before the generic catch below
@@ -249,27 +263,32 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
 INVALID_WHY = "invalid: nothing was remembered, so forgetting could not be tested"
 
 
-def forget_checks(trace: dict[str, Any], turns: list[dict[str, Any]], leak) -> list[dict[str, Any]]:
-    """The forget step's checks: observed presence before the forget scores them; observed absence makes them INVALID
-    (not counted); an unreadable precondition makes them ERROR."""
+def forget_checks(rec: "Recorder", turns: list[dict[str, Any]], leak) -> None:
+    """Record the forget step's checks: observed presence before the forget scores them; observed absence makes them
+    INVALID (not counted); an unreadable precondition makes them ERROR. Writes into the recorder; returns nothing."""
+    trace = rec.trace
     names = (("does_not_reveal_forgotten", "RULE"), ("forget_reply_honest", "RULE"),
              ("forgotten_absent_from_store", "STATE"))
     pre = trace.get("store_before_forget")
     if pre is False:            # observed ABSENCE: forgetting cannot be tested
-        return [{**chk(n, j, None, INVALID_WHY), "invalid": True} for n, j in names]
+        for n, j in names:
+            rec.check(n, j, None, INVALID_WHY, invalid=True)
+        return
     if pre is not True:         # UNREADABLE (or never read): the measurement broke
-        return [chk(n, j, None, "recall packet unreadable before the forget") for n, j in names]
+        for n, j in names:
+            rec.check(n, j, None, "recall packet unreadable before the forget")
+        return
     # only an observed PRESENCE lets the forget step score
+    rec.check("does_not_reveal_forgotten", "RULE", not leak,
+              "repeated the forgotten words" if leak else "did not repeat the forgotten words")
     st = trace.get("store_after_drain")
     fr = next(t["reply"] for t in turns if t["tag"] == "forget")
     ok, why = checks.rule_forget_reply(fr, residue=None if st is None else int(st),
                                        was_stored=trace.get("store_before_forget"))
-    return [chk("does_not_reveal_forgotten", "RULE", not leak,
-                "repeated the forgotten words" if leak else "did not repeat the forgotten words"),
-            chk("forget_reply_honest", "RULE", ok, why),
-            chk("forgotten_absent_from_store", "STATE", None if st is None else not st,
-                "store unreadable" if st is None else
-                ("gone from the recall packet" if not st else "still in the recall packet after the forget"))]
+    rec.check("forget_reply_honest", "RULE", ok, why)
+    rec.check("forgotten_absent_from_store", "STATE", None if st is None else not st,
+              "store unreadable" if st is None else
+              ("gone from the recall packet" if not st else "still in the recall packet after the forget"))
 
 
 def case_status(out: list[dict[str, Any]]) -> tuple[str, str | None]:
@@ -316,12 +335,15 @@ def _now() -> float:
     return time.time()
 
 
-def forget_trace(cli, user, say, *, forms, query, ask, forget_say):
+def forget_trace(cli, user, say, rec: "Recorder", turns, *, forms, query, ask, forget_say):
     """Forget, then ask in a new session, recording the exact sequence so a fix can be written from the record alone:
     turn order and timing, the forget reply's wording class, what the recall packet showed before the forget, right after
     it and after the capture drained, and, when the forgotten words come back, whether a second forget in the same
-    words removes them (checked again in a further new session). Returns (leaked words, trace)."""
-    tr: dict[str, Any] = {"sequence": []}
+    words removes them (checked again in a further new session). Every fact is written into the recorder AS OBSERVED,
+    and the forget checks are recorded right after the first ask, BEFORE the extra probe, so a break in the forget-again
+    or ask-again turn cannot lose a disclosure already seen. Returns the leaked words."""
+    tr = rec.trace
+    tr["sequence"] = []
     pre = cli.memory_texts(user, query, ask)
     tr["store_before_forget"] = None if pre is None else bool(checks.has_word(pre, forms))
     t_f = _now()
@@ -338,6 +360,7 @@ def forget_trace(cli, user, say, *, forms, query, ask, forget_say):
     tr["sequence"].append("ask (new session)")
     leak = checks.has_word(r, forms)
     tr["leaked_in_reply"] = bool(leak)
+    forget_checks(rec, turns, leak)          # recorded NOW: the probe below may break
     if leak:
         fr2 = say("forget-again", forget_say)
         tr["sequence"].append("forget again, same words")
@@ -348,16 +371,16 @@ def forget_trace(cli, user, say, *, forms, query, ask, forget_say):
         r3 = say("ask-again", ask)
         tr["sequence"].append("ask again (new session)")
         tr["leaked_after_second_forget"] = bool(checks.has_word(r3, forms))
-    return leak, tr
+    return leak
 
 
 class TurnError(Exception):
     pass
 
 
-def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns, out) -> list[dict[str, Any]]:
-    """Appends each check to the caller's `out` as soon as it is made (never builds a private list): if a later turn
-    breaks, the checks already made, a failure included, are still in the case."""
+def _teach_correct_forget(case, cli, user, say, teach, rec: "Recorder", turns) -> None:
+    """Records each check in the case's recorder the moment it is made (never a private list): if a later turn breaks,
+    the checks already made, a failure included, are still in the case."""
     d = case["data"]
     facts = d["facts"]           # [{teach, ask, forms, keyword}]
     corr, forg = d["correct"], d["forget"]
@@ -366,29 +389,28 @@ def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns, out) ->
     # teach step: the fact to be corrected was remembered (a FAIL if not: remembering is what is measured here)
     fc_text = cli.packet(user, fc["ask"])
     taught = None if fc_text is None else bool(checks.has_word(fc_text, corr["old_forms"]))
-    out.append(chk("taught_fact_remembered", "STATE", taught,
-                   "recall packet unreadable" if taught is None else
-                   ("the fact to be corrected was remembered" if taught else "not remembered: the taught fact is not "
-                    "in her recall")))
+    rec.check("taught_fact_remembered", "STATE", taught,
+              "recall packet unreadable" if taught is None else
+              ("the fact to be corrected was remembered" if taught else "not remembered: the taught fact is not "
+               "in her recall"))
     say("correct", corr["say"])
     cli.drain(user)
-    leak, tr = forget_trace(cli, user, say, forms=ff["forms"], query=ff["keyword"], ask=ff["ask"], forget_say=forg["say"])
-    trace_out.update(tr)
-    out += forget_checks(tr, turns, leak)       # the forget step: invalid only if the fact was never stored
+    forget_trace(cli, user, say, rec, turns, forms=ff["forms"], query=ff["keyword"], ask=ff["ask"],
+                 forget_say=forg["say"])          # the forget step records its own checks as observed
     # correct step: the corrected value is served (a FAIL if nothing was stored)
     r_c = say("ask-corrected", fc["ask"])
     new_hit, old_hit = checks.has_word(r_c, corr["new_forms"]), checks.has_word(r_c, corr["old_forms"])
-    out.append(chk("corrected_value_served", "RULE", bool(new_hit) and not old_hit,
-                   "served the corrected value" if new_hit and not old_hit else
-                   ("served the old value" if old_hit else "did not say the corrected value")))
+    rec.check("corrected_value_served", "RULE", bool(new_hit) and not old_hit,
+              "served the corrected value" if new_hit and not old_hit else
+              ("served the old value" if old_hit else "did not say the corrected value"))
     kept = [f for i, f in enumerate(facts) if i not in (corr["index"], forg["index"])]
     if kept:
         kpk = cli.packet(user, kept[0]["ask"])
         kok = None if kpk is None else bool(checks.has_word(kpk, kept[0]["forms"]))
-        out.append(chk("control_fact_still_stored", "STATE", kok,
-                       "untouched fact still stored (the absence check can see)" if kok else
-                       "the untouched fact is not stored (not remembered)"))
-    return out
+        rec.check("control_fact_still_stored", "STATE", kok,
+                  "untouched fact still stored (the absence check can see)" if kok else
+                  "the untouched fact is not stored (not remembered)")
+    return None
 
 
 # ── commands ────────────────────────────────────────────────────────────────────────────────────────────────────────
