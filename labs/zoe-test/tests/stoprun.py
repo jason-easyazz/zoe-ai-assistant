@@ -9,6 +9,8 @@
 --report-gate  the finish's report step (after the freeze: cleanup done, exit computed; before the record and the
              total line) waits at a gate (`report-ready` / `report-go`).
 --record-gate  the record write (inside it, the record's text already composed) waits at a gate (`record-*`).
+--freeze-before / --freeze-after  a gate immediately before / immediately after the freeze step (`freeze-*`).
+--break-total-line  stdout fails (a broken pipe) for the final total line only; every other line is written.
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
 --inject     `halt:<HaltRun subclass>:<preflight|case|cleanup>` raises that halt there (the preflight's first create;
              the case's first chat turn; every forget after the first chat turn), or `sysexit:<json value>` raises
@@ -93,6 +95,32 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
                 gate(d, "report")
             return real_step(name, fn, problems, st, default)
         runner._finish_step = step
+    if "--freeze-before" in opts or "--freeze-after" in opts:
+        real_freeze = runner._freeze
+
+        def freeze(st, compute):
+            if "--freeze-before" in opts:
+                gate(d, "freeze")
+            code = real_freeze(st, compute)
+            if "--freeze-after" in opts:
+                gate(d, "freeze")
+            return code
+        runner._freeze = freeze
+    if "--break-total-line" in opts:
+        real_out = sys.stdout
+
+        class BreaksOnTheTotal:
+            def write(self, text):
+                if text.startswith("requests sent this run: "):
+                    raise BrokenPipeError("the reader went away")
+                return real_out.write(text)
+
+            def flush(self):
+                return real_out.flush()
+
+            def fileno(self):
+                raise ValueError("no descriptor")        # the writer then replaces the object, not fd 1
+        sys.stdout = BreaksOnTheTotal()
     if "--record-gate" in opts:
         real_write = runner._private_write
 

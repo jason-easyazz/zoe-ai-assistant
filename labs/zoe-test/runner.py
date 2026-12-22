@@ -805,6 +805,10 @@ class StopRun(BaseException):
 class RunState:
     """How one run's body ended, filled by cmd_run's handlers and the signal handler; read once by the finish."""
 
+    @property
+    def frozen(self) -> bool:
+        return self.freeze is not None
+
     def __init__(self) -> None:
         self.phase = "body"
         self.rc: int | None = None
@@ -816,7 +820,7 @@ class RunState:
         self.unexpected: str | None = None
         self.lines: list[tuple[str, bool]] = []  # deferred diagnostics, written after the finish's cleanup
         self.foreign: BaseException | None = None   # a BaseException that is not the instrument's, re-raised last
-        self.frozen = False                      # set once the end cleanup is done and the final code computed
+        self.freeze: tuple[int, int | None] | None = None   # (final code, the stop it counted): set in ONE assignment
         self.late_stop = False                   # a stop arrived after the freeze (recorded; the code is unchanged)
 
 
@@ -847,6 +851,21 @@ def _signals(st: RunState):
     finally:
         for sig, h in prev.items():
             signal.signal(sig, h)
+
+
+def _freeze(st: RunState, compute: Callable[[int | None], int]) -> int:
+    """THE freeze, as one step: the final code is computed into a local, then the code and the frozen state are set in
+    ONE assignment (`st.freeze`), which is all the signal handler reads. A stop lands either before both (counted,
+    ranked) or after both (late_stop, no change). A stop that landed between the read and the assignment was BEFORE
+    the freeze (the handler saw it unfrozen), so the code is computed again with it; after the assignment the handler
+    can no longer change `st.stop`, so this settles in one more step."""
+    seen = st.stop
+    code = compute(seen)
+    st.freeze = (code, seen)
+    if st.stop != seen:
+        code = compute(st.stop)
+        st.freeze = (code, st.stop)
+    return code
 
 
 def os_exit_code(code: Any) -> int:
@@ -919,10 +938,9 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     if rec is not None and st.halt is not None and rec.get("verdict") is None:
         rec["verdict"] = st.halt.reason if st.halt.reason in REASONS else "runner_exception"
 
-    def final_code() -> int:                     # THE one computation of the exit (EXIT_RANK)
-        return worst(halt_code, body_code, end, st.stop, *(c for _r, c in problems))
-    final = final_code()
-    st.frozen = True                             # THE FREEZE: cleanup done, code computed; a later stop changes nothing
+    def final_code(stop: int | None) -> int:     # THE one computation of the exit (EXIT_RANK)
+        return worst(halt_code, body_code, end, stop, *(c for _r, c in problems))
+    final = _freeze(st, final_code)              # THE FREEZE: cleanup done, code computed; a later stop changes nothing
 
     def report() -> None:
         for line, err in st.lines:
@@ -942,7 +960,7 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     n = len(problems)
     _finish_step("report", report, problems, st)
     if len(problems) > n:
-        final = final_code()
+        final = final_code(st.freeze[1])
     out = held.get("out")
     end_ids = [{"n": r["n"], "reason": r["reason"], "exit": r["exit"]} for r in per_id]
 
@@ -963,12 +981,18 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     n = len(problems)
     _finish_step("record", write, problems, st)
     if len(problems) > n:
-        final = final_code()
+        final = final_code(st.freeze[1])
         say(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}", err=True)
     if st.late_stop:
         say("a stop arrived after the run concluded (cleanup done, exit computed): the exit is unchanged", err=True)
-    # LAST, so the last total line printed always carries the process exit (also after a failed record)
+    # LAST, so the last total line printed always carries the process exit (also after a failed record). A failure
+    # writing THIS line can only be reported on stderr (best effort); if stderr is gone too, nothing more can be said,
+    # and the exit code and the record stand.
+    before = "stdout" in live.OUTPUT_FAILED
     say(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}")
+    if "stdout" in live.OUTPUT_FAILED and not before:
+        say(f"OUTPUT FAILED [output_failed]: the final total line could not be written to stdout; exit {final}",
+            err=True)
     return final
 
 
@@ -1105,18 +1129,20 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         ms = [t["ms"] for t in res["turns"]]
         say(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
               flush=True)
+        stop_codes = []                          # every reason to stop here, then the WORST by the one rank rule
         if clean.get("halt_exit"):
-            say(f"HALT during cleanup [{clean.get('halt_reason')}]: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
-                  flush=True)
-            return clean["halt_exit"]
-        if not clean["cleaned"]:
+            say(f"HALT during cleanup [{clean.get('halt_reason')}]: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.")
+            stop_codes.append(clean["halt_exit"])
+        elif not clean["cleaned"]:               # a halt in cleanup IS its failure (one event, the halt's code)
             say(f"NOT CLEANED UP [{clean['reason']}]: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. "
-                  "Stopping the run.", flush=True)
-            return CLEANUP_FAILED
+                "Stopping the run.")
+            stop_codes.append(CLEANUP_FAILED)
         if res.get("halt"):
             say(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
-                  "delete such a row. Stopping the run.", flush=True)
-            return res.get("exit_code", HOUSEHOLD_HALT)
+                "delete such a row. Stopping the run.")
+            stop_codes.append(res.get("exit_code", HOUSEHOLD_HALT))
+        if stop_codes:
+            return worst(*stop_codes)
     return 0
 
 
@@ -1312,7 +1338,7 @@ def _forget(cli, user: str) -> dict | None:
 
 class _Steps:
     """The step guard of one made-up user's cleanup: a step that raises ANYTHING is recorded and the next step runs.
-    A halt keeps its code (the first one); a BaseException that is not an Exception (a stop, SystemExit, a test's
+    A halt keeps its code (the WORST one, by EXIT_RANK); a BaseException that is not an Exception (a stop, SystemExit, a test's
     guard) is deferred: re-raised by cleanup_user only after EVERY step was attempted (or handed to the caller)."""
 
     def __init__(self) -> None:
@@ -1324,7 +1350,8 @@ class _Steps:
         try:
             return fn()
         except HaltRun as exc:                   # FIRST: a halt keeps its code; the next step still runs
-            self.halt = self.halt or exc
+            if self.halt is None or worst(self.halt.exit_code, exc.exit_code) != self.halt.exit_code:
+                self.halt = exc                  # the WORST halt by the one rank rule, not the first
         except BaseException as exc:  # noqa: BLE001 - recorded by the step's code; the next step still runs
             if not isinstance(exc, Exception) and self.deferred is None:
                 self.deferred = exc
@@ -1458,15 +1485,24 @@ _SELF_TEST = {"forget_raised": "cleanup_self_test_forget_failed", "forget_call_f
 
 
 def _preflight_cleanup(cli, users, verdict: str | None) -> str | None:
-    """Erase the preflight's users. A cleanup failure refuses (the self-test failed, by step), unless an earlier step
-    already refused (that verdict is kept: it is the first thing that went wrong)."""
-    failed, kept = None, 0
-    for u in users:                     # every user is erased, even after one failed
+    """Erase the preflight's users (every one, even after one failed). A cleanup FAILURE refuses (the self-test failed,
+    by step), unless an earlier step already refused (that verdict is kept: it is the first thing that went wrong). A
+    HALT in any user's cleanup is not a refusal: once every user was erased, the worst halt is raised with its own code
+    and reason (a household-write halt exits 4, a route breach 7, never 6)."""
+    failed, kept, halts_seen = None, 0, []
+    for u in users:
         c = cleanup_user(cli, u)
         kept += int((c.get("residue") or {}).get("users_rows") or 0)
-        if (c.get("halt_exit") or not c["cleaned"]) and failed is None:
+        if c.get("halt_exit"):
+            halts_seen.append((c["halt_exit"], c.get("halt_reason")))
+        elif not c["cleaned"] and failed is None:
             failed = _SELF_TEST.get(c.get("reason"), "cleanup_self_test_failed")
     cli.preflight_users_rows_left = kept
+    if halts_seen:
+        code = worst(*(h for h, _r in halts_seen))
+        exc = HaltRun()
+        exc.exit_code, exc.reason = code, next(r for h, r in halts_seen if h == code) or "runner_exception"
+        raise exc
     return verdict or failed
 
 

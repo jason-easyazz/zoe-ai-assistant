@@ -70,8 +70,15 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   outcome is FROZEN (`RunState.frozen`). A stop arriving during the report or the record never changes the exit:
   the cleanup is done and the run has concluded. It is recorded as `late_stop: true` when the record's text is not yet
   composed (a stop during the write itself is too late even for that, and is said on stderr). Before the freeze the
-  rule stands: the first stop's code (130 / 143) is kept and ranked. The total line is printed LAST, so the last one
-  printed always equals the process exit.
+  rule stands: the first stop's code (130 / 143) is kept and ranked. The freeze is ONE step (`runner._freeze`): the
+  code is computed into a local, then the code and the frozen state are set in one assignment, which is all the
+  signal handler reads, so a stop lands either before both or after both. The total line is printed LAST, so the last
+  one printed always equals the process exit; a failure writing that final line can only be reported on stderr (best
+  effort), and if stderr is gone too nothing more can be said: the exit code and the record stand.
+- **The rank decides, never the first.** Wherever two exit codes meet (two halts in one user's cleanup, halts across
+  users, a case's halt and its cleanup's, the body and the finish), `runner.worst` decides. A halt is never converted
+  into another code: a halt in the preflight's own cleanup raises with its own code (4, 7), never the self-test
+  refusal (6); only an ordinary failure there is the refusal.
 - **Cleanup never stops at one id.** The end-of-run cleanup guards EACH minted id and `cleanup_user` guards EACH
   step (settle, conversations, each forget, users row): whatever one raises, the next step and the next id run; a
   stop raised in a step is re-raised only after every step (and, at the end of the run, every id). Per-id codes go

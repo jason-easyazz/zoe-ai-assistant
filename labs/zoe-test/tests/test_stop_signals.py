@@ -166,6 +166,45 @@ def test_a_stop_during_the_record_write_keeps_the_frozen_code(tmp_path, mode, si
 
 
 @pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_a_stop_immediately_before_the_freeze_is_counted_and_ranked(tmp_path, mode, sig, code):
+    pr = Proc(tmp_path / "w", mode, "--freeze-before")
+    pr.at("freeze")                               # cleanup done; the code not yet computed
+    pr.p.send_signal(sig)
+    pr.go("freeze")
+    rc, out, _err, fake = pr.done()
+    rec = pr.record(mode)
+    assert rc == code == rec["exit"] and _total(out).endswith(f"; exit {code}") and rec["late_stop"] is False
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_immediately_after_the_freeze_keeps_the_frozen_code(tmp_path, mode, sig):
+    pr = Proc(tmp_path / "w", mode, "--freeze-after")
+    pr.at("freeze")                               # code and frozen set together; nothing else done yet
+    pr.p.send_signal(sig)
+    pr.go("freeze")
+    rc, out, err, fake = pr.done()
+    rec = pr.record(mode)
+    assert rc == 0 == rec["exit"] and _total(out).endswith("; exit 0") and rec["late_stop"] is True
+    assert "the exit is unchanged" in err
+    _cleaned(fake)
+
+
+def test_the_freeze_counts_a_stop_that_lands_between_the_read_and_the_assignment():
+    """In-process, deterministic: the 'signal' fires inside the computation, after the stop was read and before the
+    freeze is assigned. It came before the freeze, so the code counts it."""
+    st = runner.RunState()
+
+    def compute(stop):
+        if st.freeze is None and st.stop is None:
+            st.stop = 130                          # what the handler does while unfrozen
+        return runner.worst(0, stop)
+    assert runner._freeze(st, compute) == 130 and st.freeze == (130, 130)
+
+
+@pytest.mark.parametrize("mode", MODES)
 def test_control_no_stop_at_the_report_gate_records_no_late_stop(tmp_path, mode):
     pr = Proc(tmp_path / "w", mode, "--report-gate")
     pr.at("report")
@@ -207,6 +246,26 @@ def test_a_closed_stderr_during_a_stop_is_recorded_and_the_exit_is_the_stop(tmp_
     rc, out, _err, fake = pr.done()
     rec = pr.record("run")
     assert rc == 130 == rec["exit"] and rec["streams_failed"] == ["stderr"] and _total(out).endswith("; exit 130")
+    _cleaned(fake)
+
+
+def test_a_failure_writing_only_the_final_total_line_is_said_on_stderr(tmp_path):
+    pr = Proc(tmp_path / "w", "run", "--break-total-line")
+    rc, out, err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == 0 == rec["exit"] and rec["output_failed"] == []          # the record stands: written before that line
+    assert "requests sent this run: " not in out and "cases selected" in out   # only the total line was lost
+    assert "OUTPUT FAILED [output_failed]: the final total line could not be written to stdout; exit 0" in err
+    _cleaned(fake)
+
+
+def test_both_streams_closed_the_exit_and_the_record_still_stand(tmp_path):
+    w = _closed_pipe()
+    pr = Proc(tmp_path / "w", "run", stdout=w, stderr=w)
+    os.close(w)
+    rc, _out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == 0 == rec["exit"] and sorted(rec["streams_failed"]) == ["stdout"]   # stderr was never needed
     _cleaned(fake)
 
 

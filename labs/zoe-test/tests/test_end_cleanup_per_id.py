@@ -23,6 +23,7 @@ NOTHING = {"users_rows": [], "memory": {}, "conversations": [], "pending": []}
 STEPS = ["settle", "conversations", "forget1", "forget2", "users_row"]
 KINDS = {"exception": lambda: RuntimeError("injected"), "system_exit": lambda: SystemExit(3),
          "keyboard_interrupt": lambda: KeyboardInterrupt(), "halt": lambda: halts.HouseholdWriteSuspected()}
+LOW_HALT = lambda: live.LiveRunsRefused()          # exit 6: ranks BELOW a household-write halt (4)  # noqa: E731
 REASON = {"settle": "capture_unreadable", "conversations": "conversation_list_failed", "forget1": "forget_raised",
           "forget2": "forget_raised", "users_row": "users_row_step_failed"}
 
@@ -46,6 +47,9 @@ def world(tmp_path, monkeypatch):
             w["calls"].append((step, user))
             if w["inject"] and w["inject"][0] == step and user == w["first"]:
                 raise KINDS[w["inject"][1]]()
+            for st_, make, n in w.get("many", ()):              # (step, exception factory, id position 0..2)
+                if st_ == step and user == w["ids"][n]:
+                    raise make()
 
     def settle(cli, user):
         fire("settle", user)
@@ -71,7 +75,7 @@ def world(tmp_path, monkeypatch):
         return real_cleanup_user(cli, user, defer)
 
     def end(cli, per_id=None):
-        w["ending"], w["first"] = True, sorted(cli.own)[0]
+        w["ending"], w["first"], w["ids"] = True, sorted(cli.own)[0], sorted(cli.own)
         for u in cli.own:                                   # planted: proved gone only by a real erasure
             svc.memory.setdefault(u, []).append("a planted fact")
         return w["end_fn"](cli, per_id)
@@ -139,3 +143,41 @@ def test_negative_control_a_whole_loop_guard_leaves_ids_2_and_3_uncleaned(world,
     ids = sorted(world["svc"].memory) or []
     left = [u for u in ids if world["svc"].memory.get(u)]
     assert len(left) == 2 and world["first"] not in left               # ids 2 and 3 keep the planted memory
+
+
+# ── the WORST halt wins, by the one rank rule, within one user and across users ────────────────────────────────────
+
+@pytest.mark.parametrize("order", ["low_then_4", "4_then_low"])
+def test_within_one_user_the_worst_halt_wins_in_either_order(world, capsys, order):
+    a, b = (LOW_HALT, halts.HouseholdWriteSuspected) if order == "low_then_4" else (halts.HouseholdWriteSuspected,
+                                                                                    LOW_HALT)
+    world["many"] = [("settle", a, 0), ("forget1", b, 0)]
+    rc, recs, _cli = world["go"]()
+    per = {r["n"]: r for r in each(recs[0]["end_cleanup"], exactly=3, what="per-id records")}
+    assert rc == recs[0]["exit"] == 4 and per[1]["exit"] == 4 and per[1]["reason"] == "tripwire_halt"
+
+
+@pytest.mark.parametrize("order", ["low_then_4", "4_then_low"])
+def test_across_users_the_worst_halt_wins_in_either_order(world, capsys, order):
+    a, b = (LOW_HALT, halts.HouseholdWriteSuspected) if order == "low_then_4" else (halts.HouseholdWriteSuspected,
+                                                                                    LOW_HALT)
+    world["many"] = [("settle", a, 0), ("settle", b, 1)]
+    rc, recs, _cli = world["go"]()
+    per = {r["n"]: r for r in each(recs[0]["end_cleanup"], exactly=3, what="per-id records")}
+    assert rc == recs[0]["exit"] == 4 and sorted([per[1]["exit"], per[2]["exit"]]) == [4, 6]
+
+
+def test_negative_control_first_halt_wins_would_report_6(world, capsys, monkeypatch):
+    """The old rule inside one user (`halt = halt or exc`): the low halt raised first would be the user's code."""
+    class FirstWins(runner._Steps):
+        def run(self, name, fn, default=None):
+            before = self.halt
+            out = super().run(name, fn, default)
+            if before is not None:
+                self.halt = before
+            return out
+    monkeypatch.setattr(runner, "_Steps", FirstWins)
+    world["many"] = [("settle", LOW_HALT, 0), ("forget1", halts.HouseholdWriteSuspected, 0)]
+    _rc, recs, _cli = world["go"]()
+    per = {r["n"]: r for r in recs[0]["end_cleanup"]}
+    assert per[1]["exit"] == 6 != 4

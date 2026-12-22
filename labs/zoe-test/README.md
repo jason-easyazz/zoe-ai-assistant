@@ -85,8 +85,16 @@ same rule.
 A stop arriving after that (during the report or the record) does not change the exit, because the cleanup is done and
 the run has concluded: it is recorded as `late_stop: true` if the record's text has not been composed yet, and a line
 on stderr says a late stop arrived and the exit is unchanged. Before the freeze, the first stop's code is kept and
-ranked as above. The total line is printed last, after the record attempt, so the last total line always equals the
-process exit.
+ranked as above. The freeze is one step: the code is computed, then the code and the frozen state are set in one
+assignment that is all the signal handler reads, so a stop lands either before both (counted) or after both (noted
+only). The total line is printed last, after the record attempt, so the last total line always equals the process
+exit. A failure writing that final line can only be reported on stderr (`OUTPUT FAILED [output_failed]`, best
+effort); if stderr is gone too, nothing more can be said, and the exit code and the record stand.
+
+**The rank decides, never the first.** Two halts in one user's cleanup, halts across users, a case's halt and its
+cleanup's result: the worse code by `runner.EXIT_RANK` wins. A halt in the preflight's own cleanup is raised with its
+own code (a household-write halt exits 4, a route breach 7), never turned into the self-test refusal (6); an ordinary
+failure there is still that refusal.
 
 **Cleanup never stops at one id.** The end-of-run cleanup guards each minted id, and each id's cleanup guards each step
 (settle, conversations, each forget, users row): whatever one raises (an exception, SystemExit, a stop, a halt), the
