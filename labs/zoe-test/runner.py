@@ -14,6 +14,7 @@ No verdict, and no scorecard, is produced when the sealed set does not match the
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -738,40 +739,109 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         return _run_cases(a, mode, client_factory, {"cli": None, "out": None})   # builds nothing, sends nothing
     held: dict[str, Any] = {"cli": None, "out": None, "record": None, "record_path": None}
     body = _preflight_only if mode == "preflight_only" else (lambda a_, f_, h_: _run_cases(a_, mode, f_, h_))
+    with _stop_signals():
+        try:
+            rc = body(a, client_factory, held)
+        except KeyboardInterrupt:                # Ctrl-C / SIGINT: a clean stop, cleanup first
+            print("stopped: interrupted (SIGINT); cleaning up", file=sys.stderr, flush=True)
+            return _finish(held, None, mode, crash=EXIT_INTERRUPTED)
+        except Terminated:                       # SIGTERM: the same clean stop
+            print("stopped: terminated (SIGTERM); cleaning up", file=sys.stderr, flush=True)
+            return _finish(held, None, mode, crash=EXIT_TERMINATED)
+        except SystemExit as exc:                # Python exits with this code: record exactly it
+            code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+            _finish(held, code, mode, crash=code)
+            raise
+        except Exception as exc:                 # unexpected: its TYPE only (a message can carry a reply or an id)
+            print(f"stopped: unexpected {type(exc).__name__}; cleaning up", file=sys.stderr, flush=True)
+            return _finish(held, None, mode, crash=EXIT_UNEXPECTED)
+        except BaseException:                    # anything else propagates; Python then exits 1, as recorded
+            _finish(held, None, mode, crash=EXIT_UNEXPECTED)
+            raise
+        return _finish(held, rc, mode)
+
+
+#: the exit of a run stopped by an exception, by the ONE rule: what the process really exits with
+EXIT_INTERRUPTED = 130          # SIGINT / KeyboardInterrupt, the shell convention 128 + 2
+EXIT_TERMINATED = 143           # SIGTERM, 128 + 15
+EXIT_UNEXPECTED = 1             # any other exception, as Python exits on an uncaught one
+
+
+class Terminated(BaseException):
+    """SIGTERM, raised in the main thread so the run stops through the one exit point like an interrupt (not an
+    Exception: no `except Exception` on the way can swallow it)."""
+
+
+@contextlib.contextmanager
+def _stop_signals():
+    """For one `run`: SIGTERM raises Terminated (SIGINT already raises KeyboardInterrupt). The previous handlers come
+    back afterwards. Only in the main thread (signal handlers cannot be set elsewhere; there nothing changes)."""
+    import signal
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def term(_signum, _frame):
+        raise Terminated()
+    prev = signal.signal(signal.SIGTERM, term)
     try:
-        rc = body(a, client_factory, held)
-    except BaseException:
-        _finish(held, None, mode, crashed=True)   # even on an exception: every minted id erased, the total printed
-        raise
-    return _finish(held, rc, mode)
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
 
 
-def _finish(held: dict, rc: int | None, mode: str, crashed: bool = False) -> int:
+@contextlib.contextmanager
+def _no_second_stop():
+    """While the exit point cleans up and records, a repeated SIGINT / SIGTERM is ignored, so the cleanup and the
+    record always complete and agree with the exit (each step is bounded; SIGKILL still stops the process)."""
+    import signal
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, h in prev.items():
+            signal.signal(sig, h)
+
+
+def _finish(held: dict, rc: int | None, mode: str, crash: int | None = None) -> int:
     """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`): the end-of-run cleanup
     of EVERY minted id; then the FINAL exit code, computed ONCE (the worse of the body's and the cleanup's, EXIT_RANK;
-    1 on an exception, as Python exits); then that same code is printed with the request total and recorded. So no
-    record can say 0 while the process exits 5."""
-    cli = held.get("cli")
-    end = _end_of_run_cleanup(cli) if cli is not None else None
-    final = 1 if crashed else worst(rc, end)
-    rq = cli.request_counts() if cli is not None and hasattr(cli, "request_counts") else \
-        {"total": 0, "by_route": {}, "chat_turns": 0}
-    rec = held.get("record")
-    if rec is not None:                          # --preflight-only: its one record
-        rec["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
-        rec["requests"], rec["exit"] = rq, final
-        if final == 0:
-            print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
-                  f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
-                  f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
-        _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
-    print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
-    out = held.get("out")
-    if out is not None and Path(out).exists():           # beside results.jsonl, only when the run wrote results
-        _private_write(Path(out).parent / "run_totals.jsonl",
-                       json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
-                                   "requests": rq}) + "\n", append=True)
-    return final
+    on an exception, `crash`: the code the process really exits with); then that same code is printed with the request
+    total and recorded. So no record can say 0 while the process exits 5, or 1 while it exits 130.
+
+    Totals: ONE record per invocation past its client step, in one place per mode. A run: `<out>/run_totals.jsonl`,
+    once its client is built (or none is needed: every case refused before a request), also when no result was written
+    (a refused preflight, a stop before the first case). A
+    `--preflight-only`: its own record in `<out>/preflight.jsonl` (requests + exit), and no run_totals line (the
+    scorer reads run_totals as RUNS). Refused before a client exists (mode, seal, results file, gate, off switch): no
+    totals record: nothing can have been sent, the printed line says 0, and such a refusal leaves nothing on disk."""
+    with _no_second_stop():
+        cli = held.get("cli")
+        end = _end_of_run_cleanup(cli) if cli is not None else None
+        final = crash if crash is not None else worst(rc, end)
+        rq = cli.request_counts() if cli is not None and hasattr(cli, "request_counts") else \
+            {"total": 0, "by_route": {}, "chat_turns": 0}
+        rec = held.get("record")
+        if rec is not None:                          # --preflight-only: its one record, its totals with it
+            rec["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
+            rec["requests"], rec["exit"] = rq, final
+            if final == 0:
+                print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
+                      f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
+                      f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
+            _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
+        print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
+        out = held.get("out")
+        if rec is None and out is not None and held.get("client_step"):      # a run: one totals line, results or not
+            _private_write(Path(out).parent / "run_totals.jsonl",
+                           json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
+                                       "cleanup_exit": end, "requests": rq}) + "\n", append=True)
+        return final
 
 
 #: which exit outranks which when a run ends with two: a possible household write or a route-list breach first, then
@@ -840,6 +910,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
     except live.LiveRunsRefused as exc:
         refuse(exc.reason)
         return LIVE_REFUSED
+    held["client_step"] = True          # a client built (or none needed): from here the run leaves a totals record
     if cli is not None and getattr(cli, "preflight_required", False):
         refused = guarded_preflight(cli)    # before ANY live turn, under a case's box rules; fail closed
         if refused:
@@ -983,18 +1054,18 @@ def _end_of_run_cleanup(cli) -> int | None:
     """At the end of every run, on every exit path: EVERY id this client minted (by the preflight, a case, a case that
     broke before its first turn) goes through the FULL cleanup sequence again (settle, conversations, both forgets,
     users row), whatever its listing shows and whatever happened before. No shortcut on "nothing listed": a user with
-    only memory, or only a users row, is erased too. All ids are processed; the first failure's code is returned."""
-    first: int | None = None
+    only memory, or only a users row, is erased too. All ids are processed; the WORST failure's code is returned."""
+    codes: list[int] = []
     for u in sorted(getattr(cli, "own", ()) or ()):
         clean = cleanup_user(cli, u)
         if clean.get("halt_exit"):
             print(f"HALT during the end-of-run cleanup [{clean.get('halt_reason')}]: {reason_text(clean.get('halt_reason'))}",
                   flush=True)
-            first = first or clean["halt_exit"]
+            codes.append(clean["halt_exit"])
         elif not clean["cleaned"]:
             print(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
-            first = first or CLEANUP_FAILED
-    return first
+            codes.append(CLEANUP_FAILED)
+    return worst(*codes) if codes else None      # the WORST, by the run's own precedence (EXIT_RANK), not the first
 
 
 RUNS_OVERLAP = 2

@@ -59,8 +59,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   test whose fake drifts (`bad_shape` marks a deliberately malformed reply). The real replies are built with the
   service's code in `services/zoe-data/tests/test_zoe_test_reply_contract.py` and the scratch-Postgres preflight file;
   a new parsed field or route needs its entry there first, never a shape from memory.
-- **One exit point.** `run` and `run --preflight-only` both end through `runner._finish` (also on an exception): the
-  end-of-run cleanup, then the final exit code computed once, then that same code printed and recorded.
+- **One exit point.** `run` and `run --preflight-only` both end through `runner._finish` (also on a stop): the
+  end-of-run cleanup, then the final exit code computed once (`runner.worst`, the one precedence, used by the run and
+  the end-of-run cleanup alike), then that same code printed, recorded and exited with (130 SIGINT, 143 SIGTERM, 1 an
+  unexpected exception). `tests/test_stop_signals.py` signals a real runner process to prove it.
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case

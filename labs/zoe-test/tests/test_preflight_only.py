@@ -385,26 +385,25 @@ def test_an_exception_after_a_user_is_minted_still_runs_the_end_cleanup_and_the_
                                                                                       tmp_path, point):
     minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
     _interrupt_at(monkeypatch, point)
-    with pytest.raises(KeyboardInterrupt):
-        run(conv)
+    rc, _cli, _w, _out = run(conv)                                                # caught at the top: no traceback
+    assert rc == runner.EXIT_INTERRUPTED == 130
     each(_end_ok(conv, minted), bool, exactly=len(each(minted, what="minted ids")),
          what="end sequences")                                                    # each got the full sequence
     assert conv.conv.rows == {}                                                   # nothing left behind
     totals = each([ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("requests sent this run: ")],
                   exactly=1, what="total lines")
-    assert totals[0] == f"requests sent this run: {len(conv.log)} (0 chat turns); exit 1"   # 1: as Python exits
+    assert totals[0] == f"requests sent this run: {len(conv.log)} (0 chat turns); exit {rc}"
     rec = each(records(tmp_path / "out"), exactly=1, what="records")
-    assert rec[0]["exit"] == 1 and rec[0]["requests"]["total"] == len(conv.log)
+    assert rec[0]["exit"] == rc and rec[0]["requests"]["total"] == len(conv.log)
 
 
 @pytest.mark.parametrize("point", POINTS)
 def test_negative_control_without_the_one_exit_point_an_exception_leaves_no_cleanup_and_no_total(
         run, monkeypatch, capsys, tmp_path, point):
-    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crashed=False: rc)
+    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crash=None: crash if crash is not None else rc)
     minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
     _interrupt_at(monkeypatch, point)
-    with pytest.raises(KeyboardInterrupt):
-        run(conv)
+    run(conv)
     assert minted and not all(_end_ok(conv, minted))
     assert "requests sent this run: " not in capsys.readouterr().out
     assert not (tmp_path / "out" / "preflight.jsonl").exists()

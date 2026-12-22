@@ -561,7 +561,7 @@ def test_total_on_a_refused_preflight_with_a_client(go, capsys):
     svc = fakeservice.Service(scoped=False)
     rc, _r, cli, out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == runner.LIVE_REFUSED and cli is not None and len(svc.log) > 0
-    _check(svc, capsys, out, record=False, rc=rc)                           # refused before any results file was written
+    _check(svc, capsys, out, rc=rc)                     # no results file, but the client was built: a totals record
 
 
 def test_total_on_a_refusal_without_a_client_is_0(go, monkeypatch, capsys, tmp_path):
@@ -574,6 +574,7 @@ def test_total_on_a_refusal_without_a_client_is_0(go, monkeypatch, capsys, tmp_p
     man.write_text(json.dumps(checks.build_manifest(cases, "t")))
     rc = runner.main(["run", "--sealed", str(sealed), "--manifest", str(man), "--out", str(tmp_path / "o2")])
     assert rc == runner.LIVE_REFUSED and _total(capsys.readouterr().out) == (0, 0) and _total.exit == rc
+    assert not (tmp_path / "o2").exists()                     # refused before a client: no totals record, nothing on disk
 
 
 def test_total_on_an_all_refused_run_is_0(go, capsys):
@@ -600,7 +601,7 @@ def test_total_on_a_hard_stop(go, monkeypatch, capsys):
     svc = fakeservice.Service()
     rc, _r, _c, out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == runner.LIVE_REFUSED                                  # the hard stop meets the preflight itself
-    _check(svc, capsys, out, record=False, rc=rc)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_total_on_the_off_switch_mid_run(go, monkeypatch, capsys, tmp_path):
@@ -617,7 +618,7 @@ def test_total_on_the_off_switch_mid_run(go, monkeypatch, capsys, tmp_path):
 
 
 def test_negative_control_an_exit_path_without_the_total_is_caught(go, monkeypatch, capsys):
-    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crashed=False: rc)   # the exit point skipped
+    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crash=None: rc)   # the exit point skipped
     svc = fakeservice.Service()
     go([CASES["refuse_lie"]], svc)
     with pytest.raises(AssertionError):
@@ -700,3 +701,84 @@ def test_control_a_fake_answering_the_real_shape_passes_the_shape_check():
 
 def test_every_route_the_client_may_send_has_a_recorded_shape():
     each({(m, p) for m, p, _w in live.ROUTES}, lambda r: r in shapes.SHAPES, exactly=9, what="allowed routes")
+
+
+# ── totals: one record per invocation past its client step, one place per mode ───────────────────────────────────
+
+def test_a_run_refused_at_its_preflight_writes_its_totals_without_any_result(go, capsys):
+    svc = fakeservice.Service(scoped=False)
+    rc, _r, _cli, out = go([CASES["refuse_lie"]], svc, preflight=True)
+    assert rc == runner.LIVE_REFUSED and not (out / "results.jsonl").exists()
+    rows = each([json.loads(x) for x in (out / "run_totals.jsonl").read_text().splitlines()], exactly=1,
+                what="totals records")
+    assert rows[0]["exit"] == rc and rows[0]["requests"]["total"] == len(svc.log) > 0
+    _check(svc, capsys, out, rc=rc)
+
+
+def test_preflight_only_keeps_its_totals_in_its_own_record_only(go, capsys):
+    svc = fakeservice.Service()
+    rc, _r, _cli, out = go([], svc, preflight=True, preflight_only=True)
+    assert rc == 0 and not (out / "run_totals.jsonl").exists()          # one place: its own record
+    rec = each([json.loads(x) for x in (out / "preflight.jsonl").read_text().splitlines()], exactly=1, what="records")
+    assert rec[0]["exit"] == rc and rec[0]["requests"]["total"] == len(svc.log) == runner.PREFLIGHT_ONLY_REQUESTS
+    _check(svc, capsys, out, record=False, rc=rc)
+
+
+def test_negative_control_the_old_rule_wrote_no_totals_for_a_refused_preflight(go, monkeypatch, capsys):
+    real = runner._finish
+
+    def old_rule(held, rc, mode, crash=None):
+        if held.get("out") is not None and not Path(held["out"]).exists():
+            held["client_step"] = False                               # the old rule: totals only beside results
+        return real(held, rc, mode, crash)
+    monkeypatch.setattr(runner, "_finish", old_rule)
+    rc, _r, _cli, out = go([CASES["refuse_lie"]], fakeservice.Service(scoped=False), preflight=True)
+    assert rc == runner.LIVE_REFUSED and not (out / "run_totals.jsonl").exists()
+
+
+# ── the end-of-run cleanup reports the WORST failure, by the run's own precedence ────────────────────────────────
+
+END_OUTCOMES = {"ok": {"cleaned": True}, "5": {"cleaned": False, "reason": "users_row_kept"},
+                "4": {"cleaned": False, "halt_exit": 4, "halt_reason": "tripwire_halt"},
+                "7": {"cleaned": False, "halt_exit": 7, "halt_reason": "request_not_allowed"}}
+END_PAIRS = [(x, y) for x in END_OUTCOMES for y in END_OUTCOMES]          # every pair, in both orders
+
+
+def _end_code(monkeypatch, first, second):
+    seq = iter([END_OUTCOMES[first], END_OUTCOMES[second]])
+    monkeypatch.setattr(runner, "cleanup_user", lambda cli, u: dict(next(seq)))
+    return runner._end_of_run_cleanup(type("C", (), {"own": {"zt-a", "zt-b"}})())
+
+
+@pytest.mark.parametrize("first,second", END_PAIRS)
+def test_the_end_of_run_cleanup_reports_the_worst_of_every_pair_in_either_order(monkeypatch, first, second):
+    code = _end_code(monkeypatch, first, second)
+    failed = [int(x) for x in (first, second) if x != "ok"]
+    want = runner.worst(*failed) if failed else None
+    assert code == want
+    assert code == _end_code(monkeypatch, second, first)                          # the order never matters
+    if "ok" not in (first, second) and first != second:
+        assert code == {frozenset("54"): 4, frozenset("57"): 7, frozenset("47"): 7}[frozenset(first + second)]
+
+
+def test_the_end_cleanup_and_the_run_share_one_precedence(go, monkeypatch, capsys):
+    """Two cases end cleanly; the end cleanup fails (5) on the first id, then halts (4) on the second: exit 4, not 5."""
+    real, n = runner.cleanup_user, {"c": 0}
+
+    def ends_with_5_then_4(cli, user):
+        n["c"] += 1
+        out = real(cli, user)
+        return out if n["c"] <= 2 else {**out, **END_OUTCOMES["5" if n["c"] == 3 else "4"]}   # the cases' own: real
+    monkeypatch.setattr(runner, "cleanup_user", ends_with_5_then_4)
+    svc = fakeservice.Service()
+    rc, _r, cli, out = go([CASES["refuse_lie"], CASES["memory_recall"]], svc)
+    assert n["c"] == 4 and rc == runner.HOUSEHOLD_HALT
+    _check(svc, capsys, out, rc=rc)
+
+
+def test_negative_control_first_failure_wins_reports_5_for_a_later_halt(monkeypatch):
+    seq = [END_OUTCOMES["5"], END_OUTCOMES["4"]]
+    first = None
+    for c in seq:
+        first = first or (c.get("halt_exit") or (None if c["cleaned"] else runner.CLEANUP_FAILED))
+    assert first == 5 != _end_code(monkeypatch, "5", "4")

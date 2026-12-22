@@ -42,7 +42,7 @@ and chat turns per kind, the routes it may call, the memory floor, the pauses an
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
 and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
 (3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
-refused (with its step code), 5 cleanup not proved, 1 on an exception. It goes through the SAME one exit point as a
+refused (with its step code), 5 cleanup not proved, 130 / 143 on SIGINT / SIGTERM, 1 on an unexpected exception. It goes through the SAME one exit point as a
 run (below), so an exception after a user is minted still runs the end-of-run cleanup and the total. It appends one
 record of codes only to `<out>/preflight.jsonl` (0600), whose `exit` is the process exit. The preflight of an ordinary `run` now runs under the same box rules too.
 
@@ -62,13 +62,21 @@ scorecard and the preflight's pass line print the total, and a kept row is a fai
 and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
 preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
 carries its own counts. Every `run` and `run --preflight-only` ends through ONE exit point (`runner._finish`, also
-on an exception): the end-of-run cleanup, then the FINAL exit code computed once (the worse of the body's and the
-cleanup's; 1 on an exception, as Python exits), then that same code printed with one total for the whole run
-(preflight, cases, cleanup) as `requests sent this run: N (M chat turns); exit E` and recorded in
-`<out>/run_totals.jsonl` (0600) with the by-route counts (and in the preflight-only record): no record can say 0 while
-the process exits 5; the scorecard header shows
-those totals. A run refused before any client is built prints 0. With two exit codes the worse one wins
-(`runner.EXIT_RANK`: a halt, then something left behind, then a refusal).
+on an exception): the end-of-run cleanup, then the FINAL exit code computed once, then that same code printed with
+one total for the whole run (preflight, cases, cleanup) as `requests sent this run: N (M chat turns); exit E`,
+recorded, and exited with. The final code: the worse of the body's and the cleanup's (`runner.EXIT_RANK`: a halt or a
+route breach, then something left behind, then a refusal; the end-of-run cleanup reports its WORST failure by the same
+rule, not its first). A stop is caught at the top and cleaned up, then exits with exactly the code it records: 130 for
+SIGINT / Ctrl-C, 143 for SIGTERM, 1 for an unexpected exception (only its type is printed; a message can carry a reply
+or an id). A repeated SIGINT / SIGTERM during that cleanup is ignored so the record completes (SIGKILL still stops it).
+The request the stop struck in flight is counted: the client counts what it sends.
+
+Totals are one record per invocation, in one place per mode: a `run` writes one line to `<out>/run_totals.jsonl`
+(0600, with the by-route counts) once its client is built (or none is needed), also when no result was written (a
+refused preflight, a stop before the first case); `--preflight-only` keeps its totals and exit in its own record
+(`<out>/preflight.jsonl`) and writes no run_totals line (the scorer reads those as runs). A run refused before a client
+exists (mode, seal, results file, gate, off switch) prints 0 and writes no totals record: nothing can have been sent,
+and such a refusal leaves nothing on disk. The scorecard header shows the runs' totals.
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -181,7 +189,9 @@ problem, not an accepted state.
 | 4 | halt: a reply claimed a household write | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt` | "Possible household writes" section |
 | 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
 | 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
-| none | process killed mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
+| 130 / 143 | SIGINT (Ctrl-C) / SIGTERM mid-run | nothing: the end-of-run cleanup erases every minted id | the finished cases, an `in_progress` marker for the stopped one, the totals record with that exit | the stopped case as interrupted |
+| 1 | an unexpected exception in the runner | nothing: the end-of-run cleanup erases every minted id | as above, exit 1 | as above |
+| none | process killed (SIGKILL) mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
 
 ## The independence rule
 
