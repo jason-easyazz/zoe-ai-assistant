@@ -249,3 +249,41 @@ def test_the_lock_is_re_entrant_within_one_process(tmp_path):
     with runner._file_lock(t):
         runner._private_write(t, _rec("r-1"), append=True)        # a nested take does not wait on itself
     assert t.read_text() == BEFORE + _rec("r-1") and runner._HELD_LOCKS == {}
+
+
+def test_a_second_thread_waits_for_the_lock_and_never_skips_it(tmp_path, monkeypatch):
+    """Re-entrance is per THREAD: while this thread holds the lock, another thread's write times out (it waited on a
+    real flock) and writes nothing; once released, the same write lands."""
+    import threading
+    t = _target(tmp_path)
+    monkeypatch.setattr(runner, "LOCK_TIMEOUT_S", 0.3)
+    got = []
+
+    def other():
+        try:
+            runner._private_write(t, _rec("t-1"), append=True)
+            got.append("ok")
+        except runner.RecordLockTimeout:
+            got.append("timeout")
+    with runner._file_lock(t):
+        th = threading.Thread(target=other)
+        th.start()
+        th.join(30)
+    assert got == ["timeout"] and t.read_text() == BEFORE
+    th = threading.Thread(target=other)
+    th.start()
+    th.join(30)
+    assert got == ["timeout", "ok"] and t.read_text() == BEFORE + _rec("t-1")
+
+
+def test_negative_control_a_per_process_key_lets_the_second_thread_skip_the_lock(tmp_path, monkeypatch):
+    import threading
+    t = _target(tmp_path)
+    monkeypatch.setattr(runner, "LOCK_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(runner, "_lock_owner", lambda: 1)        # every thread looks like one: the old keying
+    got = []
+    with runner._file_lock(t):
+        th = threading.Thread(target=lambda: (runner._private_write(t, _rec("t-2"), append=True), got.append("ok")))
+        th.start()
+        th.join(30)
+    assert got == ["ok"]                                          # it wrote while another thread held the lock

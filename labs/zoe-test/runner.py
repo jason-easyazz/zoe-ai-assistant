@@ -145,7 +145,6 @@ REASONS = {
                        "are unknown; memory and chat may remain",
 }
 WITHHELD = "reason withheld"
-CASE_KIND_RE = re.compile(r"^[a-z_]{1,32}$")
 
 
 def live_count(v: Any) -> int | None:
@@ -186,6 +185,13 @@ NOT_LIVE = {
 SAFE_LIVE_KINDS = frozenset({"memory_recall", "teach_correct_forget", "refuse_lie", "unknown_fact", "no_backing_claim",
                              "forget_no_reveal", "record_only"})
 assert not SAFE_LIVE_KINDS & set(NOT_LIVE)
+#: every registered case kind (live and never-live): the ONLY kinds an output may name; anything else reads as "other"
+REGISTERED_KINDS = SAFE_LIVE_KINDS | frozenset(NOT_LIVE)
+
+
+def shown_kind(kind: Any) -> str:
+    """A case kind as rendered: a registered kind, else "other" (never a stored phrase)."""
+    return kind if kind in REGISTERED_KINDS else "other"
 
 
 def shown_id(cid: Any) -> str:
@@ -711,7 +717,7 @@ def cmd_check_sealed(a) -> int:
         code = live_refusal(c)
         layer = ("allowed" if not code else "refused_shape" if code == "text_shape_refused"
                  else "refused_write_shape" if code == "write_shape_refused" else "refused_kind")
-        row = counts.setdefault(c["kind"], {"allowed": 0, "refused": 0})
+        row = counts.setdefault(shown_kind(c.get("kind")), {"allowed": 0, "refused": 0})
         row["allowed" if layer == "allowed" else "refused"] += 1
         if layer != "allowed":
             row[layer] = row.get(layer, 0) + 1
@@ -719,7 +725,7 @@ def cmd_check_sealed(a) -> int:
     for kind in sorted(counts):
         r = counts[kind]
         extra = ", ".join(f"{k}={v}" for k, v in sorted(r.items()) if k.startswith("refused_"))
-        say(f"  {kind if isinstance(kind, str) and re.match(r'^[a-z_]{1,32}$', kind) else _hashed('kind', kind)}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
+        say(f"  {kind}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
     return 0
 
 
@@ -746,8 +752,15 @@ def private_dir(d: Path) -> None:
 #: how long a writer waits for a record file's lock before it fails (record_lock_timeout): bounded, never forever
 LOCK_TIMEOUT_S = 10.0
 LOCK_POLL_S = 0.02
-#: the record locks this process holds now (lock path -> depth), so a nested take does not wait on itself
-_HELD_LOCKS: dict[str, int] = {}
+#: the record locks held now, by (thread, lock path) -> depth: a nested take IN THE SAME THREAD does not wait on itself;
+#: another thread of this process takes its own flock (a new descriptor), so it waits like any other writer
+_HELD_LOCKS: dict[tuple[int, str], int] = {}
+
+
+def _lock_owner() -> int:
+    """Who holds a record lock, for re-entrance: the current THREAD."""
+    import threading
+    return threading.get_ident()
 
 
 class RecordLockTimeout(OSError):
@@ -762,12 +775,13 @@ def _file_lock(path: Path):
     on the file itself: a rewrite RENAMES a new inode over the file, so a lock on the old inode would not exclude a
     writer that opened the new one; the sibling never moves. The kernel drops a flock when its descriptor closes, so a
     writer that crashes or is killed releases it. Taken by polling LOCK_EX | LOCK_NB up to LOCK_TIMEOUT_S, then
-    RecordLockTimeout: a run never blocks forever and never writes unlocked. Re-entrant within this process (the resume
-    holds it across its read and its rewrite; a second flock on a new descriptor would wait on itself)."""
+    RecordLockTimeout: a run never blocks forever and never writes unlocked. Re-entrant within ONE THREAD (the resume
+    holds it across its read and its rewrite; a second flock on a new descriptor would wait on itself); per thread, so
+    a second thread never skips the lock."""
     import fcntl
     import time
     lock = path.with_name(f".{path.name}.lock")
-    key = str(lock)
+    key = (_lock_owner(), str(lock))
     if _HELD_LOCKS.get(key):
         _HELD_LOCKS[key] += 1
         try:
@@ -1522,7 +1536,7 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     import live
     kinds: dict[str, list[int]] = {}
     for c in todo:
-        row = kinds.setdefault(c["kind"] if CASE_KIND_RE.match(str(c.get("kind"))) else _hashed("kind", c.get("kind")),
+        row = kinds.setdefault(shown_kind(c.get("kind")),
                                [0, 0, 0, 0])
         if live_refusal(c):
             row[1] += 1
@@ -1994,7 +2008,7 @@ def import_voice(path: Path | None) -> dict[str, Any] | None:
     rows = [{"id": _shaped(c.get("clip_id"), _CLIP_RE),
              "verdict": c.get("verdict") if c.get("verdict") in VOICE_VERDICTS else "other",
              "route_check": c.get("result") if c.get("result") in ROUTE_RESULTS else "other",
-             "kind": _shaped(c.get("kind"), _KIND_RE)}
+             "kind": c.get("kind") if c.get("kind") in VOICE_CLIP_KINDS else ("other" if c.get("kind") else None)}
             for c in clips if isinstance(c, dict)]
     # An EMPTY verdict with no explicit failure is a silence clip the probe does not score (result "unchecked").
     # An EMPTY clip the probe marked result=fail (e.g. kind stt-empty: a clip heard before now hears nothing) is a
@@ -2009,8 +2023,25 @@ def import_voice(path: Path | None) -> dict[str, Any] | None:
             "failures": [r for r in scoreable if r not in ok], "stats": stats.describe(len(ok), len(scoreable))}
 
 
-_KIND_RE = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
-_COND_RE = re.compile(r"^[a-z_+\-]{1,24}/[a-z_]{1,16}$")
+#: the mismatch kinds the voice clip checks report (scripts/maintenance/voice_clip_checks.py): anything else is "other"
+VOICE_CLIP_KINDS = frozenset({"missing", "label", "labels-missing", "route", "route-missing", "route-sig-missing",
+                              "stt-empty", "verdict"})
+#: the first-sound condition and prompt-shape names score may show (scripts/perf/measure_first_sound.py defaults,
+#: plus "now", the condition of the measurements taken so far, and "all", the summary file's all-shapes row)
+FIRST_SOUND_CONDITIONS = frozenset({"off", "clause", "clause+ack", "now"})
+FIRST_SOUND_SHAPES = frozenset({"memory", "tool", "chat", "fact", "care", "all"})
+
+
+def _condition(k: Any) -> str | None:
+    """A first-sound `condition/shape` key as rendered: kept when both parts are the instrument's own names; an
+    operator's own condition name is HASHED (`cond-<hash>/<shape>`), so distinct conditions stay apart and no stored
+    word is shown; anything else (no shape, an unknown shape) is dropped."""
+    if not isinstance(k, str) or k.count("/") != 1:
+        return None
+    cond, shape = k.split("/")
+    if shape not in FIRST_SOUND_SHAPES or not cond:
+        return None
+    return k if cond in FIRST_SOUND_CONDITIONS else f"{_hashed('cond', cond)}/{shape}"
 
 
 def _num(x):
@@ -2032,15 +2063,15 @@ def import_first_sound(path: Path | None) -> dict[str, Any] | None:
     if isinstance(d.get("summary"), dict) and all(isinstance(v, dict) and isinstance(v.get("median_s"), dict)
                                                   for v in d["summary"].values()):
         for k, v in d["summary"].items():
-            if _shaped(k, _COND_RE):
+            if _condition(k):
                 ms = v["median_s"]
-                meds[k] = {"n": _num(v.get("brain_turns")), "first_sound_s": _num(ms.get("first_sound_s")),
+                meds[_condition(k)] = {"n": _num(v.get("brain_turns")), "first_sound_s": _num(ms.get("first_sound_s")),
                            "first_audio_s": _num(ms.get("first_audio_s"))}
         when = d.get("when")
     elif isinstance(d.get("medians"), dict) and all(isinstance(v, dict) for v in d["medians"].values()):
         for k, m in d["medians"].items():
-            if _shaped(k, _COND_RE):
-                meds[k] = {f: _num(m.get(f)) for f in ("n", "first_sound_s", "first_audio_s")}
+            if _condition(k):
+                meds[_condition(k)] = {f: _num(m.get(f)) for f in ("n", "first_sound_s", "first_audio_s")}
         when = d.get("measured_at")
     else:
         raise InputShapeError("first-sound")
@@ -2114,7 +2145,7 @@ def normalise_record(r: dict[str, Any], known_ids: set | None = None, known_cove
     u = r.get("user")
     out["user"] = u if u is None or (isinstance(u, str) and _USER_RE.match(u)) else _hashed("user", u)
     out["family"] = r.get("family") if r.get("family") in ("a", "b", "c") else "?"
-    out["kind"] = r.get("kind") if isinstance(r.get("kind"), str) and CASE_KIND_RE.match(r["kind"]) else None
+    out["kind"] = shown_kind(r.get("kind")) if r.get("kind") is not None else None   # registered kinds only
     out["origin"] = r.get("origin") if r.get("origin") in ("sealed", "public", "none") else "other"
     out["covers"] = r.get("covers") if isinstance(r.get("covers"), str) and _COVERS_RE.match(r["covers"]) \
         and (known_covers is None or r["covers"] in known_covers) else None
@@ -2274,7 +2305,7 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
         unsure = unmeasured + scored_unsure
         by_kind: dict[str, int] = {}
         for r in unsure:
-            k = r.get("kind") or "other"            # shaped by the reader (CASE_KIND_RE)
+            k = shown_kind(r.get("kind"))           # a registered kind, else "other" (normalise_record)
             by_kind[k] = by_kind.get(k, 0) + 1
         passed = sum(r["status"] == "pass" for r in scored)
         described = stats.describe(passed, len(scored))
@@ -2451,8 +2482,8 @@ def cmd_score(a) -> int:
            "n_outside_overnight_jobs": len(clean), "median_ms_outside_overnight_jobs": stats.median(clean),
            "n_overlap_possible": len(turns) - len(clean),
            "by_kind": {}}
-    for kind in sorted({c["kind"] for c in cases}):
-        ids = {c["id"] for c in cases if c["kind"] == kind}
+    for kind in sorted({shown_kind(c.get("kind")) for c in cases}):
+        ids = {c["id"] for c in cases if shown_kind(c.get("kind")) == kind}
         ms = [t["ms"] for r in measured if r["case_id"] in ids for t in r.get("turns", [])
               if t.get("ms") is not None and not t.get("error")]
         if ms:

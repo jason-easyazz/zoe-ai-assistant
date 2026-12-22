@@ -108,7 +108,8 @@ guarded writer (`runner._write_record`): a write that raises never replaces an o
 keeps its code and reason, the failure is kept as an `unrecorded` note in the run's totals record (which record, the
 error's type, the decided status / reason / exit: codes only), and the run stops with `worst(outcome, 5)`: a
 household halt stays 4, and the scorer still lists it (source `unrecorded`). A case whose marker cannot be written is
-sent nothing. Every record write holds ONE per-file lock (`runner._file_lock`) from before its size snapshot until after its
+sent nothing. Every record write holds ONE per-file lock (`runner._file_lock`; re-entrant within one thread only, so another
+thread of the same process waits on its own flock like any other writer) from before its size snapshot until after its
 close or cut-back (and around a rewrite's temp write and rename): `flock` on a sibling `.<name>.lock` (0600), because a
 rewrite renames a new inode over the file and a lock on the file itself would not exclude a writer of the new one. The
 kernel drops it when the holder's descriptor closes, also on a crash or kill. So two runs sharing an out directory
@@ -545,10 +546,15 @@ writes, and the count of public results. The voice replay counts a clip the prob
 scored. Every results record is passed through one normaliser (`runner.normalise_record`), and every run_totals
 record through another (`runner.normalise_totals`: only the fields the scorer reads; record kinds from
 `RECORD_KINDS` else `other`, error types from `WRITE_ERRORS` else `other`, codes from REASONS, counts and exits as
-ints), when it is read, so no stored value reaches a scorecard or stdout unshaped (`tests/test_rendered_fields.py`
-plants a canary in every field of an old- and a new-format file, one at a time). Case ids and `covers` must be the
-sealed set's or the committed public examples' (else hashed / dropped); the pass label is the one field guarded by
-its shape only. In results: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
+ints), when it is read, so no stored value reaches a scorecard or stdout unshaped. Every field passes a fixed
+vocabulary (codes, statuses, kinds: `REGISTERED_KINDS` else `other`, record kinds, error types, check names, trace
+and cleanup keys, the known case ids and covers, voice clip kinds, first-sound condition names: an operator's own
+condition name is hashed) or a type (counts, exits, flags, latencies), or a shape over a closed alphabet that cannot
+spell a phrase (hex revisions and clip ids, `demo_ztest_<8 hex>` user ids, digit timestamps). The ONE exception is
+the pass label: it is OPERATOR INPUT (`--label`), rendered as given when it fits `[a-z0-9-]{1,32}` (else
+`label-<hash>`), so choose labels that say nothing private. `tests/test_rendered_fields.py` proves this field by field
+over a fixture matrix that reaches every section of the scorecard: each field first shows its known-good value
+rendering (or is declared not rendered), then a canary in it reaches no output. In results: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
 (fixed set), made-up user ids (`demo_ztest_<8 hex>`, else hashed), families, origins, `covers`, revisions (hex),
 check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write (no newline after it, whether or not it parses) is read up to that line; the cut is reported
 under NOT CLEANED UP and never scored (a resume replaces the partial line by an interrupted-write marker and re-runs
