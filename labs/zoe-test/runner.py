@@ -896,10 +896,10 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     print("routes it may call (live.ROUTES; anything else is refused before it is sent):")
     for m, p, where in live.ROUTES:
         print(f"  {m} {p}  (acting id in the {where})")
-    print(f"box rules: memory floor {live.MIN_MEM_MB} MiB (waits below it); night_busy voice and test; waits while a "
-          f"voice probe runs or a deploy holds {live.DEPLOY_LOCK}; pauses {live.PAUSE_FROM:%H:%M}-"
-          f"{live.RESUME_EARLIEST:%H:%M} and while zoe-dreaming runs; hard stop {live.HARD_STOP:%H:%M}-07:00; takes "
-          f"{live.LANE_LOCK} per case and {live.HARNESS_LOCK} per turn")
+    print(f"box rules (live.QUIET, checked before every case; memory floor {live.MIN_MEM_MB} MiB):")
+    for q in live.QUIET:
+        print(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}")
+    print(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
     print("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
           "that cannot prove that stops with exit 5; the off-switch file stops a run between cases")
     print("first contact: `run --preflight-only` runs exactly the preflight (14 requests, no chat turn, no case) and its "

@@ -8,7 +8,10 @@ Autouse, for every test in this directory:
 * the manual off switch points at this test's own temp directory, so the owner's real switch file never changes a
   result and no test can create it.
 * the box waits are no-ops (`wait_for_quiet` True, the lane lock and the per-turn guard empty): they read the real
-  box (night_busy, memory, systemd) and can sleep for minutes. A test of the waits patches them itself."""
+  box (night_busy, memory, systemd) and can sleep for minutes. A test of the waits opts back in to the REAL functions
+  (captured here as REAL_WAIT_FOR_QUIET, REAL_LANE_LOCK, REAL_TURN_GUARD) and injects every probe; every DEFAULT probe
+  (clock, sleep, night_busy, voice probe, deploy lock, dreaming, memory) raises RealNetworkInTest, so a probe a test
+  forgot to inject can never read or wait on the real box."""
 import contextlib
 import sys
 import urllib.request
@@ -21,7 +24,16 @@ import live  # noqa: E402
 
 
 class RealNetworkInTest(BaseException):
-    """A lab test tried to reach the real service, or to read its token."""
+    """A lab test tried to reach the real service, or to read its token, or to read the real box."""
+
+
+REAL_WAIT_FOR_QUIET, REAL_LANE_LOCK, REAL_TURN_GUARD = live.wait_for_quiet, live.lane_lock, live.turn_guard
+
+
+def _real_box(name):
+    def refuse(*_a, **_k):
+        raise RealNetworkInTest(f"a lab test tried to read the real box: probe {name!r} was not injected")
+    return refuse
 
 
 @pytest.fixture(autouse=True)
@@ -35,7 +47,8 @@ def _never_the_real_box(monkeypatch, tmp_path):
     monkeypatch.setattr(urllib.request, "urlopen", refuse)
     monkeypatch.setattr(live, "_token", no_token)
     monkeypatch.setattr(live, "OFF_SWITCH", tmp_path / "zoe-test-LIVE_OFF")
-    monkeypatch.setattr(live, "wait_for_quiet", lambda log=print: True)
+    monkeypatch.setattr(live, "DEFAULT_PROBES", {k: _real_box(k) for k in live.DEFAULT_PROBES})
+    monkeypatch.setattr(live, "wait_for_quiet", lambda log=print, probes=None: True)
     monkeypatch.setattr(live, "lane_lock", contextlib.nullcontext)
     monkeypatch.setattr(live, "turn_guard", contextlib.nullcontext)
     yield

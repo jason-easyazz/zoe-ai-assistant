@@ -453,10 +453,22 @@ def test_a_tampered_set_is_a_mismatch_not_retired(tmp_path, capsys):
     assert got == ["seal_mismatch"] and "seal_retired" not in got
 
 
-def test_the_spent_set_is_the_one_retired_and_the_repo_manifest_is_not_it():
-    assert "958f601c103859a1c964921efccadbb378b89938643a390b179273f3d79d5827" in runner.RETIRED_SETS
-    repo = json.loads((Path(runner.__file__).parent / "manifest.json").read_text())
-    assert repo["set_sha256"] not in runner.RETIRED_SETS and repo["count"] == len(repo["cases"]) >= 120
+def test_the_spent_set_is_the_one_retired_and_the_repo_manifest_is_not_it(tmp_path):
+    spent = "958f601c103859a1c964921efccadbb378b89938643a390b179273f3d79d5827"
+    assert spent in runner.RETIRED_SETS
+    # by behaviour, not only by membership: a manifest naming the spent digest is refused as retired
+    sealed, man, _d = _valid_set(tmp_path, "5")
+    man.write_text(json.dumps({**json.loads(man.read_text()), "set_sha256": spent}))
+    with pytest.raises(runner.SealError) as e:
+        runner.sealed_cases(sealed, man)
+    assert e.value.reason == "seal_retired"
+    # the repo's own manifest is NOT retired: against a set it does not hold it is a plain mismatch, never retired
+    repo_path = Path(runner.__file__).parent / "manifest.json"
+    repo = json.loads(repo_path.read_text())
+    assert repo["count"] == len(repo["cases"]) >= 120
+    with pytest.raises(runner.SealError) as e:
+        runner.sealed_cases(sealed, repo_path)
+    assert e.value.reason == "seal_mismatch"
 
 
 def test_seal_refuses_to_pin_a_retired_set(tmp_path, monkeypatch, capsys):
@@ -514,18 +526,3 @@ def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, caps
     assert digest in text and "unknown_fact: run 1, refused 0, turns 1" in text and "list_add: run 0, refused 1" in text
     assert all(f"{m} {p}" in text for m, p, _w in live.ROUTES) and f"{live.MIN_MEM_MB} MiB" in text
     assert "who founded" not in text and "Bram" not in text and "jam" not in text        # never case text
-
-
-def test_a_held_deploy_lock_makes_the_run_wait(tmp_path, monkeypatch):
-    import fcntl
-    lock = tmp_path / "deploy.lock"
-    monkeypatch.setattr(live, "DEPLOY_LOCK", str(lock))
-    assert live.deploy_running() is False                              # control: nobody holds it
-    with open(lock, "a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)                               # a deploy is moving the live tree
-        assert live.deploy_running() is True
-    assert live.deploy_running() is False
-
-
-def test_the_overnight_overlap_is_a_pause_as_a_whole():
-    assert live.PAUSE_FROM <= live.OVERLAP[0] and live.RESUME_EARLIEST >= live.OVERLAP[1]

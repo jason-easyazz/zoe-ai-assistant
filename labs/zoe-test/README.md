@@ -27,6 +27,14 @@ changes when it runs, apart from the made-up users it creates and then erases.
    `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
    `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
 
+**Box conditions are one registry.** `live.QUIET` lists every condition a case waits on, in check order: `hard_stop`
+(04:15-07:00 local: the run stops, `live_hard_stop`), `overnight_overlap` (02:25-03:15 local), `dreaming`,
+`night_busy_voice`, `night_busy_test`, `voice_probe`, `deploy_lock`, `memory_floor` (30 s pauses; the others 60 s).
+`wait_for_quiet` iterates exactly that list on the box's local clock (`live.local_now`, never UTC), `run --plan`
+prints it, and `tests/test_quiet_waits.py` drives the real `wait_for_quiet` with an injected clock and probes, one test
+per registered condition (a condition without one fails the suite), boundary times, pairs, and a negative control
+per condition.
+
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
 and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
 

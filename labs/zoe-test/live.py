@@ -107,52 +107,74 @@ RESUME_EARLIEST = dt.time(3, 15)   # the whole backup / export / dreaming overla
 OVERLAP = (dt.time(2, 25), dt.time(3, 15))   # backup 02:30, export 02:40, dreaming 02:30 on the live brain
 
 
-def past_hard_stop(now: dt.datetime | None = None) -> bool:
-    t = (now or dt.datetime.now()).time()
-    return HARD_STOP <= t < dt.time(7, 0)
+def local_now() -> dt.datetime:
+    """The box's LOCAL wall-clock time (naive, in the box's own timezone, TZ / /etc/localtime), never UTC: every window
+    below is in local time."""
+    return dt.datetime.now()
+
+
+def probe_running() -> bool:
+    return subprocess.run(["pgrep", "-f", r"[v]oice_regression_probe\.py|[m]easure_voice\.py|[m]easure_tts\.py"],
+                          capture_output=True).returncode == 0
 
 
 def overlap_possible(now: dt.datetime | None = None) -> bool:
-    t = (now or dt.datetime.now()).time()
+    t = (now or local_now()).time()
     return OVERLAP[0] <= t < OVERLAP[1]
 
 
-def wait_for_quiet(log=print) -> bool:
-    """Block until a case may start. False = the hard stop is reached (stop the run)."""
+#: what wait_for_quiet reads, by name; a test injects every one of them (tests/conftest.py makes these raise)
+DEFAULT_PROBES: dict[str, Any] = {
+    "clock": local_now, "sleep": time.sleep, "night_busy_voice": lambda: busy("voice"),
+    "night_busy_test": lambda: busy("test"), "voice_probe": probe_running, "deploy_lock": deploy_running,
+    "dreaming": dreaming_active, "memory_mb": mem_available_mb,
+}
+
+
+@dataclass(frozen=True)
+class Quiet:
+    """One condition a case waits on. `stops`: the run stops instead of waiting (the hard stop, reason
+    live_hard_stop). `held(t, probes)` with t the local time of day."""
+    name: str
+    stops: bool
+    pause_s: int
+    describe: str
+    held: Any
+
+
+#: THE registry of box conditions: wait_for_quiet iterates exactly this, `run --plan` prints exactly this, and
+#: tests/test_quiet_waits.py fails for a condition without its own test. Checked in this order every round.
+QUIET = (
+    Quiet("hard_stop", True, 0, f"the hard stop {HARD_STOP:%H:%M}-07:00 local (the run stops: live_hard_stop)",
+          lambda t, p: HARD_STOP <= t < dt.time(7, 0)),
+    Quiet("overnight_overlap", False, 60,
+          f"the overnight backup / export / dreaming overlap {PAUSE_FROM:%H:%M}-{RESUME_EARLIEST:%H:%M} local",
+          lambda t, p: PAUSE_FROM <= t < RESUME_EARLIEST),
+    Quiet("dreaming", False, 60, "zoe-dreaming.service active", lambda t, p: p["dreaming"]()),
+    Quiet("night_busy_voice", False, 60, "night_busy.sh voice says pause", lambda t, p: p["night_busy_voice"]()),
+    Quiet("night_busy_test", False, 60, "night_busy.sh test says pause", lambda t, p: p["night_busy_test"]()),
+    Quiet("voice_probe", False, 60, "a voice probe is running", lambda t, p: p["voice_probe"]()),
+    Quiet("deploy_lock", False, 60, f"a deploy holds {DEPLOY_LOCK}", lambda t, p: p["deploy_lock"]()),
+    Quiet("memory_floor", False, 30, "MemAvailable is under the memory floor (ZTEST_MIN_MEM_MB, default 1200 MiB)",
+          lambda t, p: p["memory_mb"]() < MIN_MEM_MB),
+)
+HARD_STOP_CODE = "live_hard_stop"
+
+
+def wait_for_quiet(log=print, probes: dict | None = None) -> bool:
+    """Block until a case may start: every round, the FIRST held condition of QUIET is waited on (its pause, then a
+    re-check of all of them). True = may start; False = the hard stop (HARD_STOP_CODE). `probes` replaces any of
+    DEFAULT_PROBES (tests); defaults unchanged."""
+    p = {**DEFAULT_PROBES, **(probes or {})}
     while True:
-        now = dt.datetime.now()
-        if past_hard_stop(now):
+        t = p["clock"]().time()
+        held = next((c for c in QUIET if c.held(t, p)), None)
+        if held is None:
+            return True
+        if held.stops:
             return False
-        t = now.time()
-        if PAUSE_FROM <= t < RESUME_EARLIEST:
-            log("pause: overnight backup/dreaming window; waiting 60s")
-            time.sleep(60)
-            continue
-        if RESUME_EARLIEST <= t < HARD_STOP and dreaming_active():
-            log("pause: zoe-dreaming.service active; waiting 60s")
-            time.sleep(60)
-            while dreaming_active():
-                time.sleep(60)
-            time.sleep(60)
-            continue
-        if busy("voice") or busy("test"):
-            log("box busy (night_busy voice/test); waiting 60s")
-            time.sleep(60)
-            continue
-        if deploy_running():
-            log("a deploy holds the deploy lock; waiting 60s")
-            time.sleep(60)
-            continue
-        if subprocess.run(["pgrep", "-f", r"[v]oice_regression_probe\.py|[m]easure_voice\.py|[m]easure_tts\.py"],
-                          capture_output=True).returncode == 0:
-            log("voice probe running; waiting 60s")
-            time.sleep(60)
-            continue
-        if mem_available_mb() < MIN_MEM_MB:
-            log(f"MemAvailable < {MIN_MEM_MB} MiB; waiting 30s")
-            time.sleep(30)
-            continue
-        return True
+        log(f"pause: {held.describe}; waiting {held.pause_s}s")
+        p["sleep"](held.pause_s)
 
 
 @contextlib.contextmanager
