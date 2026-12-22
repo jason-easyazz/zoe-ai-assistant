@@ -92,11 +92,11 @@ def test_run_records_the_checkout_commit_in_every_result(tmp_path, monkeypatch):
         if "/api/chat/" in url:
             return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
         if "/capture-status" in url:
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if "/for-prompt" in url:
             return 200, shapes.packet("")
         if url.endswith("/forget-synthetic"):
-            return 200, shapes.forget(shapes.user_in(url))
+            return 200, shapes.forget_seen(url)
         return 404, None
     sealed = tmp_path / "s"
     sealed.mkdir()

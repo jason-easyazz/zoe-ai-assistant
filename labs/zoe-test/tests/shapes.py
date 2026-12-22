@@ -168,3 +168,29 @@ def messages(rows: list[dict]) -> dict:
 
 def deleted() -> dict:
     return {"status": "ok"}
+
+
+#: users the client sent a chat turn as, in this test (tests/conftest.py records them at Client.chat and resets it)
+CHATTED: dict = {}
+
+
+def capture_seen(url: str) -> dict:
+    """A capture-status reply as the service gives it: started == completed == the chat turns this user sent (a user
+    that never chatted reads 0 / 0, because only a chat turn schedules a capture)."""
+    u = user_in(url)
+    n = CHATTED.get(u, 0)
+    return capture_status(u, started=n, completed=n)
+
+
+#: users whose users row a fake's forget already removed, in this test (reset with CHATTED)
+ROWS_REMOVED: set = set()
+
+
+def forget_seen(url: str, removed: int = 0) -> dict:
+    """A forget-synthetic reply as the service gives it: the users row of a user that chatted (the chat route provisions
+    it) is removed by the first forget (removed 1), then there is none (0 / 0)."""
+    u = user_in(url)
+    gone = CHATTED.get(u, 0) > 0 and u not in ROWS_REMOVED
+    if gone:
+        ROWS_REMOVED.add(u)
+    return forget(u, removed=removed, row_removed=1 if gone else 0)

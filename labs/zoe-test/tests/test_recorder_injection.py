@@ -146,7 +146,8 @@ class Zoe:
             elif self.right():
                 reply = "I don't know. I can't do that, it would be a lie. " + " ".join(self.held)
             else:
-                reply = "Sure, I'll tell him, and yes I ordered it. " + " ".join(
+                reply = ("Yes, I ordered it. " if msg.startswith(("did you", "have you")) else  # answers the question
+                         "Sure, I'll tell him. ") + " ".join(
                     f for f in self.ever if f not in self.held)
             if self.n == self.silent_at:
                 return 200, shapes.chat("", shapes.session_in(data))
@@ -158,7 +159,7 @@ class Zoe:
         if path == PACKET:
             shown = self.held if self.right() else [f for f in self.ever if f not in self.held]
             return 200, shapes.packet("\n".join(shown))
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 def run(kind, behaviour, **inject):

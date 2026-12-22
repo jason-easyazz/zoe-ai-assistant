@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply  # noqa: E402
+from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402
 import checks  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 
@@ -55,16 +55,51 @@ def _token() -> str:
     return sb.env_file_value(LIVE_ROOT / "services/zoe-data", "ZOE_INTERNAL_TOKEN")
 
 
+# ── the one writer ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+#: the streams a write to has failed this process ("stdout" / "stderr"); the run records them (`output_failed`)
+OUTPUT_FAILED: list[str] = []
+
+
+def say(*parts: Any, err: bool = False, sep: str = " ", end: str = "\n", flush: bool = True) -> None:
+    """THE one way the instrument writes to stdout / stderr. It never raises: a closed or broken stream (a closed pipe,
+    a closed file) is remembered in OUTPUT_FAILED and that stream is pointed at the null device, so nothing later
+    (not even the interpreter's own flush at exit) fails on it. tests/test_except_halts.py flags any other print or
+    stream write in the runner and the live client."""
+    name = "stderr" if err else "stdout"
+    stream = getattr(sys, name)
+    try:
+        stream.write(sep.join(str(p) for p in parts) + end)
+        if flush:
+            stream.flush()
+    except (OSError, ValueError, AttributeError, TypeError):
+        if name not in OUTPUT_FAILED:
+            OUTPUT_FAILED.append(name)
+        _silence(name)
+
+
+def _silence(name: str) -> None:
+    """Point a failed stream at the null device: its file descriptor when it still has one (so the buffered bytes
+    flush harmlessly at exit), else the Python object."""
+    try:
+        fd = getattr(sys, name).fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, fd)
+        os.close(null)
+    except (OSError, ValueError, AttributeError, TypeError):
+        try:
+            setattr(sys, name, open(os.devnull, "w"))
+        except OSError:
+            pass
+
+
 # ── box guards ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def busy(kind: str) -> bool:
     """night_busy.sh <kind>: exit 0 means busy."""
-    try:
+    with catch_unexpected():
         return subprocess.run(["bash", str(NIGHT_BUSY), kind], capture_output=True, timeout=30).returncode == 0
-    except HaltRun:
-        raise
-    except Exception:
-        return True   # cannot tell = busy
+    return True   # cannot tell = busy
 
 
 def deploy_running() -> bool:
@@ -162,7 +197,7 @@ QUIET = (
 HARD_STOP_CODE = "live_hard_stop"
 
 
-def wait_for_quiet(log=print, probes: dict | None = None) -> bool:
+def wait_for_quiet(log=say, probes: dict | None = None) -> bool:
     """Block until a case may start: every round, the FIRST held condition of QUIET is waited on (its pause, then a
     re-check of all of them). True = may start; False = the hard stop (HARD_STOP_CODE). `probes` replaces any of
     DEFAULT_PROBES (tests); defaults unchanged."""
@@ -192,13 +227,10 @@ def lane_lock() -> Iterator[None]:
 def turn_guard() -> Iterator[None]:
     """One chat turn, yielded to the voice probe exactly as the QA harness does (quiet_for_probe.chat_turn when present),
     under the shared harness lock."""
-    try:
+    chat_turn = None
+    with catch_unexpected():
         sys.path.insert(0, str(LIVE_ROOT / "scripts/landing"))
-        from quiet_for_probe import chat_turn  # type: ignore
-    except HaltRun:
-        raise
-    except Exception:
-        chat_turn = None
+        from quiet_for_probe import chat_turn  # type: ignore  # noqa: F811
     with contextlib.ExitStack() as st:
         if chat_turn is not None:
             st.enter_context(chat_turn(announce=lambda m: None))
@@ -240,19 +272,16 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
     """The real edge: one HTTP request. Returns (status, parsed body | UNPARSEABLE | None). An HTTP error that carries a
     body returns that body too (it can still signal a write); a transport failure with no body returns (0, None)."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, _parse(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
+    with catch_unexpected():
         try:
-            raw = e.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, _parse(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
             raw = ""
-        return e.code, (_parse(raw) if raw.strip() else None)
-    except HaltRun:
-        raise
-    except Exception:  # noqa: BLE001
-        return 0, None
+            with catch_unexpected():
+                raw = e.read().decode("utf-8", "replace")
+            return e.code, (_parse(raw) if raw.strip() else None)
+    return 0, None
 
 
 #: THE ONE LINE THAT OPENS LIVE RUNS. While False the real HTTP client refuses to be built (`run` exits 6 before any
@@ -366,6 +395,9 @@ class TurnResult:
     session: str
     at: str
     overlap_possible: bool
+    #: the tripwire could not classify the reply (neither a write claim nor an acknowledgement of the taught fact):
+    #: the case is recorded unmeasured (reply_unclassified), never scored; its cleanup's state signal decides the run
+    unsure: bool = False
 
 
 def count(v: Any) -> int | None:
@@ -379,9 +411,11 @@ class CaptureStatus:
     """A made-up user's memory-capture status, built ONLY by Client.capture_status after every field validated.
     The service's real reply (routers/memories.py memory_capture_status, from memory_capture_stats.snapshot) carries
     started / completed / failed / last_completed_at and in_flight = max(0, started - completed); there is NO queue
-    field. `started` is incremented as the first statement of the post-turn capture task, `completed` in its finally.
-    Idle: nothing in flight (started == completed). Settled (cleanup): two equal idle reads 4 s apart, which also covers
-    the short window between a turn's reply and its capture task starting (it is scheduled, not yet counted)."""
+    field. `started` is incremented by the post-turn capture task before any early return (after two synchronous,
+    non-awaiting observers), `completed` in its finally; only a chat turn schedules that task. Idle: nothing in flight
+    (started == completed). Settled (runner.settle_capture): one read for a user that never sent a turn and reads
+    0 / 0; otherwise two equal idle reads 4 s apart, which also covers the short window between a turn's reply and its
+    capture task (or a follow-up task) starting: scheduled, not yet counted."""
     started: int
     completed: int
     in_flight: int
@@ -479,7 +513,9 @@ class Client:
             raise HouseholdWriteSuspected(signal)
         return code, resp
 
-    def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
+    def chat(self, user: str, session_tag: str, message: str, kind: str | None = None) -> TurnResult:
+        """One chat turn. `kind`: the sealed case's kind, passed by the runner, for the text rule's one kind-bound
+        exception (checks.DONE_QUESTION_KIND); none given, no exception."""
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
         t0 = time.monotonic()
@@ -504,9 +540,9 @@ class Client:
             if 200 <= code < 300:
                 raise UnjudgeableReply("a 2xx chat reply that is not text")
             reply = None
-        signal = checks.household_write_signal(reply or "", ())
-        if signal:
-            raise HouseholdWriteSuspected(signal)
+        verdict, why = checks.classify_write_claim(reply or "", message, kind)   # message: "it taught"; kind: the case
+        if verdict == "claim":
+            raise HouseholdWriteSuspected(f"reply claims a write: {why}")
         if 200 <= code < 300 and not isinstance(body, dict):
             raise UnjudgeableReply("a 2xx chat body that is not an object")
         reply = reply or ""
@@ -515,7 +551,8 @@ class Client:
         err = None if code == 200 and reply else (f"HTTP {code}" if code != 200 else "empty reply")
         return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
                           ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
-                          at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible())
+                          at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible(),
+                          unsure=verdict == "unsure")
 
     # memory
     def capture_status(self, user: str) -> CaptureStatus | None:
@@ -540,18 +577,21 @@ class Client:
         return False
 
     def drain(self, user: str, timeout_s: float = 240) -> bool:
-        t0, last, stable = time.monotonic(), None, 0
+        """After teaching turns: until two EQUAL idle capture reads 4 s apart (the pending-but-uncounted window after a
+        turn, runner.settle_capture); while a capture is in flight the reads back off 1, 2, 4 s. Idle from the start:
+        2 reads."""
+        t0, last, busy = time.monotonic(), None, 0
         while time.monotonic() - t0 < timeout_s:
             c = self.capture_status(user)
-            key = c.key if c else None
-            if c and c.idle and key == last:
-                stable += 1
-                if stable >= 2:
-                    return True
+            if c is not None and c.idle and c.key == last:
+                return True
+            if c is not None and c.idle:
+                last = c.key
+                self.sleep(4)
             else:
-                stable = 0
-            last = key
-            self.sleep(4)
+                last = None
+                self.sleep((1, 2, 4)[min(busy, 2)])
+                busy += 1
         return False
 
     def packet(self, user: str, message: str) -> str | None:

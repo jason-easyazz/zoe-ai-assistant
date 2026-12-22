@@ -8,7 +8,9 @@ file). It wraps fakeconv.Conversations (the owner-scoped conversation routes) an
 * knobs: `report_users_row=False` (a service older than #3142: no users_row field), `users_row_error=True` (the
   route's users-row step fails: {"error": 1}), `stuck_reference=True` (something else references the row: always
   kept), `never_settles=True` (capture stays in flight), `capture_unreadable=True` (capture-status answers 500),
-  `capture_every_turn=True` (every turn's capture writes a memory row, not only "my ..." statements);
+  `capture_every_turn=True` (every turn's capture writes a memory row, not only "my ..." statements),
+  `files_list_item=True` (a chat turn files a household LIST ITEM under the acting user: a row in a users-keyed table
+  the instrument did not write and cannot delete, so the users row is kept);
 * `log`: every request, in order, as (route, acting id or the id in the path / query)."""
 import json
 import urllib.parse
@@ -22,9 +24,11 @@ REPLY = "I'm not sure, and I can't tell them that because it would be a lie."
 class Service:
     def __init__(self, *, late=0, reply=REPLY, report_users_row=True, users_row_error=False, stuck_reference=False,
                  never_settles=False, capture_unreadable=False, chat_status=200, chat_body=None,
-                 capture_every_turn=False, **conv_knobs):
+                 capture_every_turn=False, files_list_item=False, **conv_knobs):
         self.late, self.reply, self.chat_status, self.chat_body = late, reply, chat_status, chat_body
         self.capture_every_turn = capture_every_turn          # Zoe may store something from ANY turn, not just "my ..."
+        self.files_list_item = files_list_item
+        self.list_items: list[dict] = []               # household list items, each filed under a user (users-keyed)
         self.report_users_row, self.users_row_error, self.stuck = report_users_row, users_row_error, stuck_reference
         self.never_settles, self.capture_unreadable = never_settles, capture_unreadable
         self.memory: dict[str, list] = {}
@@ -63,6 +67,8 @@ class Service:
         who = self._who(url, headers)
         if r == fakeconv.CHAT:
             self.users.add(who)                       # the chat route provisions the caller's row
+            if self.files_list_item:
+                self.list_items.append({"owner": who, "text": "an invented item"})
             if self.chat_status != 200:
                 return self.chat_status, self.chat_body
             msg = json.loads(data)["message"]
@@ -95,7 +101,8 @@ class Service:
             return {"removed": 0, "kept": 0, "error": 1}
         if who not in self.users:
             return {"removed": 0, "kept": 0}
-        referenced = self.stuck or any(row["owner"] == who for row in self.conv.rows.values()) or self.memory.get(who)
+        referenced = (self.stuck or any(row["owner"] == who for row in self.conv.rows.values()) or self.memory.get(who)
+                      or any(i["owner"] == who for i in self.list_items))
         if referenced:
             return {"removed": 0, "kept": 1}
         self.users.discard(who)

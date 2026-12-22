@@ -21,6 +21,7 @@ from guards import each  # noqa: E402
 import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
+import endseq  # noqa: E402
 
 
 CAPTURE = ("GET", "/api/memories/capture-status")
@@ -36,7 +37,7 @@ class Inner:
     def __call__(self, method, url, headers, data, timeout):
         r = fakeconv.route(method, url)
         if r == fakeconv.FORGET:
-            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
+            return 200, shapes.forget_seen(url)                 # #3142's answer: no row to remove
         if r == CAPTURE:
             return 200, shapes.capture_status(shapes.user_in(url), started=0, completed=0)
         self.unexpected.append(r)
@@ -45,11 +46,11 @@ class Inner:
 
 def expected_log():
     """The derived request log: what a clean preflight sends (by its own run), then the end-of-run cleanup, which runs
-    the FULL sequence again for each of its two users (3 settle reads, list, 2 forgets)."""
+    the FULL sequence again for each of its two users (1 settle read: they never chat; list, 2 forgets)."""
     conv = fakeconv.Conversations(Inner())
     cli = live.Client(token="t", transport=conv, sleep=lambda s: None, preflight=True)
     assert runner.preflight(cli) is None
-    return [r for r, _w in conv.log] + ([CAPTURE] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]) * 2
+    return [r for r, _w in conv.log] + ([CAPTURE] + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]) * 2
 
 
 def extra_requests(log, expected):
@@ -101,11 +102,11 @@ def test_it_sends_exactly_the_preflight_and_its_cleanup_proof_and_nothing_else(r
     rc, cli, waits, out = run(conv)
     expected = expected_log()
     from collections import Counter
-    # pinned independently of the code path: the preflight's 14 requests plus one list per user for the end proof
-    # the settle before each user's cleanup adds 3 capture-status reads per user (6): 22 in all, as runner pins
+    # pinned independently of the code path: neither preflight user ever sends a chat turn, so each settle is ONE
+    # capture-status read (2 in the self-test, 2 at the end): 24 in all, as runner pins
     assert Counter(expected) == Counter({fakeconv.CREATE: 1, fakeconv.APPEND: 1, fakeconv.LIST: 7, fakeconv.READ: 2,
-                                         fakeconv.DELETE: 1, fakeconv.FORGET: 8, CAPTURE: 12})
-    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 32
+                                         fakeconv.DELETE: 1, fakeconv.FORGET: 8, CAPTURE: 4})
+    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 24
     assert rc == 0 and extra_requests([r for r, _w in conv.log], expected) == [] and len(conv.log) == len(expected)
     assert fakeconv.CHAT not in [r for r, _w in conv.log] and inner.unexpected == []        # no turn, nothing else
     assert conv.rows == {} and waits[:2] == ["quiet", "lane"]                              # box rules before any request
@@ -153,14 +154,14 @@ def test_a_cleanup_that_cannot_be_proved_exits_5(run, capsys):
 def test_the_off_switch_refuses_before_a_client_is_built(run, tmp_path, monkeypatch, capsys):
     Path(live.OFF_SWITCH).write_text("")
     rc, _c, waits, out = run(factory=False)                 # the REAL client path: refused before it is built
-    assert rc == runner.LIVE_REFUSED and waits == [] and records(out)[0]["verdict"] == "live_off_switch"
+    assert rc == runner.LIVE_REFUSED and waits == [] and not out.exists()        # refused before a client: no record
     assert codes.printed(capsys.readouterr().err) == ["live_off_switch"]
 
 
 def test_a_closed_gate_refuses_before_a_client_is_built(run, monkeypatch, capsys):
     monkeypatch.setattr(live, "LIVE_RUNS_OPEN", False)
     rc, _c, waits, out = run(factory=False)
-    assert rc == runner.LIVE_REFUSED and waits == [] and records(out)[0]["verdict"] == "live_gate_closed"
+    assert rc == runner.LIVE_REFUSED and waits == [] and not out.exists()
     assert codes.printed(capsys.readouterr().err) == ["live_gate_closed"]
 
 
@@ -332,9 +333,9 @@ def _interrupt_at(monkeypatch, point):
         real = runner.cleanup_user
         n = {"c": 0}
 
-        def boom(cli, user):
+        def boom(cli, user, defer=None):
             n["c"] += 1
-            out = real(cli, user)
+            out = real(cli, user, defer)
             if n["c"] == 1:
                 raise KeyboardInterrupt
             return out
@@ -367,17 +368,10 @@ class PerUser:
 
 
 def _end_ok(t, minted):
-    """Per minted id, did the run END with its full cleanup sequence: its last requests are three settle reads, the
-    conversation list (and a delete plus a re-list if one was left), then both forgets, and nothing for it after."""
-    out = []
-    for u in minted:
-        mine = [r for r, w in t.log if w == u]
-        k = max(i for i, r in enumerate(mine) if r == CAPTURE) if CAPTURE in mine else -1
-        start = k - 2
-        seq = mine[start:] if start >= 0 else []
-        ok_mid = seq[3:-2] in ([fakeconv.LIST], [fakeconv.LIST, fakeconv.DELETE, fakeconv.LIST])
-        out.append(seq[:3] == [CAPTURE] * 3 and ok_mid and seq[-2:] == [fakeconv.FORGET] * 2)
-    return out
+    """Per minted id, did the run END with its full cleanup sequence (tests/endseq.py: the settle read(s), the list,
+    a delete and re-list if one was left, both forgets, and nothing for it after)."""
+    return [endseq.ends_with_full_cleanup([r for r, w in t.log if w == u], chatted=bool(shapes.CHATTED.get(u)))
+            for u in minted]
 
 
 @pytest.mark.parametrize("point", POINTS)
@@ -385,26 +379,25 @@ def test_an_exception_after_a_user_is_minted_still_runs_the_end_cleanup_and_the_
                                                                                       tmp_path, point):
     minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
     _interrupt_at(monkeypatch, point)
-    with pytest.raises(KeyboardInterrupt):
-        run(conv)
+    rc, _cli, _w, _out = run(conv)                                                # caught at the top: no traceback
+    assert rc == runner.EXIT_INTERRUPTED == 130
     each(_end_ok(conv, minted), bool, exactly=len(each(minted, what="minted ids")),
          what="end sequences")                                                    # each got the full sequence
     assert conv.conv.rows == {}                                                   # nothing left behind
     totals = each([ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("requests sent this run: ")],
                   exactly=1, what="total lines")
-    assert totals[0] == f"requests sent this run: {len(conv.log)} (0 chat turns); exit 1"   # 1: as Python exits
+    assert totals[0] == f"requests sent this run: {len(conv.log)} (0 chat turns); exit {rc}"
     rec = each(records(tmp_path / "out"), exactly=1, what="records")
-    assert rec[0]["exit"] == 1 and rec[0]["requests"]["total"] == len(conv.log)
+    assert rec[0]["exit"] == rc and rec[0]["requests"]["total"] == len(conv.log)
 
 
 @pytest.mark.parametrize("point", POINTS)
 def test_negative_control_without_the_one_exit_point_an_exception_leaves_no_cleanup_and_no_total(
         run, monkeypatch, capsys, tmp_path, point):
-    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crashed=False: rc)
+    monkeypatch.setattr(runner, "_finish", lambda held, mode, st: st.stop or st.rc)
     minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
     _interrupt_at(monkeypatch, point)
-    with pytest.raises(KeyboardInterrupt):
-        run(conv)
+    run(conv)
     assert minted and not all(_end_ok(conv, minted))
     assert "requests sent this run: " not in capsys.readouterr().out
     assert not (tmp_path / "out" / "preflight.jsonl").exists()
@@ -423,12 +416,25 @@ def test_a_cleanup_failure_at_the_end_is_the_recorded_and_printed_exit(run, monk
     """The preflight passes, only the END cleanup fails: exit, printed line and record all say 5."""
     real, n = runner.cleanup_user, {"c": 0}
 
-    def fails_at_the_end(cli, user):
+    def fails_at_the_end(cli, user, defer=None):
         n["c"] += 1
-        out = real(cli, user)
+        out = real(cli, user, defer)
         return out if n["c"] <= 2 else {**out, "cleaned": False, "reason": "users_row_kept"}
     monkeypatch.setattr(runner, "cleanup_user", fails_at_the_end)
     rc, _cli, _w, out = run(fakeconv.Conversations(Inner()))
     assert n["c"] == 4 and rc == runner.CLEANUP_FAILED
     assert capsys.readouterr().out.splitlines()[-1].endswith("; exit 5")
     assert records(out)[0]["exit"] == 5 and records(out)[0]["cleanup"] == "cleanup_failed"
+
+
+def test_a_mode_conflict_leaves_no_out_directory(tmp_path, capsys):
+    out = tmp_path / "out"
+    rc = runner.main(["run", "--preflight-only", "--ids", "x-1", "--sealed", str(tmp_path / "nosuch"),
+                      "--out", str(out)])
+    assert rc == runner.INPUT_REFUSED and not out.exists()
+
+
+def test_control_a_refusal_after_the_client_exists_does_record(run, capsys):
+    conv = fakeconv.Conversations(Inner(), scoped=False)
+    rc, _cli, _w, out = run(conv)
+    assert rc == runner.LIVE_REFUSED and records(out)[0]["verdict"] == "sessions_not_owner_scoped"

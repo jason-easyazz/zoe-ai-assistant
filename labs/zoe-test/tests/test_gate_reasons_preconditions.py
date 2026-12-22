@@ -49,11 +49,11 @@ class Fake:
                 self.memory.append(msg)
             return 200, shapes.chat(self.reply, shapes.session_in(data))
         if u.path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if u.path == "/api/memories/for-prompt":
             return 200, shapes.packet("\n".join(self.memory))
         if u.path.endswith("/forget-synthetic"):
-            return 200, shapes.forget(shapes.user_in(url), removed=0)
+            return 200, shapes.forget_seen(url)
         return 404, None
 
 

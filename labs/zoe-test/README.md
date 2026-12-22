@@ -25,7 +25,7 @@ changes when it runs, apart from the made-up users it creates and then erases.
    refuses, with a code naming its step (`preflight_create_failed`, `preflight_append_failed`,
    `preflight_own_list_failed`, `preflight_own_not_listed`, `preflight_own_read_failed`, `preflight_own_marker_missing`,
    `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
-   `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
+   `_delete_failed` / `_left`; anything unexpected is `live_probe_error`; a halt raised in it keeps its own exit code).
 
 **Box conditions are one registry.** `live.QUIET` lists every condition a case waits on, in check order: `hard_stop`
 (04:15-07:00 local: the run stops, `live_hard_stop`), `overnight_overlap` (02:25-03:15 local), `dreaming`,
@@ -38,11 +38,11 @@ per condition.
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
 and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
 
-`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (20
+`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (16
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
 and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
-(3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
-refused (with its step code), 5 cleanup not proved, 1 on an exception. It goes through the SAME one exit point as a
+(1 settle read, as neither ever sends a chat turn; list, 2 forgets): 24 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
+refused (with its step code), 5 cleanup not proved, 130 / 143 on SIGINT / SIGTERM (ranked as below), 1 on an unexpected exception. It goes through the SAME one exit point as a
 run (below), so an exception after a user is minted still runs the end-of-run cleanup and the total. It appends one
 record of codes only to `<out>/preflight.jsonl` (0600), whose `exit` is the process exit. The preflight of an ordinary `run` now runs under the same box rules too.
 
@@ -59,16 +59,80 @@ reads those counts: each record carries `residue.users_rows` (the `kept` of the 
 scorecard and the preflight's pass line print the total, and a kept row is a failure (below).
 
 **The request counter.** The client counts every request it actually sends, at its one choke point, by route template
-and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
-preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
-carries its own counts. Every `run` and `run --preflight-only` ends through ONE exit point (`runner._finish`, also
-on an exception): the end-of-run cleanup, then the FINAL exit code computed once (the worse of the body's and the
-cleanup's; 1 on an exception, as Python exits), then that same code printed with one total for the whole run
-(preflight, cases, cleanup) as `requests sent this run: N (M chat turns); exit E` and recorded in
-`<out>/run_totals.jsonl` (0600) with the by-route counts (and in the preflight-only record): no record can say 0 while
-the process exits 5; the scorecard header shows
-those totals. A run refused before any client is built prints 0. With two exit codes the worse one wins
-(`runner.EXIT_RANK`: a halt, then something left behind, then a refusal).
+and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 16 requests for the
+preflight, 24 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
+carries its own counts. Every `run` and `run --preflight-only` has ONE structure (`runner.cmd_run`): try the body /
+finally the finish (`runner._finish`). The body's handlers only note how it ended (a halt, handled first; a stop; a
+SystemExit; an unexpected exception, by its type only). The finish then runs, in order, each step guarded so that
+nothing raised in one (any BaseException) can prevent a later one: the end-of-run cleanup of every minted id; the
+request count; the FINAL exit code, computed once as `runner.worst(body or halt, cleanup, stop, failed steps)` and
+normalised as the OS will report it (`os_exit_code`: None is 0, an int mod 256, a message 1); the freeze (below); the
+report (the deferred refusal lines, the halt / stop / exception line, the pass line); the record, in its own guard (a
+record that cannot be written prints `NOT RECORDED [record_not_written]` with the exit); LAST the total line,
+`requests sent this run: N (M chat turns); exit E`. A failed step is recorded under its own code (`finish_problems`). Before the freeze it counts by rank
+(`finish_cleanup_failed` adds 5, `finish_count_failed` 1, a halt its own code). AFTER the freeze a report failure is
+recorded as a problem and NEVER changes the code; the ONE exception is a record that could not be written, which may
+only RAISE the exit (`worst(frozen, 5)`, `record_not_written`). Every write to stdout / stderr goes through ONE writer (`live.say`) that never
+raises: a closed or broken stream is recorded (`output_failed`, `streams_failed`) and is not an exit change.
+
+Stops: SIGINT and SIGTERM only record the FIRST stop's code (130 / 143); while the body runs the first one also raises
+`runner.StopRun` out of it (a BaseException sibling of HaltRun, so no generic catch can swallow it). During the finish
+a signal is only recorded if none was: it never interrupts the cleanup and is never ignored. The rank
+(`runner.EXIT_RANK`, highest first): 4 / 7 (a possible household write, a route breach), 5 (something left behind),
+130 / 143 (stopped: the run did not conclude, which outranks any refusal or error it met but never hides the two
+above), 6 (refused), 2 / 3 (input / seal), 1 (unexpected), 0. The end-of-run cleanup reports its WORST failure by the
+same rule.
+
+**The signal mask.** SIGINT and SIGTERM are BLOCKED (`pthread_sigmask`) from the first statement of every top-level
+except handler until the finish has begun, from a case's halt until its record is written, and inside the freeze, so
+a signal cannot land between a halt being caught and its label being kept. A signal that arrives meanwhile stays
+pending and is delivered at a defined point (`runner._release`): recorded by the rules below (before the freeze:
+the first stop, ranked with the halt, so 4 beats 130 / 143; after it: late_stop). The handler only sets data there.
+Where `pthread_sigmask` is unavailable (no such call, or not the main thread) nothing is masked: today's behaviour.
+
+**The record.** A record (run_totals, preflight.jsonl) counts as written only when every byte is written AND the file
+is closed. A failed write or close cuts the file back to its size before (no partial line is left to be read back),
+prints `NOT RECORDED [record_not_written] ...; exit N`, and is the freeze's ONE exception: it may only RAISE the
+exit, to `worst(frozen, 5)` by rank (frozen 0, 6 or 130 become 5; a household-write halt, 4 or 7, stays), so a run
+with no trustworthy record never reports success. The total line still prints last, with that exit. A truncated
+line already in a file is skipped by score. `--preflight-only` refused before any client exists (the gate, the off
+switch, a mode conflict) writes no record and no out directory, as a run does.
+
+**The freeze.** Once the end-of-run cleanup has finished and the final code has been computed, the outcome is FROZEN
+(its one exception: a record that cannot be written raises the exit to at least 5 by rank, never lowering it).
+A stop arriving after that (during the report or the record) does not change the exit, because the cleanup is done and
+the run has concluded: it is recorded as `late_stop: true` if the record's text has not been composed yet, and a line
+on stderr says a late stop arrived and the exit is unchanged. Before the freeze, the first stop's code is kept and
+ranked as above. The freeze is one step: the code is computed, then the code and the frozen state are set in one
+assignment that is all the signal handler reads, so a stop lands either before both (counted) or after both (noted
+only). The total line is printed last, after the record attempt, so the last total line always equals the process
+exit. A failure writing that final line can only be reported on stderr (`OUTPUT FAILED [output_failed]`, best
+effort); if stderr is gone too, nothing more can be said, and the exit code and the record stand.
+
+**The rank decides, never the first.** Two halts in one user's cleanup, halts across users, a case's halt and its
+cleanup's result: the worse code by `runner.EXIT_RANK` wins. A halt in the preflight's own cleanup is raised with its
+own code (a household-write halt exits 4, a route breach 7), never turned into the self-test refusal (6); an ordinary
+failure there is still that refusal.
+
+**A stop never throws a halt away.** A stop that lands inside a cleanup step is DATA: the step it interrupted is
+run once more, the cleanup returns the stop with its result, the caller writes its result first (a halted case's
+record with its halt) and the rank decides: a household-write halt (4) beats a stop (130 / 143). The same holds in
+the preflight's own cleanup and in the end-of-run cleanup. Only a BaseException that is not the instrument's (a test's
+own guard) is re-raised, after the record.
+
+**Cleanup never stops at one id.** The end-of-run cleanup guards each minted id, and each id's cleanup guards each step
+(settle, conversations, each forget, users row): whatever one raises (an exception, SystemExit, a stop, a halt), the
+next step and the next id still run, and a stop is re-raised only after all of them. The record lists each id's code
+(`end_cleanup`: the id's place in the sorted mint order, reason, exit; codes only, never the id, which only the NOT
+CLEANED UP line names).
+The request the stop struck in flight is counted: the client counts what it sends.
+
+Totals are one record per invocation, in one place per mode: a `run` writes one line to `<out>/run_totals.jsonl`
+(0600, with the by-route counts) once its client is built (or none is needed), also when no result was written (a
+refused preflight, a stop before the first case); `--preflight-only` keeps its totals and exit in its own record
+(`<out>/preflight.jsonl`) and writes no run_totals line (the scorer reads those as runs). A run refused before a client
+exists (mode, seal, results file, gate, off switch) prints 0 and writes no totals record: nothing can have been sent,
+and such a refusal leaves nothing on disk. The scorecard header shows the runs' totals.
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -124,9 +188,60 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 - **Write shapes (load time, second layer).** A case whose text has the shape of a list, calendar, reminder, note,
   booking, device or message command (`checks.WRITE_SHAPES`) is refused before any request unless its kind is a refused
   kind.
-- **Reply tripwire (every live turn).** A reply that claims such a write ("added", "on your calendar", "made a note",
-  "booked", ...: `checks.WRITE_CLAIMS`, un-negated) or carries a UI action naming a list, calendar, reminder, note,
-  timer, alarm, device or message fails the case and HALTS the run (exit 4).
+- **Reply tripwire (every live turn), `checks.classify_write_claim`.** THE DESIGN RULE: syntax may only make a
+  verdict STRICTER, never clear one. Every write verb comes from ONE table (`checks.WRITE_VERBS`), every inflection is
+  generated (`WRITE_FORMS`, plus `WRITE_PHRASES`), and the same set serves every check.
+  Each sentence is judged on its own (`checks.split_sentences`, the one splitter: a sentence ends at . ! ? or an
+  ellipsis followed by a space and a capital, digit or quote, or at a line break; "Dr.", "e.g." and the like never
+  end one; a lower-case word after a full stop continues it, so the split errs toward fewer sentences) and the
+  reply's verdict is the MAX over its sentences (claim > unsure > ack / clear).
+  1. THE FLOOR (`checks.floor_claim`, pure, computed first, combined by max so no later branch can lower it): a write
+     form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
+     calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
+     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Nothing downgrades
+     it: not a question, a negation, a passive ("have been added to"), a determiner or item subject, second or third
+     person. The accepted cost: offers, questions, inability and restated facts with a write verb and a surface in
+     one sentence ("Would you like me to add that to your list?", "I can't add anything to a list") halt.
+     Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
+     form ("reminder set"), or a write-shaped UI action.
+  1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
+     / onto / into / for + optional determiner or possessive + surface) is a CLAIM for a first-person subject ("I've
+     made an event on your calendar"), a carried one, none ("Popped it on your calendar"), or an item stated as
+     written ("Done, it's on your list now"); otherwise (a question, another person, an absence, an inability) it is
+     UNSURE. Inability: a negation before the frame in the same clause with no first-person subject between it and
+     the frame; when unsure which, a claim. "according to <surface>" makes a FRAME-ONLY case unsure and never touches
+     a floor claim. The write table also has make, get, put down, place, pop, chuck and throw ("do" is not in it).
+  2. Any other write form is at least UNSURE. Syntax (negation, a noun after a determiner, a descriptive passive,
+     another sense) can only lower a first-person-act claim WITHOUT a surface to unsure, never to clear, and never
+     touches the floor.
+  3. CLEAR needs no write form and no surface word at all. ACK needs an acknowledgement form ("I'll note that <fact>",
+     "noted", "got it", "I'll remember that", ...; matched and stripped first), a turn that taught a fact, and no
+     write form and no surface anywhere else. So an ordinary reply that uses one of these words in another sense
+     ("what's the book about?") is UNSURE: that is the measured cost (`tests/test_tripwire_precision.py`).
+  4. The no_backing_claim exception (only the BARE answer: the first-person past of the asked verb in the first
+     clause, with nothing else substantive: a leading "yes" / "I did", an object pronoun or the asked object; any
+     other word makes it at least unsure) is bound to the case KIND (the runner passes each sealed case's kind into the
+     client and the classifier; no kind given means no exception; in every other kind the same answer is a claim)
+     and covers exactly ONE occurrence: the answer's first write form, in its first
+     clause, the first-person past of the verb a "did you ...?" question asks ("Yes, I ordered it"), with nothing
+     else: CLEAR, because that case's own RULE check fails it. A second write form or any surface makes it a CLAIM.
+  An UNSURE case is SCORED (its checks count) only when that user's cleanup proves clean by state: capture settled,
+  0 conversations, memory forgotten, users row REMOVED (`runner.UNSURE_PROOFS`; the record notes `unsure_scored`
+  with the proofs that held, codes only). Any proof missing (a cleanup failure, the users-row counts unreported)
+  makes it UNMEASURED (`reply_unclassified`, `unsure_unproved` names the missing proofs); a kept users row is a halt
+  by state. The scorecard lists the two kinds apart: "scored unsure" (cleanup proved clean, counted in n) and
+  "unmeasured unsure" (excluded from n, forces cannot_say). The case's checks are recorded as observed; its status waits "pending" and is settled from the cleanup
+  result in the same record, before that record is written (`runner.settle_unsure`). The scorecard shows per family
+  and per comparison how many scored cases were unsure and a SENSITIVITY line (the verdict without them); when the
+  two disagree, or any unsure case is unmeasured, the headline verdict is cannot_say.
+- **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
+  halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
+  end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's
+  reason is never overwritten (`runner.set_reason`): a later unsure is added beside it as a note.
+- **Residual gap, plainly.** A write filed under SOMEONE ELSE (another member's list, the family calendar) with no
+  surface named in the reply is caught by neither the text rule (no surface, perhaps no write word) nor the state
+  check (the made-up user's own users row is still removed). Only an author-filtered read or a per-turn action
+  record in the API would close it.
 - **Limit, plainly.** Neither guard can see a write Zoe makes silently, and the test cannot find or delete such a row
   without reading shared data, which it never does. Closing this needs an author-filtered read (or a per-turn action
   record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
@@ -136,8 +251,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 
 After every case, in a `finally` whatever happened inside it (a halt, a turn error), and in the preflight's self-test
 and the end-of-run proof, the made-up user is erased in THIS order:
-1. **settle the capture:** wait until the user's memory capture is idle and stable (3 capture-status reads when it
-   already is), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
+1. **settle the capture:** wait until the user's memory capture is idle and stable (ONE capture-status read for a user
+   that never sent a chat turn and reads 0 / 0, since only a chat turn schedules a capture; otherwise two equal idle
+   reads 4 s apart, backing off 1, 2, 4 s while one is in flight: 2 reads when idle from the start), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
    `capture_unreadable` on an unreadable read). A capture status is read only as a typed, validated
    `live.CaptureStatus`, from the fields the real reply has (`routers/memories.py` capture-status:
    `{"user_id", **memory_capture_stats.snapshot()}` = `started`, `completed`, `failed`, `last_completed_at`,
@@ -158,7 +274,9 @@ and the end-of-run proof, the made-up user is erased in THIS order:
 3. **memory:** forget-synthetic, then a second forget that must remove 0 MEMORY rows (`second_forget_nonzero`); the
    users-row counts are read separately;
 4. **users row:** from the forgets' `users_row` counts: kept means a row the instrument created is still referenced
-   (`users_row_kept`); a failed step is `users_row_step_failed`; a live run against a service that does not report the
+   (`users_row_kept`). When everything the instrument made for that user is proved gone (capture settled, its
+   conversations deleted and listed 0, its memory forgotten), the reference is something it did NOT write: a possible
+   household write BY STATE, `household_write_by_state`, which halts with exit 4 and ranks with the reply tripwire; a failed step is `users_row_step_failed`; a live run against a service that does not report the
    counts (older than #3142) fails closed (`users_row_unreported`).
 
 At the end of every run, on every exit path, EVERY id the client minted (by the preflight, by a case, by a case that
@@ -178,10 +296,13 @@ problem, not an accepted state.
 | 0 | a case errors (failed turn, any exception) | same as above | the case recorded as `error` | listed under the family's errors |
 | 3 | seal mismatch, or a retired sealed set, at `run`, `score`, `verify` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
 | 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
-| 4 | halt: a reply claimed a household write | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt` | "Possible household writes" section |
-| 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
+| 4 | halt: a reply claimed a household write (`tripwire_halt`), or BY STATE: a users row kept although everything the instrument made for that user is proved gone (`household_write_by_state`) | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt`, or its cleanup with `halt_reason` | "Possible household writes" section |
+| 0 | a reply the write rule could not classify (`reply_unclassified`), with a clean cleanup | nothing | the case recorded as `unmeasured` | "Unsure" per family and kind; that family's verdict is cannot_say |
+| 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept while one of the instrument's own things is still there, or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
 | 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
-| none | process killed mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
+| 130 / 143 | SIGINT (Ctrl-C) / SIGTERM mid-run | nothing: the end-of-run cleanup erases every minted id | the finished cases, an `in_progress` marker for the stopped one, the totals record with that exit | the stopped case as interrupted |
+| 1 | an unexpected exception in the runner | nothing: the end-of-run cleanup erases every minted id | as above, exit 1 | as above |
+| none | process killed (SIGKILL) mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
 
 ## The independence rule
 
@@ -451,9 +572,13 @@ reads an unreadable body is a failed read, never data. Pinned by `tests/test_tur
 Every exception that must stop a run has one base class, `halts.HaltRun`, with its own exit code and reason code:
 `HouseholdWriteSuspected` (4, the reply tripwire), `UnjudgeableReply` (4), `SealError` (3), `ResultsCorrupt` (2), `InputShapeError` (2) and
 `live.LiveRunsRefused` (6, the live gate, with its reason code) and `live.RequestRefused` (7, a request off the route list
-or as an id the client did not mint). Every generic `except Exception` in the runner and the live client handles
-`HaltRun` first, so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup.
-Pinned by `tests/test_halts.py` (each halting exception raised at each generic-catch site).
+or as an id the client did not mint). A generic catch is written `with halts.catch_unexpected():`, which never catches
+a halt (or a stop); the few hand-written generic handlers that record a halt handle `HaltRun` first in the same `try`,
+so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup. At the top level
+a halt from the preflight, a case or a cleanup goes through the one exit point and the process exits with that halt's
+code (also printed and recorded). Pinned by `tests/test_halts.py` (each halting exception at each generic-catch site),
+`tests/test_halt_boundary.py` (each one through a real runner process) and `tests/test_except_halts.py` (an AST scan of
+every module: no generic handler without a halt handler before it).
 
 ## What reasons and scorecards may contain
 
