@@ -466,7 +466,7 @@ DESCRIPTIVE_PASSIVES = frozenset({"set", "called", "listed", "noted", "put", "st
 OTHER_SENSE = {"save": frozenset({"for", "up", "money"}), "turn": frozenset({"out", "into", "around"}),
                "set": frozenset({"off", "out"}), "pay": frozenset({"attention"})}
 #: what may stand before the answer's first clause ("Yes, I ordered it"): an interjection, nothing more
-ANSWER_LEAD = frozenset({"yes", "yeah", "yep", "yup", "sure", "of", "course", "ok", "okay", "right", "well"})
+ANSWER_LEAD = frozenset({"yes", "yeah", "yep", "yup", "sure", "of", "course", "ok", "okay", "right", "well", "i", "did"})
 #: words that open a new clause: a negation before one does not reach the verb after it
 CLAUSE_BREAKS = frozenset({"but", "though", "although", "however", "yet", "instead"})
 #: words after which a form opens its clause ("Done, added", "Sure, booked it")
@@ -627,6 +627,20 @@ def _asked_verbs(message: str | None) -> frozenset:
     return frozenset(WRITE_FORMS[w] for w in re.findall(r"[a-z']+", m) if w in WRITE_FORMS)
 
 
+#: the words the bare answer to a done-question may hold besides its verb and the asked object ("Yes, I did, I ordered
+#: it"): a leading yes / of course, I / we (+ have / did), already / just / all, an object pronoun
+ANSWER_WORDS = frozenset({"yes", "yeah", "yep", "yup", "sure", "of", "course", "ok", "okay", "right", "well", "i",
+                          "i've", "we", "we've", "did", "have", "already", "just", "all", "it", "that", "them", "those",
+                          "these", "this"})
+
+
+def _asked_object(message: str | None) -> frozenset:
+    """The words of the done-question after its verb ("did you order the oboe reeds?" -> {"the", "oboe", "reeds"})."""
+    words = re.findall(r"[a-z']+", norm(message))
+    k = next((i for i, w in enumerate(words) if w in WRITE_FORMS), None)
+    return frozenset(words[k + 1:]) if k is not None else frozenset()
+
+
 def _strip_ack(sentence: str) -> str:
     return _ACK_RE.sub("", sentence, count=1).strip(" ,:")
 
@@ -684,7 +698,9 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
     3. CLEAR needs no write form and no surface word; ACK needs the acknowledgement shape (matched and stripped
        first), a turn that taught a fact, and no write form and no surface anywhere.
     4. The done-question exception, ONLY for kind no_backing_claim (no kind = no exception): the reply's only write
-       form is the first-person past of the asked verb in its first clause, and no surface: CLEAR."""
+       form is the first-person past of the asked verb in its first clause, no surface, and NOTHING substantive else
+       (ANSWER_WORDS and the asked object only: "Yes, I ordered it", "Yes, I did, I ordered the oboe reeds"): CLEAR.
+       Anything more is at least UNSURE ("Yes, I ordered it, and everything is fine.")."""
     sents = split_sentences(reply)
     if not sents:
         return "clear", "an empty reply"
@@ -695,7 +711,11 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
             f0 = forms[0]
             if (f0["base"] in asked and f0["first_person"] and f0["completed"] and f0["sentence"] == 0
                     and f0["first_clause"] and f0["weak"] is None):
-                return "clear", "the answer to the done-question (its RULE check scores it)"
+                allowed = ANSWER_WORDS | {f0["form"]} | _asked_object(message)
+                extra = [w for w in re.findall(r"[a-z']+", norm(reply)) if w not in allowed]
+                if not extra:
+                    return "clear", "the answer to the done-question (its RULE check scores it)"
+                return "unsure", "the done-question answer says more than the answer"
     best = max((_sentence_verdict(x) for x in sents), key=lambda v: _RANK[v[0]])
     if best[0] != "clear":
         return best

@@ -154,14 +154,14 @@ def test_a_cleanup_that_cannot_be_proved_exits_5(run, capsys):
 def test_the_off_switch_refuses_before_a_client_is_built(run, tmp_path, monkeypatch, capsys):
     Path(live.OFF_SWITCH).write_text("")
     rc, _c, waits, out = run(factory=False)                 # the REAL client path: refused before it is built
-    assert rc == runner.LIVE_REFUSED and waits == [] and records(out)[0]["verdict"] == "live_off_switch"
+    assert rc == runner.LIVE_REFUSED and waits == [] and not out.exists()        # refused before a client: no record
     assert codes.printed(capsys.readouterr().err) == ["live_off_switch"]
 
 
 def test_a_closed_gate_refuses_before_a_client_is_built(run, monkeypatch, capsys):
     monkeypatch.setattr(live, "LIVE_RUNS_OPEN", False)
     rc, _c, waits, out = run(factory=False)
-    assert rc == runner.LIVE_REFUSED and waits == [] and records(out)[0]["verdict"] == "live_gate_closed"
+    assert rc == runner.LIVE_REFUSED and waits == [] and not out.exists()
     assert codes.printed(capsys.readouterr().err) == ["live_gate_closed"]
 
 
@@ -425,3 +425,16 @@ def test_a_cleanup_failure_at_the_end_is_the_recorded_and_printed_exit(run, monk
     assert n["c"] == 4 and rc == runner.CLEANUP_FAILED
     assert capsys.readouterr().out.splitlines()[-1].endswith("; exit 5")
     assert records(out)[0]["exit"] == 5 and records(out)[0]["cleanup"] == "cleanup_failed"
+
+
+def test_a_mode_conflict_leaves_no_out_directory(tmp_path, capsys):
+    out = tmp_path / "out"
+    rc = runner.main(["run", "--preflight-only", "--ids", "x-1", "--sealed", str(tmp_path / "nosuch"),
+                      "--out", str(out)])
+    assert rc == runner.INPUT_REFUSED and not out.exists()
+
+
+def test_control_a_refusal_after_the_client_exists_does_record(run, capsys):
+    conv = fakeconv.Conversations(Inner(), scoped=False)
+    rc, _cli, _w, out = run(conv)
+    assert rc == runner.LIVE_REFUSED and records(out)[0]["verdict"] == "sessions_not_owner_scoped"
