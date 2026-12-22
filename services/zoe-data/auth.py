@@ -8,6 +8,7 @@ import logging
 import httpx
 import hashlib
 import hmac
+import secrets
 from fastapi import Request, HTTPException, Depends
 from typing import Any, Optional, Dict, Tuple
 
@@ -556,3 +557,54 @@ async def resolve_acting_user(request: Request) -> dict:
             )
     # No trusted override → standard session / device-token / guest resolution.
     return await get_current_user(request)
+
+
+def is_accountless(user: Optional[Dict[str, Any]]) -> bool:
+    """True when ``user`` is not a signed-in account: a guest sentinel or ``guest-<id>`` principal (the panel principal
+    included), the header-less ``ZOE_UNAUTHENTICATED_ROLE`` promotion, or a principal resolved during an auth outage.
+    Fail closed: a principal without a user id counts as accountless."""
+    from user_filters import is_unidentified
+
+    u = user or {}
+    return bool(u.get("unauthenticated_override") or u.get("auth_degraded")) or is_unidentified(u.get("user_id"))
+
+
+def _chat_sitting(request: Request, user: Dict[str, Any]) -> str:
+    """The SITTING of an accountless chat caller: a one-way digest of the credential the server issued to that client for
+    this sitting - its zoe-auth session (``X-Session-ID``: the panel's guest sign-in, server-minted, high entropy, expires) or,
+    for the panel principal, its device token. A caller that holds neither (or whose header could not be checked: the
+    header-less promotion, an auth outage) gets a fresh random sitting nobody can return to. Never the shared identity."""
+    material = ""
+    if not (user.get("unauthenticated_override") or user.get("auth_degraded")):
+        session_id = request.headers.get("X-Session-ID", "")
+        if session_id:
+            material = "session:" + session_id
+        elif user.get("panel_id") and request.headers.get("X-Device-Token", ""):
+            material = "device:" + request.headers.get("X-Device-Token", "")
+    if not material:
+        return secrets.token_hex(16)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+async def resolve_chat_caller(request: Request) -> dict:
+    """THE identity of every conversation route (send, list, read, append, delete, the chat side routes): exactly
+    :func:`resolve_acting_user` (a session, a device token, or a token-proven internal caller acting for a named user), so a
+    caller lists, reads and deletes exactly the conversations its own turns were filed under.
+
+    Returns a COPY (the auth cache's dict is never mutated) carrying ``chat_accountless`` and, for an accountless caller,
+    ``chat_sitting`` (:func:`_chat_sitting`). The conversation routes give an accountless caller no listing and no stored
+    conversation except the one its sitting is in right now; a signed-in account is unchanged."""
+    user = dict(await resolve_acting_user(request))
+    if is_accountless(user):
+        user["chat_accountless"] = True
+        user["chat_sitting"] = _chat_sitting(request, user)
+        # An accountless principal never carries a member id onto a stored row: the header-less promotion keeps its promoted
+        # ROLE (permission checks only) but its conversations are filed under the shared identity, never the promoted account.
+        from user_filters import is_unidentified
+
+        if not is_unidentified(user.get("user_id")):
+            user["user_id"] = GUEST_USER_ID
+            user["username"] = GUEST_USER_ID
+    else:
+        user["chat_accountless"] = False
+    return user

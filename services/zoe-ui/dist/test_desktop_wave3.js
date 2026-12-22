@@ -480,8 +480,51 @@ check('chat: loadSessions refuses to list sessions without a member session, and
   assert(/apiRequest\('\/api\/chat\/sessions\/'\)/.test(body));
 });
 
+// ── 8. a refused stored conversation starts a fresh one (zoe-orb.js orbPostChat) ─────────────────────────────────────────
+async function orbRefusalChecks() {
+  const store = { orbSessionId: 'ask_old00001' };
+  const localStorage = { getItem: (k) => (k in store ? store[k] : null), removeItem: (k) => { delete store[k]; }, setItem: (k, v) => { store[k] = String(v); } };
+  const code = 'var orbSessionId = "ask_old00001";\n' +
+    /var ORB_REFUSED_CONVERSATION = \[[^\]]*\];/.exec(orbSrc)[0] + '\n' +
+    extractFunction(orbSrc, 'getOrbStorageKey') + '\n' + extractFunction(orbSrc, 'orbConversationRefused') + '\n' +
+    extractFunction(orbSrc, 'forgetOrbConversation') + '\n' + extractFunction(orbSrc, 'orbPostChat') +
+    '\n; ({ orbPostChat, current: () => orbSessionId })';
+  const orb = vm.runInNewContext(code, { localStorage, window: {}, Object, String, Array });
+  for (const [label, refuse] of [['fetch body', (p) => ({ detail: 'conversation_expired' })],
+                                  ['apiRequest error', () => { throw new Error('conversation_expired'); }],
+                                  ['not-yours body', () => ({ detail: 'Not your chat session' })]]) {
+    store.orbSessionId = 'ask_old00001';
+    const sent = [];
+    const reply = await orb.orbPostChat({ message: 'hi', session_id: 'ask_old00001' }, async (p) => {
+      sent.push(p);
+      return sent.length === 1 ? refuse(p) : { response: 'fresh answer', session_id: 'ask_new00002' };
+    });
+    check('orb: a refused conversation (' + label + ') is dropped and the turn re-sent once with no id', () => {
+      assert.strictEqual(sent.length, 2);
+      assert.strictEqual(sent[0].session_id, 'ask_old00001');
+      assert(!('session_id' in sent[1]), JSON.stringify(sent[1]));
+      assert.strictEqual(reply.response, 'fresh answer');
+      assert(!('orbSessionId' in store) && orb.current() === null);
+    });
+  }
+  // controls: an ordinary error is not retried, and a turn with no stored id is never re-sent
+  store.orbSessionId = 'ask_old00001';
+  const sent = [];
+  let threw = false;
+  try {
+    await orb.orbPostChat({ message: 'hi', session_id: 'ask_old00001' }, async (p) => { sent.push(p); throw new Error('500 Internal'); });
+  } catch (_) { threw = true; }
+  check('orb control: any other failure is not retried and keeps the stored conversation', () => {
+    assert(threw && sent.length === 1 && store.orbSessionId === 'ask_old00001');
+  });
+  const once = [];
+  await orb.orbPostChat({ message: 'hi' }, async (p) => { once.push(p); return { detail: 'conversation_expired' }; });
+  check('orb control: a turn sent without an id is sent exactly once', () => assert.strictEqual(once.length, 1));
+}
+
 (async () => {
   // the async check above registers synchronously; give its promise a tick
   await new Promise(r => setTimeout(r, 50));
+  await orbRefusalChecks();
   console.log('desktop wave 3: ' + passed + ' checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

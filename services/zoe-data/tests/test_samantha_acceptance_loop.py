@@ -123,9 +123,9 @@ def test_morning_fact_recalled_in_the_afternoon(monkeypatch):
     """The full Samantha loop on the merged engine: a fact told in a morning session
     is consolidated on idle and recalled in a later session; a question is gated out.
 
-    The owner is NOT carried on the session (it stays 'guest', mirroring prod) — it
-    must be resolved from the per-turn metadata, which is exactly what 1b added."""
-    # ── MORNING: a real authenticated exchange (session stays 'guest', user in meta)
+    The owner is the session's server-recorded owner (the authenticated member); a per-turn
+    metadata id never decides it (2026-12-22)."""
+    # ── MORNING: a real authenticated exchange in the member's own session
     morning = [
         _Row(role="user", content="My dad's name is Neil",
              metadata='{"user_id": "jason"}', at="2026-06-24T08:00:00+00:00"),
@@ -144,9 +144,8 @@ def test_morning_fact_recalled_in_the_afternoon(monkeypatch):
         {"fact": "Do you remember my mum's name?"},
     ])
 
-    # ── IDLE → STORE: the caller passes 'guest' (the session fallback); the engine
-    # must resolve the owner to jason from per-turn metadata and consolidate.
-    stored = _run(mic.consolidate_session("sess-morning", "guest", get_ctx=_ctx_factory(conn)))
+    # ── IDLE → STORE: the session's owner is jason; the engine consolidates under him.
+    stored = _run(mic.consolidate_session("sess-morning", "jason", get_ctx=_ctx_factory(conn)))
 
     assert stored == 1, "exactly the durable fact should be stored; the question gated out"
     assert conn.executed, "the consolidation watermark must be advanced"
@@ -179,7 +178,7 @@ def test_real_quality_gate_rejects_junk_in_the_loop(monkeypatch):
         {"fact": "what should I have for dinner?"},  # a question
     ])
 
-    stored = _run(mic.consolidate_session("sess-2", "guest", get_ctx=_ctx_factory(_FakeConn(turns))))
+    stored = _run(mic.consolidate_session("sess-2", "jason", get_ctx=_ctx_factory(_FakeConn(turns))))
     recalled = store.recall("jason")
     assert recalled == ["Jason works as a paramedic in Geraldton"], recalled
     assert stored == 1
