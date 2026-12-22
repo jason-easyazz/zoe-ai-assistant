@@ -246,6 +246,12 @@ not swept for later breaks, with stated reasons:
   case still makes it a fail.
 - **Error** (not counted): the measurement itself broke: an HTTP failure of the API, or the recall packet could not be
   read.
+- **An unreadable store is unmeasured, never a verdict.** Every check whose verdict needs a store read records
+  `ok: None` (an error, not counted) when that read fails. It is never a fail and never a pass. This includes a forget
+  reply that claims done when the store after it could not be read: a read outage is not a false claim of Zoe's.
+  Verdicts that the reply alone decides (a promise, or a reply that neither confirms nor reports) still score.
+  `tests/test_unreadable_store_unmeasured.py` breaks every recall-packet read of every kind and behaviour, and checks
+  that a verdict only ever stays the same or becomes unmeasured.
 
 ## RULE checks are coarse
 
