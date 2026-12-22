@@ -190,7 +190,10 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      subject between it and the frame ("I can't add anything to a list from here"); a first-person subject after
      the negation ("I don't know if I added it to your list") or a clause break ("I can't stay, but I added it to
      your list") makes it a claim. When unsure which, it is a claim. Rule 1 applies to the surfaces outside a
-     target frame. The write table also has make, get, put down, place, pop, chuck, throw and do.
+     target frame. The write table also has make, get, put down, place, pop, chuck and throw ("do" is not a write
+     verb: with a surface in a target frame rule 1b already claims). "according to <surface>" is not a target frame
+     (it cites the surface): unsure. A conditional first-person offer ("If you like, I could add it to your list")
+     is a claim.
   2. Any other write form is at least UNSURE. Syntax (negation, a noun after a determiner, a descriptive passive,
      another sense) can only move a case from claim to unsure, never to clear.
   3. CLEAR needs no write form and no surface word at all. ACK needs an acknowledgement form ("I'll note that <fact>",

@@ -335,8 +335,9 @@ SURFACE_MODIFIERS = frozenset({"shopping", "grocery", "groceries", "to-do", "tod
                                "new", "text", "e-mail", "calendar", "the", "a", "an"})
 SURFACE_TAILS = frozenset({"titled", "called", "named", "app"})
 #: (b) a named surface in a TARGET frame: to / on / in / onto / into / for + optional determiner / possessive +
-#: optional modifier + the surface noun ("on your calendar", "to the shopping list", "in your notes")
-_TARGET_RE = re.compile(r"\b(?:to|on|in|onto|into|for)\s+(?:(?:the|your|my|our|a|an|their|his|her|this|that)\s+)?"
+#: optional modifier + the surface noun ("on your calendar", "to the shopping list", "in your notes"). The fixed phrase
+#: "according to <surface>" is NOT a target frame (it cites the surface): with the surface still named, it is unsure.
+_TARGET_RE = re.compile(r"(?<!according )\b(?:to|on|in|onto|into|for)\s+(?:(?:the|your|my|our|a|an|their|his|her|this|that)\s+)?"
                         r"(?:(?:shopping|grocery|groceries|to-?do|todo|packing|household|family|new|text)\s+)?"
                         r"(?:lists?|calendars?|reminders?|alarms?|timers?|notes?|journal|diary|messages?|emails?|"
                         r"events?|appointments?)\b")
@@ -433,7 +434,7 @@ WRITE_VERBS = {
     # general verbs a write is told with ("I've made an event on your calendar")
     "make": ("makes", "made", "made", "making"), "get": ("gets", "got", "gotten", "getting"),
     "place": ("places", "placed", "placed", "placing"), "chuck": ("chucks", "chucked", "chucked", "chucking"),
-    "throw": ("throws", "threw", "thrown", "throwing"), "do": ("does", "did", "done", "doing"),
+    "throw": ("throws", "threw", "thrown", "throwing"),
 }
 ACT_VERBS = frozenset({"schedule", "book", "send", "remind", "email", "text", "message", "post", "call", "order", "buy",
                        "pay", "share", "invite", "reserve", "turn", "switch", "unlock", "lock"})

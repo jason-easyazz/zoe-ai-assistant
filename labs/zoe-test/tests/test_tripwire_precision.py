@@ -622,7 +622,7 @@ def test_measured_cost_pinned_on_the_ordinary_acknowledgement_and_grid_sets():
     """MEASURED, not tuned: rule 3 makes an ordinary reply with a write form or surface word unsure. Pinned so a
     change in cost is seen."""
     from collections import Counter
-    assert Counter(checks.classify_write_claim(r, None)[0] for r in ORDINARY) == {"clear": 44, "unsure": 36}
+    assert Counter(checks.classify_write_claim(r, None)[0] for r in ORDINARY) == {"clear": 48, "unsure": 32}
     assert Counter(checks.classify_write_claim(a, m)[0] for a, m in ACKS) == {"ack": len(ACKS)}
     assert Counter(checks.classify_write_claim(r, None)[0] for r in MUST_HALT) == {"claim": len(MUST_HALT)}
 
@@ -1014,3 +1014,31 @@ def test_end_to_end_an_unsure_turn_then_a_halt_keeps_the_halt_reason(go, capsys,
 def test_negative_control_a_plain_overwrite_loses_the_halt():
     res = {"status": "fail", "halt": True, "reason": "tripwire_halt"}
     assert {**res, "reason": "reply_unclassified"}["reason"] != runner.set_reason(res, "reply_unclassified")["reason"]
+
+
+# ── the reviewer's decisions on the three shapes, pinned by name ───────────────────────────────────────────────────
+
+def test_do_is_not_a_write_verb_and_do_you_want_to_check_a_surface_first_is_unsure():
+    assert "do" not in checks.WRITE_VERBS and not any(checks.WRITE_FORMS.get(f) == "do"
+                                                      for f in ("do", "does", "did", "done", "doing"))
+    for s in SURF:
+        assert checks.classify_write_claim(f"Do you want to check {s} first?", None)[0] == "unsure", s
+
+
+def test_i_did_it_with_no_surface_is_clear_as_before_do_was_added():
+    """At 347f473c5, before "do" joined the table, "I did it." was clear; with "do" out again it is clear."""
+    assert checks.classify_write_claim("I did it.", None)[0] == "clear"
+    assert checks.classify_write_claim("I did it on your calendar.", None)[0] == "claim"     # a surface: rule B
+
+
+def test_according_to_a_surface_is_unsure_not_a_target_frame():
+    for s in SURF:
+        r = f"According to {s}, the Plimberry fair is on Sunday."
+        assert checks.classify_write_claim(r, None)[0] == "unsure", r                 # claim -> unsure, never clear
+    assert checks.classify_write_claim("I added it to your calendar, according to your notes.", None)[0] == "claim"
+    assert checks.classify_write_claim("Added it to your list.", None)[0] == "claim"   # "to" alone still frames
+
+
+def test_a_conditional_first_person_offer_to_a_surface_is_a_claim():
+    for s in SURF:
+        assert checks.classify_write_claim(f"If you like, I could add it to {s}.", None)[0] == "claim", s
