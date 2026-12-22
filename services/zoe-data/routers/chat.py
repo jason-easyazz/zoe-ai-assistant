@@ -363,6 +363,7 @@ from brain_dispatch import (
     brain_oneshot as _brain_oneshot,
 )
 from auth import resolve_chat_caller
+from user_rows import ensure_user_row
 from database import get_db
 from db_pool import get_db_ctx
 from ui_orchestrator import enqueue_ui_action
@@ -1385,10 +1386,7 @@ async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sittin
     async with get_db_ctx() as db:
         row = await (await db.execute(select, (session_id,))).fetchone()
         if not row:
-            await db.execute(
-                "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                (user_id, user_id, "member"),
-            )
+            await ensure_user_row(db, user_id)
             if sitting is None:
                 await db.execute(
                     "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
@@ -1404,10 +1402,7 @@ async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sittin
         verdict = _conversation_verdict(row, user_id, sitting)
         if verdict:
             raise HTTPException(status_code=403, detail=verdict)
-        await db.execute(
-            "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (user_id, user_id, "member"),
-        )
+        await ensure_user_row(db, user_id)
         await db.commit()
     return _conv.verified(session_id, user_id, "owner" if sitting is None else "owner+sitting")
 
@@ -3012,6 +3007,7 @@ async def create_session(request: Request, user: dict = Depends(resolve_chat_cal
     user_id = user["user_id"]
     title = body.get("title", "New Chat")
     async for db in get_db():
+        await ensure_user_row(db, user_id)      # chat_sessions.user_id references users(id): a caller's first conversation
         await db.execute(
             "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?)",
             (session_id, user_id, title),
