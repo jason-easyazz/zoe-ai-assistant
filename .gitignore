@@ -206,6 +206,9 @@ credentials/
 !scripts/perf/zmb/judge_seeds/*.json
 # the judge's real cells and its shrink-only list of uncovered abilities
 !services/zoe-data/tests/cells/*.json
+# Zoe's test: the public example cases and the manifest of sealed-case hashes (the sealed cases stay off-repo)
+!labs/zoe-test/manifest.json
+!labs/zoe-test/cases/public/*.json
 # The desktop UI's two load-bearing manifests. Both were caught by the blanket
 # *.json rule above and existed ONLY as untracked files on the live box: the PWA
 # manifest (linked by ~20 pages and precached by sw.js) and the widget manifest
