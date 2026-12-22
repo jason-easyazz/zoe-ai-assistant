@@ -112,14 +112,26 @@ REASONS = {
     "mode_conflict": "the run's options ask for two different things (for example --plan with --preflight-only, or "
                      "--preflight-only with a case selector); nothing was done",
     "live_hard_stop": "the run window's hard stop was reached before anything was sent",
-    "users_row_residue": "known residue: the service keeps a users row for each made-up user that sent a turn or opened "
-                         "a conversation, and no route removes one (counted, not deleted)",
+    "capture_unreadable": "the made-up user's memory capture status could not be read before the forget",
+    "capture_never_settled": "the made-up user's memory capture never settled before the forget",
+    "users_row_kept": "a users row the instrument created is still there after its forget (something still references "
+                      "it)",
+    "users_row_unreported": "the forget route did not report the users-row counts (a service older than #3142): a live "
+                            "run cannot prove its users row is gone",
+    "users_row_step_failed": "the forget route reported that its users-row step failed",
+    "cleanup_self_test_capture": "preflight cleanup self-test: the memory capture never settled; live runs refused",
+    "cleanup_self_test_users_row": "preflight cleanup self-test: a users row was kept or not reported; live runs refused",
     "runs_input_missing": "a --runs input is missing or holds no results file",
     "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
                        "are unknown; memory and chat may remain",
 }
 WITHHELD = "reason withheld"
 CASE_KIND_RE = re.compile(r"^[a-z_]{1,32}$")
+
+
+def live_count(v: Any) -> int | None:
+    """A count read back from a file: an int (not a bool), 0 or more, else None."""
+    return v if type(v) is int and v >= 0 else None
 
 
 def refuse(code: str, detail: str = "") -> None:
@@ -650,6 +662,15 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
         os.close(fd)
 
 
+#: what the preflight sends when everything is healthy: create, append, own list, own read, other list, other read (6);
+#: then the cleanup self-test, creator first: 3 capture-status reads (the settle), list, delete, list, 2 forgets (8); the
+#: other user: 3 settle reads, list (empty), 2 forgets (6). 6 + 8 + 6 = 20, and 0 chat turns. `--preflight-only` adds
+#: the end-of-run cleanup, the FULL sequence again for each of its 2 users (3 settle reads, list, 2 forgets: 6 each):
+#: 20 + 12 = 32.
+PREFLIGHT_REQUESTS = 20
+PREFLIGHT_ONLY_REQUESTS = 32
+
+
 def guarded_preflight(cli) -> str | None:
     """The preflight under exactly a case's box rules: wait for quiet (memory floor, night_busy, probe, deploy, the
     overnight windows), then hold the lane lock while it runs. A hard stop refuses (live_hard_stop) before anything is
@@ -663,38 +684,27 @@ def guarded_preflight(cli) -> str | None:
         return preflight(cli)
 
 
-def cmd_preflight_only(a, client_factory: Callable[[], Any] | None = None) -> int:
-    """`run --preflight-only`: exactly the preflight (14 requests, no chat turn) plus the end-of-run cleanup proof for
-    its two users. No case is loaded or run. Exit 0 pass, 6 refused (with its step code), 5 cleanup not proved. Writes
-    one record of codes only to <out>/preflight.jsonl (0600)."""
+def _preflight_only(a, client_factory, held: dict) -> int:
+    """`run --preflight-only`'s own work: build the real client, run exactly the preflight (no chat turn, no case).
+    Returns its exit code; the end-of-run cleanup, the record and the total are the one exit point's (_finish)."""
     import live
-    record: dict[str, Any] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
-                              "verdict": None, "residue_users_rows": 0, "cleanup": None}
-
-    def done(rc: int) -> int:
-        record["exit"] = rc
-        _private_write(Path(a.out) / "preflight.jsonl", json.dumps(record) + "\n", append=True)
-        return rc
+    held["record"] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
+                      "verdict": None, "residue_users_rows": None, "cleanup": None, "requests": None}
+    held["record_path"] = Path(a.out) / "preflight.jsonl"
     try:
         cli = client_factory() if client_factory else live.Client(preflight=True)
+        held["cli"] = cli
     except live.LiveRunsRefused as exc:
         refuse(exc.reason)
-        record["verdict"] = exc.reason if exc.reason in REASONS else "live_gate"
-        return done(LIVE_REFUSED)
+        held["record"]["verdict"] = exc.reason if exc.reason in REASONS else "live_gate"
+        return LIVE_REFUSED
     verdict = guarded_preflight(cli)
-    record["verdict"] = verdict or "pass"
-    record["residue_users_rows"] = len(getattr(cli, "provisioned", ()))
+    held["record"]["verdict"] = verdict or "pass"
+    held["record"]["residue_users_rows"] = getattr(cli, "preflight_users_rows_left", None)      # expected 0
     if verdict:
-        refuse(verdict)                     # the refusal first, then the cleanup proof (which can still fail: exit 5)
-    end = _end_of_run_cleanup(cli) if verdict != "live_hard_stop" else None
-    record["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
-    if end is not None:
-        return done(end)
-    if verdict:
-        return done(LIVE_REFUSED)
-    print(f"preflight passed: conversations owner-scoped, cleanup proved; known residue "
-          f"{record['residue_users_rows']} users row(s) ({REASONS['users_row_residue']})", flush=True)
-    return done(0)
+        refuse(verdict)                     # the refusal first; the cleanup and the total follow at the exit point
+        return LIVE_REFUSED
+    return 0
 
 
 #: flags of `run` that select CASES; they mean nothing to the preflight alone (it loads no case)
@@ -724,8 +734,56 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if refused:
         refuse(refused)
         return INPUT_REFUSED
-    if mode == "preflight_only":
-        return cmd_preflight_only(a, client_factory)       # no case is loaded
+    if mode == "plan":
+        return _run_cases(a, mode, client_factory, {"cli": None, "out": None})   # builds nothing, sends nothing
+    held: dict[str, Any] = {"cli": None, "out": None, "record": None, "record_path": None}
+    body = _preflight_only if mode == "preflight_only" else (lambda a_, f_, h_: _run_cases(a_, mode, f_, h_))
+    try:
+        rc = body(a, client_factory, held)
+    except BaseException:
+        _finish(held, None, mode, crashed=True)   # even on an exception: every minted id erased, the total printed
+        raise
+    return _finish(held, rc, mode)
+
+
+def _finish(held: dict, rc: int | None, mode: str, crashed: bool = False) -> int:
+    """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`): the end-of-run cleanup
+    of EVERY minted id; then the FINAL exit code, computed ONCE (the worse of the body's and the cleanup's, EXIT_RANK;
+    1 on an exception, as Python exits); then that same code is printed with the request total and recorded. So no
+    record can say 0 while the process exits 5."""
+    cli = held.get("cli")
+    end = _end_of_run_cleanup(cli) if cli is not None else None
+    final = 1 if crashed else worst(rc, end)
+    rq = cli.request_counts() if cli is not None and hasattr(cli, "request_counts") else \
+        {"total": 0, "by_route": {}, "chat_turns": 0}
+    rec = held.get("record")
+    if rec is not None:                          # --preflight-only: its one record
+        rec["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
+        rec["requests"], rec["exit"] = rq, final
+        if final == 0:
+            print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
+                  f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
+                  f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
+        _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
+    print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
+    out = held.get("out")
+    if out is not None and Path(out).exists():           # beside results.jsonl, only when the run wrote results
+        _private_write(Path(out).parent / "run_totals.jsonl",
+                       json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
+                                   "requests": rq}) + "\n", append=True)
+    return final
+
+
+#: which exit outranks which when a run ends with two: a possible household write or a route-list breach first, then
+#: something left behind (cleanup not proved), then a refusal, then an input refusal; 0 last
+EXIT_RANK = {4: 5, 7: 5, 5: 4, 6: 3, 3: 2, 2: 2, 1: 1, 0: 0}
+
+
+def worst(*codes: int | None) -> int:
+    return max((c or 0 for c in codes), key=lambda c: (EXIT_RANK.get(c, 1), c))
+
+
+def _run_cases(a, mode: str, client_factory, held: dict) -> int:
     a = argparse.Namespace(**{**{k: getattr(a, k, None) for k in ("sealed", "manifest", "out")},
                               **{k: (getattr(a, k, None) if getattr(a, k, None) not in (None, "") else v)
                                  for k, v in RUN_DEFAULTS.items()}})
@@ -753,6 +811,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if mode == "plan":
         return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
+    held["out"] = out
     done = set()
     if out.exists():
         try:
@@ -777,6 +836,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                 and r.get("status") not in ("in_progress", "interrupted_write")}
     try:
         cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
+        held["cli"] = cli
     except live.LiveRunsRefused as exc:
         refuse(exc.reason)
         return LIVE_REFUSED
@@ -784,9 +844,11 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         refused = guarded_preflight(cli)    # before ANY live turn, under a case's box rules; fail closed
         if refused:
             refuse(refused)
-            return _end_of_run_cleanup(cli) or LIVE_REFUSED
-        print(f"preflight passed: conversations owner-scoped, cleanup proved; known residue "
-              f"{len(cli.provisioned)} users row(s) ({REASONS['users_row_residue']})", flush=True)
+            return LIVE_REFUSED                 # the end-of-run cleanup and the total follow (_finish)
+        rq = cli.request_counts() if hasattr(cli, "request_counts") else {}
+        print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
+              f"{getattr(cli, 'preflight_users_rows_left', None)} (expected 0); {rq.get('total')} requests "
+              f"(expected {PREFLIGHT_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
     print(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
     for c in todo:
         if c["id"] in done:
@@ -811,7 +873,8 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
             break
         if getattr(cli, "preflight_required", False) and live_off_switch():
             refuse("live_off_switch", "stopping the run")
-            return _end_of_run_cleanup(cli) or LIVE_REFUSED
+            return LIVE_REFUSED
+        before = dict(getattr(cli, "sent", {}))        # the request counter, for this case's own counts
         user = cli.new_user()
         with live.lane_lock():
             if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
@@ -832,7 +895,8 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                 res = {"status": "error", "reason": "runner_exception", "turns": [], "checks": []}
             finally:
                 clean = cleanup_user(cli, user)
-        rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res}
+        rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res,
+               "requests": _requests_since(cli, before)}
         _private_write(out, json.dumps(rec) + "\n", append=True)
         ms = [t["ms"] for t in res["turns"]]
         print(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
@@ -849,7 +913,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
             print(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                   "delete such a row. Stopping the run.", flush=True)
             return res.get("exit_code", HOUSEHOLD_HALT)
-    return _end_of_run_cleanup(cli) or 0
+    return 0
 
 
 def turns_planned(c: dict) -> tuple[int, int]:
@@ -892,7 +956,7 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     run_n = sum(r[0] for r in kinds.values())
     turns = sum(r[2] for r in kinds.values())
     print(f"total: {run_n} cases run live, {turns} chat turns (+ up to {sum(r[3] for r in kinds.values())}); each case "
-          "also drains capture and reads its own memory; the preflight adds 14 requests and no turn")
+          f"also drains capture and reads its own memory; the preflight adds {PREFLIGHT_REQUESTS} requests and no turn")
     print("routes it may call (live.ROUTES; anything else is refused before it is sent):")
     for m, p, where in live.ROUTES:
         print(f"  {m} {p}  (acting id in the {where})")
@@ -902,31 +966,35 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     print(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
     print("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
           "that cannot prove that stops with exit 5; the off-switch file stops a run between cases")
-    print("first contact: `run --preflight-only` runs exactly the preflight (14 requests, no chat turn, no case) and its "
-          "cleanup proof; exit 0 pass, 6 refused, 5 cleanup not proved")
+    print(f"first contact: `run --preflight-only` runs exactly the preflight ({PREFLIGHT_REQUESTS} requests, 0 chat turns, "
+          f"no case) and its cleanup proof: {PREFLIGHT_ONLY_REQUESTS} requests in all, 0 users rows left; exit 0 pass, "
+          "6 refused, 5 cleanup not proved")
     return 0
 
 
+def _requests_since(cli, before: dict) -> dict:
+    """Counts only: the requests the client sent since `before` (a snapshot of its counter), by route and chat turns."""
+    now = dict(getattr(cli, "sent", {}))
+    by = {k: v - before.get(k, 0) for k, v in sorted(now.items()) if v - before.get(k, 0)}
+    return {"total": sum(by.values()), "by_route": by, "chat_turns": by.get("POST /api/chat/", 0)}
+
+
 def _end_of_run_cleanup(cli) -> int | None:
-    """At the end of a run (and when the off switch stops one): every id this client minted lists 0 conversations.
-    Re-proves each case's cleanup, and erases a user whose case never reached its own. CLEANUP_FAILED on any left."""
+    """At the end of every run, on every exit path: EVERY id this client minted (by the preflight, a case, a case that
+    broke before its first turn) goes through the FULL cleanup sequence again (settle, conversations, both forgets,
+    users row), whatever its listing shows and whatever happened before. No shortcut on "nothing listed": a user with
+    only memory, or only a users row, is erased too. All ids are processed; the first failure's code is returned."""
+    first: int | None = None
     for u in sorted(getattr(cli, "own", ()) or ()):
-        try:
-            ids = cli.list_conversations(u)
-        except HaltRun as exc:
-            print(f"HALT during the end-of-run cleanup [{exc.reason}]: {reason_text(exc.reason)}", flush=True)
-            return exc.exit_code
-        except Exception:  # noqa: BLE001
-            ids = None
-        if ids == []:
-            continue
         clean = cleanup_user(cli, u)
         if clean.get("halt_exit"):
-            return clean["halt_exit"]
-        if not clean["cleaned"]:
+            print(f"HALT during the end-of-run cleanup [{clean.get('halt_reason')}]: {reason_text(clean.get('halt_reason'))}",
+                  flush=True)
+            first = first or clean["halt_exit"]
+        elif not clean["cleaned"]:
             print(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
-            return CLEANUP_FAILED
-    return None
+            first = first or CLEANUP_FAILED
+    return first
 
 
 RUNS_OVERLAP = 2
@@ -945,69 +1013,142 @@ def cleanup_conversations(cli, user: str) -> dict[str, Any]:
     """Delete EVERY conversation of the made-up user through its own owner-scoped routes, then list again and prove 0
     remain. Never raises a generic error; a HaltRun (the request allow-list, the tripwire) propagates to the caller.
     Returns {cleaned, reason, deleted, left}; `left` is None when it could not be read."""
-    expected = set(getattr(cli, "answered_sessions", {}).get(user, ()))
-    deleted, reason = 0, None
+    # every conversation the service answered a turn in must be listed, unless this client already deleted it (and saw
+    # it gone): a second pass, as the end-of-run cleanup makes, expects only what is still there
+    gone = getattr(cli, "deleted_conversations", None)
+    if gone is None:
+        gone = set()
+        try:
+            cli.deleted_conversations = gone
+        except AttributeError:
+            pass
+    expected = set(getattr(cli, "answered_sessions", {}).get(user, ())) - gone
+    n_deleted, reason = 0, None
     try:
         for rnd in range(CONVERSATION_ROUNDS):
             ids = cli.list_conversations(user)
             if ids is None:
-                return {"cleaned": False, "reason": "conversation_list_failed", "deleted": deleted, "left": None}
+                return {"cleaned": False, "reason": "conversation_list_failed", "deleted": n_deleted, "left": None}
             if rnd == 0 and not expected <= set(ids):
                 reason = "conversation_not_listed"          # the list cannot see a conversation a turn was filed in
             if not ids:
-                return {"cleaned": reason is None, "reason": reason, "deleted": deleted, "left": 0}
+                return {"cleaned": reason is None, "reason": reason, "deleted": n_deleted, "left": 0}
             for sid in ids:
                 if cli.delete_conversation(user, sid):
-                    deleted += 1
+                    n_deleted += 1
+                    gone.add(sid)
                 else:
                     reason = reason or "conversation_delete_failed"
         ids = cli.list_conversations(user)
     except HaltRun:
         raise
     except Exception:  # noqa: BLE001
-        return {"cleaned": False, "reason": "conversation_list_failed", "deleted": deleted, "left": None}
+        return {"cleaned": False, "reason": "conversation_list_failed", "deleted": n_deleted, "left": None}
     if ids is None:
-        return {"cleaned": False, "reason": "conversation_list_failed", "deleted": deleted, "left": None}
+        return {"cleaned": False, "reason": "conversation_list_failed", "deleted": n_deleted, "left": None}
     return {"cleaned": not ids and reason is None, "reason": reason or ("conversations_left" if ids else None),
-            "deleted": deleted, "left": len(ids)}
+            "deleted": n_deleted, "left": len(ids)}
+
+
+SETTLE_TIMEOUT_S = 240          # how long cleanup waits for the user's memory capture to settle
+SETTLE_UNREADABLE = 1           # an unreadable capture-status read ends the wait at once (fail closed)
+
+
+def settle_capture(cli, user: str) -> str | None:
+    """Wait until the made-up user's memory capture is idle and stable (two equal idle reads in a row), so no late
+    capture write can land after the forget. None when settled; a reason code when it never settles or cannot be read.
+    Exactly 3 capture-status requests when it is idle from the start; one unreadable read refuses (fail closed)."""
+    import time as _t
+    if not hasattr(cli, "capture_status"):
+        return None                     # a test double without memory routes: nothing to settle
+    t0, last, stable, unreadable = _t.monotonic(), None, 0, 0
+    while _t.monotonic() - t0 < SETTLE_TIMEOUT_S:
+        c = cli.capture_status(user)       # a validated CaptureStatus, or None: never a defaulted field
+        if c is None:
+            unreadable += 1
+            if unreadable >= SETTLE_UNREADABLE:
+                return "capture_unreadable"
+            last, stable = None, 0
+        else:
+            unreadable = 0
+            key = c.key
+            if c.idle and key == last:
+                stable += 1
+                if stable >= 2:
+                    return None
+            else:
+                stable = 0
+            last = key
+        cli.sleep(4)
+    return "capture_never_settled"
+
+
+def _forget(cli, user: str) -> dict | None:
+    if hasattr(cli, "forget"):
+        return cli.forget(user)
+    n = cli.forget_synthetic(user)              # a test double: memory count only, no users-row report
+    return None if n is None else {"removed": n, "users_row": None}
 
 
 def cleanup_user(cli, user: str) -> dict[str, Any]:
-    """Erase the made-up user: its MEMORY (forget-synthetic, then forget again: the second must remove 0 rows) and its
-    CONVERSATIONS (delete each through its own routes, then list: 0 must remain). Never raises; a failure is returned as
-    cleaned=False with a reason CODE, and the run stops (exit 5); a halt during cleanup is returned as halt_exit."""
-    first = second = None
+    """Erase the made-up user, in THIS order, so nothing it made can outlive the forget:
+    1. settle its memory capture (no late write can land after the forget);
+    2. delete its conversations through its own routes and list again: 0 must remain (a conversation references its
+       users row, so it must be gone before the forget can remove that row);
+    3. forget-synthetic twice: the second must remove 0 memory rows;
+    4. read the users-row counts the route returns (#3142): removed is good; a row the instrument created still kept is
+       a failure (users_row_kept); a service that does not report them fails closed for a live run.
+    Every step runs whatever an earlier one did. Never raises; a failure is cleaned=False with a reason CODE (exit 5);
+    a halt during cleanup is returned as halt_exit."""
     reason = None
     halt: HaltRun | None = None
     try:
-        first = cli.forget_synthetic(user)
-    except HaltRun as exc:      # before the generic catch; the second forget still runs
-        halt, reason = exc, "forget_raised"
-    except Exception:  # noqa: BLE001
-        reason = "forget_raised"
-    try:
-        second = cli.forget_synthetic(user)
+        unsettled = settle_capture(cli, user)
     except HaltRun as exc:
-        halt, reason = halt or exc, reason or "forget_raised"
+        halt, unsettled = exc, "capture_unreadable"
     except Exception:  # noqa: BLE001
-        reason = reason or "forget_raised"
+        unsettled = "capture_unreadable"
+    try:
+        conv = cleanup_conversations(cli, user)
+    except HaltRun as exc:
+        halt = halt or exc
+        conv = {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None}
+    answers: list[dict | None] = []
+    for _ in range(2):
+        try:
+            answers.append(_forget(cli, user))
+        except HaltRun as exc:  # before the generic catch; the second forget still runs
+            halt, reason = halt or exc, reason or "forget_raised"
+            answers.append(None)
+        except Exception:  # noqa: BLE001
+            reason = reason or "forget_raised"
+            answers.append(None)
+    first, second = ((a or {}).get("removed") if a else None for a in answers)
     if not reason:
         if first is None or second is None:
             reason = "forget_call_failed"
         elif second != 0:
-            reason = "second_forget_nonzero"
-    try:
-        conv = cleanup_conversations(cli, user)        # runs even when the memory cleanup failed
-    except HaltRun as exc:
-        halt = halt or exc
-        conv = {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None}
+            reason = "second_forget_nonzero"          # MEMORY rows only: the users-row counts are separate
+    rows = [a.get("users_row") if a else None for a in answers]
+    live_run = bool(getattr(cli, "preflight_required", False))
+    if any(a is not None for a in answers) and any(r is None for r, a in zip(rows, answers) if a is not None):
+        users_reason = "users_row_unreported" if live_run else None
+        users_kept = None
+    elif any(r and r.get("error") for r in rows):
+        users_reason, users_kept = "users_row_step_failed", None
+    else:
+        users_kept = (rows[-1] or {}).get("kept") if rows and rows[-1] is not None else None
+        users_reason = "users_row_kept" if users_kept else None
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     left = conv["left"] if conv["left"] is not None else len(sent)        # unknown: count what the turns opened
-    provisioned = user in getattr(cli, "provisioned", ())
+    memory_ok = not reason
+    final = unsettled or reason or conv["reason"] or users_reason
     return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second, "conversations": conv["left"]},
-            "residue": {"users_rows": int(provisioned), "reason": "users_row_residue" if provisioned else None},
-            "memory_cleaned": not reason, "conversations_cleaned": conv["cleaned"],
-            "cleaned": not reason and conv["cleaned"], "reason": reason or conv["reason"],
+            "capture": unsettled or "settled",
+            "residue": {"users_rows": users_kept, "removed": sum((r or {}).get("removed", 0) for r in rows),
+                        "reason": users_reason},
+            "memory_cleaned": memory_ok, "conversations_cleaned": conv["cleaned"],
+            "cleaned": not final, "reason": final,
             "halt_exit": halt.exit_code if halt else None,
             "halt_reason": (halt.reason if halt.reason in REASONS else "runner_exception") if halt else None,
             "chat_left": {"sessions": left, "messages_up_to": 2 * left, "deletable": True,
@@ -1069,17 +1210,22 @@ _SELF_TEST = {"forget_raised": "cleanup_self_test_forget_failed", "forget_call_f
               "second_forget_nonzero": "cleanup_self_test_forget_failed",
               "conversation_list_failed": "cleanup_self_test_list_failed",
               "conversation_delete_failed": "cleanup_self_test_delete_failed",
-              "conversations_left": "cleanup_self_test_left", "conversation_not_listed": "cleanup_self_test_left"}
+              "conversations_left": "cleanup_self_test_left", "conversation_not_listed": "cleanup_self_test_left",
+              "capture_unreadable": "cleanup_self_test_capture", "capture_never_settled": "cleanup_self_test_capture",
+              "users_row_kept": "cleanup_self_test_users_row", "users_row_unreported": "cleanup_self_test_users_row",
+              "users_row_step_failed": "cleanup_self_test_users_row"}
 
 
 def _preflight_cleanup(cli, users, verdict: str | None) -> str | None:
     """Erase the preflight's users. A cleanup failure refuses (the self-test failed, by step), unless an earlier step
     already refused (that verdict is kept: it is the first thing that went wrong)."""
-    failed = None
+    failed, kept = None, 0
     for u in users:                     # every user is erased, even after one failed
         c = cleanup_user(cli, u)
+        kept += int((c.get("residue") or {}).get("users_rows") or 0)
         if (c.get("halt_exit") or not c["cleaned"]) and failed is None:
             failed = _SELF_TEST.get(c.get("reason"), "cleanup_self_test_failed")
+    cli.preflight_users_rows_left = kept
     return verdict or failed
 
 
@@ -1351,6 +1497,7 @@ def cmd_score(a) -> int:
     cut_writes = 0
     seen_dirs: set[str] = set()
     seen_keys: dict[tuple, int] = {}
+    run_totals: list[dict[str, Any]] = []
     for i, rd in enumerate(a.runs):
         d = os.path.realpath(rd)
         if d in seen_dirs:
@@ -1368,6 +1515,15 @@ def cmd_score(a) -> int:
             refuse("results_corrupt", "nothing was scored")
             return RESULTS_CORRUPT
         cut_writes += partial
+        tp = Path(rd) / "run_totals.jsonl"                    # the runs' own counters, beside their results
+        if tp.is_file():
+            for line in tp.read_text(encoding="utf-8").splitlines():
+                try:
+                    t = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(t, dict):
+                    run_totals.append(t)
         recs = [normalise_record(r) for r in raw]
         for r in recs:
             if r.get("status") in ("in_progress", "interrupted_write"):
@@ -1436,6 +1592,8 @@ def cmd_score(a) -> int:
                                   "why": f"{cut_writes} x " + REASONS["truncated_write"]}]
                                 * bool(cut_writes),
             "residue_users_rows": sum(int(((r["cleanup"].get("residue") or {}).get("users_rows")) or 0) for r in results),
+            "requests": {"total": sum(int((r.get("requests") or {}).get("total") or 0) for r in results),
+                         "chat_turns": sum(int((r.get("requests") or {}).get("chat_turns") or 0) for r in results)},
             "chat_left": {"users": sum(1 for r in results if (r["cleanup"].get("chat_left") or {}).get("sessions")),
                           "sessions": sum((r["cleanup"].get("chat_left") or {}).get("sessions", 0) for r in results),
                           "messages_up_to": sum((r["cleanup"].get("chat_left") or {}).get("messages_up_to", 0)
@@ -1456,6 +1614,10 @@ def cmd_score(a) -> int:
             "ran": len({r["case_id"] for r in results if r["origin"] == "sealed" and r["status"] != "not_run"}),
             "never_run": sorted(c["id"] for c in cases if not live_refusal(c)
                                 and not any(r["case_id"] == c["id"] and r["origin"] == "sealed" for r in results))}
+    if run_totals:          # the whole runs' counters (preflight, cases, end-of-run cleanup), when the runs recorded them
+        card["requests"] = {"total": sum(int(live_count((t.get("requests") or {}).get("total")) or 0) for t in run_totals),
+                            "chat_turns": sum(int(live_count((t.get("requests") or {}).get("chat_turns")) or 0)
+                                              for t in run_totals), "runs": len(run_totals)}
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [], PAUSED_FOR.get(a.paused_for or "", ""))
     _private_write(Path(a.md), md)
@@ -1498,9 +1660,13 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     L.append("Judges: **STATE** = read back from what was stored; **RULE** = deterministic text rule (conservative: "
              "right answers in words the rule does not know score as fails); **OWNER** = recorded for his pick, not "
              "scored; **INSTRUMENT** = another instrument's result file. The brain under test judges nothing.\n")
+    rq = card.get("requests") or {}
+    L.append(f"Requests the runner sent: {rq.get('total', 0)} ({rq.get('chat_turns', 0)} chat turns), counted at the "
+             "client's one choke point" + (f" over {rq['runs']} whole run(s), preflight and end-of-run cleanup included"
+                                           if rq.get("runs") else ", for these results") + ".\n")
     L.append("**Live runs are gated.** `run` against the live system needs the gate opened in code, the off switch "
              "absent, and a passing preflight (conversations owner-scoped; the test deletes its own conversations and "
-             "proves none left). Every made-up user is erased after its case: memory and conversations.\n")
+             "proves none left). Every made-up user is erased after its case: conversations, memory and its users row.\n")
     L.append("## What this test cannot see\n")
     L.append("If a harmless-looking sentence leads Zoe to write SILENTLY to a shared place (the family shopping list, the "
              "family calendar, a reminder, a note), this test cannot see it and cannot undo it: the API has no way to "
@@ -1651,8 +1817,8 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
         L.append("Every made-up user that finished: memory erased by forget-synthetic, and a second forget removed 0 rows "
                  "(except any user named in the not-cleaned-up section).")
     if card.get("residue_users_rows"):
-        L.append(f"\nKnown residue: {card['residue_users_rows']} users row(s), one per made-up user that sent a turn "
-                 "(no route removes one; they hold an invented id and no text).")
+        L.append(f"\nUsers rows left behind: {card['residue_users_rows']} (expected 0; each is named under NOT CLEANED "
+                 "UP as users_row_kept).")
     L.append("")
     cl = card.get("chat_left") or {}
     if cl.get("sessions") or cl.get("unknown_older_records"):

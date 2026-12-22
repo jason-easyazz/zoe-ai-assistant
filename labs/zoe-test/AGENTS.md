@@ -28,9 +28,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   needs a margin declared before the run. `stats.py` is pure and pinned by `tests/test_stats.py`.
 - **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`, minted by `Client.new_user`; the
   client acts as no other id), API only, and only on `live.ROUTES` (checked before a request is sent; anything else is
-  `RequestRefused`, exit 7). After each case, in a `finally`, the user's MEMORY is erased (forget-synthetic) and its
-  CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left; the end of the run lists
-  every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
+  `RequestRefused`, exit 7). After each case, in a `finally`, in this order: its memory capture is settled, its
+  CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left, then its MEMORY is
+  forgotten twice (the second removes 0) and the forget's users-row counts must show no row kept; the end of the run
+  lists every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
 - **The live gate.** `live.LIVE_RUNS_OPEN` is True (opened 2026-12-22; False makes the real HTTP client refuse to be
   built, exit 6); the file
   `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every
@@ -52,6 +53,14 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
   the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
   `tests/test_case_and_cleanup_guards.py`.
+- **Replies are parsed contract-first.** Every service reply the client parses has its shape read from the service's
+  own code on main and recorded in `tests/shapes.py` (with where it was read). The parser is strict about required
+  fields and tolerant of extra ones; every fake answers through the `shapes` builders and `tests/conftest.py` fails a
+  test whose fake drifts (`bad_shape` marks a deliberately malformed reply). The real replies are built with the
+  service's code in `services/zoe-data/tests/test_zoe_test_reply_contract.py` and the scratch-Postgres preflight file;
+  a new parsed field or route needs its entry there first, never a shape from memory.
+- **One exit point.** `run` and `run --preflight-only` both end through `runner._finish` (also on an exception): the
+  end-of-run cleanup, then the final exit code computed once, then that same code printed and recorded.
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case

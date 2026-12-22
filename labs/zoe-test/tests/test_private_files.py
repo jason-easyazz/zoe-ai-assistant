@@ -15,6 +15,8 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 
 @pytest.fixture
@@ -47,7 +49,7 @@ def test_private_write_is_0600_before_the_first_byte(tmp_path, umask022, first_w
     target = tmp_path / "new" / "deeper" / "results.jsonl"
     runner._private_write(target, "reply text\n")
     runner._private_write(target, "more\n", append=True)
-    assert first_write_modes and all(m == 0o600 for m in first_write_modes)
+    each(first_write_modes, lambda m: m == 0o600, what="first writes")
     assert _mode(target) == 0o600
     for d in (tmp_path / "new", tmp_path / "new" / "deeper"):
         assert _mode(d) == 0o700
@@ -87,12 +89,12 @@ def test_every_file_a_run_and_a_score_write_is_private(tmp_path, umask022, first
 
     def transport(method, url, headers, data, timeout):
         if "/api/chat/" in url:
-            return 200, {"response": "I'm not sure."}
+            return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
         if "capture-status" in url:
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if "for-prompt" in url:
-            return 200, {"packet": ""}
-        return 200, {"removed": 0}
+            return 200, shapes.packet("")
+        return 200, shapes.forget(shapes.user_in(url), removed=0)
     cases = [{"id": "u", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
               "salt": "11" * 16}]
     sealed = tmp_path / "sealed"
@@ -110,6 +112,6 @@ def test_every_file_a_run_and_a_score_write_is_private(tmp_path, umask022, first
                         "--md", str(cards / "c.md"), "--json", str(cards / "c.json"),
                         "--live-root", str(tmp_path / "nolive")]) == 0
     written = [out / "results.jsonl", cards / "c.md", cards / "c.json"]
-    assert all(_mode(p) == 0o600 for p in written)
-    assert all(_mode(d) == 0o700 for d in (tmp_path / "runs", out, cards))
+    each(written, lambda p: _mode(p) == 0o600, at_least=3, what="written files")
+    each((tmp_path / "runs", out, cards), lambda d: _mode(d) == 0o700, exactly=3, what="directories")
     assert len(first_write_modes) >= 4 and set(first_write_modes) == {0o600}   # marker + final record + md + json

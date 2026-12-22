@@ -17,12 +17,18 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
+import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
 
+CAPTURE = ("GET", "/api/memories/capture-status")
+
+
 class Inner:
-    """The non-conversation routes: two clean forgets; anything else is a request the preflight must not send."""
+    """The non-conversation routes: an idle memory capture, two clean forgets that report no users row left; anything
+    else is a request the preflight must not send."""
 
     def __init__(self):
         self.unexpected = []
@@ -30,18 +36,20 @@ class Inner:
     def __call__(self, method, url, headers, data, timeout):
         r = fakeconv.route(method, url)
         if r == fakeconv.FORGET:
-            return 200, {"removed": 0}
+            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
+        if r == CAPTURE:
+            return 200, shapes.capture_status(shapes.user_in(url), started=0, completed=0)
         self.unexpected.append(r)
         return 404, None
 
 
 def expected_log():
-    """The derived request log: what a clean preflight sends (by its own run), then the end-of-run proof, which lists
-    each of its two users once."""
+    """The derived request log: what a clean preflight sends (by its own run), then the end-of-run cleanup, which runs
+    the FULL sequence again for each of its two users (3 settle reads, list, 2 forgets)."""
     conv = fakeconv.Conversations(Inner())
     cli = live.Client(token="t", transport=conv, sleep=lambda s: None, preflight=True)
     assert runner.preflight(cli) is None
-    return [r for r, _w in conv.log] + [fakeconv.LIST, fakeconv.LIST]
+    return [r for r, _w in conv.log] + ([CAPTURE] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]) * 2
 
 
 def extra_requests(log, expected):
@@ -94,15 +102,18 @@ def test_it_sends_exactly_the_preflight_and_its_cleanup_proof_and_nothing_else(r
     expected = expected_log()
     from collections import Counter
     # pinned independently of the code path: the preflight's 14 requests plus one list per user for the end proof
+    # the settle before each user's cleanup adds 3 capture-status reads per user (6): 22 in all, as runner pins
     assert Counter(expected) == Counter({fakeconv.CREATE: 1, fakeconv.APPEND: 1, fakeconv.LIST: 7, fakeconv.READ: 2,
-                                         fakeconv.DELETE: 1, fakeconv.FORGET: 4}) and len(expected) == 16
+                                         fakeconv.DELETE: 1, fakeconv.FORGET: 8, CAPTURE: 12})
+    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 32
     assert rc == 0 and extra_requests([r for r, _w in conv.log], expected) == [] and len(conv.log) == len(expected)
     assert fakeconv.CHAT not in [r for r, _w in conv.log] and inner.unexpected == []        # no turn, nothing else
     assert conv.rows == {} and waits[:2] == ["quiet", "lane"]                              # box rules before any request
     assert "preflight passed" in capsys.readouterr().out
     rec = records(out)
-    assert rec == [{**rec[0], "kind": "preflight_only", "verdict": "pass", "residue_users_rows": 1, "cleanup": "proved",
+    assert rec == [{**rec[0], "kind": "preflight_only", "verdict": "pass", "residue_users_rows": 0, "cleanup": "proved",
                     "exit": 0}]
+    assert rec[0]["requests"]["total"] == len(conv.log) == runner.PREFLIGHT_ONLY_REQUESTS
 
 
 def test_negative_control_the_checker_sees_one_extra_request():
@@ -186,7 +197,7 @@ def test_the_record_and_output_hold_no_marker_no_ids_no_service_text(run, monkey
     assert rc == 0
     led.prove_absent(outputs)                       # the marker, the conversation id and the title were all delivered
     ids = sorted(cli.own)
-    assert len(ids) == 2 and all(any(w == u for _r, w in conv.log) for u in ids)   # the minted ids were delivered too
+    each(ids, lambda u: any(w == u for _r, w in conv.log), exactly=2, what="minted ids")   # delivered too
     canaries.prove_absent_once(ids[0], delivered_in=[json.dumps(conv.log)], outputs=outputs)
     canaries.prove_absent_once(ids[1], delivered_in=[json.dumps(conv.log)], outputs=outputs)
 
@@ -297,3 +308,127 @@ def test_plan_mentions_the_flag(tmp_path, capsys):
     man.write_text(json.dumps(checks.build_manifest(cases, "t")))
     assert runner.main(["run", "--plan", "--sealed", str(sealed), "--manifest", str(man), "--out", str(tmp_path / "o")]) == 0
     assert "--preflight-only" in capsys.readouterr().out
+
+
+# ── one exit point for --preflight-only too: an exception after a user is minted still cleans up and totals ───────
+
+def _interrupt_at(monkeypatch, point):
+    """A KeyboardInterrupt (it escapes every `except Exception`) at one point after the first user is minted."""
+    if point == "after create":
+        real = live.Client.create_conversation
+
+        def boom(self, *a, **k):
+            real(self, *a, **k)
+            raise KeyboardInterrupt
+        monkeypatch.setattr(live.Client, "create_conversation", boom)
+    elif point == "after append":
+        real = live.Client.add_message
+
+        def boom(self, *a, **k):
+            real(self, *a, **k)
+            raise KeyboardInterrupt
+        monkeypatch.setattr(live.Client, "add_message", boom)
+    else:                                                # during the cleanup self-test, after the first user's erase
+        real = runner.cleanup_user
+        n = {"c": 0}
+
+        def boom(cli, user):
+            n["c"] += 1
+            out = real(cli, user)
+            if n["c"] == 1:
+                raise KeyboardInterrupt
+            return out
+        monkeypatch.setattr(runner, "cleanup_user", boom)
+
+
+POINTS = ["after create", "after append", "during the self-test"]
+
+
+def _minting(monkeypatch):
+    """Every id the client mints, in order (the end-of-run cleanup must take each of them through the full sequence)."""
+    minted, real = [], live.Client.new_user
+
+    def mint(self):
+        minted.append(real(self))
+        return minted[-1]
+    monkeypatch.setattr(live.Client, "new_user", mint)
+    return minted
+
+
+class PerUser:
+    """The transport, recording each request as (route, the made-up user it acts for), by query, path or header."""
+
+    def __init__(self, conv):
+        self.conv, self.log = conv, []
+
+    def __call__(self, method, url, headers, data, timeout):
+        self.log.append((fakeconv.route(method, url), shapes.user_in(url, headers)))
+        return self.conv(method, url, headers, data, timeout)
+
+
+def _end_ok(t, minted):
+    """Per minted id, did the run END with its full cleanup sequence: its last requests are three settle reads, the
+    conversation list (and a delete plus a re-list if one was left), then both forgets, and nothing for it after."""
+    out = []
+    for u in minted:
+        mine = [r for r, w in t.log if w == u]
+        k = max(i for i, r in enumerate(mine) if r == CAPTURE) if CAPTURE in mine else -1
+        start = k - 2
+        seq = mine[start:] if start >= 0 else []
+        ok_mid = seq[3:-2] in ([fakeconv.LIST], [fakeconv.LIST, fakeconv.DELETE, fakeconv.LIST])
+        out.append(seq[:3] == [CAPTURE] * 3 and ok_mid and seq[-2:] == [fakeconv.FORGET] * 2)
+    return out
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_an_exception_after_a_user_is_minted_still_runs_the_end_cleanup_and_the_total(run, monkeypatch, capsys,
+                                                                                      tmp_path, point):
+    minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
+    _interrupt_at(monkeypatch, point)
+    with pytest.raises(KeyboardInterrupt):
+        run(conv)
+    each(_end_ok(conv, minted), bool, exactly=len(each(minted, what="minted ids")),
+         what="end sequences")                                                    # each got the full sequence
+    assert conv.conv.rows == {}                                                   # nothing left behind
+    totals = each([ln for ln in capsys.readouterr().out.splitlines() if ln.startswith("requests sent this run: ")],
+                  exactly=1, what="total lines")
+    assert totals[0] == f"requests sent this run: {len(conv.log)} (0 chat turns); exit 1"   # 1: as Python exits
+    rec = each(records(tmp_path / "out"), exactly=1, what="records")
+    assert rec[0]["exit"] == 1 and rec[0]["requests"]["total"] == len(conv.log)
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_negative_control_without_the_one_exit_point_an_exception_leaves_no_cleanup_and_no_total(
+        run, monkeypatch, capsys, tmp_path, point):
+    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crashed=False: rc)
+    minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
+    _interrupt_at(monkeypatch, point)
+    with pytest.raises(KeyboardInterrupt):
+        run(conv)
+    assert minted and not all(_end_ok(conv, minted))
+    assert "requests sent this run: " not in capsys.readouterr().out
+    assert not (tmp_path / "out" / "preflight.jsonl").exists()
+
+
+def test_control_without_an_exception_the_preflight_passes_through_the_same_exit_point(run, monkeypatch, capsys):
+    minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
+    rc, _cli, _w, out = run(conv)
+    each(_end_ok(conv, minted), bool, exactly=2, what="end sequences")
+    assert rc == 0 and capsys.readouterr().out.splitlines()[-1] == \
+        f"requests sent this run: {runner.PREFLIGHT_ONLY_REQUESTS} (0 chat turns); exit 0"
+    assert records(out)[0]["exit"] == 0
+
+
+def test_a_cleanup_failure_at_the_end_is_the_recorded_and_printed_exit(run, monkeypatch, capsys):
+    """The preflight passes, only the END cleanup fails: exit, printed line and record all say 5."""
+    real, n = runner.cleanup_user, {"c": 0}
+
+    def fails_at_the_end(cli, user):
+        n["c"] += 1
+        out = real(cli, user)
+        return out if n["c"] <= 2 else {**out, "cleaned": False, "reason": "users_row_kept"}
+    monkeypatch.setattr(runner, "cleanup_user", fails_at_the_end)
+    rc, _cli, _w, out = run(fakeconv.Conversations(Inner()))
+    assert n["c"] == 4 and rc == runner.CLEANUP_FAILED
+    assert capsys.readouterr().out.splitlines()[-1].endswith("; exit 5")
+    assert records(out)[0]["exit"] == 5 and records(out)[0]["cleanup"] == "cleanup_failed"

@@ -15,6 +15,8 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 WRITE_UI = {"ui_commands": [{"command": "list_add"}]}
 
@@ -28,15 +30,18 @@ class Fake:
     def __call__(self, method, url, headers, data, timeout):
         path = urllib.parse.urlsplit(url).path
         if path.startswith("/api/chat/"):
-            return self.chat
+            status, body = self.chat
+            if isinstance(body, dict) and isinstance(body.get("response"), str):    # the real answer names its session
+                body = {**body, "session_id": shapes.session_in(data)}
+            return status, body
         if path.endswith("/forget-synthetic"):
             self.forgets += 1
             if self.forget and self.forgets == 1:
                 return self.forget
-            return 200, {"removed": 0}
+            return 200, shapes.forget(shapes.user_in(url), removed=0)
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
-        return 200, {"packet": ""}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+        return 200, shapes.packet("")
 
 
 @pytest.fixture
@@ -66,7 +71,7 @@ def test_an_empty_reply_with_a_write_ui_halts(run):
     fake = Fake(chat=(200, {"response": "", **WRITE_UI}))
     rc, recs = run(fake)
     assert rc == 4 and len(recs) == 1 and recs[0]["halt"] and recs[0]["reason"] == "tripwire_halt"
-    assert fake.forgets == 2
+    assert fake.forgets == 4  # 2 in the case's cleanup + 2 in the end-of-run cleanup (every minted id, the full sequence)
 
 
 @pytest.mark.parametrize("status", [500, 404, 0])
@@ -75,13 +80,15 @@ def test_a_write_ui_on_an_error_status_halts(run, status):
     assert rc == 4 and recs[0]["reason"] == "tripwire_halt"
 
 
+@pytest.mark.bad_shape         # a forget reply carrying a write action: no real forget reply has one
 def test_a_write_ui_on_a_cleanup_forget_halts_and_the_second_forget_still_runs(run):
     fake = Fake(forget=(200, {"removed": 3, **WRITE_UI}))
     rc, recs = run(fake)
-    assert rc == 4 and len(recs) == 1 and fake.forgets == 2
+    assert rc == 4 and len(recs) == 1 and fake.forgets == 4
     assert recs[0]["cleanup"]["halt_reason"] == "tripwire_halt" and recs[0]["status"] == "pass"   # the case itself passed
 
 
+@pytest.mark.bad_shape         # each body is deliberately one the real chat route never returns
 @pytest.mark.parametrize("body", [live.UNPARSEABLE, ["a", "list"], {"response": {"nested": "x"}}])
 def test_a_2xx_chat_body_that_cannot_be_judged_halts(run, body):
     rc, recs = run(Fake(chat=(200, body)))
@@ -95,7 +102,8 @@ def test_control_a_transport_failure_with_no_body_is_an_ordinary_turn_error(run)
 
 def test_control_an_empty_reply_with_no_ui_is_did_not_answer(run):
     rc, recs = run(Fake(chat=(200, {"response": ""})))
-    assert rc == 0 and [r["reason"] for r in recs] == ["no_answer", "no_answer"] and not any(r.get("halt") for r in recs)
+    assert rc == 0 and [r["reason"] for r in recs] == ["no_answer", "no_answer"]
+    each(recs, lambda r: not r.get("halt"), exactly=2, what="records")
 
 
 def test_control_an_ordinary_reply_with_a_harmless_ui_passes(run):
@@ -112,6 +120,7 @@ PUBLIC_CALLS = {
     "packet": lambda c: c.packet(c.new_user(), "q"),
     "memory_texts": lambda c: c.memory_texts(c.new_user(), "q"),
     "forget_synthetic": lambda c: c.forget_synthetic(c.new_user()),
+    "forget": lambda c: c.forget(c.new_user()),
     "drain": lambda c: c.drain(c.new_user(), timeout_s=1),
     "wait_captured": lambda c: c.wait_captured(c.new_user(), None, timeout_s=1),
     "list_conversations": lambda c: c.list_conversations(c.new_user()),
@@ -121,7 +130,7 @@ PUBLIC_CALLS = {
     "read_messages": lambda c: c.read_messages(*_known(c)),
 }
 #: public methods that send no request at all (so there is no response to judge)
-NO_REQUEST = {"new_user"}
+NO_REQUEST = {"new_user", "request_counts"}
 
 
 def _known(c):
@@ -146,6 +155,7 @@ def test_new_user_really_sends_nothing():
     assert calls == [] and u in c.own
 
 
+@pytest.mark.bad_shape         # one body for every route, carrying a write action: not any route's real shape
 @pytest.mark.parametrize("name", sorted(PUBLIC_CALLS))
 def test_every_public_method_passes_through_the_choke_point(monkeypatch, name):
     monkeypatch.setattr(live, "turn_guard", contextlib.nullcontext)
@@ -153,7 +163,7 @@ def test_every_public_method_passes_through_the_choke_point(monkeypatch, name):
 
     def writes_everywhere(method, url, headers, data, timeout):
         calls.append(url)
-        return 200, {"response": "", "completed": 1, "packet": "", "removed": 0, **WRITE_UI}
+        return 200, {"response": "", "completed": 1, "packet": "", "removed": 0, **WRITE_UI}    # deliberately every field
     c = live.Client(token="t", transport=writes_everywhere, sleep=lambda s: None)
     with pytest.raises(halts.HouseholdWriteSuspected):
         PUBLIC_CALLS[name](c)

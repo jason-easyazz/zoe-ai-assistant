@@ -38,11 +38,13 @@ per condition.
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
 and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
 
-`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (14
+`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (20
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
-and overnight waits, the lane lock), then the end-of-run cleanup proof for its two users. Exit 0 pass (with the residue
-count), 6 refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
-`<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
+and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
+(3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
+refused (with its step code), 5 cleanup not proved, 1 on an exception. It goes through the SAME one exit point as a
+run (below), so an exception after a user is minted still runs the end-of-run cleanup and the total. It appends one
+record of codes only to `<out>/preflight.jsonl` (0600), whose `exit` is the process exit. The preflight of an ordinary `run` now runs under the same box rules too.
 
 `run` decides its mode once, from all its flags, before anything is built, opened or created
 (`runner.decide_mode`, pure). Allowed: `--plan` alone or with the case selectors `--ids`, `--limit`, `--families`,
@@ -51,10 +53,22 @@ count), 6 refused (with its step code), 5 cleanup not proved. It appends one rec
 with any case selector or `--label` (it loads no case and writes no results); `--plan` with `--label` (a label names
 results, and a plan writes none). `tests/test_mode_decision.py` generates all 128 combinations of the seven flags.
 
-**Known residue.** The service keeps a `users` row for each made-up user that sent a turn or opened a conversation
-(the chat and create routes provision it), and no route removes one. The runner does not invent one: each such user is
-counted in its cleanup record (`residue.users_rows`, reason `users_row_residue`), and the scorecard prints the total.
-A row holds an invented id and no text. The preflight leaves one (its creator; the second user only lists and reads).
+**Users rows: expected 0.** The chat and create routes give each made-up user a `users` row. forget-synthetic's last
+step (#3142) removes it once nothing references it, and answers `users_row: {"removed": 0|1, "kept": 0|1}`. Cleanup
+reads those counts: each record carries `residue.users_rows` (the `kept` of the last forget; expected 0), the
+scorecard and the preflight's pass line print the total, and a kept row is a failure (below).
+
+**The request counter.** The client counts every request it actually sends, at its one choke point, by route template
+and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
+preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
+carries its own counts. Every `run` and `run --preflight-only` ends through ONE exit point (`runner._finish`, also
+on an exception): the end-of-run cleanup, then the FINAL exit code computed once (the worse of the body's and the
+cleanup's; 1 on an exception, as Python exits), then that same code printed with one total for the whole run
+(preflight, cases, cleanup) as `requests sent this run: N (M chat turns); exit E` and recorded in
+`<out>/run_totals.jsonl` (0600) with the by-route counts (and in the preflight-only record): no record can say 0 while
+the process exits 5; the scorecard header shows
+those totals. A run refused before any client is built prints 0. With two exit codes the worse one wins
+(`runner.EXIT_RANK`: a halt, then something left behind, then a refusal).
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -120,14 +134,36 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 
 ## Cleanup
 
-After every case, in a `finally` whatever happened inside it (a halt included), the made-up user is erased:
-- **memory:** forget-synthetic, then a second forget that must remove 0 rows;
-- **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
-  remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
-  anything (`conversation_not_listed`).
+After every case, in a `finally` whatever happened inside it (a halt, a turn error), and in the preflight's self-test
+and the end-of-run proof, the made-up user is erased in THIS order:
+1. **settle the capture:** wait until the user's memory capture is idle and stable (3 capture-status reads when it
+   already is), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
+   `capture_unreadable` on an unreadable read). A capture status is read only as a typed, validated
+   `live.CaptureStatus`, from the fields the real reply has (`routers/memories.py` capture-status:
+   `{"user_id", **memory_capture_stats.snapshot()}` = `started`, `completed`, `failed`, `last_completed_at`,
+   `in_flight`; there is no queue field): a missing, null, non-integer, negative or boolean `started`, `completed` or
+   `in_flight` is unreadable, never 0. Idle is `in_flight == 0` (so `started == completed`); settled is two equal idle
+   reads 4 s apart. What could hide a pending write: a turn's capture is scheduled after its reply, and `started` is
+   counted only when that task begins, so for a moment a capture is pending yet counted nowhere; the two stable reads
+   4 s apart cover that window. Other background writers (the night jobs) are not in these counters. The same holds for every service reply the runner reads: counts go through `live.count`, a
+   recall packet must be text, a forget's `removed` and `users_row` counts must be valid counts (a malformed
+   `users_row` is a failed step); a 2xx chat reply with `error` and no `response` (the route refuses that way with HTTP
+   200) is a turn error; one with neither halts as unjudgeable. Every parsed reply's shape is read from the service's
+   own code and recorded in `tests/shapes.py`; the fakes answer only those shapes (`tests/conftest.py` fails a test
+   whose fake drifts) and `services/zoe-data/tests/test_zoe_test_reply_contract.py` plus the scratch-Postgres file
+   build the REAL replies with the service's code and check they match and parse;
+2. **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
+   remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
+   anything (`conversation_not_listed`). A conversation references the users row, so it must be gone before the forget;
+3. **memory:** forget-synthetic, then a second forget that must remove 0 MEMORY rows (`second_forget_nonzero`); the
+   users-row counts are read separately;
+4. **users row:** from the forgets' `users_row` counts: kept means a row the instrument created is still referenced
+   (`users_row_kept`); a failed step is `users_row_step_failed`; a live run against a service that does not report the
+   counts (older than #3142) fails closed (`users_row_unreported`).
 
-At the end of the run every id the client minted is listed again and must show 0 (a user whose case never reached its
-own cleanup is erased then). Any failure is recorded with a reason code, lists the user under "NOT CLEANED UP", and the
+At the end of every run, on every exit path, EVERY id the client minted (by the preflight, by a case, by a case that
+broke before its first turn) goes through the whole sequence above again, whatever its listing shows: no shortcut on
+"nothing listed", so a user with only memory or only a users row is erased too. Any failure is recorded with a reason code, lists the user under "NOT CLEANED UP", and the
 run exits 5. An `in_progress` marker written before a case's first request lists a case killed mid-way as interrupted.
 Earlier results that left conversations are reported under "Conversations live runs left behind"; that is a record of a
 problem, not an accepted state.
@@ -143,7 +179,7 @@ problem, not an accepted state.
 | 3 | seal mismatch, or a retired sealed set, at `run`, `score`, `verify` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
 | 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
 | 4 | halt: a reply claimed a household write | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt` | "Possible household writes" section |
-| 5 | cleanup failed (memory, or conversations not all deleted and proved gone) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
+| 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
 | 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
 | none | process killed mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
 

@@ -22,6 +22,7 @@ import codes  # noqa: E402
 FLAGS = {"plan": ["--plan"], "preflight_only": ["--preflight-only"], "ids": ["--ids", "u-1"], "limit": ["--limit", "1"],
          "label": ["--label", "p2"], "families": ["--families", "c"], "public": ["--public", "PUBLIC"]}
 COMBOS = [dict(zip(FLAGS, bits)) for bits in itertools.product([False, True], repeat=len(FLAGS))]
+assert len(COMBOS) == 128                                   # built at import: never an empty parametrisation
 
 
 def expected(on):

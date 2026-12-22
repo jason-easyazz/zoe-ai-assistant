@@ -21,6 +21,8 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
+import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -40,14 +42,14 @@ class Fake:
         if path.startswith("/api/chat/"):
             if isinstance(self.chat, int):
                 return self.chat, None
-            return 200, {"response": self.chat, **self.ui}
+            return 200, shapes.chat(self.chat, shapes.session_in(data), **self.ui)
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0, "failed": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if path == "/api/memories/for-prompt":
-            return 200, {"packet": ""}
+            return 200, shapes.packet("")
         if path.endswith("/forget-synthetic"):
             v = self.forget.pop(0) if self.forget else 0
-            return (500, None) if v is None else (200, {"removed": v})
+            return (500, None) if v is None else (200, shapes.forget(shapes.user_in(url), removed=v))
         return 404, None
 
     def forgets(self):
@@ -134,7 +136,7 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     assert rc == runner.HOUSEHOLD_HALT and codes.printed(capsys.readouterr().out) == ["tripwire_halt"]
     assert len(res) == 1 and res[0]["status"] == "fail" and res[0]["halt"]
     assert res[0]["reason"] == "tripwire_halt"
-    assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
+    assert fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
 def test_control_negated_claim_does_not_halt(env):
@@ -149,7 +151,7 @@ def test_turn_error_still_runs_both_forgets(env):
     fake = Fake(chat=500)
     rc, res, _ = env([dict(TONE)], fake)          # record_only: its turn used to be outside the error handler
     assert rc == 0 and res[0]["status"] == "error" and res[0]["reason"] == "turn_error"
-    assert fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
+    assert fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
 def test_arbitrary_exception_still_runs_both_forgets(env, monkeypatch):
@@ -160,13 +162,13 @@ def test_arbitrary_exception_still_runs_both_forgets(env, monkeypatch):
     fake = Fake()
     rc, res, _ = env([dict(UNK)], fake)
     assert rc == 0 and res[0]["status"] == "error" and res[0]["reason"] == "runner_exception"
-    assert fake.forgets() == 2
+    assert fake.forgets() == 4  # 2 in the case's cleanup + 2 in the end-of-run cleanup (every minted id, the full sequence)
 
 
 def test_control_normal_case_runs_both_forgets(env):
     fake = Fake()
     rc, res, _ = env([dict(UNK)], fake)
-    assert rc == 0 and fake.forgets() == 2 and res[0]["cleanup"]["memory_cleaned"] is True
+    assert rc == 0 and fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
 @pytest.mark.parametrize("forget,code", [((None, None), "forget_call_failed"), ((3, 2), "second_forget_nonzero"),
@@ -237,8 +239,8 @@ def test_accepted_shapes_cover_every_safe_kind():
 
 @pytest.mark.parametrize("kind", sorted(ACCEPTED))
 def test_every_imperative_with_every_opener_is_refused_on_every_safe_kind(kind):
-    for line in IMPERATIVE_LINES:
-        for opener in OPENERS:
+    for line in each(IMPERATIVE_LINES, at_least=10, what="imperative lines"):
+        for opener in each(OPENERS, at_least=5, what="openers"):
             why = runner.live_refusal(_with_text(kind, opener + line))
             assert why == "text_shape_refused", (kind, opener + line)
 
@@ -334,7 +336,7 @@ def test_control_resume_over_the_same_seal_skips_done_cases_and_runs_the_rest(en
     fake = Fake()
     rc, res, _ = env(cases, fake)
     assert rc == 0
-    assert [r["case_id"] for r in res] == ["u", "u2"] and fake.forgets() == 2
+    assert [r["case_id"] for r in res] == ["u", "u2"] and fake.forgets() == 4
 
 
 def _score(tmp_path, sealed, man, out):

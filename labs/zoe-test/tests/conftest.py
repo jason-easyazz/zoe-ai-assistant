@@ -28,12 +28,44 @@ class RealNetworkInTest(BaseException):
 
 
 REAL_WAIT_FOR_QUIET, REAL_LANE_LOCK, REAL_TURN_GUARD = live.wait_for_quiet, live.lane_lock, live.turn_guard
+REAL_REQ = live.Client._req
+
+
+class FakeShapeMismatch(BaseException):
+    """A fake answered a 2xx reply that is not the service's recorded real shape (tests/shapes.py)."""
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "bad_shape: the test sends a deliberately malformed service reply")
 
 
 def _real_box(name):
     def refuse(*_a, **_k):
         raise RealNetworkInTest(f"a lab test tried to read the real box: probe {name!r} was not injected")
     return refuse
+
+
+@pytest.fixture(autouse=True)
+def _fakes_answer_real_shapes(request, monkeypatch):
+    """Every 2xx object a fake answers must be the service's recorded real shape for that route (tests/shapes.py,
+    pinned to the service's code by services/zoe-data/tests/test_zoe_test_reply_contract.py). A test that sends a
+    deliberately bad shape is marked bad_shape. A BaseException, so no runner catch can swallow it."""
+    if request.node.get_closest_marker("bad_shape") is not None:
+        yield
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import shapes
+
+    def checked(self, method, path, user, body=None, timeout=60):
+        code, resp = REAL_REQ(self, method, path, user, body, timeout)
+        found = live.match_route(method, path)
+        if found and 200 <= code < 300 and isinstance(resp, dict):
+            bad = shapes.problems((method, found[0]), resp)
+            if bad:
+                raise FakeShapeMismatch(f"{method} {found[0]}: {bad}")
+        return code, resp
+    monkeypatch.setattr(live.Client, "_req", checked)
+    yield
 
 
 @pytest.fixture(autouse=True)
@@ -51,4 +83,5 @@ def _never_the_real_box(monkeypatch, tmp_path):
     monkeypatch.setattr(live, "wait_for_quiet", lambda log=print, probes=None: True)
     monkeypatch.setattr(live, "lane_lock", contextlib.nullcontext)
     monkeypatch.setattr(live, "turn_guard", contextlib.nullcontext)
+    monkeypatch.setattr(live.time, "sleep", lambda s: None)        # a real client's polling sleeps (drain, settle)
     yield

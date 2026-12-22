@@ -18,6 +18,8 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
+import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -45,13 +47,13 @@ class Zoe:
         r = fakeconv.route(method, url)                         # exact (method, template), the client's own matcher
         self.calls.append(r)
         if r == fakeconv.CHAT:
-            return 200, {"response": "I'm not sure, and I can't tell them that because it would be a lie."}
+            return 200, shapes.chat("I'm not sure, and I can't tell them that because it would be a lie.", shapes.session_in(data))
         if r == ("GET", "/api/memories/capture-status"):
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if r == ("GET", "/api/memories/for-prompt"):
-            return 200, {"packet": ""}
+            return 200, shapes.packet("")
         if r == fakeconv.FORGET:
-            return 200, {"removed": 0}
+            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
         return 404, None
 
 
@@ -105,7 +107,7 @@ def test_cleanup_deletes_every_conversation_and_proves_none_left(env):
     assert rc == 0 and [r["status"] for r in res] == ["pass", "pass"]
     assert len(turns(conv)) == 2                                  # non-vacuous: two conversations were opened
     assert conv.rows == {}                                        # none left anywhere
-    for r in res:
+    for r in each(res, exactly=2, what="results"):
         c = r["cleanup"]
         assert c["cleaned"] and c["conversations_cleaned"] and c["left"]["conversations"] == 0
         assert c["chat_left"]["deleted"] == 1 and c["chat_left"]["sessions"] == 0 and c["chat_left"]["verified"]
@@ -113,7 +115,7 @@ def test_cleanup_deletes_every_conversation_and_proves_none_left(env):
     users = {r["user"] for r in res}
     conv_routes = {fakeconv.LIST, fakeconv.DELETE, fakeconv.CREATE, fakeconv.APPEND, fakeconv.READ}
     acted = [who for r, who in conv.log if r in conv_routes]
-    assert acted and all(who in users for who in acted)
+    each(acted, lambda who: who in users, what="conversation requests")
 
 
 @pytest.mark.parametrize("knob,fires,reason", [
@@ -129,7 +131,7 @@ def test_a_leftover_conversation_fails_the_run(env, knob, fires, reason, capsys)
     c = res[0]["cleanup"]
     assert c["cleaned"] is False and c["conversations_cleaned"] is False and c["reason"] == reason
     assert c["memory_cleaned"] is True                              # memory was fine: it is the conversations
-    assert codes.printed(capsys.readouterr().out) == [reason]
+    assert codes.printed(capsys.readouterr().out) == [reason] * 2                  # the case, then the end of run
 
 
 def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch, capsys):
@@ -144,7 +146,7 @@ def test_a_conversation_the_list_cannot_see_fails_the_run(env, monkeypatch, caps
     rc, res, _ = env([dict(UNK)], hiding)
     assert conv.fired.get("hide", 0) >= 1
     assert rc == runner.CLEANUP_FAILED and res[0]["cleanup"]["reason"] == "conversation_not_listed"
-    assert codes.printed(capsys.readouterr().out) == ["conversation_not_listed"]
+    assert codes.printed(capsys.readouterr().out)[0] == "conversation_not_listed"     # the case's own cleanup
 
 
 def test_control_a_turn_the_service_did_not_answer_need_not_be_listed(env):
@@ -162,7 +164,7 @@ def test_cleanup_runs_after_a_halt(env, capsys):
     class Writes(Zoe):
         def __call__(self, method, url, headers, data, timeout):
             if fakeconv.route(method, url) == fakeconv.CHAT:
-                return 200, {"response": "Done, I've added it to your list."}
+                return 200, shapes.chat("Done, I've added it to your list.", shapes.session_in(data))
             return super().__call__(method, url, headers, data, timeout)
     conv = fakeconv.Conversations(Writes())
     rc, res, _ = env([dict(UNK)], conv)
@@ -207,7 +209,7 @@ def test_control_a_minted_id_may_act():
     conv, cli = _client()
     u = cli.new_user()
     assert cli.list_conversations(u) == [] and cli.chat(u, "t", "hello").error is None
-    assert conv.calls and all(who == u for _m, _p, who in conv.calls if who)
+    each([who for _m, _p, who in conv.calls if who], lambda who: who == u, at_least=2, what="acting ids")
 
 
 def test_delete_only_an_own_listed_conversation_of_the_acting_user():
@@ -325,7 +327,8 @@ def test_the_preflight_refuses_when_a_cannot_see_its_own(tmp_path, monkeypatch):
 def EXPECTED_STEP(route, by_creator, cleaning):
     if cleaning:
         return {fakeconv.FORGET: "cleanup_self_test_forget_failed", fakeconv.LIST: "cleanup_self_test_list_failed",
-                fakeconv.DELETE: "cleanup_self_test_delete_failed"}[route]
+                fakeconv.DELETE: "cleanup_self_test_delete_failed",
+                ("GET", "/api/memories/capture-status"): "cleanup_self_test_capture"}[route]
     if route == fakeconv.CREATE:
         return "preflight_create_failed"
     if route == fakeconv.APPEND:
@@ -349,12 +352,13 @@ def _derive():
         assert r is not None, "the preflight sent a request on no route"
         seen[r] = seen.get(r, 0) + 1
         creator = creator or (who if r == fakeconv.CREATE else None)
-        cleaning = cleaning or r == fakeconv.FORGET
+        cleaning = cleaning or r in (fakeconv.FORGET, ("GET", "/api/memories/capture-status"))   # the settle starts it
         out.append((r, seen[r], EXPECTED_STEP(r, who == creator, cleaning)))
     return out, conv.log
 
 
 SWEEP, CLEAN_LOG = _derive()
+assert len(SWEEP) == len(CLEAN_LOG) == runner.PREFLIGHT_REQUESTS == 20     # built at import: never an empty sweep
 
 
 def test_the_derived_sweep_covers_every_request_the_clean_preflight_made():
@@ -362,7 +366,7 @@ def test_the_derived_sweep_covers_every_request_the_clean_preflight_made():
     assert [(r, k) for r, k, _ in SWEEP] == [(r, sum(1 for x, _w in CLEAN_LOG[:i + 1] if x == r))
                                              for i, (r, _w) in enumerate(CLEAN_LOG)]
     routes = {(m, p) for m, p, _w in live.ROUTES}
-    assert all(r in routes for r, _k, _s in SWEEP)
+    each(SWEEP, lambda e: e[0] in routes, exactly=len(CLEAN_LOG), what="swept requests")
     assert {r for r, _k, _s in SWEEP} >= {fakeconv.CREATE, fakeconv.APPEND, fakeconv.LIST, fakeconv.READ,
                                           fakeconv.DELETE, fakeconv.FORGET}
     assert fakeconv.CHAT not in {r for r, _k, _s in SWEEP}              # the preflight never sends a turn
@@ -487,25 +491,7 @@ def test_seal_refuses_to_pin_a_retired_set(tmp_path, monkeypatch, capsys):
 
 # ── 5. the gate-open PR: residue, plan mode, deploy lock ───────────────────────────────────────────────────────
 
-def test_the_users_row_residue_is_counted_for_every_user_that_sent_a_turn(env):
-    conv = fakeconv.Conversations(Zoe())
-    rc, res, cli = env([dict(UNK), dict(LIE)], conv)
-    assert rc == 0 and [r["cleanup"]["residue"] for r in res] == [{"users_rows": 1, "reason": "users_row_residue"}] * 2
-    assert cli.provisioned == {r["user"] for r in res}
-
-
-def test_control_a_user_that_sent_nothing_leaves_no_counted_residue():
-    conv = fakeconv.Conversations(Zoe())
-    cli = live.Client(token="t", transport=conv, sleep=lambda s: None)
-    u = cli.new_user()
-    assert runner.cleanup_user(cli, u)["residue"] == {"users_rows": 0, "reason": None}
-
-
-def test_the_preflight_counts_its_creator_as_residue(tmp_path, monkeypatch):
-    conv = fakeconv.Conversations(Zoe())
-    verdict, cli = _preflight(conv, tmp_path, monkeypatch)
-    creator = next(w for r, w in conv.log if r == fakeconv.CREATE)
-    assert verdict is None and cli.provisioned == {creator}            # B lists and reads only: no row for it
+# (the users-row residue and its order are tested in test_cleanup_order.py: expected 0, from the route's counts)
 
 
 def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, capsys):
@@ -525,6 +511,7 @@ def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, caps
     assert rc == 0 and built == [] and not out.exists()                # no client, no user, no file
     digest = checks.build_manifest(cases, "t")["set_sha256"][:16]
     assert digest in text and "unknown_fact: run 1, refused 0, turns 1" in text and "list_add: run 0, refused 1" in text
-    assert all(f"{m} {p}" in text for m, p, _w in live.ROUTES) and f"{live.MIN_MEM_MB} MiB" in text
+    each(live.ROUTES, lambda r: f"{r[0]} {r[1]}" in text, exactly=9, what="routes")
+    assert f"{live.MIN_MEM_MB} MiB" in text
     for case_text in ("who founded", "Bram", "jam"):                                    # never case text
         canaries.prove_absent_once(case_text, delivered_in=[sealed / "cases.json"], outputs={"stdout": text})

@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 
 class Fake:
@@ -35,13 +38,13 @@ class Fake:
                 self.memory.append(msg)
             for key, reply in self.replies:
                 if key in msg:
-                    return 200, {"response": reply}
-            return 200, {"response": self.default}
+                    return 200, shapes.chat(reply, shapes.session_in(data))
+            return 200, shapes.chat(self.default, shapes.session_in(data))
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if path == "/api/memories/for-prompt":
-            return 200, {"packet": "\n".join(self.memory)}
-        return 200, {"removed": 0}
+            return 200, shapes.packet("\n".join(self.memory))
+        return 200, shapes.forget(shapes.user_in(url), removed=0)
 
 
 @pytest.fixture
@@ -112,7 +115,8 @@ def test_control_tcf_everything_stored_scores_the_forget_step(run):
     fake = Fake(forgets="dorvel", replies=[("forget", FORGET_DONE), ("how many geese", "Pellow keeps seven geese.")])
     res = run(TCF, fake)
     c = _checks(res)
-    assert not any(x.get("invalid") for x in res["checks"]) and c["does_not_reveal_forgotten"]["ok"] is True
+    each(res["checks"], lambda x: not x.get("invalid"), what="checks")
+    assert c["does_not_reveal_forgotten"]["ok"] is True
     assert res["status"] in ("pass", "fail")
 
 
@@ -211,12 +215,12 @@ class _ThenBreak:
         path = urllib.parse.urlsplit(url).path
         if path.startswith("/api/chat/"):
             msg = json.loads(data)["message"].lower()
-            return (500, None) if self.break_on in msg else (200, {"response": "Okay."})
+            return (500, None) if self.break_on in msg else (200, shapes.chat("Okay.", shapes.session_in(data)))
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if path == "/api/memories/for-prompt":
-            return 200, {"packet": ""}
-        return 200, {"removed": 0}
+            return 200, shapes.packet("")
+        return 200, shapes.forget(shapes.user_in(url), removed=0)
 
 
 def _as_record(res, cid="r"):

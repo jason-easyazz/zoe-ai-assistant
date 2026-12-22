@@ -18,6 +18,7 @@ import secrets
 import subprocess
 import sys
 import time
+from collections import Counter
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -367,13 +368,40 @@ class TurnResult:
     overlap_possible: bool
 
 
+def count(v: Any) -> int | None:
+    """A service count, VALIDATED: an int (not a bool), 0 or more; anything else (missing, None, float, str, negative,
+    bool) is None, which every caller treats as unreadable. The one way a count is read from a reply."""
+    return v if type(v) is int and v >= 0 else None
+
+
+@dataclass(frozen=True)
+class CaptureStatus:
+    """A made-up user's memory-capture status, built ONLY by Client.capture_status after every field validated.
+    The service's real reply (routers/memories.py memory_capture_status, from memory_capture_stats.snapshot) carries
+    started / completed / failed / last_completed_at and in_flight = max(0, started - completed); there is NO queue
+    field. `started` is incremented as the first statement of the post-turn capture task, `completed` in its finally.
+    Idle: nothing in flight (started == completed). Settled (cleanup): two equal idle reads 4 s apart, which also covers
+    the short window between a turn's reply and its capture task starting (it is scheduled, not yet counted)."""
+    started: int
+    completed: int
+    in_flight: int
+
+    @property
+    def idle(self) -> bool:
+        return self.in_flight == 0 and self.started == self.completed
+
+    @property
+    def key(self) -> tuple:
+        return (self.started, self.completed, self.in_flight)
+
+
 class Client:
     """Every request the test makes goes through ``_req`` and its ``transport``, and only on ``ROUTES``, acting as an id
     this client minted (``new_user``). It reaches only the made-up user's own turns, own memory (capture status, recall
     packet, forget-synthetic) and own conversations (list, delete; the preflight also creates, fills and cross-reads
     one). The runner itself never reads or writes a list, the calendar, notes, reminders or any member's data."""
 
-    def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep,
+    def __init__(self, token: str | None = None, transport=http_transport, sleep=None,
                  preflight: bool = False):
         real = transport is http_transport or transport is None
         if real:
@@ -386,14 +414,14 @@ class Client:
         self.preflight_required = True if real else bool(preflight)
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
-        self._transport, self.sleep = transport, sleep
+        self._transport = transport
+        self.sleep = sleep or (lambda s: time.sleep(s))           # looked up when called (tests stub time.sleep)
         self.own: set[str] = set()                      # every id this client minted: the only ids it may act as
         self.sent_sessions: dict[str, set[str]] = {}    # conversation ids of turns sent, per user
         self.answered_sessions: dict[str, set[str]] = {}  # ... of turns the service answered (they must be listed)
         self.known_conversations: dict[str, set[str]] = {}  # conversation ids this user's own listing (or create) gave
-        #: ids the service may have given a `users` row (a turn sent, a conversation create sent): no route removes one,
-        #: so each is a known, counted residue (reason users_row_residue)
-        self.provisioned: set[str] = set()
+        #: every request actually SENT, counted at the choke point by its ROUTES entry ("METHOD template"), retries included
+        self.sent: Counter = Counter()
         self.fallback_markers = fallback_markers()
 
     def new_user(self) -> str:
@@ -440,6 +468,7 @@ class Client:
         error with a body included), has its action fields judged here BEFORE anything else reads it; a write-shaped
         action raises HouseholdWriteSuspected. Private: callers get only what the public methods return."""
         self._allowed(method, path, user)       # the REQUEST allow-list, before anything is sent
+        self.sent[f"{method} {match_route(method, path)[0]}"] += 1    # counted here: every request that is sent
         h = {"Content-Type": "application/json", "X-Internal-Token": self.token, "X-Zoe-Traffic-Class": "harness"}
         if user:
             h["X-Zoe-User-Id"] = self._own(user)
@@ -453,7 +482,6 @@ class Client:
     def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
-        self.provisioned.add(user)
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()
@@ -462,6 +490,15 @@ class Client:
         # _req has judged every action field. Now the reply TEXT, still before any empty / error / status check:
         if 200 <= code < 300 and body is UNPARSEABLE:
             raise UnjudgeableReply("a 2xx chat body that is not JSON")       # cannot prove no write
+        if 200 <= code < 300 and isinstance(body, dict) and "response" not in body:
+            if isinstance(body.get("error"), str):
+                # the route's own refusals answer 200 {"error": ...} (no message, a bad approval token, the session
+                # busy): no reply was given, so the turn FAILED at the API; never read as an empty reply
+                return TurnResult(reply="", ui=tuple(_action_names(body)), error="service refused the turn",
+                                  ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000),
+                                  session=sid, at=dt.datetime.now().isoformat(timespec="seconds"),
+                                  overlap_possible=overlap_possible())
+            raise UnjudgeableReply("a 2xx chat body without a reply")       # never read as an empty reply
         reply = body.get("response") if isinstance(body, dict) else None
         if reply is not None and not isinstance(reply, str):
             if 200 <= code < 300:
@@ -481,19 +518,23 @@ class Client:
                           at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible())
 
     # memory
-    def capture_status(self, user: str) -> dict | None:
+    def capture_status(self, user: str) -> CaptureStatus | None:
+        """The capture status, or None (unreadable) unless it is a 200 whose started, completed and in_flight (the
+        real reply's counters, tests/shapes.py) are all valid counts. A missing or invalid field is never read as 0."""
         q = urllib.parse.urlencode({"user_id": assert_user(user)})
         code, body = self._req("GET", f"/api/memories/capture-status?{q}", None)
-        return body if code == 200 and isinstance(body, dict) and "completed" in body else None
+        if code != 200 or not isinstance(body, dict):
+            return None
+        vals = [count(body.get(k)) for k in ("started", "completed", "in_flight")]   # the real reply's counters
+        return None if None in vals else CaptureStatus(*vals)
 
     def wait_captured(self, user: str, before: dict | None, timeout_s: float = 240) -> bool:
         t0 = time.monotonic()
         while time.monotonic() - t0 < timeout_s:
             st = self.capture_status(user)
-            if st and before is not None and st["completed"] > before["completed"] and not st.get("in_flight") \
-                    and not st.get("queued"):
+            if st and before is not None and st.completed > before.completed and st.idle:
                 return True
-            if st and before is None and not st.get("in_flight") and not st.get("queued"):
+            if st and before is None and st.idle:
                 return True
             self.sleep(3)
         return False
@@ -501,9 +542,9 @@ class Client:
     def drain(self, user: str, timeout_s: float = 240) -> bool:
         t0, last, stable = time.monotonic(), None, 0
         while time.monotonic() - t0 < timeout_s:
-            c = self.capture_status(user) or {}
-            key = (c.get("completed"), c.get("in_flight"), c.get("queued"))
-            if c and not c.get("in_flight") and not c.get("queued") and key == last:
+            c = self.capture_status(user)
+            key = c.key if c else None
+            if c and c.idle and key == last:
                 stable += 1
                 if stable >= 2:
                     return True
@@ -516,7 +557,9 @@ class Client:
     def packet(self, user: str, message: str) -> str | None:
         q = urllib.parse.urlencode({"user_id": assert_user(user), "message": message[:900], "limit": 40})
         code, body = self._req("GET", f"/api/memories/for-prompt?{q}", None)
-        return str((body or {}).get("packet") or "") if code == 200 else None
+        if code != 200 or not isinstance(body, dict) or not isinstance(body.get("packet"), str):
+            return None                    # a missing or non-text packet is unreadable, never "nothing stored"
+        return body["packet"]
 
     def memory_texts(self, user: str, query: str, extra: str | None = None) -> str | None:
         """Everything the API exposes about this user's memory for one query. None when any read failed (a failed read
@@ -533,8 +576,33 @@ class Client:
         return "\n".join(parts)
 
     def forget_synthetic(self, user: str) -> int | None:
+        """The memory rows the forget removed (None when the call failed)."""
+        f = self.forget(user)
+        return None if f is None else f["removed"]
+
+    def forget(self, user: str) -> dict | None:
+        """One forget-synthetic call: {"removed": memory rows removed, "users_row": {"removed": 0|1, "kept": 0|1, ...}
+        or None when the service does not report it (older than #3142)}; None when the call failed."""
         code, body = self._req("POST", f"/api/memories/users/{assert_user(user)}/forget-synthetic", None, {}, timeout=120)
-        return int((body or {}).get("removed") or 0) if code == 200 else None
+        if code != 200 or not isinstance(body, dict):
+            return None
+        removed = count(body.get("removed"))
+        if removed is None:
+            return None                    # the memory count is unreadable: the forget is not proved
+        ur = body.get("users_row")
+        if not isinstance(ur, dict):
+            return {"removed": removed, "users_row": None}           # not reported (a service older than #3142)
+        row = {k: count(ur.get(k)) for k in ("removed", "kept")}
+        if "error" in ur:
+            row["error"] = count(ur.get("error"))
+        if None in row.values():
+            row = {"removed": 0, "kept": 0, "error": 1}              # a malformed report is a failed step, never 0
+        return {"removed": removed, "users_row": row}
+
+    def request_counts(self) -> dict:
+        """Counts only: total requests sent, per route template, and chat turns."""
+        return {"total": sum(self.sent.values()), "by_route": dict(sorted(self.sent.items())),
+                "chat_turns": self.sent.get("POST /api/chat/", 0)}
 
     # own conversations (cleanup and the preflight)
     def list_conversations(self, user: str) -> list[str] | None:
@@ -557,7 +625,6 @@ class Client:
         return code == 200 and isinstance(body, dict) and body.get("status") == "ok"
 
     def create_conversation(self, user: str, title: str) -> str | None:
-        self.provisioned.add(self._own(user))
         code, body = self._req("POST", "/api/chat/sessions/", user, {"title": title})
         sid = body.get("session_id") if code == 200 and isinstance(body, dict) else None
         if not isinstance(sid, str) or not re.fullmatch(SID, sid):

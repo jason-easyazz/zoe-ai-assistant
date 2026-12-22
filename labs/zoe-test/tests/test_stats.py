@@ -7,6 +7,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import stats  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guards import each  # noqa: E402
 
 
 @pytest.mark.parametrize("c,n,lo,hi", [
@@ -62,7 +64,7 @@ def test_min_wins_table(d, w):
 
 
 def test_below_five_discordant_nothing_is_better():
-    assert all(stats.min_wins(d) is None for d in range(0, 5))
+    each(range(0, 5), lambda d: stats.min_wins(d) is None, exactly=5, what="discordant counts")
 
 
 def test_paired_counts_only_pairs_shared_ids():
@@ -114,13 +116,13 @@ def test_superiority_boundary_table(w, l, verdict):
 
 
 def test_no_verdict_but_cannot_say_below_the_minimum_for_any_input():
-    for d in range(0, stats.min_discordant_for_superiority()):
+    for d in each(range(0, stats.min_discordant_for_superiority()), exactly=5, what="discordant counts"):
         for w in range(0, d + 1):
             assert stats.superiority(w, d - w)["verdict"] == stats.CANNOT_SAY
     need = stats.min_n_for_non_inferiority(0.05)
-    for n in range(0, need):
+    for n in each(range(0, need), exactly=72, what="case counts below the minimum"):
         grid = {(0, 0), (n, 0), (0, n), (n // 2, n // 2), (n // 3, 0), (0, n // 3), (1, 0) if n else (0, 0)}
-        for w, l in grid:
+        for w, l in each(grid, what="grid points"):
             if w + l <= n:
                 assert stats.non_inferiority(n, w, l, 0.05)["verdict"] == stats.CANNOT_SAY, (n, w, l)
 

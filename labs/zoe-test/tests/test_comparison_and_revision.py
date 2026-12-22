@@ -16,6 +16,7 @@ import codes  # noqa: E402
 import canaries  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+import shapes  # noqa: E402
 
 CASES = [{"id": f"s{i}", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
           "salt": f"{i + 1:032x}"} for i in range(3)]
@@ -89,8 +90,14 @@ def test_run_records_the_checkout_commit_in_every_result(tmp_path, monkeypatch):
 
     def transport(method, url, headers, data, timeout):
         if "/api/chat/" in url:
-            return 200, {"response": "I'm not sure."}
-        return 200, {"completed": 1, "in_flight": 0, "queued": 0, "packet": "", "removed": 0}
+            return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
+        if "/capture-status" in url:
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+        if "/for-prompt" in url:
+            return 200, shapes.packet("")
+        if url.endswith("/forget-synthetic"):
+            return 200, shapes.forget(shapes.user_in(url))
+        return 404, None
     sealed = tmp_path / "s"
     sealed.mkdir()
     (sealed / "cases.json").write_text(json.dumps(CASES[:1]))

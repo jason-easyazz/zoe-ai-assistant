@@ -189,7 +189,7 @@ def test_free_text_run_options_are_refused_before_anything_runs(box, capsys, opt
 
 def test_control_a_safe_label_is_accepted(box, capsys):
     # accepted by the parser (no input refusal); the run then stops at the preflight: the service is unreachable here,
-    # so the create step refuses and the cleanup proof cannot be made (exit 5)
+    # so the create step refuses and the end-of-run cleanup cannot be proved (exit 5 outranks the refusal)
     assert runner.main(["run", "--sealed", str(box["sealed"]), "--manifest", str(box["man"]), "--out",
                         str(box["tmp"] / "r"), "--label", "pass-2"]) == runner.CLEANUP_FAILED
     assert codes.printed(capsys.readouterr().err) == ["preflight_create_failed"]
