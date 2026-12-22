@@ -2354,8 +2354,14 @@ async def _match_same_person_reply(text: str, user_id: str) -> Optional["Intent"
 async def _previous_assistant_message(user_id: str) -> Optional[str]:
     """The user's most recent assistant message (any session), or None. Used to
     check that a short yes/no really answers a question Zoe just asked. Fail
-    closed: any error means 'unknown', which never binds a reply."""
+    closed: any error means 'unknown', which never binds a reply. A caller without an
+    account has no conversations of its own across sessions (``user_filters.is_unidentified``:
+    the shared guest identity spans other people's), so it reads nothing."""
     try:
+        from user_filters import is_unidentified
+
+        if is_unidentified(user_id):
+            return None
         from database import get_db_ctx
 
         async with get_db_ctx() as db:
@@ -2507,8 +2513,14 @@ def bind_reminder_offer_reply(text: str, previous: Optional[str], age_s: Optiona
 async def _previous_assistant_turn(user_id: str, current_text: str = "",
                                    session_id: Optional[str] = None) -> tuple[Optional[str], Optional[float]]:
     """(content, age in seconds) of Zoe's reply ONLY when it is the message immediately before this turn; (None, None) when
-    unknown or when a user turn intervened (fail closed). The current turn may already be saved: it is skipped once."""
+    unknown or when a user turn intervened (fail closed). The current turn may already be saved: it is skipped once. A caller
+    without an account reads only THIS conversation (``session_id``, which the chat route has bound to its own sitting), never
+    the shared guest identity's other sessions."""
     try:
+        from user_filters import is_unidentified
+
+        if is_unidentified(user_id) and not session_id:
+            return None, None
         from datetime import datetime, timezone
 
         from database import get_db_ctx

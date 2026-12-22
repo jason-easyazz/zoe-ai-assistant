@@ -129,12 +129,27 @@ def synthetic_forget_refusal(user_id: str | None) -> str | None:
 
 
 def message_owner_expr() -> str:
-    """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row.
+    """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row: the SERVER-recorded owner.
 
-    The per-turn ``metadata.user_id`` wins (a kiosk session is ``guest``-owned but
-    each turn names the identified speaker); the session owner is the fallback;
-    guest sentinels resolve to NULL.
+    The owner is the conversation's owner (``chat_sessions.user_id``, written by the server from the authenticated caller);
+    a conversation of a caller without an account (a guest sentinel or a ``guest-<id>`` principal, :func:`is_unidentified`)
+    resolves to NULL, so no memory pass, context reader or recipient list takes it. A per-turn ``metadata.user_id`` is
+    never trusted here: a client can write one into a row it saves.
     """
+    guests = ", ".join("'" + user.replace("'", "''") + "'" for user in GUEST_USERS)
+    owner = "LOWER(TRIM(COALESCE(cs.user_id, '')))"
+    return (
+        "CASE "
+        f"WHEN {owner} NOT IN ({guests}) AND {owner} NOT LIKE '{GUEST_PREFIX}%' "
+        "THEN cs.user_id "
+        "ELSE NULL END"
+    )
+
+
+def _per_turn_owner_expr() -> str:
+    """The pre-2026-12-22 per-turn rule (a row's own ``metadata.user_id`` first, the session owner as fallback; guest sentinels
+    NULL). PRIVATE: no reader may attribute a row by it; it exists only so a forget never reaches less than it used to
+    (:func:`message_forget_match_sql`)."""
     guests = ", ".join("'" + user.replace("'", "''") + "'" for user in GUEST_USERS)
     # chat_messages.metadata is TEXT and legacy rows may contain non-JSON.
     # Extract the simple {"user_id": "..."} field without a jsonb cast so one
@@ -152,3 +167,12 @@ def message_owner_expr() -> str:
         "THEN cs.user_id "
         "ELSE NULL END"
     )
+
+
+def message_forget_match_sql() -> str:
+    """WHERE predicate for the rows a member's FORGET / erase reaches, with TWO placeholders (both the member's id).
+
+    Built FROM :func:`message_owner_expr`, so a forget reaches every row any reader attributes to the member (the rule: nothing a
+    reader serves as theirs survives their forget), plus every row the per-turn rule gave them before (a forget never reaches
+    less than it used to). Readers stay on :func:`message_owner_expr` alone. Postgres (the per-turn part uses its regexes)."""
+    return f"(({message_owner_expr()}) = ? OR ({_per_turn_owner_expr()}) = ?)"

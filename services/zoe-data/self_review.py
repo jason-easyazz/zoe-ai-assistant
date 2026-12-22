@@ -208,7 +208,7 @@ def pair_rows(rows: Iterable[dict]) -> list[Turn]:
                 if cur is not None and not cur.reply and text == cur.text and float(r["ts"]) - cur.ts <= PAIR_WINDOW_S:
                     continue
                 ch, panel = channel_of(sid)
-                uid = str(r.get("owner") or meta.get("user_id") or "guest")
+                uid = str(r.get("owner") or "guest")      # the server-recorded owner only, never a row's own claim
                 cur = Turn(id=str(r.get("id") or ""), session_id=sid, user_id=uid, ts=float(r.get("ts") or 0.0), text=text, channel=ch,
                            panel_id=panel, traffic=str(meta.get("traffic_class") or "household").lower(),
                            speaker_verified=False if meta.get("speaker_verified") is False else None)
