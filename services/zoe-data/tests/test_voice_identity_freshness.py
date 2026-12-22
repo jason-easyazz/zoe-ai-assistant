@@ -68,11 +68,16 @@ class _PanelStore:
         self.session: dict | None = None      # {"user_id": str, "last_seen_at": str}
         self.owner: str | None = None
         self.heartbeats: list[tuple] = []
+        self.session_reads: list[tuple] = []  # the params of every ui_panel_sessions SELECT
 
     async def execute(self, sql, params=()):
         u = " ".join(sql.split()).upper()
         if "FROM UI_PANEL_SESSIONS" in u:
-            return _Cur(dict(self.session) if self.session else None)
+            self.session_reads.append(tuple(params))
+            row = dict(self.session) if self.session else None
+            if row and "AND USER_ID = ?" in u and row["user_id"] != params[1]:
+                row = None                    # a read keyed by one member matches only that member's row, as on the server
+            return _Cur(row)
         if "FROM PANEL_USER_BINDINGS" in u:
             return _Cur({"user_id": self.owner} if self.owner else None)
         if u.startswith("INSERT INTO UI_PANEL_SESSIONS"):

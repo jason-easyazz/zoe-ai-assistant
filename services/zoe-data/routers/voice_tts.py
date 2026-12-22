@@ -2305,7 +2305,7 @@ def _turn_own_identity(caller: Optional[dict], identified_user_id=None) -> Optio
     return None
 
 
-async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None) -> Optional[str]:
+async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None, *, only_user: Optional[str] = None) -> Optional[str]:
     """THE panel half of the voice fresh-identity rule (#2026): the member of a FRESH PIN
     panel session on ``panel_id`` (``_resolve_recent_panel_session_user``: the panel
     idle-logout window is the expiry authority - never add a second TTL), else None.
@@ -2317,13 +2317,16 @@ async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None) -> Option
     None). Reads on a DEDICATED pooled connection (P-F8: the request ``db`` may be in use
     concurrently on the streaming path); ``fallback_db`` is tried only when that
     connection cannot be acquired. Fails closed: any error is None, i.e. guest.
+
+    ``only_user``: ask only whether the panel's fresh sign-in is THAT member's own (the query is keyed by them, so another
+    member's sign-in is never read) - for a turn whose own voice already names its speaker.
     """
     if not panel_id:
         return None
     try:
         from db_pool import get_db_ctx as _get_db_ctx
         async with _get_db_ctx() as _conn:
-            return _real_user_or_none(await _resolve_recent_panel_session_user(panel_id, _conn))
+            return _real_user_or_none(await _recent_panel_session_user(panel_id, _conn, only_user))
     except Exception:
         if fallback_db is None:
             return None
@@ -2332,7 +2335,7 @@ async def _resolve_fresh_panel_member(panel_id: str, fallback_db=None) -> Option
         # query just fails -> None. Never a WRONG attribution either way.
         logger.warning("voice identity: dedicated conn unavailable for panel=%s; trying request db", panel_id)
         try:
-            return _real_user_or_none(await _resolve_recent_panel_session_user(panel_id, fallback_db))
+            return _real_user_or_none(await _recent_panel_session_user(panel_id, fallback_db, only_user))
         except Exception:
             return None
 
@@ -2439,19 +2442,33 @@ async def _set_panel_idle_logout_s(seconds: int, updated_by: str = "panel-settin
     return seconds
 
 
-async def _resolve_recent_panel_session_user(panel_id: str, db) -> Optional[str]:
+def _recent_panel_session_user(panel_id: str, db, only_user: Optional[str]):
+    """The unkeyed read is called exactly as it always was; ``only_user`` is passed only for a keyed one."""
+    if only_user:
+        return _resolve_recent_panel_session_user(panel_id, db, only_user=only_user)
+    return _resolve_recent_panel_session_user(panel_id, db)
+
+
+async def _resolve_recent_panel_session_user(panel_id: str, db, *, only_user: Optional[str] = None) -> Optional[str]:
     """
     Resolve panel user only when the panel session heartbeat is fresh enough
-    to be considered actively authenticated.
+    to be considered actively authenticated. ``only_user``: the row is read only if it is THAT member's (keyed in the query).
     """
     trust_window_s = await _panel_idle_logout_s()
     if trust_window_s <= 0:
         return None
     try:
-        cur = await db.execute(
-            "SELECT user_id, last_seen_at FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-            (panel_id,),
-        )
+        if only_user:
+            cur = await db.execute(
+                "SELECT user_id, last_seen_at FROM ui_panel_sessions WHERE panel_id = ? AND user_id = ? "
+                "ORDER BY last_seen_at DESC LIMIT 1",
+                (panel_id, only_user),
+            )
+        else:
+            cur = await db.execute(
+                "SELECT user_id, last_seen_at FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
+                (panel_id,),
+            )
         row = await cur.fetchone()
         if not row or not row["user_id"] or not row["last_seen_at"]:
             return None
@@ -4420,7 +4437,18 @@ async def voice_command(
     # one cannot be acquired (see `_resolve_fresh_panel_member`). Normalised: never a sentinel.
     # Only the panel ITSELF (its device token; the internal PIN replay) gets the panel's fresh member: a member's own session
     # that names a panel in its payload is that member, never whoever is signed in at that panel (2026-10-18).
-    _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db) if _panel_caller else None
+    # THE turn's speaker FIRST (VoicePrincipal: an accepted voice claim, the PIN replay, or a member's own session; none for a
+    # rejected voice or a named guest). A voice Zoe recognised never reads the panel's sign-in: only whether it is the SPEAKER'S
+    # OWN (keyed by them - another member's sign-in is not read, extended, consumed or closed), which today's rule needs to keep
+    # a member's own voice extending their own PIN window. Only a voice Zoe cannot place consults the panel's fresh sign-in.
+    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
+                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
+    if not _panel_caller:
+        _panel_recent_user = None
+    elif _voice_principal.member:
+        _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db, only_user=_voice_principal.member)
+    else:
+        _panel_recent_user = await _resolve_fresh_panel_member(panel_id, fallback_db=db)
     # Keep the panel's login alive while its MEMBER is actively using it (#1349): ui_panel_sessions
     # is written only on touch/login, so a VOICE-only session expired mid-conversation.
     # PRIVACY (2026-10-14): only a turn that identifies ITSELF as that member extends the session
@@ -4444,13 +4472,14 @@ async def voice_command(
     # out (or another member signed in). It used to be filled once and never cleared, so one PIN made every later
     # voice on this panel that member until a restart. Only a REAL user is ever stored (a sentinel poisoned it once).
     _bound_user = _recent_real_user
-    _ses = _VOICE_SESSIONS.get(panel_id) if _panel_caller else None
+    # a recognised voice leaves the panel's binding mirror alone (it did not read the panel's sign-in to mirror it)
+    _ses = _VOICE_SESSIONS.get(panel_id) if (_panel_caller and not _voice_principal.member) else None
     if _ses is not None:
         if _bound_user:
             _ses["bound_user_id"] = _bound_user
         else:
             _ses.pop("bound_user_id", None)
-    if _cached_binding and _cached_binding != _bound_user:
+    if _cached_binding and _cached_binding != _bound_user and not _voice_principal.member:
         logger.info(
             "voice identity: panel=%s binding to %s dropped - no fresh panel session backs it (fresh=%s)",
             panel_id, _cached_binding, _bound_user,
@@ -4468,8 +4497,6 @@ async def voice_command(
     # person everywhere on the voice path - even at a panel where someone else signed in with a PIN (owner decision 2026-12-22:
     # "Zoe should be smart enough to pick the voice and log that person in"). A voice Zoe cannot place (no verdict, or rejected
     # with nobody identified) has no principal and follows the fresh PIN sign-in exactly as before.
-    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
-                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
     _scope_identity_user = (
         _voice_principal.member or _bound_user or _recent_real_user
     )
