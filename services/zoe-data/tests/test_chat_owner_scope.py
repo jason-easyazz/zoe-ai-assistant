@@ -766,3 +766,215 @@ def test_room_voice_carry_over_is_unchanged(db, monkeypatch):
     saved = [r["content"] for r in db.messages(first)]
     assert owner[0] == ALICE and "first invented room question" in saved   # control: the path really saves
     assert "second invented room question" not in saved                    # main: the second speaker's words are not kept
+
+
+# ── a conversation is reached only through a VERIFIED handle ────────────────────────────────────────────────────────────────
+
+def _bare_and_handle_calls():
+    """Every guarded accessor (``conversation_handle.ACCESSORS``) with how to call it and what a refusal looks like."""
+    import conversation_feedback
+    import flue_fastpath_context
+    import hold_the_fact
+    import intent_router
+    import memory_digest
+    import verify_on_challenge
+    from routers import voice_tts
+
+    class _NoRead:
+        async def execute(self, *_a, **_k):
+            raise AssertionError("a conversation was read through a bare id")
+
+        async def execute_fetchall(self, *_a, **_k):
+            raise AssertionError("a conversation was read through a bare id")
+
+    return {
+        ("routers.chat", "_persist_ag_ui_run"): (lambda sid: chat_router._persist_ag_ui_run(sid, "run-1", [{"e": 1}]), None),
+        ("routers.chat", "_load_chat_history"): (lambda sid: chat_router._load_chat_history(sid), "raises"),
+        ("routers.chat", "_save_chat_message"): (lambda sid: chat_router._save_chat_message(sid, "user", "x", user_id=A), False),
+        ("routers.chat", "_touch_chat_session"): (lambda sid: chat_router._touch_chat_session(_NoRead(), session_id=sid, content="x"),
+                                                   "raises"),
+        ("routers.voice_tts", "_load_voice_history"): (lambda sid: voice_tts._load_voice_history(sid), []),
+        ("routers.voice_tts", "_session_last_reply"): (lambda sid: voice_tts._session_last_reply(sid), None),
+        ("flue_fastpath_context", "_fetch_rows"): (lambda sid: flue_fastpath_context._fetch_rows(sid), "raises"),
+        ("hold_the_fact", "_history"): (lambda sid: hold_the_fact._history(sid), []),
+        ("verify_on_challenge", "_load_previous_exchange"): (lambda sid: verify_on_challenge._load_previous_exchange(sid), ("", "")),
+        ("conversation_feedback", "last_assistant_message_id"): (lambda sid: conversation_feedback.last_assistant_message_id(sid),
+                                                                 None),
+        ("memory_digest", "prev_assistant_question"): (lambda sid: memory_digest.prev_assistant_question(A, sid, "x"), ""),
+        ("intent_router", "_previous_assistant_turn"): (lambda sid: intent_router._previous_assistant_turn(A, "x", sid),
+                                                        (None, None)),
+    }
+
+
+def test_every_history_reader_and_turn_writer_refuses_a_bare_conversation_id(monkeypatch):
+    import asyncio
+
+    import conversation_handle
+    import database
+
+    calls = _bare_and_handle_calls()
+    registered = set(conversation_handle.ACCESSORS)
+    assert {(m, n) for m, n in calls} == registered, ("every registered accessor needs a case here",
+                                                      sorted(registered ^ {(m, n) for m, n in calls}))
+    opened = []
+
+    class _Empty:
+        async def fetchall(self):
+            return []
+
+        async def fetchone(self):
+            return None
+
+    class _Db:
+        async def execute(self, *_a, **_k):
+            opened.append(1)
+            return _Empty()
+
+        async def execute_fetchall(self, *_a, **_k):
+            opened.append(1)
+            return []
+
+        async def commit(self):
+            pass
+
+    @asynccontextmanager
+    async def _ctx():
+        yield _Db()
+
+    for mod in (chat_router, db_pool, database):
+        monkeypatch.setattr(mod, "get_db_ctx", _ctx)
+    for (mod, name), (call, refused) in calls.items():
+        opened.clear()
+        if refused == "raises":
+            with pytest.raises(conversation_handle.UnverifiedConversation):
+                asyncio.run(call("web_ada00001"))
+        else:
+            assert asyncio.run(call("web_ada00001")) == refused, (mod, name)
+        assert opened == [], f"{mod}.{name} read the store through a bare id"
+        # control: the same call with a verified handle does reach the store
+        if name == "_touch_chat_session":
+            continue                                         # it is handed its connection; covered by the save path
+        opened.clear()
+        asyncio.run(call(conversation_handle.verified("web_ada00001", A, "owner")))
+        assert opened, f"{mod}.{name} did not reach the store even with a verified handle"
+
+
+def test_an_accountless_caller_without_a_sitting_is_always_refused(db):
+    import asyncio
+
+    import conversation_handle
+    from fastapi import HTTPException
+
+    for sitting in ({}, {"sitting": None}):
+        for sid in ("ask_legacy01", "ask_brandnew1"):                     # an existing shared one, and a new id
+            with pytest.raises(HTTPException) as exc:
+                asyncio.run(chat_router._ensure_user_and_chat_session(sid, "guest", **sitting))
+            assert exc.value.detail == "Not your chat session"
+    with pytest.raises(HTTPException):
+        asyncio.run(chat_router._ensure_user_and_chat_session("ask_legacy01", "guest", sitting=""))
+    got = asyncio.run(chat_router._ensure_user_and_chat_session("web_ada00001", A))                # control: an account
+    assert isinstance(got, conversation_handle.ConversationHandle) and got == "web_ada00001" and got.owner == A
+
+
+def _voice_world(db, monkeypatch):
+    """The room-voice rig with the REAL chat persistence (see test_room_voice_carry_over_is_unchanged), plus a record of the
+    conversation each voice turn carries into every reader."""
+    import sys
+    import types
+
+    from test_voice_identity_freshness import _PanelStore
+    import test_voice_speaker_sessions as tvs
+    from routers import voice_tts
+
+    monkeypatch.delenv("ZOE_VOICE_SESSION_PER_SPEAKER", raising=False)
+
+    class _Store(_PanelStore):
+        async def execute(self, sql, params=()):
+            u = " ".join(sql.split()).upper()
+            if "UI_PANEL_SESSIONS" in u or "PANEL_USER_BINDINGS" in u:
+                return await super().execute(sql, params)
+            return await db.execute(sql, params)
+
+        async def execute_fetchall(self, sql, params=()):
+            return await db.execute_fetchall(sql, params)
+
+        async def commit(self):
+            await db.commit()
+
+    store = _Store()
+    monkeypatch.setattr(tvs, "_ChatStore", lambda: store)
+    _unused, seen = tvs._rig(monkeypatch)
+
+    @asynccontextmanager
+    async def _ctx():
+        yield store
+
+    monkeypatch.setitem(sys.modules, "db_pool", types.SimpleNamespace(get_db_ctx=_ctx))
+    monkeypatch.setattr(chat_router, "get_db_ctx", _ctx)
+    monkeypatch.setitem(sys.modules, "routers.chat", chat_router)
+    carried = []
+    real = voice_tts._voice_turn_conversation
+
+    async def spy(*a, **k):
+        conv = await real(*a, **k)
+        carried.append(conv)
+        return conv
+
+    monkeypatch.setattr(voice_tts, "_voice_turn_conversation", spy)
+    return tvs, seen, carried
+
+
+def _add_rows(db, sid, owner, words, metadata=None):
+    db.con.execute("INSERT OR IGNORE INTO chat_sessions (id, user_id, metadata) VALUES (?, ?, ?)", (sid, owner, metadata))
+    for i, w in enumerate(words):
+        db.con.execute("INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, 'user', ?)", (f"{sid}-{i}", sid, w))
+    db.con.commit()
+
+
+@pytest.mark.parametrize("target", ["another-sitting", "legacy-unbound", "a-members"])
+def test_a_guest_voice_turn_never_takes_a_conversation_id_the_client_supplied(db, monkeypatch, target):
+    """A speaker the panel does not recognise sends a conversation id: the turn carries the room's own conversation, the supplied
+    conversation's history is not what any reader gets, and nothing is written into it."""
+    import asyncio
+
+    import conversation_handle
+    from routers import voice_tts
+
+    sid = {"another-sitting": "ask_othersit1", "legacy-unbound": "ask_legacy01", "a-members": "web_ada00001"}[target]
+    if target == "another-sitting":
+        _add_rows(db, sid, "guest", ["invented words of another sitting"], json.dumps({"sitting": "some-other-sitting"}))
+    tvs, seen, carried = _voice_world(db, monkeypatch)
+    before = db.messages(sid)
+    asyncio.run(tvs._turn(seen, "invented unrecognised question", session_id=sid))
+    (conv,) = carried
+    assert isinstance(conv, conversation_handle.ConversationHandle) and conv.how == "room" and conv != sid
+    history = [h["content"] for h in asyncio.run(voice_tts._load_voice_history(conv, limit=20))]
+    assert not any(m["content"] in history for m in before)
+    assert db.messages(sid) == before
+
+
+def test_a_recognised_member_voice_turn_keeps_their_own_supplied_conversation(db, monkeypatch):
+    """Control: a member's own conversation id verifies for that member and is carried, history included."""
+    import asyncio
+
+    from test_voice_identity_freshness import ALICE
+    from routers import voice_tts
+
+    _add_rows(db, "web_alice001", ALICE, ["invented earlier words of the member"])
+    tvs, seen, carried = _voice_world(db, monkeypatch)
+    asyncio.run(tvs._turn(seen, "invented member question", voice_user_id=ALICE, voice_score=0.99, session_id="web_alice001"))
+    (conv,) = carried
+    assert conv == "web_alice001" and conv.owner == ALICE
+    assert "invented earlier words of the member" in [h["content"] for h in asyncio.run(voice_tts._load_voice_history(conv, 20))]
+
+
+def test_a_member_voice_turn_cannot_take_another_members_conversation(db, monkeypatch):
+    import asyncio
+
+    from test_voice_identity_freshness import ALICE
+
+    tvs, seen, carried = _voice_world(db, monkeypatch)
+    before = db.messages("web_bo000001")
+    asyncio.run(tvs._turn(seen, "invented member question", voice_user_id=ALICE, voice_score=0.99, session_id="web_bo000001"))
+    (conv,) = carried
+    assert conv.how == "room" and conv != "web_bo000001" and db.messages("web_bo000001") == before

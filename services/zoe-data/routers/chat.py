@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
+import conversation_handle as _conv
 import kernel_door
 import local_text_logs
 import lookup_door
@@ -1007,11 +1008,14 @@ def _get_session_lock(session_id: str) -> asyncio.Lock:
         _SESSION_LOCKS[session_id] = asyncio.Lock()
     return _SESSION_LOCKS[session_id]
 
+@_conv.accessor
 async def _persist_ag_ui_run(session_id: str, run_id: str, events: list) -> None:
-    """Best-effort persistence of the wire-format event list for debugging / future resume."""
+    """Best-effort persistence of the wire-format event list for debugging / future resume. ``session_id``: a verified
+    ``conversation_handle`` (a bare id writes nothing)."""
     if not events:
         return
     try:
+        session_id = _conv.require(session_id)
         # get_db_ctx, not `async for db in get_db()`: exiting the generator
         # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
         async with get_db_ctx() as db:
@@ -1348,13 +1352,20 @@ def _sitting_verdict(row, sitting: str) -> str | None:
 
 
 def _conversation_verdict(row, user_id: str, sitting: str | None) -> str | None:
-    """None when ``row`` (a ``chat_sessions`` row, read AFTER any insert) is this caller's to continue, else the refusal."""
+    """None when ``row`` (a ``chat_sessions`` row, read AFTER any insert) is this caller's to continue, else the refusal.
+
+    A caller without an account (``user_filters.is_unidentified``: every accountless principal is filed under one) must prove
+    its sitting: an omitted or empty ``sitting`` is a refusal, never "any". Only an account continues on owner alone."""
+    from user_filters import is_unidentified
+
     if not row or row["user_id"] != user_id:
+        return NOT_YOUR_CONVERSATION
+    if sitting is None and is_unidentified(user_id):
         return NOT_YOUR_CONVERSATION
     return None if sitting is None else _sitting_verdict(row, sitting)
 
 
-async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sitting: str | None = None) -> None:
+async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sitting: str | None = None) -> "_conv.ConversationHandle":
     """THE way a turn obtains its conversation: get or create, then VERIFY - every route that creates or resumes one goes through
     here (the chat send and stream, the voice lane, the A2A stream through ``locked_chat_stream``).
 
@@ -1363,7 +1374,9 @@ async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sittin
     same id first, so "I just inserted it" is never trusted. It must be the caller's (``user_id``) and, for an accountless caller
     (``sitting``, ``_sitting_kw``), bound to its sitting (server-written ``chat_sessions.metadata.sitting``) and still live.
     Otherwise 403 with a fixed code (``CONVERSATION_EXPIRED`` for this sitting's own expired conversation,
-    ``NOT_YOUR_CONVERSATION`` for anything else), before anything is read or written in it."""
+    ``NOT_YOUR_CONVERSATION`` for anything else), before anything is read or written in it. A caller without an account with no
+    ``sitting`` is always refused. Returns the verified ``conversation_handle`` - the only thing the history readers and turn
+    writers accept."""
     from fastapi import HTTPException
 
     select = "SELECT user_id, updated_at, metadata FROM chat_sessions WHERE id = ?"
@@ -1396,8 +1409,32 @@ async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sittin
             (user_id, user_id, "member"),
         )
         await db.commit()
+    return _conv.verified(session_id, user_id, "owner" if sitting is None else "owner+sitting")
 
 
+def _turn_conversation(conv, session_id: str):
+    """The turn's conversation after ``_ensure_user_and_chat_session``: its verified handle. (A test double of that function may
+    return nothing; the bare id it leaves is refused by every guarded reader and writer.)"""
+    return conv if isinstance(conv, _conv.ConversationHandle) else session_id
+
+
+@_conv.accessor
+async def _load_chat_history(session_id, limit: int = 12) -> list[dict]:
+    """The conversation's last ``limit`` turns, oldest first, for a chat turn's brain context. ``session_id``: a verified
+    ``conversation_handle``; a bare id is refused (``UnverifiedConversation``) before any read."""
+    session_id = _conv.require(session_id)
+    # get_db_ctx, not `async for db in get_db()`: exiting the generator
+    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
+    async with get_db_ctx() as db:
+        rows = await db.execute(
+            "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+            (session_id, int(limit)),
+        )
+        rows = await rows.fetchall()
+    return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+
+
+@_conv.accessor
 async def _save_chat_message(
     session_id: str, role: str, content: str, user_id: str | None = None,
     *, truncated: bool = False, speaker_verified: bool | None = None, count_turn: bool = True, message_id: str | None = None,
@@ -1421,6 +1458,11 @@ async def _save_chat_message(
     """
     clean_content = (content or "").strip()
     if not clean_content:
+        return False
+    try:
+        session_id = _conv.require(session_id)       # a turn is written only into a verified conversation
+    except _conv.UnverifiedConversation:
+        logger.warning("CHAT_SAVE_REFUSED unverified conversation role=%s", role)
         return False
     meta: dict = {}
     if user_id and user_id not in ("guest", "voice-daemon", ""):
@@ -1494,8 +1536,10 @@ async def _save_chat_message(
         return False
 
 
+@_conv.accessor
 async def _touch_chat_session(db, *, session_id: str, content: str, user_id: str | None = None) -> None:
-    """Refresh session recency and promote weak titles from the saved turn."""
+    """Refresh session recency and promote weak titles from the saved turn. ``session_id``: a verified ``conversation_handle``."""
+    session_id = _conv.require(session_id)
     where = "id = ? AND user_id = ?" if user_id else "id = ?"
     params = (session_id, user_id) if user_id else (session_id,)
     title_row = await db.execute_fetchall(
@@ -1727,7 +1771,7 @@ async def chat_stream_generator(
     user_id = user["user_id"]
     _bind_reminder_turn(user_id, session_id, client_msg_id)
     _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
-    await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user))
+    session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user)), session_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     _mark_turn_at()
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -2233,16 +2277,7 @@ async def chat_stream_generator(
                 # Load recent conversation history so Zoe Agent has context for follow-ups ("yes", etc.)
                 prior_history: list[dict] = []
                 try:
-                    # get_db_ctx, not `async for db in get_db()`: exiting the generator
-                    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
-                    async with get_db_ctx() as db:
-                        rows = await db.execute(
-                            "SELECT role, content FROM chat_messages "
-                            "WHERE session_id = ? ORDER BY created_at DESC LIMIT 12",
-                            (session_id,),
-                        )
-                        rows = await rows.fetchall()
-                        prior_history = [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+                    prior_history = await _load_chat_history(session_id, limit=12)
                     # A write-claim guard replacement line ("I didn't manage to add that…") in the history teaches a brain
                     # "tools fail": the neutral marker instead (claim_correction, ZOE_WRITE_CLAIM_CORRECTION; off = unchanged).
                     import claim_correction as _cc
@@ -2647,7 +2682,7 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
         busy=lambda sid: _get_session_lock(sid).locked(),
     )
     traffic_class.refine_for_session(session_id)   # a QA/demo-minted session is not household traffic (only ever demotes)
-    await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user))
+    session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user)), session_id)
 
     # an id the client minted ONCE for this message and resends on a retry: a retried reminder create is then the same request
     _client_msg_id = body.get("client_msg_id") if isinstance(body.get("client_msg_id"), str) else None
@@ -2682,7 +2717,8 @@ async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stre
         lock = _get_session_lock(session_id)
         if lock.locked() and session_id != body.get("session_id"):
             session_id = mint_session_id()
-            await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user))
+            session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user)),
+                                            session_id)
             lock = _get_session_lock(session_id)
         try:
             await asyncio.wait_for(lock.acquire(), timeout=_SESSION_LOCK_TIMEOUT_S)
@@ -3027,7 +3063,7 @@ async def save_message(session_id: str, request: Request, user: dict = Depends(r
     from fastapi import HTTPException
 
     try:   # the one get-or-create-then-verify (a member's refusal keeps main's answer shape)
-        await _ensure_user_and_chat_session(session_id, user_id)
+        session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id), session_id)
     except HTTPException:
         return {"status": "error", "message": "Session not found"}
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
@@ -3035,7 +3071,7 @@ async def save_message(session_id: str, request: Request, user: dict = Depends(r
     async with get_db_ctx() as db:
         await db.execute(
             "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, ?, ?, ?)",
-            (msg_id, session_id, role, content, metadata),
+            (msg_id, _conv.require(session_id), role, content, metadata),
         )
 
         await _touch_chat_session(db, session_id=session_id, user_id=user_id, content=content)

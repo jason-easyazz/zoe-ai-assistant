@@ -30,6 +30,7 @@ sidecar elides it from every message but the newest (no new entry in
 """
 from __future__ import annotations
 
+import conversation_handle as _conv_handle
 import asyncio
 import logging
 import os
@@ -172,11 +173,16 @@ def build_query(prev_user: str) -> str:
 
 
 # ── previous turn from the session history ───────────────────────────────────
+@_conv_handle.accessor
 async def _load_previous_exchange(session_id: str) -> tuple[str, str]:
     """(previous user question, previous assistant answer) from ``chat_messages``
     for this session, or ("", ""). The current user message may or may not be
     stored yet: walk back to the newest assistant row, then to the user row
-    before it. Never raises."""
+    before it. Never raises. ``session_id``: a verified ``conversation_handle`` (a bare id reads nothing)."""
+    import conversation_handle as _conv
+
+    if not isinstance(session_id, _conv.ConversationHandle):
+        return "", ""
     sid = (session_id or "").strip()
     if not sid:
         return "", ""

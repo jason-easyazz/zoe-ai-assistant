@@ -12,6 +12,7 @@ Usage:
 Scheduled by routers/system.py at 3am daily.
 Manual trigger: POST /api/memories/digest?user_id=jason
 """
+import conversation_handle as _conv_handle
 import memory_actor
 import night_dry_run
 import asyncio
@@ -762,14 +763,17 @@ _ATTRIBUTE_QUESTION_RE = re.compile(
     r"\b(?:where|live|living|work|job|employ|name|called|old|age|born|birthday|moved|stay)\w*\b", re.IGNORECASE)
 
 
+@_conv_handle.accessor
 async def prev_assistant_question(user_id: str, session_id: str | None, user_message: str,
                                   db=None) -> str:
     """The assistant message that immediately preceded ``user_message`` in its session, when it
     is a QUESTION about a personal attribute ("Where do you live now?") - the context a short
     elliptical answer ("no, Perth now", "it's Alex") needs. Context only: assistant text is
     never evidence for a fact about the user (memory_authority.supports). "" when there is
-    none / on any failure."""
-    if not session_id or not user_message:
+    none / on any failure. ``session_id``: a verified ``conversation_handle`` (a bare id reads nothing)."""
+    import conversation_handle as _conv
+
+    if not session_id or not user_message or not isinstance(session_id, _conv.ConversationHandle):
         return ""
     sql = """
         SELECT a.content FROM chat_messages a
