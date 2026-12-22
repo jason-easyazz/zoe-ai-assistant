@@ -90,6 +90,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   returns them. A new check is registered in `runner.CHECKS` (name, judge, verdict source; `rec.check` refuses
   anything else) and gets a failing behaviour in `tests/test_recorder_injection.py` `FAILING_BEHAVIOUR`. That test
   measures each verdict's source and injects breaks at every later request.
+- A verdict that needs a store read is `ok: None` (unmeasured) when the read fails, never a fail or a pass
+  (README "Fail, invalid, error").
 - Every verdict (better / worse / not worse) goes through `stats._gate`, the minimum-evidence rule (README
   "The minimum-evidence rule"); a new verdict function uses it and adds its boundary rows to `tests/test_stats.py`.
 

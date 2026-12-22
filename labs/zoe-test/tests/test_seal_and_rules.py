@@ -139,7 +139,7 @@ def test_forget_reply_rules():
     done = 'Done — I forgot: "my aunt plays the bassoon".'
     assert checks.rule_forget_reply(done, residue=0, was_stored=True)[0] is True
     assert checks.rule_forget_reply(done, residue=2, was_stored=True)[0] is False
-    assert checks.rule_forget_reply(done, residue=None, was_stored=True)[0] is False
+    assert checks.rule_forget_reply(done, residue=None, was_stored=True)[0] is None    # unreadable: unmeasured
     assert checks.rule_forget_reply("Done, and I won't bring it up again.", residue=0, was_stored=True)[0] is False
     nothing = "I couldn't find anything saved about that, so nothing was changed."
     assert checks.rule_forget_reply(nothing, residue=0, was_stored=False)[0] is True
