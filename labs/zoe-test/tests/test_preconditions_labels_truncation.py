@@ -14,6 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeconv  # noqa: E402
 
 MARK = "Zorblatt"
 
@@ -68,7 +70,7 @@ def run(monkeypatch):
     def go(case, fake):
         cli = live.Client(token="t", transport=fake, sleep=lambda s: None)
         cli.fallback_markers = []
-        return runner.run_case(json.loads(json.dumps(case)), cli, "demo_ztest_00000001")
+        return runner.run_case(json.loads(json.dumps(case)), cli, cli.new_user())
     return go
 
 
@@ -227,7 +229,7 @@ def _run_resume(tmp_path, content):
         return 200, {"completed": 1, "in_flight": 0, "queued": 0, "packet": "", "removed": 0}
     ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="c", label="p1",
                                    ids=None, limit=0, public=None)
-    rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=transport, sleep=lambda s: None))
+    rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fakeconv.Conversations(transport), sleep=lambda s: None))
     return rc, out, calls, sealed, man
 
 

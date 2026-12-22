@@ -174,7 +174,7 @@ def run(kind, behaviour, **inject):
         mp.setattr(runner, "chk", stamped)
         cli = live.Client(token="t", transport=fake, sleep=lambda s: None)
         cli.fallback_markers = []
-        res = runner.run_case(json.loads(json.dumps(CASES[kind])), cli, "demo_ztest_00000001")
+        res = runner.run_case(json.loads(json.dumps(CASES[kind])), cli, cli.new_user())
     finally:
         mp.undo()
     return res, stamps, fake.n, fake.paths, fake.chat_at

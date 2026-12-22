@@ -16,6 +16,8 @@ import checks  # noqa: E402
 import halts  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeconv  # noqa: E402
 
 
 def _all_subclasses(cls):
@@ -27,7 +29,7 @@ def _all_subclasses(cls):
 
 HALTING = sorted(_all_subclasses(halts.HaltRun), key=lambda c: c.__name__)
 EXPECTED = {"HouseholdWriteSuspected": 4, "UnjudgeableReply": 4, "SealError": 3, "ResultsCorrupt": 2,
-            "InputShapeError": 2, "LiveRunsRefused": 6}
+            "InputShapeError": 2, "LiveRunsRefused": 6, "RequestRefused": 7}
 
 
 def test_the_halting_exceptions_are_exactly_these():
@@ -76,7 +78,7 @@ def run(tmp_path, monkeypatch):
         out = tmp_path / "o"
         ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="c", label="p1",
                                        ids=None, limit=0, public=None)
-        rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fake, sleep=lambda s: None))
+        rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fakeconv.Conversations(fake), sleep=lambda s: None))
         recs = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
         return rc, [r for r in recs if r["status"] != "in_progress"]
     return go

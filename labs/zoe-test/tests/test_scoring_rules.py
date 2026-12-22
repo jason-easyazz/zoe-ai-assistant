@@ -51,7 +51,7 @@ def run(monkeypatch):
     def go(case, fake):
         cli = live.Client(token="t", transport=fake, sleep=lambda s: None)
         cli.fallback_markers = []
-        return runner.run_case(json.loads(json.dumps(case)), cli, "demo_ztest_00000001")
+        return runner.run_case(json.loads(json.dumps(case)), cli, cli.new_user())
     return go
 
 

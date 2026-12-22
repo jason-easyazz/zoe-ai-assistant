@@ -1,8 +1,9 @@
 """The live side of Zoe's test: a small HTTP client for made-up users, plus the box guards.
 
 Talks only to the local zoe-data API, as harness-minted synthetic users (``demo_ztest_<8 hex>``: the shape the
-forget-synthetic route accepts and the traffic class labels ``harness``). It never reads a database, never drives a device,
-never sets a timer or alarm, never sends a message. The service token is read in-process by the QA harness's own helper
+forget-synthetic route accepts and the traffic class labels ``harness``), and only on the routes of ``ROUTES``, as an id this
+client minted itself. It never reads a database, never drives a device, never sets a timer or alarm, never sends a
+message. The service token is read in-process by the QA harness's own helper
 (``samantha_bar.env_file_value``) and is never printed or written.
 """
 from __future__ import annotations
@@ -211,18 +212,71 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
         return 0, None
 
 
-#: HARD-CODED LIVE GATE (not a setting): live runs are refused until the test can delete its own conversations. Each
-#: turn's chat session is owned by the shared 'guest' account, so sealed case text would stay in stored conversations
-#: the tested brain can read later (it exposed the sealed set once, 2026-12-21). Removing this constant is a code change
-#: that must come with the runner deleting its own sessions and proving 0 left.
-LIVE_RUNS_WAIT_FOR = "#3125"
-LIVE_REFUSED_MESSAGE = (f"live runs wait for {LIVE_RUNS_WAIT_FOR}: the test cannot yet delete its own conversations "
-                        "(nothing was sent)")
+#: THE ONE LINE THAT OPENS LIVE RUNS. While False the real HTTP client refuses to be built (`run` exits 6 before any
+#: user or request). Opening it is a deliberate one-line change in its own reviewed PR. Even when open, every run must
+#: first pass `preflight` (conversations owner-scoped, self-cleanup proved) and the manual off switch must be absent.
+LIVE_RUNS_OPEN = False
+#: The manual off switch: while this file exists, live runs are refused, whatever LIVE_RUNS_OPEN says. It is checked
+#: when the client is built, by the preflight, and again before every case.
+OFF_SWITCH = Path.home() / ".zoe/zoe-test/LIVE_OFF"
 
 
 class LiveRunsRefused(HaltRun):
+    """Live runs refused before any live turn. `reason` is a code from runner.REASONS: live_gate_closed,
+    live_off_switch, live_probe_error, sessions_not_owner_scoped, cleanup_self_test_failed."""
     exit_code = 6
     reason = "live_gate"
+
+    def __init__(self, *args, reason: str = "live_gate") -> None:
+        super().__init__(*(args or (reason,)))
+        self.reason = reason
+
+
+class RequestRefused(HaltRun):
+    """The runner tried a request outside `ROUTES`, or as an id it did not mint itself. Nothing was sent."""
+    exit_code = 7
+    reason = "request_not_allowed"
+
+    def __init__(self, *args, reason: str = "request_not_allowed") -> None:
+        super().__init__(*(args or (reason,)))
+        self.reason = reason
+
+
+def off_switch_set() -> bool:
+    try:
+        return OFF_SWITCH.exists()
+    except OSError:
+        return True             # cannot tell = off (fail closed)
+
+
+def gate_refusal() -> str | None:
+    """Why the REAL client may not be built, as a reason code; None when it may."""
+    if off_switch_set():
+        return "live_off_switch"
+    if not LIVE_RUNS_OPEN:
+        return "live_gate_closed"
+    return None
+
+
+#: a conversation id the runner may name in a path: its own turns' ids (demo-zt-...) and the server's (web_...)
+SID = r"[A-Za-z0-9_-]{1,96}"
+#: EVERY request the runner may send: (method, path pattern, where the acting id is). Anything else is refused before it
+#: is sent (RequestRefused). Every route acts as ONE id, and that id must be one this client minted (`Client.own`).
+#: The only DELETE is the runner deleting a conversation of its own made-up user, by an id that user's own listing
+#: returned. That is not a household write: the route, the method, the acting id and the conversation id are all pinned.
+#: The tripwire judges every RESPONSE as before; this table judges every REQUEST.
+ROUTES = (
+    ("POST", r"/api/chat/", "header"),                                      # a turn
+    ("GET", r"/api/memories/capture-status", "query"),
+    ("GET", r"/api/memories/for-prompt", "query"),
+    ("POST", r"/api/memories/users/(?P<uid>[^/]+)/forget-synthetic", "path"),
+    ("GET", r"/api/chat/sessions/", "header"),                             # list own conversations
+    ("DELETE", rf"/api/chat/sessions/(?P<sid>{SID})", "header"),           # delete an own, listed conversation
+    ("POST", r"/api/chat/sessions/", "header"),                            # preflight: create one
+    ("POST", rf"/api/chat/sessions/(?P<sid>{SID})/messages/", "header"),   # preflight: put a marker in it
+    ("GET", rf"/api/chat/sessions/(?P<sid>{SID})/messages/", "header"),    # preflight: try to read it
+)
+_ROUTES = tuple((m, re.compile("^" + p + "$"), where) for m, p, where in ROUTES)
 
 
 #: every field of a response body that can carry an action or a tool trace; the tripwire reads all of them
@@ -259,29 +313,79 @@ class TurnResult:
 
 
 class Client:
-    """Every request the test makes goes through ``_req`` and its ``transport``. It reaches only: ``POST /api/chat/`` as the
-    made-up user, and that same user's own memory (capture status, recall packet, forget-synthetic). The runner itself
-    never reads or writes a list, the calendar, notes, reminders, the chat session list or any other member's data. A
-    chat turn does leave chat rows the test cannot delete; ``sent_sessions`` counts them for the scorecard."""
+    """Every request the test makes goes through ``_req`` and its ``transport``, and only on ``ROUTES``, acting as an id
+    this client minted (``new_user``). It reaches only the made-up user's own turns, own memory (capture status, recall
+    packet, forget-synthetic) and own conversations (list, delete; the preflight also creates, fills and cross-reads
+    one). The runner itself never reads or writes a list, the calendar, notes, reminders or any member's data."""
 
-    def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep):
-        if transport is http_transport or transport is None:
-            # the gate sits on the REAL client: only an injected (fake) transport can build a Client
-            raise LiveRunsRefused(LIVE_REFUSED_MESSAGE)
+    def __init__(self, token: str | None = None, transport=http_transport, sleep=time.sleep,
+                 preflight: bool = False):
+        real = transport is http_transport or transport is None
+        if real:
+            # the gate sits on the REAL client: closed (or switched off), it cannot be built at all
+            refused = gate_refusal()
+            if refused:
+                raise LiveRunsRefused(reason=refused)
+            transport = http_transport
+        #: the real client ALWAYS runs the preflight before any live turn; a fake may opt in (tests)
+        self.preflight_required = True if real else bool(preflight)
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
         self._transport, self.sleep = transport, sleep
-        self.sent_sessions: dict[str, set[str]] = {}
+        self.own: set[str] = set()                      # every id this client minted: the only ids it may act as
+        self.sent_sessions: dict[str, set[str]] = {}    # conversation ids of turns sent, per user
+        self.answered_sessions: dict[str, set[str]] = {}  # ... of turns the service answered (they must be listed)
+        self.known_conversations: dict[str, set[str]] = {}  # conversation ids this user's own listing (or create) gave
         self.fallback_markers = fallback_markers()
+
+    def new_user(self) -> str:
+        """Mint a made-up user this client may act as. The ONLY way an id enters `own`."""
+        u = assert_user(new_user())
+        self.own.add(u)
+        return u
+
+    def _own(self, uid: str | None) -> str:
+        if not uid or not USER_RE.match(uid) or uid not in self.own:
+            raise RequestRefused(reason="not_own_user")
+        return uid
+
+    def _allowed(self, method: str, path: str, user: str | None) -> None:
+        """Refuse, before anything is sent, any request that is not on ROUTES or does not act as one own id."""
+        u = urllib.parse.urlsplit(path)
+        for m, rx, where in _ROUTES:
+            hit = rx.match(u.path)
+            if m != method or not hit:
+                continue
+            if where == "header":
+                acting = [user]
+            elif where == "query":
+                acting = urllib.parse.parse_qs(u.query).get("user_id", [None])
+                if user is not None:
+                    raise RequestRefused(reason="request_not_allowed")
+            else:
+                acting = [hit.group("uid")]
+                if user is not None:
+                    raise RequestRefused(reason="request_not_allowed")
+            if len(acting) != 1:
+                raise RequestRefused(reason="not_own_user")
+            self._own(acting[0])
+            sid = hit.groupdict().get("sid")
+            if sid is not None and sid not in set().union(*[self.known_conversations.get(x, set()) for x in self.own]):
+                raise RequestRefused(reason="conversation_not_own")     # only a conversation an own listing / create gave
+            if method == "DELETE" and sid not in self.known_conversations.get(acting[0], set()):
+                raise RequestRefused(reason="conversation_not_own")     # delete: only the acting user's own
+            return
+        raise RequestRefused(reason="request_not_allowed")
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
              timeout: float = 60) -> tuple[int, Any]:
         """THE CHOKE POINT: the only caller of the transport. Every response, of every endpoint and every status (an
         error with a body included), has its action fields judged here BEFORE anything else reads it; a write-shaped
         action raises HouseholdWriteSuspected. Private: callers get only what the public methods return."""
+        self._allowed(method, path, user)       # the REQUEST allow-list, before anything is sent
         h = {"Content-Type": "application/json", "X-Internal-Token": self.token, "X-Zoe-Traffic-Class": "harness"}
         if user:
-            h["X-Zoe-User-Id"] = assert_user(user)
+            h["X-Zoe-User-Id"] = self._own(user)
         data = json.dumps(body).encode() if body is not None else None
         code, resp = self._transport(method, BASE + path, h, data, timeout)
         signal = checks.household_write_signal("", _action_names(resp))
@@ -291,7 +395,7 @@ class Client:
 
     def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
-        self.sent_sessions.setdefault(assert_user(user), set()).add(sid)
+        self.sent_sessions.setdefault(self._own(user), set()).add(sid)
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()
@@ -311,6 +415,8 @@ class Client:
         if 200 <= code < 300 and not isinstance(body, dict):
             raise UnjudgeableReply("a 2xx chat body that is not an object")
         reply = reply or ""
+        if code == 200:
+            self.answered_sessions.setdefault(user, set()).add(sid)   # answered: the service filed this conversation
         err = None if code == 200 and reply else (f"HTTP {code}" if code != 200 else "empty reply")
         return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
                           ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
@@ -371,3 +477,43 @@ class Client:
     def forget_synthetic(self, user: str) -> int | None:
         code, body = self._req("POST", f"/api/memories/users/{assert_user(user)}/forget-synthetic", None, {}, timeout=120)
         return int((body or {}).get("removed") or 0) if code == 200 else None
+
+    # own conversations (cleanup and the preflight)
+    def list_conversations(self, user: str) -> list[str] | None:
+        """The ids of this made-up user's own conversations, as the owner-scoped list route gives them; None when the
+        read failed or the answer has an unknown shape (never "none")."""
+        code, body = self._req("GET", "/api/chat/sessions/", user)
+        if code != 200 or not isinstance(body, dict) or not isinstance(body.get("sessions"), list):
+            return None
+        ids = []
+        for row in body["sessions"]:
+            sid = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(sid, str) or not re.fullmatch(SID, sid):
+                return None
+            ids.append(sid)
+        self.known_conversations.setdefault(user, set()).update(ids)
+        return ids
+
+    def delete_conversation(self, user: str, sid: str) -> bool:
+        code, body = self._req("DELETE", f"/api/chat/sessions/{sid}", user)
+        return code == 200 and isinstance(body, dict) and body.get("status") == "ok"
+
+    def create_conversation(self, user: str, title: str) -> str | None:
+        code, body = self._req("POST", "/api/chat/sessions/", user, {"title": title})
+        sid = body.get("session_id") if code == 200 and isinstance(body, dict) else None
+        if not isinstance(sid, str) or not re.fullmatch(SID, sid):
+            return None
+        self.known_conversations.setdefault(user, set()).add(sid)
+        return sid
+
+    def add_message(self, user: str, sid: str, content: str) -> bool:
+        code, body = self._req("POST", f"/api/chat/sessions/{sid}/messages/", user, {"role": "user", "content": content})
+        return code == 200 and isinstance(body, dict) and body.get("status") == "ok"
+
+    def read_messages(self, user: str, sid: str) -> list | None:
+        code, body = self._req("GET", f"/api/chat/sessions/{sid}/messages/", user)
+        if code == 403:
+            return []                   # refused: nothing readable (any other non-200 is a failed read)
+        if code != 200 or not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+            return None
+        return body["messages"]

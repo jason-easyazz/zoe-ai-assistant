@@ -26,20 +26,24 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   recorded in the PR that changes `manifest.json`.
 - **Statistics.** Every number carries n and a Wilson 95% interval; a comparison carries the exact sign test; "better"
   needs a margin declared before the run. `stats.py` is pure and pinned by `tests/test_stats.py`.
-- **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`), API only; their MEMORY is erased
-  through the forget-synthetic path in a `finally` (a failure exits 5). A resume over results of another sealed set is
-  refused (exit 3) before any request.
-- **Live runs are OFF until #3125.** A chat turn leaves a conversation owned by `guest` that a made-up user cannot
-  delete, so sealed case text would stay where the tested brain can read it. The hard-coded constant
-  `live.LIVE_RUNS_WAIT_FOR` makes the real HTTP client refuse to be built (`run` exits 6 before any user or request);
-  only an injected test transport passes. The 2026-12-21 runs exposed 33 sealed cases: regenerate the sealed set with a
-  new seed before the first live run after #3125.
+- **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`, minted by `Client.new_user`; the
+  client acts as no other id), API only, and only on `live.ROUTES` (checked before a request is sent; anything else is
+  `RequestRefused`, exit 7). After each case, in a `finally`, the user's MEMORY is erased (forget-synthetic) and its
+  CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left; the end of the run lists
+  every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
+- **The live gate.** `live.LIVE_RUNS_OPEN` (False) makes the real HTTP client refuse to be built (exit 6); the file
+  `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every
+  case); when open, `runner.preflight` must pass before any live turn (owner-scoped conversations probed between two
+  made-up users, then the cleanup self-test; any error refuses). Only an injected test transport skips the build check.
+- **Sealed sets.** Set 2 (136 cases, 120 scored live) is current; set 1 is spent and refused (`runner.RETIRED_SETS`),
+  its files kept privately in `~/.zoe/zoe-test/retired/`. A sealed set is exposed again if a scorecard ever lists
+  conversations left behind: regenerate it with a new seed.
 - **Reasons carry no case text.** Failure, refusal and halt reasons (stdout, scorecard) carry only case id, kind, check
   name and the rule that fired, never case text, expected values or reply text; replies live only in the private
   `results.jsonl` (0600). Only the kinds in `runner.SAFE_LIVE_KINDS` run live (memory teach / recall / correct / forget
   for the made-up user, questions, refusals); every other kind, including any new one, is refused BEFORE any request is
   sent (`runner.NOT_LIVE` is a hard-coded deny list, not a setting). Every request goes through `live.Client._req`, which
-  reaches only the chat turn as the made-up user and that user's own memory. What Zoe herself might write from a
+  reaches only the chat turn as the made-up user and that user's own memory and conversations. What Zoe herself might write from a
   case's text is guarded by load-time allowed shapes per kind (`checks.KIND_SHAPES`: questions, statements,
   corrections, "forget ...", "tell/say ... if asked", "did you ...?"; any action verb refused), a second write-shape
   layer (write-shaped text only on a refused kind), and a live reply tripwire
@@ -60,9 +64,12 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - No sealed case content in any public artefact (repository, PR, issue, comment, log).
 - Never write to anything household-visible: no shared list, the family calendar, notes, reminders, timers, alarms,
   devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
-- Never remove or bypass the live gate (`live.LIVE_RUNS_WAIT_FOR`) except in the same change that makes the runner
-  delete its own conversations and prove 0 left; never make it a setting; never call the chat session routes, and never
-  work around the gap with SQL or a new endpoint here.
+- Never open the live gate (`live.LIVE_RUNS_OPEN = True`) except in its own reviewed one-line PR; never make it a
+  setting; never bypass the off switch or `runner.preflight`, and never let a preflight error pass.
+- Never call a route that is not in `live.ROUTES`, never act as an id the client did not mint, and never delete a
+  conversation that the acting made-up user's own listing did not return. Never work around the conversation routes
+  with SQL or a new endpoint here.
+- Never run or score a retired sealed set, and never move its private evidence out of `~/.zoe/zoe-test/retired/`.
 - Never store or render reason TEXT: a reason is a code from `runner.REASONS`, rendered only by `reason_text`
   (unknown -> "reason withheld"); debugging detail goes to the private run log only.
 - Never put case text, expected values or reply text in a reason, stdout or a scorecard; never let operator text

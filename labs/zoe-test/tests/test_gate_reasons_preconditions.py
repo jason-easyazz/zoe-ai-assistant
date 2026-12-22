@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeconv  # noqa: E402
 
 MARKER = "zorblatt"
 
@@ -74,7 +76,7 @@ def env(tmp_path, monkeypatch):
         if factory:
             ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="a,b,c",
                                            label="t", ids=None, limit=0, public=None)
-            rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fake,
+            rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fakeconv.Conversations(fake),
                                                                         sleep=lambda s: None))
         else:
             rc = runner.main(argv)
@@ -89,12 +91,12 @@ UNK = {"id": "u", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?
 
 # ── the live gate ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_real_client_refuses_to_be_built():
-    with pytest.raises(live.LiveRunsRefused, match=r"#3125"):
-        live.Client()
-    with pytest.raises(live.LiveRunsRefused):
-        live.Client(token="t", transport=live.http_transport)
-    assert runner.LIVE_GATE == live.LIVE_RUNS_WAIT_FOR == "#3125"
+def test_the_real_client_refuses_to_be_built_while_the_gate_is_closed():
+    assert live.LIVE_RUNS_OPEN is False                       # this PR lands with live runs closed
+    for build in (lambda: live.Client(), lambda: live.Client(token="t", transport=live.http_transport)):
+        with pytest.raises(live.LiveRunsRefused) as e:
+            build()
+        assert e.value.reason in ("live_gate_closed", "live_off_switch") and e.value.exit_code == 6
 
 
 def test_a_production_run_is_refused_before_any_user_or_request(env, monkeypatch, capsys):
@@ -103,7 +105,7 @@ def test_a_production_run_is_refused_before_any_user_or_request(env, monkeypatch
     rc, res, (_, _, out) = env([dict(UNK)], factory=False)
     assert rc == runner.LIVE_REFUSED and minted == [] and res == []
     assert not (out / "results.jsonl").exists()
-    assert "live runs wait for #3125" in capsys.readouterr().err
+    assert runner.REASONS["live_gate_closed"] in capsys.readouterr().err
 
 
 def test_control_an_injected_test_transport_passes_the_gate(env):
@@ -120,7 +122,7 @@ def test_control_offline_commands_still_work_with_the_gate(env, tmp_path, capsys
     assert runner.main(["score", "--sealed", str(sealed), "--manifest", str(man), "--runs", str(out),
                         "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json"),
                         "--live-root", str(tmp_path / "nolive")]) == 0
-    assert "Live runs: OFF until #3125" in (tmp_path / "c.md").read_text()
+    assert "Live runs are gated." in (tmp_path / "c.md").read_text()
 
 
 # ── reasons carry no case text, expected values or reply text ──────────────────────────────────────────────────────

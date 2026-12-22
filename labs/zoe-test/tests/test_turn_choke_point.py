@@ -13,6 +13,8 @@ import checks  # noqa: E402
 import halts  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeconv  # noqa: E402
 
 WRITE_UI = {"ui_commands": [{"command": "list_add"}]}
 
@@ -54,7 +56,7 @@ def run(tmp_path, monkeypatch):
         out = tmp_path / "o"
         ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="c", label="p1",
                                        ids=None, limit=0, public=None)
-        rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fake, sleep=lambda s: None))
+        rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fakeconv.Conversations(fake), sleep=lambda s: None))
         recs = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()]
         return rc, [r for r in recs if r["status"] != "in_progress"]
     return go
@@ -104,14 +106,28 @@ def test_control_an_ordinary_reply_with_a_harmless_ui_passes(run):
 # ── structural, by behaviour: no public client method hands out an unjudged response ──────────────────────────────
 
 PUBLIC_CALLS = {
-    "chat": lambda c: c.chat("demo_ztest_00000001", "t", "hello"),
-    "capture_status": lambda c: c.capture_status("demo_ztest_00000001"),
-    "packet": lambda c: c.packet("demo_ztest_00000001", "q"),
-    "memory_texts": lambda c: c.memory_texts("demo_ztest_00000001", "q"),
-    "forget_synthetic": lambda c: c.forget_synthetic("demo_ztest_00000001"),
-    "drain": lambda c: c.drain("demo_ztest_00000001", timeout_s=1),
-    "wait_captured": lambda c: c.wait_captured("demo_ztest_00000001", None, timeout_s=1),
+    "chat": lambda c: c.chat(c.new_user(), "t", "hello"),
+    "capture_status": lambda c: c.capture_status(c.new_user()),
+    "packet": lambda c: c.packet(c.new_user(), "q"),
+    "memory_texts": lambda c: c.memory_texts(c.new_user(), "q"),
+    "forget_synthetic": lambda c: c.forget_synthetic(c.new_user()),
+    "drain": lambda c: c.drain(c.new_user(), timeout_s=1),
+    "wait_captured": lambda c: c.wait_captured(c.new_user(), None, timeout_s=1),
+    "list_conversations": lambda c: c.list_conversations(c.new_user()),
+    "create_conversation": lambda c: c.create_conversation(c.new_user(), "t"),
+    "delete_conversation": lambda c: c.delete_conversation(*_known(c)),
+    "add_message": lambda c: c.add_message(*_known(c), "m"),
+    "read_messages": lambda c: c.read_messages(*_known(c)),
 }
+#: public methods that send no request at all (so there is no response to judge)
+NO_REQUEST = {"new_user"}
+
+
+def _known(c):
+    """An own made-up user and a conversation id its own listing gave (so the request is on the route list)."""
+    u = c.new_user()
+    c.known_conversations.setdefault(u, set()).add("web_00000001")
+    return u, "web_00000001"
 
 
 def _public_methods():
@@ -119,7 +135,14 @@ def _public_methods():
 
 
 def test_every_public_client_method_is_covered_here():
-    assert _public_methods() == sorted(PUBLIC_CALLS), "a new public client method needs a choke-point check"
+    assert _public_methods() == sorted(set(PUBLIC_CALLS) | NO_REQUEST), "a new public client method needs a choke-point check"
+
+
+def test_new_user_really_sends_nothing():
+    calls = []
+    c = live.Client(token="t", transport=lambda *a: calls.append(a) or (200, {}), sleep=lambda s: None)
+    u = c.new_user()
+    assert calls == [] and u in c.own
 
 
 @pytest.mark.parametrize("name", sorted(PUBLIC_CALLS))
@@ -145,7 +168,7 @@ def test_chat_returns_the_checked_type_only():
     c = live.Client(token="t", transport=Fake(), sleep=lambda s: None)
     with contextlib.ExitStack() as st:
         st.enter_context(_no_guard())
-        t = c.chat("demo_ztest_00000001", "t", "hello")
+        t = c.chat(c.new_user(), "t", "hello")
     assert isinstance(t, live.TurnResult) and not hasattr(t, "body")
 
 
