@@ -73,7 +73,18 @@ async def _say(monkeypatch, seen, **claim):
 
 def _acted_as(seen):
     return {"skybridge": _last(seen, "skybridge_user"), "saved": set(seen["saved_users"]), "memory": set(seen["memory_users"]),
-            "feedback": set(seen["feedback_users"]), "actor": _last(seen, "actors"), "conversation": _last(seen, "conversations")}
+            "feedback": set(seen["feedback_users"]), "actor": _last(seen, "actors"), "conversation": _last(seen, "conversations"),
+            "counts": {k: len(seen[k]) for k in ("skybridge_user", "saved_users", "memory_users", "feedback_users", "actors",
+                                                   "conversations")}}
+
+
+def _all_as(got, who):
+    """Every gate RAN (each collection non-empty, exact counts for this one turn) and ran as ``who`` - never only "the holder
+    is absent", which a removed call would also satisfy."""
+    assert got["counts"] == {"skybridge_user": 1, "saved_users": 2, "memory_users": 1, "feedback_users": 1, "actors": 1,
+                             "conversations": 1}, got
+    assert got["skybridge"] == who and got["actor"] == who and got["conversation"] == who, got
+    assert got["saved"] == {who} and got["memory"] == {who} and got["feedback"] == {who}, got
 
 
 @pytest.mark.asyncio
@@ -84,9 +95,8 @@ async def test_a_recognised_member_at_someone_elses_signed_in_panel_is_that_memb
     store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
     await _say(monkeypatch, seen, voice_user_id=who, voice_score=0.99)
     got = _acted_as(seen)
-    assert got["skybridge"] == who and got["actor"] == who and got["conversation"] == who, got
-    assert ALICE not in got["saved"] | got["memory"] | got["feedback"], got
-    assert who in got["saved"] and got["feedback"] == {who}, got
+    _all_as(got, who)
+    assert ALICE not in got["saved"] | got["memory"] | got["feedback"] and got["actor"] != ALICE, got
     assert store.session["user_id"] == ALICE and store.heartbeats == []          # ALICE's sign-in: not read, extended or replaced
 
 
@@ -95,8 +105,7 @@ async def test_a_recognised_member_at_someone_elses_signed_in_panel_is_that_memb
 async def test_c_the_signed_in_members_own_voice_is_them(monkeypatch, vs_on):
     _store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
     await _say(monkeypatch, seen, voice_user_id=ALICE, voice_score=0.99)
-    got = _acted_as(seen)
-    assert got["skybridge"] == ALICE and got["actor"] == ALICE and got["saved"] == {ALICE}
+    _all_as(_acted_as(seen), ALICE)
 
 
 @pytest.mark.asyncio
@@ -105,7 +114,9 @@ async def test_d_a_voice_zoe_cannot_place_follows_the_pin_sign_in_as_before(monk
     _store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
     await _say(monkeypatch, seen)                                              # no claim at all
     got = _acted_as(seen)
-    assert got["skybridge"] == ALICE and got["saved"] == {ALICE} and got["conversation"] is None
+    assert got["counts"]["conversations"] == 1 and got["conversation"] is None                 # decided: nobody the voice proves
+    assert got["skybridge"] == ALICE and got["actor"] == ALICE and got["saved"] == {ALICE}, got
+    assert got["memory"] == {ALICE} and got["feedback"] == {ALICE}, got                         # each gate ran, as the PIN holder
 
 
 @pytest.mark.asyncio
@@ -119,11 +130,13 @@ async def test_e_a_rejected_voice_with_nobody_identified_is_as_before(monkeypatc
     _store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
     await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.10)        # below the threshold: refused, nobody identified
     got = _acted_as(seen)
-    assert got["conversation"] is None and BOB not in got["saved"] | got["memory"] | got["feedback"]
+    assert got["counts"]["conversations"] == 1 and got["conversation"] is None                 # the turn ran and was decided
+    assert BOB not in got["saved"] | got["memory"] | got["feedback"] and got["actor"] != BOB
     if strict:
         assert got["skybridge"] in (None, "guest") and ALICE not in got["saved"]   # strict: the PIN does not vouch (guest / PIN asked)
     else:
-        assert got["skybridge"] == ALICE                                       # as before: the fresh PIN sign-in
+        assert got["skybridge"] == ALICE and got["actor"] == ALICE                 # as before: the fresh PIN sign-in ...
+        assert got["saved"] == {ALICE} and got["memory"] == {ALICE} and got["feedback"] == {ALICE}, got   # ... in every gate
 
 
 @pytest.mark.asyncio
@@ -131,5 +144,4 @@ async def test_e_a_rejected_voice_with_nobody_identified_is_as_before(monkeypatc
 async def test_f_no_pin_session_and_a_recognised_child_is_the_child(monkeypatch, vs_on):
     _store, seen = _rig(monkeypatch, vs_on=vs_on, pin=None)
     await _say(monkeypatch, seen, voice_user_id=CHILD, voice_score=0.99)
-    got = _acted_as(seen)
-    assert got["skybridge"] == CHILD and got["actor"] == CHILD and got["saved"] == {CHILD}
+    _all_as(_acted_as(seen), CHILD)
