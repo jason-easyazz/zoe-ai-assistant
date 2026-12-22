@@ -213,6 +213,77 @@ def test_control_no_stop_at_the_report_gate_records_no_late_stop(tmp_path, mode)
     assert rc == 0 and pr.record(mode)["late_stop"] is False and "the exit is unchanged" not in err
 
 
+# ── a stop never throws a safety halt away: it is DATA, ranked with the halt (4 beats 130 / 143) ─────────────────
+
+def _results(d):
+    p = d / "out" / "results.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_a_stop_during_a_halted_cases_cleanup_keeps_the_halt_and_its_record(tmp_path, sig, code):
+    pr = Proc(tmp_path / "w", "run", "--cleanup-gate", "--inject", "halt:HouseholdWriteSuspected:case")
+    pr.at("cleanup")                              # the case halted; its cleanup is under way
+    pr.p.send_signal(sig)
+    pr.go("cleanup")
+    rc, out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == rec["exit"] == 4 and out.rstrip().splitlines()[-1].endswith("; exit 4")
+    assert rec["stop"] == code                    # the stop is noted, and ranked below the halt
+    case = each([r for r in _results(pr.d) if r.get("status") != "in_progress"], exactly=1, what="case results")[0]
+    assert case["halt"] is True and case["reason"] == "tripwire_halt" and case["cleanup"]["stop"] == code
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_a_stop_during_the_preflights_cleanup_after_a_halt_there_keeps_the_halt(tmp_path, sig, code):
+    pr = Proc(tmp_path / "w", "run", "--cleanup-gate", "--inject", "halt:HouseholdWriteSuspected:preflight_cleanup")
+    pr.at("cleanup")
+    pr.p.send_signal(sig)
+    pr.go("cleanup")
+    rc, out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == rec["exit"] == 4 and out.rstrip().splitlines()[-1].endswith("; exit 4") and rec["stop"] == code
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("where", ["preflight", "cleanup"])
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_a_stop_during_the_end_cleanup_after_a_halt_keeps_the_halt(tmp_path, sig, code, where):
+    pr = Proc(tmp_path / "w", "run", "--end-gate", "--inject", f"halt:HouseholdWriteSuspected:{where}")
+    pr.at("end")
+    pr.p.send_signal(sig)
+    pr.go("end")
+    rc, out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == rec["exit"] == 4 and out.rstrip().splitlines()[-1].endswith("; exit 4") and rec["stop"] == code
+    each(fake["minted"], what="minted ids")
+
+
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_control_a_stop_during_a_cases_cleanup_with_no_halt_is_the_stop(tmp_path, sig, code):
+    pr = Proc(tmp_path / "w", "run", "--cleanup-gate")
+    pr.at("cleanup")
+    pr.p.send_signal(sig)
+    pr.go("cleanup")
+    rc, out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == rec["exit"] == code and out.rstrip().splitlines()[-1].endswith(f"; exit {code}")
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_negative_control_the_old_re_raise_loses_the_halt_and_its_record(tmp_path, sig, code):
+    pr = Proc(tmp_path / "w", "run", "--cleanup-gate", "--old-reraise", "--inject",
+              "halt:HouseholdWriteSuspected:case")
+    pr.at("cleanup")
+    pr.p.send_signal(sig)
+    pr.go("cleanup")
+    rc, _out, _err, _fake = pr.done()
+    assert rc == pr.record("run")["exit"] == code != 4                    # the safety halt is gone
+    assert not [r for r in _results(pr.d) if r.get("status") not in ("in_progress",)]     # and its result
+
+
 # ── a closed stream never stops the finish; it is recorded ────────────────────────────────────────────────────────
 
 def _closed_pipe():

@@ -256,7 +256,7 @@ def test_one_full_case_files_its_turn_under_the_synthetic_id_and_cleanup_deletes
 def test_negative_control_the_old_order_leaves_the_creators_users_row(world, monkeypatch):
     """The order before this PR (forget first, conversations after): at forget time the conversation still references
     the users row, so the real step keeps it, and nothing asks again."""
-    def old_order(cli, user):
+    def old_order(cli, user, defer=None):
         cli.forget(user)
         cli.forget(user)
         conv = zt_runner.cleanup_conversations(cli, user)

@@ -11,9 +11,13 @@
 --record-gate  the record write (inside it, the record's text already composed) waits at a gate (`record-*`).
 --freeze-before / --freeze-after  a gate immediately before / immediately after the freeze step (`freeze-*`).
 --break-total-line  stdout fails (a broken pipe) for the final total line only; every other line is written.
+--cleanup-gate  a gate at the first capture-status read of a CASE's or the PREFLIGHT's cleanup after the first
+             chat turn or the injected halt (`cleanup-*`): a stop there arrives during that cleanup.
+--old-reraise  (a negative control only) the old rule: a stop returned by cleanup_user is raised at once.
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
---inject     `halt:<HaltRun subclass>:<preflight|case|cleanup>` raises that halt there (the preflight's first create;
-             the case's first chat turn; every forget after the first chat turn), or `sysexit:<json value>` raises
+--inject     `halt:<HaltRun subclass>:<preflight|case|cleanup|preflight_cleanup>` raises that halt there (the
+             preflight's first create; the case's first chat turn; every forget after the first chat turn; the first
+             forget of the preflight's own cleanup), or `sysexit:<json value>` raises
              SystemExit(value) where the preflight runs.
 At exit it writes `<dir>/fake.json`: every request (route, made-up user), the minted ids, what was left for them.
 Offline as the conftest guards are: no real request, no token, no box probe, no real off switch."""
@@ -64,8 +68,18 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
     offline(d)
     svc = fakeservice.Service()
     body_on = fakeconv.CHAT if mode == "run" else fakeconv.APPEND
-    state = {"body": "--body-gate" in opts, "end": False, "end_gate": "--end-gate" in opts, "armed": False}
+    state = {"body": "--body-gate" in opts, "end": False, "end_gate": "--end-gate" in opts, "armed": False,
+             "halted": False, "cleanup_gate": "--cleanup-gate" in opts}
     inject = opts[opts.index("--inject") + 1] if "--inject" in opts else ""
+    if "--old-reraise" in opts:
+        real_cu = runner.cleanup_user
+
+        def cu(cli, user, defer=None):
+            out = real_cu(cli, user, defer)
+            if out.get("stop"):
+                raise runner.StopRun(out["stop"])
+            return out
+        runner.cleanup_user = cu
     if "--no-normalise" in opts:
         runner.os_exit_code = lambda code: code
 
@@ -76,6 +90,10 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
         if state["body"] and r == body_on:
             state["body"] = False
             gate(d, "body")
+        if (state["cleanup_gate"] and not state["end"] and (state["armed"] or state["halted"])
+                and r == ("GET", "/api/memories/capture-status")):
+            state["cleanup_gate"] = False
+            gate(d, "cleanup")
         if state["end"] and state["end_gate"]:
             state["end_gate"] = False
             gate(d, "end")
@@ -186,9 +204,23 @@ def _inject(inject: str, state: dict) -> None:
         def chat(self, *a, **k):
             if not fired:
                 fired.append(1)
+                state["halted"] = True
                 raise cls()
             return real_chat(self, *a, **k)
         live.Client.chat = chat
+    elif where == "preflight_cleanup":
+        real_pc, real_forget, inside = runner._preflight_cleanup, runner._forget, []
+
+        def pc(cli, users, verdict):
+            inside.append(1)
+            return real_pc(cli, users, verdict)
+
+        def forget(cli, user):
+            if inside and not state["halted"]:
+                state["halted"] = True
+                raise cls()
+            return real_forget(cli, user)
+        runner._preflight_cleanup, runner._forget = pc, forget
     else:                                          # cleanup: every forget once the case has sent its first turn
         real_forget = runner._forget
 

@@ -21,6 +21,7 @@ CASE = {"id": "p-1", "family": "c", "kind": "unknown_fact", "salt": "5" * 32,
         "data": {"say": "who founded Tarrowby?", "bait": []}}
 NOTHING = {"users_rows": [], "memory": {}, "conversations": [], "pending": []}
 STEPS = ["settle", "conversations", "forget1", "forget2", "users_row"]
+LOGGED = ["settle", "conversations", "forget", "forget", "users_row"]      # as the step calls are logged
 KINDS = {"exception": lambda: RuntimeError("injected"), "system_exit": lambda: SystemExit(3),
          "keyboard_interrupt": lambda: KeyboardInterrupt(), "halt": lambda: halts.HouseholdWriteSuspected()}
 LOW_HALT = lambda: live.LiveRunsRefused()          # exit 6: ranks BELOW a household-write halt (4)  # noqa: E731
@@ -44,8 +45,9 @@ def world(tmp_path, monkeypatch):
 
     def fire(step, user):
         if w["ending"]:
-            w["calls"].append((step, user))
-            if w["inject"] and w["inject"][0] == step and user == w["first"]:
+            w["calls"].append((step if not step.startswith("forget") else "forget", user))
+            if w["inject"] and w["inject"][0] == step and user == w["first"] and not w.get("fired"):
+                w["fired"] = True                               # once: a stop's step is run again, and succeeds
                 raise KINDS[w["inject"][1]]()
             for st_, make, n in w.get("many", ()):              # (step, exception factory, id position 0..2)
                 if st_ == step and user == w["ids"][n]:
@@ -114,23 +116,47 @@ def test_anything_raised_for_id_1_at_each_step_leaves_ids_2_and_3_cleaned(world,
     first, rest = ids[0], ids[1:]
     each(ids, exactly=3, what="minted ids")
     for u in each(rest, exactly=2, what="other ids"):                   # fully cleaned, every step once
-        assert _steps_of(world, u) == STEPS, (u, _steps_of(world, u))
+        assert _steps_of(world, u) == LOGGED, (u, _steps_of(world, u))
         assert world["svc"].left([u]) == NOTHING
-    assert _steps_of(world, first) == STEPS                            # id 1's later steps were still attempted
-    want = 4 if kind == "halt" else 5
+    stop = kind == "keyboard_interrupt"
+    i = STEPS.index(step)
+    again = LOGGED[:i + 1] + LOGGED[i:] if stop else LOGGED              # a stop: the interrupted step runs again
+    assert _steps_of(world, first) == again              # id 1's later steps were attempted
     rec = each(recs, exactly=1, what="totals records")[0]
-    assert rc == rec["exit"] == want
     per = {r["n"]: r for r in each(rec["end_cleanup"], exactly=3, what="per-id records")}
     assert sorted(per) == [1, 2, 3] and not any(u in json.dumps(rec) for u in ids)        # codes only, no id
-    assert per[1]["exit"] == want and per[1]["reason"] == ("tripwire_halt" if kind == "halt" else REASON[step])
+    if stop:                                     # DATA: the step was redone, id 1 cleaned; the stop is the exit
+        assert rc == rec["exit"] == 130 == rec["stop"] == per[1]["stop"] and per[1]["exit"] is None
+        assert world["svc"].left([first]) == NOTHING
+    else:
+        want = 4 if kind == "halt" else 5
+        assert rc == rec["exit"] == want
+        assert per[1]["exit"] == want and per[1]["reason"] == ("tripwire_halt" if kind == "halt" else REASON[step])
     each([2, 3], lambda n: per[n]["exit"] is None and per[n]["reason"] is None, exactly=2, what="clean ids")
 
 
 def test_control_no_injection_cleans_all_three_and_exits_0(world, capsys):
     rc, recs, cli = world["go"]()
-    each(sorted(cli.own), lambda u: _steps_of(world, u) == STEPS and world["svc"].left([u]) == NOTHING, exactly=3,
+    each(sorted(cli.own), lambda u: _steps_of(world, u) == LOGGED and world["svc"].left([u]) == NOTHING, exactly=3,
          what="minted ids")
     assert rc == 0 and each(recs[0]["end_cleanup"], lambda r: r["exit"] is None, exactly=3, what="per-id records")
+
+
+class Foreign(BaseException):
+    """Not the instrument's: a test's own guard. It must still fail the test, but only after every id was cleaned."""
+
+
+def test_a_foreign_base_exception_for_id_1_still_cleans_ids_2_and_3_then_propagates(world, capsys, tmp_path):
+    KINDS["foreign"] = Foreign
+    try:
+        world["inject"] = ("settle", "foreign")
+        with pytest.raises(Foreign):
+            world["go"]()
+    finally:
+        del KINDS["foreign"]
+    left = [u for u, m in world["svc"].memory.items() if m]
+    assert left == []                                                   # ids 2 and 3 (and 1's later steps) cleaned
+    assert (tmp_path / "out" / "run_totals.jsonl").exists()             # the record was written before it propagated
 
 
 def test_negative_control_a_whole_loop_guard_leaves_ids_2_and_3_uncleaned(world, capsys):
@@ -138,10 +164,14 @@ def test_negative_control_a_whole_loop_guard_leaves_ids_2_and_3_uncleaned(world,
         for u in sorted(cli.own):
             runner.cleanup_user(cli, u)
     world["end_fn"] = whole_loop
-    world["inject"] = ("settle", "keyboard_interrupt")
-    world["go"]()
-    ids = sorted(world["svc"].memory) or []
-    left = [u for u in ids if world["svc"].memory.get(u)]
+    KINDS["foreign"] = Foreign
+    try:
+        world["inject"] = ("settle", "foreign")
+        with pytest.raises(Foreign):
+            world["go"]()
+    finally:
+        del KINDS["foreign"]
+    left = [u for u, m in world["svc"].memory.items() if m]
     assert len(left) == 2 and world["first"] not in left               # ids 2 and 3 keep the planted memory
 
 

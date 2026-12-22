@@ -68,10 +68,11 @@ MODES = ["run", "preflight_only"]
 
 
 def _want(step, kind):
-    """By the one rank rule: the step's own code. A KeyboardInterrupt is also a stop (130) BEFORE the freeze (cleanup,
-    count); after it (report, record) it is only noted as late_stop."""
-    before = step in ("cleanup", "count")
-    return runner.worst(runner.FINISH_STEPS[step][1], 130 if kind == "keyboard_interrupt" and before else None)
+    """By the one rank rule BEFORE the freeze (cleanup, count): the step's own code, and a KeyboardInterrupt is also a
+    stop (130). AFTER the freeze (report, record): the frozen code (0 here), whatever failed; it is only recorded."""
+    if step in ("report", "record"):
+        return 0
+    return runner.worst(runner.FINISH_STEPS[step][1], 130 if kind == "keyboard_interrupt" else None)
 
 
 @pytest.mark.parametrize("mode", MODES)

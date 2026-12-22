@@ -69,8 +69,10 @@ request count; the FINAL exit code, computed once as `runner.worst(body or halt,
 normalised as the OS will report it (`os_exit_code`: None is 0, an int mod 256, a message 1); the freeze (below); the
 report (the deferred refusal lines, the halt / stop / exception line, the pass line); the record, in its own guard (a
 record that cannot be written prints `NOT RECORDED [finish_record_failed]` with the exit); LAST the total line,
-`requests sent this run: N (M chat turns); exit E`. A failed step is recorded under its own code (`finish_problems`: `finish_cleanup_failed` adds 5, the
-others 1, a halt keeps its code). Every write to stdout / stderr goes through ONE writer (`live.say`) that never
+`requests sent this run: N (M chat turns); exit E`. A failed step is recorded under its own code (`finish_problems`). Before the freeze it counts by rank
+(`finish_cleanup_failed` adds 5, `finish_count_failed` 1, a halt its own code). AFTER the freeze (the report, the
+record) a failure is recorded as a problem, or, if the record itself failed, noted on stderr, and NEVER changes the
+code. Every write to stdout / stderr goes through ONE writer (`live.say`) that never
 raises: a closed or broken stream is recorded (`output_failed`, `streams_failed`) and is not an exit change.
 
 Stops: SIGINT and SIGTERM only record the FIRST stop's code (130 / 143); while the body runs the first one also raises
@@ -95,6 +97,12 @@ effort); if stderr is gone too, nothing more can be said, and the exit code and 
 cleanup's result: the worse code by `runner.EXIT_RANK` wins. A halt in the preflight's own cleanup is raised with its
 own code (a household-write halt exits 4, a route breach 7), never turned into the self-test refusal (6); an ordinary
 failure there is still that refusal.
+
+**A stop never throws a halt away.** A stop that lands inside a cleanup step is DATA: the step it interrupted is
+run once more, the cleanup returns the stop with its result, the caller writes its result first (a halted case's
+record with its halt) and the rank decides: a household-write halt (4) beats a stop (130 / 143). The same holds in
+the preflight's own cleanup and in the end-of-run cleanup. Only a BaseException that is not the instrument's (a test's
+own guard) is re-raised, after the record.
 
 **Cleanup never stops at one id.** The end-of-run cleanup guards each minted id, and each id's cleanup guards each step
 (settle, conversations, each forget, users row): whatever one raises (an exception, SystemExit, a stop, a halt), the
