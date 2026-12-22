@@ -1,73 +1,108 @@
 """A fake of zoe-data's owner-scoped conversation routes (as #3126 has them), wrapped around a test's own fake
 transport. A chat turn the inner fake answers with 200 files its conversation under the acting user, as the service
 does; list / read / delete / create / append act only on the caller's own conversations (`scoped=False` re-creates
-the old, unscoped service). Knobs re-create each failure the cleanup and the preflight must catch. Not a test file."""
-import json
-import re
-import secrets
-import urllib.parse
+the old, unscoped service). Not a test file.
 
-_MSGS = re.compile(r"^/api/chat/sessions/([^/]+)/messages/$")
-_ONE = re.compile(r"^/api/chat/sessions/([^/]+)$")
+Every request is classified by the CLIENT'S OWN route matcher (`live.match_route`), so a route here is exactly a
+`live.ROUTES` entry, (method, template), never a path prefix. Every knob that makes something fail names its route that
+way and COUNTS each time it fired (`fired`), so a test can assert it was reached:
+  * inject={(method, template): k}  - HTTP 500 on the k-th request to that route (k = "all": every one);
+  * delete_refused                   - every DELETE answers "Session not found" (the row stays);
+  * delete_lies                      - every DELETE answers ok but the row stays;
+  * hide={conversation id, ...}      - the list route never shows those ids."""
+import json
+import secrets
+import sys
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import live  # noqa: E402
+
+T = {(m, p) for m, p, _w in live.ROUTES}
+CHAT = ("POST", "/api/chat/")
+LIST = ("GET", "/api/chat/sessions/")
+CREATE = ("POST", "/api/chat/sessions/")
+DELETE = next(r for r in T if r[0] == "DELETE")
+APPEND = next(r for r in T if r[0] == "POST" and r[1].endswith("/messages/"))
+READ = next(r for r in T if r[0] == "GET" and r[1].endswith("/messages/"))
+FORGET = next(r for r in T if r[1].endswith("/forget-synthetic"))
+assert {CHAT, LIST, CREATE} <= T and len({CHAT, LIST, CREATE, DELETE, APPEND, READ, FORGET}) == 7
+
+
+def route(method, url):
+    """(method, template) of a request, by the client's own matcher; None when it is on no route."""
+    found = live.match_route(method, url)
+    return (method, found[0]) if found else None
 
 
 class Conversations:
-    def __init__(self, inner, *, scoped=True, list_fails=False, delete_fails=False, delete_lies=False,
-                 hide=(), fail_on=None):
-        self.inner = inner
-        self.scoped, self.list_fails, self.delete_fails, self.delete_lies = scoped, list_fails, delete_fails, delete_lies
-        self.hide = set(hide)            # conversation ids the list never shows
-        self.fail_on = fail_on           # (method, path prefix) answered with HTTP 500
+    def __init__(self, inner, *, scoped=True, inject=None, delete_refused=False, delete_lies=False, hide=()):
+        self.inner, self.scoped = inner, scoped
+        self.inject = dict(inject or {})
+        for r in self.inject:
+            assert r in T, ("not a live.ROUTES entry", r)
+        self.delete_refused, self.delete_lies, self.hide = delete_refused, delete_lies, set(hide)
         self.rows: dict[str, dict] = {}
-        self.calls: list[tuple[str, str, str | None]] = []
+        self.calls: list[tuple[str, str, str | None]] = []       # (method, path, acting)
+        self.log: list[tuple] = []                                # ((method, template), acting) per request, in order
+        self.seen: dict[tuple, int] = {}
+        self.fired: dict = {}
 
-    def owned(self, who):
-        return [s for s, r in self.rows.items() if r["owner"] == who]
+    def _fire(self, knob):
+        self.fired[knob] = self.fired.get(knob, 0) + 1
 
     def _mine(self, sid, who):
         r = self.rows.get(sid)
         return r is not None and (r["owner"] == who or not self.scoped)
 
     def __call__(self, method, url, headers, data, timeout):
-        path = urllib.parse.urlsplit(url).path
         who = headers.get("X-Zoe-User-Id")
-        self.calls.append((method, path, who))
-        if self.fail_on and method == self.fail_on[0] and path.startswith(self.fail_on[1]):
-            return 500, {"detail": "injected"}
-        if path == "/api/chat/" and method == "POST":
+        self.calls.append((method, urllib.parse.urlsplit(url).path, who))
+        found = live.match_route(method, url)
+        r = (method, found[0]) if found else None
+        self.log.append((r, who))
+        if r is not None:
+            self.seen[r] = self.seen.get(r, 0) + 1
+            k = self.inject.get(r)
+            if k == "all" or k == self.seen[r]:
+                self._fire(r)
+                return 500, {"detail": "injected"}
+        sid = found[1].groupdict().get("sid") if found else None
+        if r == CHAT:
             code, body = self.inner(method, url, headers, data, timeout)
             if code == 200:
                 msg = json.loads(data)
                 row = self.rows.setdefault(msg["session_id"], {"owner": who, "messages": []})
                 row["messages"] += [{"role": "user", "content": msg["message"]}]
             return code, body
-        if path == "/api/chat/sessions/":
-            if method == "GET":
-                if self.list_fails:
-                    return 500, None
-                ids = [s for s, r in self.rows.items() if (r["owner"] == who or not self.scoped) and s not in self.hide]
-                return 200, {"sessions": [{"id": s, "title": "t"} for s in ids], "count": len(ids)}
-            if method == "POST":
-                sid = "web_" + secrets.token_hex(4)
-                self.rows[sid] = {"owner": who, "messages": []}
-                return 200, {"session_id": sid, "title": "t", "created_at": "now"}
-        m = _MSGS.match(path)
-        if m:
-            sid = m.group(1)
-            if method == "GET":
-                msgs = self.rows[sid]["messages"] if self._mine(sid, who) else []
-                return 200, {"messages": msgs, "count": len(msgs)}
-            if method == "POST":
-                if not self._mine(sid, who):
-                    return 200, {"status": "error", "message": "Session not found"}
-                self.rows[sid]["messages"].append(json.loads(data))
-                return 200, {"status": "ok", "id": "m"}
-        m = _ONE.match(path)
-        if m and method == "DELETE":
-            sid = m.group(1)
-            if self.delete_fails or not self._mine(sid, who):
+        if r == LIST:
+            ids = [s for s, row in self.rows.items() if row["owner"] == who or not self.scoped]
+            shown = [s for s in ids if s not in self.hide]
+            if len(shown) < len(ids):
+                self._fire("hide")
+            return 200, {"sessions": [{"id": s, "title": "t"} for s in shown], "count": len(shown)}
+        if r == CREATE:
+            sid = "web_" + secrets.token_hex(4)
+            self.rows[sid] = {"owner": who, "messages": []}
+            return 200, {"session_id": sid, "title": "t", "created_at": "now"}
+        if r == READ:
+            msgs = self.rows[sid]["messages"] if self._mine(sid, who) else []
+            return 200, {"messages": msgs, "count": len(msgs)}
+        if r == APPEND:
+            if not self._mine(sid, who):
                 return 200, {"status": "error", "message": "Session not found"}
-            if not self.delete_lies:
+            self.rows[sid]["messages"].append(json.loads(data))
+            return 200, {"status": "ok", "id": "m"}
+        if r == DELETE:
+            if self.delete_refused:
+                self._fire("delete_refused")
+                return 200, {"status": "error", "message": "Session not found"}
+            if not self._mine(sid, who):
+                return 200, {"status": "error", "message": "Session not found"}
+            if self.delete_lies:
+                self._fire("delete_lies")
+            else:
                 del self.rows[sid]
             return 200, {"status": "ok"}
         return self.inner(method, url, headers, data, timeout)

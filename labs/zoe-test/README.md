@@ -20,7 +20,10 @@ changes when it runs, apart from the made-up users it creates and then erases.
    "0 left" vacuous). As made-up user B: A's conversation must be neither in B's list nor readable by B; if it is, the
    service is older than owner-scoped conversations and the run is refused (`sessions_not_owner_scoped`). Then the
    cleanup self-test: erase A and B exactly as after a case, conversations deleted and 0 left. Any error in any call
-   refuses (`live_probe_error` / `cleanup_self_test_failed`).
+   refuses, with a code naming its step (`preflight_create_failed`, `preflight_append_failed`,
+   `preflight_own_list_failed`, `preflight_own_not_listed`, `preflight_own_read_failed`, `preflight_own_marker_missing`,
+   `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
+   `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -416,5 +419,7 @@ claiming a write fails and halts; both forgets run after a failed turn or any ex
 exits non-zero; each with a control) and `tests/test_live_cleanup_and_gate.py` (every conversation deleted and 0 proved
 left; a conversation that stays, cannot be deleted, cannot be listed or is missing from the list fails the run; the
 runner cannot act as an id it did not mint or send a request off its route list; the gate is closed in code and the off
-switch wins; the preflight refuses an unscoped service, a list that cannot see its own, any failed call and a failed
-cleanup self-test; the retired sealed set is refused; each with a control and negative control).
+switch wins; the preflight refuses an unscoped service, a list that cannot see its own and a failed cleanup self-test,
+and, for a sweep DERIVED from a clean preflight's own request log (each request classified by the client's route
+matcher, one single-shot HTTP 500 per occurrence), each injected failure is reached exactly once and refuses with the
+code of its step; the retired sealed set is refused; each with a control and negative control).

@@ -276,7 +276,18 @@ ROUTES = (
     ("POST", rf"/api/chat/sessions/(?P<sid>{SID})/messages/", "header"),   # preflight: put a marker in it
     ("GET", rf"/api/chat/sessions/(?P<sid>{SID})/messages/", "header"),    # preflight: try to read it
 )
-_ROUTES = tuple((m, re.compile("^" + p + "$"), where) for m, p, where in ROUTES)
+_ROUTES = tuple((m, p, re.compile("^" + p + "$"), where) for m, p, where in ROUTES)
+
+
+def match_route(method: str, path: str):
+    """THE route matcher (the allow-list's own): (template, match, where) of the ROUTES entry a request hits, or None.
+    `template` is the entry's path pattern exactly as written in ROUTES."""
+    u = urllib.parse.urlsplit(path)
+    for m, tpl, rx, where in _ROUTES:
+        hit = rx.match(u.path)
+        if m == method and hit:
+            return tpl, hit, where
+    return None
 
 
 #: every field of a response body that can carry an action or a tool trace; the tripwire reads all of them
@@ -352,10 +363,9 @@ class Client:
     def _allowed(self, method: str, path: str, user: str | None) -> None:
         """Refuse, before anything is sent, any request that is not on ROUTES or does not act as one own id."""
         u = urllib.parse.urlsplit(path)
-        for m, rx, where in _ROUTES:
-            hit = rx.match(u.path)
-            if m != method or not hit:
-                continue
+        found = match_route(method, path)
+        if found is not None:
+            _tpl, hit, where = found
             if where == "header":
                 acting = [user]
             elif where == "query":

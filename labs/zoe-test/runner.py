@@ -71,6 +71,23 @@ REASONS = {
     "live_gate_closed": "live runs are closed in code (live.LIVE_RUNS_OPEN is False); nothing was sent",
     "live_off_switch": "live runs are switched off by hand (the off-switch file exists)",
     "live_probe_error": "the live preflight could not complete, so live runs are refused (fail closed)",
+    "preflight_create_failed": "preflight: creating the test conversation failed; live runs refused",
+    "preflight_append_failed": "preflight: putting the marker in the test conversation failed; live runs refused",
+    "preflight_own_list_failed": "preflight: the creator's own conversation list could not be read; live runs refused",
+    "preflight_own_not_listed": "preflight: the creator's own list does not show its conversation, so a list cannot "
+                                "prove cleanup; live runs refused",
+    "preflight_own_read_failed": "preflight: the creator could not read its own conversation; live runs refused",
+    "preflight_own_marker_missing": "preflight: the creator's own conversation does not hold the marker; live runs "
+                                    "refused",
+    "preflight_other_list_failed": "preflight: the second made-up user's list could not be read; live runs refused",
+    "preflight_other_read_failed": "preflight: the second made-up user's read could not be completed; live runs "
+                                   "refused",
+    "cleanup_self_test_forget_failed": "preflight cleanup self-test: a memory forget failed; live runs refused",
+    "cleanup_self_test_list_failed": "preflight cleanup self-test: a conversation list could not be read; live runs "
+                                     "refused",
+    "cleanup_self_test_delete_failed": "preflight cleanup self-test: a conversation could not be deleted; live runs "
+                                       "refused",
+    "cleanup_self_test_left": "preflight cleanup self-test: conversations remain after deletion; live runs refused",
     "sessions_not_owner_scoped": "a made-up user could list or read another made-up user's conversation: the service "
                                  "is older than owner-scoped conversations, so live runs are refused",
     "cleanup_self_test_failed": "the preflight could not delete its own test conversation and prove none left, so live "
@@ -840,41 +857,66 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
 
 def preflight(cli) -> str | None:
     """The live gate's behaviour probe, run before ANY live turn; fail closed (any error refuses). Returns a reason code
-    to refuse with, or None. As made-up user A: create a conversation and put a marker in it, and see it in A's own list.
-    As made-up user B: it must be neither in B's list nor readable by B. Then the cleanup self-test: erase A and B
-    exactly as after a case (delete, list, 0 left). Sends no chat turn: the brain is never asked anything."""
+    naming the step that refused, or None. As made-up user A: create a conversation and put a marker in it, see it in
+    A's own list and read the marker back. As made-up user B: it must be neither in B's list nor readable by B. Then the
+    cleanup self-test: erase A and B exactly as after a case (delete, list, 0 left). Sends no chat turn."""
     if live_off_switch():
         return "live_off_switch"
     try:
         a, b = cli.new_user(), cli.new_user()
         marker = "zoe test preflight marker " + secrets.token_hex(8)        # invented; holds no case text
+
+        def step(verdict):
+            return _preflight_cleanup(cli, (a, b), verdict)
         sid = cli.create_conversation(a, "zoe test preflight")
-        if sid is None or not cli.add_message(a, sid, marker):
-            return _preflight_cleanup(cli, (a, b), "live_probe_error")
+        if sid is None:
+            return step("preflight_create_failed")
+        if not cli.add_message(a, sid, marker):
+            return step("preflight_append_failed")
         own = cli.list_conversations(a)
+        if own is None:
+            return step("preflight_own_list_failed")
+        if sid not in own:
+            return step("preflight_own_not_listed")              # A must see its own (non-vacuous)
         msgs_a = cli.read_messages(a, sid)
-        if own is None or sid not in own or msgs_a is None or not any(marker in str(m) for m in msgs_a):
-            return _preflight_cleanup(cli, (a, b), "live_probe_error")     # A must see its own (non-vacuous)
+        if msgs_a is None:
+            return step("preflight_own_read_failed")
+        if not any(marker in str(m) for m in msgs_a):
+            return step("preflight_own_marker_missing")
         other = cli.list_conversations(b)
+        if other is None:
+            return step("preflight_other_list_failed")
+        if sid in other:
+            return step("sessions_not_owner_scoped")
         msgs_b = cli.read_messages(b, sid)
-        if other is None or msgs_b is None:
-            return _preflight_cleanup(cli, (a, b), "live_probe_error")
-        if sid in other or any(marker in str(m) for m in msgs_b):
-            return _preflight_cleanup(cli, (a, b), "sessions_not_owner_scoped")
-        return _preflight_cleanup(cli, (a, b), None)
+        if msgs_b is None:
+            return step("preflight_other_read_failed")
+        if any(marker in str(m) for m in msgs_b):
+            return step("sessions_not_owner_scoped")
+        return step(None)
     except HaltRun:
         return "live_probe_error"
     except Exception:  # noqa: BLE001
         return "live_probe_error"
 
 
+#: a failed cleanup's reason code -> the self-test step it names
+_SELF_TEST = {"forget_raised": "cleanup_self_test_forget_failed", "forget_call_failed": "cleanup_self_test_forget_failed",
+              "second_forget_nonzero": "cleanup_self_test_forget_failed",
+              "conversation_list_failed": "cleanup_self_test_list_failed",
+              "conversation_delete_failed": "cleanup_self_test_delete_failed",
+              "conversations_left": "cleanup_self_test_left", "conversation_not_listed": "cleanup_self_test_left"}
+
+
 def _preflight_cleanup(cli, users, verdict: str | None) -> str | None:
-    """Erase the preflight's users. A cleanup failure refuses (the self-test failed), whatever the verdict was."""
-    for u in users:
+    """Erase the preflight's users. A cleanup failure refuses (the self-test failed, by step), unless an earlier step
+    already refused (that verdict is kept: it is the first thing that went wrong)."""
+    failed = None
+    for u in users:                     # every user is erased, even after one failed
         c = cleanup_user(cli, u)
-        if c.get("halt_exit") or not c["cleaned"]:
-            return verdict or "cleanup_self_test_failed"
-    return verdict
+        if (c.get("halt_exit") or not c["cleaned"]) and failed is None:
+            failed = _SELF_TEST.get(c.get("reason"), "cleanup_self_test_failed")
+    return verdict or failed
 
 
 def live_off_switch() -> bool:
