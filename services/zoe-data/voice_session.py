@@ -23,9 +23,9 @@ payments, security / admin / settings, biometrics, forgetting a person, anything
 PIN, reusing the existing panel PIN challenge.
 
 Model gate. A session opens only when the panel's claim names the ACTING speaker model (``speaker_models.acting_model``:
-WeSpeaker ResNet34, ~0.3 % owner miss at FAR 1 %; Resemblyzer, ~11 %, was retired and its override flag removed). With the
-flag ON and the gate unmet, a verified claim still attributes the turn (memory provenance) but no longer unlocks private
-data by itself.
+WeSpeaker ResNet34, ~0.3 % owner miss at FAR 1 %; Resemblyzer, ~11 %, was retired and its override flag removed). The model gate
+is what makes a voice a password: with the flag ON and the gate unmet, the claimed member is not recognised for the turn
+(scope and attribution alike, ``routers/voice_tts._settle_voice_principal``): only their own fresh PIN sign-in, else a guest.
 
 Audit: every open / renew / close / refusal is one ``zoe.voice_session`` log line with the member id, the panel and the
 reason - never audio, never a score.

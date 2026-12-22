@@ -95,9 +95,12 @@ their spoken private asks are challenged each time. `voice_session.pin_window_bo
 
 **Model gate.** A session opens only when the ACTING speaker model is WeSpeaker ResNet34 (`ZOE_SPEAKER_MODEL=resnet34`,
 PR #2024; `speaker_models.acting_model()`) AND the panel's
-claim names that model (`speaker.model_id` / `voice_model_id`; a claim naming none is Resemblyzer, which is retired and never opens a session). With the flag on and
-the gate unmet, a verified claim still ATTRIBUTES the turn (memory provenance `speaker_verified=True`) but no longer
-unlocks private data by itself - private reads ask for the PIN.
+claim names that model (`speaker.model_id` / `voice_model_id`; a claim naming none is Resemblyzer, which is retired and never opens a session). The model gate is
+what makes a voice count as a password: with the flag on and the gate unmet, the claimed member is NOT recognised for that turn,
+for scope and attribution alike (`routers/voice_tts._settle_voice_principal`, decision 2026-12-22): the turn follows that
+member's OWN fresh PIN sign-in at the panel, exactly as a voice Zoe cannot place does, else it is a guest turn - never the
+panel's PIN holder, never the claimed member. (The server's claim acceptance applies the same acting-model check first, so a
+real panel cannot produce this state today; the rule holds if the two ever diverge.)
 
 > **`ZOE_VOICE_SESSION_ALLOW_RESEMBLYZER` was REMOVED (2026-10)** along with the server's Resemblyzer path: it let a Resemblyzer claim (owner miss ~11 % at FAR 1 %) open a session; only ResNet34 (~0.3 %) can now.
 

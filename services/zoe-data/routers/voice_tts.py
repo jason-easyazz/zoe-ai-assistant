@@ -306,7 +306,8 @@ class VoicePrincipal:
     ``member``: an accepted voice claim (the speaker gate verified it this turn), the replay after a correct PIN this turn, or the
     caller's own signed-in member session; ``None`` otherwise. Never the panel's PIN sign-in, its binding or last member: those say
     who is signed in at the panel, not who is speaking. A voice the gate REJECTED, and a named guest, are ``None`` whatever the
-    panel session says. ``how``: ``voice_claim`` | ``pin_replay`` | ``own_session`` | ``none``."""
+    panel session says. ``how``: ``voice_claim`` | ``pin_replay`` | ``own_session`` | ``none`` | ``pin_session`` (only from
+    ``_settle_voice_principal``: a refused voice whose own fresh PIN sign-in at this panel is the proof)."""
 
     __slots__ = ("member", "how")
 
@@ -326,12 +327,37 @@ class VoicePrincipal:
         return cls(own, how)
 
 
+    @property
+    def proven(self) -> bool:
+        """The turn's own voice / replay / session names this member (not a member reached only through a PIN sign-in)."""
+        return bool(self.member) and self.how in ("voice_claim", "pin_replay", "own_session")
+
+
+def _settle_voice_principal(principal: "VoicePrincipal", decision: Any, *, model_ok: bool,
+                            own_pin: Optional[str]) -> "VoicePrincipal":
+    """THE one place the voice session may NARROW the turn's principal; the result is used by scope AND attribution alike.
+
+    The voice session's model gate is what makes a voice count as a password. A recognised speaker whose voice the session
+    REFUSED (its model gate unmet - ``model_ok`` False - or ``decision.scope_user`` not them) is not recognised this turn: the turn then follows the speaker's OWN fresh PIN
+    sign-in at this panel (``own_pin``: read keyed by them, so it is they or None - their PIN is their proof, exactly as for a
+    voice Zoe cannot place), else it is a guest turn - never the panel's PIN holder (Zoe has a signal that the voice is not
+    theirs) and never the speaker. No principal, no decision (flag off / not a panel device) or a lock phrase (answered and
+    stopped): unchanged."""
+    if not principal.member or decision is None or getattr(decision, "lock", False):
+        return principal
+    if model_ok and getattr(decision, "scope_user", None) == principal.member:
+        return principal
+    if own_pin and own_pin == principal.member:
+        return VoicePrincipal(own_pin, "pin_session")
+    return VoicePrincipal(None, "none")
+
+
 async def _voice_turn_conversation(session_id: str, explicit: str, principal: "VoicePrincipal", panel_id: str):
     """The voice turn's verified conversation handle (see the call site). Never raises: a refusal falls back to the room. A
     client-supplied id is considered only for a speaker THIS turn's voice proves (``principal``), never for an identity the turn
     borrowed from the panel's sign-in."""
     if explicit and session_id == explicit:
-        if principal.member:
+        if principal.proven:
             try:
                 from routers.chat import _ensure_user_and_chat_session
 
@@ -4466,8 +4492,7 @@ async def voice_command(
     # heartbeat refreshing it on every turn meant idle logout could never fire and
     # #1348's stale-owner reclaim could never arm. Freshness confers trust (#1348).
     _recent_real_user = _panel_recent_user
-    if _recent_real_user and _turn_own_identity(caller, identified_user_id) == _recent_real_user:
-        await _touch_panel_session(panel_id, _recent_real_user)
+    # (the heartbeat itself is written below, once the voice session has had its say: a voice it refuses is not the member)
     # The binding MIRRORS the fresh session: rewritten from it every turn, cleared once it has lapsed or been signed
     # out (or another member signed in). It used to be filled once and never cleared, so one PIN made every later
     # voice on this panel that member until a restart. Only a REAL user is ever stored (a sentinel poisoned it once).
@@ -4504,6 +4529,7 @@ async def voice_command(
     # meets the model gate opens / renews the panel's voice session; any other voice closes it and the turn gets only a
     # FRESH PIN sign-in (never a stale binding). A caller that named its speaker itself stays on the legacy chain.
     _vs_decision = None
+    _vs_model_ok = True
     if _voice_session.enabled() and (_by_claim or not identified_user_id):
         _vs_model_ok, _vs_model_reason = (
             _voice_session.model_gate(payload) if _by_claim else (False, "no_claim")
@@ -4519,9 +4545,22 @@ async def voice_command(
             text=text,
         )
         if _vs_decision is not None:
-            _scope_identity_user = _vs_decision.scope_user
+            if not _voice_principal.member:
+                _scope_identity_user = _vs_decision.scope_user   # a voice Zoe cannot place: the session's member / fresh PIN / nobody
             if _vs_decision.events:
                 _spawn_bg(_voice_session.publish(list(_vs_decision.events)))
+    # A recognised speaker's scope and attribution change TOGETHER or not at all: the voice session may only narrow the
+    # principal, through `_settle_voice_principal`. Narrowed = this voice is not recognised this turn, so its claim stops
+    # counting everywhere below (the confirmation window, the home door, the day review) and its verdict is no verdict -
+    # exactly an unplaced voice at the speaker's own fresh sign-in, or a guest.
+    _settled = _settle_voice_principal(_voice_principal, _vs_decision, model_ok=_vs_model_ok, own_pin=_recent_real_user)
+    if _settled is not _voice_principal:
+        logger.info("voice identity: panel=%s the voice session refused the recognised voice (%s)", panel_id, _settled.how)
+        _voice_principal = _settled
+        identified_user_id, _by_claim, _speaker_verified = None, False, None
+        _scope_identity_user = _settled.member
+    if _recent_real_user and _turn_own_identity(caller, identified_user_id) == _recent_real_user:
+        await _touch_panel_session(panel_id, _recent_real_user)
     _has_scope_identity = bool(_scope_identity_user)
     effective_user = (
         _voice_principal.member

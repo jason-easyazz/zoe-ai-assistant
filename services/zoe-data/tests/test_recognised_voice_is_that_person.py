@@ -55,7 +55,8 @@ def _rig(monkeypatch, *, vs_on: bool, pin: str | None):
     real_conv = voice_tts._voice_turn_conversation
 
     async def conv(session_id, explicit, principal, panel_id):
-        seen["conversations"].append(principal.member)
+        # the member whose OWN conversation the turn may open: one its voice / replay / session proves (never a PIN-path member)
+        seen["conversations"].append(principal.member if getattr(principal, "proven", bool(principal.member)) else None)
         return await real_conv(session_id, explicit, principal, panel_id)
 
     monkeypatch.setattr(voice_tts, "_run_voice_memory_passes", memory)
@@ -265,3 +266,100 @@ async def test_a_rejected_voice_reads_the_sign_in_exactly_once_as_before(monkeyp
         assert len(observed) == 1 and observed[0]["pin_user"] == ALICE and observed[0]["verdict"] is False, observed
     else:
         assert observed == [], observed
+
+
+# --------------------------------------------------------------------------- #
+# The voice session's model gate: a voice it refuses is not recognised this turn
+# --------------------------------------------------------------------------- #
+# The model gate is what makes a voice count as a password. Today the server's claim acceptance applies the same acting-model
+# check first, so an accepted claim the model gate refuses cannot arrive from a real panel - these tests force the gate's
+# answer (``voice_session.model_gate``) to pin what the turn does if the two ever diverge: scope and attribution stay ONE
+# identity (`routers/voice_tts._settle_voice_principal`) - the speaker's own fresh PIN sign-in, else a guest; never the holder.
+#
+# Negative control (run by hand when written): with the voice session's scope assigned over the recognised principal again
+# (``_scope_identity_user = _vs_decision.scope_user`` and no settle), the refused cases fail the scope == attribution helper
+# (scope nobody, attribution the speaker) and the holder's case fails on its proven conversation / window extension
+# (4 failed, 32 passed); the accepting controls pass either way.
+
+def _scope_is_attribution(got, who):
+    """ONE identity for the whole turn: what the scope gates ran as (Skybridge, the kernel door's actor) is what the turn's
+    writes are attributed to (the transcript, memory, feedback) - ``who`` (``guest``: no member at all)."""
+    scope = {got["skybridge"] or "guest"} | ({got["actor"]} if got["counts"]["actors"] else set())
+    attribution = got["saved"] | got["memory"] | got["feedback"]
+    assert scope == attribution == {who}, (scope, attribution, got)
+
+
+def _gate(monkeypatch, ok: bool):
+    import voice_session
+
+    monkeypatch.setattr(voice_session, "model_gate", lambda _p: (True, "resnet34") if ok else (False, "forced_for_test"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", [CHILD, BOB])
+async def test_a_refused_voice_of_someone_else_at_a_signed_in_panel_is_a_guest(monkeypatch, who):
+    import copy
+
+    store, seen = _rig(monkeypatch, vs_on=True, pin=ALICE)
+    reads = _spy_reads(monkeypatch)
+    _gate(monkeypatch, False)
+    before = copy.deepcopy(store.session)
+    await _say(monkeypatch, seen, voice_user_id=who, voice_score=0.99)
+    got = _acted_as(seen)
+    _scope_is_attribution(got, "guest")
+    assert got["counts"]["skybridge_user"] == 1 and got["counts"]["conversations"] == 1, got     # the turn ran, decided
+    assert got["conversation"] is None and got["counts"]["actors"] == 0, got                      # nobody's conversation / level
+    assert not ({ALICE, who} & (got["saved"] | got["memory"] | got["feedback"])), got             # never the holder, never them
+    assert reads == [(who, None)] and store.session == before and store.heartbeats == [], (reads, store.heartbeats)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_voice_of_the_holder_follows_their_own_sign_in_like_an_unplaced_voice(monkeypatch):
+    store, seen = _rig(monkeypatch, vs_on=True, pin=ALICE)
+    reads = _spy_reads(monkeypatch)
+    _gate(monkeypatch, False)
+    await _say(monkeypatch, seen, voice_user_id=ALICE, voice_score=0.99)
+    got = _acted_as(seen)
+    _scope_is_attribution(got, ALICE)
+    assert got["counts"] == {"skybridge_user": 1, "saved_users": 2, "memory_users": 1, "feedback_users": 1, "actors": 1,
+                             "conversations": 1}, got
+    assert got["conversation"] is None, got                     # as an unplaced voice: the room's conversation, not a proven one
+    assert reads == [(ALICE, ALICE)] and store.heartbeats == [], (reads, store.heartbeats)   # and, like it, no extension
+
+
+@pytest.mark.asyncio
+async def test_a_refused_voice_with_no_sign_in_at_the_panel_is_a_guest(monkeypatch):
+    store, seen = _rig(monkeypatch, vs_on=True, pin=None)
+    reads = _spy_reads(monkeypatch)
+    _gate(monkeypatch, False)
+    await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
+    got = _acted_as(seen)
+    _scope_is_attribution(got, "guest")
+    assert got["counts"]["skybridge_user"] == 1 and got["counts"]["actors"] == 0 and got["conversation"] is None, got
+    assert BOB not in got["saved"] | got["memory"] | got["feedback"], got
+    assert reads == [(BOB, None)] and store.heartbeats == [], reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin,who", [(ALICE, BOB), (ALICE, CHILD), (ALICE, ALICE), (None, BOB)])
+async def test_control_the_model_gate_accepting_keeps_the_speaker(monkeypatch, pin, who):
+    _store, seen = _rig(monkeypatch, vs_on=True, pin=pin)
+    _gate(monkeypatch, True)
+    await _say(monkeypatch, seen, voice_user_id=who, voice_score=0.99)
+    got = _acted_as(seen)
+    _all_as(got, who)
+    _scope_is_attribution(got, who)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vs_on", [False, True])
+async def test_every_earlier_case_has_one_identity(monkeypatch, vs_on):
+    """The scope == attribution helper over the rest of the matrix (recognised other / own / unplaced / rejected / no PIN)."""
+    cases = [(ALICE, dict(voice_user_id=BOB, voice_score=0.99), BOB), (ALICE, dict(voice_user_id=CHILD, voice_score=0.99), CHILD),
+             (ALICE, dict(voice_user_id=ALICE, voice_score=0.99), ALICE), (ALICE, {}, ALICE),
+             (ALICE, dict(voice_user_id=BOB, voice_score=0.10), ALICE), (None, dict(voice_user_id=CHILD, voice_score=0.99), CHILD)]
+    for pin, claim, who in cases:
+        monkeypatch.undo()
+        _store, seen = _rig(monkeypatch, vs_on=vs_on, pin=pin)
+        await _say(monkeypatch, seen, **claim)
+        _scope_is_attribution(_acted_as(seen), who)

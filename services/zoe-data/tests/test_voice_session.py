@@ -234,11 +234,38 @@ def test_model_gate(monkeypatch):
     assert vs.model_gate(explicit) == (False, "claim_not_acting_model")
 
 
-def test_model_gate_unmet_attributes_but_does_not_unlock(monkeypatch):
+def test_model_gate_unmet_opens_nothing_and_gives_only_the_speakers_own_sign_in(monkeypatch):
+    """The model gate is what makes a voice a password: unmet, the voice opens no session and gives no scope of its own; only
+    the speaker's OWN fresh PIN sign-in is a member. ``voice_command`` then makes the turn's attribution the same identity
+    (``_settle_voice_principal``; tests/test_recognised_voice_is_that_person.py) - it no longer attributes to the voice."""
     _on(monkeypatch)
     d = vs.observe_turn(panel_id=PANEL_ID, caller_source="device", verdict=True, claimed="casey", pin_user=None,
                         model_ok=False, model_reason="model_below_minimum", text="what's on my calendar")
     assert d.scope_user is None and vs.active_member(PANEL_ID) is None
+    d = vs.observe_turn(panel_id=PANEL_ID, caller_source="device", verdict=True, claimed="casey", pin_user="casey",
+                        model_ok=False, model_reason="model_below_minimum", text="what's on my calendar")
+    assert d.scope_user == "casey" and not d.by_session and vs.active_member(PANEL_ID) is None   # their own PIN, no session
+
+
+def test_settle_voice_principal_narrows_scope_and_attribution_as_one(monkeypatch):
+    """The ONE narrowing function: unchanged unless the voice session refused the recognised speaker; then their own fresh
+    sign-in, else nobody - never anyone else."""
+    from routers.voice_tts import VoicePrincipal, _settle_voice_principal
+
+    p = VoicePrincipal("casey", "voice_claim")
+    took = type("D", (), {"scope_user": "casey", "lock": False})()
+    refused = type("D", (), {"scope_user": None, "lock": False})()
+    assert _settle_voice_principal(p, None, model_ok=True, own_pin=None) is p                       # flag off / not a device: unchanged
+    assert _settle_voice_principal(p, took, model_ok=True, own_pin=None) is p                       # the session took the voice
+    own = _settle_voice_principal(p, refused, model_ok=False, own_pin="casey")
+    assert (own.member, own.how, own.proven) == ("casey", "pin_session", False)       # their own sign-in is the proof
+    own2 = _settle_voice_principal(p, took, model_ok=False, own_pin="casey")          # the session kept them only by their PIN
+    assert (own2.member, own2.how) == ("casey", "pin_session")
+    none = _settle_voice_principal(p, refused, model_ok=True, own_pin=None)
+    assert (none.member, none.how) == (None, "none")
+    assert _settle_voice_principal(p, refused, model_ok=True, own_pin="dana").member is None         # never someone else's sign-in
+    nobody = VoicePrincipal(None, "none")
+    assert _settle_voice_principal(nobody, refused, model_ok=True, own_pin="dana") is nobody         # an unplaced voice: not this function's
 
 
 # -- 3. the step-up tier --------------------------------------------------------------------------------------------
