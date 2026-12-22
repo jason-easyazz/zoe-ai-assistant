@@ -35,7 +35,8 @@ DECORATOR = "accessor"
 ALLOWED = {
     # the verify function and the owner-checked conversation routes
     ("routers/chat.py", "_ensure_user_and_chat_session"): "THE get-or-create-then-verify: it mints the handle",
-    ("routers/chat.py", "create_session"): "server-minted id, plain INSERT (a duplicate errors, never joins); accountless refused",
+    ("routers/chat.py", "create_session"): ("server-minted id, plain INSERT after provisioning the caller's users row (a duplicate "
+                                            "errors, never joins); accountless refused"),
     ("routers/chat.py", "delete_session"): "owner-checked SELECT/DELETE (id AND user_id); accountless refused",
     ("routers/chat.py", "get_session_messages"): "owner-checked route read for display (id AND user_id); accountless refused",
     ("routers/chat.py", "list_sessions"): "lists the caller's own sessions by user_id; accountless gets none",
