@@ -187,7 +187,8 @@ def test_a_failed_rewrite_keeps_the_earlier_bytes_and_leaves_no_temp_file(tmp_pa
         runner._private_write(f, "a new scorecard that is much longer than the earlier one\n")
     monkeypatch.undo()
     assert f.read_bytes() == before
-    each(list(f.parent.iterdir()), lambda p: p.name == "card.md", exactly=1, what="files left (no temp file)")
+    each([p for p in f.parent.iterdir() if p.name != ".card.md.lock"], lambda p: p.name == "card.md", exactly=1,
+         what="files left (no temp file; the lock file aside)")
 
 
 def test_control_a_rewrite_replaces_the_content_whole_and_private(tmp_path):
@@ -195,7 +196,7 @@ def test_control_a_rewrite_replaces_the_content_whole_and_private(tmp_path):
     runner._private_write(f, "the earlier scorecard, longer than the next\n")
     runner._private_write(f, "new\n")
     assert f.read_text() == "new\n" and os.stat(f).st_mode & 0o777 == 0o600
-    each(list(f.parent.iterdir()), exactly=1, what="files left")
+    each([p for p in f.parent.iterdir() if p.name != ".card.md.lock"], exactly=1, what="files left")
 
 
 def test_negative_control_an_in_place_truncating_rewrite_loses_the_earlier_bytes(tmp_path, monkeypatch):

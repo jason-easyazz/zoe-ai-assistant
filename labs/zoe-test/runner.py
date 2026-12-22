@@ -71,6 +71,8 @@ REASONS = {
     "finish_record_failed": "the end-of-run record could not be written",
     "record_not_written": "the run's record could not be written (or closed): no trustworthy record, so the run never "
                           "reports success; the exit is raised to at least 5 by rank",
+    "record_lock_timeout": "the record file's lock could not be taken in time (another writer held it), so nothing was "
+                           "written; the exit is raised to at least 5 by rank",
     "output_failed": "stdout or stderr could not be written (closed or broken); the record holds the results",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
@@ -737,10 +739,50 @@ def private_dir(d: Path) -> None:
             raise PermissionError(f"private directory is not 0700: {m}")
 
 
+#: how long a writer waits for a record file's lock before it fails (record_lock_timeout): bounded, never forever
+LOCK_TIMEOUT_S = 10.0
+LOCK_POLL_S = 0.02
+
+
+class RecordLockTimeout(OSError):
+    """A record file's lock was not taken within LOCK_TIMEOUT_S: nothing was written (never an unlocked write)."""
+    reason = "record_lock_timeout"
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """An exclusive advisory lock for ONE record file, held across every step that reads or changes it (snapshot,
+    append, close, cut-back; temp write, rename). It is ``flock`` on a SIBLING lock file (``.<name>.lock``, 0600), not
+    on the file itself: a rewrite RENAMES a new inode over the file, so a lock on the old inode would not exclude a
+    writer that opened the new one; the sibling never moves. The kernel drops a flock when its descriptor closes, so a
+    writer that crashes or is killed releases it. Taken by polling LOCK_EX | LOCK_NB up to LOCK_TIMEOUT_S, then
+    RecordLockTimeout: a run never blocks forever and never writes unlocked."""
+    import fcntl
+    import time
+    lock = path.with_name(f".{path.name}.lock")
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RecordLockTimeout("record lock timeout") from None
+                time.sleep(LOCK_POLL_S)
+        _window("record-locked")
+        yield
+    finally:
+        os.close(fd)                              # closing the descriptor releases the lock
+
+
 def _private_write(path: Path, text: str, append: bool = False) -> None:
     """Write a file that can hold replies, case text, user ids or scores: its directory is 0700 and the file is 0600
     BEFORE any byte is written. ``os.open`` creates it 0600 (a umask can only remove bits); ``fchmod`` fixes the mode of
-    an existing file through the same descriptor before the first write.
+    an existing file through the same descriptor before the first write. Every write holds the file's lock
+    (_file_lock) from before its snapshot until after its close or cut-back, so a concurrent writer's complete record
+    can never be cut away by another's rollback.
     An APPEND (a record line) counts as written only once every byte is written and the file is closed; a failure
     cuts the file back to its earlier size, so a partial line never stays behind.
     A REWRITE (the resume rewrite, the scorecard) never truncates the file it replaces: it writes a temp file in the
@@ -748,15 +790,22 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
     so the earlier content survives any failure; the temp file is removed on failure."""
     path = Path(path)
     private_dir(path.parent)
-    if not append:
-        _replace_write(path, text.encode("utf-8"))
-        return
+    with _file_lock(path):
+        if append:
+            _append_locked(path, text.encode("utf-8"))
+        else:
+            _replace_write(path, text.encode("utf-8"))
+
+
+def _append_locked(path: Path, data: bytes) -> None:
+    """The append, under the file's lock (see _private_write)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    start = os.fstat(fd).st_size
+    start = os.fstat(fd).st_size                  # the snapshot: under the lock, no other writer can move it
+    _window("record-snapshot")
     written = False
     try:
         os.fchmod(fd, 0o600)
-        _write_all(fd, text.encode("utf-8"))
+        _write_all(fd, data)
         written = True
     finally:
         if not written:
@@ -821,8 +870,10 @@ def _write_record(held: dict, kind: str, path: Path, text: str, append: bool = T
     except HaltRun:                              # never raised by a write; a halt is never absorbed here
         raise
     except Exception as exc:  # noqa: BLE001 - kept by its type only (a message can carry a path or a reply)
-        held.setdefault("unrecorded", []).append({"record": kind, "error": type(exc).__name__, **(outcome or {})})
-        say(f"NOT RECORDED [record_not_written]: the {kind} record: {reason_text('record_not_written')}", err=True)
+        code = getattr(exc, "reason", None) if isinstance(exc, RecordLockTimeout) else "record_not_written"
+        held.setdefault("unrecorded", []).append({"record": kind, "error": type(exc).__name__, "code": code,
+                                                  **(outcome or {})})
+        say(f"NOT RECORDED [{code}]: the {kind} record: {reason_text(code)}", err=True)
         return False
 
 
@@ -1119,7 +1170,8 @@ def _finish_step(name: str, fn: Callable[[], Any], problems: list, st: RunState,
     except HaltRun as exc:                       # FIRST: a halt inside the finish keeps its code
         problems.append((exc.reason if exc.reason in REASONS else "runner_exception", exc.exit_code))
     except BaseException as exc:  # noqa: BLE001 - recorded by the step's fixed code; the message is never printed
-        problems.append(FINISH_STEPS[name])
+        problems.append((RecordLockTimeout.reason, RECORD_NOT_WRITTEN) if isinstance(exc, RecordLockTimeout)
+                        else FINISH_STEPS[name])
         if isinstance(exc, (KeyboardInterrupt, StopRun)):
             if st.frozen:
                 st.late_stop = True              # after the freeze: noted, never a code change
@@ -1211,7 +1263,8 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     _finish_step("record", write, problems, st)
     if len(problems) > n:                        # THE ONE EXCEPTION to the freeze: it may only RAISE the exit
         final = worst(final, RECORD_NOT_WRITTEN)  # a run with no trustworthy record never reports success
-        say(f"NOT RECORDED [record_not_written]: {reason_text('record_not_written')}; exit {final}", err=True)
+        code = problems[-1][0] if problems[-1][0] == RecordLockTimeout.reason else "record_not_written"
+        say(f"NOT RECORDED [{code}]: {reason_text(code)}; exit {final}", err=True)
     if st.late_stop:
         say("a stop arrived after the run concluded (cleanup done, exit computed): the exit is unchanged", err=True)
     # LAST, so the last total line printed always carries the process exit (also after a failed record). A failure

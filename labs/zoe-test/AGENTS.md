@@ -81,7 +81,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   trustworthy record never reports success; the NOT RECORDED line and the last total line carry that exit.
 - **A record write never replaces a decided outcome.** Every record a run's body writes goes through ONE guarded
   writer (`runner._write_record`); a failure is kept as an `unrecorded` note in the totals record and adds 5 by rank
-  (a household halt stays 4). A rewrite is temp file + fsync + rename, never an in-place truncate. Score reads only
+  (a household halt stays 4). Every record write holds the file's lock (`runner._file_lock`, flock on a sibling
+  `.<name>.lock`, released on crash) across snapshot, write, close and rollback; no lock in `LOCK_TIMEOUT_S` =
+  `record_lock_timeout`, nothing written, never an unlocked write. A rewrite is temp file + fsync + rename, never an
+  in-place truncate. Score reads only
   complete, newline-ended lines (`runner.complete_lines`) and counts what it ignores. Two pending stops: SIGINT is
   reported (`runner.PENDING_ORDER`; the arrival order cannot be observed).
 - **A stop is data, never thrown over a pending record.** A stop inside a cleanup step is returned with the result

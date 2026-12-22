@@ -104,7 +104,13 @@ guarded writer (`runner._write_record`): a write that raises never replaces an o
 keeps its code and reason, the failure is kept as an `unrecorded` note in the run's totals record (which record, the
 error's type, the decided status / reason / exit: codes only), and the run stops with `worst(outcome, 5)`: a
 household halt stays 4, and the scorer still lists it (source `unrecorded`). A case whose marker cannot be written is
-sent nothing. A REWRITE (the resume rewrite, the scorecard) never truncates what it replaces: it writes a temp file
+sent nothing. Every record write holds ONE per-file lock (`runner._file_lock`) from before its size snapshot until after its
+close or cut-back (and around a rewrite's temp write and rename): `flock` on a sibling `.<name>.lock` (0600), because a
+rewrite renames a new inode over the file and a lock on the file itself would not exclude a writer of the new one. The
+kernel drops it when the holder's descriptor closes, also on a crash or kill. So two runs sharing an out directory
+can never cut each other's complete record away. A writer that cannot get it within `LOCK_TIMEOUT_S` (10 s) writes
+nothing and fails with its own code, `record_lock_timeout`, through the same guarded paths (exit raised to at least 5
+by rank). A REWRITE (the resume rewrite, the scorecard) never truncates what it replaces: it writes a temp file
 in the same directory (created exclusively, 0600), fsyncs it and renames it over, so the earlier content survives a
 failed write or rename. A record is a COMPLETE line ending in a newline that parses: score ignores anything else (a
 final line with no newline, even one that parses), and counts it (`totals_lines_ignored`; in results, a cut write). `--preflight-only` refused before any client exists (the gate, the off
