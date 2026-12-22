@@ -300,14 +300,42 @@ def _compose_viewer_verified(speaker_verified: Optional[bool], voice_member, sco
     return voice is not None and voice == _real_user_or_none(scope_user)
 
 
-async def _voice_turn_conversation(session_id: str, explicit: str, effective_user: Optional[str], panel_id: str):
-    """The voice turn's verified conversation handle (see the call site). Never raises: a refusal falls back to the room."""
+class VoicePrincipal:
+    """Who THIS turn's own voice proves is speaking - the only identity that may open a conversation on the voice path.
+
+    ``member``: an accepted voice claim (the speaker gate verified it this turn), the replay after a correct PIN this turn, or the
+    caller's own signed-in member session; ``None`` otherwise. Never the panel's PIN sign-in, its binding or last member: those say
+    who is signed in at the panel, not who is speaking. A voice the gate REJECTED, and a named guest, are ``None`` whatever the
+    panel session says. ``how``: ``voice_claim`` | ``pin_replay`` | ``own_session`` | ``none``."""
+
+    __slots__ = ("member", "how")
+
+    def __init__(self, member: Optional[str], how: str):
+        self.member, self.how = member, how
+
+    @classmethod
+    def of(cls, caller: Optional[dict], identified_user_id, verdict: Optional[bool], *, named_guest: bool,
+           by_claim: bool) -> "VoicePrincipal":
+        if named_guest or verdict is False:
+            return cls(None, "none")
+        own = _turn_own_identity(caller, identified_user_id)
+        if not own or _is_unidentified(own):
+            return cls(None, "none")
+        source = (caller or {}).get("source")
+        how = "voice_claim" if by_claim else ("pin_replay" if source == "pin_resume" else "own_session")
+        return cls(own, how)
+
+
+async def _voice_turn_conversation(session_id: str, explicit: str, principal: "VoicePrincipal", panel_id: str):
+    """The voice turn's verified conversation handle (see the call site). Never raises: a refusal falls back to the room. A
+    client-supplied id is considered only for a speaker THIS turn's voice proves (``principal``), never for an identity the turn
+    borrowed from the panel's sign-in."""
     if explicit and session_id == explicit:
-        if effective_user and not _is_unidentified(effective_user):
+        if principal.member:
             try:
                 from routers.chat import _ensure_user_and_chat_session
 
-                conv = await _ensure_user_and_chat_session(explicit, effective_user)
+                conv = await _ensure_user_and_chat_session(explicit, principal.member)
                 # the verified handle; a test double of that function returns nothing and leaves the bare id, which every guarded
                 # reader and writer refuses
                 return conv if isinstance(conv, _conv.ConversationHandle) else explicit
@@ -4524,10 +4552,13 @@ async def voice_command(
                                                   verdict=_speaker_verified, attributed_user=effective_user)
         session_id = await _speaker_sessions.session_for_turn(_VOICE_SESSIONS, panel_id, _slot_key, spawn=_spawn_bg)
     # The speaker is final: the turn's conversation, VERIFIED before anything reads it. A conversation id the CLIENT supplied is
-    # never taken on trust: for a speaker without an account it is ignored (the panel's own room conversation is used), and for a
-    # recognised member it must verify through routers.chat's get-or-create-then-verify for that member (else the room's).
+    # never taken on trust: it is considered only for a speaker THIS turn's voice proves (VoicePrincipal - never the panel's PIN
+    # sign-in), and then only if it verifies through routers.chat's get-or-create-then-verify for that member; anything else
+    # (an unidentified or rejected voice, a named guest, a borrowed panel identity) gets the panel's own room conversation.
     # The room conversation itself is the server's own (unchanged: owner decision 2026-12-20).
-    session_id = await _voice_turn_conversation(session_id, explicit_session if not _per_speaker else "", effective_user,
+    _voice_principal = VoicePrincipal.of(caller, identified_user_id, _speaker_verified,
+                                         named_guest=_named_guests.current() is not None, by_claim=_by_claim)
+    session_id = await _voice_turn_conversation(session_id, explicit_session if not _per_speaker else "", _voice_principal,
                                                 panel_id)
     # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
     # verified THIS turn and a named guest's match. Who may open the house or use an adults-only device is decided from it.

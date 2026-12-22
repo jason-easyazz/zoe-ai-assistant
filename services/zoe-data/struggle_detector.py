@@ -37,6 +37,7 @@ Synthetic traffic is never recorded: the replay harness panel (``replay-*``) and
 """
 from __future__ import annotations
 
+import conversation_handle as _conv_handle
 import asyncio
 import hashlib
 import json
@@ -314,6 +315,12 @@ def _queue() -> "asyncio.Queue":
     return q
 
 
+def _queued_session(session_id):
+    """The turn's conversation as queued: its verified handle kept as is (the worker reads the conversation only through it),
+    any other value as text."""
+    return session_id if isinstance(session_id, _conv_handle.ConversationHandle) else str(session_id or "")
+
+
 def observe(channel: str, user_text: str, reply: str, user_id: str, session_id: str = "", *, panel_id: str = "",
             interrupted: bool = False, speaker_verified: Optional[bool] = None) -> bool:
     """THE post-turn hook: queue one finished exchange for detection. True when queued. Synchronous, O(1), NEVER raises.
@@ -337,12 +344,12 @@ def observe(channel: str, user_text: str, reply: str, user_id: str, session_id: 
                 # keeps a non-household row text-free whatever it is given, and a non-household item never reaches history or events.
                 try:
                     _queue().put_nowait((time.time(), str(channel or "chat"), str(user_text or "")[:TEXT_CAP],
-                                         str(reply or "")[:REPLY_CAP], uid, str(session_id or ""), pid, bool(interrupted), traffic))
+                                         str(reply or "")[:REPLY_CAP], uid, _queued_session(session_id), pid, bool(interrupted), traffic))
                 except asyncio.QueueFull:
                     _count("dropped_full")
             return False
         item = (time.time(), str(channel or "chat"), str(user_text or "")[:TEXT_CAP], str(reply or "")[:REPLY_CAP], uid,
-                str(session_id or ""), pid, bool(interrupted), traffic)
+                _queued_session(session_id), pid, bool(interrupted), traffic)
         q = _queue()
         try:
             q.put_nowait(item)
@@ -573,6 +580,7 @@ async def words_for_turn(user_id: str, turn_id: str) -> str:
     return ""
 
 
+@_conv_handle.accessor
 async def _message_id_for(cur: sig.Turn) -> str:
     """The id of the assistant message this turn's reply was saved as (``chat_messages``), '' when it is not found (not saved yet, a
     guest, a failed save). Matched on the reply's own text among the session's newest assistant rows; the rating button later finds the
@@ -580,6 +588,8 @@ async def _message_id_for(cur: sig.Turn) -> str:
     reply = (cur.reply or "").strip()
     if not reply or cur.is_guest or not cur.session_id:
         return ""
+    if not isinstance(cur.session_id, _conv_handle.ConversationHandle):
+        return ""                        # the conversation is read only through the turn's verified handle
 
     async def _look() -> str:
         from db_pool import get_db_ctx

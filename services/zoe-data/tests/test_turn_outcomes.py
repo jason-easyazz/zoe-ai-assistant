@@ -62,7 +62,10 @@ def fresh(monkeypatch, tmp_path):
 
 
 def item(text, reply="Done.", *, user=A, session="chat-s1", channel="chat", ts=None, panel=""):
-    sid = session
+    import conversation_handle
+
+    # as observe() queues a real turn: the turn's verified conversation handle
+    sid = conversation_handle.verified(session, user, "owner") if session else session
     return (time.time() if ts is None else ts, channel, text, reply, user, sid, panel, False,
             sd._traffic(user, panel or sd._panel_from_session(sid)))
 

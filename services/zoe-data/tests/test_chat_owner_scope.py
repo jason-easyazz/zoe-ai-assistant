@@ -776,7 +776,10 @@ def _bare_and_handle_calls():
     import flue_fastpath_context
     import hold_the_fact
     import intent_router
+    import types
+
     import memory_digest
+    import struggle_detector
     import verify_on_challenge
     from routers import voice_tts
 
@@ -803,6 +806,9 @@ def _bare_and_handle_calls():
         ("memory_digest", "prev_assistant_question"): (lambda sid: memory_digest.prev_assistant_question(A, sid, "x"), ""),
         ("intent_router", "_previous_assistant_turn"): (lambda sid: intent_router._previous_assistant_turn(A, "x", sid),
                                                         (None, None)),
+        ("struggle_detector", "_message_id_for"): (
+            lambda sid: struggle_detector._message_id_for(types.SimpleNamespace(reply="invented reply", is_guest=False, session_id=sid)),
+            ""),
     }
 
 
@@ -921,6 +927,7 @@ def _voice_world(db, monkeypatch):
         return conv
 
     monkeypatch.setattr(voice_tts, "_voice_turn_conversation", spy)
+    _voice_world.store = store
     return tvs, seen, carried
 
 
@@ -978,3 +985,49 @@ def test_a_member_voice_turn_cannot_take_another_members_conversation(db, monkey
     asyncio.run(tvs._turn(seen, "invented member question", voice_user_id=ALICE, voice_score=0.99, session_id="web_bo000001"))
     (conv,) = carried
     assert conv.how == "room" and conv != "web_bo000001" and db.messages("web_bo000001") == before
+
+
+# ── a panel signed in as a member does not lend that member's conversations to whoever is speaking ────────────────────────
+
+@pytest.mark.parametrize("voice", ["unrecognised", "rejected"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_voice_the_turn_does_not_prove_never_opens_the_signed_in_members_conversation(db, monkeypatch, voice, strict):
+    """The panel holds a FRESH PIN sign-in of member A; a voice that is not A's (no claim, or a claim the gate refused) sends A's
+    conversation id: the turn carries the room's own conversation, A's history is not what its readers get, and nothing is written
+    into A's conversation. Same with ``ZOE_PIN_WINDOW_STRICT`` on (control: it behaves as before)."""
+    import asyncio
+
+    from test_voice_identity_freshness import ALICE, _ts
+    from routers import voice_tts
+
+    if strict:
+        monkeypatch.setenv("ZOE_PIN_WINDOW_STRICT", "1")
+    else:
+        monkeypatch.delenv("ZOE_PIN_WINDOW_STRICT", raising=False)
+    _add_rows(db, "web_alice001", ALICE, ["invented private words of the member"])
+    tvs, seen, carried = _voice_world(db, monkeypatch)
+    _voice_world.store.session = {"user_id": ALICE, "last_seen_at": _ts(0)}        # A signed in at the panel moments ago
+    before = db.messages("web_alice001")
+    extra = {} if voice == "unrecognised" else {"voice_user_id": ALICE, "voice_score": 0.10}
+    asyncio.run(tvs._turn(seen, "invented question at a signed-in panel", session_id="web_alice001", **extra))
+    (conv,) = carried
+    assert conv.how == "room" and conv != "web_alice001", (voice, strict, conv, conv.how)
+    history = [h["content"] for h in asyncio.run(voice_tts._load_voice_history(conv, limit=20))]
+    assert "invented private words of the member" not in history
+    assert db.messages("web_alice001") == before
+
+
+def test_the_signed_in_members_own_verified_voice_keeps_their_conversation(db, monkeypatch):
+    """Control: at the same signed-in panel, A's VERIFIED voice sending A's conversation id carries it, history included."""
+    import asyncio
+
+    from test_voice_identity_freshness import ALICE, _ts
+    from routers import voice_tts
+
+    _add_rows(db, "web_alice001", ALICE, ["invented private words of the member"])
+    tvs, seen, carried = _voice_world(db, monkeypatch)
+    _voice_world.store.session = {"user_id": ALICE, "last_seen_at": _ts(0)}
+    asyncio.run(tvs._turn(seen, "invented question", session_id="web_alice001", voice_user_id=ALICE, voice_score=0.99))
+    (conv,) = carried
+    assert conv == "web_alice001" and conv.owner == ALICE
+    assert "invented private words of the member" in [h["content"] for h in asyncio.run(voice_tts._load_voice_history(conv, 20))]
