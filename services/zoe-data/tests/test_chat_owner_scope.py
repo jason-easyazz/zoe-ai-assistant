@@ -429,13 +429,15 @@ def test_an_account_carries_on_its_own_conversation_and_no_one_elses(db, turns, 
 # ── only the server records who wrote a row ─────────────────────────────────────────────────────────────────────────────────
 
 def test_a_client_supplied_author_id_is_dropped(db):
-    meta = {"user_id": B, "speaker_id": "spk-9", "Author": B, "speaker_verified": True, "note": "kept"}
+    meta = {"user_id": B, "speaker_id": "spk-9", "Author": B, "speaker_verified": True, "note": "kept",
+            "extra": {"user_id": B, "depth": 2, "deeper": [{"speaker": B, "ok": 1}]}}
     r = _client().post("/api/chat/sessions/web_ada00001/messages/",
                        json={"role": "user", "content": "invented line", "metadata": meta}, headers=MEMBER_A)
     assert r.json()["status"] == "ok"
     saved = json.loads(next(m for m in db.messages("web_ada00001") if m["content"] == "invented line")["metadata"])
     assert saved.get("note") == "kept" and "traffic_class" in saved                         # control: the rest is kept
     assert not {"user_id", "speaker_id", "Author", "speaker_verified"} & set(saved)
+    assert saved["extra"] == {"depth": 2, "deeper": [{"ok": 1}]}                       # a nested id is dropped too
 
 
 def _owners(db):
@@ -456,6 +458,73 @@ def test_the_owner_of_a_row_is_the_server_recorded_owner(db):
     assert owners["m-a1"] == A and owners["m-b1"] == B and owners["m-c1"] == KID                 # control: real owners
     assert owners["m-a2"] == A                         # a row claiming another member is still the conversation owner's
     assert owners["m-g1"] is None and owners["m-s1"] is None and owners["m-s2"] is None          # accountless: nobody's
+
+
+FORGET_NAME = "Zorbalina"
+FORGET_SESSIONS = {"s-a": A, "s-b": B, "s-shared": "guest", "s-gid": "guest-7e1f"}
+FORGET_METAS = {"none": None, "names-a": json.dumps({"user_id": A}), "names-b": json.dumps({"user_id": B}),
+                "nested-b": json.dumps({"client": {"user_id": B}}), "not-json": "plain", "names-shared": json.dumps({"user_id": "guest"})}
+
+
+async def _forget_world():
+    import aiosqlite
+
+    c = await aiosqlite.connect(":memory:")
+    await c.executescript("""CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE chat_sessions (id TEXT PRIMARY KEY, user_id TEXT, title TEXT DEFAULT 'New Chat');
+        CREATE TABLE chat_messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, metadata TEXT,
+                                    created_at TEXT DEFAULT CURRENT_TIMESTAMP);""")
+    for sid, owner in FORGET_SESSIONS.items():
+        await c.execute("INSERT INTO chat_sessions (id, user_id) VALUES (?, ?)", (sid, owner))
+        for tag, meta in FORGET_METAS.items():
+            await c.execute("INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, 'user', ?, ?)",
+                            (f"{sid}:{tag}", sid, f"I told {FORGET_NAME} about the garden", meta))
+    await c.commit()
+    return c
+
+
+async def _sql_ids(c, where, *args):
+    cur = await c.execute("SELECT cm.id FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id WHERE " + where, args)
+    return {r[0] for r in await cur.fetchall()}
+
+
+def test_on_sqlite_every_row_a_reader_gives_a_member_is_in_that_members_forget():
+    import asyncio
+
+    import forget_redact
+
+    async def run():
+        c = await _forget_world()
+        try:
+            for member in (A, B):
+                reader = await _sql_ids(c, f"({user_filters.message_owner_expr()}) = ?", member)
+                forget = await _sql_ids(c, forget_redact._owner_match(c), member, member)
+                own = next(sid for sid, owner in FORGET_SESSIONS.items() if owner == member)
+                assert reader == {f"{own}:{t}" for t in FORGET_METAS} and reader <= forget, member
+                assert "s-shared:nested-b" not in reader                       # a nested id never attributes a row
+        finally:
+            await c.close()
+    asyncio.run(run())
+
+
+def test_on_sqlite_a_members_forget_takes_the_row_a_reader_served_them_even_when_it_names_another():
+    import asyncio
+
+    import forget_redact
+
+    async def content(c, mid):
+        return (await (await c.execute("SELECT content FROM chat_messages WHERE id = ?", (mid,))).fetchone())[0]
+
+    async def run():
+        c = await _forget_world()
+        try:
+            assert FORGET_NAME in await content(c, "s-a:names-b")                       # served to A before A's forget
+            await forget_redact.redact_transcripts(A, FORGET_NAME, db=c)
+            assert FORGET_NAME not in await content(c, "s-a:names-b")                   # ... and not after
+            assert FORGET_NAME in await content(c, "s-b:none")                          # control: B's rows untouched
+        finally:
+            await c.close()
+    asyncio.run(run())
 
 
 # ── the trusted internal caller acting for a named user ─────────────────────────────────────────────────────────────────────
@@ -547,21 +616,60 @@ def test_the_route_table_check_sees_a_route_on_another_identity():
 # ── room voice is out of scope: its carry-over is exactly main's (owner decision 2026-12-20, pending his panel test) ──────────
 
 def test_room_voice_carry_over_is_unchanged(db, monkeypatch):
-    """Two different speakers at one panel inside its session window share one voice conversation with the per-speaker setting
-    off, and the second speaker's turn loads that conversation's last three turns. Measured on main; this change leaves it."""
+    """Two different members speak at one panel inside its window, per-speaker setting off: driven through the REAL voice turn
+    (``voice_command``, the identity rig of ``test_voice_speaker_sessions``: only the brain / Skybridge / speech edges are
+    stubbed) and the REAL chat persistence (``routers.chat._ensure_user_and_chat_session`` / ``_save_chat_message`` over this
+    file's SQLite). Main's behaviour, pinned exactly: the second speaker's turn continues the room's ONE conversation (same
+    session, the first speaker's follow-up context), and that conversation's owner check keeps the second speaker's words OUT of
+    it (the first speaker's are saved; the second's are not). Room voice is unchanged by this change (owner decision 2026-12-20).
+    In-test control: the first speaker's turn IS saved through the same path, so "not saved" is a verdict, not a dead rig."""
     import asyncio
+    import sys
+    import types
 
+    from test_voice_identity_freshness import ALICE, BOB, PANEL, _PanelStore
+    import test_voice_speaker_sessions as tvs
     from routers import voice_tts
 
     monkeypatch.delenv("ZOE_VOICE_SESSION_PER_SPEAKER", raising=False)
-    monkeypatch.setattr(voice_tts, "_VOICE_SESSIONS", {})
-    first = voice_tts._get_or_create_voice_session("hall-panel")
-    second = voice_tts._get_or_create_voice_session("hall-panel")
-    assert first == second
-    db.con.execute("INSERT INTO chat_sessions (id, user_id) VALUES (?, ?)", (first, A))
-    for i, (role, text) in enumerate([("user", "t1"), ("assistant", "t2"), ("user", "t3"), ("assistant", "t4")]):
-        db.con.execute("INSERT INTO chat_messages (id, session_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
-                       (f"v{i}", first, role, text, f"2026-12-22 00:00:0{i}"))
-    db.con.commit()
-    history = asyncio.run(voice_tts._load_voice_history(second, limit=3))
-    assert [h["content"] for h in history] == ["t2", "t3", "t4"]
+
+    class _Store(_PanelStore):
+        """The identity rig's panel tables, and every other statement on this file's SQLite chat database."""
+
+        async def execute(self, sql, params=()):
+            u = " ".join(sql.split()).upper()
+            if "UI_PANEL_SESSIONS" in u or "PANEL_USER_BINDINGS" in u:
+                return await super().execute(sql, params)
+            return await db.execute(sql, params)
+
+        async def execute_fetchall(self, sql, params=()):
+            return await db.execute_fetchall(sql, params)
+
+        async def commit(self):
+            await db.commit()
+
+    store = _Store()
+    monkeypatch.setattr(tvs, "_ChatStore", lambda: store)
+    _unused, seen = tvs._rig(monkeypatch)
+
+    @asynccontextmanager
+    async def _ctx():
+        yield store
+
+    monkeypatch.setitem(sys.modules, "db_pool", types.SimpleNamespace(get_db_ctx=_ctx))
+    monkeypatch.setattr(chat_router, "get_db_ctx", _ctx)
+    monkeypatch.setitem(sys.modules, "routers.chat", chat_router)          # the REAL persistence, not the rig's recorder
+
+    async def run():
+        await tvs._turn(seen, "first invented room question", voice_user_id=ALICE, voice_score=0.99)
+        first = voice_tts._VOICE_SESSIONS[PANEL]["session_id"]
+        await tvs._turn(seen, "second invented room question", voice_user_id=BOB, voice_score=0.99)
+        return first, voice_tts._VOICE_SESSIONS[PANEL]["session_id"]
+
+    first, second = asyncio.run(run())
+    assert first == second                                                  # one room conversation for both speakers
+    assert seen["sky_contexts"][1] == {"domain": "calendar", "asked_by": ALICE}   # the second turn got the first's context
+    owner = db.con.execute("SELECT user_id FROM chat_sessions WHERE id = ?", (first,)).fetchone()
+    saved = [r["content"] for r in db.messages(first)]
+    assert owner[0] == ALICE and "first invented room question" in saved   # control: the path really saves
+    assert "second invented room question" not in saved                    # main: the second speaker's words are not kept

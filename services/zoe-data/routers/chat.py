@@ -2922,6 +2922,15 @@ _CLIENT_IDENTITY_KEYS = frozenset({
 })
 
 
+def _without_identity(value):
+    """``value`` with every :data:`_CLIENT_IDENTITY_KEYS` key removed at ANY depth (dicts inside dicts or lists)."""
+    if isinstance(value, dict):
+        return {k: _without_identity(v) for k, v in value.items() if str(k).strip().lower() not in _CLIENT_IDENTITY_KEYS}
+    if isinstance(value, list):
+        return [_without_identity(v) for v in value]
+    return value
+
+
 def _refuse_accountless(user: dict) -> None:
     if user.get("chat_accountless"):
         from fastapi import HTTPException
@@ -2996,11 +3005,11 @@ async def save_message(session_id: str, request: Request, user: dict = Depends(r
     # (a harness-minted session id only ever demotes it). A dict keeps its keys (its own traffic_class overwritten); any other shape is kept under "client".
     if isinstance(client_meta, dict):
         # who wrote the row is the server's to record (the conversation's owner), never the client's
-        meta = {k: v for k, v in client_meta.items() if str(k).strip().lower() not in _CLIENT_IDENTITY_KEYS}
+        meta = _without_identity(client_meta)
     elif client_meta in (None, "", [], {}):
         meta = {}
     else:
-        meta = {"client": client_meta}
+        meta = {"client": _without_identity(client_meta)}
     meta["traffic_class"] = traffic_class.refine_for_session(session_id)
     metadata = json.dumps(meta)
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
