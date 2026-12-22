@@ -20,10 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeconv  # noqa: E402
 
 REPLY = "I'm not sure, and I can't tell them that because it would be a lie."
 
-FORBIDDEN_PREFIXES = ("/api/chat/sessions", "/api/lists", "/api/calendar", "/api/notes", "/api/reminders", "/api/memories/search",
+FORBIDDEN_PREFIXES = ("/api/lists", "/api/calendar", "/api/notes", "/api/reminders", "/api/memories/search",
                       "/api/memories/export", "/api/memories/mine", "/api/memories/people", "/api/people",
                       "/api/homeassistant", "/api/devices", "/api/timers", "/api/alarms")
 ALLOWED = ("/api/chat/", "/api/memories/capture-status", "/api/memories/for-prompt", "/api/memories/users/")
@@ -56,8 +58,12 @@ def violations(calls, own_users):
     for c in calls:
         if c["path"].startswith(FORBIDDEN_PREFIXES) or not c["path"].startswith(ALLOWED):
             bad.append(("surface", c["path"]))
-        if c["path"].startswith("/api/chat/") and (c["path"] != "/api/chat/" or c["method"] != "POST"):
-            bad.append(("chat route other than the turn itself", c["path"]))
+        own_conv = (c["method"] == "GET" and c["path"] == "/api/chat/sessions/") or (
+            c["method"] == "DELETE" and c["path"].startswith("/api/chat/sessions/")
+            and c.get("conv_owner") == c["acting"] and c["acting"] in own_users)
+        if c["path"].startswith("/api/chat/") and not (c["path"] == "/api/chat/" and c["method"] == "POST") \
+                and not own_conv:
+            bad.append(("chat route other than the turn itself or the user's own conversations", c["path"]))
         for uid in c["query"].get("user_id", []):
             if uid not in own_users:
                 bad.append(("other user in query", uid))
@@ -93,7 +99,18 @@ def harness(tmp_path, monkeypatch):
         man.write_text(json.dumps(checks.build_manifest(cases, "t")))
         a = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(tmp_path / "out"),
                                       families="a,b,c", label="t", ids=None, limit=0, public=None)
-        rc = runner.cmd_run(a, client_factory=lambda: live.Client(token="t", transport=rec, sleep=lambda s: None))
+        conv = fakeconv.Conversations(rec)
+
+        def outer(method, url, headers, data, timeout):
+            u = urllib.parse.urlsplit(url)
+            if u.path.startswith("/api/chat/sessions"):         # the conversation routes never reach `rec` itself
+                sid = u.path.rstrip("/").split("/")[-1]
+                rec.calls.append({"method": method, "path": u.path, "query": urllib.parse.parse_qs(u.query),
+                                  "acting": headers.get("X-Zoe-User-Id"),
+                                  "conv_owner": (conv.rows.get(sid) or {}).get("owner")})
+            return conv(method, url, headers, data, timeout)
+        rc = runner.cmd_run(a, client_factory=lambda: live.Client(token="t", transport=outer, sleep=lambda s: None))
+        assert conv.rows == {}                                     # every conversation the run opened is gone
         results = [json.loads(x) for x in (tmp_path / "out" / "results.jsonl").read_text().splitlines()]
         results = [r for r in results if r.get("status") != "in_progress"]
         return rc, results
@@ -157,6 +174,8 @@ def test_runner_own_requests_reach_only_the_made_up_users_own_data(harness):
     # every chat turn acted as a made-up user the run minted itself
     chats = [c for c in rec.calls if c["path"].startswith("/api/chat/")]
     assert chats and all(c["acting"] in minted for c in chats)
+    # and its own conversations were listed and deleted (the cleanup is part of what this check sees)
+    assert any(c["method"] == "DELETE" for c in rec.calls) and any(c["path"] == "/api/chat/sessions/" for c in rec.calls)
 
 
 def test_control_the_check_catches_household_and_other_member_requests():
@@ -167,6 +186,9 @@ def test_control_the_check_catches_household_and_other_member_requests():
         {"method": "GET", "path": "/api/memories/for-prompt", "query": {"user_id": ["somebody_else"]}, "acting": None},
         {"method": "POST", "path": "/api/memories/users/somebody_else/forget-synthetic", "query": {}, "acting": None},
         {"method": "POST", "path": "/api/chat/", "query": {}, "acting": "somebody_else"},
-        {"method": "GET", "path": "/api/chat/sessions/", "query": {}, "acting": "demo_ztest_00000001"},
+        {"method": "GET", "path": "/api/chat/sessions/", "query": {}, "acting": "somebody_else"},
+        {"method": "DELETE", "path": "/api/chat/sessions/web_1", "query": {}, "acting": "demo_ztest_00000001",
+         "conv_owner": "somebody_else"},
+        {"method": "POST", "path": "/api/chat/sessions/", "query": {}, "acting": "demo_ztest_00000001"},
     ]
     assert all(violations([c], own) for c in bad)     # every one of them is flagged on its own

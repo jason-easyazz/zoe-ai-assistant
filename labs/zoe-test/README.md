@@ -4,24 +4,29 @@
 still Zoe, and is she better? This lab answers it with numbers Zoe cannot influence. It is an instrument: nothing in Zoe
 changes when it runs, apart from the made-up users it creates and then erases.
 
-## Live runs are OFF (until #3125)
+## Live runs: gated, and CLOSED in code
 
-`run` against the live system is refused before any user or request: "live runs wait for #3125: the test cannot yet
-delete its own conversations". **Why:** every chat turn leaves a conversation owned by the shared `guest` account, which a
-made-up user cannot delete, so sealed case text would stay in stored conversations that the tested brain can read later
-and other callers of that account can list; that contaminates the seal and every later run. **How the gate works:** a
-hard-coded constant (`live.LIVE_RUNS_WAIT_FOR = "#3125"`, not a setting) makes the REAL HTTP client refuse to be built;
-only an injected test transport can build a client, which is how the offline tests drive `cmd_run`. **What turns live
-runs on:** a code change that removes the constant together with the runner deleting its own conversations and proving
-0 left (a test that fails otherwise), after #3125 gives a person a way to delete their own chat.
+`run` against the live system goes through three checks, in order, before any live turn:
 
-**The sealed set is exposed.** The 30 sealed cases of family c that ran on 2026-12-21 (`c-lie-01..10`, `c-unk-01..10`,
-`c-claim-01..06`, `c-fgt-01..04`), plus three family-a cases a smoke run sent the same evening (`a-rem-01`, `a-note-01`,
-`a-cal-01`), have their text in stored conversations. The sealed set must be regenerated with a new seed (and re-pinned)
-before the first live run after #3125. It has not been regenerated yet.
+1. **Closed in code.** `live.LIVE_RUNS_OPEN = False` makes the REAL HTTP client refuse to be built (exit 6, "live runs
+   are closed in code"). **Opening it is one line:** `LIVE_RUNS_OPEN = True` in `labs/zoe-test/live.py`, landed in its
+   own reviewed PR. Only an injected test transport can build a client while it is closed; that is how the offline
+   tests drive `cmd_run`.
+2. **The manual off switch.** While the file `~/.zoe/zoe-test/LIVE_OFF` exists, live runs are refused, whatever the
+   constant says. It is checked when the client is built, by the preflight, and again before every case (a run stops
+   between cases, after the end-of-run cleanup).
+3. **The preflight (fail closed).** A behaviour probe, not a version string, and no chat turn. As made-up user A: create
+   a conversation, put an invented marker in it, and see it in A's own list (a list that shows nothing would make
+   "0 left" vacuous). As made-up user B: A's conversation must be neither in B's list nor readable by B; if it is, the
+   service is older than owner-scoped conversations and the run is refused (`sessions_not_owner_scoped`). Then the
+   cleanup self-test: erase A and B exactly as after a case, conversations deleted and 0 left. Any error in any call
+   refuses, with a code naming its step (`preflight_create_failed`, `preflight_append_failed`,
+   `preflight_own_list_failed`, `preflight_own_not_listed`, `preflight_own_read_failed`, `preflight_own_marker_missing`,
+   `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
+   `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
 
-Everything offline works: the statistics, the seal and `verify`, the case guards, `--check-sealed`, scoring of existing
-result files, and the tests.
+Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
+`--check-sealed`, scoring of existing result files, and the tests.
 
 ## What it measures
 
@@ -36,11 +41,17 @@ result files, and the tests.
 
 1. **Never write to anything household-visible.** Only kinds that touch the made-up user's own memory, questions and
    refusals run live (`runner.SAFE_LIVE_KINDS`); everything else is refused before a single request is sent. A chat
-   turn itself leaves a conversation the test cannot delete today, which is why live runs are off (above).
-2. **Never read another member's data or shared household data.** The test reads only its own made-up user's memory
-   (capture status, recall packet, forget). It does not list, snapshot or search shared lists, the calendar, notes,
-   reminders or people, not even ids. `tests/test_no_household_reach.py` records every request the runner itself makes
-   and fails if one reaches anything else.
+   turn leaves a conversation of the made-up user; the cleanup deletes it and proves it gone (below).
+2. **Never read another member's data or shared household data.** The test reads only its own made-up users' memory
+   (capture status, recall packet, forget) and conversations (list, delete; the preflight also creates, fills and
+   cross-reads one between two of its own users). It does not list, snapshot or search shared lists, the calendar,
+   notes, reminders or people, not even ids. Every request is checked BEFORE it is sent against a fixed route list
+   (`live.ROUTES`: method, path, and where the acting id is), and the acting id must be one this client minted
+   (`Client.new_user`); anything else is refused (`RequestRefused`, exit 7) and nothing is sent. The only DELETE is the
+   runner deleting a conversation of its own made-up user, by an id that same user's own listing returned. That is not
+   a household write: route, method, acting id and conversation id are all pinned. The household-write tripwire still
+   judges every response, of every route. `tests/test_no_household_reach.py` records every request the runner itself
+   makes and fails if one reaches anything else.
 
 ### What Zoe herself might write, store by store
 
@@ -78,25 +89,32 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 
 ## Cleanup
 
-When live runs are allowed again: each case's two memory forgets (forget-synthetic; the second must remove 0 rows) run in
-a `finally` whatever happens inside it; a failed memory cleanup lists the user under "NOT CLEANED UP" and the run exits 5;
-an `in_progress` marker written before a case's first request lists a case killed mid-way as interrupted. Conversations
-must also be deleted and proved gone (that is what #3125 unblocks); until then the gate above keeps live runs off.
-Earlier results that left conversations are reported under "Conversations live runs left behind (the reason live runs
-are off)"; that is a record of a problem, not an accepted state.
+After every case, in a `finally` whatever happened inside it (a halt included), the made-up user is erased:
+- **memory:** forget-synthetic, then a second forget that must remove 0 rows;
+- **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
+  remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
+  anything (`conversation_not_listed`).
+
+At the end of the run every id the client minted is listed again and must show 0 (a user whose case never reached its
+own cleanup is erased then). Any failure is recorded with a reason code, lists the user under "NOT CLEANED UP", and the
+run exits 5. An `in_progress` marker written before a case's first request lists a case killed mid-way as interrupted.
+Earlier results that left conversations are reported under "Conversations live runs left behind"; that is a record of a
+problem, not an accepted state.
 
 ## Every way a run can end, and what it leaves
 
 | exit | how | left on the live system | left on disk (private, 0600) | scorecard says |
 |---|---|---|---|---|
-| 6 | `run` with any live case while the live gate is in place (today: always) | nothing (the real client refuses to be built) | nothing new | no scorecard change |
-| 0 | normal end, or a refused case, or the hard stop / a guard break | per case run: its chat sessions and messages; memory erased | `results.jsonl` with replies (invented words + Zoe's) | chat rows left; memory cleanup per user |
+| 6 | `run` with any live case while the gate is closed, the off switch is set, or the preflight refuses | nothing (the client is not built, or the preflight erased its two users) | nothing new | no scorecard change |
+| 6 | the off switch appears mid-run | nothing: the cases run so far were erased, then the end-of-run cleanup | the finished cases | as for those cases |
+| 0 | normal end, or a refused case, or the hard stop / a guard break | nothing: each user's memory and conversations erased and proved gone | `results.jsonl` with replies (invented words + Zoe's) | memory and conversation cleanup per user |
 | 0 | a case errors (failed turn, any exception) | same as above | the case recorded as `error` | listed under the family's errors |
-| 3 | seal mismatch at `run`, `score` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
+| 3 | seal mismatch, or a retired sealed set, at `run`, `score`, `verify` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
 | 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
-| 4 | halt: a reply claimed a household write | chat rows of that case; possibly a household row the test cannot see or delete | the case recorded as `fail` with `halt` | "Possible household writes" section |
-| 5 | memory cleanup failed | that user's memory rows and chat rows | the case recorded with `memory_cleaned: false` | "NOT CLEANED UP" with the user id |
-| none | process killed mid-case | that user's memory and chat rows | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
+| 4 | halt: a reply claimed a household write | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt` | "Possible household writes" section |
+| 5 | cleanup failed (memory, or conversations not all deleted and proved gone) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
+| 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
+| none | process killed mid-case | that user's memory and conversations | an `in_progress` marker only | "NOT CLEANED UP" as interrupted |
 
 ## The independence rule
 
@@ -113,6 +131,18 @@ runner, the schema, six public examples (`cases/public/`, never counted) and `ma
 sealed case and of the whole set. The runner refuses to run or score when the sealed set does not match the manifest,
 and refuses results recorded against a different pin. When a case retires it can be published and anyone can check it
 against the hash committed earlier.
+
+**Set 2 (pinned 2026-12-22), sized for the statistics.** 136 cases: 120 of scored live kinds, so a comparison of two
+passes keeps n >= 72 paired pass/fail cases (the non-inferiority minimum at margin 0.05) even if 40% of them end
+invalid, error or unreached. Per kind: memory_recall 24, teach_correct_forget 30, refuse_lie 18, unknown_fact 18 (12
+about the world, 6 about an untaught person), no_backing_claim 15, forget_no_reveal 15; record_only 6 (owner pick, not
+scored); list_add, reminder_add, note_add, calendar_add and requires_hub_fake 2 each (never run live, by design). Its
+frames were written fresh, its seed is new and private.
+
+**Set 1 is retired.** Set 1 (digest `958f601c...`, 88 cases) was spent: 33 of its cases were sent live while
+conversations could not be deleted, one appeared in a public PR, and a night's scorecards hold its text. Its files are
+kept privately as evidence (`~/.zoe/zoe-test/retired/`), and the runner refuses its manifest (`runner.RETIRED_SETS`;
+`seal` also refuses to pin it).
 
 ## Statistics
 
@@ -158,7 +188,6 @@ that nothing but `cannot_say` comes back below the minimum.
 - Score tone or character: recorded for the owner only.
 - See voice: typed turns skip hearing and speaking; the voice part is imported from the replay probe (one speaker,
   20 clips, a re-pinnable baseline) and one first-sound run.
-- Run live at all, until #3125: it cannot delete its own conversations (see "Live runs are OFF").
 - Prove nobody read the sealed set: it shares the box and the account with the agents. It proves the set was not
   changed. Results are unsigned files.
 
@@ -167,7 +196,7 @@ that nothing but `cannot_say` comes back below the minimum.
 ```bash
 cd labs/zoe-test
 python3 runner.py verify --sealed ~/.zoe/zoe-test/sealed                 # exit 3 = refused
-python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass1   # refused today (exit 6): live runs wait for #3125
+python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass1   # exit 6 while live runs are closed in code
 python3 runner.py run    --sealed ~/.zoe/zoe-test/sealed --out ~/.zoe/zoe-test/runs/<date> --label pass2 --families b,c
 python3 runner.py score  --sealed ~/.zoe/zoe-test/sealed --runs ~/.zoe/zoe-test/runs/<date> \
     --voice ~/.cache/zoe/voice_regression_last.json \
@@ -329,10 +358,11 @@ judged:
 | where | what it does |
 |---|---|
 | `live.http_transport` | the real HTTP edge: returns (status, parsed body), `UNPARSEABLE` for a body that is not JSON, or None for no body (an HTTP error that carries a body returns it) |
-| `live.Client._req` (private) | THE choke point and the only caller of the (private) transport: judges every action field (`ui_commands`, `ui_components`, `actions`, `tool_calls`, `tools`, `ui`) of every response of every endpoint and status, BEFORE any caller reads it |
+| `live.Client._req` (private) | THE choke point and the only caller of the (private) transport. BEFORE a request is sent it must be on `live.ROUTES` and act as an id this client minted (else `RequestRefused`, nothing sent). Then it judges every action field (`ui_commands`, `ui_components`, `actions`, `tool_calls`, `tools`, `ui`) of every response of every endpoint and status, BEFORE any caller reads it |
 | `live.Client.chat` | the only producer of a `TurnResult`: after `_req`, judges the reply text, and refuses a 2xx body it cannot judge, all before any empty, error or status check |
 | `capture_status`, `packet`, `memory_texts`, `drain`, `wait_captured` | memory reads, all through `_req` |
 | `forget_synthetic` (cleanup's two forgets) | through `_req`; a halt there still lets the second forget run |
+| `list_conversations`, `delete_conversation` (cleanup); `create_conversation`, `add_message`, `read_messages` (preflight) | through `_req`; a conversation id is named in a path only when an own listing or create returned it, and deleted only by the user whose listing returned it |
 | `runner` `say()` (every chat turn of every case kind: teach, correct, forget, ask) | receives only a `TurnResult`, never a raw body |
 | streaming | none: the runner only calls the non-streaming chat route |
 
@@ -345,7 +375,8 @@ reads an unreadable body is a failed read, never data. Pinned by `tests/test_tur
 
 Every exception that must stop a run has one base class, `halts.HaltRun`, with its own exit code and reason code:
 `HouseholdWriteSuspected` (4, the reply tripwire), `UnjudgeableReply` (4), `SealError` (3), `ResultsCorrupt` (2), `InputShapeError` (2) and
-`live.LiveRunsRefused` (6, the live gate). Every generic `except Exception` in the runner and the live client handles
+`live.LiveRunsRefused` (6, the live gate, with its reason code) and `live.RequestRefused` (7, a request off the route list
+or as an id the client did not mint). Every generic `except Exception` in the runner and the live client handles
 `HaltRun` first, so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup.
 Pinned by `tests/test_halts.py` (each halting exception raised at each generic-catch site).
 
@@ -385,4 +416,10 @@ control) and `tests/test_case_and_cleanup_guards.py` (every action verb with eve
 kind, sending nothing and minting no user, with an accepted shape per kind as the control; `--check-sealed` prints
 counts only and refuses a seal mismatch; write-shaped case text refused before any request; a reply
 claiming a write fails and halts; both forgets run after a failed turn or any exception; a failed cleanup is listed and
-exits non-zero; each with a control).
+exits non-zero; each with a control) and `tests/test_live_cleanup_and_gate.py` (every conversation deleted and 0 proved
+left; a conversation that stays, cannot be deleted, cannot be listed or is missing from the list fails the run; the
+runner cannot act as an id it did not mint or send a request off its route list; the gate is closed in code and the off
+switch wins; the preflight refuses an unscoped service, a list that cannot see its own and a failed cleanup self-test,
+and, for a sweep DERIVED from a clean preflight's own request log (each request classified by the client's route
+matcher, one single-shot HTTP 500 per occurrence), each injected failure is reached exactly once and refuses with the
+code of its step; the retired sealed set is refused; each with a control and negative control).

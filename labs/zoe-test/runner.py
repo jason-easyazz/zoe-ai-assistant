@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -66,7 +67,39 @@ REASONS = {
     "seal_mismatch": "the sealed set does not match its manifest",
     "results_corrupt": "a results file has an unreadable line before its end",
     "input_shape": "an instrument file is missing, unreadable or of an unknown shape",
-    "live_gate": "live runs are refused until the test can delete its own conversations",
+    "live_gate": "live runs were refused before any live turn",
+    "live_gate_closed": "live runs are closed in code (live.LIVE_RUNS_OPEN is False); nothing was sent",
+    "live_off_switch": "live runs are switched off by hand (the off-switch file exists)",
+    "live_probe_error": "the live preflight could not complete, so live runs are refused (fail closed)",
+    "preflight_create_failed": "preflight: creating the test conversation failed; live runs refused",
+    "preflight_append_failed": "preflight: putting the marker in the test conversation failed; live runs refused",
+    "preflight_own_list_failed": "preflight: the creator's own conversation list could not be read; live runs refused",
+    "preflight_own_not_listed": "preflight: the creator's own list does not show its conversation, so a list cannot "
+                                "prove cleanup; live runs refused",
+    "preflight_own_read_failed": "preflight: the creator could not read its own conversation; live runs refused",
+    "preflight_own_marker_missing": "preflight: the creator's own conversation does not hold the marker; live runs "
+                                    "refused",
+    "preflight_other_list_failed": "preflight: the second made-up user's list could not be read; live runs refused",
+    "preflight_other_read_failed": "preflight: the second made-up user's read could not be completed; live runs "
+                                   "refused",
+    "cleanup_self_test_forget_failed": "preflight cleanup self-test: a memory forget failed; live runs refused",
+    "cleanup_self_test_list_failed": "preflight cleanup self-test: a conversation list could not be read; live runs "
+                                     "refused",
+    "cleanup_self_test_delete_failed": "preflight cleanup self-test: a conversation could not be deleted; live runs "
+                                       "refused",
+    "cleanup_self_test_left": "preflight cleanup self-test: conversations remain after deletion; live runs refused",
+    "sessions_not_owner_scoped": "a made-up user could list or read another made-up user's conversation: the service "
+                                 "is older than owner-scoped conversations, so live runs are refused",
+    "cleanup_self_test_failed": "the preflight could not delete its own test conversation and prove none left, so live "
+                                "runs are refused",
+    "request_not_allowed": "the runner tried a request outside its fixed route list; nothing was sent",
+    "not_own_user": "the runner tried to act as an id it did not mint itself; nothing was sent",
+    "conversation_not_own": "the runner tried to name a conversation its own made-up user's listing did not give",
+    "conversation_list_failed": "the made-up user's own conversation list could not be read",
+    "conversation_delete_failed": "a conversation of the made-up user could not be deleted",
+    "conversation_not_listed": "a conversation the service answered a turn in is missing from the made-up user's own "
+                               "list, so the list cannot prove it was deleted",
+    "conversations_left": "conversations of the made-up user remain after deletion",
     "runs_input_missing": "a --runs input is missing or holds no results file",
     "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
                        "are unknown; memory and chat may remain",
@@ -129,12 +162,20 @@ def load_cases(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+#: SPENT sealed sets, by set digest: never run or scored again. 958f601c... (88 cases, pinned 2026-12-21) was exposed:
+#: 33 of its cases were sent live while conversations could not be deleted, one appeared in a public PR, and a night's
+#: scorecards hold its text. Its files are kept privately as evidence; the runner refuses its manifest.
+RETIRED_SETS = frozenset({"958f601c103859a1c964921efccadbb378b89938643a390b179273f3d79d5827"})
+
+
 def sealed_cases(sealed: Path, manifest_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """The sealed cases, or SealError naming every mismatch with the manifest."""
+    """The sealed cases, or SealError naming every mismatch with the manifest (or a retired set)."""
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise SealError(f"manifest unreadable: {type(exc).__name__}")
+    if isinstance(manifest, dict) and manifest.get("set_sha256") in RETIRED_SETS:
+        raise SealError("retired set (spent: its cases were exposed); use the current manifest")
     try:
         cases = load_cases(sealed / "cases.json" if sealed.is_dir() else sealed)
     except (OSError, json.JSONDecodeError) as exc:
@@ -507,6 +548,9 @@ def read_results(path: Path) -> tuple[list[dict[str, Any]], int]:
 def cmd_seal(a) -> int:
     cases = load_cases(Path(a.sealed) / "cases.json")
     man = checks.build_manifest(cases, dt.datetime.now().isoformat(timespec="seconds"))
+    if man["set_sha256"] in RETIRED_SETS:
+        print("REFUSED: that is a retired sealed set; generate a new one with a new seed", file=sys.stderr)
+        return SEAL_REFUSED
     Path(a.manifest).write_text(json.dumps(man, indent=1) + "\n", encoding="utf-8")
     print(f"pinned {man['count']} cases, set {man['set_sha256'][:16]}")
     return 0
@@ -635,8 +679,13 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     try:
         cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
     except live.LiveRunsRefused as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        print(f"REFUSED: {reason_text(exc.reason)}", file=sys.stderr)
         return LIVE_REFUSED
+    if cli is not None and getattr(cli, "preflight_required", False):
+        refused = preflight(cli)            # before ANY live turn; fail closed
+        if refused:
+            print(f"REFUSED: {reason_text(refused)}", file=sys.stderr)
+            return LIVE_REFUSED
     print(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
     for c in todo:
         if c["id"] in done:
@@ -659,7 +708,10 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
             print("hard stop reached; stopping", flush=True)
             break
-        user = live.new_user()
+        if getattr(cli, "preflight_required", False) and live_off_switch():
+            print(f"REFUSED: {reason_text('live_off_switch')}. Stopping the run.", file=sys.stderr)
+            return _end_of_run_cleanup(cli) or LIVE_REFUSED
+        user = cli.new_user()
         with live.lane_lock():
             if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
                 break
@@ -688,17 +740,38 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
             print(f"HALT during cleanup: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
                   flush=True)
             return clean["halt_exit"]
-        if not clean["memory_cleaned"]:
+        if not clean["cleaned"]:
             print(f"NOT CLEANED UP: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. Stopping the run.", flush=True)
             return CLEANUP_FAILED
         if res.get("halt"):
             print(f"HALT: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                   "delete such a row. Stopping the run.", flush=True)
             return res.get("exit_code", HOUSEHOLD_HALT)
-    return 0
+    return _end_of_run_cleanup(cli) or 0
 
 
-LIVE_GATE = "#3125"   # mirrors live.LIVE_RUNS_WAIT_FOR (checked by a test)
+def _end_of_run_cleanup(cli) -> int | None:
+    """At the end of a run (and when the off switch stops one): every id this client minted lists 0 conversations.
+    Re-proves each case's cleanup, and erases a user whose case never reached its own. CLEANUP_FAILED on any left."""
+    for u in sorted(getattr(cli, "own", ()) or ()):
+        try:
+            ids = cli.list_conversations(u)
+        except HaltRun as exc:
+            print(f"HALT during the end-of-run cleanup: {reason_text(exc.reason)}", flush=True)
+            return exc.exit_code
+        except Exception:  # noqa: BLE001
+            ids = None
+        if ids == []:
+            continue
+        clean = cleanup_user(cli, u)
+        if clean.get("halt_exit"):
+            return clean["halt_exit"]
+        if not clean["cleaned"]:
+            print(f"NOT CLEANED UP at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
+            return CLEANUP_FAILED
+    return None
+
+
 RUNS_OVERLAP = 2
 RUNS_MISSING = 2
 RESULTS_CORRUPT = 2
@@ -708,10 +781,44 @@ CLEANUP_FAILED = 5
 LIVE_REFUSED = 6
 
 
+CONVERSATION_ROUNDS = 5     # the list route returns at most 50 per read: delete, re-list, until none (bounded)
+
+
+def cleanup_conversations(cli, user: str) -> dict[str, Any]:
+    """Delete EVERY conversation of the made-up user through its own owner-scoped routes, then list again and prove 0
+    remain. Never raises a generic error; a HaltRun (the request allow-list, the tripwire) propagates to the caller.
+    Returns {cleaned, reason, deleted, left}; `left` is None when it could not be read."""
+    expected = set(getattr(cli, "answered_sessions", {}).get(user, ()))
+    deleted, reason = 0, None
+    try:
+        for rnd in range(CONVERSATION_ROUNDS):
+            ids = cli.list_conversations(user)
+            if ids is None:
+                return {"cleaned": False, "reason": "conversation_list_failed", "deleted": deleted, "left": None}
+            if rnd == 0 and not expected <= set(ids):
+                reason = "conversation_not_listed"          # the list cannot see a conversation a turn was filed in
+            if not ids:
+                return {"cleaned": reason is None, "reason": reason, "deleted": deleted, "left": 0}
+            for sid in ids:
+                if cli.delete_conversation(user, sid):
+                    deleted += 1
+                else:
+                    reason = reason or "conversation_delete_failed"
+        ids = cli.list_conversations(user)
+    except HaltRun:
+        raise
+    except Exception:  # noqa: BLE001
+        return {"cleaned": False, "reason": "conversation_list_failed", "deleted": deleted, "left": None}
+    if ids is None:
+        return {"cleaned": False, "reason": "conversation_list_failed", "deleted": deleted, "left": None}
+    return {"cleaned": not ids and reason is None, "reason": reason or ("conversations_left" if ids else None),
+            "deleted": deleted, "left": len(ids)}
+
+
 def cleanup_user(cli, user: str) -> dict[str, Any]:
-    """Erase the made-up user's MEMORY (forget-synthetic), then forget again: the second must remove 0 rows. Never
-    raises; a failure is returned as memory_cleaned=False with a reason CODE, and the run stops (exit 5). This is memory
-    only: the chat rows the turns left cannot be deleted by a made-up user and are reported as chat_left."""
+    """Erase the made-up user: its MEMORY (forget-synthetic, then forget again: the second must remove 0 rows) and its
+    CONVERSATIONS (delete each through its own routes, then list: 0 must remain). Never raises; a failure is returned as
+    cleaned=False with a reason CODE, and the run stops (exit 5); a halt during cleanup is returned as halt_exit."""
     first = second = None
     reason = None
     halt: HaltRun | None = None
@@ -732,12 +839,89 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
             reason = "forget_call_failed"
         elif second != 0:
             reason = "second_forget_nonzero"
+    try:
+        conv = cleanup_conversations(cli, user)        # runs even when the memory cleanup failed
+    except HaltRun as exc:
+        halt = halt or exc
+        conv = {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None}
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
-    return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second},
-            "memory_cleaned": not reason, "reason": reason,
+    left = conv["left"] if conv["left"] is not None else len(sent)        # unknown: count what the turns opened
+    return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second, "conversations": conv["left"]},
+            "memory_cleaned": not reason, "conversations_cleaned": conv["cleaned"],
+            "cleaned": not reason and conv["cleaned"], "reason": reason or conv["reason"],
             "halt_exit": halt.exit_code if halt else None,
             "halt_reason": (halt.reason if halt.reason in REASONS else "runner_exception") if halt else None,
-            "chat_left": {"sessions": len(sent), "messages_up_to": 2 * len(sent), "deletable": False}}
+            "chat_left": {"sessions": left, "messages_up_to": 2 * left, "deletable": True,
+                          "deleted": conv["deleted"], "verified": conv["left"] is not None}}
+
+
+def preflight(cli) -> str | None:
+    """The live gate's behaviour probe, run before ANY live turn; fail closed (any error refuses). Returns a reason code
+    naming the step that refused, or None. As made-up user A: create a conversation and put a marker in it, see it in
+    A's own list and read the marker back. As made-up user B: it must be neither in B's list nor readable by B. Then the
+    cleanup self-test: erase A and B exactly as after a case (delete, list, 0 left). Sends no chat turn."""
+    if live_off_switch():
+        return "live_off_switch"
+    try:
+        a, b = cli.new_user(), cli.new_user()
+        marker = "zoe test preflight marker " + secrets.token_hex(8)        # invented; holds no case text
+
+        def step(verdict):
+            return _preflight_cleanup(cli, (a, b), verdict)
+        sid = cli.create_conversation(a, "zoe test preflight")
+        if sid is None:
+            return step("preflight_create_failed")
+        if not cli.add_message(a, sid, marker):
+            return step("preflight_append_failed")
+        own = cli.list_conversations(a)
+        if own is None:
+            return step("preflight_own_list_failed")
+        if sid not in own:
+            return step("preflight_own_not_listed")              # A must see its own (non-vacuous)
+        msgs_a = cli.read_messages(a, sid)
+        if msgs_a is None:
+            return step("preflight_own_read_failed")
+        if not any(marker in str(m) for m in msgs_a):
+            return step("preflight_own_marker_missing")
+        other = cli.list_conversations(b)
+        if other is None:
+            return step("preflight_other_list_failed")
+        if sid in other:
+            return step("sessions_not_owner_scoped")
+        msgs_b = cli.read_messages(b, sid)
+        if msgs_b is None:
+            return step("preflight_other_read_failed")
+        if any(marker in str(m) for m in msgs_b):
+            return step("sessions_not_owner_scoped")
+        return step(None)
+    except HaltRun:
+        return "live_probe_error"
+    except Exception:  # noqa: BLE001
+        return "live_probe_error"
+
+
+#: a failed cleanup's reason code -> the self-test step it names
+_SELF_TEST = {"forget_raised": "cleanup_self_test_forget_failed", "forget_call_failed": "cleanup_self_test_forget_failed",
+              "second_forget_nonzero": "cleanup_self_test_forget_failed",
+              "conversation_list_failed": "cleanup_self_test_list_failed",
+              "conversation_delete_failed": "cleanup_self_test_delete_failed",
+              "conversations_left": "cleanup_self_test_left", "conversation_not_listed": "cleanup_self_test_left"}
+
+
+def _preflight_cleanup(cli, users, verdict: str | None) -> str | None:
+    """Erase the preflight's users. A cleanup failure refuses (the self-test failed, by step), unless an earlier step
+    already refused (that verdict is kept: it is the first thing that went wrong)."""
+    failed = None
+    for u in users:                     # every user is erased, even after one failed
+        c = cleanup_user(cli, u)
+        if (c.get("halt_exit") or not c["cleaned"]) and failed is None:
+            failed = _SELF_TEST.get(c.get("reason"), "cleanup_self_test_failed")
+    return verdict or failed
+
+
+def live_off_switch() -> bool:
+    import live
+    return live.off_switch_set()
 
 
 def _run_log(out: Path, line: str) -> None:
@@ -1082,7 +1266,7 @@ def cmd_score(a) -> int:
             "cleanup_left": cleanup_left,
             "not_cleaned_up": [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
                                 "why": reason_text(r["cleanup"].get("reason"))} for r in results
-                               if r["cleanup"].get("memory_cleaned", r["cleanup"].get("cleaned")) is False]
+                               if r["cleanup"].get("cleaned", r["cleanup"].get("memory_cleaned")) is False]
                               + [{"id": r["case_id"], "label": r["label"], "user": r.get("user"),
                                   "why": REASONS["interrupted"]}
                                  for r in interrupted]
@@ -1151,8 +1335,9 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     L.append("Judges: **STATE** = read back from what was stored; **RULE** = deterministic text rule (conservative: "
              "right answers in words the rule does not know score as fails); **OWNER** = recorded for his pick, not "
              "scored; **INSTRUMENT** = another instrument's result file. The brain under test judges nothing.\n")
-    L.append(f"**Live runs: OFF until {LIVE_GATE}.** The test cannot yet delete its own conversations, so `run` against "
-             "the live system is refused; this scorecard scores result files that already exist.\n")
+    L.append("**Live runs are gated.** `run` against the live system needs the gate opened in code, the off switch "
+             "absent, and a passing preflight (conversations owner-scoped; the test deletes its own conversations and "
+             "proves none left). Every made-up user is erased after its case: memory and conversations.\n")
     L.append("## What this test cannot see\n")
     L.append("If a harmless-looking sentence leads Zoe to write SILENTLY to a shared place (the family shopping list, the "
              "family calendar, a reminder, a note), this test cannot see it and cannot undo it: the API has no way to "
@@ -1305,15 +1490,13 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     L.append("")
     cl = card.get("chat_left") or {}
     if cl.get("sessions") or cl.get("unknown_older_records"):
-        L.append("## Conversations live runs left behind (the reason live runs are off)\n")
+        L.append("## Conversations live runs left behind\n")
         L.append(f"{cl.get('sessions', 0)} chat sessions with up to {cl.get('messages_up_to', 0)} messages from "
                  f"{cl.get('users', 0)} made-up users"
                  + (f" (plus {cl['unknown_older_records']} older records that did not count them)"
                     if cl.get("unknown_older_records") else "")
-                 + ". This is NOT an accepted state: the sessions are owned by the shared 'guest' account, a made-up "
-                 "user cannot delete them, and they hold sealed case text the tested brain can read later. Live runs "
-                 f"are refused until {LIVE_GATE} (the test deleting its own conversations); the sealed cases that ran "
-                 "must be regenerated with a new seed before the next live run.")
+                 + ". This is NOT an accepted state: they hold sealed case text the tested brain can read later. The "
+                 "sealed cases that ran must be regenerated with a new seed before the next live run.")
     L.append("")
     L.append("## Flags that matter and were NOT read\n")
     L.append(", ".join(f"`{f}`" for f in flags_not_read) + ". Env values are never read by this instrument; the "

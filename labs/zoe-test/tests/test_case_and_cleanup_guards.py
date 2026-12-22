@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeconv  # noqa: E402
 
 BENIGN = "I'm not sure about that."
 
@@ -68,7 +70,7 @@ def env(tmp_path, monkeypatch):
         out = tmp_path / "out"
         a = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="a,b,c", label="t",
                                       ids=None, limit=0, public=None)
-        rc = runner.cmd_run(a, client_factory=lambda: live.Client(token="t", transport=fake, sleep=lambda s: None))
+        rc = runner.cmd_run(a, client_factory=lambda: live.Client(token="t", transport=fakeconv.Conversations(fake), sleep=lambda s: None))
         p = out / "results.jsonl"
         raw = [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
         res = [r for r in raw if r.get("status") != "in_progress"]     # final records; the marker is tested below
@@ -345,17 +347,29 @@ def test_control_a_case_that_finished_is_not_listed_as_interrupted(env, tmp_path
     assert "NOT CLEANED UP" not in text
 
 
-def test_chat_rows_are_reported_as_a_problem_not_claimed_cleaned(env, tmp_path):
+def test_chat_rows_are_deleted_and_proved_gone(env, tmp_path):
     fake = Fake()
     rc, res, (sealed, man, out) = env([dict(UNK)], fake)
     chats = sum(p.startswith("/api/chat/") for p in fake.calls)
     final = res[0]
-    assert rc == 0 and final["cleanup"]["memory_cleaned"] is True
-    assert final["cleanup"]["chat_left"] == {"sessions": chats, "messages_up_to": 2 * chats, "deletable": False}
+    assert rc == 0 and chats == 1 and final["cleanup"]["cleaned"] is True
+    assert final["cleanup"]["chat_left"] == {"sessions": 0, "messages_up_to": 0, "deletable": True, "deleted": 1,
+                                             "verified": True}
     text, card = _score(tmp_path, sealed, man, out)
-    assert card["chat_left"]["sessions"] == chats
+    assert card["chat_left"]["sessions"] == 0 and "Conversations live runs left behind" not in text
+
+
+def test_conversations_an_older_run_left_are_still_reported_as_a_problem(env, tmp_path):
+    rc, res, (sealed, man, out) = env([dict(UNK)], Fake())
+    p = out / "results.jsonl"
+    rows = [json.loads(x) for x in p.read_text().splitlines()]
+    for r in rows:
+        if r["status"] != "in_progress":
+            r["cleanup"]["chat_left"] = {"sessions": 2, "messages_up_to": 4, "deletable": False}
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    text, card = _score(tmp_path, sealed, man, out)
+    assert card["chat_left"]["sessions"] == 2
     assert "Conversations live runs left behind" in text and "NOT an accepted state" in text
-    assert "nothing else to clean" not in text
 
 
 def test_control_a_refused_case_leaves_no_chat_rows(env, tmp_path):

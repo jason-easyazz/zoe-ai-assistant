@@ -662,5 +662,6 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `tests/test_no_household_reach.py` + `tests/test_case_and_cleanup_guards.py` (no ci_safe marker). Each safe kind
   accepts only allowed text shapes (any action verb refused) plus a write-shape second layer, a reply claiming a
   household write halts the run, cleanup runs in a `finally`, and `runner.py --check-sealed` prints counts only.
-  **Live runs are OFF until #3125** (hard-coded gate on the real HTTP client: the test cannot yet delete its own
-  conversations); everything offline works. Local net also `tests/test_gate_reasons_preconditions.py`.
+  **Live runs are gated and closed in code** (`live.LIVE_RUNS_OPEN`, a manual off switch, and a fail-closed preflight
+  that probes owner-scoped conversations and the self-cleanup); every made-up user's memory and conversations are
+  erased and proved gone; everything offline works. Local net also `tests/test_gate_reasons_preconditions.py`.
