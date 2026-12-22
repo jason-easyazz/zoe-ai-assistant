@@ -266,7 +266,7 @@ class _PollDb:
 
     async def execute(self, sql, params=()):
         if "status = 'skipped', error_code = 'presence_lapsed'" in sql:
-            self.skipped.append(params[0])
+            self.skipped.append(params[-1])          # update_ui_actions: (owner, id)
         rows = self.rows if "FROM ui_actions" in sql and sql.lstrip().startswith("SELECT") else []
         owner = {"user_id": "casey"} if "FROM ui_panel_sessions" in sql else None
 
@@ -293,7 +293,7 @@ async def _queued_announce(monkeypatch, *, guest_safe=None):
         return {"user_id": "casey", "role": "member", "explicit": True, "source": "test"}
 
     async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload, exact=False):
-        rows.append({"id": "act-1", "panel_id": panel_id, "chat_session_id": None, "action_type": action_type,
+        rows.append({"id": "act-1", "user_id": "casey", "panel_id": panel_id, "chat_session_id": None, "action_type": action_type,
                      "payload": json.dumps(payload), "status": "queued", "requires_confirmation": 0,
                      "confirmation_token": None, "retry_count": 0, "max_retries": 3, "created_at": "t", "updated_at": "t"})
         return {"action_id": "act-1"}

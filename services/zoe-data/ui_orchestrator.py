@@ -27,6 +27,27 @@ def served_to_poll_sql() -> str:
 def served_to_poll_params(panel_id: str, mailbox: str) -> tuple:
     return (panel_id, mailbox, panel_id, VOICE_PANEL_SERVE_S)
 
+
+async def update_ui_actions(db, set_sql: str, set_params: tuple = (), *, owner: str, row_id: Optional[str] = None,
+                            where_sql: str = "", where_params: tuple = ()):
+    """THE way a ``ui_actions`` row is changed. Every UPDATE is partitioned by OWNER (``user_id = owner`` is always part of it):
+    no statement may change a row's status, error fields or timestamps because of a row owned by someone else - a "newest
+    wins" cleanup compares only rows of the same owner. ``row_id``: one row, from a prior owner-checked read. ``where_sql``:
+    further conditions (they must not reach across owners). Pinned by ``tests/test_ui_action_writes_scan.py``."""
+    if not owner or not str(owner).strip():
+        raise ValueError("a ui_actions update names the owner whose rows it changes")
+    if any(w in set_sql.upper() for w in (" WHERE ", "UPDATE ")):
+        raise ValueError("pass conditions as where_sql, not inside the SET clause")
+    where = ["user_id = ?"]
+    params: list = [*set_params, str(owner)]
+    if row_id is not None:
+        where.append("id = ?")
+        params.append(row_id)
+    if where_sql:
+        where.append("(" + where_sql + ")")
+        params.extend(where_params)
+    return await db.execute("UPDATE ui_actions SET " + set_sql + " WHERE " + " AND ".join(where), tuple(params))
+
 ALLOWED_ACTION_TYPES = {
     "navigate",
     "open_panel",

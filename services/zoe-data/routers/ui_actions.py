@@ -2,6 +2,7 @@ import json
 import logging
 from log_redaction import utterance_tag as _utag  # logs carry a tag, never fact/turn text
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
@@ -17,6 +18,7 @@ from ui_orchestrator import (
     append_ledger,
     served_to_poll_params,
     served_to_poll_sql,
+    update_ui_actions,
 )
 
 logger = logging.getLogger(__name__)
@@ -290,26 +292,25 @@ async def get_pending_ui_actions(
     # Use CURRENT_TIMESTAMP (not NOW()) because _adapt_params rewrites NOW() →
     # NOW()::text, which makes "NOW()::text - INTERVAL '1 hour'" invalid SQL.
     # Cast created_at to timestamptz for comparison (column may be TEXT).
-    await db.execute(
-        """UPDATE ui_actions
-           SET status = 'failed', error_code = 'stale',
-               error_message = 'Auto-expired: queued >1 hour without ack',
-               updated_at = NOW()
-           WHERE """ + served_to_poll_sql() + """ AND status = 'queued'
-             AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'""",
-        served_to_poll_params(panel_id, panel_user_id),
+    # Every write here is partitioned by OWNER (ui_orchestrator.update_ui_actions): it changes only the polled mailbox's OWN
+    # rows, never another person's row - even one this poll is served (a voice card marked for this panel).
+    await update_ui_actions(
+        db, "status = 'failed', error_code = 'stale', error_message = 'Auto-expired: queued >1 hour without ack', "
+            "updated_at = NOW()",
+        owner=panel_user_id,
+        where_sql="panel_id = ? AND status = 'queued' AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'",
+        where_params=(panel_id,),
     )
     await db.commit()
 
-    # Skybridge voice cards are state replacement, not a backlog. If a page
-    # reload or lost ack leaves older cards queued, skip everything except the
-    # newest card for this panel so the surface cannot visually rewind.
-    await db.execute(
-        """UPDATE ui_actions
-           SET status = 'skipped', error_code = 'superseded',
-               error_message = 'Superseded by newer Skybridge voice card',
-               updated_at = NOW()
-           WHERE """ + served_to_poll_sql() + """
+    # Skybridge voice cards are state replacement, not a backlog. If a page reload or lost ack leaves older cards queued, the
+    # mailbox's OWN older cards are skipped (its own newest wins); another person's card is never written to. Which card the
+    # screen shows when several are served is decided below, at serve time, without touching anyone's row.
+    await update_ui_actions(
+        db, "status = 'skipped', error_code = 'superseded', error_message = 'Superseded by newer Skybridge voice card', "
+            "updated_at = NOW()",
+        owner=panel_user_id,
+        where_sql="""panel_id = ?
              AND requested_by = 'voice'
              AND action_type = 'show_card'
              AND status IN ('queued', 'running')
@@ -317,19 +318,19 @@ async def get_pending_ui_actions(
              AND created_at::timestamptz < (
                  SELECT MAX(created_at::timestamptz)
                  FROM ui_actions
-                 WHERE """ + served_to_poll_sql() + """
+                 WHERE user_id = ? AND panel_id = ?
                    AND requested_by = 'voice'
                    AND action_type = 'show_card'
                    AND status IN ('queued', 'running')
                    AND payload::jsonb->>'source' = 'voice:skybridge'
              )""",
-        served_to_poll_params(panel_id, panel_user_id) * 2,
+        where_params=(panel_id, panel_user_id, panel_id),
     )
     await db.commit()
 
     cursor = await db.execute(
-        """SELECT id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
-                  confirmation_token, retry_count, max_retries, created_at, updated_at
+        """SELECT id, user_id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
+                  confirmation_token, retry_count, max_retries, created_at, updated_at, requested_by
            FROM ui_actions
            WHERE """ + served_to_poll_sql() + """
              AND status IN ('queued', 'running')
@@ -339,19 +340,45 @@ async def get_pending_ui_actions(
     )
     rows = await cursor.fetchall()
     actions = []
+    newest: dict = {}
     for r in rows:
         item = dict(r)
         item["payload"] = json.loads(item["payload"] or "{}")
+        key = _newest_wins_kind(item)
+        if key is not None:
+            newest[key] = item["id"]          # rows come oldest first: the last one per kind is the newest
+    for r in rows:
+        item = dict(r)
+        item["payload"] = json.loads(item["payload"] or "{}")
+        key = _newest_wins_kind(item)
+        if key is not None and newest.get(key) != item["id"]:
+            continue                          # SERVE-time: an older voice card / navigate of the same kind is not shown now -
+                                              # nothing is written; it stays queued for its own owner's mailbox
+        item.pop("requested_by", None)
+        owner_of_row = item.pop("user_id", None)
         if isinstance(item["payload"], dict):
             item["payload"].pop("_voice_panel", None)   # the poll's own routing key, not the page's
         item["requires_confirmation"] = bool(item.get("requires_confirmation", 0))
-        if item.get("action_type") == "panel_announce" and not await _scoped_announce_ok(db, item, panel_id):
+        if item.get("action_type") == "panel_announce" and not await _scoped_announce_ok(db, item, panel_id, owner_of_row):
             continue
         actions.append(item)
     return {"actions": actions, "count": len(actions)}
 
 
-async def _scoped_announce_ok(db, item: dict, panel_id: str) -> bool:
+def _newest_wins_kind(item: dict):
+    """The "newest wins" kind of a served VOICE row (one screen shows one current card / page): a Skybridge card, a weather card,
+    a voice navigate. None = not state replacement (every one is served)."""
+    if item.get("requested_by") != "voice":
+        return None
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    if item.get("action_type") == "panel_navigate":
+        return "navigate"
+    if item.get("action_type") == "show_card":
+        return "card:" + str(payload.get("source") or payload.get("type") or "")
+    return None
+
+
+async def _scoped_announce_ok(db, item: dict, panel_id: str, owner: Optional[str] = None) -> bool:
     """A member-scoped ``panel_announce`` (``scope_member``, set by mcp_server's announce tool) is re-checked at DELIVERY: it
     can wait up to an hour in the queue. The member still fresh on THIS panel = their text; otherwise the household-safe line
     when the caller gave one, else the row is skipped. Presence unreadable = not there (fail closed). The scope keys never
@@ -373,12 +400,9 @@ async def _scoped_announce_ok(db, item: dict, panel_id: str) -> bool:
         payload["message"] = str(safe)
         return True
     try:
-        await db.execute(
-            """UPDATE ui_actions SET status = 'skipped', error_code = 'presence_lapsed',
-                   error_message = 'Member no longer at the panel', updated_at = NOW()
-               WHERE id = ?""",
-            (item.get("id"),),
-        )
+        await update_ui_actions(db, "status = 'skipped', error_code = 'presence_lapsed', "
+                                    "error_message = 'Member no longer at the panel', updated_at = NOW()",
+                                owner=str(owner or ""), row_id=item.get("id"))
         await db.commit()
     except Exception:  # noqa: BLE001 - still never delivered
         pass
@@ -445,13 +469,11 @@ async def ack_ui_action(
     retries = payload.get("retry_count")
     should_set_acked_at = status in {"success", "failed", "blocked"}
 
-    await db.execute(
-        """UPDATE ui_actions
-           SET status = ?, error_code = ?, error_message = ?, retry_count = COALESCE(?, retry_count),
-               updated_at = NOW(),
-               acked_at = CASE WHEN CAST(? AS boolean) THEN NOW() ELSE acked_at END
-           WHERE id = ? AND user_id = ?""",
-        (status, error_code, error_message, retries, should_set_acked_at, real_id, action_user_id),
+    await update_ui_actions(
+        db, "status = ?, error_code = ?, error_message = ?, retry_count = COALESCE(?, retry_count), updated_at = NOW(), "
+            "acked_at = CASE WHEN CAST(? AS boolean) THEN NOW() ELSE acked_at END",
+        (status, error_code, error_message, retries, should_set_acked_at),
+        owner=action_user_id, row_id=real_id,           # the row the owner / served-rule read above found, by its own owner
     )
     # Handler-reported real outcome (additive, P-W2.3): e.g. panel_announce's
     # honest TTS result ({"tts": "played"|"http_401"|...}). Bounded so a rogue
@@ -598,16 +620,8 @@ async def retry_ui_action(
     if item["retry_count"] >= item["max_retries"]:
         raise HTTPException(status_code=409, detail="Retry limit reached")
 
-    await db.execute(
-        """UPDATE ui_actions
-           SET status='queued',
-               retry_count = retry_count + 1,
-               error_code = NULL,
-               error_message = NULL,
-               updated_at = NOW()
-           WHERE id = ?""",
-        (action_id,),
-    )
+    await update_ui_actions(db, "status='queued', retry_count = retry_count + 1, error_code = NULL, error_message = NULL, "
+                                "updated_at = NOW()", owner=user_id, row_id=action_id)
     await append_ledger(
         db,
         action_id=action_id,
@@ -650,12 +664,7 @@ async def requeue_stale_actions(
     rows = await cursor.fetchall()
     action_ids = [r["id"] for r in rows]
     for r in rows:
-        await db.execute(
-            """UPDATE ui_actions
-               SET status='queued', retry_count=retry_count+1, updated_at=NOW()
-               WHERE id=?""",
-            (r["id"],),
-        )
+        await update_ui_actions(db, "status='queued', retry_count=retry_count+1, updated_at=NOW()", owner=user_id, row_id=r["id"])
         await append_ledger(
             db,
             action_id=r["id"],

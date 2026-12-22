@@ -63,7 +63,7 @@ class _Db:
             return _Cursor(rows=[])
         if "UPDATE ui_actions" in sql and "delivered_unacked" in sql:
             assert "status = 'success'" in sql and "error_message = ?" in sql
-            row_id, note = params
+            _owner, row_id, note = params            # update_ui_actions: (owner, id, where params)
             assert note == voice_tts._NAV_DELIVERED_NOTE
             target = next(r for r in ([self.prev] if self.prev else []) + self.older if r["id"] == row_id)
             if self.ack_lands_first:
@@ -110,7 +110,7 @@ async def test_an_unacked_previous_navigate_is_said_once_and_stamped(caplog):
     assert db.prev["error_code"] == "delivered_unacked"
     # It looks at THIS panel's previous voice navigate, never the one just sent.
     sql, params = db.selects[0]
-    assert params == ("panel-x", "guest", "panel-x", 120, "nav-now")   # served to this poll only (the mailbox: no owner given)
+    assert params == ("guest", "panel-x", "nav-now")   # the delivery's OWN mailbox only (none given: guest), never another's
     assert "requested_by = 'voice'" in sql and "action_type = 'panel_navigate'" in sql and "id != ?" in sql
 
 
@@ -203,7 +203,8 @@ async def _run_broadcast(monkeypatch, db, delivered):
 
     monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=get_db))
     monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
-                          served_to_poll_params=_REAL_UIO.served_to_poll_params))
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions))
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_Broadcaster()))
     result = {"handled": True, "spoken_summary": "Here it is.", "intent": {"domain": "weather", "action": "current"}, "cards": []}
     await voice_tts._broadcast_skybridge_ui("panel-x", result, utterance="show it", turn_key="turn-9", deliver_to=None)
@@ -225,9 +226,9 @@ async def test_the_voice_broadcast_checks_after_sending_and_sends_what_it_always
     # The check runs only after the frame has gone and the delivery was written: it cannot delay the navigate.
     assert db.events.index("broadcast") < db.events.index("ack_check")
     delivered = [e for e in db.events if e.startswith("delivered:")]
-    assert delivered == [f"delivered:{(voice_tts._NAV_DELIVERED_NOTE, 'row-panel_navigate')}"]
+    assert delivered == [f"delivered:{(voice_tts._NAV_DELIVERED_NOTE, 'guest', 'row-panel_navigate')}"]   # (note, owner, id)
     assert db.events.index(delivered[0]) < db.events.index("ack_check")
-    assert db.selects[0][1] == ("panel-x", "guest", "panel-x", 120, "row-panel_navigate")   # served to this poll only
+    assert db.selects[0][1] == ("guest", "panel-x", "row-panel_navigate")   # the delivery's own mailbox only
     assert len(_lines(caplog)) == 1
 
 
@@ -242,7 +243,7 @@ async def test_the_delivery_note_never_overwrites_an_ack_that_already_landed(mon
     with caplog.at_level(logging.DEBUG, logger=voice_tts.logger.name):
         await _run_broadcast(monkeypatch, db, delivered=1)
     where = " ".join(db.delivery_sql.split()).split("WHERE", 1)[1]
-    assert where.strip() == "id = ? AND acked_at IS NULL"
+    assert where.strip() == "user_id = ? AND id = ? AND (acked_at IS NULL)"   # owner-partitioned (update_ui_actions)
 
 
 @pytest.mark.asyncio
@@ -261,5 +262,5 @@ def test_the_ack_clears_the_delivery_note():
     import routers.ui_actions as ui_actions
 
     src = inspect.getsource(ui_actions.ack_ui_action)
-    assert "SET status = ?, error_code = ?, error_message = ?" in src
+    assert "status = ?, error_code = ?, error_message = ?" in src
     assert voice_tts._NAV_DELIVERED_NOTE == "Delivered over panel push"

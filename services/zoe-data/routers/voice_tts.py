@@ -1572,30 +1572,25 @@ async def _broadcast_weather_ui(
                 )
                 import ui_orchestrator as _uio_sup
 
-                # supersede only what this panel's poll would serve for this delivery: the same owner's rows, and another
-                # person's panel-marked card made within the reload window - never anyone else's older card
+                # "newest wins" within ONE owner only: this delivery supersedes the same mailbox's older voice rows on this
+                # panel, never another person's (the screen's choice among several people's cards is made at serve time)
                 _cur = await _db.execute(
                     """SELECT id, action_type, payload, idempotency_key
                        FROM ui_actions
-                       WHERE """ + _uio_sup.served_to_poll_sql() + """
+                       WHERE user_id = ? AND panel_id = ?
                          AND requested_by = 'voice'
                          AND status IN ('queued', 'running')""",
-                    _uio_sup.served_to_poll_params(panel_id, _panel_user_id),
+                    (_panel_user_id, panel_id),
                 )
                 _rows = await _cur.fetchall()
                 _superseded_at = datetime.now(timezone.utc).isoformat()
                 for _row in _rows:
                     if not _should_supersede_voice_weather_action(_row, nav_key, card_key):
                         continue
-                    await _db.execute(
-                        """UPDATE ui_actions
-                           SET status = 'skipped',
-                               error_code = 'superseded',
-                               error_message = 'Superseded by newer voice weather request',
-                               updated_at = ?
-                           WHERE id = ?""",
-                        (_superseded_at, _row["id"]),
-                    )
+                    await _uio_sup.update_ui_actions(
+                        _db, "status = 'skipped', error_code = 'superseded', "
+                             "error_message = 'Superseded by newer voice weather request', updated_at = ?",
+                        (_superseded_at,), owner=_panel_user_id, row_id=_row["id"])
             try:
                 from push import broadcaster
                 await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": nav_action})
@@ -1727,17 +1722,18 @@ async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str
     try:
         import ui_orchestrator as _uio_nav
 
-        # only rows this panel's poll would serve for ``mailbox`` (the delivery's own owner): never another person's older row
+        # only the delivery's OWN mailbox's earlier navigates on this panel: never another person's row
+        _owner = _voice_mailbox(mailbox)
         cur = await db.execute(
             """SELECT id, status, error_message, updated_at
                FROM ui_actions
-               WHERE """ + _uio_nav.served_to_poll_sql() + """
+               WHERE user_id = ? AND panel_id = ?
                  AND requested_by = 'voice'
                  AND action_type = 'panel_navigate'
                  AND id != ?
                ORDER BY created_at DESC
                LIMIT 5""",
-            (*_uio_nav.served_to_poll_params(panel_id, _voice_mailbox(mailbox)), current_action_id),
+            (_owner, panel_id, current_action_id),
         )
         # The newest earlier navigate that is still only "delivered" AND past the grace: one still inside the grace is
         # skipped, not forgotten (a later turn looks again), and an older stuck one behind it is still found.
@@ -1755,13 +1751,10 @@ async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str
             return False
         # Conditional: an ack that lands between the read above and this write must win, so the stamp applies only while
         # the row still carries the delivered note.
-        upd = await db.execute(
-            """UPDATE ui_actions
-               SET error_code = 'delivered_unacked',
-                   error_message = 'Delivered over panel push; the page never acknowledged it'
-               WHERE id = ? AND status = 'success' AND error_message = ?""",
-            (row["id"], _NAV_DELIVERED_NOTE),
-        )
+        upd = await _uio_nav.update_ui_actions(
+            db, "error_code = 'delivered_unacked', error_message = 'Delivered over panel push; the page never acknowledged it'",
+            owner=_owner, row_id=row["id"], where_sql="status = 'success' AND error_message = ?",
+            where_params=(_NAV_DELIVERED_NOTE,))
         if int(getattr(upd, "rowcount", 1) or 0) == 0:
             return False
         logger.warning("PANEL_NAV_UNACKED panel=%s age_s=%d", panel_id, -1 if age is None else int(age))
@@ -1844,30 +1837,25 @@ async def _broadcast_skybridge_ui(
             try:
                 import ui_orchestrator as _uio_sup
 
-                # supersede only what this panel's poll would serve for this delivery: the same owner's rows, and another
-                # person's panel-marked card made within the reload window - never anyone else's older card
+                # "newest wins" within ONE owner only: this delivery supersedes the same mailbox's older voice rows on this
+                # panel, never another person's (the screen's choice among several people's cards is made at serve time)
                 _cur = await _db.execute(
                     """SELECT id, action_type, payload, idempotency_key
                        FROM ui_actions
-                       WHERE """ + _uio_sup.served_to_poll_sql() + """
+                       WHERE user_id = ? AND panel_id = ?
                          AND requested_by = 'voice'
                          AND status IN ('queued', 'running')""",
-                    _uio_sup.served_to_poll_params(panel_id, _panel_user_id),
+                    (_panel_user_id, panel_id),
                 )
                 _rows = await _cur.fetchall()
                 _superseded_at = datetime.now(timezone.utc).isoformat()
                 for _row in _rows:
                     if not _should_supersede_voice_skybridge_action(_row, nav_key, card_key):
                         continue
-                    await _db.execute(
-                        """UPDATE ui_actions
-                           SET status = 'skipped',
-                               error_code = 'superseded',
-                               error_message = 'Superseded by newer Skybridge voice request',
-                               updated_at = ?
-                           WHERE id = ?""",
-                        (_superseded_at, _row["id"]),
-                    )
+                    await _uio_sup.update_ui_actions(
+                        _db, "status = 'skipped', error_code = 'superseded', "
+                             "error_message = 'Superseded by newer Skybridge voice request', updated_at = ?",
+                        (_superseded_at,), owner=_panel_user_id, row_id=_row["id"])
             except Exception as _sup_exc:
                 logger.warning(
                     "voice skybridge stale ui_actions supersede UPDATE failed for panel=%s user=%s — old queued actions may replay (non-fatal): %s",
@@ -1885,16 +1873,12 @@ async def _broadcast_skybridge_ui(
             if nav_delivered:
                 # Only while the page has not answered: a fast ack that lands while the broadcast is still going out
                 # has already written the row, and this delivery note must not overwrite it.
-                await _db.execute(
-                    """UPDATE ui_actions
-                       SET status = 'success',
-                           error_code = NULL,
-                           error_message = ?,
-                           updated_at = NOW(),
-                           acked_at = NOW()
-                       WHERE id = ? AND acked_at IS NULL""",
-                    (_NAV_DELIVERED_NOTE, nav_message["action_id"]),
-                )
+                import ui_orchestrator as _uio_note
+
+                await _uio_note.update_ui_actions(
+                    _db, "status = 'success', error_code = NULL, error_message = ?, updated_at = NOW(), acked_at = NOW()",
+                    (_NAV_DELIVERED_NOTE,), owner=_panel_user_id, row_id=nav_message["action_id"],
+                    where_sql="acked_at IS NULL")
                 await _db.commit()
                 await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]), _panel_user_id)
             break

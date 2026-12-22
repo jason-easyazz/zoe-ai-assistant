@@ -47,7 +47,7 @@ class _AckDb:
         if "UPDATE ui_actions" in u:
             self.updated.append((sql, params))
             assert "CAST(? AS boolean)" in sql
-            assert params[-2:] == ("action-1", row_user(self.row))
+            assert params[-2:] == (row_user(self.row), "action-1")        # update_ui_actions: (..., owner, id)
             return _Cursor()
         if "INSERT INTO ui_action_ledger" in u:
             self.ledger.append((sql, params))
@@ -180,7 +180,8 @@ async def test_pending_actions_skips_superseded_skybridge_voice_cards(monkeypatc
     )
     assert "payload::jsonb->>'source' = 'voice:skybridge'" in cleanup_sql
     # panel first; the poller's own mailbox, or a voice delivery marked for this panel (whoever it is filed under)
-    assert cleanup_params == ("zoe-touch-pi", "guest", "zoe-touch-pi", 120, "zoe-touch-pi", "guest", "zoe-touch-pi", 120)
+    # owner-partitioned: the poller's OWN mailbox's older cards, superseded by its own newest (update_ui_actions: owner first)
+    assert cleanup_params == ("guest", "zoe-touch-pi", "guest", "zoe-touch-pi")
     assert result["count"] == 1
     assert result["actions"][0]["id"] == "new-card"
     assert db.commits == 2

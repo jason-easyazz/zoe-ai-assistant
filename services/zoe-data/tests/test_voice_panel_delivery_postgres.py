@@ -196,21 +196,21 @@ def test_a_row_marked_for_one_panel_is_never_served_to_another(world):
     assert w.poll(P2, _device(P2, HOLDER))["actions"] == []
 
 
-def test_the_supersede_keeps_only_the_newest_card_per_panel_across_owners(world):
+def test_two_peoples_cards_the_screen_shows_the_newest_and_neither_row_is_written(world):
     w = world
     w.deliver(P1, CHILD, "first", summary="First.")
     w.deliver(P1, HOLDER, "second", summary="Second.")                 # a newer card for the same panel, another owner
     rows = _card_rows(w, P1)
-    assert [r["user_id"] for r in rows] == [CHILD, HOLDER]
-    assert [r["status"] for r in rows] == ["skipped", "queued"], rows  # the delivery's own panel-wide supersede
+    assert [(r["user_id"], r["status"]) for r in rows] == [(CHILD, "queued"), (HOLDER, "queued")]   # no cross-owner write
     w.deliver(P2, CHILD, "other-panel")                                # another panel's card is not touched by P1's
     assert [r["status"] for r in _card_rows(w, P2)] == ["queued"]
     got = w.poll(P1, _device(P1, HOLDER))
     assert [a["payload"]["data"]["summary"] for a in got["actions"] if a["action_type"] == "show_card"] == ["Second."]
+    assert [(r["user_id"], r["status"]) for r in _card_rows(w, P1)] == [(CHILD, "queued"), (HOLDER, "queued")]   # still
 
 
-def test_the_poll_supersede_also_works_across_owners(world):
-    """The poll's own cleanup (rows the delivery's supersede could not see, e.g. two still queued): only the newest card."""
+def test_the_poll_supersede_works_within_one_owner(world):
+    """The poll's own cleanup (rows the delivery's supersede could not see, e.g. two still queued): the mailbox's OWN newest."""
     w = world
 
     async def raw(user, key, summary, age_s):
@@ -224,11 +224,11 @@ def test_the_poll_supersede_also_works_across_owners(world):
                  json.dumps({"source": "voice:skybridge", "data": {"summary": summary}, "_voice_panel": P1}), age_s))
             await db.commit()
 
-    w.run(raw(CHILD, "a", "Older.", 30))
+    w.run(raw(HOLDER, "a", "Older.", 30))
     w.run(raw(HOLDER, "b", "Newer.", 5))
     got = w.poll(P1, _device(P1, HOLDER))
     assert [a["payload"]["data"]["summary"] for a in got["actions"]] == ["Newer."], got
-    assert [r["status"] for r in _card_rows(w, P1)] == ["skipped", "queued"]
+    assert [r["status"] for r in _card_rows(w, P1)] == ["skipped", "queued"]           # same owner: superseded, as today
 
 
 def test_another_persons_marked_row_is_served_only_inside_the_reload_window(world):
@@ -386,3 +386,63 @@ def test_the_same_owners_older_card_is_superseded_as_today(world):
     w.run(_age_rows(w, 600))
     w.deliver(P1, CHILD, "second", summary="Second.")
     assert [(r["user_id"], r["status"]) for r in _card_rows(w, P1)] == [(CHILD, "skipped"), (CHILD, "queued")]
+
+
+
+# -- A's old row + B's new row of the same kind: the screen shows B's, A's row is never written -------------------------------
+
+_KINDS = {
+    "skybridge": ("show_card", {"source": "voice:skybridge", "type": "skybridge", "data": {"summary": "S"}}),
+    "weather": ("show_card", {"type": "weather", "data": {"summary": "W"}}),
+    "navigate": ("panel_navigate", {"url": "/touch/home.html?domain=weather", "label": "L"}),
+}
+
+
+async def _raw(w, user, kind, key, age_s, marked):
+    import json
+
+    action_type, payload = _KINDS[kind]
+    payload = dict(payload, **({"_voice_panel": P1} if marked else {}), tag=key)
+    rid = uuid.uuid4().hex[:16]
+    async with w.ctx() as db:
+        await db.execute(
+            "INSERT INTO ui_actions (id, user_id, panel_id, idempotency_key, action_type, payload, status, requested_by, created_at,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, 'queued', 'voice', (NOW() - (?::int * INTERVAL '1 second'))::TEXT,"
+            " (NOW() - (?::int * INTERVAL '1 second'))::TEXT)",
+            (rid, user, P1, key, action_type, json.dumps(payload), age_s, age_s))
+        await db.commit()
+    return rid
+
+
+def _row(w, rid):
+    return w.fetch("SELECT * FROM ui_actions WHERE id = $1", rid)[0]
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_a_new_speakers_row_never_changes_an_older_row_of_the_panel_owner(world, kind):
+    w = world
+    a_old = w.run(_raw(w, HOLDER, kind, "a-old", 600, marked=True))     # A (the panel's mailbox): queued, older than the window
+    b_new = w.run(_raw(w, CHILD, kind, "b-new", 5, marked=True))        # B: a recent voice delivery marked for this panel
+    before = _row(w, a_old)
+    got = w.poll(P1, _device(P1, HOLDER))["actions"]
+    assert [a["id"] for a in got] == [b_new], got                        # the screen gets B's - only the newest of that kind
+    assert a_old not in [a["id"] for a in got]
+    assert _row(w, a_old) == before                                      # A's row: byte-identical (status, every timestamp)
+    assert _row(w, b_new)["status"] == "queued"
+    assert w.ack(b_new, _device(P1, HOLDER), P1)["status"] == "ok"       # the screen showed B's
+    again = w.poll(P1, _device(P1, HOLDER))["actions"]
+    assert [a["id"] for a in again] == [a_old], again                    # A's own card is still served to A's mailbox
+    assert _row(w, a_old) == before
+
+
+def test_expiry_by_age_still_applies_to_every_owner_through_their_own_mailbox(world):
+    w = world
+    a_stale = w.run(_raw(w, HOLDER, "skybridge", "a-stale", 7200, marked=False))
+    b_stale = w.run(_raw(w, CHILD, "skybridge", "b-stale", 7200, marked=True))
+    b_before = _row(w, b_stale)
+    assert w.poll(P1, _device(P1, HOLDER))["actions"] == []
+    assert _row(w, a_stale)["status"] == "failed" and _row(w, a_stale)["error_code"] == "stale"   # A's: expired by A's poll
+    assert _row(w, b_stale) == b_before                                                          # B's: not A's poll's to change
+    w.run(_sign_in(w, P1, CHILD))
+    assert w.poll(P1, _device(P1, CHILD))["actions"] == []
+    assert _row(w, b_stale)["status"] == "failed"                                                # B's: expired by B's own poll

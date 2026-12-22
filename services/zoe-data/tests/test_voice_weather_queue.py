@@ -143,7 +143,8 @@ async def test_request_auth_ui_includes_skybridge_card_metadata(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=get_db))
     monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
-                          served_to_poll_params=_REAL_UIO.served_to_poll_params))
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions))
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=types.SimpleNamespace(broadcast=broadcast)))
 
     delivered = await voice_tts._request_auth_ui(
@@ -273,7 +274,7 @@ class _Db:
         if "FROM ui_actions" in sql:
             return _Cursor(rows=self.voice_rows)
         if "UPDATE ui_actions" in sql:
-            updated_id = params[1] if len(params) > 1 else params[0]
+            updated_id = params[-1]                  # update_ui_actions: (set params..., owner, id)
             self.updated_ids.append(updated_id)
             self.events.append(f"updated:{updated_id}")
             return _Cursor()
@@ -311,7 +312,8 @@ async def test_broadcast_weather_ui_supersedes_stale_rows_after_deduped_enqueue(
         sys.modules,
         "ui_orchestrator",
         types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
-                          served_to_poll_params=_REAL_UIO.served_to_poll_params),
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -368,7 +370,8 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         sys.modules,
         "ui_orchestrator",
         types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
-                          served_to_poll_params=_REAL_UIO.served_to_poll_params),
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -407,8 +410,8 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         for sql, params in db.executed
         if "FROM ui_actions" in sql and "requested_by = 'voice'" in sql and "status IN ('queued', 'running')" in sql
     ]
-    # the panel's voice cards are state replacement for THAT panel, whoever each was filed under (the turn's own speaker)
-    assert cleanup_selects == [("panel-1", "panel-user", "panel-1", 120)]   # this delivery's own mailbox + marked-in-window
+    # newest wins within ONE owner: the delivery supersedes only its own mailbox's older rows on this panel
+    assert cleanup_selects == [("panel-user", "panel-1")]   # newest-wins within this delivery's OWN mailbox only
     assert enqueue_calls[1]["payload"]["type"] == "skybridge"
     assert enqueue_calls[1]["payload"]["card"] == card
     assert enqueue_calls[1]["payload"]["result"] == result
@@ -466,7 +469,8 @@ async def test_broadcast_skybridge_ui_skips_supersession_when_card_id_missing(mo
         sys.modules,
         "ui_orchestrator",
         types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
-                          served_to_poll_params=_REAL_UIO.served_to_poll_params),
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params,
+                          update_ui_actions=_REAL_UIO.update_ui_actions),
     )
     monkeypatch.setitem(
         sys.modules,

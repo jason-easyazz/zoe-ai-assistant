@@ -298,7 +298,7 @@ async def test_guest_pending_never_serves_stale_owner_queue(monkeypatch):
     ]
     assert ui_action_writes, "expected the pending-path cleanup UPDATEs to run"
     for _sql, params in ui_action_writes:
-        assert params[1] == "guest"                  # (panel, the poller's mailbox, the panel's voice mark, ...)
+        assert params[0] == "guest"                  # update_ui_actions: the owner (the poller's mailbox) leads the WHERE
         assert "jason" not in params
 
 
@@ -397,7 +397,7 @@ async def test_guest_can_ack_own_guest_owned_action(monkeypatch):
     assert result == {"status": "ok", "action_id": "act-1", "state": "success"}
     assert len(db.updated) == 1
     # The UPDATE is scoped to the action's own user_id ('guest').
-    assert db.updated[0][1][-1] == "guest"
+    assert db.updated[0][1][-2:] == ("guest", "act-1")      # update_ui_actions: (..., owner, id)
     assert len(db.ledger) == 1
     assert db.commits == 1
 
