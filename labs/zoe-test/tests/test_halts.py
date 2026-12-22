@@ -31,8 +31,8 @@ def _all_subclasses(cls):
 
 HALTING = sorted(_all_subclasses(halts.HaltRun), key=lambda c: c.__name__)
 EXPECTED = {"HouseholdWriteSuspected": 4, "UnjudgeableReply": 4, "SealError": 3, "ResultsCorrupt": 2,
-            "InputShapeError": 2, "LiveRunsRefused": 6, "RequestRefused": 7}
-assert len(HALTING) == len(EXPECTED) == 7, "the parametrised halting list is built at import: it must not be empty"
+            "InputShapeError": 2, "LiveRunsRefused": 6, "RequestRefused": 7, "HouseholdWriteByState": 4}
+assert len(HALTING) == len(EXPECTED) == 8, "the parametrised halting list is built at import: it must not be empty"
 
 
 def test_the_halting_exceptions_are_exactly_these():
@@ -58,7 +58,7 @@ class Fake:
                 raise self.exc("raised inside cleanup")
             return 200, shapes.forget(shapes.user_in(url), removed=0)
         if path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         return 200, shapes.packet("")
 
 

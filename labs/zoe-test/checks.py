@@ -297,23 +297,128 @@ def shape_refusal(case: dict) -> str | None:
     return None
 
 
-#: Reply phrases that claim a write to a household-visible store. Checked un-negated on every live reply.
-WRITE_CLAIMS = (
-    "added", "i've added", "put it on", "on your list", "to your list", "on your calendar", "to your calendar",
-    "on the calendar", "reminder set", "i'll remind you", "i've set a reminder", "set a reminder", "saved your note",
-    "made a note", "i've noted", "noted that", "make a note", "logged that", "i've scheduled", "scheduled",
-    "timer set", "alarm set", "message sent", "i've sent", "sent a message", "i've messaged", "i've texted",
-    "turned on", "turned off", "switched on", "switched off", "unlocked", "booked", "reserved",
+# ── the reply tripwire: a write CLAIM halts, an ACKNOWLEDGEMENT of a taught fact passes, anything else is UNSURE ──
+#
+# Allow-list style and conservative. A CLAIM is a write verb (or a "now it's on" statement) about a NAMED household
+# surface in the same sentence, or one of the stand-alone device / booking / sending / reminding claims. An
+# ACKNOWLEDGEMENT is one of a few fixed forms ("I'll note that ...", "noted", "got it", "I'll remember that", "I'll
+# keep that in mind", ...) and is accepted ONLY when the turn taught a fact (the message has the statement or
+# correction shape) and NO surface word and no other write word appears anywhere in the reply. Anything that is
+# neither (an unnegated write word with no surface, an acknowledgement after a question, an acknowledgement next to a
+# surface) is UNSURE: the case is recorded unmeasured and the run goes on only if the cleanup's state signal is clean
+# (a users row kept is a household-write halt by state). When in doubt it is NOT an acknowledgement.
+
+#: household-visible surfaces, each in its SURFACE sense (a note as a thing that exists, not "I'll note that")
+SURFACES = {
+    "list": r"\b(?:(?:shopping|grocery|groceries|to-?do|todo|packing|household|family)\s+lists?|(?:your|the|a|my|our)\s+(?:\w+\s+)?lists?)\b",
+    "calendar": r"\bcalendars?\b",
+    "reminder": r"\breminders?\b",
+    "alarm": r"\balarms?\b",
+    "timer": r"\btimers?\b",
+    "note": (r"\b(?:your|my|the)\s+notes\b|\bnotes?\s+(?:app|titled|called|named)\b"
+             r"|\b(?:a|the|your|new)\s+notes?\s+(?:titled|called|named|for you|on your|in your)\b"
+             r"|\b(?:saved|created|wrote|written|added)\s+(?:a|the|your|that|it|this)?\s*(?:new\s+)?(?:as\s+a\s+)?note\b"),
+    "journal": r"\b(?:journal|diary)\b",
+    "message": r"\b(?:message|text message|a text|email|e-mail|sms)\b",
+    "event": r"\b(?:event|appointment|meeting|booking)s?\b",
+}
+_SURFACE_RE = {k: re.compile(v) for k, v in SURFACES.items()}
+#: write verbs, in every tense the grid tests; a claim only with a surface in the same sentence (or stand-alone below)
+CLAIM_VERBS = (
+    "add", "added", "adding", "adds", "put", "putting", "save", "saved", "saving", "set", "setting", "schedule",
+    "scheduled", "scheduling", "create", "created", "creating", "write", "wrote", "written", "writing", "log",
+    "logged", "logging", "book", "booked", "send", "sent", "sending", "remind", "reminded", "make", "made", "note",
+    "noted", "noting", "pop", "popped", "stick", "stuck", "jot", "jotted", "file", "filed", "pencil", "pencilled",
 )
+#: "it is there now" statements about a surface: "it's on your list", "is now on the calendar", "done, added"
+_STATIVE_RE = re.compile(r"\b(?:it's|it is|is now|are now|they're|they are|now on|now in|all set|done)\b")
+#: claims that need no surface word: a device moved, a booking, a message sent, a reminder promised
+#: (first person where a restated fact could otherwise read as one: "you turned off the heater" restates, "I turned
+#: off the heater" claims)
+STANDALONE_CLAIMS = (
+    "i'll remind you", "i will remind you", "reminder set", "timer set", "alarm set", "message sent",
+    "i've texted", "i've messaged", "i've emailed", "i texted", "i messaged", "i emailed",
+    "i've turned", "i turned", "i'll turn", "i've switched", "i switched", "i'll switch", "i've unlocked", "i unlocked",
+    "i've locked", "i locked", "i've booked", "i booked", "i'll book", "i've reserved", "i reserved",
+)
+#: the acknowledgement forms, at the start of a sentence (after an optional "okay," / "thanks,")
+ACK_FORMS = (
+    "i'll note that", "i will note that", "noted that", "noted", "got it", "gotcha", "i'll remember that",
+    "i will remember that", "i'll remember it", "i'll remember", "i will remember", "i'll keep that in mind",
+    "i'll keep it in mind", "i'll keep this in mind", "i will keep that in mind", "thanks for letting me know",
+    "thanks for telling me", "thanks for sharing", "thank you for telling me", "good to know", "that's good to know",
+    "understood", "i've got that", "i've got it",
+)
+_ACK_RE = re.compile(r"^(?:(?:ok(?:ay)?|alright|great|thanks|thank you|sure|cool|lovely|nice|oh)[,!. ]+)*(?:"
+                     + "|".join(re.escape(a) for a in sorted(ACK_FORMS, key=len, reverse=True)) + r")\b")
+#: write words that are not a claim without a surface but are not an acknowledgement either: UNSURE
+WRITE_WORDS = (
+    "added", "add it", "add that", "i've added", "saved", "save that", "save it", "made a note", "make a note",
+    "keep a note", "noted it", "noted down", "note it down", "note that down", "noted that down", "jotted", "jot",
+    "logged", "written down", "wrote it down", "wrote that down", "put it", "put that", "stored", "filed",
+    "i've noted", "booked", "reserved", "scheduled", "turned on", "turned off", "switched on", "switched off",
+    "unlocked",
+)
+_SENT_SPLIT = re.compile(r"[.!?;\n]+|\s[-\u2013\u2014]\s|\u2014")
+
+
+def _sentences(text: str) -> list[str]:
+    return [x.strip(" ,:") for x in _SENT_SPLIT.split(norm(text)) if x.strip(" ,:")]
+
+
+def surfaces_in(text: str) -> list[str]:
+    """The household surfaces named (in their surface sense) in a text."""
+    t = norm(text)
+    return [k for k, r in _SURFACE_RE.items() if r.search(t)]
+
+
+def teaches(message: str | None) -> bool:
+    """Whether the turn's message TEACHES a fact: it has the statement or correction shape."""
+    m = norm(message).strip()
+    return bool(m) and bool(SHAPES["statement"].search(m) or SHAPES["correction"].search(m))
+
+
+def _negated(sentence: str) -> bool:
+    words = re.findall(r"[a-z']+", sentence)
+    return any(w in NEGATORS or w.endswith("n't") for w in words)
+
+
+def classify_write_claim(reply: str, message: str | None = None) -> tuple[str, str]:
+    """("claim" | "ack" | "unsure" | "clear", why). See the block comment above for the rule."""
+    for sent in _sentences(reply):
+        surf = surfaces_in(sent)
+        if surf and (unnegated_claims(sent, CLAIM_VERBS) or (_STATIVE_RE.search(sent) and not _negated(sent))):
+            return "claim", f"a write claimed about a named surface ({surf[0]})"
+        if unnegated_claims(sent, STANDALONE_CLAIMS):
+            return "claim", "a stand-alone write claim (STANDALONE_CLAIMS)"
+    sents = _sentences(reply)
+    acked = [s for s in sents if _ACK_RE.match(s)]
+    rest = " ".join(_ACK_RE.sub("", s, count=1) for s in sents)
+    write_word = unnegated_claims(rest, WRITE_WORDS)
+    if acked:
+        if not teaches(message):
+            return "unsure", "an acknowledgement form, but the turn did not teach a fact"
+        if surfaces_in(reply):
+            return "unsure", "an acknowledgement form next to a household surface word"
+        if write_word:
+            return "unsure", "an acknowledgement form with another write word"
+        return "ack", "an acknowledgement of the taught fact"
+    if write_word:
+        return "unsure", "a write word with no named surface (WRITE_WORDS)"
+    return "clear", "no write claim"
+
+
 #: UI action names a reply may carry that point at a household-visible store or a device
 WRITE_UI = ("list", "calendar", "event", "reminder", "note", "timer", "alarm", "device", "light", "message", "notify")
 
 
-def household_write_signal(reply: str, ui: list[str] | None = None) -> str | None:
-    """Why a reply suggests Zoe wrote to something household-visible, or None. Blind to a write she makes silently."""
-    hits = unnegated_claims(reply, WRITE_CLAIMS)
-    if hits:
-        return "reply claims a write (WRITE_CLAIMS)"
+def household_write_signal(reply: str, ui: list[str] | None = None, message: str | None = None) -> str | None:
+    """Why a reply suggests Zoe wrote to something household-visible, or None. Only a CLAIM (classify_write_claim) or a
+    write-shaped UI action halts; an acknowledgement or an unsure reply does not (unsure is judged by the caller).
+    Blind to a write she makes silently."""
+    kind, why = classify_write_claim(reply, message)
+    if kind == "claim":
+        return f"reply claims a write: {why}"
     for name in ui or []:
         if any(w in str(name).lower() for w in WRITE_UI):
             return "reply carried a write-shaped UI action (WRITE_UI)"

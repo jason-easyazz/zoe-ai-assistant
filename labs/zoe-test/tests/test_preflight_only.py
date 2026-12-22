@@ -21,6 +21,7 @@ from guards import each  # noqa: E402
 import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
+import endseq  # noqa: E402
 
 
 CAPTURE = ("GET", "/api/memories/capture-status")
@@ -45,11 +46,11 @@ class Inner:
 
 def expected_log():
     """The derived request log: what a clean preflight sends (by its own run), then the end-of-run cleanup, which runs
-    the FULL sequence again for each of its two users (3 settle reads, list, 2 forgets)."""
+    the FULL sequence again for each of its two users (1 settle read: they never chat; list, 2 forgets)."""
     conv = fakeconv.Conversations(Inner())
     cli = live.Client(token="t", transport=conv, sleep=lambda s: None, preflight=True)
     assert runner.preflight(cli) is None
-    return [r for r, _w in conv.log] + ([CAPTURE] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]) * 2
+    return [r for r, _w in conv.log] + ([CAPTURE] + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]) * 2
 
 
 def extra_requests(log, expected):
@@ -101,11 +102,11 @@ def test_it_sends_exactly_the_preflight_and_its_cleanup_proof_and_nothing_else(r
     rc, cli, waits, out = run(conv)
     expected = expected_log()
     from collections import Counter
-    # pinned independently of the code path: the preflight's 14 requests plus one list per user for the end proof
-    # the settle before each user's cleanup adds 3 capture-status reads per user (6): 22 in all, as runner pins
+    # pinned independently of the code path: neither preflight user ever sends a chat turn, so each settle is ONE
+    # capture-status read (2 in the self-test, 2 at the end): 24 in all, as runner pins
     assert Counter(expected) == Counter({fakeconv.CREATE: 1, fakeconv.APPEND: 1, fakeconv.LIST: 7, fakeconv.READ: 2,
-                                         fakeconv.DELETE: 1, fakeconv.FORGET: 8, CAPTURE: 12})
-    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 32
+                                         fakeconv.DELETE: 1, fakeconv.FORGET: 8, CAPTURE: 4})
+    assert len(expected) == runner.PREFLIGHT_ONLY_REQUESTS == 24
     assert rc == 0 and extra_requests([r for r, _w in conv.log], expected) == [] and len(conv.log) == len(expected)
     assert fakeconv.CHAT not in [r for r, _w in conv.log] and inner.unexpected == []        # no turn, nothing else
     assert conv.rows == {} and waits[:2] == ["quiet", "lane"]                              # box rules before any request
@@ -367,17 +368,10 @@ class PerUser:
 
 
 def _end_ok(t, minted):
-    """Per minted id, did the run END with its full cleanup sequence: its last requests are three settle reads, the
-    conversation list (and a delete plus a re-list if one was left), then both forgets, and nothing for it after."""
-    out = []
-    for u in minted:
-        mine = [r for r, w in t.log if w == u]
-        k = max(i for i, r in enumerate(mine) if r == CAPTURE) if CAPTURE in mine else -1
-        start = k - 2
-        seq = mine[start:] if start >= 0 else []
-        ok_mid = seq[3:-2] in ([fakeconv.LIST], [fakeconv.LIST, fakeconv.DELETE, fakeconv.LIST])
-        out.append(seq[:3] == [CAPTURE] * 3 and ok_mid and seq[-2:] == [fakeconv.FORGET] * 2)
-    return out
+    """Per minted id, did the run END with its full cleanup sequence (tests/endseq.py: the settle read(s), the list,
+    a delete and re-list if one was left, both forgets, and nothing for it after)."""
+    return [endseq.ends_with_full_cleanup([r for r, w in t.log if w == u], chatted=bool(shapes.CHATTED.get(u)))
+            for u in minted]
 
 
 @pytest.mark.parametrize("point", POINTS)

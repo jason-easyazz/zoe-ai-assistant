@@ -18,6 +18,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import canaries  # noqa: E402
+import endseq  # noqa: E402
 import fakeconv  # noqa: E402
 import fakeservice  # noqa: E402
 from guards import each  # noqa: E402
@@ -57,16 +58,10 @@ class Proc:
 
 
 def _end_ok(fake):
-    """Each minted id ENDS with the full sequence: 3 settle reads, list (+ delete, list if one was left), 2 forgets."""
-    cap, lst, dele, fgt = (list(r) for r in (("GET", "/api/memories/capture-status"), fakeconv.LIST,
-                                               fakeconv.DELETE, fakeconv.FORGET))
-    ok = []
-    for u in fake["minted"]:
-        mine = [r for r, w in fake["log"] if w == u]
-        k = max((i for i, r in enumerate(mine) if r == cap), default=-1)
-        seq = mine[k - 2:] if k >= 2 else []
-        ok.append(seq[:3] == [cap] * 3 and seq[3:-2] in ([lst], [lst, dele, lst]) and seq[-2:] == [fgt, fgt])
-    return ok
+    """Each minted id ENDS with the full sequence (tests/endseq.py): the settle read(s) (one for a user that never
+    chatted, two for one that did), the list (+ delete, list if one was left), both forgets."""
+    return [endseq.ends_with_full_cleanup([r for r, w in fake["log"] if w == u], chatted=u in fake["chatted"])
+            for u in fake["minted"]]
 
 
 def _cleaned(fake):

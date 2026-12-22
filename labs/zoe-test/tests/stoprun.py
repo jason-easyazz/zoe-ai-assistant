@@ -162,12 +162,17 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
     common = {"sealed": str(sealed), "manifest": str(man), "out": str(d / "out")}
     ns = runner.argparse.Namespace(**common, preflight_only=True) if mode == "preflight_only" else \
         runner.argparse.Namespace(**common, families="c", label="t", ids=None, limit=0, public=None)
+    built = []
+
+    def make():
+        built.append(live.Client(token="t", transport=transport, sleep=lambda s: None, preflight=True))
+        return built[-1]
     try:
-        return runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=transport,
-                                                                       sleep=lambda s: None, preflight=True))
+        return runner.cmd_run(ns, client_factory=make)
     finally:
+        chatted = sorted(u for c in built for u, ss in c.sent_sessions.items() if ss)
         (d / "fake.json").write_text(json.dumps({"log": [[list(r) if r else None, w] for r, w in svc.log],
-                                                 "minted": minted, "left": svc.left(minted),
+                                                 "minted": minted, "left": svc.left(minted), "chatted": chatted,
                                                  "output_failed": live.OUTPUT_FAILED}))
 
 

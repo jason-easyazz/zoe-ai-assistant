@@ -120,7 +120,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   even ids; the test reads only its own made-up user's memory.
 - Never fall back to reading shared data to look for a row Zoe may have written; never widen the allowed shapes, weaken
   the write shapes or the reply tripwire to let a case run; never drop the scorecard's "What this test cannot see"
-  section.
+  section. The tripwire's acknowledgement allow-list (`checks.ACK_FORMS`) may only grow with a must-halt grid that
+  still halts every surface x claim tense x frame, the ambiguous-forms table decided in the test, and the negative
+  controls (an always-acknowledge rule lets a real list add through; the old rule halts the acknowledgement set).
+  An unclassifiable reply is UNSURE (unmeasured), never an acknowledgement; a users row kept after a clean cleanup is
+  a household-write halt by state (`household_write_by_state`, exit 4), never a plain cleanup failure.
 - Never drive a refused kind on the real box, never turn the deny list into a setting; never use a real member's id;
   never read `.env` or print a token.
 - Never wire this lab into a service, unit, timer, Docker image or CI job.

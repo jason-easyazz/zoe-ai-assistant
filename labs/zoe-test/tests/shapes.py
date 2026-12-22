@@ -168,3 +168,15 @@ def messages(rows: list[dict]) -> dict:
 
 def deleted() -> dict:
     return {"status": "ok"}
+
+
+#: users the client sent a chat turn as, in this test (tests/conftest.py records them at Client.chat and resets it)
+CHATTED: dict = {}
+
+
+def capture_seen(url: str) -> dict:
+    """A capture-status reply as the service gives it: started == completed == the chat turns this user sent (a user
+    that never chatted reads 0 / 0, because only a chat turn schedules a capture)."""
+    u = user_in(url)
+    n = CHATTED.get(u, 0)
+    return capture_status(u, started=n, completed=n)

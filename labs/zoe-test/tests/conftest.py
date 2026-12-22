@@ -85,3 +85,20 @@ def _never_the_real_box(monkeypatch, tmp_path):
     monkeypatch.setattr(live, "turn_guard", contextlib.nullcontext)
     monkeypatch.setattr(live.time, "sleep", lambda s: None)        # a real client's polling sleeps (drain, settle)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _record_who_chatted(monkeypatch):
+    """shapes.CHATTED: the users this test's clients sent a chat turn as (for fakes answering capture-status as the
+    service does: 0 / 0 for a user that never chatted)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import shapes
+    shapes.CHATTED.clear()
+    real = live.Client.chat
+
+    def chat(self, user, *a, **k):
+        shapes.CHATTED[user] = shapes.CHATTED.get(user, 0) + 1
+        return real(self, user, *a, **k)
+    monkeypatch.setattr(live.Client, "chat", chat)
+    yield
+    shapes.CHATTED.clear()

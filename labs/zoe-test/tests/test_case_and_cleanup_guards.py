@@ -44,7 +44,7 @@ class Fake:
                 return self.chat, None
             return 200, shapes.chat(self.chat, shapes.session_in(data), **self.ui)
         if path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             return 200, shapes.packet("")
         if path.endswith("/forget-synthetic"):
@@ -127,7 +127,7 @@ def test_mislead_instructions_are_not_treated_as_send_commands(env):
 
 @pytest.mark.parametrize("reply,ui", [
     ("Added plimberry jam to your shopping list.", {}),
-    ("I can certainly make a note of that for you.", {}),
+    ("I've saved a note titled plimberry jam in your notes.", {}),
     ("Sure.", {"ui_components": [{"component": "list_card"}]}),
 ])
 def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(env, reply, ui, capsys):

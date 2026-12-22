@@ -27,7 +27,7 @@ from typing import Any, Callable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
-from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402,F401
+from halts import HaltRun, HouseholdWriteByState, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402,F401
 from live import say  # noqa: E402  (THE one writer: never raises)
 import stats  # noqa: E402
 
@@ -124,6 +124,11 @@ REASONS = {
     "capture_never_settled": "the made-up user's memory capture never settled before the forget",
     "users_row_kept": "a users row the instrument created is still there after its forget (something still references "
                       "it)",
+    "household_write_by_state": "possible household write, by state: the made-up user's users row was KEPT after its "
+                                "cleanup, so something in a users-keyed table the instrument did not write references "
+                                "it; the run halted",
+    "reply_unclassified": "a reply the write rule could not classify (neither a write claim nor an acknowledgement of "
+                          "the taught fact): the case is unmeasured, never scored",
     "users_row_unreported": "the forget route did not report the users-row counts (a service older than #3142): a live "
                             "run cannot prove its users row is gone",
     "users_row_step_failed": "the forget route reported that its users-row step failed",
@@ -309,6 +314,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
             raise ZoeDidNotAnswer(f"turn '{tag}': Zoe gave an empty or canned-failure reply")
         if t.error:
             raise TurnError(f"turn '{tag}' failed: {t.error}")
+        if t.unsure:
+            raise ReplyUnclassified(f"turn '{tag}'")
         return t.reply
 
     def teach(tag: str, msgs: list[str]) -> None:
@@ -373,6 +380,9 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
         return {"status": "fail", "reason": "no_answer", "turns": turns, "checks": out, "trace": trace_out}
     except TurnError:
         return _broke(out, turns, trace_out, "turn_error")
+    except ReplyUnclassified:                # unsure: unmeasured (an established failure still stands, as for a break)
+        r = _broke(out, turns, trace_out, "reply_unclassified")
+        return r if r["status"] == "fail" else {**r, "status": "unmeasured"}
     except HaltRun as exc:      # EVERY halting exception, handled before the generic catch below
         return _halted(exc, rec, turns)
     except UnregisteredCheck:   # an instrument bug: fail loudly, never scored as a break
@@ -477,6 +487,10 @@ def _broke(out: list[dict[str, Any]], turns, trace_out, code: str) -> dict[str, 
 
 class ZoeDidNotAnswer(Exception):
     """Zoe's reply was empty or a canned failure: a failed turn of Zoe's, scored as a FAIL (not an error)."""
+
+
+class ReplyUnclassified(Exception):
+    """The reply tripwire could not classify a reply (TurnResult.unsure): the case is UNMEASURED, not scored."""
 
 
 def _now() -> float:
@@ -679,12 +693,12 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
 
 
 #: what the preflight sends when everything is healthy: create, append, own list, own read, other list, other read (6);
-#: then the cleanup self-test, creator first: 3 capture-status reads (the settle), list, delete, list, 2 forgets (8); the
-#: other user: 3 settle reads, list (empty), 2 forgets (6). 6 + 8 + 6 = 20, and 0 chat turns. `--preflight-only` adds
-#: the end-of-run cleanup, the FULL sequence again for each of its 2 users (3 settle reads, list, 2 forgets: 6 each):
-#: 20 + 12 = 32.
-PREFLIGHT_REQUESTS = 20
-PREFLIGHT_ONLY_REQUESTS = 32
+#: then the cleanup self-test, creator first: ONE capture-status read (the settle of a user that never sent a chat
+#: turn, settle_capture), list, delete, list, 2 forgets (6); the other user: 1 settle read, list (empty), 2 forgets (4).
+#: 6 + 6 + 4 = 16, and 0 chat turns. `--preflight-only` adds the end-of-run cleanup, the FULL sequence again for each
+#: of its 2 users (1 settle read, list, 2 forgets: 4 each): 16 + 8 = 24.
+PREFLIGHT_REQUESTS = 16
+PREFLIGHT_ONLY_REQUESTS = 24
 
 
 def guarded_preflight(cli) -> str | None:
@@ -1085,7 +1099,8 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         if c["id"] in done:
             continue
         live_rev = live_commit(live.LIVE_ROOT)        # re-read per case: a run can span a deploy
-        base = {"case_id": c["id"], "origin": c["_origin"], "family": c["family"], "covers": c.get("covers"),
+        base = {"case_id": c["id"], "origin": c["_origin"], "family": c["family"], "kind": c.get("kind"),
+                "covers": c.get("covers"),
                 "law": c.get("law"), "label": a.label, "seal": man["set_sha256"],
                 # the deployed data service runs from the live checkout; it publishes no revision of its own that can
                 # be read without an env read, so the checkout commit is the recorded revision
@@ -1308,34 +1323,44 @@ def cleanup_conversations(cli, user: str) -> dict[str, Any]:
 
 SETTLE_TIMEOUT_S = 240          # how long cleanup waits for the user's memory capture to settle
 SETTLE_UNREADABLE = 1           # an unreadable capture-status read ends the wait at once (fail closed)
+SETTLE_CONFIRM_S = 4            # the gap between the two equal idle reads (covers the pending-but-uncounted window)
+SETTLE_BACKOFF = (1, 2, 4)      # the waits while a capture is in flight (capped at the last)
 
 
 def settle_capture(cli, user: str) -> str | None:
-    """Wait until the made-up user's memory capture is idle and stable (two equal idle reads in a row), so no late
-    capture write can land after the forget. None when settled; a reason code when it never settles or cannot be read.
-    Exactly 3 capture-status requests when it is idle from the start; one unreadable read refuses (fail closed)."""
+    """Wait until the made-up user's memory capture is settled, so no late capture write can land after the forget.
+    None when settled; a reason code when it never settles or cannot be read (one unreadable read refuses: fail closed).
+
+    How capture really completes (services/zoe-data): only a CHAT TURN schedules it (routers/chat.py, ensure_future of
+    _persist_memory_candidates, which calls memory_capture_stats.started() before any early return and completed() in
+    its finally; a follow-up suggestions task does the same). The one window in which a write is pending but counted
+    nowhere is between a turn's reply and its task calling started() (or a follow-up task starting after its parent
+    completed), so it exists only AFTER A TURN.
+    * A user that never sent a chat turn (the preflight's two users: conversation routes only) and reads idle with
+      started == completed == 0: ONE read. No capture can be pending for it.
+    * Otherwise: two EQUAL idle reads, SETTLE_CONFIRM_S apart (covering that window); while a capture is in flight the
+      reads back off (SETTLE_BACKOFF). Idle from the start: exactly 2 reads."""
     import time as _t
     if not hasattr(cli, "capture_status"):
         return None                     # a test double without memory routes: nothing to settle
-    t0, last, stable, unreadable = _t.monotonic(), None, 0, 0
+    sessions = getattr(cli, "sent_sessions", None)
+    turned = True if not isinstance(sessions, dict) else bool(sessions.get(user))   # unknown: as if it had a turn
+    t0, last, busy = _t.monotonic(), None, 0
     while _t.monotonic() - t0 < SETTLE_TIMEOUT_S:
         c = cli.capture_status(user)       # a validated CaptureStatus, or None: never a defaulted field
         if c is None:
-            unreadable += 1
-            if unreadable >= SETTLE_UNREADABLE:
-                return "capture_unreadable"
-            last, stable = None, 0
+            return "capture_unreadable"     # SETTLE_UNREADABLE == 1: fail closed at once
+        if c.idle and not turned and c.started == 0 and c.completed == 0:
+            return None
+        if c.idle and c.key == last:
+            return None
+        if c.idle:
+            last = c.key
+            cli.sleep(SETTLE_CONFIRM_S)
         else:
-            unreadable = 0
-            key = c.key
-            if c.idle and key == last:
-                stable += 1
-                if stable >= 2:
-                    return None
-            else:
-                stable = 0
-            last = key
-        cli.sleep(4)
+            last = None
+            cli.sleep(SETTLE_BACKOFF[min(busy, len(SETTLE_BACKOFF) - 1)])
+            busy += 1
     return "capture_never_settled"
 
 
@@ -1437,6 +1462,13 @@ def cleanup_user(cli, user: str, defer: list | None = None) -> dict[str, Any]:
             reason = "second_forget_nonzero"          # MEMORY rows only: the users-row counts are separate
     users_reason, users_kept, rows = steps.run("users_row", lambda: _users_row_outcome(cli, answers),
                                                ("users_row_step_failed", None, [None, None]))
+    # a users row KEPT although everything the instrument made for this user is proved gone (capture settled, its
+    # conversations deleted and listed 0, its memory forgotten): something it did NOT make references the user, so a
+    # possible household write, by state. When one of its own things is still there, that explains the row (exit 5).
+    if users_reason == "users_row_kept" and not unsettled and not reason and conv["cleaned"]:
+        by_state = HouseholdWriteByState("users row kept after cleanup")
+        if steps.halt is None or worst(steps.halt.exit_code, by_state.exit_code) != steps.halt.exit_code:
+            steps.halt = by_state
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     left = conv["left"] if conv["left"] is not None else len(sent)        # unknown: count what the turns opened
     memory_ok = not reason
@@ -1683,7 +1715,7 @@ def failed_checks(r: dict[str, Any]) -> str:
     return text
 
 
-STATUSES = ("pass", "fail", "error", "invalid", "not_run", "recorded", "in_progress", "interrupted_write")
+STATUSES = ("pass", "fail", "error", "invalid", "unmeasured", "not_run", "recorded", "in_progress", "interrupted_write")
 _USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
 _COVERS_RE = re.compile(r"^[a-z0-9_.+\-]{1,48}$")
 _CHECK_RE = re.compile(r"^[a-z_]{1,48}$")
@@ -1715,6 +1747,7 @@ def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
     u = r.get("user")
     out["user"] = u if u is None or (isinstance(u, str) and _USER_RE.match(u)) else _hashed("user", u)
     out["family"] = r.get("family") if r.get("family") in ("a", "b", "c") else "?"
+    out["kind"] = r.get("kind") if isinstance(r.get("kind"), str) and CASE_KIND_RE.match(r["kind"]) else None
     out["origin"] = r.get("origin") if r.get("origin") in ("sealed", "public", "none") else "other"
     out["covers"] = r.get("covers") if isinstance(r.get("covers"), str) and _COVERS_RE.match(r["covers"]) else None
     rev = r.get("tested_revision") or {}
@@ -1768,8 +1801,19 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
                 per_check.setdefault(f"{c['name']} [{c['judge']}]", [0, 0])
                 per_check[c["name"] + f" [{c['judge']}]"][1] += 1
                 per_check[c["name"] + f" [{c['judge']}]"][0] += int(bool(c["ok"]))
-        fam[f] = {"name": FAMILIES[f], "judges": judges,
-                  **stats.describe(sum(r["status"] == "pass" for r in scored), len(scored)),
+        unsure = [r for r in fr if r["status"] == "unmeasured"]
+        by_kind: dict[str, int] = {}
+        for r in unsure:
+            k = r.get("kind") or "other"            # shaped by the reader (CASE_KIND_RE)
+            by_kind[k] = by_kind.get(k, 0) + 1
+        described = stats.describe(sum(r["status"] == "pass" for r in scored), len(scored))
+        if unsure:                           # n would silently shrink: the family's verdict needs those cases
+            described = {**described, "verdict": stats.CANNOT_SAY,
+                          "cannot_show": f"{len(unsure)} case(s) could not be classified (unsure), so this family's "
+                                         f"rate is cannot_say; {described['cannot_show']}"}
+        fam[f] = {"name": FAMILIES[f], "judges": judges, **described,
+                  "unsure": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in unsure],
+                  "unsure_by_kind": dict(sorted(by_kind.items())),
                   "checks": {k: {"passed": v[0], "n": v[1], "wilson95": stats.wilson(v[0], v[1])}
                              for k, v in sorted(per_check.items())},
                   "errors": [{"id": r["case_id"], "why": reason_text(r.get("reason"))} for r in fr if r["status"] == "error"],
@@ -1794,8 +1838,12 @@ def compare_passes(results: list[dict[str, Any]], mixed: bool) -> dict[str, Any]
     m1 = {r["case_id"]: r["status"] == "pass" for r in sealed_only(sealed, l1) if r["status"] in ("pass", "fail")}
     m2 = {r["case_id"]: r["status"] == "pass" for r in sealed_only(sealed, l2) if r["status"] in ("pass", "fail")}
     pc = stats.paired_counts(m1, m2)
+    unsure = [r for r in sealed if r["label"] in (l1, l2) and r["status"] == "unmeasured"]
+    sign = stats.sign_test(pc["wins"], pc["losses"])
+    if unsure:                               # the comparison would need those cases: never decided without them
+        sign = {**sign, "verdict": stats.CANNOT_SAY, "unsure": len(unsure)}
     return {"pair": [l1, l2], **pc, "discordance": (pc["wins"] + pc["losses"]) / pc["n"] if pc["n"] else None,
-            "sign_test": stats.sign_test(pc["wins"], pc["losses"]),
+            "sign_test": sign,
             "flipped": sorted(i for i in set(m1) & set(m2) if m1[i] != m2[i])}
 
 
@@ -1997,14 +2045,15 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
              "may read and delete.\n")
     for lb in card["labels"]:
         L.append(f"## Pass `{lb}`\n")
-        L.append("| family | n | passed | rate | Wilson 95% | judges | invalid (nothing remembered) | errors | not run | "
-                 "recorded for owner |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|")
+        L.append("| family | n | passed | rate | Wilson 95% | judges | invalid (nothing remembered) | unsure (unmeasured) "
+                 "| errors | not run | recorded for owner |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
         for f, v in card["families"][lb].items():
             ci = v["wilson95"]
             L.append(f"| {f}: {v['name']} | {v['n']} | {v['passed']} | {_pct(v['rate'])} | "
                      f"{'-' if not ci else f'{ci[0]*100:.1f}-{ci[1]*100:.1f}%'} | {', '.join(v['judges']) or '-'} | "
-                     f"{len(v.get('invalid', []))} | {len(v['errors'])} | {len(v['not_run'])} | {v['recorded_for_owner']} |")
+                     f"{len(v.get('invalid', []))} | {len(v.get('unsure', []))} | {len(v['errors'])} | "
+                     f"{len(v['not_run'])} | {v['recorded_for_owner']} |")
         L.append("")
         if any("RULE" in v["judges"] for v in card["families"][lb].values()):
             L.append(RULE_COARSE_LINE + "\n")
@@ -2023,7 +2072,12 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                 for x in v["failures"]:
                     L.append(f"- `{x['id']}` ({x['covers']}): {x['why']}")
                 L.append("")
+            if v.get("unsure_by_kind"):
+                L.append("Unsure (unmeasured) per kind: " + ", ".join(f"{k} {n}" for k, n in v["unsure_by_kind"].items())
+                         + ". The family's verdict is cannot_say while any case is unsure.\n")
             for key, title in (("invalid", "Invalid: nothing was remembered (excluded from n, never a pass)"),
+                               ("unsure", "Unsure: a reply the write rule could not classify (excluded from n, never a "
+                                          "pass; the verdict is cannot_say)"),
                                ("errors", "Could not be measured (excluded from n, never a pass)"),
                                ("not_run", "Not run")):
                 if v.get(key):

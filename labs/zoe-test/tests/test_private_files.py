@@ -91,7 +91,7 @@ def test_every_file_a_run_and_a_score_write_is_private(tmp_path, umask022, first
         if "/api/chat/" in url:
             return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
         if "capture-status" in url:
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if "for-prompt" in url:
             return 200, shapes.packet("")
         return 200, shapes.forget(shapes.user_in(url), removed=0)

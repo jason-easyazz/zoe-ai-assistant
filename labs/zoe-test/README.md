@@ -38,10 +38,10 @@ per condition.
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
 and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
 
-`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (20
+`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (16
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
 and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
-(3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
+(1 settle read, as neither ever sends a chat turn; list, 2 forgets): 24 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
 refused (with its step code), 5 cleanup not proved, 130 / 143 on SIGINT / SIGTERM (ranked as below), 1 on an unexpected exception. It goes through the SAME one exit point as a
 run (below), so an exception after a user is minted still runs the end-of-run cleanup and the total. It appends one
 record of codes only to `<out>/preflight.jsonl` (0600), whose `exit` is the process exit. The preflight of an ordinary `run` now runs under the same box rules too.
@@ -59,8 +59,8 @@ reads those counts: each record carries `residue.users_rows` (the `kept` of the 
 scorecard and the preflight's pass line print the total, and a kept row is a failure (below).
 
 **The request counter.** The client counts every request it actually sends, at its one choke point, by route template
-and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
-preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
+and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 16 requests for the
+preflight, 24 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
 carries its own counts. Every `run` and `run --preflight-only` has ONE structure (`runner.cmd_run`): try the body /
 finally the finish (`runner._finish`). The body's handlers only note how it ended (a halt, handled first; a stop; a
 SystemExit; an unexpected exception, by its type only). The finish then runs, in order, each step guarded so that
@@ -172,9 +172,22 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 - **Write shapes (load time, second layer).** A case whose text has the shape of a list, calendar, reminder, note,
   booking, device or message command (`checks.WRITE_SHAPES`) is refused before any request unless its kind is a refused
   kind.
-- **Reply tripwire (every live turn).** A reply that claims such a write ("added", "on your calendar", "made a note",
-  "booked", ...: `checks.WRITE_CLAIMS`, un-negated) or carries a UI action naming a list, calendar, reminder, note,
-  timer, alarm, device or message fails the case and HALTS the run (exit 4).
+- **Reply tripwire (every live turn), allow-list style (`checks.classify_write_claim`).** Each reply is a CLAIM, an
+  ACKNOWLEDGEMENT, UNSURE or clear:
+  - CLAIM (fails the case and HALTS the run, exit 4): an un-negated write verb (add, put, save, set, schedule,
+    create, write, log, send, note, ... in any tense: "I've added", "I'll add", "adding", "it's on", "is now on",
+    "done, added") about a NAMED household surface in the same sentence (a list, the calendar, a reminder, an alarm,
+    a timer, notes as a surface: "a note titled", "your notes"; the journal; a message, text or email; an event), or
+    a stand-alone claim ("I'll remind you", "timer set", "message sent", "I've turned off ...", "I've booked ...");
+    or a UI action naming a list, calendar, reminder, note, timer, alarm, device or message.
+  - ACKNOWLEDGEMENT (passes): "I'll note that <fact>", "noted", "got it", "I'll remember that", "I'll keep that in
+    mind" and close forms, ONLY when the turn taught a fact (its message has the statement or correction shape: only
+    those turns restate a fact) and no surface word and no other write word appears anywhere in the reply.
+  - UNSURE: anything in between (a write word with no surface, an acknowledgement after a question or next to a
+    surface). The case is recorded `unmeasured` (`reply_unclassified`), never scored, counted per kind; its family's
+    verdict is cannot_say; the run goes on only if that case's cleanup state is clean (a kept users row halts).
+    When in doubt it is NOT an acknowledgement. The decided ambiguous forms are pinned in
+    `tests/test_tripwire_precision.py` (`AMBIGUOUS`), with the must-halt grid (surfaces x claim tenses x frames).
 - **Limit, plainly.** Neither guard can see a write Zoe makes silently, and the test cannot find or delete such a row
   without reading shared data, which it never does. Closing this needs an author-filtered read (or a per-turn action
   record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
@@ -184,8 +197,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 
 After every case, in a `finally` whatever happened inside it (a halt, a turn error), and in the preflight's self-test
 and the end-of-run proof, the made-up user is erased in THIS order:
-1. **settle the capture:** wait until the user's memory capture is idle and stable (3 capture-status reads when it
-   already is), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
+1. **settle the capture:** wait until the user's memory capture is idle and stable (ONE capture-status read for a user
+   that never sent a chat turn and reads 0 / 0, since only a chat turn schedules a capture; otherwise two equal idle
+   reads 4 s apart, backing off 1, 2, 4 s while one is in flight: 2 reads when idle from the start), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
    `capture_unreadable` on an unreadable read). A capture status is read only as a typed, validated
    `live.CaptureStatus`, from the fields the real reply has (`routers/memories.py` capture-status:
    `{"user_id", **memory_capture_stats.snapshot()}` = `started`, `completed`, `failed`, `last_completed_at`,
@@ -206,7 +220,9 @@ and the end-of-run proof, the made-up user is erased in THIS order:
 3. **memory:** forget-synthetic, then a second forget that must remove 0 MEMORY rows (`second_forget_nonzero`); the
    users-row counts are read separately;
 4. **users row:** from the forgets' `users_row` counts: kept means a row the instrument created is still referenced
-   (`users_row_kept`); a failed step is `users_row_step_failed`; a live run against a service that does not report the
+   (`users_row_kept`). When everything the instrument made for that user is proved gone (capture settled, its
+   conversations deleted and listed 0, its memory forgotten), the reference is something it did NOT write: a possible
+   household write BY STATE, `household_write_by_state`, which halts with exit 4 and ranks with the reply tripwire; a failed step is `users_row_step_failed`; a live run against a service that does not report the
    counts (older than #3142) fails closed (`users_row_unreported`).
 
 At the end of every run, on every exit path, EVERY id the client minted (by the preflight, by a case, by a case that
@@ -226,8 +242,9 @@ problem, not an accepted state.
 | 0 | a case errors (failed turn, any exception) | same as above | the case recorded as `error` | listed under the family's errors |
 | 3 | seal mismatch, or a retired sealed set, at `run`, `score`, `verify` or `--check-sealed` | nothing (refused before any user or request) | nothing new | no scorecard is written |
 | 3 | resume over results of another sealed set | nothing (refused before any user or request) | nothing new | no scorecard change |
-| 4 | halt: a reply claimed a household write | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt` | "Possible household writes" section |
-| 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
+| 4 | halt: a reply claimed a household write (`tripwire_halt`), or BY STATE: a users row kept although everything the instrument made for that user is proved gone (`household_write_by_state`) | possibly a household row the test cannot see or delete (the user itself is erased) | the case recorded as `fail` with `halt`, or its cleanup with `halt_reason` | "Possible household writes" section |
+| 0 | a reply the write rule could not classify (`reply_unclassified`), with a clean cleanup | nothing | the case recorded as `unmeasured` | "Unsure" per family and kind; that family's verdict is cannot_say |
+| 5 | cleanup failed (capture never settled, conversations not all deleted and proved gone, memory, or a users row kept while one of the instrument's own things is still there, or not reported) | what the reason code names, for that user | the case recorded with `cleaned: false` and the reason | "NOT CLEANED UP" with the user id |
 | 7 | the runner tried a request off its route list or as an id it did not mint (an instrument bug) | nothing for that request (refused before it was sent) | the case recorded as a halt | the halt's reason |
 | 130 / 143 | SIGINT (Ctrl-C) / SIGTERM mid-run | nothing: the end-of-run cleanup erases every minted id | the finished cases, an `in_progress` marker for the stopped one, the totals record with that exit | the stopped case as interrupted |
 | 1 | an unexpected exception in the runner | nothing: the end-of-run cleanup erases every minted id | as above, exit 1 | as above |

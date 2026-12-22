@@ -47,7 +47,7 @@ class Fake:
                 return 200, shapes.chat("Pellow keeps seven geese.", shapes.session_in(data))
             return 200, shapes.chat(self.reply, shapes.session_in(data))
         if path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             self.reads += 1
             return (200, shapes.packet("\n".join(self.memory))) if self.packet_ok(self.reads) else (500, None)
@@ -240,7 +240,7 @@ def _run_resume(tmp_path, content):
         if "/api/chat/" in url:
             return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
         if "/capture-status" in url:
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if "/for-prompt" in url:
             return 200, shapes.packet("")
         if url.endswith("/forget-synthetic"):
