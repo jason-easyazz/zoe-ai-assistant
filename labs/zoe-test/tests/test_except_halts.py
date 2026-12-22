@@ -3,7 +3,11 @@ BaseException` and bare `except` in every module of labs/zoe-test (not tests/) m
 handlers include HaltRun (or a tuple containing it), or re-raise unconditionally as its first statement, or be on the
 exact allow-list below with a written reason. The safe way is `with halts.catch_unexpected():`, which has no handler
 at all. Stale allow-list entries fail. Negative controls: a planted module, and the runner with its top-level HaltRun
-handler removed (flagged by the scan AND failing the behaviour). Offline; temp dirs only."""
+handler removed (flagged by the scan AND failing the behaviour).
+
+Second rule, same scan: in runner.py and live.py every write to stdout / stderr goes through the one writer
+(`live.say`, which never raises). Any `print` (called or passed as a value), any `sys.stdout` / `sys.stderr` `.write` /
+`.flush` call, outside `live.say` / `live._silence`, is flagged. Offline; temp dirs only."""
 import ast
 import json
 import sys
@@ -98,8 +102,7 @@ def test_the_hand_written_generic_handlers_are_exactly_these():
     got = sorted(s["key"] for s in scan())
     assert got == sorted([
         ("runner.py", "run_case", 1), ("runner.py", "_run_cases", 1), ("runner.py", "cmd_run", 1),
-        ("runner.py", "cmd_run", 2), ("runner.py", "_finish_step", 1), ("runner.py", "cleanup_user", 1),
-        ("runner.py", "cleanup_user", 2)]), got
+        ("runner.py", "_finish_step", 1), ("runner.py", "cleanup_user", 1), ("runner.py", "cleanup_user", 2)]), got
 
 
 # ── negative controls ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -132,6 +135,49 @@ def test_negative_control_a_stale_allow_list_entry_is_caught(monkeypatch):
     monkeypatch.setitem(ALLOWED, ("runner.py", "no_such_function", 1), "a planted entry for a site that does not exist")
     with pytest.raises(AssertionError, match="stale"):
         test_no_allow_list_entry_is_stale()
+
+
+# ── the one writer: no direct print or stream write in the runner or the live client ──────────────────────────────
+
+WRITER = {("live.py", "say"), ("live.py", "_silence")}
+STREAM_CALLS = {"write", "flush", "writelines"}
+
+
+def direct_output(source: str, filename: str) -> list[tuple[str, str, int]]:
+    """(file, function, line) of every `print` (call or value) and every sys.stdout / sys.stderr write, outside the
+    writer."""
+    hits = []
+
+    def visit(node, qual):
+        for child in ast.iter_child_nodes(node):
+            q = f"{qual}.{child.name}" if qual and isinstance(child, (ast.FunctionDef, ast.ClassDef)) else (
+                child.name if isinstance(child, (ast.FunctionDef, ast.ClassDef)) else qual)
+            inside = (filename, q.split(".")[0] if q else "") in WRITER
+            if not inside:
+                if isinstance(child, ast.Name) and child.id == "print":
+                    hits.append((filename, q or "<module>", child.lineno))
+                if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                        and child.func.attr in STREAM_CALLS and isinstance(child.func.value, ast.Attribute)
+                        and child.func.value.attr in ("stdout", "stderr", "__stdout__", "__stderr__")):
+                    hits.append((filename, q or "<module>", child.lineno))
+            visit(child, q)
+    visit(ast.parse(source), "")
+    return hits
+
+
+def test_every_write_to_stdout_or_stderr_goes_through_the_one_writer():
+    files = each([LAB / "runner.py", LAB / "live.py"], lambda p: p.exists(), exactly=2, what="scanned files")
+    hits = [h for p in files for h in direct_output(p.read_text(), p.name)]
+    assert hits == [], f"direct output outside live.say: {hits}"
+    assert "def say(" in (LAB / "live.py").read_text() and "say(" in (LAB / "runner.py").read_text()
+
+
+def test_negative_control_a_direct_print_or_stream_write_is_flagged():
+    src = ("import sys\ndef f(log=print):\n    print('x')\n    sys.stderr.write('y')\n    sys.stdout.flush()\n"
+           "def say(*a):\n    sys.stdout.write('z')\n")
+    hits = direct_output(src, "runner.py")                 # in runner.py, even a function named say is not the writer
+    assert [h[2] for h in hits] == [2, 3, 4, 5, 7]
+    assert [h[2] for h in direct_output(src, "live.py")] == [2, 3, 4, 5]     # live.say IS the writer
 
 
 class _DropHaltFirst(ast.NodeTransformer):
@@ -173,7 +219,7 @@ def test_the_runners_top_level_handler_keeps_a_halts_code(tmp_path, monkeypatch,
 def test_negative_control_removing_the_top_level_halt_handler_is_flagged_and_breaks_the_behaviour(tmp_path, capsys):
     src, mod = _runner_without_halt_first()
     flagged = [s for s in generic_sites(src, "runner.py") if not s["ok"]]
-    assert [s["key"] for s in flagged] == [("runner.py", "cmd_run", 1), ("runner.py", "cmd_run", 2)]
+    assert [s["key"] for s in flagged] == [("runner.py", "cmd_run", 1)]
     assert _halt_in_preflight(mod, tmp_path) == 1                       # the halt fell into "unexpected"
 
 

@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
 from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402,F401
+from live import say  # noqa: E402  (THE one writer: never raises)
 import stats  # noqa: E402
 
 SEAL_REFUSED = 3
@@ -67,6 +68,7 @@ REASONS = {
     "finish_count_failed": "the request counter could not be read at the end of the run",
     "finish_print_failed": "the end-of-run total could not be printed",
     "finish_record_failed": "the end-of-run record could not be written",
+    "output_failed": "stdout or stderr could not be written (closed or broken); the record holds the results",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
     "forget_raised": "a memory forget call raised an exception",
@@ -139,10 +141,18 @@ def live_count(v: Any) -> int | None:
     return v if type(v) is int and v >= 0 else None
 
 
+#: while a `run` is in its body, the diagnostics (refusal lines) wait here and are written AFTER its finish (cleanup)
+_DEFERRED: list[tuple[str, bool]] | None = None
+
+
 def refuse(code: str, detail: str = "") -> None:
-    """THE one way a refusal is printed: its CODE and the code's fixed sentence (plus a fixed detail), on stderr."""
-    print(f"REFUSED [{code if code in REASONS else 'withheld'}]: {reason_text(code)}" + (f"; {detail}" if detail else ""),
-          file=sys.stderr)
+    """THE one way a refusal is printed: its CODE and the code's fixed sentence (plus a fixed detail), on stderr. Inside
+    a run's body it is deferred until after the run's finish, so no diagnostic can come before the cleanup."""
+    line = f"REFUSED [{code if code in REASONS else 'withheld'}]: {reason_text(code)}" + (f"; {detail}" if detail else "")
+    if _DEFERRED is not None:
+        _DEFERRED.append((line, True))
+    else:
+        say(line, err=True)
 
 
 def reason_text(code: Any) -> str:
@@ -590,7 +600,7 @@ def cmd_seal(a) -> int:
         refuse("seal_retired", "generate a new one with a new seed")
         return SEAL_REFUSED
     Path(a.manifest).write_text(json.dumps(man, indent=1) + "\n", encoding="utf-8")
-    print(f"pinned {man['count']} cases, set {man['set_sha256'][:16]}")
+    say(f"pinned {man['count']} cases, set {man['set_sha256'][:16]}")
     return 0
 
 
@@ -600,7 +610,7 @@ def cmd_verify(a) -> int:
     except SealError as exc:
         refuse(exc.reason, str(exc))
         return SEAL_REFUSED
-    print(f"sealed set intact: {len(cases)} cases, set {man['set_sha256'][:16]}")
+    say(f"sealed set intact: {len(cases)} cases, set {man['set_sha256'][:16]}")
     return 0
 
 
@@ -621,11 +631,11 @@ def cmd_check_sealed(a) -> int:
         row["allowed" if layer == "allowed" else "refused"] += 1
         if layer != "allowed":
             row[layer] = row.get(layer, 0) + 1
-    print(f"sealed set {man['set_sha256'][:16]}: {len(cases)} cases")
+    say(f"sealed set {man['set_sha256'][:16]}: {len(cases)} cases")
     for kind in sorted(counts):
         r = counts[kind]
         extra = ", ".join(f"{k}={v}" for k, v in sorted(r.items()) if k.startswith("refused_"))
-        print(f"  {kind if isinstance(kind, str) and re.match(r'^[a-z_]{1,32}$', kind) else _hashed('kind', kind)}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
+        say(f"  {kind if isinstance(kind, str) and re.match(r'^[a-z_]{1,32}$', kind) else _hashed('kind', kind)}: allowed {r['allowed']}, refused {r['refused']}" + (f" ({extra})" if extra else ""))
     return 0
 
 
@@ -681,10 +691,10 @@ def guarded_preflight(cli) -> str | None:
     overnight windows), then hold the lane lock while it runs. A hard stop refuses (live_hard_stop) before anything is
     sent."""
     import live
-    if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
+    if not live.wait_for_quiet(log=say):
         return "live_hard_stop"
     with live.lane_lock():
-        if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
+        if not live.wait_for_quiet(log=say):
             return "live_hard_stop"
         return preflight(cli)
 
@@ -735,91 +745,97 @@ def decide_mode(a) -> tuple[str | None, str | None]:
 
 
 def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
+    """`run`. ONE structure: try the body / finally the finish. The body only records how it ended (a halt, a stop, an
+    exception); the finish (_finish) runs first, then writes every diagnostic, then the record. Returns the final code,
+    which is the one recorded, printed and (through main) exited with."""
+    global _DEFERRED
     mode, refused = decide_mode(a)          # decided once, before anything is built, opened or created
     if refused:
         refuse(refused)
         return INPUT_REFUSED
     if mode == "plan":
         return _run_cases(a, mode, client_factory, {"cli": None, "out": None})   # builds nothing, sends nothing
+    import live
+    live.OUTPUT_FAILED.clear()
     held: dict[str, Any] = {"cli": None, "out": None, "record": None, "record_path": None}
+    st = RunState()
     body = _preflight_only if mode == "preflight_only" else (lambda a_, f_, h_: _run_cases(a_, mode, f_, h_))
-    with _stop_signals():
+    _DEFERRED = st.lines
+    with _signals(st):
         try:
-            rc = body(a, client_factory, held)
-        except HaltRun as exc:                   # FIRST: a halt keeps its own code (4, 7, 6, ...), never "unexpected"
-            code = exc.reason if exc.reason in REASONS else "runner_exception"
-            print(f"HALT [{code}]: {reason_text(code)}. Stopping the run.", flush=True)
-            if held.get("record") is not None and held["record"].get("verdict") is None:
-                held["record"]["verdict"] = code
-            return _finish(held, exc.exit_code, mode)
-        except KeyboardInterrupt:                # Ctrl-C / SIGINT: a clean stop, cleanup first
-            print("stopped: interrupted (SIGINT); cleaning up", file=sys.stderr, flush=True)
-            return _finish(held, None, mode, crash=EXIT_INTERRUPTED)
-        except Terminated:                       # SIGTERM: the same clean stop
-            print("stopped: terminated (SIGTERM); cleaning up", file=sys.stderr, flush=True)
-            return _finish(held, None, mode, crash=EXIT_TERMINATED)
-        except SystemExit as exc:                # Python exits with this code (as the OS sees it): record exactly it
-            _finish(held, None, mode, crash=os_exit_code(exc.code))
-            raise
-        except Exception as exc:                 # unexpected: its TYPE only (a message can carry a reply or an id)
-            print(f"stopped: unexpected {type(exc).__name__}; cleaning up", file=sys.stderr, flush=True)
-            return _finish(held, None, mode, crash=EXIT_UNEXPECTED)
-        except BaseException:                    # anything else propagates; Python then exits 1, as recorded
-            _finish(held, None, mode, crash=EXIT_UNEXPECTED)
-            raise
-        return _finish(held, rc, mode)
+            st.rc = body(a, client_factory, held)
+        except HaltRun as exc:                   # FIRST: a halt keeps its own code (4, 7, 6, ...)
+            st.halt = exc
+        except StopRun as exc:                   # a signal, raised out of the body by the handler
+            st.stop = st.stop or exc.code
+        except KeyboardInterrupt:                # Ctrl-C without our handler (not the main thread)
+            st.stop = st.stop or EXIT_INTERRUPTED
+        except SystemExit as exc:                # its code, as the OS reports it (os_exit_code, in the finish)
+            st.exited, st.exit = True, exc.code
+        except BaseException as exc:             # unexpected: its TYPE only (a message can carry a reply or an id)
+            st.unexpected = type(exc).__name__
+            if not isinstance(exc, Exception):
+                st.foreign = exc                 # not ours (a test's guard): re-raised after the record
+        finally:
+            st.phase = "finish"
+            _DEFERRED = None
+            final = _finish(held, mode, st)
+    if st.foreign is not None:
+        raise st.foreign
+    return final
 
 
-#: the exit of a run stopped by an exception, by the ONE rule: what the process really exits with
-EXIT_INTERRUPTED = 130          # SIGINT / KeyboardInterrupt, the shell convention 128 + 2
-EXIT_TERMINATED = 143           # SIGTERM, 128 + 15
+#: the stop codes: the shell convention 128 + the signal number
+EXIT_INTERRUPTED = 130          # SIGINT / Ctrl-C
+EXIT_TERMINATED = 143           # SIGTERM
 EXIT_UNEXPECTED = 1             # any other exception, as Python exits on an uncaught one
 
 
-def os_exit_code(code: Any) -> int:
-    """The exit status the OS reports for `sys.exit(code)`: None is 0, an int is taken mod 256 (256 is 0, -1 is
-    255), anything else (a message) is 1. THE one normalisation; every recorded, printed and returned code uses it."""
-    if code is None:
-        return 0
-    if isinstance(code, int):
-        return code % 256
-    return 1
+class StopRun(BaseException):
+    """A stop signal, raised out of a run's BODY by the signal handler (only there, and only once). A sibling of HaltRun,
+    not a subclass: a BaseException, so no `except Exception` and no catch_unexpected() can swallow it, and it is not
+    a halt of the instrument's own (it carries the signal's exit code, 130 or 143)."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
 
 
-class Terminated(BaseException):
-    """SIGTERM, raised in the main thread so the run stops through the one exit point like an interrupt (not an
-    Exception: no `except Exception` on the way can swallow it)."""
+class RunState:
+    """How one run's body ended, filled by cmd_run's handlers and the signal handler; read once by the finish."""
+
+    def __init__(self) -> None:
+        self.phase = "body"
+        self.rc: int | None = None
+        self.halt: HaltRun | None = None
+        self.stop: int | None = None             # the FIRST stop received (130 / 143); later ones never replace it
+        self.raised = False                      # the handler raised StopRun out of the body (once)
+        self.exited = False                      # the body raised SystemExit ...
+        self.exit: Any = None                    # ... with this code, normalised by the finish
+        self.unexpected: str | None = None
+        self.lines: list[tuple[str, bool]] = []  # deferred diagnostics, written after the finish's cleanup
+        self.foreign: BaseException | None = None   # a BaseException that is not the instrument's, re-raised last
 
 
 @contextlib.contextmanager
-def _stop_signals():
-    """For one `run`: SIGTERM raises Terminated (SIGINT already raises KeyboardInterrupt). The previous handlers come
-    back afterwards. Only in the main thread (signal handlers cannot be set elsewhere; there nothing changes)."""
+def _signals(st: RunState):
+    """For one run, in the main thread: SIGINT and SIGTERM only RECORD the first stop's code. While the body runs, the
+    first one also raises StopRun out of it; during the finish nothing is raised and nothing is ignored, so the cleanup
+    always completes and the first stop always counts. The previous handlers come back afterwards."""
     import signal
     import threading
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
-    def term(_signum, _frame):
-        raise Terminated()
-    prev = signal.signal(signal.SIGTERM, term)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, prev)
-
-
-@contextlib.contextmanager
-def _no_second_stop():
-    """While the exit point cleans up and records, a repeated SIGINT / SIGTERM is ignored, so the cleanup and the
-    record always complete and agree with the exit (each step is bounded; SIGKILL still stops the process)."""
-    import signal
-    import threading
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    prev = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM)}
+    def handler(signum, _frame):
+        code = EXIT_INTERRUPTED if signum == signal.SIGINT else EXIT_TERMINATED
+        if st.stop is None:
+            st.stop = code
+        if st.phase == "body" and not st.raised:
+            st.raised = True
+            raise StopRun(code)
+    prev = {sig: signal.signal(sig, handler) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         yield
     finally:
@@ -827,97 +843,126 @@ def _no_second_stop():
             signal.signal(sig, h)
 
 
-#: a finish step that raised: its reason code and the exit it adds by the rank rule (cleanup not proved = 5)
+def os_exit_code(code: Any) -> int:
+    """The exit status the OS reports for `sys.exit(code)`: None is 0, an int is taken mod 256 (256 is 0, -1 is
+    255), anything else (a message) is 1. THE one normalisation, applied once to the final code."""
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return code % 256
+    return 1
+
+
+#: a finish step that raised (anything, BaseException included): its reason code and the exit it adds by rank
 FINISH_STEPS = {"cleanup": ("finish_cleanup_failed", 5), "count": ("finish_count_failed", 1),
-                "print": ("finish_print_failed", 1), "record": ("finish_record_failed", 1)}
+                "report": ("finish_print_failed", 1), "record": ("finish_record_failed", 1)}
 
 
-def _finish_step(name: str, fn: Callable[[], Any], problems: list, default: Any = None) -> Any:
-    """Run ONE step of the exit point. It never stops the later steps: a halt keeps its own code and reason, anything
-    else becomes the step's own reason code (FINISH_STEPS). Either is appended to `problems` as (reason, exit)."""
+def _finish_step(name: str, fn: Callable[[], Any], problems: list, st: RunState, default: Any = None) -> Any:
+    """Run ONE step of the finish. Nothing it raises stops a later step: a halt keeps its own code and reason; anything
+    else (an Exception, SystemExit, KeyboardInterrupt, ...) is the step's own code (FINISH_STEPS), and a
+    KeyboardInterrupt / StopRun is also a stop (130) if none was received yet."""
     try:
         return fn()
-    except HaltRun as exc:                       # FIRST: a halt inside the exit point keeps its code
+    except HaltRun as exc:                       # FIRST: a halt inside the finish keeps its code
         problems.append((exc.reason if exc.reason in REASONS else "runner_exception", exc.exit_code))
-    except Exception:  # noqa: BLE001 - recorded by the step's fixed code; the message is never printed
+    except BaseException as exc:  # noqa: BLE001 - recorded by the step's fixed code; the message is never printed
         problems.append(FINISH_STEPS[name])
+        if isinstance(exc, (KeyboardInterrupt, StopRun)) and st.stop is None:
+            st.stop = getattr(exc, "code", EXIT_INTERRUPTED)
+        if not isinstance(exc, (Exception, SystemExit, KeyboardInterrupt, StopRun)) and st.foreign is None:
+            st.foreign = exc                     # not ours (a test's guard): re-raised once the record is written
     return default
 
 
-def _finish(held: dict, rc: int | None, mode: str, crash: int | None = None) -> int:
-    """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`): the end-of-run cleanup
-    of EVERY minted id; then the FINAL exit code, computed ONCE (the worse of the body's, the cleanup's and any failed
-    finish step's, EXIT_RANK; on a stop, `crash`: the code the process really exits with), normalised as the OS sees
-    it (os_exit_code); then that same code is printed with the request total, recorded and returned. So no record can
-    say 0 while the process exits 5, or 1 while it exits 130.
-
-    Each step (cleanup, count, print, record) runs whatever an earlier one did (_finish_step). A failed step is recorded
-    with its own reason code (`finish_problems`) and makes the exit non-zero by the rank rule; the total line and the
-    record are still produced. A failed RECORD write cannot record itself: it prints a fixed-code line with the final
-    exit to stderr (that line supersedes the total line's exit).
+def _finish(held: dict, mode: str, st: RunState) -> int:
+    """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`). Steps, each guarded so
+    nothing can prevent a later one (_finish_step): 1. the end-of-run cleanup of EVERY minted id; 2. the request count;
+    then the FINAL code, computed once: worst(body or halt, cleanup, stop, failed steps) by EXIT_RANK, normalised as the
+    OS will see it (os_exit_code; a SystemExit's own code when the body exited); 3. the report: the deferred refusals,
+    the halt / stop / exception line, the pass line, the total line (all through the one writer, which never raises);
+    4. LAST, the record, in its own guard: a record that cannot be written prints a fixed-code line with the exit.
+    A stream that could not be written is recorded (`output_failed`), not an exit change.
 
     Totals: ONE record per invocation past its client step, in one place per mode. A run: `<out>/run_totals.jsonl`,
-    once its client is built (or none is needed: every case refused before a request), also when no result was written
-    (a refused preflight, a stop before the first case). A `--preflight-only`: its own record in `<out>/preflight.jsonl`
-    (requests + exit), and no run_totals line (the scorer reads run_totals as RUNS). Refused before a client exists
-    (mode, seal, results file, gate, off switch): no totals record: nothing can have been sent, the printed line says
-    0, and such a refusal leaves nothing on disk."""
-    with _no_second_stop():
-        problems: list[tuple[str, int]] = []
-        cli = held.get("cli")
-        end = _finish_step("cleanup", lambda: _end_of_run_cleanup(cli), problems) if cli is not None else None
-        cleanup_broke = bool(problems)                 # the cleanup step itself raised: not proved
-        zero = {"total": 0, "by_route": {}, "chat_turns": 0}
-        rq = _finish_step("count", lambda: cli.request_counts() if cli is not None and hasattr(cli, "request_counts")
-                          else zero, problems, default=None) or zero
+    once its client is built (or none is needed), also when no result was written. `--preflight-only`: its own record
+    in `<out>/preflight.jsonl`, no run_totals line (the scorer reads those as runs). Refused before a client exists:
+    no totals record (nothing can have been sent; such a refusal leaves nothing on disk)."""
+    import live
+    problems: list[tuple[str, int]] = []
+    cli = held.get("cli")
+    end = _finish_step("cleanup", lambda: _end_of_run_cleanup(cli), problems, st) if cli is not None else None
+    cleanup_broke = bool(problems)
+    zero = {"total": 0, "by_route": {}, "chat_turns": 0}
+    rq = _finish_step("count", lambda: cli.request_counts() if cli is not None and hasattr(cli, "request_counts")
+                      else zero, problems, st) or zero
+    halt_code = st.halt.exit_code if st.halt is not None else None
+    body_code = os_exit_code(st.exit) if st.exited else (EXIT_UNEXPECTED if st.unexpected else st.rc)
+    rec = held.get("record")
+    if rec is not None and st.halt is not None and rec.get("verdict") is None:
+        rec["verdict"] = st.halt.reason if st.halt.reason in REASONS else "runner_exception"
 
-        def final_code() -> int:
-            if crash is not None:
-                return os_exit_code(crash)
-            return os_exit_code(worst(rc, end, *(c for _r, c in problems)))
+    def final_code() -> int:                     # THE one computation of the exit (EXIT_RANK)
+        return worst(halt_code, body_code, end, st.stop, *(c for _r, c in problems))
+    final = final_code()
+
+    def report() -> None:
+        for line, err in st.lines:
+            say(line, err=err)
+        if st.halt is not None:
+            code = st.halt.reason if st.halt.reason in REASONS else "runner_exception"
+            say(f"HALT [{code}]: {reason_text(code)}. Stopping the run.")
+        if st.stop is not None:
+            say(f"stopped: {'interrupted (SIGINT)' if st.stop == EXIT_INTERRUPTED else 'terminated (SIGTERM)'}; "
+                "cleaned up", err=True)
+        if st.unexpected:
+            say(f"stopped: unexpected {st.unexpected}; cleaned up", err=True)
+        if rec is not None and final == 0:
+            say(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
+                f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
+                f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)")
+        say(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}")
+    n = len(problems)
+    _finish_step("report", report, problems, st)
+    if len(problems) > n:
         final = final_code()
-        rec = held.get("record")
+    failed = [r for r, _c in problems]
+    output = list(live.OUTPUT_FAILED)
+    out = held.get("out")
 
-        def say() -> None:
-            if rec is not None and final == 0:
-                print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
-                      f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
-                      f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
-            print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
-        n = len(problems)
-        _finish_step("print", say, problems)
-        if len(problems) > n:
-            final = final_code()                 # a failed print raises the exit BEFORE it is recorded
-        out = held.get("out")
-        failed = [r for r, _c in problems]
-
-        def write() -> None:
-            if rec is not None:                  # --preflight-only: its one record, its totals with it
-                rec["cleanup"] = ("cleanup_failed" if cleanup_broke or end == CLEANUP_FAILED else
-                                  "halt" if end is not None else "proved")
-                rec["requests"], rec["exit"], rec["finish_problems"] = rq, final, failed
-                _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
-            elif out is not None and held.get("client_step"):      # a run: one totals line, results or not
-                _private_write(Path(out).parent / "run_totals.jsonl",
-                               json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
-                                           "cleanup_exit": end, "finish_problems": failed, "requests": rq}) + "\n",
-                               append=True)
-        n = len(problems)
-        _finish_step("record", write, problems)
-        if len(problems) > n:
-            final = final_code()
-            print(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}",
-                  file=sys.stderr, flush=True)
-        return final
+    def write() -> None:
+        if rec is not None:                      # --preflight-only: its one record, its totals with it
+            rec["cleanup"] = ("cleanup_failed" if cleanup_broke or end == CLEANUP_FAILED else
+                              "halt" if end is not None else "proved")
+            rec.update(requests=rq, exit=final, finish_problems=failed,
+                       output_failed=["output_failed"] if output else [], streams_failed=output)
+            _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
+        elif out is not None and held.get("client_step"):      # a run: one totals line, results or not
+            _private_write(Path(out).parent / "run_totals.jsonl",
+                           json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
+                                       "cleanup_exit": end, "finish_problems": failed,
+                                       "output_failed": ["output_failed"] if output else [],
+                                       "streams_failed": output, "requests": rq}) + "\n", append=True)
+    n = len(problems)
+    _finish_step("record", write, problems, st)
+    if len(problems) > n:
+        final = final_code()
+        say(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}", err=True)
+    return final
 
 
 #: which exit outranks which when a run ends with two: a possible household write or a route-list breach first, then
-#: something left behind (cleanup not proved), then a refusal, then an input refusal; 0 last
-EXIT_RANK = {4: 5, 7: 5, 5: 4, 6: 3, 3: 2, 2: 2, 1: 1, 0: 0}
+#: something left behind (cleanup not proved), then a STOP (130 SIGINT / 143 SIGTERM: the run did not conclude, which
+#: outranks any refusal or error it met, but never hides a possible household write or something left behind), then a
+#: refusal, then an input refusal, then an unexpected exception; 0 last
+EXIT_RANK = {4: 6, 7: 6, 5: 5, 130: 4, 143: 4, 6: 3, 3: 2, 2: 2, 1: 1, 0: 0}
 
 
 def worst(*codes: int | None) -> int:
-    return max((c or 0 for c in codes), key=lambda c: (EXIT_RANK.get(c, 1), c))
+    """THE one precedence (EXIT_RANK), used by the run, the end-of-run cleanup and the finish. A code not in the table
+    ranks with 1; None is 0."""
+    cs = [c if isinstance(c, int) else (0 if c is None else 1) for c in codes]
+    return max(cs or [0], key=lambda c: (EXIT_RANK.get(c, 1), c))
 
 
 def _run_cases(a, mode: str, client_factory, held: dict) -> int:
@@ -962,7 +1007,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             _private_write(out, "".join(json.dumps(r) + "\n" for r in old)
                            + json.dumps({"status": "interrupted_write", "origin": "none", "label": a.label,
                                          "case_id": None, "seal": man["set_sha256"]}) + "\n")
-            print("resume: the results file ended in a partial record (an interrupted write); it is reported as "
+            say("resume: the results file ended in a partial record (an interrupted write); it is reported as "
                   "interrupted and the case will be re-run", flush=True)
         foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])     # partial lines never count here
         if foreign:
@@ -984,10 +1029,10 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             refuse(refused)
             return LIVE_REFUSED                 # the end-of-run cleanup and the total follow (_finish)
         rq = cli.request_counts() if hasattr(cli, "request_counts") else {}
-        print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
+        say(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
               f"{getattr(cli, 'preflight_users_rows_left', None)} (expected 0); {rq.get('total')} requests "
               f"(expected {PREFLIGHT_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
-    print(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
+    say(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
     for c in todo:
         if c["id"] in done:
             continue
@@ -1004,10 +1049,10 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             rec = {**base, "user": None, "finished": dt.datetime.now().isoformat(timespec="seconds"),
                    "status": "not_run", "reason": refused, "turns": [], "checks": [], "cleanup": {"left": {}}}
             _private_write(out, json.dumps(rec) + "\n", append=True)
-            print(f"{shown_id(c['id'])} not_run  {reason_text(refused)}", flush=True)
+            say(f"{shown_id(c['id'])} not_run  {reason_text(refused)}", flush=True)
             continue
-        if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
-            print("hard stop reached; stopping", flush=True)
+        if not live.wait_for_quiet(log=say):
+            say("hard stop reached; stopping", flush=True)
             break
         if getattr(cli, "preflight_required", False) and live_off_switch():
             refuse("live_off_switch", "stopping the run")
@@ -1015,7 +1060,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         before = dict(getattr(cli, "sent", {}))        # the request counter, for this case's own counts
         user = cli.new_user()
         with live.lane_lock():
-            if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
+            if not live.wait_for_quiet(log=say):
                 break
             # written BEFORE the first request: if the process dies mid-case (kill, power), the scorer still sees this
             # user and lists it under NOT CLEANED UP as interrupted
@@ -1037,18 +1082,18 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                "requests": _requests_since(cli, before)}
         _private_write(out, json.dumps(rec) + "\n", append=True)
         ms = [t["ms"] for t in res["turns"]]
-        print(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
+        say(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
               flush=True)
         if clean.get("halt_exit"):
-            print(f"HALT during cleanup [{clean.get('halt_reason')}]: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
+            say(f"HALT during cleanup [{clean.get('halt_reason')}]: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
                   flush=True)
             return clean["halt_exit"]
         if not clean["cleaned"]:
-            print(f"NOT CLEANED UP [{clean['reason']}]: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. "
+            say(f"NOT CLEANED UP [{clean['reason']}]: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. "
                   "Stopping the run.", flush=True)
             return CLEANUP_FAILED
         if res.get("halt"):
-            print(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
+            say(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                   "delete such a row. Stopping the run.", flush=True)
             return res.get("exit_code", HOUSEHOLD_HALT)
     return 0
@@ -1084,27 +1129,27 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
             row[0] += 1
             row[2] += t
             row[3] += extra
-    print(f"PLAN (nothing is sent): sealed set {man['set_sha256'][:16]} ({man['count']} cases; not a retired set)")
-    print(f"gate: LIVE_RUNS_OPEN={live.LIVE_RUNS_OPEN}; off switch ~/.zoe/zoe-test/LIVE_OFF "
+    say(f"PLAN (nothing is sent): sealed set {man['set_sha256'][:16]} ({man['count']} cases; not a retired set)")
+    say(f"gate: LIVE_RUNS_OPEN={live.LIVE_RUNS_OPEN}; off switch ~/.zoe/zoe-test/LIVE_OFF "
           f"{'PRESENT: live runs refused' if live.off_switch_set() else 'absent'}; the preflight runs before any turn")
-    print("selected cases per kind: run / refused, chat turns (+ only on a forget leak):")
+    say("selected cases per kind: run / refused, chat turns (+ only on a forget leak):")
     for k in sorted(kinds):
         r = kinds[k]
-        print(f"  {k}: run {r[0]}, refused {r[1]}, turns {r[2]} (+{r[3]})")
+        say(f"  {k}: run {r[0]}, refused {r[1]}, turns {r[2]} (+{r[3]})")
     run_n = sum(r[0] for r in kinds.values())
     turns = sum(r[2] for r in kinds.values())
-    print(f"total: {run_n} cases run live, {turns} chat turns (+ up to {sum(r[3] for r in kinds.values())}); each case "
+    say(f"total: {run_n} cases run live, {turns} chat turns (+ up to {sum(r[3] for r in kinds.values())}); each case "
           f"also drains capture and reads its own memory; the preflight adds {PREFLIGHT_REQUESTS} requests and no turn")
-    print("routes it may call (live.ROUTES; anything else is refused before it is sent):")
+    say("routes it may call (live.ROUTES; anything else is refused before it is sent):")
     for m, p, where in live.ROUTES:
-        print(f"  {m} {p}  (acting id in the {where})")
-    print(f"box rules (live.QUIET, checked before every case; memory floor {live.MIN_MEM_MB} MiB):")
+        say(f"  {m} {p}  (acting id in the {where})")
+    say(f"box rules (live.QUIET, checked before every case; memory floor {live.MIN_MEM_MB} MiB):")
     for q in live.QUIET:
-        print(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}")
-    print(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
-    print("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
+        say(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}")
+    say(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
+    say("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
           "that cannot prove that stops with exit 5; the off-switch file stops a run between cases")
-    print(f"first contact: `run --preflight-only` runs exactly the preflight ({PREFLIGHT_REQUESTS} requests, 0 chat turns, "
+    say(f"first contact: `run --preflight-only` runs exactly the preflight ({PREFLIGHT_REQUESTS} requests, 0 chat turns, "
           f"no case) and its cleanup proof: {PREFLIGHT_ONLY_REQUESTS} requests in all, 0 users rows left; exit 0 pass, "
           "6 refused, 5 cleanup not proved")
     return 0
@@ -1126,11 +1171,11 @@ def _end_of_run_cleanup(cli) -> int | None:
     for u in sorted(getattr(cli, "own", ()) or ()):
         clean = cleanup_user(cli, u)
         if clean.get("halt_exit"):
-            print(f"HALT during the end-of-run cleanup [{clean.get('halt_reason')}]: {reason_text(clean.get('halt_reason'))}",
+            say(f"HALT during the end-of-run cleanup [{clean.get('halt_reason')}]: {reason_text(clean.get('halt_reason'))}",
                   flush=True)
             codes.append(clean["halt_exit"])
         elif not clean["cleaned"]:
-            print(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
+            say(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
             codes.append(CLEANUP_FAILED)
     return worst(*codes) if codes else None      # the WORST, by the run's own precedence (EXIT_RANK), not the first
 
@@ -1756,7 +1801,7 @@ def cmd_score(a) -> int:
     _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [], PAUSED_FOR.get(a.paused_for or "", ""))
     _private_write(Path(a.md), md)
-    print("scorecard written (md and json)")
+    say("scorecard written (md and json)")
     return 0
 
 

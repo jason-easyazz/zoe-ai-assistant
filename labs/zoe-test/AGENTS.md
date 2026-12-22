@@ -59,10 +59,13 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   test whose fake drifts (`bad_shape` marks a deliberately malformed reply). The real replies are built with the
   service's code in `services/zoe-data/tests/test_zoe_test_reply_contract.py` and the scratch-Postgres preflight file;
   a new parsed field or route needs its entry there first, never a shape from memory.
-- **One exit point.** `run` and `run --preflight-only` both end through `runner._finish` (also on a stop): the
-  end-of-run cleanup, then the final exit code computed once (`runner.worst`, the one precedence, used by the run and
-  the end-of-run cleanup alike), then that same code printed, recorded and exited with (130 SIGINT, 143 SIGTERM, 1 an
-  unexpected exception). `tests/test_stop_signals.py` signals a real runner process to prove it.
+- **One exit structure.** `runner.cmd_run` is try the body / finally `runner._finish`; the body's handlers only note
+  how it ended. The finish runs each step guarded against any BaseException (cleanup, count, report, then the record
+  LAST), computes the final code once (`runner.worst`, the one precedence; `os_exit_code`), and that code is printed,
+  recorded and exited with. Signal handlers only record the first stop (130 / 143) and raise `StopRun` out of the
+  body; never during the finish, never SIG_IGN. Every stdout / stderr write in runner.py and live.py goes through
+  `live.say` (never raises; a failed stream is recorded), enforced by `tests/test_except_halts.py`. Proved against a
+  real process by `tests/test_stop_signals.py` and `tests/test_halt_boundary.py`.
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case

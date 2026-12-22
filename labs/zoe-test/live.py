@@ -55,6 +55,44 @@ def _token() -> str:
     return sb.env_file_value(LIVE_ROOT / "services/zoe-data", "ZOE_INTERNAL_TOKEN")
 
 
+# ── the one writer ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+#: the streams a write to has failed this process ("stdout" / "stderr"); the run records them (`output_failed`)
+OUTPUT_FAILED: list[str] = []
+
+
+def say(*parts: Any, err: bool = False, sep: str = " ", end: str = "\n", flush: bool = True) -> None:
+    """THE one way the instrument writes to stdout / stderr. It never raises: a closed or broken stream (a closed pipe,
+    a closed file) is remembered in OUTPUT_FAILED and that stream is pointed at the null device, so nothing later
+    (not even the interpreter's own flush at exit) fails on it. tests/test_except_halts.py flags any other print or
+    stream write in the runner and the live client."""
+    name = "stderr" if err else "stdout"
+    stream = getattr(sys, name)
+    try:
+        stream.write(sep.join(str(p) for p in parts) + end)
+        if flush:
+            stream.flush()
+    except (OSError, ValueError, AttributeError, TypeError):
+        if name not in OUTPUT_FAILED:
+            OUTPUT_FAILED.append(name)
+        _silence(name)
+
+
+def _silence(name: str) -> None:
+    """Point a failed stream at the null device: its file descriptor when it still has one (so the buffered bytes
+    flush harmlessly at exit), else the Python object."""
+    try:
+        fd = getattr(sys, name).fileno()
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, fd)
+        os.close(null)
+    except (OSError, ValueError, AttributeError, TypeError):
+        try:
+            setattr(sys, name, open(os.devnull, "w"))
+        except OSError:
+            pass
+
+
 # ── box guards ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def busy(kind: str) -> bool:
@@ -159,7 +197,7 @@ QUIET = (
 HARD_STOP_CODE = "live_hard_stop"
 
 
-def wait_for_quiet(log=print, probes: dict | None = None) -> bool:
+def wait_for_quiet(log=say, probes: dict | None = None) -> bool:
     """Block until a case may start: every round, the FIRST held condition of QUIET is waited on (its pause, then a
     re-check of all of them). True = may start; False = the hard stop (HARD_STOP_CODE). `probes` replaces any of
     DEFAULT_PROBES (tests); defaults unchanged."""

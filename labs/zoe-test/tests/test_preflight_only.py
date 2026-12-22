@@ -400,7 +400,7 @@ def test_an_exception_after_a_user_is_minted_still_runs_the_end_cleanup_and_the_
 @pytest.mark.parametrize("point", POINTS)
 def test_negative_control_without_the_one_exit_point_an_exception_leaves_no_cleanup_and_no_total(
         run, monkeypatch, capsys, tmp_path, point):
-    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crash=None: crash if crash is not None else rc)
+    monkeypatch.setattr(runner, "_finish", lambda held, mode, st: st.stop or st.rc)
     minted, conv = _minting(monkeypatch), PerUser(fakeconv.Conversations(Inner()))
     _interrupt_at(monkeypatch, point)
     run(conv)

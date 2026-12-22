@@ -42,7 +42,7 @@ and chat turns per kind, the routes it may call, the memory floor, the pauses an
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
 and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
 (3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
-refused (with its step code), 5 cleanup not proved, 130 / 143 on SIGINT / SIGTERM, 1 on an unexpected exception. It goes through the SAME one exit point as a
+refused (with its step code), 5 cleanup not proved, 130 / 143 on SIGINT / SIGTERM (ranked as below), 1 on an unexpected exception. It goes through the SAME one exit point as a
 run (below), so an exception after a user is minted still runs the end-of-run cleanup and the total. It appends one
 record of codes only to `<out>/preflight.jsonl` (0600), whose `exit` is the process exit. The preflight of an ordinary `run` now runs under the same box rules too.
 
@@ -61,19 +61,25 @@ scorecard and the preflight's pass line print the total, and a kept row is a fai
 **The request counter.** The client counts every request it actually sends, at its one choke point, by route template
 and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
 preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
-carries its own counts. Every `run` and `run --preflight-only` ends through ONE exit point (`runner._finish`, also
-on an exception): the end-of-run cleanup, then the FINAL exit code computed once, then that same code printed with
-one total for the whole run (preflight, cases, cleanup) as `requests sent this run: N (M chat turns); exit E`,
-recorded, and exited with. The final code: the worse of the body's and the cleanup's (`runner.EXIT_RANK`: a halt or a
-route breach, then something left behind, then a refusal; the end-of-run cleanup reports its WORST failure by the same
-rule, not its first). A stop is caught at the top and cleaned up, then exits with exactly the code it records: 130 for
-SIGINT / Ctrl-C, 143 for SIGTERM, 1 for an unexpected exception (only its type is printed; a message can carry a reply
-or an id); a `SystemExit` records its code exactly as the OS reports it (None is 0, an int mod 256, a message 1). A
-repeated SIGINT / SIGTERM during that cleanup is ignored so the record completes (SIGKILL still stops it). Each step of
-the exit point (end cleanup, count, print, record) runs whatever an earlier one did: a failed step is recorded under
-its own code (`finish_problems`: `finish_cleanup_failed` adds exit 5, the others 1; a halt keeps its code) and the
-total line and record are still produced; a record that cannot be written prints `NOT RECORDED
-[finish_record_failed]` with the final exit on stderr.
+carries its own counts. Every `run` and `run --preflight-only` has ONE structure (`runner.cmd_run`): try the body /
+finally the finish (`runner._finish`). The body's handlers only note how it ended (a halt, handled first; a stop; a
+SystemExit; an unexpected exception, by its type only). The finish then runs, in order, each step guarded so that
+nothing raised in one (any BaseException) can prevent a later one: the end-of-run cleanup of every minted id; the
+request count; the FINAL exit code, computed once as `runner.worst(body or halt, cleanup, stop, failed steps)` and
+normalised as the OS will report it (`os_exit_code`: None is 0, an int mod 256, a message 1); the report (the deferred
+refusal lines, the halt / stop / exception line, the pass line, and `requests sent this run: N (M chat turns); exit
+E`); LAST the record, in its own guard (a record that cannot be written prints `NOT RECORDED [finish_record_failed]`
+with the exit). A failed step is recorded under its own code (`finish_problems`: `finish_cleanup_failed` adds 5, the
+others 1, a halt keeps its code). Every write to stdout / stderr goes through ONE writer (`live.say`) that never
+raises: a closed or broken stream is recorded (`output_failed`, `streams_failed`) and is not an exit change.
+
+Stops: SIGINT and SIGTERM only record the FIRST stop's code (130 / 143); while the body runs the first one also raises
+`runner.StopRun` out of it (a BaseException sibling of HaltRun, so no generic catch can swallow it). During the finish
+a signal is only recorded if none was: it never interrupts the cleanup and is never ignored. The rank
+(`runner.EXIT_RANK`, highest first): 4 / 7 (a possible household write, a route breach), 5 (something left behind),
+130 / 143 (stopped: the run did not conclude, which outranks any refusal or error it met but never hides the two
+above), 6 (refused), 2 / 3 (input / seal), 1 (unexpected), 0. The end-of-run cleanup reports its WORST failure by the
+same rule.
 The request the stop struck in flight is counted: the client counts what it sends.
 
 Totals are one record per invocation, in one place per mode: a `run` writes one line to `<out>/run_totals.jsonl`

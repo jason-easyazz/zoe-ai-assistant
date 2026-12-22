@@ -1,7 +1,8 @@
-"""Every way out of a run leaves a record that agrees with the REAL process exit. The runner runs as a real
-subprocess over a fake transport (tests/stoprun.py) and is sent SIGINT or SIGTERM mid-run: it cleans up every minted
-id, prints one total line, records exactly the code it exits with (130 / 143). In-process: an unexpected exception is
-exit 1, printing only its type. Offline; temp dirs only."""
+"""Stops and broken streams, against a REAL runner process (tests/stoprun.py, fake transport, controllable gates):
+the first stop always counts (130 SIGINT / 143 SIGTERM, ranked by EXIT_RANK), a signal during the end-of-run cleanup
+never interrupts it, every minted id is cleaned up, exactly one total line is printed, and the recorded exit is the
+process exit. A closed stdout / stderr never stops the finish: it is recorded as `output_failed`. In-process: an
+unexpected exception is exit 1 and prints only its type. Offline; temp dirs only."""
 import json
 import os
 import signal
@@ -23,28 +24,36 @@ from guards import each  # noqa: E402
 
 HELPER = Path(__file__).resolve().parent / "stoprun.py"
 NOTHING = {"users_rows": [], "memory": {}, "conversations": [], "pending": []}
+MODES = ["run", "preflight_only"]
+SIGS = [(signal.SIGINT, 130), (signal.SIGTERM, 143)]
 
 
-def _launch(mode, d, sig):
-    d.mkdir()
-    block_s = "30" if sig is not None else "0.2"          # unsignalled, the fake's pause ends by itself
-    p = subprocess.Popen([sys.executable, str(HELPER), mode, str(d), block_s], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, cwd=str(d))
-    deadline = time.monotonic() + 30
-    while not (d / "ready").exists():
-        assert p.poll() is None, p.communicate()
-        assert time.monotonic() < deadline, "the fake never reached its mid-run point"
-        time.sleep(0.05)
-    if sig is not None:
-        p.send_signal(sig)
-    out, err = p.communicate(timeout=60)
-    return p.returncode, out, err, json.loads((d / "fake.json").read_text())
+class Proc:
+    """One runner process; `at(gate)` waits until it stands at that gate, `go(gate)` releases it."""
 
+    def __init__(self, d, mode, *opts, stdout=subprocess.PIPE, stderr=subprocess.PIPE):
+        d.mkdir()
+        self.d = d
+        self.p = subprocess.Popen([sys.executable, str(HELPER), mode, str(d), *opts], stdout=stdout, stderr=stderr,
+                                  text=True, cwd=str(d))
 
-def _recorded_exit(mode, d):
-    p = d / "out" / ("preflight.jsonl" if mode == "preflight_only" else "run_totals.jsonl")
-    rows = each([json.loads(x) for x in p.read_text().splitlines()], exactly=1, what="totals records")
-    return rows[0]["exit"], rows[0]["requests"]["total"]
+    def at(self, gate):
+        deadline = time.monotonic() + 60
+        while not (self.d / f"{gate}-ready").exists():
+            assert self.p.poll() is None, self.p.communicate()
+            assert time.monotonic() < deadline, f"the process never reached the {gate} gate"
+            time.sleep(0.01)
+
+    def go(self, gate):
+        (self.d / f"{gate}-go").write_text("")
+
+    def done(self):
+        out, err = self.p.communicate(timeout=120)
+        return self.p.returncode, out or "", err or "", json.loads((self.d / "fake.json").read_text())
+
+    def record(self, mode):
+        p = self.d / "out" / ("preflight.jsonl" if mode == "preflight_only" else "run_totals.jsonl")
+        return each([json.loads(x) for x in p.read_text().splitlines()], exactly=1, what="totals records")[0]
 
 
 def _end_ok(fake):
@@ -60,61 +69,99 @@ def _end_ok(fake):
     return ok
 
 
-@pytest.mark.parametrize("mode", ["run", "preflight_only"])
-@pytest.mark.parametrize("sig,code", [(signal.SIGINT, 130), (signal.SIGTERM, 143)])
-def test_a_signal_mid_run_cleans_up_prints_one_total_and_records_the_real_exit(tmp_path, mode, sig, code):
-    rc, out, err, fake = _launch(mode, tmp_path / "w", sig)
-    assert rc == code                                                     # the REAL process exit
+def _cleaned(fake):
     each(_end_ok(fake), bool, exactly=len(each(fake["minted"], what="minted ids")), what="end sequences")
     assert fake["left"] == NOTHING
-    totals = each([ln for ln in out.splitlines() if ln.startswith("requests sent this run: ")], exactly=1,
-                  what="total lines")
-    # the request the signal struck while in flight is counted (the client counts what it SENDS), never answered
-    sent = len(fake["log"]) + 1
-    turns = sum(1 for r, _w in fake["log"] if r == list(fakeconv.CHAT)) + (mode == "run")
-    assert totals[0] == f"requests sent this run: {sent} ({turns} chat turns); exit {rc}"
-    assert _recorded_exit(mode, tmp_path / "w") == (rc, sent)             # recorded exit == process exit
+
+
+def _total(out):
+    return each([ln for ln in out.splitlines() if ln.startswith("requests sent this run: ")], exactly=1,
+                what="total lines")[0]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("sig,code", SIGS)
+def test_a_signal_during_the_end_cleanup_of_a_normal_run_is_its_exit_and_the_cleanup_completes(tmp_path, mode, sig,
+                                                                                               code):
+    pr = Proc(tmp_path / "w", mode, "--end-gate")
+    pr.at("end")                                  # the body finished normally; the end-of-run cleanup is under way
+    pr.p.send_signal(sig)
+    pr.go("end")
+    rc, out, _err, fake = pr.done()
+    assert rc == code == pr.record(mode)["exit"] and _total(out).endswith(f"; exit {code}")
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("first,second,code", [(signal.SIGINT, signal.SIGTERM, 130),
+                                                (signal.SIGTERM, signal.SIGINT, 143)])
+def test_a_signal_in_the_body_then_another_in_the_finish_keeps_the_first_and_cleans_up(tmp_path, mode, first, second,
+                                                                                       code):
+    pr = Proc(tmp_path / "w", mode, "--body-gate", "--end-gate")
+    pr.at("body")
+    pr.p.send_signal(first)                       # raised out of the body
+    pr.at("end")                                  # the finish's cleanup is under way
+    pr.p.send_signal(second)                      # only recorded if none was: never interrupts, never replaces
+    pr.go("end")
+    rc, out, err, fake = pr.done()
+    assert rc == code == pr.record(mode)["exit"] and _total(out).endswith(f"; exit {code}")
     assert "Traceback" not in err
+    _cleaned(fake)
 
 
-@pytest.mark.parametrize("mode", ["run", "preflight_only"])
+@pytest.mark.parametrize("mode", MODES)
 def test_control_unsignalled_the_same_process_exits_0_and_records_0(tmp_path, mode):
-    rc, out, _err, fake = _launch(mode, tmp_path / "w", None)            # the fake's block times out by itself
-    assert rc == 0 and fake["left"] == NOTHING
-    assert _recorded_exit(mode, tmp_path / "w") == (0, len(fake["log"]))
+    pr = Proc(tmp_path / "w", mode, "--body-gate", "--end-gate")
+    pr.at("body")
+    pr.go("body")
+    pr.at("end")
+    pr.go("end")
+    rc, out, _err, fake = pr.done()
+    assert rc == 0 == pr.record(mode)["exit"] and _total(out).endswith("; exit 0")
+    _cleaned(fake)
 
 
-def test_negative_control_the_old_rule_exits_130_but_records_1(tmp_path):
-    """Without the top-level catch (record 1, re-raise), Python's real exit for an interrupt disagrees with the record."""
-    d = tmp_path / "w"
-    d.mkdir()
-    shim = d / "old.py"
-    shim.write_text(
-        "import sys, runner\n"
-        "def old(a, client_factory=None, _real=runner.cmd_run):\n"
-        "    held = {'cli': None, 'out': None, 'record': None, 'record_path': None}\n"
-        "    mode = 'preflight_only'\n"
-        "    try:\n"
-        "        rc = runner._preflight_only(a, client_factory, held)\n"
-        "    except BaseException:\n"
-        "        runner._finish(held, None, mode, crash=1)\n"
-        "        raise\n"
-        "    return runner._finish(held, rc, mode)\n"
-        "runner.cmd_run = old\n"
-        f"sys.argv = ['stoprun.py', 'preflight_only', {str(d)!r}]\n"
-        f"exec(compile(open({str(HELPER)!r}).read(), 'stoprun.py', 'exec'), {{'__name__': '__main__', '__file__': {str(HELPER)!r}}})\n")
-    env = {**os.environ, "PYTHONPATH": f"{HELPER.parent.parent}{os.pathsep}{HELPER.parent}"}
-    p = subprocess.Popen([sys.executable, str(shim)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         cwd=str(d), env=env)
-    deadline = time.monotonic() + 30
-    while not (d / "ready").exists():
-        assert p.poll() is None, p.communicate()
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
-    p.send_signal(signal.SIGINT)
-    p.communicate(timeout=60)
-    rec_exit, _n = _recorded_exit("preflight_only", d)
-    assert rec_exit == 1 and p.returncode != rec_exit                     # the disagreement this PR removes
+# ── a closed stream never stops the finish; it is recorded ────────────────────────────────────────────────────────
+
+def _closed_pipe():
+    r, w = os.pipe()
+    os.close(r)                                   # every write to `w` fails (EPIPE), from the very first
+    return w
+
+
+@pytest.mark.parametrize("where", ["case", "preflight"])       # preflight: the halt reaches the top-level boundary
+@pytest.mark.parametrize("which", ["stdout", "stderr", "both"])
+def test_a_closed_stream_during_a_halt_still_cleans_up_records_and_exits_4(tmp_path, which, where):
+    w = _closed_pipe()
+    kw = {"stdout": w if which in ("stdout", "both") else subprocess.PIPE,
+          "stderr": w if which in ("stderr", "both") else subprocess.PIPE}
+    pr = Proc(tmp_path / "w", "run", "--inject", f"halt:HouseholdWriteSuspected:{where}", **kw)
+    os.close(w)
+    rc, _out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == 4 == rec["exit"]
+    _cleaned(fake)
+    if which != "stderr":                         # the halt and total lines go to stdout
+        assert rec["output_failed"] == ["output_failed"] and "stdout" in rec["streams_failed"]
+
+
+def test_a_closed_stderr_during_a_stop_is_recorded_and_the_exit_is_the_stop(tmp_path):
+    w = _closed_pipe()
+    pr = Proc(tmp_path / "w", "run", "--body-gate", stderr=w)
+    os.close(w)
+    pr.at("body")
+    pr.p.send_signal(signal.SIGINT)               # the stop line goes to stderr, which is closed
+    rc, out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == 130 == rec["exit"] and rec["streams_failed"] == ["stderr"] and _total(out).endswith("; exit 130")
+    _cleaned(fake)
+
+
+def test_control_open_streams_record_no_output_failure(tmp_path):
+    pr = Proc(tmp_path / "w", "run", "--inject", "halt:HouseholdWriteSuspected:case")
+    rc, _out, _err, fake = pr.done()
+    rec = pr.record("run")
+    assert rc == 4 and rec["output_failed"] == [] and rec["streams_failed"] == []
 
 
 # ── an unexpected exception: exit 1, the record says 1, only the exception's TYPE is printed ───────────────────────

@@ -31,10 +31,11 @@ each(HALTS, lambda c: isinstance(c.exit_code, int) and c.exit_code > 0, exactly=
 POINTS = [("run", "preflight"), ("preflight_only", "preflight"), ("run", "case"), ("run", "cleanup")]
 
 
-def _proc(tmp_path, mode, inject):
+def _proc(tmp_path, mode, inject, *extra):
     d = tmp_path / "w"
     d.mkdir()
-    p = subprocess.run([sys.executable, str(HELPER), mode, str(d), "0", inject], capture_output=True, text=True,
+    opts = (["--inject", inject] if inject else []) + list(extra)
+    p = subprocess.run([sys.executable, str(HELPER), mode, str(d), *opts], capture_output=True, text=True,
                        cwd=str(d), timeout=120)
     fake = json.loads((d / "fake.json").read_text())
     rec_path = d / "out" / ("preflight.jsonl" if mode == "preflight_only" else "run_totals.jsonl")
@@ -72,6 +73,9 @@ def test_a_system_exit_is_recorded_exactly_as_the_os_reports_it(tmp_path, value,
     assert runner.os_exit_code(value) == want
 
 
-def test_negative_control_an_unclamped_code_disagrees_with_the_os(tmp_path):
-    p, _rec, _printed, _fake = _proc(tmp_path, "preflight_only", "sysexit:256")
-    assert p.returncode == 0 != 256
+@pytest.mark.parametrize("value", [256, -1], ids=repr)
+def test_negative_control_without_the_normaliser_the_record_disagrees_with_the_os(tmp_path, value):
+    """The same run with runner.os_exit_code patched to the identity: the recorded code is the raw one, the OS reports
+    it mod 256, so the agreement asserted above would go red."""
+    p, rec, printed, _fake = _proc(tmp_path, "preflight_only", "sysexit:" + json.dumps(value), "--no-normalise")
+    assert rec["exit"] == printed == value and p.returncode == value % 256 != rec["exit"]

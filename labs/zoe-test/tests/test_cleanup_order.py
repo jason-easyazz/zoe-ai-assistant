@@ -618,7 +618,7 @@ def test_total_on_the_off_switch_mid_run(go, monkeypatch, capsys, tmp_path):
 
 
 def test_negative_control_an_exit_path_without_the_total_is_caught(go, monkeypatch, capsys):
-    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crash=None: rc)   # the exit point skipped
+    monkeypatch.setattr(runner, "_finish", lambda held, mode, st: st.rc)   # the exit point skipped
     svc = fakeservice.Service()
     go([CASES["refuse_lie"]], svc)
     with pytest.raises(AssertionError):
@@ -727,10 +727,10 @@ def test_preflight_only_keeps_its_totals_in_its_own_record_only(go, capsys):
 def test_negative_control_the_old_rule_wrote_no_totals_for_a_refused_preflight(go, monkeypatch, capsys):
     real = runner._finish
 
-    def old_rule(held, rc, mode, crash=None):
+    def old_rule(held, mode, st):
         if held.get("out") is not None and not Path(held["out"]).exists():
             held["client_step"] = False                               # the old rule: totals only beside results
-        return real(held, rc, mode, crash)
+        return real(held, mode, st)
     monkeypatch.setattr(runner, "_finish", old_rule)
     rc, _r, _cli, out = go([CASES["refuse_lie"]], fakeservice.Service(scoped=False), preflight=True)
     assert rc == runner.LIVE_REFUSED and not (out / "run_totals.jsonl").exists()

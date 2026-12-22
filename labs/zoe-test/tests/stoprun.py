@@ -1,12 +1,17 @@
 """Run the runner as a REAL process over a fake transport (not a test file):
-`python3 stoprun.py <mode> <dir> [block_s] [inject]`.
 
-mode: `run` (one case) or `preflight_only`. inject (optional): `halt:<HaltRun subclass>:<preflight|case|cleanup>`
-raises that halt at that point (the preflight's first create; the case's first chat turn; every forget after the
-first chat turn), or `sysexit:<json value>` raises SystemExit(value) where the preflight runs. The fake blocks once, mid-run (the first chat turn of a run; the first
-append of the preflight), after writing `<dir>/ready`, so the test can signal the process at a known point. At exit
-it writes `<dir>/fake.json`: every request (route, made-up user), the ids the client minted, and what was left behind
-for them. Offline as the conftest guards are: no real request, no token, no box probe, no real off switch."""
+    python3 stoprun.py <run|preflight_only> <dir> [--body-gate] [--end-gate] [--inject SPEC]
+
+--body-gate  the first chat turn of a run (the first append of the preflight) waits at a gate: it writes
+             `<dir>/body-ready`, then waits until `<dir>/body-go` exists (a signal raised out of the body ends it).
+--end-gate   the first request of the END-OF-RUN cleanup waits the same way (`end-ready` / `end-go`): a signal that
+             arrives there arrives during the finish, deterministically.
+--no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
+--inject     `halt:<HaltRun subclass>:<preflight|case|cleanup>` raises that halt there (the preflight's first create;
+             the case's first chat turn; every forget after the first chat turn), or `sysexit:<json value>` raises
+             SystemExit(value) where the preflight runs.
+At exit it writes `<dir>/fake.json`: every request (route, made-up user), the minted ids, what was left for them.
+Offline as the conftest guards are: no real request, no token, no box probe, no real off switch."""
 import contextlib
 import json
 import sys
@@ -36,38 +41,54 @@ def offline(d: Path) -> None:
     live._token = refuse
     live.OFF_SWITCH = d / "LIVE_OFF"
     live.DEFAULT_PROBES = {k: refuse for k in live.DEFAULT_PROBES}
-    live.wait_for_quiet = lambda log=print, probes=None: True
+    live.wait_for_quiet = lambda log=None, probes=None: True
     live.lane_lock = contextlib.nullcontext
     live.turn_guard = contextlib.nullcontext
     runner.live_commit = lambda root: {"head": None, "commit": None}
-    time.sleep = lambda s: None                     # the client's polling waits; the block below uses REAL_SLEEP
+    time.sleep = lambda s: None                     # the client's polling waits; the gates use REAL_SLEEP
 
 
-def main(mode: str, d: Path, block_s: float = 30.0, inject: str = "") -> int:
+def gate(d: Path, name: str) -> None:
+    (d / f"{name}-ready").write_text("")
+    deadline = time.monotonic() + 60
+    while not (d / f"{name}-go").exists() and time.monotonic() < deadline:
+        REAL_SLEEP(0.01)                            # a signal is handled here, in the main thread
+
+
+def main(mode: str, d: Path, opts: list[str]) -> int:
     offline(d)
-    armed = []
     svc = fakeservice.Service()
-    block_on = fakeconv.CHAT if mode == "run" else fakeconv.APPEND
-    blocked = []
+    body_on = fakeconv.CHAT if mode == "run" else fakeconv.APPEND
+    state = {"body": "--body-gate" in opts, "end": False, "end_gate": "--end-gate" in opts, "armed": False}
+    inject = opts[opts.index("--inject") + 1] if "--inject" in opts else ""
+    if "--no-normalise" in opts:
+        runner.os_exit_code = lambda code: code
 
     def transport(method, url, headers, data, timeout):
-        if fakeconv.route(method, url) == fakeconv.CHAT:
-            armed.append(1)                        # from the first chat turn on, a cleanup injection fires
-        if fakeconv.route(method, url) == block_on and not blocked:
-            blocked.append(1)
-            (d / "ready").write_text("")
-            deadline = time.monotonic() + block_s
-            while time.monotonic() < deadline:     # the signal arrives here, in the main thread
-                REAL_SLEEP(0.05)
+        r = fakeconv.route(method, url)
+        if r == fakeconv.CHAT:
+            state["armed"] = True                  # from the first chat turn on, a cleanup injection fires
+        if state["body"] and r == body_on:
+            state["body"] = False
+            gate(d, "body")
+        if state["end"] and state["end_gate"]:
+            state["end_gate"] = False
+            gate(d, "end")
         return svc(method, url, headers, data, timeout)
 
+    real_end = runner._end_of_run_cleanup
+
+    def end_of_run(cli):
+        state["end"] = True
+        return real_end(cli)
+    runner._end_of_run_cleanup = end_of_run
     minted, real_mint = [], live.Client.new_user
 
     def mint(self):
         minted.append(real_mint(self))
         return minted[-1]
     live.Client.new_user = mint
-    _inject(inject, armed)
+    _inject(inject, state)
     sealed = d / "sealed"
     sealed.mkdir()
     (sealed / "cases.json").write_text(json.dumps([CASE]))
@@ -81,7 +102,8 @@ def main(mode: str, d: Path, block_s: float = 30.0, inject: str = "") -> int:
                                                                        sleep=lambda s: None, preflight=True))
     finally:
         (d / "fake.json").write_text(json.dumps({"log": [[list(r) if r else None, w] for r, w in svc.log],
-                                                 "minted": minted, "left": svc.left(minted)}))
+                                                 "minted": minted, "left": svc.left(minted),
+                                                 "output_failed": live.OUTPUT_FAILED}))
 
 
 def _halts():
@@ -93,7 +115,7 @@ def _halts():
     return out
 
 
-def _inject(inject: str, armed: list) -> None:
+def _inject(inject: str, state: dict) -> None:
     if not inject:
         return
     kind, _, rest = inject.partition(":")
@@ -112,11 +134,11 @@ def _inject(inject: str, armed: list) -> None:
             raise cls()
         live.Client.create_conversation = create
     elif where == "case":
-        real_chat = live.Client.chat
+        real_chat, fired = live.Client.chat, []
 
         def chat(self, *a, **k):
-            if not armed:
-                armed.append(1)
+            if not fired:
+                fired.append(1)
                 raise cls()
             return real_chat(self, *a, **k)
         live.Client.chat = chat
@@ -124,12 +146,11 @@ def _inject(inject: str, armed: list) -> None:
         real_forget = runner._forget
 
         def forget(cli, user):
-            if armed:
+            if state["armed"]:
                 raise cls()
             return real_forget(cli, user)
         runner._forget = forget
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    sys.exit(main(args[0], Path(args[1]), float(args[2]) if len(args) > 2 else 30.0, args[3] if len(args) > 3 else ""))
+    sys.exit(main(sys.argv[1], Path(sys.argv[2]), sys.argv[3:]))
