@@ -6,6 +6,9 @@
              `<dir>/body-ready`, then waits until `<dir>/body-go` exists (a signal raised out of the body ends it).
 --end-gate   the first request of the END-OF-RUN cleanup waits the same way (`end-ready` / `end-go`): a signal that
              arrives there arrives during the finish, deterministically.
+--report-gate  the finish's report step (after the freeze: cleanup done, exit computed; before the record and the
+             total line) waits at a gate (`report-ready` / `report-go`).
+--record-gate  the record write (inside it, the record's text already composed) waits at a gate (`record-*`).
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
 --inject     `halt:<HaltRun subclass>:<preflight|case|cleanup>` raises that halt there (the preflight's first create;
              the case's first chat turn; every forget after the first chat turn), or `sysexit:<json value>` raises
@@ -78,10 +81,26 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
 
     real_end = runner._end_of_run_cleanup
 
-    def end_of_run(cli):
+    def end_of_run(cli, per_id=None):
         state["end"] = True
-        return real_end(cli)
+        return real_end(cli, per_id)
     runner._end_of_run_cleanup = end_of_run
+    if "--report-gate" in opts:
+        real_step = runner._finish_step
+
+        def step(name, fn, problems, st, default=None):
+            if name == "report":
+                gate(d, "report")
+            return real_step(name, fn, problems, st, default)
+        runner._finish_step = step
+    if "--record-gate" in opts:
+        real_write = runner._private_write
+
+        def write(path, text, append=False):
+            if Path(path).name in ("run_totals.jsonl", "preflight.jsonl"):
+                gate(d, "record")
+            return real_write(path, text, append)
+        runner._private_write = write
     minted, real_mint = [], live.Client.new_user
 
     def mint(self):

@@ -121,6 +121,59 @@ def test_control_unsignalled_the_same_process_exits_0_and_records_0(tmp_path, mo
     _cleaned(fake)
 
 
+# ── the freeze: once the end cleanup is done and the code computed, a stop changes nothing ───────────────────────
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_after_the_freeze_before_the_total_line_keeps_the_frozen_code_and_is_noted(tmp_path, mode, sig):
+    pr = Proc(tmp_path / "w", mode, "--report-gate")
+    pr.at("report")                               # cleanup done, code computed; report, record and total line to come
+    pr.p.send_signal(sig)
+    pr.go("report")
+    rc, out, err, fake = pr.done()
+    rec = pr.record(mode)
+    assert rc == 0 == rec["exit"] and out.rstrip().splitlines()[-1] == _total(out) and _total(out).endswith("; exit 0")
+    assert rec["late_stop"] is True and "the exit is unchanged" in err
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_after_the_freeze_keeps_a_non_zero_frozen_code_too(tmp_path, sig):
+    pr = Proc(tmp_path / "w", "run", "--report-gate", "--inject", "halt:HouseholdWriteSuspected:case")
+    pr.at("report")
+    pr.p.send_signal(sig)
+    pr.go("report")
+    rc, out, _err, _fake = pr.done()
+    rec = pr.record("run")
+    assert rc == 4 == rec["exit"] and _total(out).endswith("; exit 4") and rec["late_stop"] is True
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_stop_during_the_record_write_keeps_the_frozen_code(tmp_path, mode, sig):
+    """The record's text is composed before the write begins, so a stop that arrives DURING the write is not in it
+    (late_stop false there); the exit, the record and the last total line all keep the frozen code, and stderr says
+    a late stop arrived."""
+    pr = Proc(tmp_path / "w", mode, "--record-gate")
+    pr.at("record")
+    pr.p.send_signal(sig)
+    pr.go("record")
+    rc, out, err, fake = pr.done()
+    rec = pr.record(mode)
+    assert rc == 0 == rec["exit"] and out.rstrip().splitlines()[-1].endswith("; exit 0")
+    assert rec["late_stop"] is False and "the exit is unchanged" in err
+    _cleaned(fake)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_control_no_stop_at_the_report_gate_records_no_late_stop(tmp_path, mode):
+    pr = Proc(tmp_path / "w", mode, "--report-gate")
+    pr.at("report")
+    pr.go("report")
+    rc, _out, err, _fake = pr.done()
+    assert rc == 0 and pr.record(mode)["late_stop"] is False and "the exit is unchanged" not in err
+
+
 # ── a closed stream never stops the finish; it is recorded ────────────────────────────────────────────────────────
 
 def _closed_pipe():

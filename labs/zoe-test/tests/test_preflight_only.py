@@ -332,9 +332,9 @@ def _interrupt_at(monkeypatch, point):
         real = runner.cleanup_user
         n = {"c": 0}
 
-        def boom(cli, user):
+        def boom(cli, user, defer=None):
             n["c"] += 1
-            out = real(cli, user)
+            out = real(cli, user, defer)
             if n["c"] == 1:
                 raise KeyboardInterrupt
             return out
@@ -422,9 +422,9 @@ def test_a_cleanup_failure_at_the_end_is_the_recorded_and_printed_exit(run, monk
     """The preflight passes, only the END cleanup fails: exit, printed line and record all say 5."""
     real, n = runner.cleanup_user, {"c": 0}
 
-    def fails_at_the_end(cli, user):
+    def fails_at_the_end(cli, user, defer=None):
         n["c"] += 1
-        out = real(cli, user)
+        out = real(cli, user, defer)
         return out if n["c"] <= 2 else {**out, "cleaned": False, "reason": "users_row_kept"}
     monkeypatch.setattr(runner, "cleanup_user", fails_at_the_end)
     rc, _cli, _w, out = run(fakeconv.Conversations(Inner()))

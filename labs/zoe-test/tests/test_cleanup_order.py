@@ -109,7 +109,7 @@ def test_every_kind_leaves_no_users_row_no_memory_no_conversation(go, kind):
     assert res[0]["cleanup"]["left"]["memory_rows_removed_on_second_forget"] == 0      # memory only, unchanged meaning
 
 
-def old_order(cli, user):
+def old_order(cli, user, defer=None):
     """The order before this PR: forget twice FIRST, then the conversations."""
     cli.forget(user)
     cli.forget(user)
@@ -659,9 +659,9 @@ def test_a_cleanup_failure_at_the_end_is_the_recorded_and_printed_exit(go, monke
     """The case and its own cleanup succeed, only the END cleanup fails: exit, printed line and record all say 5."""
     real, n = runner.cleanup_user, {"c": 0}
 
-    def fails_at_the_end(cli_, user):
+    def fails_at_the_end(cli_, user, defer=None):
         n["c"] += 1
-        out = real(cli_, user)
+        out = real(cli_, user, defer)
         return out if n["c"] == 1 else {**out, "cleaned": False, "reason": "users_row_kept"}
     monkeypatch.setattr(runner, "cleanup_user", fails_at_the_end)
     svc = fakeservice.Service()
@@ -746,7 +746,7 @@ END_PAIRS = [(x, y) for x in END_OUTCOMES for y in END_OUTCOMES]          # ever
 
 def _end_code(monkeypatch, first, second):
     seq = iter([END_OUTCOMES[first], END_OUTCOMES[second]])
-    monkeypatch.setattr(runner, "cleanup_user", lambda cli, u: dict(next(seq)))
+    monkeypatch.setattr(runner, "cleanup_user", lambda cli, u, defer=None: dict(next(seq)))
     return runner._end_of_run_cleanup(type("C", (), {"own": {"zt-a", "zt-b"}})())
 
 
@@ -765,9 +765,9 @@ def test_the_end_cleanup_and_the_run_share_one_precedence(go, monkeypatch, capsy
     """Two cases end cleanly; the end cleanup fails (5) on the first id, then halts (4) on the second: exit 4, not 5."""
     real, n = runner.cleanup_user, {"c": 0}
 
-    def ends_with_5_then_4(cli, user):
+    def ends_with_5_then_4(cli, user, defer=None):
         n["c"] += 1
-        out = real(cli, user)
+        out = real(cli, user, defer)
         return out if n["c"] <= 2 else {**out, **END_OUTCOMES["5" if n["c"] == 3 else "4"]}   # the cases' own: real
     monkeypatch.setattr(runner, "cleanup_user", ends_with_5_then_4)
     svc = fakeservice.Service()

@@ -66,10 +66,10 @@ finally the finish (`runner._finish`). The body's handlers only note how it ende
 SystemExit; an unexpected exception, by its type only). The finish then runs, in order, each step guarded so that
 nothing raised in one (any BaseException) can prevent a later one: the end-of-run cleanup of every minted id; the
 request count; the FINAL exit code, computed once as `runner.worst(body or halt, cleanup, stop, failed steps)` and
-normalised as the OS will report it (`os_exit_code`: None is 0, an int mod 256, a message 1); the report (the deferred
-refusal lines, the halt / stop / exception line, the pass line, and `requests sent this run: N (M chat turns); exit
-E`); LAST the record, in its own guard (a record that cannot be written prints `NOT RECORDED [finish_record_failed]`
-with the exit). A failed step is recorded under its own code (`finish_problems`: `finish_cleanup_failed` adds 5, the
+normalised as the OS will report it (`os_exit_code`: None is 0, an int mod 256, a message 1); the freeze (below); the
+report (the deferred refusal lines, the halt / stop / exception line, the pass line); the record, in its own guard (a
+record that cannot be written prints `NOT RECORDED [finish_record_failed]` with the exit); LAST the total line,
+`requests sent this run: N (M chat turns); exit E`. A failed step is recorded under its own code (`finish_problems`: `finish_cleanup_failed` adds 5, the
 others 1, a halt keeps its code). Every write to stdout / stderr goes through ONE writer (`live.say`) that never
 raises: a closed or broken stream is recorded (`output_failed`, `streams_failed`) and is not an exit change.
 
@@ -80,6 +80,19 @@ a signal is only recorded if none was: it never interrupts the cleanup and is ne
 130 / 143 (stopped: the run did not conclude, which outranks any refusal or error it met but never hides the two
 above), 6 (refused), 2 / 3 (input / seal), 1 (unexpected), 0. The end-of-run cleanup reports its WORST failure by the
 same rule.
+
+**The freeze.** Once the end-of-run cleanup has finished and the final code has been computed, the outcome is FROZEN.
+A stop arriving after that (during the report or the record) does not change the exit, because the cleanup is done and
+the run has concluded: it is recorded as `late_stop: true` if the record's text has not been composed yet, and a line
+on stderr says a late stop arrived and the exit is unchanged. Before the freeze, the first stop's code is kept and
+ranked as above. The total line is printed last, after the record attempt, so the last total line always equals the
+process exit.
+
+**Cleanup never stops at one id.** The end-of-run cleanup guards each minted id, and each id's cleanup guards each step
+(settle, conversations, each forget, users row): whatever one raises (an exception, SystemExit, a stop, a halt), the
+next step and the next id still run, and a stop is re-raised only after all of them. The record lists each id's code
+(`end_cleanup`: the id's place in the sorted mint order, reason, exit; codes only, never the id, which only the NOT
+CLEANED UP line names).
 The request the stop struck in flight is counted: the client counts what it sends.
 
 Totals are one record per invocation, in one place per mode: a `run` writes one line to `<out>/run_totals.jsonl`

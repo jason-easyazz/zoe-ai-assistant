@@ -51,34 +51,16 @@ KINDS = {"exception": lambda: RuntimeError("injected into a finish step"), "syst
 
 
 def _inject(monkeypatch, step, kind):
-    def boom(*_a, **_k):
-        raise KINDS[kind]()
-    if step == "cleanup":
-        monkeypatch.setattr(runner, "_end_of_run_cleanup", boom)
-    elif step == "count":                         # only once the finish has begun: the run itself counts too
-        real_end = runner._end_of_run_cleanup
+    """The step itself raises (its function is replaced at the one step runner, so every step is reached the same way)."""
+    real = runner._finish_step
 
-        def then_break_the_counter(cli):
-            out = real_end(cli)
-            monkeypatch.setattr(live.Client, "request_counts", boom)
-            return out
-        monkeypatch.setattr(runner, "_end_of_run_cleanup", then_break_the_counter)
-    elif step == "report":
-        real_say = runner.say
-
-        def say(*a, **k):
-            if a and str(a[0]).startswith("requests sent this run: "):
-                boom()
-            return real_say(*a, **k)
-        monkeypatch.setattr(runner, "say", say)
-    else:
-        real = runner._private_write
-
-        def write(path, text, append=False):
-            if Path(path).name in ("run_totals.jsonl", "preflight.jsonl"):
-                boom()
-            return real(path, text, append)
-        monkeypatch.setattr(runner, "_private_write", write)
+    def step_runner(name, fn, problems, st, default=None):
+        if name == step:
+            def boom():
+                raise KINDS[kind]()
+            fn = boom
+        return real(name, fn, problems, st, default)
+    monkeypatch.setattr(runner, "_finish_step", step_runner)
 
 
 STEPS = ["cleanup", "count", "report", "record"]
@@ -86,8 +68,10 @@ MODES = ["run", "preflight_only"]
 
 
 def _want(step, kind):
-    """By the one rank rule: the step's own code, and a KeyboardInterrupt is also a stop (130)."""
-    return runner.worst(runner.FINISH_STEPS[step][1], 130 if kind == "keyboard_interrupt" else None)
+    """By the one rank rule: the step's own code. A KeyboardInterrupt is also a stop (130) BEFORE the freeze (cleanup,
+    count); after it (report, record) it is only noted as late_stop."""
+    before = step in ("cleanup", "count")
+    return runner.worst(runner.FINISH_STEPS[step][1], 130 if kind == "keyboard_interrupt" and before else None)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -100,19 +84,16 @@ def test_anything_raised_in_each_finish_step_is_recorded_and_every_later_step_st
     io = capsys.readouterr()
     assert rc == _want(step, kind)
     assert {"cleanup": 5, "count": 1, "report": 1, "record": 1}[step] == runner.FINISH_STEPS[step][1]
-    totals = [ln for ln in io.out.splitlines() if ln.startswith("requests sent this run: ")]
-    if step == "report":
-        assert totals == []                                           # that step is the one that could not run
-    elif step == "record":
-        assert each(totals, exactly=1, what="total lines")[0].endswith("; exit 0")   # printed before the record broke
-    else:
-        assert each(totals, exactly=1, what="total lines")[0].endswith(f"; exit {rc}")
+    totals = each([ln for ln in io.out.splitlines() if ln.startswith("requests sent this run: ")], exactly=1,
+                  what="total lines")
+    assert io.out.rstrip().splitlines()[-1] == totals[0] and totals[0].endswith(f"; exit {rc}")   # last, the real exit
     if step == "record":                                              # it cannot record itself: a fixed-code line
-        assert recs == [] and "NOT RECORDED [finish_record_failed]: " in io.err
-        assert io.err.rstrip().endswith(f"exit {rc}")
+        assert recs == [] and f"NOT RECORDED [finish_record_failed]: {runner.reason_text('finish_record_failed')}; " \
+            f"exit {rc}" in io.err
     else:
         rec = each(recs, exactly=1, what="records")[0]
         assert rec["exit"] == rc and rec["finish_problems"] == [runner.FINISH_STEPS[step][0]]
+        assert rec["late_stop"] is (kind == "keyboard_interrupt" and step == "report")
     if step != "cleanup":                                             # the cleanup ran before the failed step
         assert svc.left(cli.own) == NOTHING
     if step == "count":
@@ -140,9 +121,10 @@ def test_a_halt_inside_a_finish_step_keeps_its_code(go, monkeypatch, capsys, mod
 
 def test_negative_control_an_unguarded_step_loses_every_later_step(go, monkeypatch, capsys):
     def unguarded(name, fn, problems, st, default=None):
+        if name == "cleanup":
+            raise SystemExit(3)
         return fn()
     monkeypatch.setattr(runner, "_finish_step", unguarded)
-    _inject(monkeypatch, "cleanup", "system_exit")
     with pytest.raises(SystemExit):
         go("run")
     assert "requests sent this run: " not in capsys.readouterr().out

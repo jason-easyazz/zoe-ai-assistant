@@ -66,6 +66,16 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   body; never during the finish, never SIG_IGN. Every stdout / stderr write in runner.py and live.py goes through
   `live.say` (never raises; a failed stream is recorded), enforced by `tests/test_except_halts.py`. Proved against a
   real process by `tests/test_stop_signals.py` and `tests/test_halt_boundary.py`.
+- **The freeze (decided).** Once the end-of-run cleanup has finished and the final code has been computed, the
+  outcome is FROZEN (`RunState.frozen`). A stop arriving during the report or the record never changes the exit:
+  the cleanup is done and the run has concluded. It is recorded as `late_stop: true` when the record's text is not yet
+  composed (a stop during the write itself is too late even for that, and is said on stderr). Before the freeze the
+  rule stands: the first stop's code (130 / 143) is kept and ranked. The total line is printed LAST, so the last one
+  printed always equals the process exit.
+- **Cleanup never stops at one id.** The end-of-run cleanup guards EACH minted id and `cleanup_user` guards EACH
+  step (settle, conversations, each forget, users row): whatever one raises, the next step and the next id run; a
+  stop raised in a step is re-raised only after every step (and, at the end of the run, every id). Per-id codes go
+  in the record (`end_cleanup`, by place in the sorted mint order: a record never holds an id).
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case

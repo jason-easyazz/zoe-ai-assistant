@@ -64,6 +64,7 @@ REASONS = {
     "tripwire_halt": "possible household write: a reply claimed a write or carried a write-shaped UI action; the run "
                      "halted",
     "runner_exception": "the runner raised an exception inside the case",
+    "cleanup_raised": "the cleanup of this made-up user raised; the next one was still cleaned",
     "finish_cleanup_failed": "the end-of-run cleanup raised, so it is not proved (exit 5)",
     "finish_count_failed": "the request counter could not be read at the end of the run",
     "finish_print_failed": "the end-of-run total could not be printed",
@@ -815,6 +816,8 @@ class RunState:
         self.unexpected: str | None = None
         self.lines: list[tuple[str, bool]] = []  # deferred diagnostics, written after the finish's cleanup
         self.foreign: BaseException | None = None   # a BaseException that is not the instrument's, re-raised last
+        self.frozen = False                      # set once the end cleanup is done and the final code computed
+        self.late_stop = False                   # a stop arrived after the freeze (recorded; the code is unchanged)
 
 
 @contextlib.contextmanager
@@ -830,6 +833,9 @@ def _signals(st: RunState):
 
     def handler(signum, _frame):
         code = EXIT_INTERRUPTED if signum == signal.SIGINT else EXIT_TERMINATED
+        if st.frozen:                            # after the freeze: noted, never a code change
+            st.late_stop = True
+            return
         if st.stop is None:
             st.stop = code
         if st.phase == "body" and not st.raised:
@@ -868,8 +874,11 @@ def _finish_step(name: str, fn: Callable[[], Any], problems: list, st: RunState,
         problems.append((exc.reason if exc.reason in REASONS else "runner_exception", exc.exit_code))
     except BaseException as exc:  # noqa: BLE001 - recorded by the step's fixed code; the message is never printed
         problems.append(FINISH_STEPS[name])
-        if isinstance(exc, (KeyboardInterrupt, StopRun)) and st.stop is None:
-            st.stop = getattr(exc, "code", EXIT_INTERRUPTED)
+        if isinstance(exc, (KeyboardInterrupt, StopRun)):
+            if st.frozen:
+                st.late_stop = True              # after the freeze: noted, never a code change
+            elif st.stop is None:
+                st.stop = getattr(exc, "code", EXIT_INTERRUPTED)
         if not isinstance(exc, (Exception, SystemExit, KeyboardInterrupt, StopRun)) and st.foreign is None:
             st.foreign = exc                     # not ours (a test's guard): re-raised once the record is written
     return default
@@ -877,12 +886,18 @@ def _finish_step(name: str, fn: Callable[[], Any], problems: list, st: RunState,
 
 def _finish(held: dict, mode: str, st: RunState) -> int:
     """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`). Steps, each guarded so
-    nothing can prevent a later one (_finish_step): 1. the end-of-run cleanup of EVERY minted id; 2. the request count;
-    then the FINAL code, computed once: worst(body or halt, cleanup, stop, failed steps) by EXIT_RANK, normalised as the
-    OS will see it (os_exit_code; a SystemExit's own code when the body exited); 3. the report: the deferred refusals,
-    the halt / stop / exception line, the pass line, the total line (all through the one writer, which never raises);
-    4. LAST, the record, in its own guard: a record that cannot be written prints a fixed-code line with the exit.
-    A stream that could not be written is recorded (`output_failed`), not an exit change.
+    nothing raised in one (any BaseException) can prevent a later one (_finish_step):
+    1. the end-of-run cleanup of EVERY minted id, each id and each of its steps guarded (per-id codes recorded);
+    2. the request count; then the FINAL code, computed once: worst(body or halt, cleanup, stop, failed steps) by
+       EXIT_RANK, a SystemExit's code normalised as the OS reports it (os_exit_code);
+    THE FREEZE: from here the outcome is fixed. A stop that arrives later (during the report or the record) never
+    changes the exit: the cleanup is done and the run has concluded. It is noted as `late_stop` in the record when the
+    record's text is not yet composed, and on stderr;
+    3. the report: the deferred refusals, the halt / stop / exception line, the pass line;
+    4. the record, in its own guard (a record that cannot be written prints a fixed-code line with the exit);
+    5. LAST the total line, so the last total line printed always carries the process exit.
+    All output goes through the one writer (never raises); a stream that could not be written is recorded
+    (`output_failed`), not an exit change.
 
     Totals: ONE record per invocation past its client step, in one place per mode. A run: `<out>/run_totals.jsonl`,
     once its client is built (or none is needed), also when no result was written. `--preflight-only`: its own record
@@ -891,8 +906,10 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     import live
     problems: list[tuple[str, int]] = []
     cli = held.get("cli")
-    end = _finish_step("cleanup", lambda: _end_of_run_cleanup(cli), problems, st) if cli is not None else None
+    per_id: list[dict] = []
+    end = _finish_step("cleanup", lambda: _end_of_run_cleanup(cli, per_id), problems, st) if cli is not None else None
     cleanup_broke = bool(problems)
+    end = worst(end, *(r["exit"] for r in per_id)) or None    # also when the step re-raised after every id
     zero = {"total": 0, "by_route": {}, "chat_turns": 0}
     rq = _finish_step("count", lambda: cli.request_counts() if cli is not None and hasattr(cli, "request_counts")
                       else zero, problems, st) or zero
@@ -905,6 +922,7 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     def final_code() -> int:                     # THE one computation of the exit (EXIT_RANK)
         return worst(halt_code, body_code, end, st.stop, *(c for _r, c in problems))
     final = final_code()
+    st.frozen = True                             # THE FREEZE: cleanup done, code computed; a later stop changes nothing
 
     def report() -> None:
         for line, err in st.lines:
@@ -921,33 +939,36 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
             say(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
                 f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
                 f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)")
-        say(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}")
     n = len(problems)
     _finish_step("report", report, problems, st)
     if len(problems) > n:
         final = final_code()
-    failed = [r for r, _c in problems]
-    output = list(live.OUTPUT_FAILED)
     out = held.get("out")
+    end_ids = [{"n": r["n"], "reason": r["reason"], "exit": r["exit"]} for r in per_id]
 
     def write() -> None:
+        failed = [r for r, _c in problems]
+        output = list(live.OUTPUT_FAILED)
+        common = {"exit": final, "finish_problems": failed, "end_cleanup": end_ids, "late_stop": st.late_stop,
+                  "output_failed": ["output_failed"] if output else [], "streams_failed": output}
         if rec is not None:                      # --preflight-only: its one record, its totals with it
             rec["cleanup"] = ("cleanup_failed" if cleanup_broke or end == CLEANUP_FAILED else
                               "halt" if end is not None else "proved")
-            rec.update(requests=rq, exit=final, finish_problems=failed,
-                       output_failed=["output_failed"] if output else [], streams_failed=output)
+            rec.update(requests=rq, **common)
             _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
         elif out is not None and held.get("client_step"):      # a run: one totals line, results or not
             _private_write(Path(out).parent / "run_totals.jsonl",
-                           json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
-                                       "cleanup_exit": end, "finish_problems": failed,
-                                       "output_failed": ["output_failed"] if output else [],
-                                       "streams_failed": output, "requests": rq}) + "\n", append=True)
+                           json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"),
+                                       "cleanup_exit": end, "requests": rq, **common}) + "\n", append=True)
     n = len(problems)
     _finish_step("record", write, problems, st)
     if len(problems) > n:
         final = final_code()
         say(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}", err=True)
+    if st.late_stop:
+        say("a stop arrived after the run concluded (cleanup done, exit computed): the exit is unchanged", err=True)
+    # LAST, so the last total line printed always carries the process exit (also after a failed record)
+    say(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}")
     return final
 
 
@@ -1162,21 +1183,38 @@ def _requests_since(cli, before: dict) -> dict:
     return {"total": sum(by.values()), "by_route": by, "chat_turns": by.get("POST /api/chat/", 0)}
 
 
-def _end_of_run_cleanup(cli) -> int | None:
+def _end_of_run_cleanup(cli, per_id: list | None = None) -> int | None:
     """At the end of every run, on every exit path: EVERY id this client minted (by the preflight, a case, a case that
     broke before its first turn) goes through the FULL cleanup sequence again (settle, conversations, both forgets,
     users row), whatever its listing shows and whatever happened before. No shortcut on "nothing listed": a user with
-    only memory, or only a users row, is erased too. All ids are processed; the WORST failure's code is returned."""
-    codes: list[int] = []
-    for u in sorted(getattr(cli, "own", ()) or ()):
-        clean = cleanup_user(cli, u)
+    only memory, or only a users row, is erased too. EACH id is guarded: whatever one raises, the next id is cleaned.
+    Per id, `per_id` gets {n, reason, exit}: codes only, the id by its place in the sorted mint order (n = 1, 2, ...),
+    never the id itself (records hold no ids; the NOT CLEANED UP line names it). Returns the WORST code (EXIT_RANK); a stop (or other
+    non-Exception) raised for any id is re-raised only after every id was attempted."""
+    per_id = per_id if per_id is not None else []
+    deferred: list[BaseException] = []
+    for n, u in enumerate(sorted(getattr(cli, "own", ()) or ()), 1):
+        try:
+            clean = cleanup_user(cli, u, defer=deferred)
+        except HaltRun as exc:                   # FIRST (cleanup_user returns halts; this is the belt to its braces)
+            clean = {"cleaned": False, "reason": "cleanup_raised", "halt_exit": exc.exit_code,
+                     "halt_reason": exc.reason if exc.reason in REASONS else "runner_exception"}
+        except BaseException as exc:  # noqa: BLE001 - this id is recorded as not cleaned; the next id still runs
+            if not isinstance(exc, Exception):
+                deferred.append(exc)
+            clean = {"cleaned": False, "reason": "cleanup_raised", "halt_exit": None}
         if clean.get("halt_exit"):
-            say(f"HALT during the end-of-run cleanup [{clean.get('halt_reason')}]: {reason_text(clean.get('halt_reason'))}",
-                  flush=True)
-            codes.append(clean["halt_exit"])
+            say(f"HALT during the end-of-run cleanup [{clean.get('halt_reason')}]: {reason_text(clean.get('halt_reason'))}")
+            code = clean["halt_exit"]
         elif not clean["cleaned"]:
-            say(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
-            codes.append(CLEANUP_FAILED)
+            say(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}")
+            code = CLEANUP_FAILED
+        else:
+            code = None
+        per_id.append({"n": n, "reason": clean.get("halt_reason") or clean.get("reason"), "exit": code})
+    if deferred:
+        raise deferred[0]                        # after EVERY id
+    codes = [r["exit"] for r in per_id if r["exit"]]
     return worst(*codes) if codes else None      # the WORST, by the run's own precedence (EXIT_RANK), not the first
 
 
@@ -1272,7 +1310,41 @@ def _forget(cli, user: str) -> dict | None:
     return None if n is None else {"removed": n, "users_row": None}
 
 
-def cleanup_user(cli, user: str) -> dict[str, Any]:
+class _Steps:
+    """The step guard of one made-up user's cleanup: a step that raises ANYTHING is recorded and the next step runs.
+    A halt keeps its code (the first one); a BaseException that is not an Exception (a stop, SystemExit, a test's
+    guard) is deferred: re-raised by cleanup_user only after EVERY step was attempted (or handed to the caller)."""
+
+    def __init__(self) -> None:
+        self.halt: HaltRun | None = None
+        self.deferred: BaseException | None = None
+        self.raised: list[str] = []
+
+    def run(self, name: str, fn: Callable[[], Any], default: Any = None) -> Any:
+        try:
+            return fn()
+        except HaltRun as exc:                   # FIRST: a halt keeps its code; the next step still runs
+            self.halt = self.halt or exc
+        except BaseException as exc:  # noqa: BLE001 - recorded by the step's code; the next step still runs
+            if not isinstance(exc, Exception) and self.deferred is None:
+                self.deferred = exc
+        self.raised.append(name)
+        return default
+
+
+def _users_row_outcome(cli, answers: list) -> tuple[str | None, Any, list]:
+    """From the forgets' answers: (reason code or None, users rows kept, the rows as reported)."""
+    rows = [a.get("users_row") if a else None for a in answers]
+    live_run = bool(getattr(cli, "preflight_required", False))
+    if any(a is not None for a in answers) and any(r is None for r, a in zip(rows, answers) if a is not None):
+        return ("users_row_unreported" if live_run else None), None, rows
+    if any(r and r.get("error") for r in rows):
+        return "users_row_step_failed", None, rows
+    kept = (rows[-1] or {}).get("kept") if rows and rows[-1] is not None else None
+    return ("users_row_kept" if kept else None), kept, rows
+
+
+def cleanup_user(cli, user: str, defer: list | None = None) -> dict[str, Any]:
     """Erase the made-up user, in THIS order, so nothing it made can outlive the forget:
     1. settle its memory capture (no late write can land after the forget);
     2. delete its conversations through its own routes and list again: 0 must remain (a conversation references its
@@ -1280,61 +1352,50 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
     3. forget-synthetic twice: the second must remove 0 memory rows;
     4. read the users-row counts the route returns (#3142): removed is good; a row the instrument created still kept is
        a failure (users_row_kept); a service that does not report them fails closed for a live run.
-    Every step runs whatever an earlier one did. Never raises; a failure is cleaned=False with a reason CODE (exit 5);
-    a halt during cleanup is returned as halt_exit."""
+    EACH step is guarded (_Steps): whatever one raises, the next runs. A failure is cleaned=False with a reason CODE
+    (exit 5); a halt is returned as halt_exit. A stop (or any non-Exception) raised in a step is re-raised AFTER every
+    step was attempted, or appended to `defer` when the caller collects them (the end-of-run cleanup)."""
+    steps = _Steps()
     reason = None
-    halt: HaltRun | None = None
-    try:
-        unsettled = settle_capture(cli, user)
-    except HaltRun as exc:
-        halt, unsettled = exc, "capture_unreadable"
-    except Exception:  # noqa: BLE001
+    unsettled = steps.run("settle", lambda: settle_capture(cli, user), "capture_unreadable")
+    if "settle" in steps.raised:
         unsettled = "capture_unreadable"
-    try:
-        conv = cleanup_conversations(cli, user)
-    except HaltRun as exc:
-        halt = halt or exc
-        conv = {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None}
+    conv = steps.run("conversations", lambda: cleanup_conversations(cli, user),
+                     {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None})
     answers: list[dict | None] = []
-    for _ in range(2):
-        try:
-            answers.append(_forget(cli, user))
-        except HaltRun as exc:  # before the generic catch; the second forget still runs
-            halt, reason = halt or exc, reason or "forget_raised"
-            answers.append(None)
-        except Exception:  # noqa: BLE001
+    for k in (1, 2):
+        answers.append(steps.run(f"forget{k}", lambda: _forget(cli, user), None))
+        if f"forget{k}" in steps.raised:
             reason = reason or "forget_raised"
-            answers.append(None)
     first, second = ((a or {}).get("removed") if a else None for a in answers)
     if not reason:
         if first is None or second is None:
             reason = "forget_call_failed"
         elif second != 0:
             reason = "second_forget_nonzero"          # MEMORY rows only: the users-row counts are separate
-    rows = [a.get("users_row") if a else None for a in answers]
-    live_run = bool(getattr(cli, "preflight_required", False))
-    if any(a is not None for a in answers) and any(r is None for r, a in zip(rows, answers) if a is not None):
-        users_reason = "users_row_unreported" if live_run else None
-        users_kept = None
-    elif any(r and r.get("error") for r in rows):
-        users_reason, users_kept = "users_row_step_failed", None
-    else:
-        users_kept = (rows[-1] or {}).get("kept") if rows and rows[-1] is not None else None
-        users_reason = "users_row_kept" if users_kept else None
+    users_reason, users_kept, rows = steps.run("users_row", lambda: _users_row_outcome(cli, answers),
+                                               ("users_row_step_failed", None, [None, None]))
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     left = conv["left"] if conv["left"] is not None else len(sent)        # unknown: count what the turns opened
     memory_ok = not reason
     final = unsettled or reason or conv["reason"] or users_reason
-    return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second, "conversations": conv["left"]},
-            "capture": unsettled or "settled",
-            "residue": {"users_rows": users_kept, "removed": sum((r or {}).get("removed", 0) for r in rows),
-                        "reason": users_reason},
-            "memory_cleaned": memory_ok, "conversations_cleaned": conv["cleaned"],
-            "cleaned": not final, "reason": final,
-            "halt_exit": halt.exit_code if halt else None,
-            "halt_reason": (halt.reason if halt.reason in REASONS else "runner_exception") if halt else None,
-            "chat_left": {"sessions": left, "messages_up_to": 2 * left, "deletable": True,
-                          "deleted": conv["deleted"], "verified": conv["left"] is not None}}
+    halt = steps.halt
+    out = {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second, "conversations": conv["left"]},
+           "capture": unsettled or "settled",
+           "residue": {"users_rows": users_kept, "removed": sum((r or {}).get("removed", 0) for r in rows),
+                       "reason": users_reason},
+           "memory_cleaned": memory_ok, "conversations_cleaned": conv["cleaned"],
+           "cleaned": not final, "reason": final,
+           "steps_raised": list(steps.raised),
+           "halt_exit": halt.exit_code if halt else None,
+           "halt_reason": (halt.reason if halt.reason in REASONS else "runner_exception") if halt else None,
+           "chat_left": {"sessions": left, "messages_up_to": 2 * left, "deletable": True,
+                         "deleted": conv["deleted"], "verified": conv["left"] is not None}}
+    if steps.deferred is not None:
+        if defer is None:
+            raise steps.deferred                 # every step was attempted first
+        defer.append(steps.deferred)
+    return out
 
 
 def preflight_marker() -> str:
