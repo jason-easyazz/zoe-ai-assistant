@@ -103,8 +103,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 
 - Every push to this lab runs EVERY file under `labs/zoe-test/tests` through the test lane, one file per run; never a
   chosen subset (a subset missed a regression once). A file the lane could not run is reported NOT RUN, not pushed past.
-- A new exception that must stop a run subclasses `halts.HaltRun`; a new generic `except Exception` handles `HaltRun`
-  first.
+- A new exception that must stop a run subclasses `halts.HaltRun`. Never hand-write a generic catch: use
+  `with halts.catch_unexpected():` (it never catches a halt or a stop). A generic handler that must RECORD a halt
+  handles `HaltRun` first in the same `try`. `tests/test_except_halts.py` scans every module and fails any other
+  generic `except`; its allow-list is exact (file, function, n-th handler), carries a written reason, and fails when
+  stale. A halt keeps its own exit code through every boundary, the top level included.
 - Every check is recorded through the case's one `runner.Recorder` (`rec.check(...)`), and every verdict is
   recorded as soon as its data is in hand, BEFORE the next request. No helper builds checks in a local list or
   returns them. A new check is registered in `runner.CHECKS` (name, judge, verdict source; `rec.check` refuses

@@ -27,7 +27,7 @@ from typing import Any, Callable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
-from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply  # noqa: E402,F401
+from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402,F401
 import stats  # noqa: E402
 
 SEAL_REFUSED = 3
@@ -63,6 +63,10 @@ REASONS = {
     "tripwire_halt": "possible household write: a reply claimed a write or carried a write-shaped UI action; the run "
                      "halted",
     "runner_exception": "the runner raised an exception inside the case",
+    "finish_cleanup_failed": "the end-of-run cleanup raised, so it is not proved (exit 5)",
+    "finish_count_failed": "the request counter could not be read at the end of the run",
+    "finish_print_failed": "the end-of-run total could not be printed",
+    "finish_record_failed": "the end-of-run record could not be written",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
     "forget_raised": "a memory forget call raised an exception",
@@ -742,15 +746,20 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     with _stop_signals():
         try:
             rc = body(a, client_factory, held)
+        except HaltRun as exc:                   # FIRST: a halt keeps its own code (4, 7, 6, ...), never "unexpected"
+            code = exc.reason if exc.reason in REASONS else "runner_exception"
+            print(f"HALT [{code}]: {reason_text(code)}. Stopping the run.", flush=True)
+            if held.get("record") is not None and held["record"].get("verdict") is None:
+                held["record"]["verdict"] = code
+            return _finish(held, exc.exit_code, mode)
         except KeyboardInterrupt:                # Ctrl-C / SIGINT: a clean stop, cleanup first
             print("stopped: interrupted (SIGINT); cleaning up", file=sys.stderr, flush=True)
             return _finish(held, None, mode, crash=EXIT_INTERRUPTED)
         except Terminated:                       # SIGTERM: the same clean stop
             print("stopped: terminated (SIGTERM); cleaning up", file=sys.stderr, flush=True)
             return _finish(held, None, mode, crash=EXIT_TERMINATED)
-        except SystemExit as exc:                # Python exits with this code: record exactly it
-            code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-            _finish(held, code, mode, crash=code)
+        except SystemExit as exc:                # Python exits with this code (as the OS sees it): record exactly it
+            _finish(held, None, mode, crash=os_exit_code(exc.code))
             raise
         except Exception as exc:                 # unexpected: its TYPE only (a message can carry a reply or an id)
             print(f"stopped: unexpected {type(exc).__name__}; cleaning up", file=sys.stderr, flush=True)
@@ -765,6 +774,16 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
 EXIT_INTERRUPTED = 130          # SIGINT / KeyboardInterrupt, the shell convention 128 + 2
 EXIT_TERMINATED = 143           # SIGTERM, 128 + 15
 EXIT_UNEXPECTED = 1             # any other exception, as Python exits on an uncaught one
+
+
+def os_exit_code(code: Any) -> int:
+    """The exit status the OS reports for `sys.exit(code)`: None is 0, an int is taken mod 256 (256 is 0, -1 is
+    255), anything else (a message) is 1. THE one normalisation; every recorded, printed and returned code uses it."""
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return code % 256
+    return 1
 
 
 class Terminated(BaseException):
@@ -808,39 +827,87 @@ def _no_second_stop():
             signal.signal(sig, h)
 
 
+#: a finish step that raised: its reason code and the exit it adds by the rank rule (cleanup not proved = 5)
+FINISH_STEPS = {"cleanup": ("finish_cleanup_failed", 5), "count": ("finish_count_failed", 1),
+                "print": ("finish_print_failed", 1), "record": ("finish_record_failed", 1)}
+
+
+def _finish_step(name: str, fn: Callable[[], Any], problems: list, default: Any = None) -> Any:
+    """Run ONE step of the exit point. It never stops the later steps: a halt keeps its own code and reason, anything
+    else becomes the step's own reason code (FINISH_STEPS). Either is appended to `problems` as (reason, exit)."""
+    try:
+        return fn()
+    except HaltRun as exc:                       # FIRST: a halt inside the exit point keeps its code
+        problems.append((exc.reason if exc.reason in REASONS else "runner_exception", exc.exit_code))
+    except Exception:  # noqa: BLE001 - recorded by the step's fixed code; the message is never printed
+        problems.append(FINISH_STEPS[name])
+    return default
+
+
 def _finish(held: dict, rc: int | None, mode: str, crash: int | None = None) -> int:
     """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`): the end-of-run cleanup
-    of EVERY minted id; then the FINAL exit code, computed ONCE (the worse of the body's and the cleanup's, EXIT_RANK;
-    on an exception, `crash`: the code the process really exits with); then that same code is printed with the request
-    total and recorded. So no record can say 0 while the process exits 5, or 1 while it exits 130.
+    of EVERY minted id; then the FINAL exit code, computed ONCE (the worse of the body's, the cleanup's and any failed
+    finish step's, EXIT_RANK; on a stop, `crash`: the code the process really exits with), normalised as the OS sees
+    it (os_exit_code); then that same code is printed with the request total, recorded and returned. So no record can
+    say 0 while the process exits 5, or 1 while it exits 130.
+
+    Each step (cleanup, count, print, record) runs whatever an earlier one did (_finish_step). A failed step is recorded
+    with its own reason code (`finish_problems`) and makes the exit non-zero by the rank rule; the total line and the
+    record are still produced. A failed RECORD write cannot record itself: it prints a fixed-code line with the final
+    exit to stderr (that line supersedes the total line's exit).
 
     Totals: ONE record per invocation past its client step, in one place per mode. A run: `<out>/run_totals.jsonl`,
     once its client is built (or none is needed: every case refused before a request), also when no result was written
-    (a refused preflight, a stop before the first case). A
-    `--preflight-only`: its own record in `<out>/preflight.jsonl` (requests + exit), and no run_totals line (the
-    scorer reads run_totals as RUNS). Refused before a client exists (mode, seal, results file, gate, off switch): no
-    totals record: nothing can have been sent, the printed line says 0, and such a refusal leaves nothing on disk."""
+    (a refused preflight, a stop before the first case). A `--preflight-only`: its own record in `<out>/preflight.jsonl`
+    (requests + exit), and no run_totals line (the scorer reads run_totals as RUNS). Refused before a client exists
+    (mode, seal, results file, gate, off switch): no totals record: nothing can have been sent, the printed line says
+    0, and such a refusal leaves nothing on disk."""
     with _no_second_stop():
+        problems: list[tuple[str, int]] = []
         cli = held.get("cli")
-        end = _end_of_run_cleanup(cli) if cli is not None else None
-        final = crash if crash is not None else worst(rc, end)
-        rq = cli.request_counts() if cli is not None and hasattr(cli, "request_counts") else \
-            {"total": 0, "by_route": {}, "chat_turns": 0}
+        end = _finish_step("cleanup", lambda: _end_of_run_cleanup(cli), problems) if cli is not None else None
+        cleanup_broke = bool(problems)                 # the cleanup step itself raised: not proved
+        zero = {"total": 0, "by_route": {}, "chat_turns": 0}
+        rq = _finish_step("count", lambda: cli.request_counts() if cli is not None and hasattr(cli, "request_counts")
+                          else zero, problems, default=None) or zero
+
+        def final_code() -> int:
+            if crash is not None:
+                return os_exit_code(crash)
+            return os_exit_code(worst(rc, end, *(c for _r, c in problems)))
+        final = final_code()
         rec = held.get("record")
-        if rec is not None:                          # --preflight-only: its one record, its totals with it
-            rec["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
-            rec["requests"], rec["exit"] = rq, final
-            if final == 0:
+
+        def say() -> None:
+            if rec is not None and final == 0:
                 print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
                       f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
                       f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
-            _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
-        print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
+            print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
+        n = len(problems)
+        _finish_step("print", say, problems)
+        if len(problems) > n:
+            final = final_code()                 # a failed print raises the exit BEFORE it is recorded
         out = held.get("out")
-        if rec is None and out is not None and held.get("client_step"):      # a run: one totals line, results or not
-            _private_write(Path(out).parent / "run_totals.jsonl",
-                           json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
-                                       "cleanup_exit": end, "requests": rq}) + "\n", append=True)
+        failed = [r for r, _c in problems]
+
+        def write() -> None:
+            if rec is not None:                  # --preflight-only: its one record, its totals with it
+                rec["cleanup"] = ("cleanup_failed" if cleanup_broke or end == CLEANUP_FAILED else
+                                  "halt" if end is not None else "proved")
+                rec["requests"], rec["exit"], rec["finish_problems"] = rq, final, failed
+                _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
+            elif out is not None and held.get("client_step"):      # a run: one totals line, results or not
+                _private_write(Path(out).parent / "run_totals.jsonl",
+                               json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
+                                           "cleanup_exit": end, "finish_problems": failed, "requests": rq}) + "\n",
+                               append=True)
+        n = len(problems)
+        _finish_step("record", write, problems)
+        if len(problems) > n:
+            final = final_code()
+            print(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}",
+                  file=sys.stderr, flush=True)
         return final
 
 
@@ -1095,7 +1162,8 @@ def cleanup_conversations(cli, user: str) -> dict[str, Any]:
             pass
     expected = set(getattr(cli, "answered_sessions", {}).get(user, ())) - gone
     n_deleted, reason = 0, None
-    try:
+    ids = None
+    with catch_unexpected() as u:
         for rnd in range(CONVERSATION_ROUNDS):
             ids = cli.list_conversations(user)
             if ids is None:
@@ -1111,9 +1179,7 @@ def cleanup_conversations(cli, user: str) -> dict[str, Any]:
                 else:
                     reason = reason or "conversation_delete_failed"
         ids = cli.list_conversations(user)
-    except HaltRun:
-        raise
-    except Exception:  # noqa: BLE001
+    if u.caught:
         return {"cleaned": False, "reason": "conversation_list_failed", "deleted": n_deleted, "left": None}
     if ids is None:
         return {"cleaned": False, "reason": "conversation_list_failed", "deleted": n_deleted, "left": None}
@@ -1232,13 +1298,14 @@ def preflight_marker() -> str:
 
 
 def preflight(cli) -> str | None:
-    """The live gate's behaviour probe, run before ANY live turn; fail closed (any error refuses). Returns a reason code
+    """The live gate's behaviour probe, run before ANY live turn; fail closed (any unexpected error refuses; a halt
+    propagates with its own exit code). Returns a reason code
     naming the step that refused, or None. As made-up user A: create a conversation and put a marker in it, see it in
     A's own list and read the marker back. As made-up user B: it must be neither in B's list nor readable by B. Then the
     cleanup self-test: erase A and B exactly as after a case (delete, list, 0 left). Sends no chat turn."""
     if live_off_switch():
         return "live_off_switch"
-    try:
+    with catch_unexpected():                    # a halt is NOT caught: it keeps its own exit code
         a, b = cli.new_user(), cli.new_user()
         marker = preflight_marker()                                      # invented; holds no case text
 
@@ -1270,10 +1337,7 @@ def preflight(cli) -> str | None:
         if any(marker in str(m) for m in msgs_b):
             return step("sessions_not_owner_scoped")
         return step(None)
-    except HaltRun:
-        return "live_probe_error"
-    except Exception:  # noqa: BLE001
-        return "live_probe_error"
+    return "live_probe_error"
 
 
 #: a failed cleanup's reason code -> the self-test step it names

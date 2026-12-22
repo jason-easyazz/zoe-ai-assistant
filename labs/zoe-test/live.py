@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply  # noqa: E402
+from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402
 import checks  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 
@@ -59,12 +59,9 @@ def _token() -> str:
 
 def busy(kind: str) -> bool:
     """night_busy.sh <kind>: exit 0 means busy."""
-    try:
+    with catch_unexpected():
         return subprocess.run(["bash", str(NIGHT_BUSY), kind], capture_output=True, timeout=30).returncode == 0
-    except HaltRun:
-        raise
-    except Exception:
-        return True   # cannot tell = busy
+    return True   # cannot tell = busy
 
 
 def deploy_running() -> bool:
@@ -192,13 +189,10 @@ def lane_lock() -> Iterator[None]:
 def turn_guard() -> Iterator[None]:
     """One chat turn, yielded to the voice probe exactly as the QA harness does (quiet_for_probe.chat_turn when present),
     under the shared harness lock."""
-    try:
+    chat_turn = None
+    with catch_unexpected():
         sys.path.insert(0, str(LIVE_ROOT / "scripts/landing"))
-        from quiet_for_probe import chat_turn  # type: ignore
-    except HaltRun:
-        raise
-    except Exception:
-        chat_turn = None
+        from quiet_for_probe import chat_turn  # type: ignore  # noqa: F811
     with contextlib.ExitStack() as st:
         if chat_turn is not None:
             st.enter_context(chat_turn(announce=lambda m: None))
@@ -240,19 +234,16 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
     """The real edge: one HTTP request. Returns (status, parsed body | UNPARSEABLE | None). An HTTP error that carries a
     body returns that body too (it can still signal a write); a transport failure with no body returns (0, None)."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, _parse(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
+    with catch_unexpected():
         try:
-            raw = e.read().decode("utf-8", "replace")
-        except Exception:  # noqa: BLE001
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, _parse(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
             raw = ""
-        return e.code, (_parse(raw) if raw.strip() else None)
-    except HaltRun:
-        raise
-    except Exception:  # noqa: BLE001
-        return 0, None
+            with catch_unexpected():
+                raw = e.read().decode("utf-8", "replace")
+            return e.code, (_parse(raw) if raw.strip() else None)
+    return 0, None
 
 
 #: THE ONE LINE THAT OPENS LIVE RUNS. While False the real HTTP client refuses to be built (`run` exits 6 before any

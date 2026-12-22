@@ -1,0 +1,189 @@
+"""Structural guard: no generic catch in the instrument can absorb a halt. Every `except Exception`, `except
+BaseException` and bare `except` in every module of labs/zoe-test (not tests/) must sit in a `try` whose EARLIER
+handlers include HaltRun (or a tuple containing it), or re-raise unconditionally as its first statement, or be on the
+exact allow-list below with a written reason. The safe way is `with halts.catch_unexpected():`, which has no handler
+at all. Stale allow-list entries fail. Negative controls: a planted module, and the runner with its top-level HaltRun
+handler removed (flagged by the scan AND failing the behaviour). Offline; temp dirs only."""
+import ast
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+LAB = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(LAB))
+import halts  # noqa: E402
+import live  # noqa: E402
+import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fakeservice  # noqa: E402
+from guards import each  # noqa: E402
+
+GENERIC = {"Exception", "BaseException"}
+
+#: (file, function qualname, n-th generic handler in that function) -> why a halt cannot reach it. Line-independent.
+ALLOWED: dict[tuple[str, str, int], str] = {}
+
+
+def _names(t) -> set[str]:
+    if t is None:
+        return {"<bare>"}
+    if isinstance(t, ast.Tuple):
+        return set().union(*(_names(e) for e in t.elts))
+    if isinstance(t, ast.Name):
+        return {t.id}
+    if isinstance(t, ast.Attribute):
+        return {t.attr}
+    return set()
+
+
+def generic_sites(source: str, filename: str) -> list[dict]:
+    """Every generic handler in `source`: its key, and whether the rule holds (HaltRun earlier / re-raise first)."""
+    found: list[dict] = []
+    counts: dict[str, int] = {}
+
+    def visit(node, qual):
+        for child in ast.iter_child_nodes(node):
+            q = qual
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                q = f"{qual}.{child.name}" if qual else child.name
+            if isinstance(child, ast.Try) or type(child).__name__ == "TryStar":
+                earlier: set[str] = set()
+                for h in child.handlers:
+                    names = _names(h.type)
+                    if names & (GENERIC | {"<bare>"}):
+                        n = counts[q] = counts.get(q, 0) + 1
+                        reraise = bool(h.body) and isinstance(h.body[0], ast.Raise) and h.body[0].exc is None
+                        found.append({"key": (filename, q or "<module>", n), "line": h.lineno,
+                                      "ok": "HaltRun" in earlier or reraise,
+                                      "why": "HaltRun earlier" if "HaltRun" in earlier else
+                                      ("re-raises first" if reraise else "NO HaltRun handler before it")})
+                    earlier |= names
+            visit(child, q)
+    visit(ast.parse(source), "")
+    return found
+
+
+def modules() -> list[Path]:
+    return sorted(p for p in LAB.glob("*.py"))
+
+
+def scan() -> list[dict]:
+    return [s for p in modules() for s in generic_sites(p.read_text(), p.name)]
+
+
+def test_the_scan_reads_every_module_of_the_instrument():
+    each(modules(), lambda p: p.name in {"checks.py", "halts.py", "live.py", "runner.py", "stats.py"}, exactly=5,
+         what="instrument modules")
+
+
+def test_every_generic_catch_handles_a_halt_first_or_is_allowed_with_a_reason():
+    sites = scan()
+    each(sites, what="generic handlers")                               # the scan saw the hand-written ones
+    bad = [s for s in sites if not s["ok"] and s["key"] not in ALLOWED]
+    assert not bad, "a generic catch with no HaltRun handler before it (use halts.catch_unexpected): " + json.dumps(bad)
+    assert all(isinstance(r, str) and len(r) > 20 for r in ALLOWED.values())  # every entry carries a written reason
+
+
+def test_no_allow_list_entry_is_stale():
+    keys = {s["key"] for s in scan()}
+    stale = [k for k in ALLOWED if k not in keys or next(s for s in scan() if s["key"] == k)["ok"]]
+    assert not stale, f"stale allow-list entries (no such site, or the site no longer needs it): {stale}"
+
+
+def test_the_hand_written_generic_handlers_are_exactly_these():
+    """Pinned so a new one is seen (and should be catch_unexpected instead)."""
+    got = sorted(s["key"] for s in scan())
+    assert got == sorted([
+        ("runner.py", "run_case", 1), ("runner.py", "_run_cases", 1), ("runner.py", "cmd_run", 1),
+        ("runner.py", "cmd_run", 2), ("runner.py", "_finish_step", 1), ("runner.py", "cleanup_user", 1),
+        ("runner.py", "cleanup_user", 2)]), got
+
+
+# ── negative controls ─────────────────────────────────────────────────────────────────────────────────────────────
+
+PLANTED = '''
+def probe():
+    try:
+        return risky()
+    except ValueError:
+        return None
+    except Exception:
+        return None
+'''
+
+
+def test_negative_control_a_planted_generic_catch_without_a_halt_handler_is_flagged(tmp_path):
+    (tmp_path / "planted.py").write_text(PLANTED)
+    sites = generic_sites((tmp_path / "planted.py").read_text(), "planted.py")
+    assert [(s["key"], s["ok"]) for s in sites] == [(("planted.py", "probe", 1), False)]
+    for body in ("    except:\n        pass\n", "    except (OSError, BaseException):\n        pass\n"):
+        src = "def f():\n    try:\n        g()\n" + body
+        assert [s["ok"] for s in generic_sites(src, "p.py")] == [False]
+    ok = "def f():\n    try:\n        g()\n    except (OSError, HaltRun):\n        raise\n    except Exception:\n        pass\n"
+    assert [s["ok"] for s in generic_sites(ok, "p.py")] == [True]
+    rr = "def f():\n    try:\n        g()\n    except Exception:\n        raise\n"
+    assert [s["ok"] for s in generic_sites(rr, "p.py")] == [True]
+
+
+def test_negative_control_a_stale_allow_list_entry_is_caught(monkeypatch):
+    monkeypatch.setitem(ALLOWED, ("runner.py", "no_such_function", 1), "a planted entry for a site that does not exist")
+    with pytest.raises(AssertionError, match="stale"):
+        test_no_allow_list_entry_is_stale()
+
+
+class _DropHaltFirst(ast.NodeTransformer):
+    """The runner with cmd_run's top-level `except HaltRun` removed."""
+
+    def visit_FunctionDef(self, node):
+        if node.name == "cmd_run":
+            for t in ast.walk(node):
+                if isinstance(t, ast.Try):
+                    t.handlers = [h for h in t.handlers if _names(h.type) != {"HaltRun"}]
+        return node
+
+
+def _runner_without_halt_first() -> tuple[str, types.ModuleType]:
+    tree = _DropHaltFirst().visit(ast.parse((LAB / "runner.py").read_text()))
+    src = ast.unparse(ast.fix_missing_locations(tree))
+    mod = types.ModuleType("runner_without_halt_first")
+    mod.__file__ = str(LAB / "runner.py")
+    exec(compile(src, str(LAB / "runner.py"), "exec"), mod.__dict__)
+    return src, mod
+
+
+def _halt_in_preflight(mod, tmp_path):
+    def halt(cli):
+        cli.new_user()
+        raise halts.HouseholdWriteSuspected()
+    mod.guarded_preflight = halt
+    svc = fakeservice.Service()
+    ns = mod.argparse.Namespace(preflight_only=True, sealed=str(tmp_path / "nosuch"), out=str(tmp_path / "out"))
+    return mod.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=svc, sleep=lambda s: None,
+                                                              preflight=True))
+
+
+def test_the_runners_top_level_handler_keeps_a_halts_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner, "guarded_preflight", runner.guarded_preflight)
+    assert _halt_in_preflight(runner, tmp_path) == 4
+
+
+def test_negative_control_removing_the_top_level_halt_handler_is_flagged_and_breaks_the_behaviour(tmp_path, capsys):
+    src, mod = _runner_without_halt_first()
+    flagged = [s for s in generic_sites(src, "runner.py") if not s["ok"]]
+    assert [s["key"] for s in flagged] == [("runner.py", "cmd_run", 1), ("runner.py", "cmd_run", 2)]
+    assert _halt_in_preflight(mod, tmp_path) == 1                       # the halt fell into "unexpected"
+
+
+def test_the_safe_helper_never_catches_a_halt_or_a_stop():
+    each([halts.HouseholdWriteSuspected, live.RequestRefused, KeyboardInterrupt, SystemExit], exactly=4,
+         what="never-caught kinds")
+    for kind in (halts.HouseholdWriteSuspected, live.RequestRefused, KeyboardInterrupt, SystemExit):
+        with pytest.raises(kind):
+            with halts.catch_unexpected():
+                raise kind()
+    with halts.catch_unexpected() as u:
+        raise ValueError("a message that is never kept")
+    assert u.caught == "ValueError"

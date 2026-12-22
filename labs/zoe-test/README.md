@@ -25,7 +25,7 @@ changes when it runs, apart from the made-up users it creates and then erases.
    refuses, with a code naming its step (`preflight_create_failed`, `preflight_append_failed`,
    `preflight_own_list_failed`, `preflight_own_not_listed`, `preflight_own_read_failed`, `preflight_own_marker_missing`,
    `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
-   `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
+   `_delete_failed` / `_left`; anything unexpected is `live_probe_error`; a halt raised in it keeps its own exit code).
 
 **Box conditions are one registry.** `live.QUIET` lists every condition a case waits on, in check order: `hard_stop`
 (04:15-07:00 local: the run stops, `live_hard_stop`), `overnight_overlap` (02:25-03:15 local), `dreaming`,
@@ -68,7 +68,12 @@ recorded, and exited with. The final code: the worse of the body's and the clean
 route breach, then something left behind, then a refusal; the end-of-run cleanup reports its WORST failure by the same
 rule, not its first). A stop is caught at the top and cleaned up, then exits with exactly the code it records: 130 for
 SIGINT / Ctrl-C, 143 for SIGTERM, 1 for an unexpected exception (only its type is printed; a message can carry a reply
-or an id). A repeated SIGINT / SIGTERM during that cleanup is ignored so the record completes (SIGKILL still stops it).
+or an id); a `SystemExit` records its code exactly as the OS reports it (None is 0, an int mod 256, a message 1). A
+repeated SIGINT / SIGTERM during that cleanup is ignored so the record completes (SIGKILL still stops it). Each step of
+the exit point (end cleanup, count, print, record) runs whatever an earlier one did: a failed step is recorded under
+its own code (`finish_problems`: `finish_cleanup_failed` adds exit 5, the others 1; a halt keeps its code) and the
+total line and record are still produced; a record that cannot be written prints `NOT RECORDED
+[finish_record_failed]` with the final exit on stderr.
 The request the stop struck in flight is counted: the client counts what it sends.
 
 Totals are one record per invocation, in one place per mode: a `run` writes one line to `<out>/run_totals.jsonl`
@@ -461,9 +466,13 @@ reads an unreadable body is a failed read, never data. Pinned by `tests/test_tur
 Every exception that must stop a run has one base class, `halts.HaltRun`, with its own exit code and reason code:
 `HouseholdWriteSuspected` (4, the reply tripwire), `UnjudgeableReply` (4), `SealError` (3), `ResultsCorrupt` (2), `InputShapeError` (2) and
 `live.LiveRunsRefused` (6, the live gate, with its reason code) and `live.RequestRefused` (7, a request off the route list
-or as an id the client did not mint). Every generic `except Exception` in the runner and the live client handles
-`HaltRun` first, so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup.
-Pinned by `tests/test_halts.py` (each halting exception raised at each generic-catch site).
+or as an id the client did not mint). A generic catch is written `with halts.catch_unexpected():`, which never catches
+a halt (or a stop); the few hand-written generic handlers that record a halt handle `HaltRun` first in the same `try`,
+so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup. At the top level
+a halt from the preflight, a case or a cleanup goes through the one exit point and the process exits with that halt's
+code (also printed and recorded). Pinned by `tests/test_halts.py` (each halting exception at each generic-catch site),
+`tests/test_halt_boundary.py` (each one through a real runner process) and `tests/test_except_halts.py` (an AST scan of
+every module: no generic handler without a halt handler before it).
 
 ## What reasons and scorecards may contain
 
