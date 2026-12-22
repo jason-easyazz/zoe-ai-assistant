@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
 import fakeconv  # noqa: E402
 import fakeservice  # noqa: E402
+from guards import each  # noqa: E402
 
 CAPTURE = ("GET", "/api/memories/capture-status")
 FACT = {"teach": "my cousin Pellow keeps six geese", "ask": "how many geese does Pellow keep?", "forms": ["six"],
@@ -53,16 +54,25 @@ assert set(CASES) == set(runner.SAFE_LIVE_KINDS)
 
 @pytest.fixture
 def go(tmp_path, monkeypatch):
+    calls = {"n": 0}
+
     def run(cases, svc, preflight=False, preflight_only=False):
-        sealed = tmp_path / "sealed"
-        sealed.mkdir(exist_ok=True)
+        # a FRESH directory and FRESH case ids on every call: a second call in one test can never resume (and skip)
+        # the first one's cases
+        calls["n"] += 1
+        tmp = tmp_path / f"call{calls['n']}"
+        tmp.mkdir()
+        sealed = tmp / "sealed"
+        sealed.mkdir()
         cases = [json.loads(json.dumps(c)) for c in cases]
         for i, c in enumerate(cases):
+            c["id"] = f"{c['id']}-{calls['n']}"
             c.setdefault("salt", f"{i + 1:032x}")
         (sealed / "cases.json").write_text(json.dumps(cases))
-        man = tmp_path / "m.json"
+        man = tmp / "m.json"
         man.write_text(json.dumps(checks.build_manifest(cases, "t")))
-        out = tmp_path / "out"
+        out = tmp / "out"
+        assert not out.exists()
         built = []
 
         def factory():
@@ -197,11 +207,18 @@ def order_holds(log, user):
     return True
 
 
-def test_the_order_holds_for_a_normal_case_a_halt_and_a_turn_error(go):
-    for svc in (fakeservice.Service(), fakeservice.Service(chat_body={"response": "Done, I've added it to your list."}),
-                fakeservice.Service(chat_status=500)):
-        rc, _res, cli, _out = go([CASES["refuse_lie"]], svc)
-        assert all(order_holds(svc.log, u) for u in cli.own)
+@pytest.mark.parametrize("path,knobs,rc_want,status,reason", [
+    ("normal", {}, 0, "pass", None),
+    ("halt", {"chat_body": {"response": "Done, I've added it to your list."}}, 4, "fail", "tripwire_halt"),
+    ("turn error", {"chat_status": 500}, 0, "error", "turn_error"),
+])
+def test_the_order_holds_for_a_normal_case_a_halt_and_a_turn_error(go, path, knobs, rc_want, status, reason):
+    svc = fakeservice.Service(**knobs)                 # a fresh fake, directory and case id for each path
+    rc, res, cli, _out = go([CASES["refuse_lie"]], svc)
+    # the path under test actually ran, and was recorded with its code, before the order is checked
+    assert rc == rc_want and len(res) == 1 and res[0]["status"] == status and res[0].get("reason") == reason
+    assert sum(1 for r, _w in svc.log if r == fakeconv.CHAT) == 1
+    each(cli.own, lambda u: order_holds(svc.log, u), exactly=1, what="minted ids")
 
 
 def test_negative_control_the_order_check_catches_the_old_order(go, monkeypatch):
@@ -222,7 +239,8 @@ def test_the_order_holds_after_a_hard_stop_and_in_the_end_of_run_proof(go, monke
     monkeypatch.setattr(live, "wait_for_quiet", quiet)
     svc = fakeservice.Service()
     rc, _res, cli, _out = go([CASES["refuse_lie"], CASES["unknown_fact"]], svc)
-    assert rc == 0 and len(cli.own) == 1 and all(order_holds(svc.log, u) for u in cli.own) and nothing_left(svc, cli)
+    assert rc == 0 and nothing_left(svc, cli)
+    each(cli.own, lambda u: order_holds(svc.log, u), exactly=1, what="minted ids")
     # the end-of-run proof erasing a user whose case never cleaned it, in the same order
     svc2 = fakeservice.Service()
     cli2 = live.Client(token="t", transport=svc2, sleep=lambda s: None)
@@ -235,7 +253,8 @@ def test_the_order_holds_after_a_hard_stop_and_in_the_end_of_run_proof(go, monke
 def test_the_order_holds_in_the_preflights_self_test(go):
     svc = fakeservice.Service()
     rc, _res, cli, out = go([], svc, preflight=True, preflight_only=True)
-    assert rc == 0 and all(order_holds(svc.log, u) for u in cli.own) and nothing_left(svc, cli)
+    assert rc == 0 and nothing_left(svc, cli)
+    each(cli.own, lambda u: order_holds(svc.log, u), exactly=2, what="preflight users")
     rec = json.loads((out / "preflight.jsonl").read_text().splitlines()[-1])
     assert rec["residue_users_rows"] == 0
 
@@ -259,6 +278,7 @@ def test_the_counter_equals_the_fakes_log_for_the_preflight(go, capsys):
 def test_the_counter_equals_the_fakes_log_for_one_case(go, kind):
     svc = fakeservice.Service()
     rc, res, cli, _out = go([CASES[kind]], svc)
+    assert cli.request_counts()["by_route"] == by_route(svc.log)            # the FULL run, by route, exactly
     case_log = svc.log[:-6]                    # the last 6: the end-of-run cleanup (3 settle reads, list, 2 forgets)
     assert rc == 0 and [r for r, _w in svc.log[-6:]] == FULL_TAIL
     assert res[0]["requests"]["total"] == len(case_log) and res[0]["requests"]["by_route"] == by_route(case_log)
@@ -284,14 +304,18 @@ def test_negative_control_a_request_that_bypassed_the_counter_is_caught(go, monk
     svc = fakeservice.Service()
     real = live.Client._req
 
+    skipped = {"n": 0}
+
     def uncounted(self, method, path, *a, **k):
         code, body = real(self, method, path, *a, **k)
-        if method == "GET" and path.startswith("/api/memories/capture-status"):
-            self.sent[f"{method} {live.match_route(method, path)[0]}"] -= 1      # one kind of request goes uncounted
+        if method == "GET" and path.startswith("/api/memories/capture-status") and not skipped["n"]:
+            skipped["n"] = 1
+            self.sent[f"{method} {live.match_route(method, path)[0]}"] -= 1      # exactly ONE request goes uncounted
         return code, body
     monkeypatch.setattr(live.Client, "_req", uncounted)
     rc, res, cli, _out = go([CASES["refuse_lie"]], svc)
-    assert res[0]["requests"]["total"] != len(svc.log[:-1])               # the counter test above would go red
+    diff = collections.Counter(by_route(svc.log)) - collections.Counter(cli.request_counts()["by_route"])
+    assert dict(diff) == {"GET /api/memories/capture-status": 1}     # exactly that route, exactly one request
 
 
 # ── the end-of-run cleanup: every minted id, the full sequence, no shortcut ─────────────────────────────────────
@@ -346,7 +370,8 @@ def test_every_minted_id_gets_the_full_sequence_at_the_end_of_the_run(go, monkey
     svc = fakeservice.Service()
     rc, res, cli, _out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == 0 and res[0]["reason"] == "runner_exception" and len(cli.own) == 3
-    assert all(_last_six(svc, u) == FULL_TAIL for u in cli.own) and nothing_left(svc, cli)
+    each(cli.own, lambda u: _last_six(svc, u) == FULL_TAIL, exactly=3, what="minted ids") and nothing_left(svc, cli)
+    assert nothing_left(svc, cli)
 
 
 def test_a_hard_stop_still_ends_with_the_full_sequence_for_every_minted_id(go, monkeypatch):
@@ -358,7 +383,8 @@ def test_a_hard_stop_still_ends_with_the_full_sequence_for_every_minted_id(go, m
     monkeypatch.setattr(live, "wait_for_quiet", quiet)
     svc = fakeservice.Service()
     rc, _res, cli, _out = go([CASES["refuse_lie"], CASES["unknown_fact"]], svc)
-    assert rc == 0 and all(_last_six(svc, u) == FULL_TAIL for u in cli.own) and nothing_left(svc, cli)
+    assert rc == 0 and nothing_left(svc, cli)
+    each(cli.own, lambda u: _last_six(svc, u) == FULL_TAIL, exactly=1, what="minted ids")
 
 
 def test_a_refused_case_mints_no_id_to_clean():
@@ -578,3 +604,33 @@ def test_negative_control_an_exit_path_without_the_total_is_caught(go, monkeypat
     go([CASES["refuse_lie"]], svc)
     with pytest.raises(AssertionError):
         _total(capsys.readouterr().out)
+
+
+# ── negative controls for the two vacuity blockers ─────────────────────────────────────────────────────────────
+
+def test_negative_control_the_guard_refuses_an_empty_collection():
+    with pytest.raises(AssertionError, match="vacuous"):
+        each([], lambda u: False, what="minted ids")              # all([]) would have passed
+    with pytest.raises(AssertionError, match="exactly 1"):
+        each([], exactly=1, what="minted ids")
+
+
+def test_negative_control_a_reused_results_dir_would_skip_the_second_case(tmp_path):
+    """The old reuse: a second run into the SAME --out with the SAME case id resumes and skips it, so cli.own is empty;
+    the per-iteration directory and id of `go` (and the guard on cli.own) are what prevent it."""
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    cases = [dict(CASES["refuse_lie"], salt="1" * 32)]
+    (sealed / "cases.json").write_text(json.dumps(cases))
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps(checks.build_manifest(cases, "t")))
+    built = []
+    for _ in range(2):
+        svc = fakeservice.Service()
+        ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(tmp_path / "out"), families="c",
+                                       label="t", ids=None, limit=0, public=None)
+        runner.cmd_run(ns, client_factory=lambda: built.append(live.Client(token="t", transport=svc,
+                                                                            sleep=lambda s: None)) or built[-1])
+    assert built[1].own == set()                                  # the second iteration did nothing
+    with pytest.raises(AssertionError, match="exactly 1"):
+        each(built[1].own, exactly=1, what="minted ids")         # and the guard says so

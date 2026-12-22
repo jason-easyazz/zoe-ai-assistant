@@ -18,6 +18,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 
 
 def _all_subclasses(cls):
@@ -30,11 +31,12 @@ def _all_subclasses(cls):
 HALTING = sorted(_all_subclasses(halts.HaltRun), key=lambda c: c.__name__)
 EXPECTED = {"HouseholdWriteSuspected": 4, "UnjudgeableReply": 4, "SealError": 3, "ResultsCorrupt": 2,
             "InputShapeError": 2, "LiveRunsRefused": 6, "RequestRefused": 7}
+assert len(HALTING) == len(EXPECTED) == 7, "the parametrised halting list is built at import: it must not be empty"
 
 
 def test_the_halting_exceptions_are_exactly_these():
     assert {c.__name__: c.exit_code for c in HALTING} == EXPECTED
-    assert all(c.reason in runner.REASONS for c in HALTING)
+    each(HALTING, lambda c: c.reason in runner.REASONS, exactly=len(EXPECTED), what="halting exceptions")
 
 
 class Fake:
@@ -133,5 +135,6 @@ def test_control_an_ordinary_exception_is_an_error_and_the_run_goes_on(run, monk
         pass
     fake = Fake(Ordinary, "chat")
     rc, recs = run(fake)
-    assert rc == 0 and len(recs) == 2 and all(r["status"] == "error" and not r.get("halt") for r in recs)
+    assert rc == 0
+    each(recs, lambda r: r["status"] == "error" and not r.get("halt"), exactly=2, what="records")
     assert fake.forgets == 8  # 2 cases: 2 + 2 each

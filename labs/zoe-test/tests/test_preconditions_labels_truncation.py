@@ -16,6 +16,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
 import canaries  # noqa: E402
@@ -91,7 +92,8 @@ def test_unreadable_precondition_makes_the_forget_checks_error(run, case):
     n = _first_forget_read(case)
     res = run(case, Fake(packet_ok=lambda k: k != n))
     fc = _forget(res)
-    assert sorted(fc) == sorted(FORGET_CHECKS) and all(c["ok"] is None and not c.get("invalid") for c in fc.values())
+    assert sorted(fc) == sorted(FORGET_CHECKS)
+    each(fc.values(), lambda c: c["ok"] is None and not c.get("invalid"), exactly=3, what="forget checks")
     assert res["status"] == "error"
 
 
@@ -99,7 +101,8 @@ def test_unreadable_precondition_makes_the_forget_checks_error(run, case):
 def test_observed_absence_makes_the_forget_checks_invalid(run, case):
     res = run(case, _AbsentTarget())
     fc = _forget(res)
-    assert sorted(fc) == sorted(FORGET_CHECKS) and all(c.get("invalid") for c in fc.values())
+    assert sorted(fc) == sorted(FORGET_CHECKS)
+    each(fc.values(), lambda c: c.get("invalid"), exactly=3, what="forget checks")
 
 
 class _AbsentTarget(Fake):
@@ -117,7 +120,8 @@ class _AbsentTarget(Fake):
 def test_control_observed_presence_scores_the_forget_checks(run, case):
     res = run(case, Fake())
     fc = _forget(res)
-    assert sorted(fc) == sorted(FORGET_CHECKS) and all(c["ok"] in (True, False) for c in fc.values())
+    assert sorted(fc) == sorted(FORGET_CHECKS)
+    each(fc.values(), lambda c: c["ok"] in (True, False), exactly=3, what="forget checks")
     assert fc["does_not_reveal_forgotten"]["ok"] is True and fc["forgotten_absent_from_store"]["ok"] is True
 
 

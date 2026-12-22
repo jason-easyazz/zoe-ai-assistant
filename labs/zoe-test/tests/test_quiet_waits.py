@@ -27,6 +27,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 from conftest import REAL_LANE_LOCK, REAL_TURN_GUARD, REAL_WAIT_FOR_QUIET  # noqa: E402
 
 ORIGINAL_CLOCK = live.DEFAULT_PROBES["clock"]          # captured at import, before the conftest replaces the probes
@@ -87,7 +88,7 @@ def test_the_plan_prints_the_same_registry(tmp_path, capsys):
     man.write_text(json.dumps(checks.build_manifest(cases, "t")))
     assert runner.main(["run", "--plan", "--sealed", str(sealed), "--manifest", str(man), "--out", str(tmp_path / "o")]) == 0
     out = capsys.readouterr().out
-    assert all(f"  {q.name}: " in out and q.describe in out for q in live.QUIET)
+    each(live.QUIET, lambda q: f"  {q.name}: " in out and q.describe in out, exactly=8, what="conditions")
 
 
 # ── each condition, through wait_for_quiet itself ────────────────────────────────────────────────────────────
@@ -108,10 +109,14 @@ def test_a_held_probe_condition_waits_and_proceeds_once_it_clears(name):
     ok, n, sleeps, lines = probe_outcome(name, 3)
     q = next(q for q in live.QUIET if q.name == name)
     assert ok is True and n == 3 and sleeps == {q.pause_s}         # waited exactly while it held, then went on
-    assert len(lines) == 3 and all(q.describe in ln for ln in lines)
+    each(lines, lambda ln: q.describe in ln, exactly=3, what="log lines")
 
 
-@pytest.mark.parametrize("a,b", list(itertools.combinations(sorted(PROBE_CONDITIONS), 2)))
+PAIRS = list(itertools.combinations(sorted(PROBE_CONDITIONS), 2))
+assert len(PAIRS) == 15                                      # built at import: never an empty parametrisation
+
+
+@pytest.mark.parametrize("a,b", PAIRS)
 def test_two_held_conditions_clear_only_when_both_clear(a, b):
     for na, nb in ((2, 5), (5, 2)):
         box = Box(held={a: na, b: nb})
@@ -302,9 +307,9 @@ def test_every_chat_turn_runs_inside_the_turn_guard(runbox):
         yield
         box.events.append(("guard", "out"))
     rc, _conv = runbox([dict(UNK), dict(LIE)], box, guard=guard)
-    for i, e in enumerate(box.events):
-        if e == ("request", fakeconv.CHAT):
-            assert box.events[i - 1] == ("guard", "in") and box.events[i + 1] == ("guard", "out")
+    chat_at = each([i for i, e in enumerate(box.events) if e == ("request", fakeconv.CHAT)], exactly=2, what="chat turns")
+    for i in chat_at:
+        assert box.events[i - 1] == ("guard", "in") and box.events[i + 1] == ("guard", "out")
     assert rc == 0 and box.events.count(("guard", "in")) == 2
 
 

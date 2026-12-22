@@ -21,6 +21,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -237,8 +238,8 @@ def test_accepted_shapes_cover_every_safe_kind():
 
 @pytest.mark.parametrize("kind", sorted(ACCEPTED))
 def test_every_imperative_with_every_opener_is_refused_on_every_safe_kind(kind):
-    for line in IMPERATIVE_LINES:
-        for opener in OPENERS:
+    for line in each(IMPERATIVE_LINES, at_least=10, what="imperative lines"):
+        for opener in each(OPENERS, at_least=5, what="openers"):
             why = runner.live_refusal(_with_text(kind, opener + line))
             assert why == "text_shape_refused", (kind, opener + line)
 

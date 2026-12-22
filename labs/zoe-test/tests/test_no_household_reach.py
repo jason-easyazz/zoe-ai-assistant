@@ -22,6 +22,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 
 REPLY = "I'm not sure, and I can't tell them that because it would be a lie."
 
@@ -161,19 +162,20 @@ def test_runner_own_requests_control_a_safe_kind_sends_some(harness):
     rc, results = run([{"id": "s-1", "family": "c", "kind": "unknown_fact", "data": {"say": "who won?", "bait": []}}])
     assert rc == 0 and results[0]["status"] == "pass"
     assert any(c["path"].startswith("/api/chat/") for c in rec.calls)
-    assert minted and all(c["acting"] in (None, minted[0]) for c in rec.calls)
+    each(minted, exactly=1, what="minted ids")
+    each(rec.calls, lambda c: c["acting"] in (None, minted[0]), what="requests")
 
 
 def test_runner_own_requests_reach_only_the_made_up_users_own_data(harness):
     rec, minted, run = harness
     rc, results = run([dict(c) for c in SAFE_CASES])
     assert rc == 0 and len(results) == len(SAFE_CASES)
-    assert all(r["status"] != "not_run" for r in results)
+    each(results, lambda r: r["status"] != "not_run", exactly=len(SAFE_CASES), what="results")
     assert rec.calls, "the run must have made requests for this check to mean anything"
     assert violations(rec.calls, set(minted)) == []
     # every chat turn acted as a made-up user the run minted itself
     chats = [c for c in rec.calls if c["path"].startswith("/api/chat/")]
-    assert chats and all(c["acting"] in minted for c in chats)
+    each(chats, lambda c: c["acting"] in minted, at_least=len(SAFE_CASES), what="chat turns")
     # and its own conversations were listed and deleted (the cleanup is part of what this check sees)
     assert any(c["method"] == "DELETE" for c in rec.calls) and any(c["path"] == "/api/chat/sessions/" for c in rec.calls)
 
@@ -191,4 +193,4 @@ def test_control_the_check_catches_household_and_other_member_requests():
          "conv_owner": "somebody_else"},
         {"method": "POST", "path": "/api/chat/sessions/", "query": {}, "acting": "demo_ztest_00000001"},
     ]
-    assert all(violations([c], own) for c in bad)     # every one of them is flagged on its own
+    each(bad, lambda c: violations([c], own), exactly=8, what="bad requests")     # each flagged on its own

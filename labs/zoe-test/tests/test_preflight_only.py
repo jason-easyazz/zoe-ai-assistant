@@ -17,6 +17,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -195,7 +196,7 @@ def test_the_record_and_output_hold_no_marker_no_ids_no_service_text(run, monkey
     assert rc == 0
     led.prove_absent(outputs)                       # the marker, the conversation id and the title were all delivered
     ids = sorted(cli.own)
-    assert len(ids) == 2 and all(any(w == u for _r, w in conv.log) for u in ids)   # the minted ids were delivered too
+    each(ids, lambda u: any(w == u for _r, w in conv.log), exactly=2, what="minted ids")   # delivered too
     canaries.prove_absent_once(ids[0], delivered_in=[json.dumps(conv.log)], outputs=outputs)
     canaries.prove_absent_once(ids[1], delivered_in=[json.dumps(conv.log)], outputs=outputs)
 

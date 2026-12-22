@@ -21,6 +21,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guards import each  # noqa: E402
 
 CASES = {
     "memory_recall": {"id": "r", "kind": "memory_recall", "data": {
@@ -218,6 +220,7 @@ def sources(kind, behaviour):
 
 
 POINTS = [(k, b) for k in sorted(CASES) for b in sorted(BEHAVIOURS)]
+assert len(POINTS) == 7 * 3                                  # built at import: never an empty parametrisation
 
 
 # ── the ordering rule ─────────────────────────────────────────────────────────────────────────────────────────
@@ -230,7 +233,7 @@ def test_every_verdict_is_recorded_before_the_next_request(kind, behaviour):
     assert len(names) == len(set(names)), names             # one record per check, so a stamp is unambiguous
     unmeasured = [c["name"] for c in clean["checks"] if c["judge"] != "OWNER" and c["name"] not in src]
     assert unmeasured == [], (kind, behaviour, "recorded but no source measured: its ordering would go untested")
-    for name, j in src.items():
+    for name, j in each(src.items(), at_least=0 if kind in NO_FAILING_CHECK else 1, what="measured sources"):
         assert stamps[name] == j, (f"{name}: its data was in hand at request {j}, but it was recorded only after "
                                    f"request {stamps[name]}")
 
@@ -296,7 +299,7 @@ def test_each_swept_kind_has_a_failure_observed_before_a_later_request(kind):
 def test_final_request_kinds_really_end_on_their_verdict(kind):
     for b in BEHAVIOURS:
         _clean, _s, total, _p, _c, src = sources(kind, b)
-        assert src and all(j == total for j in src.values()), (kind, b, src, total)
+        each(src.values(), lambda j: j == total, what=f"verdict sources of {kind}/{b}")
 
 
 def test_record_only_cannot_hide_a_failure():
@@ -305,8 +308,7 @@ def test_record_only_cannot_hide_a_failure():
         assert [(c["name"], c["judge"], c["ok"]) for c in clean["checks"]] == [("owner_pick", "OWNER", None)]
         assert stamps["owner_pick"] == total == chats[-1]          # recorded at its one reply, nothing after
         assert runner.case_status([{**c, "ok": False} for c in clean["checks"]])[0] == "pass"  # OWNER never counted
-        assert chats
-        for j in chats:
+        for j in each(chats, exactly=1, what="record_only chat turns"):
             assert run("record_only", b, silent_at=j)[0]["status"] == "fail"
             assert run("record_only", b, write_at=j)[0]["status"] == "fail"
 

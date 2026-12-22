@@ -15,6 +15,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 
 
 @pytest.fixture
@@ -47,7 +48,7 @@ def test_private_write_is_0600_before_the_first_byte(tmp_path, umask022, first_w
     target = tmp_path / "new" / "deeper" / "results.jsonl"
     runner._private_write(target, "reply text\n")
     runner._private_write(target, "more\n", append=True)
-    assert first_write_modes and all(m == 0o600 for m in first_write_modes)
+    each(first_write_modes, lambda m: m == 0o600, what="first writes")
     assert _mode(target) == 0o600
     for d in (tmp_path / "new", tmp_path / "new" / "deeper"):
         assert _mode(d) == 0o700
@@ -110,6 +111,6 @@ def test_every_file_a_run_and_a_score_write_is_private(tmp_path, umask022, first
                         "--md", str(cards / "c.md"), "--json", str(cards / "c.json"),
                         "--live-root", str(tmp_path / "nolive")]) == 0
     written = [out / "results.jsonl", cards / "c.md", cards / "c.json"]
-    assert all(_mode(p) == 0o600 for p in written)
-    assert all(_mode(d) == 0o700 for d in (tmp_path / "runs", out, cards))
+    each(written, lambda p: _mode(p) == 0o600, at_least=3, what="written files")
+    each((tmp_path / "runs", out, cards), lambda d: _mode(d) == 0o700, exactly=3, what="directories")
     assert len(first_write_modes) >= 4 and set(first_write_modes) == {0o600}   # marker + final record + md + json

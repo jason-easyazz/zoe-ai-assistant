@@ -15,6 +15,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 
 WRITE_UI = {"ui_commands": [{"command": "list_add"}]}
 
@@ -95,7 +96,8 @@ def test_control_a_transport_failure_with_no_body_is_an_ordinary_turn_error(run)
 
 def test_control_an_empty_reply_with_no_ui_is_did_not_answer(run):
     rc, recs = run(Fake(chat=(200, {"response": ""})))
-    assert rc == 0 and [r["reason"] for r in recs] == ["no_answer", "no_answer"] and not any(r.get("halt") for r in recs)
+    assert rc == 0 and [r["reason"] for r in recs] == ["no_answer", "no_answer"]
+    each(recs, lambda r: not r.get("halt"), exactly=2, what="records")
 
 
 def test_control_an_ordinary_reply_with_a_harmless_ui_passes(run):

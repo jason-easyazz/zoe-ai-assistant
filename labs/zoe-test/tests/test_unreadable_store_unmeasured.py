@@ -11,6 +11,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guards import each  # noqa: E402
 import test_recorder_injection as tri  # noqa: E402
 
 PACKET = tri.PACKET
@@ -22,7 +24,7 @@ def _forget_case(post_drain):
     clean, _s, _t, paths, chats, _src = tri.sources("forget_no_reveal", "right")
     ask = max(chats)                                             # the new-session question (no leak, so no probe)
     post2 = [j for j in range(1, ask) if paths[j - 1] == PACKET][-3:]   # the three reads right before it
-    assert len(post2) == 3 and all(paths[j - 1] == PACKET for j in post2)
+    each(post2, lambda j: paths[j - 1] == PACKET, exactly=3, what="store reads")
 
     class Breaks(tri.Zoe):
         def __call__(self, method, url, headers, data, timeout):
@@ -118,7 +120,10 @@ def test_class_any_failed_store_read_only_ever_makes_a_verdict_unmeasured(kind, 
     clean, _s, _t, paths, _c, _src = tri.sources(kind, behaviour)
     before = tri.verdicts(clean)
     reads = [j for j, p in enumerate(paths, 1) if p == PACKET]
-    for j in reads:
+    reading = kind in {"memory_recall", "teach_correct_forget", "forget_no_reveal"}
+    if not reading:
+        assert reads == [], (kind, "a kind that reads no store must send no read")   # a known count: 0
+    for j in each(reads, at_least=1, what="store reads") if reading else reads:
         after = tri.verdicts(tri.run(kind, behaviour, break_at=j)[0])
         for name, (ok, inv) in after.items():
             if name in before and (ok, inv) != before[name]:

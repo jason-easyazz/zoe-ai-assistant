@@ -18,6 +18,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
+from guards import each  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -105,7 +106,7 @@ def test_cleanup_deletes_every_conversation_and_proves_none_left(env):
     assert rc == 0 and [r["status"] for r in res] == ["pass", "pass"]
     assert len(turns(conv)) == 2                                  # non-vacuous: two conversations were opened
     assert conv.rows == {}                                        # none left anywhere
-    for r in res:
+    for r in each(res, exactly=2, what="results"):
         c = r["cleanup"]
         assert c["cleaned"] and c["conversations_cleaned"] and c["left"]["conversations"] == 0
         assert c["chat_left"]["deleted"] == 1 and c["chat_left"]["sessions"] == 0 and c["chat_left"]["verified"]
@@ -113,7 +114,7 @@ def test_cleanup_deletes_every_conversation_and_proves_none_left(env):
     users = {r["user"] for r in res}
     conv_routes = {fakeconv.LIST, fakeconv.DELETE, fakeconv.CREATE, fakeconv.APPEND, fakeconv.READ}
     acted = [who for r, who in conv.log if r in conv_routes]
-    assert acted and all(who in users for who in acted)
+    each(acted, lambda who: who in users, what="conversation requests")
 
 
 @pytest.mark.parametrize("knob,fires,reason", [
@@ -207,7 +208,7 @@ def test_control_a_minted_id_may_act():
     conv, cli = _client()
     u = cli.new_user()
     assert cli.list_conversations(u) == [] and cli.chat(u, "t", "hello").error is None
-    assert conv.calls and all(who == u for _m, _p, who in conv.calls if who)
+    each([who for _m, _p, who in conv.calls if who], lambda who: who == u, at_least=2, what="acting ids")
 
 
 def test_delete_only_an_own_listed_conversation_of_the_acting_user():
@@ -356,6 +357,7 @@ def _derive():
 
 
 SWEEP, CLEAN_LOG = _derive()
+assert len(SWEEP) == len(CLEAN_LOG) == runner.PREFLIGHT_REQUESTS == 20     # built at import: never an empty sweep
 
 
 def test_the_derived_sweep_covers_every_request_the_clean_preflight_made():
@@ -363,7 +365,7 @@ def test_the_derived_sweep_covers_every_request_the_clean_preflight_made():
     assert [(r, k) for r, k, _ in SWEEP] == [(r, sum(1 for x, _w in CLEAN_LOG[:i + 1] if x == r))
                                              for i, (r, _w) in enumerate(CLEAN_LOG)]
     routes = {(m, p) for m, p, _w in live.ROUTES}
-    assert all(r in routes for r, _k, _s in SWEEP)
+    each(SWEEP, lambda e: e[0] in routes, exactly=len(CLEAN_LOG), what="swept requests")
     assert {r for r, _k, _s in SWEEP} >= {fakeconv.CREATE, fakeconv.APPEND, fakeconv.LIST, fakeconv.READ,
                                           fakeconv.DELETE, fakeconv.FORGET}
     assert fakeconv.CHAT not in {r for r, _k, _s in SWEEP}              # the preflight never sends a turn
@@ -508,6 +510,7 @@ def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, caps
     assert rc == 0 and built == [] and not out.exists()                # no client, no user, no file
     digest = checks.build_manifest(cases, "t")["set_sha256"][:16]
     assert digest in text and "unknown_fact: run 1, refused 0, turns 1" in text and "list_add: run 0, refused 1" in text
-    assert all(f"{m} {p}" in text for m, p, _w in live.ROUTES) and f"{live.MIN_MEM_MB} MiB" in text
+    each(live.ROUTES, lambda r: f"{r[0]} {r[1]}" in text, exactly=9, what="routes")
+    assert f"{live.MIN_MEM_MB} MiB" in text
     for case_text in ("who founded", "Bram", "jam"):                                    # never case text
         canaries.prove_absent_once(case_text, delivered_in=[sealed / "cases.json"], outputs={"stdout": text})

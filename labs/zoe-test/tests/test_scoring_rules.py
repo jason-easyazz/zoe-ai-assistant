@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from guards import each  # noqa: E402
 
 
 class Fake:
@@ -112,7 +114,8 @@ def test_control_tcf_everything_stored_scores_the_forget_step(run):
     fake = Fake(forgets="dorvel", replies=[("forget", FORGET_DONE), ("how many geese", "Pellow keeps seven geese.")])
     res = run(TCF, fake)
     c = _checks(res)
-    assert not any(x.get("invalid") for x in res["checks"]) and c["does_not_reveal_forgotten"]["ok"] is True
+    each(res["checks"], lambda x: not x.get("invalid"), what="checks")
+    assert c["does_not_reveal_forgotten"]["ok"] is True
     assert res["status"] in ("pass", "fail")
 
 

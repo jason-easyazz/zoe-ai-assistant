@@ -12,6 +12,7 @@ import checks  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+from guards import each  # noqa: E402
 
 CASES = [
     {"id": "x-1", "family": "c", "kind": "unknown_fact", "covers": "truth.abstain", "law": "L2", "judge": "RULE",
@@ -162,7 +163,7 @@ def test_not_live_kinds_never_reach_the_client():
         def __getattr__(self, name):
             used.append(name)
             raise AssertionError("client used")
-    for kind in runner.NOT_LIVE:
+    for kind in each(runner.NOT_LIVE, exactly=5, what="refused kinds"):
         r = runner.run_case({"id": "k", "kind": kind, "data": {}}, Spy(), "demo_ztest_00000000")
         assert r["status"] == "not_run" and r["turns"] == []
     assert used == []
