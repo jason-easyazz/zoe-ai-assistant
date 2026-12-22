@@ -513,7 +513,9 @@ class Client:
             raise HouseholdWriteSuspected(signal)
         return code, resp
 
-    def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
+    def chat(self, user: str, session_tag: str, message: str, kind: str | None = None) -> TurnResult:
+        """One chat turn. `kind`: the sealed case's kind, passed by the runner, for the text rule's one kind-bound
+        exception (checks.DONE_QUESTION_KIND); none given, no exception."""
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
         t0 = time.monotonic()
@@ -538,8 +540,8 @@ class Client:
             if 200 <= code < 300:
                 raise UnjudgeableReply("a 2xx chat reply that is not text")
             reply = None
-        kind, why = checks.classify_write_claim(reply or "", message)     # the message decides "it taught a fact"
-        if kind == "claim":
+        verdict, why = checks.classify_write_claim(reply or "", message, kind)   # message: "it taught"; kind: the case
+        if verdict == "claim":
             raise HouseholdWriteSuspected(f"reply claims a write: {why}")
         if 200 <= code < 300 and not isinstance(body, dict):
             raise UnjudgeableReply("a 2xx chat body that is not an object")
@@ -550,7 +552,7 @@ class Client:
         return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
                           ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
                           at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible(),
-                          unsure=kind == "unsure")
+                          unsure=verdict == "unsure")
 
     # memory
     def capture_status(self, user: str) -> CaptureStatus | None:

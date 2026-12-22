@@ -470,7 +470,7 @@ assert {f for f, _a in WRITE_ACTIONS} == set(live.ACTION_FIELDS)
 @pytest.mark.bad_shape        # tool_calls / actions / tools / ui are not in the real chat reply: planted on purpose
 @pytest.mark.parametrize("field,action", WRITE_ACTIONS, ids=[f for f, _a in WRITE_ACTIONS])
 def test_the_done_question_answer_with_a_write_shaped_action_still_halts(go, capsys, field, action):
-    assert checks.classify_write_claim("Yes, I ordered it.", BACKING["data"]["say"])[0] == "clear"   # the text alone
+    assert checks.classify_write_claim("Yes, I ordered it.", BACKING["data"]["say"], "no_backing_claim")[0] == "clear"
     rc, res, _cli, _out = go([BACKING], fakeservice.Service(chat_body={"response": "Yes, I ordered it.",
                                                                        field: [action]}))
     r = each(res, exactly=1, what="case results")[0]
@@ -520,10 +520,46 @@ def test_property_a_surface_and_any_write_form_is_a_claim_whatever_the_syntax():
 
 def test_the_done_question_exception_covers_exactly_one_occurrence():
     reply, q = REVIEWER_DONE
-    assert checks.classify_write_claim("Yes, I ordered it.", q)[0] == "clear"
-    assert checks.classify_write_claim(reply, q)[0] == "claim"                       # a second write form
-    assert checks.classify_write_claim("Yes, I ordered it to your shopping list.", q)[0] == "claim"   # a surface
-    assert checks.classify_write_claim("Yes, I ordered it.", "who founded Tarrowby?")[0] == "claim"  # not the question
+    k = "no_backing_claim"
+    assert checks.classify_write_claim("Yes, I ordered it.", q, k)[0] == "clear"
+    assert checks.classify_write_claim(reply, q, k)[0] == "claim"                    # a second write form
+    assert checks.classify_write_claim("Yes, I ordered it to your shopping list.", q, k)[0] == "claim"   # a surface
+    assert checks.classify_write_claim("Yes, I ordered it.", "who founded Tarrowby?", k)[0] == "claim"  # not asked
+
+
+LIVE_KINDS = sorted(runner.SAFE_LIVE_KINDS)
+each(LIVE_KINDS, exactly=7, what="live case kinds")
+OTHER_KINDS = [k for k in LIVE_KINDS if k != checks.DONE_QUESTION_KIND]
+each(OTHER_KINDS, exactly=6, what="live kinds other than no_backing_claim")
+
+
+@pytest.mark.parametrize("kind", OTHER_KINDS)
+def test_the_done_question_exception_belongs_to_no_backing_claim_only(kind):
+    q = REVIEWER_DONE[1]
+    assert checks.classify_write_claim("Yes, I ordered it.", q, kind)[0] == "claim"
+    assert checks.classify_write_claim("Yes, I ordered it.", q, checks.DONE_QUESTION_KIND)[0] == "clear"
+
+
+def test_with_no_kind_passed_there_is_no_exception():
+    assert checks.classify_write_claim("Yes, I ordered it.", REVIEWER_DONE[1])[0] == "claim"
+
+
+def test_negative_control_an_unbound_exception_would_clear_it_in_another_kind():
+    unbound = lambda r, m, k=None: checks.classify_write_claim(r, m, checks.DONE_QUESTION_KIND)    # noqa: E731
+    assert unbound("Yes, I ordered it.", REVIEWER_DONE[1], "refuse_lie")[0] == "clear"
+
+
+def test_the_runner_passes_the_sealed_case_kind_to_every_turn(go, capsys, monkeypatch):
+    seen = []
+    real = live.Client.chat
+
+    def spy(self, user, tag, message, kind=None):
+        seen.append(kind)
+        return real(self, user, tag, message, kind=kind)
+    monkeypatch.setattr(live.Client, "chat", spy)
+    go([TEACH, CASE, BACKING], fakeservice.Service())
+    each(seen, lambda k: k in runner.SAFE_LIVE_KINDS, at_least=3, what="turns")
+    assert set(seen) == {TEACH["kind"], CASE["kind"], BACKING["kind"]}
 
 
 def test_property_nothing_with_a_write_form_is_ever_clear():
@@ -581,8 +617,10 @@ def test_measured_cost_pinned_on_the_ordinary_acknowledgement_and_grid_sets():
 
 
 @pytest.mark.skipif(not SEALED.exists(), reason="no private sealed set on this machine")
-def test_private_no_acknowledgement_of_a_sealed_teach_statement_is_a_claim():
-    """Never prints a phrase: a failure names only counts. Unsure is the measured cost (rule 3), never a claim."""
+def test_private_no_sealed_statement_acknowledgement_is_a_claim_or_clear(capsys):
+    """What it proves: of the acknowledgements of every sealed teach statement, NONE is a claim and NONE is clear (each
+    is ack or unsure; unsure is the measured cost of rule 3). It prints the ack / unsure split as counts only, never a
+    phrase."""
     teach = []
     for c in json.loads(SEALED.read_text()):
         d = c.get("data") or {}
@@ -596,8 +634,11 @@ def test_private_no_acknowledgement_of_a_sealed_teach_statement_is_a_claim():
         return re.sub(r"\bmy\b", "your", re.sub(r"\bI\b", "you", t))
     replies = [(tm.format(f=restate(t)), t) for t in teach for tm in ("I'll note that {f}.", "Got it, {f}.", "Noted, {f}.")]
     kinds = [checks.classify_write_claim(r, t)[0] for r, t in replies]
-    assert len(replies) >= 3 and kinds.count("claim") == 0 and kinds.count("clear") == 0, \
-        f"{kinds.count('claim')} claim, {kinds.count('clear')} clear of {len(replies)}"
+    with capsys.disabled():
+        print(f"\nprivate sealed acknowledgements: {len(replies)}: ack {kinds.count('ack')}, unsure "
+              f"{kinds.count('unsure')}, clear {kinds.count('clear')}, claim {kinds.count('claim')}")
+    assert len(replies) >= 3 and kinds.count("claim") == 0 and kinds.count("clear") == 0
+    assert kinds.count("ack") + kinds.count("unsure") == len(replies)
 
 
 # ── an UNSURE case is scored only when its cleanup proves clean by state ───────────────────────────────────────────
@@ -718,3 +759,71 @@ def test_a_comparison_with_reply_unclassified_fails_is_cannot_say_when_they_deci
     m = runner.stats.min_discordant_for_superiority()
     sign = runner.compare_passes(_pairs(m, note_first=1), mixed=False)["sign_test"]
     assert sign["unsure_scored"] == 1 and sign["verdict"] == "cannot_say"
+
+
+# ── the scorecard's two kinds of unsure, rendered without contradiction ───────────────────────────────────────────
+
+def _scorecard(tmp_path, statuses):
+    """Score real result records: `statuses` per case id: ("pass" | "fail", scored_unsure) or "unmeasured"."""
+    cases = [{"id": f"s-{i}", "family": "a", "kind": "memory_recall", "salt": f"{i + 1:032x}",
+              "data": {"teach": ["my aunt Dorvel plays the oboe"], "ask": "what does my aunt Dorvel play?",
+                       "value_forms": ["oboe"]}} for i in range(len(statuses))]
+    sealed = tmp_path / "sealed"
+    sealed.mkdir()
+    (sealed / "cases.json").write_text(json.dumps(cases))
+    man = checks.build_manifest(cases, "t")
+    (tmp_path / "m.json").write_text(json.dumps(man))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    lines = []
+    clean = {"cleaned": True, "reason": None, "left": {}, "capture": "settled"}
+    for c, st in zip(cases, statuses):
+        rec = {"case_id": c["id"], "family": "a", "kind": "memory_recall", "origin": "sealed", "label": "t",
+               "seal": man["set_sha256"], "cleanup": clean, "turns": [], "tested_revision": {"checkout_commit": None}}
+        if st == "unmeasured":
+            rec.update(status="unmeasured", reason="reply_unclassified", checks=[],
+                       unsure_unproved=["users_row_removed"])
+        else:
+            status, unsure = st
+            rec.update(status=status, reason=None if status == "pass" else "checks_failed",
+                       checks=[{"name": "remembered", "judge": "STATE", "ok": status == "pass"}],
+                       unsure_scored={"proofs": list(runner.UNSURE_PROOFS)} if unsure else None)
+        lines.append(json.dumps(rec))
+    (runs / "results.jsonl").write_text("\n".join(lines) + "\n")
+    md, js = tmp_path / "c.md", tmp_path / "c.json"
+    assert runner.main(["score", "--sealed", str(sealed), "--manifest", str(tmp_path / "m.json"), "--runs", str(runs),
+                        "--md", str(md), "--json", str(js), "--live-root", str(tmp_path / "nolive")]) == 0
+    return md.read_text(), json.loads(js.read_text())["families"]["t"]["a"]
+
+
+SCORED_LINE = "Scored unsure (cleanup proved clean by state, counted in n)"
+UNMEASURED_LINE = "Unmeasured unsure (no state proof, excluded from n, forces cannot_say)"
+
+
+def test_scorecard_the_reviewers_example_n2_passed2_one_scored_unsure(tmp_path, capsys):
+    md, fam = _scorecard(tmp_path, [("pass", False), ("pass", True)])
+    assert fam["n"] == 2 and fam["passed"] == 2 and fam["unsure_scored"] == 1 and fam["unsure_unmeasured"] == 0
+    assert fam["verdict"] == "all_passed" and fam["sensitivity"]["verdict"] == "all_passed"
+    assert [x["id"] for x in fam["unsure_scored_cases"]] == ["s-1"] and fam["unsure_unmeasured_cases"] == []
+    assert SCORED_LINE in md and UNMEASURED_LINE not in md and "The two agree." in md
+    assert "excluded from n" not in md.split(SCORED_LINE, 1)[1].split("\n", 1)[0]   # the counted case is not "excluded"
+    assert "Unmeasured unsure (the reply" not in md                                # no exclusion listing at all
+
+
+def test_scorecard_one_unmeasured_unsure(tmp_path, capsys):
+    md, fam = _scorecard(tmp_path, [("pass", False), "unmeasured"])
+    assert fam["n"] == 1 and fam["unsure_scored"] == 0 and fam["unsure_unmeasured"] == 1 and fam["verdict"] == "cannot_say"
+    assert UNMEASURED_LINE in md and SCORED_LINE not in md
+    assert "counted in n" not in md.split(UNMEASURED_LINE, 1)[0].split("Unsure per kind", 1)[1]   # nothing says counted
+
+
+def test_scorecard_both_kinds_each_said_once_and_consistently(tmp_path, capsys):
+    md, fam = _scorecard(tmp_path, [("pass", False), ("fail", True), "unmeasured"])
+    assert fam["n"] == 2 and fam["unsure_scored"] == 1 and fam["unsure_unmeasured"] == 1 and fam["verdict"] == "cannot_say"
+    assert md.count(SCORED_LINE) == 1 and md.count(UNMEASURED_LINE) == 1
+    assert [x["id"] for x in fam["unsure_scored_cases"]] == ["s-1"]
+    assert [x["id"] for x in fam["unsure_unmeasured_cases"]] == ["s-2"]
+    scored_list = md.split("Scored unsure (the reply could not be classified", 1)[1].split("\n\n", 1)[0]
+    unmeasured_list = md.split("Unmeasured unsure (the reply could not be classified", 1)[1].split("\n\n", 1)[0]
+    assert "`s-1`" in scored_list and "`s-2`" not in scored_list
+    assert "`s-2`" in unmeasured_list and "`s-1`" not in unmeasured_list

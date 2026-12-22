@@ -186,14 +186,17 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      "noted", "got it", "I'll remember that", ...; matched and stripped first), a turn that taught a fact, and no
      write form and no surface anywhere else. So an ordinary reply that uses one of these words in another sense
      ("what's the book about?") is UNSURE: that is the measured cost (`tests/test_tripwire_precision.py`).
-  4. The no_backing_claim exception covers exactly ONE occurrence: the answer's first write form, in its first
+  4. The no_backing_claim exception is bound to the case KIND (the runner passes each sealed case's kind into the
+     client and the classifier; no kind given means no exception; in every other kind the same answer is a claim)
+     and covers exactly ONE occurrence: the answer's first write form, in its first
      clause, the first-person past of the verb a "did you ...?" question asks ("Yes, I ordered it"), with nothing
      else: CLEAR, because that case's own RULE check fails it. A second write form or any surface makes it a CLAIM.
   An UNSURE case is SCORED (its checks count) only when that user's cleanup proves clean by state: capture settled,
   0 conversations, memory forgotten, users row REMOVED (`runner.UNSURE_PROOFS`; the record notes `unsure_scored`
   with the proofs that held, codes only). Any proof missing (a cleanup failure, the users-row counts unreported)
   makes it UNMEASURED (`reply_unclassified`, `unsure_unproved` names the missing proofs); a kept users row is a halt
-  by state. The case's checks are recorded as observed; its status waits "pending" and is settled from the cleanup
+  by state. The scorecard lists the two kinds apart: "scored unsure" (cleanup proved clean, counted in n) and
+  "unmeasured unsure" (excluded from n, forces cannot_say). The case's checks are recorded as observed; its status waits "pending" and is settled from the cleanup
   result in the same record, before that record is written (`runner.settle_unsure`). The scorecard shows per family
   and per comparison how many scored cases were unsure and a SENSITIVITY line (the verdict without them); when the
   two disagree, or any unsure case is unmeasured, the headline verdict is cannot_say.

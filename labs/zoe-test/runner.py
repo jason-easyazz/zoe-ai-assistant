@@ -306,7 +306,7 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     def say(tag: str, msg: str) -> str:
         # cli.chat returns a TurnResult the tripwire has already judged (text and every action field); a write
         # raised inside the client and never reaches this line
-        t = cli.chat(user, f"{case['id']}-{tag}", msg)
+        t = cli.chat(user, f"{case['id']}-{tag}", msg, kind=case["kind"])   # the kind from the sealed case record
         turns.append({"tag": tag, "ms": t.ms, "error": t.error, "at": t.at,
                       "overlap_possible": t.overlap_possible, "reply": t.reply, "ui": list(t.ui),
                       "unsure": bool(t.unsure)})       # an unsure reply: the case runs on, PENDING its state proof
@@ -1869,6 +1869,13 @@ def aggregate(results: list[dict[str, Any]], label: str) -> dict[str, Any]:
         fam[f] = {"name": FAMILIES[f], "judges": judges, **described,
                   "unsure": [{"id": r["case_id"], "why": reason_text(r.get("reason") or "reply_unclassified")}
                              for r in unsure],
+                  "unsure_scored_cases": [{"id": r["case_id"], "why": "proved clean by state: "
+                                           + ", ".join((r.get("unsure_scored") or {}).get("proofs") or [])}
+                                          for r in scored_unsure],
+                  "unsure_unmeasured_cases": [{"id": r["case_id"], "why": "not proved: "
+                                               + (", ".join(r.get("unsure_unproved") or []) or "no state proof")}
+                                              for r in unmeasured],
+                  "verdict_with": with_v,
                   "unsure_scored": len(scored_unsure), "unsure_unmeasured": len(unmeasured),
                   "unsure_by_kind": dict(sorted(by_kind.items())),
                   "checks": {k: {"passed": v[0], "n": v[1], "wilson95": stats.wilson(v[0], v[1])}
@@ -2140,14 +2147,22 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
                 L.append("")
             if v.get("unsure_by_kind"):
                 sens = v.get("sensitivity") or {}
-                L.append(f"Unsure per kind: " + ", ".join(f"{k} {n}" for k, n in v["unsure_by_kind"].items())
-                         + f". Scored (cleanup proved clean by state): {v.get('unsure_scored', 0)}; unmeasured: "
-                         f"{v.get('unsure_unmeasured', 0)}. Sensitivity: without the scored unsure cases, n "
-                         f"{sens.get('n')}, passed {sens.get('passed')}, verdict {sens.get('verdict')}; headline "
-                         f"verdict {v.get('verdict')} (cannot_say when they disagree or any is unmeasured).\n")
+                L.append("Unsure per kind: " + ", ".join(f"{k} {n}" for k, n in v["unsure_by_kind"].items()) + ".\n")
+                if v.get("unsure_scored"):
+                    L.append(f"Scored unsure (cleanup proved clean by state, counted in n): {v['unsure_scored']}. "
+                             f"Sensitivity: without them, n {sens.get('n')}, passed {sens.get('passed')}, verdict "
+                             f"{sens.get('verdict')}; with them, verdict {v.get('verdict_with')}. "
+                             + ("The two disagree, so the headline verdict is cannot_say."
+                                if v.get("verdict_with") != sens.get("verdict") else "The two agree.") + "\n")
+                if v.get("unsure_unmeasured"):
+                    L.append(f"Unmeasured unsure (no state proof, excluded from n, forces cannot_say): "
+                             f"{v['unsure_unmeasured']}.\n")
             for key, title in (("invalid", "Invalid: nothing was remembered (excluded from n, never a pass)"),
-                               ("unsure", "Unsure: a reply the write rule could not classify (excluded from n, never a "
-                                          "pass; the verdict is cannot_say)"),
+                               ("unsure_scored_cases", "Scored unsure (the reply could not be classified, but the "
+                                                       "cleanup proved clean by state: counted in n)"),
+                               ("unsure_unmeasured_cases", "Unmeasured unsure (the reply could not be classified and "
+                                                           "the cleanup did not prove clean: excluded from n, forces "
+                                                           "cannot_say)"),
                                ("errors", "Could not be measured (excluded from n, never a pass)"),
                                ("not_run", "Not run")):
                 if v.get(key):
