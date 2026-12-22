@@ -93,6 +93,28 @@ def drop_synthetic_users(
     return kept
 
 
+def is_real_member_row(user_id: str | None, role: str | None = None, *, keep_guests: bool = False) -> bool:
+    """True when a ``users`` row (``user_id`` and, when the reader has it, ``role``) is a real household member to SHOW, OFFER or
+    HAND to anything: not an unidentified principal (:func:`is_unidentified`), not a synthetic / test id (:func:`is_synthetic_user`,
+    which honours ``ZOE_SYNTHETIC_USER_ALLOWLIST``), and not a ``guest`` role. The ONE rule every bulk reader of ``users`` applies
+    after its fetch (``real_member_rows``); a reader keyed to one id (the asker's own row) does not need it.
+
+    ``keep_guests``: a reader that has always included guest rows (a name-collision check, a list of known ids) keeps them and
+    drops only synthetic ids - the guest sentinels and ``guest-<id>`` principals are not test data."""
+    uid = (user_id or "").strip()
+    if keep_guests:
+        return not (is_synthetic_user(uid) and uid not in GUEST_USERS)
+    if is_unidentified(uid) or is_synthetic_user(uid):
+        return False
+    return str(role or "").strip().lower() != "guest"
+
+
+def real_member_rows(rows: Iterable, *, id_of=lambda r: r[0], role_of=None, keep_guests: bool = False) -> list:
+    """``rows`` (as fetched, order kept) whose id / role pass :func:`is_real_member_row`. ``id_of`` / ``role_of`` read a row;
+    without ``role_of`` the role is not judged (the reader selected none)."""
+    return [r for r in rows if is_real_member_row(id_of(r), role_of(r) if role_of else None, keep_guests=keep_guests)]
+
+
 # The ONLY ids an internal (non-admin) caller may hard-forget through
 # ``POST /api/memories/users/{id}/forget-synthetic``: the exact shapes the
 # harnesses MINT — ``demo``/``test``, a family tag, then a lowercase hex nonce

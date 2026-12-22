@@ -606,7 +606,10 @@ async def household_names(db, user_id: str) -> list[str]:
     """Every member's first name plus this owner's named guests - minus anything on the forget ledger (a forgotten name is never offered to the ASR)."""
     names: list[str] = []
     try:
-        names += [r[0] for r in await _all(db, "SELECT name FROM users WHERE COALESCE(role, 'member') != 'guest'")]
+        from user_filters import real_member_rows
+
+        names += [r[1] for r in real_member_rows(
+            await _all(db, "SELECT id, name, role FROM users WHERE COALESCE(role, 'member') != 'guest'"), role_of=lambda r: r[2])]
     except Exception:  # noqa: BLE001
         pass
     try:

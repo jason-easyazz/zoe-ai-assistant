@@ -259,7 +259,10 @@ async def other_member_names(member_id: str) -> tuple:
             from db_pool import get_db_ctx
 
             async with get_db_ctx() as db:
-                rows = [(str(r["id"]), str(r["name"] or "")) for r in await db.fetch("SELECT id, name FROM users")]
+                from user_filters import real_member_rows
+
+                rows = [(str(r["id"]), str(r["name"] or "")) for r in real_member_rows(
+                    await db.fetch("SELECT id, name FROM users"), id_of=lambda r: r["id"], keep_guests=True)]
         except Exception as exc:
             logger.debug("voice_session member names unavailable: %s", exc)
             rows = []
