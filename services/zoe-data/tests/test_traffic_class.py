@@ -350,7 +350,12 @@ def test_save_message_stamps_the_server_class_whatever_the_client_sent(monkeypat
 
     monkeypatch.setattr(chat_router, "get_db_ctx", lambda: _Ctx())
     monkeypatch.setattr(chat_router, "_touch_chat_session", _touch)
-    monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", _touch)   # ownership is test_chat_owner_scope's; this is the stamp
+    async def _verified(sid, uid, **_k):     # ownership is test_chat_owner_scope's; this is the stamp
+        import conversation_handle
+
+        return conversation_handle.verified(sid, uid, "owner")
+
+    monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", _verified)
 
     async def go():
         tc.bind(tc.HARNESS)
@@ -395,7 +400,12 @@ def test_save_message_in_a_qa_session_is_not_household(monkeypatch):
 
     monkeypatch.setattr(chat_router, "get_db_ctx", lambda: _Ctx())
     monkeypatch.setattr(chat_router, "_touch_chat_session", _touch)
-    monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", _touch)   # ownership is test_chat_owner_scope's; this is the stamp
+    async def _verified(sid, uid, **_k):     # ownership is test_chat_owner_scope's; this is the stamp
+        import conversation_handle
+
+        return conversation_handle.verified(sid, uid, "owner")
+
+    monkeypatch.setattr(chat_router, "_ensure_user_and_chat_session", _verified)
 
     def stamped(sid):
         writes.clear()

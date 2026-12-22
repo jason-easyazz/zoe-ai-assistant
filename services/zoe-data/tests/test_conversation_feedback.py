@@ -11,9 +11,10 @@ import conversation_feedback as cf
 from lane_parity_rig import FakeDB
 
 import contextlib
+import conversation_handle as _conversation_handle
 
 USER = "demo_feedback_user"
-SESSION = "demo-feedback-session"
+SESSION = _conversation_handle.verified("demo-feedback-session", "member-test", "owner")   # the turn's verified conversation
 
 
 @pytest.fixture

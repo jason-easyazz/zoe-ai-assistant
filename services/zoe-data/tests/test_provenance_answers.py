@@ -32,6 +32,7 @@ import memory_service
 import provenance_answers as pa
 from memory_service import MemoryService
 from test_memory_authority import _Col
+import conversation_handle as _conversation_handle
 
 pytestmark = pytest.mark.ci_safe
 
@@ -1073,10 +1074,10 @@ def test_the_saved_turn_carries_the_off_record_flag_and_a_normal_turn_does_not(m
         async def __aexit__(self_inner, *a):
             return False
     monkeypatch.setattr(db_pool, "get_db_ctx", lambda: _Ctx())
-    run(chat._save_chat_message("s1", "user", ODALYS, user_id=UID))
-    run(chat._save_chat_message("s1", "assistant", "How lovely.", user_id=UID))
-    run(chat._save_chat_message("s1", "user", CORMAC, user_id=UID))
-    run(chat._save_chat_message("s1", "assistant", "I'm sorry to hear that about Cormac.", user_id=UID))
+    run(chat._save_chat_message(_conversation_handle.verified("s1", UID, "owner"), "user", ODALYS, user_id=UID))
+    run(chat._save_chat_message(_conversation_handle.verified("s1", UID, "owner"), "assistant", "How lovely.", user_id=UID))
+    run(chat._save_chat_message(_conversation_handle.verified("s1", UID, "owner"), "user", CORMAC, user_id=UID))
+    run(chat._save_chat_message(_conversation_handle.verified("s1", UID, "owner"), "assistant", "I'm sorry to hear that about Cormac.", user_id=UID))
     metas = [json.loads(p[4]) if p[4] else {} for p in db.inserts]
     assert [m.get("off_record") for m in metas] == [None, None, True, True]
     assert '"off_record": true' in db.inserts[2][4] and mp.OFF_RECORD_JSON_MARK in db.inserts[2][4]

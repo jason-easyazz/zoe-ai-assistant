@@ -7,6 +7,14 @@ import pytest
 
 import memory_idle_consolidation as mic
 
+import conversation_handle as _conversation_handle
+
+
+def _verified_conv(session_id):
+    """A turn is saved only into a verified conversation: the handle the chat route would hold for it."""
+    return _conversation_handle.verified(session_id, "member-test", "owner")
+
+
 pytestmark = pytest.mark.ci_safe
 
 
@@ -165,20 +173,20 @@ def test_saved_message_carries_user_id_in_metadata(monkeypatch):
 
     # Real user → metadata holds the user_id.
     captured.clear()
-    _run(_save_chat_message("sess-1", "user", "hello", user_id="jason"))
+    _run(_save_chat_message(_verified_conv("sess-1"), "user", "hello", user_id="jason"))
     insert = next(p for sql, p in captured if "INSERT INTO chat_messages" in sql)
     meta = insert[4]
     assert _json.loads(meta) == {"user_id": "jason", "traffic_class": "household"}
 
     # Guest → no user_id in metadata (we do not know whose memory it is); only the traffic class (P-2).
     captured.clear()
-    _run(_save_chat_message("sess-1", "user", "hello", user_id="guest"))
+    _run(_save_chat_message(_verified_conv("sess-1"), "user", "hello", user_id="guest"))
     insert = next(p for sql, p in captured if "INSERT INTO chat_messages" in sql)
     assert _json.loads(insert[4]) == {"traffic_class": "household"}
 
     # No user_id passed → no user_id in metadata (back-compat); only the traffic class.
     captured.clear()
-    _run(_save_chat_message("sess-1", "user", "hello"))
+    _run(_save_chat_message(_verified_conv("sess-1"), "user", "hello"))
     insert = next(p for sql, p in captured if "INSERT INTO chat_messages" in sql)
     assert _json.loads(insert[4]) == {"traffic_class": "household"}
 
