@@ -405,7 +405,9 @@ def test_a_sitting_conversation_expires_after_the_sitting_window(db, turns):
     assert _send(c, GUEST_1).status_code == 200
     thread = turns[0][0]
     db.age(thread, 21)                                                  # quiet for longer than the 20-minute window
-    assert _send(c, GUEST_1, thread).status_code == 403
+    r = _send(c, GUEST_1, thread)
+    assert r.status_code == 403 and r.json() == {"detail": "conversation_expired"}   # a fixed code, nothing about the old one
+    assert _send(c, GUEST_2, thread).json() == {"detail": "Not your chat session"}   # another sitting: not "expired"
     db.age(thread, 5)
     assert _send(c, GUEST_1, thread).status_code == 200                 # control: inside the window
 
@@ -424,6 +426,97 @@ def test_an_account_carries_on_its_own_conversation_and_no_one_elses(db, turns, 
     assert _send(c, headers, own).status_code == 200 and turns == [(own, uid)]     # control: unchanged
     before = db.snapshot()
     assert _send(c, headers, other).status_code == 403 and len(turns) == 1 and db.snapshot() == before
+
+
+# ── two requests creating the same conversation id at once (forced interleaving) ────────────────────────────────────────────
+
+class _Paused:
+    """The chat database, with the FIRST existence check of one chosen task held until a gate opens: that request has looked
+    (the id is absent) and not yet inserted while the other request runs to the end."""
+
+    def __init__(self, db, gate):
+        self.db, self.gate, self.held, self.pause_task = db, gate, False, None
+
+    async def execute(self, sql, params=()):
+        import asyncio
+
+        if (not self.held and asyncio.current_task() is self.pause_task
+                and sql.startswith("SELECT user_id, updated_at, metadata FROM chat_sessions")):
+            self.held = True
+            cur = await self.db.execute(sql, params)          # the check runs now: absent
+            await self.gate.wait()
+            return cur
+        return await self.db.execute(sql, params)
+
+    async def execute_fetchall(self, sql, params=()):
+        return await self.db.execute_fetchall(sql, params)
+
+    async def commit(self):
+        await self.db.commit()
+
+
+def _race(db, monkeypatch, first, second, sid="ask_raced001"):
+    """``first`` checks (absent) and is held; ``second`` runs its whole get-or-create; then ``first`` resumes. Each is
+    ``(user_id, sitting or None)``. Returns (first's error, second's error) - None for a turn that may proceed."""
+    import asyncio
+
+    async def run():
+        gate = asyncio.Event()
+        paused = _Paused(db, gate)
+
+        @asynccontextmanager
+        async def _ctx():
+            yield paused
+
+        monkeypatch.setattr(chat_router, "get_db_ctx", _ctx)
+
+        async def one(who):
+            uid, sitting = who
+            kw = {} if sitting is None else {"sitting": sitting}
+            try:
+                await chat_router._ensure_user_and_chat_session(sid, uid, **kw)
+                return None
+            except Exception as exc:  # noqa: BLE001
+                return getattr(exc, "detail", repr(exc))
+
+        t1 = asyncio.ensure_future(one(first))
+        paused.pause_task = t1
+        await asyncio.sleep(0)
+        while not paused.held:
+            await asyncio.sleep(0)
+        e2 = await one(second)
+        gate.set()
+        return await t1, e2
+
+    return asyncio.run(run())
+
+
+RACES = {
+    "accountless-wins-member-loses": (("guest", "sit-one"), (A, None)),
+    "member-wins-accountless-loses": ((A, None), ("guest", "sit-one")),
+    "member-a-vs-member-b": ((A, None), (B, None)),
+    "sitting-1-vs-sitting-2": (("guest", "sit-one"), ("guest", "sit-two")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(RACES))
+def test_the_loser_of_a_create_race_is_refused_and_gets_nothing(db, monkeypatch, case):
+    winner, loser = RACES[case]
+    loser_err, winner_err = _race(db, monkeypatch, first=loser, second=winner)
+    assert winner_err is None                                                  # the one that inserted proceeds
+    assert loser_err == "Not your chat session", loser_err                    # the one that lost is refused
+    row = db.con.execute("SELECT user_id, metadata FROM chat_sessions WHERE id = 'ask_raced001'").fetchone()
+    assert row[0] == winner[0]
+    if winner[1]:
+        assert json.loads(row[1]) == {"sitting": winner[1]}
+    assert db.messages("ask_raced001") == []
+
+
+@pytest.mark.parametrize("who", [(A, None), ("guest", "sit-one")])
+def test_a_caller_racing_itself_continues_its_own_conversation(db, monkeypatch, who):
+    """Control: the same caller twice at once - both proceed into the one conversation."""
+    assert _race(db, monkeypatch, first=who, second=who) == (None, None)
+    assert db.con.execute("SELECT user_id FROM chat_sessions WHERE id = 'ask_raced001'").fetchone()[0] == who[0]
 
 
 # ── only the server records who wrote a row ─────────────────────────────────────────────────────────────────────────────────

@@ -76,14 +76,7 @@ class ZoeOrbWidget extends WidgetModule {
         };
         this._getOrbWidgetKey = _orbWidgetKey;
         this._sessionId = localStorage.getItem(_orbWidgetKey());
-        if (!this._sessionId) {
-            // crypto, not Math.random: the dashboard harness forbids Math.random in widgets.
-            const rnd = (window.crypto && typeof window.crypto.randomUUID === 'function')
-                ? window.crypto.randomUUID().replace(/-/g, '').slice(0, 8)
-                : Date.now().toString(36);
-            this._sessionId = 'orb-widget-' + rnd;
-            localStorage.setItem(_orbWidgetKey(), this._sessionId);
-        }
+        if (!this._sessionId) this._newConversation();
         // Clear this widget's session on logout.
         this._logoutHandler = (e) => {
             try {
@@ -258,18 +251,10 @@ class ZoeOrbWidget extends WidgetModule {
             
             // Step 1: Send text to Zoe's brain
             console.log('🎯 Sending to Zoe:', transcript);
-            const chatResponse = await fetch('/api/chat/?stream=false', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'X-Session-ID': session?.session_id || ''
-                },
-                body: JSON.stringify({
-                    message: transcript,
-                    session_id: this._sessionId,
-                    mode: 'widget_chat'
-                })
-            });
+            const chatResponse = await this._postChat({
+                'Content-Type': 'application/json',
+                'X-Session-ID': session?.session_id || ''
+            }, { message: transcript, mode: 'widget_chat' });
             
             if (!chatResponse.ok) {
                 throw new Error(`HTTP ${chatResponse.status}`);
@@ -293,6 +278,30 @@ class ZoeOrbWidget extends WidgetModule {
         if (orb) orb.classList.remove('processing');
     }
     
+    // A fresh conversation id for this widget (crypto, not Math.random: the dashboard harness forbids Math.random in widgets).
+    _newConversation() {
+        const rnd = (window.crypto && typeof window.crypto.randomUUID === 'function')
+            ? window.crypto.randomUUID().replace(/-/g, '').slice(0, 8)
+            : Date.now().toString(36);
+        this._sessionId = 'orb-widget-' + rnd;
+        try { localStorage.setItem(this._getOrbWidgetKey(), this._sessionId); } catch (_) {}
+    }
+
+    // POST a chat turn. A refused stored conversation (403 with the server's fixed code: its sitting expired, or it is not this
+    // caller's) is dropped and the turn is sent ONCE more in a fresh conversation; the old history is never restored.
+    async _postChat(headers, body) {
+        const send = () => fetch('/api/chat/?stream=false', {
+            method: 'POST', headers, body: JSON.stringify({ ...body, session_id: this._sessionId })
+        });
+        const first = await send();
+        if (first.status !== 403) return first;
+        let detail = '';
+        try { detail = String((await first.clone().json()).detail || ''); } catch (_) {}
+        if (detail !== 'conversation_expired' && detail !== 'Not your chat session') return first;
+        this._newConversation();
+        return send();
+    }
+
     async speakWithZoeVoice(text) {
         this.speakText(text);
     }
@@ -308,15 +317,7 @@ class ZoeOrbWidget extends WidgetModule {
             const headers = { 'Content-Type': 'application/json' };
             if (session?.session_id) headers['X-Session-ID'] = session.session_id;
             
-            const response = await fetch('/api/chat/?stream=false', {
-                method: 'POST',
-                headers: headers,
-                body: JSON.stringify({
-                    message: transcript,
-                    session_id: this._sessionId,
-                    mode: 'widget_chat'
-                })
-            });
+            const response = await this._postChat(headers, { message: transcript, mode: 'widget_chat' });
             
             console.log('📡 Response status:', response.status);
             

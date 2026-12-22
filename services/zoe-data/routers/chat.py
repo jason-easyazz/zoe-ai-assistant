@@ -1321,10 +1321,16 @@ def _sitting_kw(user: dict) -> dict:
     return {"sitting": user.get("chat_sitting") or ""} if user.get("chat_accountless") else {}
 
 
-def _session_in_sitting(row, sitting: str) -> bool:
-    """The stored conversation belongs to THIS accountless sitting and is still live: its server-written ``metadata.sitting``
-    equals the caller's, and its last activity is inside the sitting window (``session_continuity.window``). Anything
-    unreadable is not (fail closed)."""
+# A refused conversation says which kind of refusal it is, and nothing about the conversation itself: a fixed code a client can
+# act on (an expired sitting: drop the stored id and start afresh), never its owner, title or history.
+CONVERSATION_EXPIRED = "conversation_expired"
+NOT_YOUR_CONVERSATION = "Not your chat session"
+
+
+def _sitting_verdict(row, sitting: str) -> str | None:
+    """None when the stored conversation belongs to THIS accountless sitting and is still live; ``CONVERSATION_EXPIRED`` when it is
+    this sitting's but its last activity is outside the sitting window (``session_continuity.window``); otherwise
+    ``NOT_YOUR_CONVERSATION``. Anything unreadable is not this sitting's (fail closed)."""
     import hmac
     from datetime import datetime, timezone
 
@@ -1333,56 +1339,62 @@ def _session_in_sitting(row, sitting: str) -> bool:
     try:
         meta = json.loads(row["metadata"] or "{}")
     except (TypeError, ValueError, KeyError, IndexError):
-        return False
+        return NOT_YOUR_CONVERSATION
     bound = meta.get("sitting") if isinstance(meta, dict) else None
     if not (isinstance(bound, str) and bound and sitting and hmac.compare_digest(bound, sitting)):
-        return False
+        return NOT_YOUR_CONVERSATION
     ts = parse_ts(row["updated_at"])
-    return ts is not None and datetime.now(timezone.utc) - ts <= window()
+    return None if ts is not None and datetime.now(timezone.utc) - ts <= window() else CONVERSATION_EXPIRED
+
+
+def _conversation_verdict(row, user_id: str, sitting: str | None) -> str | None:
+    """None when ``row`` (a ``chat_sessions`` row, read AFTER any insert) is this caller's to continue, else the refusal."""
+    if not row or row["user_id"] != user_id:
+        return NOT_YOUR_CONVERSATION
+    return None if sitting is None else _sitting_verdict(row, sitting)
 
 
 async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sitting: str | None = None) -> None:
-    """Create users row and chat_sessions row if missing (UI sends client session ids before POST /sessions/).
+    """THE way a turn obtains its conversation: get or create, then VERIFY - every route that creates or resumes one goes through
+    here (the chat send and stream, the voice lane, the A2A stream through ``locked_chat_stream``).
 
-    ``sitting`` (an accountless caller, ``_sitting_kw``): a NEW conversation is bound to that sitting (server-written
-    ``chat_sessions.metadata.sitting``) and an existing one is continued only when it is this sitting's own and still live -
-    any other conversation, including every one filed under the shared identity before, is refused (403)."""
+    The row is created if missing (``INSERT ... ON CONFLICT DO NOTHING``; the UI sends client session ids before
+    ``POST /sessions/``) and is then ALWAYS read back and checked, whichever branch ran: a concurrent request may have created the
+    same id first, so "I just inserted it" is never trusted. It must be the caller's (``user_id``) and, for an accountless caller
+    (``sitting``, ``_sitting_kw``), bound to its sitting (server-written ``chat_sessions.metadata.sitting``) and still live.
+    Otherwise 403 with a fixed code (``CONVERSATION_EXPIRED`` for this sitting's own expired conversation,
+    ``NOT_YOUR_CONVERSATION`` for anything else), before anything is read or written in it."""
     from fastapi import HTTPException
 
+    select = "SELECT user_id, updated_at, metadata FROM chat_sessions WHERE id = ?"
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
     async with get_db_ctx() as db:
-        existing = await (
+        row = await (await db.execute(select, (session_id,))).fetchone()
+        if not row:
             await db.execute(
-                "SELECT user_id, updated_at, metadata FROM chat_sessions WHERE id = ?", (session_id,)
+                "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                (user_id, user_id, "member"),
             )
-        ).fetchone()
-        if existing and existing["user_id"] != user_id:
-            raise HTTPException(status_code=403, detail="Not your chat session")
-        if sitting is not None and existing and not _session_in_sitting(existing, sitting):
-            raise HTTPException(status_code=403, detail="Not your chat session")
+            if sitting is None:
+                await db.execute(
+                    "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                    (session_id, user_id, "New Chat"),
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO chat_sessions (id, user_id, title, metadata) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    (session_id, user_id, "New Chat", json.dumps({"sitting": sitting})),
+                )
+            await db.commit()
+            row = await (await db.execute(select, (session_id,))).fetchone()      # whoever won the insert
+        verdict = _conversation_verdict(row, user_id, sitting)
+        if verdict:
+            raise HTTPException(status_code=403, detail=verdict)
         await db.execute(
             "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             (user_id, user_id, "member"),
         )
-        if sitting is None:
-            await db.execute(
-                "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-                (session_id, user_id, "New Chat"),
-            )
-        elif not existing:
-            await db.execute(
-                "INSERT INTO chat_sessions (id, user_id, title, metadata) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                (session_id, user_id, "New Chat", json.dumps({"sitting": sitting})),
-            )
-            won = await (
-                await db.execute(
-                    "SELECT user_id, updated_at, metadata FROM chat_sessions WHERE id = ?", (session_id,)
-                )
-            ).fetchone()
-            if not won or won["user_id"] != user_id or not _session_in_sitting(won, sitting):
-                await db.commit()
-                raise HTTPException(status_code=403, detail="Not your chat session")
         await db.commit()
 
 
@@ -3012,23 +3024,15 @@ async def save_message(session_id: str, request: Request, user: dict = Depends(r
         meta = {"client": _without_identity(client_meta)}
     meta["traffic_class"] = traffic_class.refine_for_session(session_id)
     metadata = json.dumps(meta)
+    from fastapi import HTTPException
+
+    try:   # the one get-or-create-then-verify (a member's refusal keeps main's answer shape)
+        await _ensure_user_and_chat_session(session_id, user_id)
+    except HTTPException:
+        return {"status": "error", "message": "Session not found"}
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
     async with get_db_ctx() as db:
-        await db.execute(
-            "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (user_id, user_id, "member"),
-        )
-        await db.execute(
-            "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (session_id, user_id, "New Chat"),
-        )
-        owner = await db.execute_fetchall(
-            "SELECT id FROM chat_sessions WHERE id = ? AND user_id = ?", (session_id, user_id)
-        )
-        if not owner:
-            await db.commit()
-            return {"status": "error", "message": "Session not found"}
         await db.execute(
             "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, ?, ?, ?)",
             (msg_id, session_id, role, content, metadata),
