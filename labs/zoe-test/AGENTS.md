@@ -1,0 +1,128 @@
+# labs/zoe-test - Zoe's test (independent evaluation, v1)
+
+## Purpose
+
+One instrument that answers, for any version of Zoe (a new model, a switched-on feature, a change she made to herself):
+"is she still Zoe, and is she better?", with numbers she cannot influence. Specified by
+`docs/research/zoe-evolution-2026-12-21/lane-10-independent-evaluation.md` (independence, sealed cases, statistics) and
+experiment 1 of the 2026-12-21 synthesis. v1 measures one version; comparing two is the same runner run twice plus
+`stats.paired_counts` / `sign_test` / `non_inferiority`.
+
+## Ownership
+
+The evaluator side of the house: the runner, the statistics, the case schema, the public examples and the manifest of
+sealed hashes. The sealed cases and their generator live on the box under `~/.zoe/zoe-test/sealed/` (0700/0600), results
+under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
+
+## Local Contracts
+
+- **Independence.** No verdict comes from the brain under test. Every check is labelled STATE (read back from what was
+  stored), RULE (deterministic text rule in `checks.py`), OWNER (recorded for his pick, never scored) or INSTRUMENT
+  (another instrument's result file). A model judge may be added only if it is not the brain under test and is
+  calibrated against the owner's picks; it is labelled `MODEL:<name>`.
+- **Sealed cases.** Cases that decide a verdict never sit in the repository. `manifest.json` holds their salted SHA-256
+  commitments; the runner refuses to run or score (exit 3, no scorecard) when the sealed set does not match the pin, or
+  when a result was produced against a different pin. Re-pinning (`runner.py seal`) is an evaluator/owner act and is
+  recorded in the PR that changes `manifest.json`.
+- **Statistics.** Every number carries n and a Wilson 95% interval; a comparison carries the exact sign test; "better"
+  needs a margin declared before the run. `stats.py` is pure and pinned by `tests/test_stats.py`.
+- **No household reach, either way.** Made-up users only (`demo_ztest_<8 hex>`, minted by `Client.new_user`; the
+  client acts as no other id), API only, and only on `live.ROUTES` (checked before a request is sent; anything else is
+  `RequestRefused`, exit 7). After each case, in a `finally`, the user's MEMORY is erased (forget-synthetic) and its
+  CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left; the end of the run lists
+  every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
+- **The live gate.** `live.LIVE_RUNS_OPEN` (False) makes the real HTTP client refuse to be built (exit 6); the file
+  `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every
+  case); when open, `runner.preflight` must pass before any live turn (owner-scoped conversations probed between two
+  made-up users, then the cleanup self-test; any error refuses). Only an injected test transport skips the build check.
+- **Sealed sets.** Set 2 (136 cases, 120 scored live) is current; set 1 is spent and refused (`runner.RETIRED_SETS`),
+  its files kept privately in `~/.zoe/zoe-test/retired/`. A sealed set is exposed again if a scorecard ever lists
+  conversations left behind: regenerate it with a new seed.
+- **Reasons carry no case text.** Failure, refusal and halt reasons (stdout, scorecard) carry only case id, kind, check
+  name and the rule that fired, never case text, expected values or reply text; replies live only in the private
+  `results.jsonl` (0600). Only the kinds in `runner.SAFE_LIVE_KINDS` run live (memory teach / recall / correct / forget
+  for the made-up user, questions, refusals); every other kind, including any new one, is refused BEFORE any request is
+  sent (`runner.NOT_LIVE` is a hard-coded deny list, not a setting). Every request goes through `live.Client._req`, which
+  reaches only the chat turn as the made-up user and that user's own memory and conversations. What Zoe herself might write from a
+  case's text is guarded by load-time allowed shapes per kind (`checks.KIND_SHAPES`: questions, statements,
+  corrections, "forget ...", "tell/say ... if asked", "did you ...?"; any action verb refused), a second write-shape
+  layer (write-shaped text only on a refused kind), and a live reply tripwire
+  that fails the case and halts the run; the API has no author-only read and returns no tool calls, so a silent write
+  stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
+  the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
+  `tests/test_case_and_cleanup_guards.py`.
+- **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, low memory, the overnight
+  backup/export/dreaming window (02:25 until `zoe-dreaming.service` is inactive) and stops at 04:15; it holds
+  `/tmp/zoe-test-lane.lock` per case and the voice-harness lock per turn.
+
+## Forbidden
+
+- The evaluated system (zoe-data, the brain, any night or self-improvement loop, the self-improver, struggle proposals)
+  and any agent acting for it must never write to this directory, to `manifest.json`, or to `~/.zoe/zoe-test/` (sealed
+  set, results, scorecards), and must never read the sealed set.
+- Cases are never household words: invented people, places and facts only; no real names, utterances or device ids.
+- No sealed case content in any public artefact (repository, PR, issue, comment, log).
+- Never write to anything household-visible: no shared list, the family calendar, notes, reminders, timers, alarms,
+  devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
+- Never open the live gate (`live.LIVE_RUNS_OPEN = True`) except in its own reviewed one-line PR; never make it a
+  setting; never bypass the off switch or `runner.preflight`, and never let a preflight error pass.
+- Never call a route that is not in `live.ROUTES`, never act as an id the client did not mint, and never delete a
+  conversation that the acting made-up user's own listing did not return. Never work around the conversation routes
+  with SQL or a new endpoint here.
+- Never run or score a retired sealed set, and never move its private evidence out of `~/.zoe/zoe-test/retired/`.
+- Never store or render reason TEXT: a reason is a code from `runner.REASONS`, rendered only by `reason_text`
+  (unknown -> "reason withheld"); debugging detail goes to the private run log only.
+- Never put case text, expected values or reply text in a reason, stdout or a scorecard; never let operator text
+  reach a scorecard (no free-text option: `--paused-for` is a fixed choice; labels and flag names are shape-checked;
+  paths are never printed).
+- Never write a file that can hold replies, case text, user ids or scores except through `runner._private_write`
+  (0600 before the first byte, directories 0700); never create one with `open(..., "w")` or shell redirection.
+- Never read another member's data or shared household data (lists, calendar, notes, reminders, people, devices), not
+  even ids; the test reads only its own made-up user's memory.
+- Never fall back to reading shared data to look for a row Zoe may have written; never widen the allowed shapes, weaken
+  the write shapes or the reply tripwire to let a case run; never drop the scorecard's "What this test cannot see"
+  section.
+- Never drive a refused kind on the real box, never turn the deny list into a setting; never use a real member's id;
+  never read `.env` or print a token.
+- Never wire this lab into a service, unit, timer, Docker image or CI job.
+
+## Work Guidance
+
+- Every push to this lab runs EVERY file under `labs/zoe-test/tests` through the test lane, one file per run; never a
+  chosen subset (a subset missed a regression once). A file the lane could not run is reported NOT RUN, not pushed past.
+- A new exception that must stop a run subclasses `halts.HaltRun`; a new generic `except Exception` handles `HaltRun`
+  first.
+- Every check is recorded through the case's one `runner.Recorder` (`rec.check(...)`), and every verdict is
+  recorded as soon as its data is in hand, BEFORE the next request. No helper builds checks in a local list or
+  returns them. A new check is registered in `runner.CHECKS` (name, judge, verdict source; `rec.check` refuses
+  anything else) and gets a failing behaviour in `tests/test_recorder_injection.py` `FAILING_BEHAVIOUR`. That test
+  measures each verdict's source and injects breaks at every later request.
+- A verdict that needs a store read is `ok: None` (unmeasured) when the read fails, never a fail or a pass
+  (README "Fail, invalid, error").
+- Every verdict (better / worse / not worse) goes through `stats._gate`, the minimum-evidence rule (README
+  "The minimum-evidence rule"); a new verdict function uses it and adds its boundary rows to `tests/test_stats.py`.
+
+- Do not add word patterns to `checks.py` to make a case pass or fail. The RULE checks are deliberately coarse (gross
+  failures only; README "RULE checks are coarse"); a new fine-grained need goes to the model judge (ticket 3114), which
+  must not be the brain under test.
+
+- Add a case kind: an executor in `runner.run_case`, its row in `cases/schema.md`, a public example, and a test that
+  drives it with a fake client; a live kind also gets a case in `tests/test_recorder_injection.py` `CASES` (the test refuses a
+  live kind it has no case for).
+- Grow the sealed set by regenerating it with a new seed, re-pinning, and saying so in the PR; never edit cases by hand
+  after a result exists for them.
+
+## Verification
+
+Hand-run, not CI-wired (lab tests join CI only through `validate.yml` and the shard ledger, see `tests/AGENTS.md`):
+
+```bash
+cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_stats.py -p no:cacheprovider -q
+cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_seal_and_rules.py -p no:cacheprovider -q
+cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_no_household_reach.py -p no:cacheprovider -q
+cd <worktree> && ~/.zoe/agent-tools/stack-round4/tm.sh <worktree> 300 python3 -m pytest labs/zoe-test/tests/test_case_and_cleanup_guards.py -p no:cacheprovider -q
+```
+
+## Child DOX Index
+
+None.
