@@ -37,9 +37,9 @@ SQL_SITES = {
     ("routers/ui_actions.py", "_authorize_panel"): "may this caller bind/poll this panel (a guest vs an active member)",
     ("routers/ui_actions.py", "bind_panel"): "the panel page binds its own session (write)",
     ("routers/ui_actions.py", "sync_ui_state"): "the panel page syncs its own state (write)",
-    ("routers/ui_actions.py", "get_pending_ui_actions"): "the panel's POLL: whose mailbox the polling screen drains (voice deliveries "
-                                                         "are served by their panel mark, not by this owner)",
-    ("routers/ui_actions.py", "ack_ui_action"): "the ack's EXISTS check: the acker is registered on that panel",
+    ("routers/ui_actions.py", "_poll_mailbox"): "the panel's POLL (and the ack, which may touch exactly what the poll is served): "
+                                                "whose mailbox the polling screen drains; voice deliveries are served by their "
+                                                "panel mark within the reload window, not by this owner",
     ("routers/ui_actions.py", "get_session_context"): "keyed by the caller's own user and chat session",
     ("ui_orchestrator.py", "enqueue_ui_action"): "non-voice queueing only: the requester's own foreground panel (keyed) and the "
                                                  "panel-owner mailbox; a voice delivery passes voice_panel_delivery and skips both",
@@ -159,9 +159,11 @@ def test_no_voice_delivery_helper_reads_the_panel_sign_in():
     sql = {fn for f, fn in scan_sql([("routers/voice_tts.py", src)])}
     unkeyed = {fn for (_f, fn, _c) in scan_unkeyed([("routers/voice_tts.py", src)])}
     assert not (helpers & (sql | unkeyed)), helpers & (sql | unkeyed)
-    for n in ast.walk(tree):                       # and every call of one passes the turn's identity
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in helpers | {"_request_voice_identity_challenge"}:
-            assert any(k.arg == "deliver_to" for k in n.keywords), (n.func.id, n.lineno)
+    calls = [n for n in ast.walk(tree)                # and every call of one passes the turn's identity
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in helpers | {"_request_voice_identity_challenge"}]
+    assert len(calls) >= 20, len(calls)               # the calls exist (voice_command's and the helpers' own pass-throughs)
+    missing = [(n.func.id, n.lineno) for n in calls if not any(k.arg == "deliver_to" for k in n.keywords)]
+    assert missing == [], missing
 
 
 # -- negative controls: the scan sees what it guards ------------------------------------------------------------------------

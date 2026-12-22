@@ -9,6 +9,24 @@ ACTION_STATES = {"queued", "running", "success", "failed", "blocked", "skipped"}
 # filed under (routers/ui_actions.get_pending_ui_actions). Nothing else may set it.
 VOICE_PANEL_KEY = "_voice_panel"
 
+# A voice delivery filed under SOMEONE ELSE is served to a panel's poll only for this long after it was made: the deferred copy of
+# what was just pushed live to that same screen (the reloaded page's card). Past it, only its owner's own mailbox sees it.
+VOICE_PANEL_SERVE_S = 120
+
+
+def served_to_poll_sql() -> str:
+    """THE rule for one panel's ``ui_actions`` rows: may the poll of that panel, draining ``mailbox``, be served this row - and so
+    acknowledge its DELIVERY ("the screen showed it"), expire it or supersede it? Yes for the mailbox's own rows; yes for a voice
+    delivery marked for this panel (``VOICE_PANEL_KEY``) within ``VOICE_PANEL_SERVE_S`` of being made; never anyone else's older
+    row. Nothing about the card's CONTENT (confirm, edit, undo, act) rides on this: that stays with the card's owner. Params:
+    ``served_to_poll_params``. Postgres (the service's only engine)."""
+    return ("panel_id = ? AND (user_id = ? OR (payload::jsonb->>'" + VOICE_PANEL_KEY + "' = ? AND created_at::timestamptz "
+            ">= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))")
+
+
+def served_to_poll_params(panel_id: str, mailbox: str) -> tuple:
+    return (panel_id, mailbox, panel_id, VOICE_PANEL_SERVE_S)
+
 ALLOWED_ACTION_TYPES = {
     "navigate",
     "open_panel",

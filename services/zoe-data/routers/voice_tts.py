@@ -1570,13 +1570,17 @@ async def _broadcast_weather_ui(
                     commit=False,
                     broadcast=False,
                 )
+                import ui_orchestrator as _uio_sup
+
+                # supersede only what this panel's poll would serve for this delivery: the same owner's rows, and another
+                # person's panel-marked card made within the reload window - never anyone else's older card
                 _cur = await _db.execute(
                     """SELECT id, action_type, payload, idempotency_key
                        FROM ui_actions
-                       WHERE panel_id = ?
+                       WHERE """ + _uio_sup.served_to_poll_sql() + """
                          AND requested_by = 'voice'
                          AND status IN ('queued', 'running')""",
-                    (panel_id,),
+                    _uio_sup.served_to_poll_params(panel_id, _panel_user_id),
                 )
                 _rows = await _cur.fetchall()
                 _superseded_at = datetime.now(timezone.utc).isoformat()
@@ -1711,7 +1715,7 @@ def _nav_row_age_s(updated_at: Any) -> Optional[float]:
         return None
 
 
-async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str) -> bool:
+async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str, mailbox: Optional[str] = None) -> bool:
     """Say ONCE when this panel's previous voice navigate was delivered and the page never acknowledged it.
 
     Runs after the current navigate has been sent, so it costs the panel nothing. A page that has stopped
@@ -1721,16 +1725,19 @@ async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str
     reported once; a late ack still overwrites it. Never raises.
     """
     try:
+        import ui_orchestrator as _uio_nav
+
+        # only rows this panel's poll would serve for ``mailbox`` (the delivery's own owner): never another person's older row
         cur = await db.execute(
             """SELECT id, status, error_message, updated_at
                FROM ui_actions
-               WHERE panel_id = ?
+               WHERE """ + _uio_nav.served_to_poll_sql() + """
                  AND requested_by = 'voice'
                  AND action_type = 'panel_navigate'
                  AND id != ?
                ORDER BY created_at DESC
                LIMIT 5""",
-            (panel_id, current_action_id),
+            (*_uio_nav.served_to_poll_params(panel_id, _voice_mailbox(mailbox)), current_action_id),
         )
         # The newest earlier navigate that is still only "delivered" AND past the grace: one still inside the grace is
         # skipped, not forgotten (a later turn looks again), and an older stuck one behind it is still found.
@@ -1835,13 +1842,17 @@ async def _broadcast_skybridge_ui(
             nav_key = f"voice_skybridge_nav_{panel_id}_{delivery_key}"
             card_key = f"voice_skybridge_card_{panel_id}_{delivery_key}"
             try:
+                import ui_orchestrator as _uio_sup
+
+                # supersede only what this panel's poll would serve for this delivery: the same owner's rows, and another
+                # person's panel-marked card made within the reload window - never anyone else's older card
                 _cur = await _db.execute(
                     """SELECT id, action_type, payload, idempotency_key
                        FROM ui_actions
-                       WHERE panel_id = ?
+                       WHERE """ + _uio_sup.served_to_poll_sql() + """
                          AND requested_by = 'voice'
                          AND status IN ('queued', 'running')""",
-                    (panel_id,),
+                    _uio_sup.served_to_poll_params(panel_id, _panel_user_id),
                 )
                 _rows = await _cur.fetchall()
                 _superseded_at = datetime.now(timezone.utc).isoformat()
@@ -1885,7 +1896,7 @@ async def _broadcast_skybridge_ui(
                     (_NAV_DELIVERED_NOTE, nav_message["action_id"]),
                 )
                 await _db.commit()
-                await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]))
+                await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]), _panel_user_id)
             break
     except Exception as exc:
         logger.warning(

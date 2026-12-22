@@ -529,8 +529,7 @@ async def test_control_an_unplaced_voice_with_no_sign_in_delivers_to_the_panel_a
     ddb, _frames = _real_deliveries(monkeypatch, store)
     await _say(monkeypatch, seen)
     assert _unkeyed_reads(store) == [(PANEL,)] and ddb.panel_reads == 0
-    if ddb.rows:                                                               # (a guest turn may stop before the list add)
-        assert _mailboxes(ddb) == {"guest"}
+    assert len(ddb.rows) == 2 and _mailboxes(ddb) == {"guest"}, ddb.rows      # nav + card, the panel as a device
 
 
 # Every OTHER panel delivery a voice turn can make, called exactly as voice_command calls it (deliver_to = the turn's identity),

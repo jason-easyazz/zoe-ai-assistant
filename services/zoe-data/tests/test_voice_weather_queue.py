@@ -4,6 +4,8 @@ import types
 
 import pytest
 
+import ui_orchestrator as _REAL_UIO  # noqa: E402  (the real served-rows rule, kept in the faked module)
+
 import voice_presence
 import skybridge_service
 import routers.voice_tts as voice_tts
@@ -140,7 +142,8 @@ async def test_request_auth_ui_includes_skybridge_card_metadata(monkeypatch):
         return True
 
     monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=get_db))
-    monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action))
+    monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params))
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=types.SimpleNamespace(broadcast=broadcast)))
 
     delivered = await voice_tts._request_auth_ui(
@@ -307,7 +310,8 @@ async def test_broadcast_weather_ui_supersedes_stale_rows_after_deduped_enqueue(
     monkeypatch.setitem(
         sys.modules,
         "ui_orchestrator",
-        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action),
+        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -363,7 +367,8 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
     monkeypatch.setitem(
         sys.modules,
         "ui_orchestrator",
-        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action),
+        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -403,7 +408,7 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         if "FROM ui_actions" in sql and "requested_by = 'voice'" in sql and "status IN ('queued', 'running')" in sql
     ]
     # the panel's voice cards are state replacement for THAT panel, whoever each was filed under (the turn's own speaker)
-    assert cleanup_selects == [("panel-1",)]
+    assert cleanup_selects == [("panel-1", "panel-user", "panel-1", 120)]   # this delivery's own mailbox + marked-in-window
     assert enqueue_calls[1]["payload"]["type"] == "skybridge"
     assert enqueue_calls[1]["payload"]["card"] == card
     assert enqueue_calls[1]["payload"]["result"] == result
@@ -420,7 +425,8 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         "db-panel_navigate",
     ]
     assert "commit" in db.events
-    assert not any("payload::jsonb" in sql for sql, _params in db.executed)
+    # the card/source decision stays in Python (a missing card id is still superseded); the SQL carries only the served-rows rule
+    assert not any("payload::jsonb->>'source'" in sql for sql, _params in db.executed)
 
 
 @pytest.mark.asyncio
@@ -459,7 +465,8 @@ async def test_broadcast_skybridge_ui_skips_supersession_when_card_id_missing(mo
     monkeypatch.setitem(
         sys.modules,
         "ui_orchestrator",
-        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action),
+        types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -478,7 +485,8 @@ async def test_broadcast_skybridge_ui_skips_supersession_when_card_id_missing(mo
     assert [call["action_type"] for call in enqueue_calls] == ["panel_navigate", "show_card"]
     assert [item[1] for item in broadcasts] == ["ui_action"]
     assert "calendar" in db.updated_ids
-    assert not any("payload::jsonb" in sql for sql, _params in db.executed)
+    # the card/source decision stays in Python (a missing card id is still superseded); the SQL carries only the served-rows rule
+    assert not any("payload::jsonb->>'source'" in sql for sql, _params in db.executed)
 
 
 @pytest.mark.parametrize(

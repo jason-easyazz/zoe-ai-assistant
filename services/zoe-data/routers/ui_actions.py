@@ -12,8 +12,11 @@ from push import broadcaster
 from ui_orchestrator import (
     ACTION_STATES,
     ALLOWED_ACTION_TYPES,
+    VOICE_PANEL_SERVE_S,
     enqueue_ui_action,
     append_ledger,
+    served_to_poll_params,
+    served_to_poll_sql,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,11 +34,7 @@ router = APIRouter(prefix="/api/ui", tags=["ui"])
 # (``_guest_conflict_guard``) so the check and the write agree on "stale".
 _PANEL_RECLAIM_STALE_AFTER_S = 300
 
-# A voice turn's delivery to a panel's screen (ui_orchestrator.VOICE_PANEL_KEY) is filed under the turn's own speaker. The panel's
-# poll serves such a row filed under SOMEONE ELSE only for this long after it was made: it is the deferred copy of what was just
-# pushed live to that same screen (the reloaded page's card). Past it, the row is served only to its own owner's poll, exactly as
-# every queued row always was - so a guest (or the next member) at a panel never drains another person's backlog.
-_VOICE_PANEL_SERVE_S = 120
+# How long another person's marked voice row stays servable to a panel's poll: ui_orchestrator.served_to_poll_sql.
 
 # SQL predicate (Postgres): the panel's registered owner has gone stale.
 # ``last_seen_at`` is stored as TEXT (``NOW()::TEXT`` ISO string, see the
@@ -248,18 +247,12 @@ async def create_ui_action(
     return {"status": "ok", "action": result}
 
 
-@router.get("/actions/pending")
-async def get_pending_ui_actions(
-    panel_id: str = Query(...),
-    limit: int = Query(20, ge=1, le=100),
-    user: dict = Depends(get_current_user),
-    db=Depends(get_db),
-):
-    await require_feature_access(db, user, feature="ui_actions", action="read")
-    await _authorize_panel(db, user, panel_id)
+async def _poll_mailbox(db, user: dict, panel_id: str) -> str:
+    """Whose mailbox a poll of ``panel_id`` by ``user`` drains (the panel's registered user, the guest rule applied). With
+    ``ui_orchestrator.served_to_poll_sql`` it is THE rule for which rows that poll may be served and acknowledge."""
     # Resolve the panel's registered user_id from ui_panel_sessions. A VOICE turn's delivery to this panel's screen is filed under
     # the turn's own speaker (or ``guest``), never under whoever is signed in here, and is served by its ``_voice_panel`` mark
-    # below (ui_orchestrator.VOICE_PANEL_KEY) for ``_VOICE_PANEL_SERVE_S`` only: what someone just said at this panel shows on
+    # below (ui_orchestrator.VOICE_PANEL_KEY) for ``ui_orchestrator.VOICE_PANEL_SERVE_S`` only: what someone just said at this panel shows on
     # this panel, tagged as theirs; their older backlog never reaches another poller (the guest rule below still holds).
     # Actions are stored under the panel's user (who polls for them), which may differ
     # from the caller's user_id when actions are queued by OpenClaw/API on behalf of the panel.
@@ -278,6 +271,19 @@ async def get_pending_ui_actions(
     # rewrites the row to guest-owned. Post-reclaim this is a no-op (owner=guest).
     if is_guest_user(user) and panel_user_id != "guest":
         panel_user_id = "guest"
+    return panel_user_id
+
+
+@router.get("/actions/pending")
+async def get_pending_ui_actions(
+    panel_id: str = Query(...),
+    limit: int = Query(20, ge=1, le=100),
+    user: dict = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    await require_feature_access(db, user, feature="ui_actions", action="read")
+    await _authorize_panel(db, user, panel_id)
+    panel_user_id = await _poll_mailbox(db, user, panel_id)
 
     # Auto-expire queued actions older than 1 hour — these are stale (e.g. ack
     # was lost during page navigation) and should not be re-delivered on boot.
@@ -289,9 +295,9 @@ async def get_pending_ui_actions(
            SET status = 'failed', error_code = 'stale',
                error_message = 'Auto-expired: queued >1 hour without ack',
                updated_at = NOW()
-           WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second'))) AND status = 'queued'
+           WHERE """ + served_to_poll_sql() + """ AND status = 'queued'
              AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'""",
-        (panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S),
+        served_to_poll_params(panel_id, panel_user_id),
     )
     await db.commit()
 
@@ -303,7 +309,7 @@ async def get_pending_ui_actions(
            SET status = 'skipped', error_code = 'superseded',
                error_message = 'Superseded by newer Skybridge voice card',
                updated_at = NOW()
-           WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))
+           WHERE """ + served_to_poll_sql() + """
              AND requested_by = 'voice'
              AND action_type = 'show_card'
              AND status IN ('queued', 'running')
@@ -311,13 +317,13 @@ async def get_pending_ui_actions(
              AND created_at::timestamptz < (
                  SELECT MAX(created_at::timestamptz)
                  FROM ui_actions
-                 WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))
+                 WHERE """ + served_to_poll_sql() + """
                    AND requested_by = 'voice'
                    AND action_type = 'show_card'
                    AND status IN ('queued', 'running')
                    AND payload::jsonb->>'source' = 'voice:skybridge'
              )""",
-        (panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S, panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S),
+        served_to_poll_params(panel_id, panel_user_id) * 2,
     )
     await db.commit()
 
@@ -325,11 +331,11 @@ async def get_pending_ui_actions(
         """SELECT id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
                   confirmation_token, retry_count, max_retries, created_at, updated_at
            FROM ui_actions
-           WHERE panel_id = ? AND (user_id = ? OR (payload::jsonb->>'_voice_panel' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))
+           WHERE """ + served_to_poll_sql() + """
              AND status IN ('queued', 'running')
            ORDER BY created_at ASC
            LIMIT ?""",
-        (panel_id, panel_user_id, panel_id, _VOICE_PANEL_SERVE_S, limit),
+        (*served_to_poll_params(panel_id, panel_user_id), limit),
     )
     rows = await cursor.fetchall()
     actions = []
@@ -396,25 +402,29 @@ async def ack_ui_action(
 
     panel_id = str((payload or {}).get("panel_id") or "").strip()
 
-    # Accept ack by DB uuid (id) OR by idempotency_key. Kiosk pages can reload
-    # between polling and acking, but panel-targeted cross-user acks are only
-    # accepted from a user currently registered on that panel.
+    # Accept ack by DB uuid (id) OR by idempotency_key. An ack is a DELIVERY acknowledgement ("the screen showed it / ran it"):
+    # the row's owner may ack it at any time; a panel's poller may ack exactly the rows that poll may be SERVED
+    # (ui_orchestrator.served_to_poll_sql - the one rule the poll's select / expire / supersede use), never anyone else's.
+    # Nothing about a card's content (confirm, edit, undo, act) is decided here: those routes keep the card owner's rule.
     cursor = await db.execute(
         """SELECT id, user_id, panel_id, status FROM ui_actions
-           WHERE (id = ? OR idempotency_key = ?)
-             AND (
-               user_id = ?
-               OR (
-                 ? != '' AND panel_id = ?
-                 AND EXISTS (
-                   SELECT 1 FROM ui_panel_sessions
-                   WHERE panel_id = ? AND user_id = ?
-                 )
-               )
-             )""",
-        (action_id, action_id, user_id, panel_id, panel_id, panel_id, user_id),
+           WHERE (id = ? OR idempotency_key = ?) AND user_id = ?""",
+        (action_id, action_id, user_id),
     )
     existing = await cursor.fetchone()
+    if not existing and panel_id:
+        try:
+            await _authorize_panel(db, user, panel_id)
+            mailbox = await _poll_mailbox(db, user, panel_id)
+        except HTTPException:
+            mailbox = None          # not this panel's poller: nothing to acknowledge here
+        if mailbox is not None:
+            cursor = await db.execute(
+                """SELECT id, user_id, panel_id, status FROM ui_actions
+                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(),
+                (action_id, action_id, *served_to_poll_params(panel_id, mailbox)),
+            )
+            existing = await cursor.fetchone()
     if not existing:
         # Action doesn't exist (stale/already-processed) — return 200 to be idempotent.
         # The SSE client may retry acks for actions that were already cleaned up.

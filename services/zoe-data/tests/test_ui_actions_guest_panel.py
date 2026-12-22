@@ -336,15 +336,26 @@ class _GuestAckDb:
     """Fake DB for the ack path. ``select_row`` is what the ack SELECT returns
     (the matched ui_actions row, or None when the caller isn't authorized)."""
 
-    def __init__(self, select_row):
+    def __init__(self, select_row, panel_owner=None):
         self._select_row = select_row
+        self._panel_owner = panel_owner          # the panel's ui_panel_sessions row (None: unclaimed)
         self.updated = []
         self.ledger = []
         self.commits = 0
 
     async def execute(self, sql, params=()):
-        if "FROM ui_actions" in sql and "EXISTS" in sql:
-            return _Cursor(row=self._select_row)
+        u = " ".join(sql.split())
+        if "FROM ui_panel_sessions" in u:          # _authorize_panel / _poll_mailbox
+            row = self._panel_owner
+            return _Cursor(row=None if row is None else {"owner_stale": False, **row})
+        if "FROM ui_actions" in u:
+            row = self._select_row
+            if row is None:
+                return _Cursor(row=None)
+            if "_voice_panel" in u:                # served to this poll: (id, id, panel, mailbox, panel, window)
+                ok = row["panel_id"] == params[2] and (row["user_id"] == params[3] or row.get("marked_recent"))
+                return _Cursor(row=row if ok else None)
+            return _Cursor(row=row if row["user_id"] == params[2] else None)   # the row's owner
         if "UPDATE ui_actions" in sql:
             self.updated.append((sql, params))
             return _Cursor()
@@ -393,13 +404,14 @@ async def test_guest_can_ack_own_guest_owned_action(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_guest_cannot_ack_real_users_action(monkeypatch):
-    """A guest that is not registered on the panel cannot ack an action stored
-    under a real user's user_id — the SELECT matches nothing, so it's a no-op
-    (idempotent already_acked), never a cross-user mutation."""
+    """A guest polling a guest-owned panel cannot ack an action stored under a real user's user_id that its poll is not
+    served (not a voice delivery marked for this panel within the reload window) — no-op (idempotent already_acked), never
+    a cross-user mutation."""
     monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
     monkeypatch.setattr(ui_actions, "broadcaster", _Broadcaster())
 
-    db = _GuestAckDb(select_row=None)
+    db = _GuestAckDb(select_row={"id": "act-1", "user_id": "jason", "panel_id": "zoe-touch-pi", "status": "queued"},
+                     panel_owner={"user_id": "guest"})
 
     result = await ui_actions.ack_ui_action(
         "act-1",

@@ -45,6 +45,7 @@ import ui_orchestrator  # noqa: E402
 
 _INITIAL = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0001_initial_schema.py"
 P1, P2 = "panel-one", "panel-two"
+_TS = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"
 HOLDER, CHILD = "member-holder", "member-kid"
 
 
@@ -73,7 +74,9 @@ def world(monkeypatch):
         c = await asyncpg.connect(URL, server_settings={"search_path": schema})
         for table in ("ui_panel_sessions", "ui_actions", "ui_action_ledger"):
             await c.execute(_create_sql(table))
-        await c.execute("INSERT INTO ui_panel_sessions (panel_id, user_id) VALUES ($1, $2)", P1, HOLDER)   # fresh sign-in
+        # a fresh sign-in. last_seen_at is written with a 6-digit fraction: NOW()::TEXT drops trailing zeros, which the
+        # service's python (3.12) parses but this lane's 3.10 fromisoformat does not (a 1-in-10 flake, not the code under test)
+        await c.execute("INSERT INTO ui_panel_sessions (panel_id, user_id, last_seen_at) VALUES ($1, $2, " + _TS + ")", P1, HOLDER)
         await c.close()
         await admin.close()
 
@@ -113,6 +116,7 @@ def world(monkeypatch):
         return None
 
     monkeypatch.setattr(ui_actions, "require_feature_access", allow)
+    monkeypatch.setattr(ui_actions, "broadcaster", _Bc())
 
     def run(coro):
         return loop.run_until_complete(coro)
@@ -133,8 +137,13 @@ def world(monkeypatch):
                   "cards": [{"type": "list", "title": "Shopping"}]}
         await voice_tts._broadcast_skybridge_ui(panel, result, utterance="add milk", turn_key=key, deliver_to=who)
 
+    async def ack(action_id, user, panel=None):
+        async with ctx() as db:
+            body = {"status": "success", **({"panel_id": panel} if panel else {})}
+            return await ui_actions.ack_ui_action(action_id, body, user=user, db=db)
+
     try:
-        yield types.SimpleNamespace(run=run, fetch=lambda sql, *a: run(fetch(sql, *a)), poll=lambda p, u: run(poll(p, u)),
+        yield types.SimpleNamespace(ack=lambda a, u, p=None: run(ack(a, u, p)), run=run, fetch=lambda sql, *a: run(fetch(sql, *a)), poll=lambda p, u: run(poll(p, u)),
                                     deliver=lambda p, w, k, **kw: run(deliver(p, w, k, **kw)), ctx=ctx, frames=frames)
     finally:
         async def teardown():
@@ -234,7 +243,7 @@ def test_another_persons_marked_row_is_served_only_inside_the_reload_window(worl
 
 async def _sign_in(w, panel, user):
     async with w.ctx() as db:
-        await db.execute("UPDATE ui_panel_sessions SET user_id = ?, last_seen_at = NOW()::TEXT WHERE panel_id = ?", (user, panel))
+        await db.execute("UPDATE ui_panel_sessions SET user_id = ?, last_seen_at = " + _TS + " WHERE panel_id = ?", (user, panel))
         await db.commit()
 
 
@@ -279,7 +288,7 @@ def test_the_panel_sign_in_reads(world):
 
 async def _age_session(w, seconds):
     async with w.ctx() as db:
-        await db.execute("UPDATE ui_panel_sessions SET last_seen_at = (NOW() - (?::int * INTERVAL '1 second'))::TEXT",
+        await db.execute("UPDATE ui_panel_sessions SET last_seen_at = " + _TS.replace("NOW()", "(NOW() - (?::int * INTERVAL '1 second'))"),
                          (seconds,))
         await db.commit()
 
@@ -296,3 +305,84 @@ def test_a_guest_at_the_panel_never_drains_a_members_backlog(world):
     assert [a["action_type"] for a in got["actions"]] == ["show_card"], got          # the child's card, not the holder's work
     w.run(_age_rows(w, 600))
     assert w.poll(P1, guest)["actions"] == []                                        # past the window: nobody else's rows
+
+
+
+GUEST = {"user_id": "guest", "role": "guest"}
+
+
+def _status(w, action_id):
+    return w.fetch("SELECT status FROM ui_actions WHERE id = $1", action_id)[0]["status"]
+
+
+def test_a_guest_poll_acks_the_speakers_card_and_it_is_gone_for_every_poller(world):
+    """An ack is a DELIVERY acknowledgement: what a poll may be served, it may ack - and then nobody is served it again."""
+    w = world
+    w.deliver(P1, CHILD, "t1")
+    w.run(_age_session(w, 3600))                                         # the holder's sign-in is stale: the kiosk polls as guest
+    served = w.poll(P1, GUEST)["actions"]
+    assert [a["action_type"] for a in served] == ["show_card"], served
+    card = served[0]["id"]
+    assert w.ack(card, GUEST, P1) == {"status": "ok", "action_id": card, "state": "success"}
+    assert _status(w, card) == "success"
+    assert w.poll(P1, GUEST)["actions"] == [] and w.poll(P1, _device(P1, HOLDER))["actions"] == []
+    w.run(_sign_in(w, P1, CHILD))
+    assert w.poll(P1, _device(P1, CHILD))["actions"] == []             # gone for its own owner too
+
+
+def test_outside_the_window_a_guest_is_neither_served_nor_may_ack_but_the_owner_may(world):
+    w = world
+    w.deliver(P1, CHILD, "t1")
+    card = [r for r in _card_rows(w, P1)][0]["id"]
+    w.run(_age_session(w, 3600))
+    w.run(_age_rows(w, 600))
+    assert w.poll(P1, GUEST)["actions"] == []
+    assert w.ack(card, GUEST, P1) == {"status": "already_acked", "action_id": card}      # not served: not touched
+    assert _status(w, card) == "queued"
+    assert w.ack(card, {"user_id": CHILD, "role": "member"}) == {"status": "ok", "action_id": card, "state": "success"}
+    assert _status(w, card) == "success"                                                 # its owner, at any time
+
+
+def test_a_guest_may_ack_the_delivery_but_may_not_act_on_the_cards_content(world):
+    """Inside the window the guest's screen is served the child's form and may acknowledge showing it; saving it is the child's."""
+    import panel_form_state
+
+    from fastapi import HTTPException
+
+    w = world
+    w.run(voice_tts._broadcast_action_form_panel(panel_id=P1, panel_type="shopping_list", data={"items": ["milk"]},
+                                                 title="List", turn_key="f1", owner_user_id=CHILD, deliver_to=CHILD))
+    w.run(_age_session(w, 3600))
+    served = w.poll(P1, GUEST)["actions"]
+    assert [a["action_type"] for a in served] == ["panel_show_action_form"], served
+    assert w.ack(served[0]["id"], GUEST, P1)["status"] == "ok"
+
+    class _Req:
+        async def json(self):
+            return {"panel_type": "shopping_list", "panel_id": P1, "data": {"items": ["milk"]}}
+
+    async def confirm():
+        async with w.ctx() as db:
+            return await ui_actions.confirm_action_form(_Req(), user=GUEST, db=db)
+
+    with pytest.raises(HTTPException) as exc:
+        w.run(confirm())
+    assert exc.value.status_code == 403                                  # only the card's owner acts on it
+    assert panel_form_state.get_active_form(P1)["owner_user_id"] == CHILD
+    panel_form_state.clear_active_form(P1)
+
+
+def test_a_new_speakers_card_never_skips_another_persons_older_card(world):
+    w = world
+    w.deliver(P1, HOLDER, "old-holder", summary="Holder's.")
+    w.run(_age_rows(w, 600))                                             # older than the window
+    w.deliver(P1, CHILD, "new-child", summary="Child's.")
+    assert [(r["user_id"], r["status"]) for r in _card_rows(w, P1)] == [(HOLDER, "queued"), (CHILD, "queued")]
+
+
+def test_the_same_owners_older_card_is_superseded_as_today(world):
+    w = world
+    w.deliver(P1, CHILD, "first", summary="First.")
+    w.run(_age_rows(w, 600))
+    w.deliver(P1, CHILD, "second", summary="Second.")
+    assert [(r["user_id"], r["status"]) for r in _card_rows(w, P1)] == [(CHILD, "skipped"), (CHILD, "queued")]

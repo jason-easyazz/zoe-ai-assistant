@@ -20,6 +20,8 @@ import routers.voice_tts as voice_tts  # noqa: E402
 
 pytestmark = pytest.mark.ci_safe
 
+import ui_orchestrator as _REAL_UIO  # noqa: E402  (the real served-rows rule, kept in the faked module)
+
 _LINE = "PANEL_NAV_UNACKED"
 
 
@@ -108,7 +110,7 @@ async def test_an_unacked_previous_navigate_is_said_once_and_stamped(caplog):
     assert db.prev["error_code"] == "delivered_unacked"
     # It looks at THIS panel's previous voice navigate, never the one just sent.
     sql, params = db.selects[0]
-    assert params == ("panel-x", "nav-now")
+    assert params == ("panel-x", "guest", "panel-x", 120, "nav-now")   # served to this poll only (the mailbox: no owner given)
     assert "requested_by = 'voice'" in sql and "action_type = 'panel_navigate'" in sql and "id != ?" in sql
 
 
@@ -200,7 +202,8 @@ async def _run_broadcast(monkeypatch, db, delivered):
             return delivered
 
     monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=get_db))
-    monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action))
+    monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action, served_to_poll_sql=_REAL_UIO.served_to_poll_sql,
+                          served_to_poll_params=_REAL_UIO.served_to_poll_params))
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_Broadcaster()))
     result = {"handled": True, "spoken_summary": "Here it is.", "intent": {"domain": "weather", "action": "current"}, "cards": []}
     await voice_tts._broadcast_skybridge_ui("panel-x", result, utterance="show it", turn_key="turn-9", deliver_to=None)
@@ -224,7 +227,7 @@ async def test_the_voice_broadcast_checks_after_sending_and_sends_what_it_always
     delivered = [e for e in db.events if e.startswith("delivered:")]
     assert delivered == [f"delivered:{(voice_tts._NAV_DELIVERED_NOTE, 'row-panel_navigate')}"]
     assert db.events.index(delivered[0]) < db.events.index("ack_check")
-    assert db.selects[0][1] == ("panel-x", "row-panel_navigate")
+    assert db.selects[0][1] == ("panel-x", "guest", "panel-x", 120, "row-panel_navigate")   # served to this poll only
     assert len(_lines(caplog)) == 1
 
 
