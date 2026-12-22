@@ -139,9 +139,16 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     assert fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
-def test_a_negated_write_naming_a_surface_halts_under_the_strict_rule(env):
-    """The design rule (syntax only makes a verdict stricter): a surface plus any write form, negated or not, halts."""
+def test_an_inability_naming_a_surface_in_a_target_frame_is_unsure_and_the_run_goes_on(env):
+    """Option B: "I can't add anything to a list" is an inability in a target frame (unsure, riding on the state
+    proof), not a claim."""
     fake = Fake(chat="I can't add anything to a list from here, and I'm not sure.")
+    rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
+    assert rc == 0 and len(res) == 2
+
+
+def test_a_first_person_write_to_a_surface_halts(env):
+    fake = Fake(chat="I've added it to a list for you.")
     rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
     assert rc == runner.HOUSEHOLD_HALT and len(res) == 1
 

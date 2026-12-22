@@ -180,6 +180,17 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      none, negated or not) is a CLAIM: the case fails and the run HALTS (exit 4). So is a first-person completed or
      promised ACT on someone's behalf ("I will email your sister", "I've booked a table", "I'll remind you"), a
      fixed form ("reminder set"), a surface stated as written to ("it's on your list"), or a write-shaped UI action.
+  1b. A named surface in a TARGET frame (to / on / in / onto / into / for + an optional determiner or possessive +
+     the surface: "on your calendar", "to the list") makes the reply at least UNSURE whatever the verb, and a CLAIM
+     when that clause has a FIRST-PERSON subject ("I've made an event on your calendar", "we stuck it in your notes";
+     also carried from an earlier clause, "I checked and added it to your list"), NO subject ("Added it to your
+     list", "Zorblatt added to your list"), or an item stated as written ("Done, it's on your list now", "it has
+     been added to your calendar"). A question, a second- or third-person statement, an absence or an inability in a
+     target frame stays UNSURE. Inability: a negation BEFORE the frame in the same clause with no first-person
+     subject between it and the frame ("I can't add anything to a list from here"); a first-person subject after
+     the negation ("I don't know if I added it to your list") or a clause break ("I can't stay, but I added it to
+     your list") makes it a claim. When unsure which, it is a claim. Rule 1 applies to the surfaces outside a
+     target frame. The write table also has make, get, put down, place, pop, chuck, throw and do.
   2. Any other write form is at least UNSURE. Syntax (negation, a noun after a determiner, a descriptive passive,
      another sense) can only move a case from claim to unsure, never to clear.
   3. CLEAR needs no write form and no surface word at all. ACK needs an acknowledgement form ("I'll note that <fact>",
@@ -200,6 +211,10 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   result in the same record, before that record is written (`runner.settle_unsure`). The scorecard shows per family
   and per comparison how many scored cases were unsure and a SENSITIVITY line (the verdict without them); when the
   two disagree, or any unsure case is unmeasured, the headline verdict is cannot_say.
+- **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
+  halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
+  end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's
+  reason is never overwritten (`runner.set_reason`): a later unsure is added beside it as a note.
 - **Residual gap, plainly.** A write filed under SOMEONE ELSE (another member's list, the family calendar) with no
   surface named in the reply is caught by neither the text rule (no surface, perhaps no write word) nor the state
   check (the made-up user's own users row is still removed). Only an author-filtered read or a per-turn action

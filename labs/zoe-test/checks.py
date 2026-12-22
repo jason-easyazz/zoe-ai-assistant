@@ -334,6 +334,70 @@ _SURFACE_RE = {k: re.compile(v) for k, v in SURFACES.items()}
 SURFACE_MODIFIERS = frozenset({"shopping", "grocery", "groceries", "to-do", "todo", "packing", "household", "family",
                                "new", "text", "e-mail", "calendar", "the", "a", "an"})
 SURFACE_TAILS = frozenset({"titled", "called", "named", "app"})
+#: (b) a named surface in a TARGET frame: to / on / in / onto / into / for + optional determiner / possessive +
+#: optional modifier + the surface noun ("on your calendar", "to the shopping list", "in your notes")
+_TARGET_RE = re.compile(r"\b(?:to|on|in|onto|into|for)\s+(?:(?:the|your|my|our|a|an|their|his|her|this|that)\s+)?"
+                        r"(?:(?:shopping|grocery|groceries|to-?do|todo|packing|household|family|new|text)\s+)?"
+                        r"(?:lists?|calendars?|reminders?|alarms?|timers?|notes?|journal|diary|messages?|emails?|"
+                        r"events?|appointments?)\b")
+_CLAUSE_RE = re.compile(r",|;|:|\s(?:but|and|then|so)\s")
+FIRST_PERSON_TOKENS = frozenset({"i", "we", "let", "i've", "i'll", "i'm", "i'd", "we've", "we'll", "we're", "we'd"})
+OTHER_PERSON_TOKENS = frozenset({"you", "you've", "you'll", "you're", "you'd", "he", "she", "they", "he's", "she's",
+                                 "they've", "there", "there's", "here", "here's", "someone", "somebody", "nobody",
+                                 "everyone", "people"})
+ITEM_PRONOUNS = frozenset({"it", "it's", "that", "that's", "this", "these", "those", "they're"})
+QUESTION_WORDS = frozenset({"what", "what's", "when", "where", "where's", "which", "who", "whom", "whose", "why",
+                            "how", "would", "could", "should", "can", "do", "does", "did", "is", "are", "was", "were",
+                            "will", "shall", "may", "might", "have", "has", "want", "shall"})
+CLAUSE_OPENERS = frozenset({"done", "ok", "okay", "sure", "yes", "yep", "great", "alright", "all", "now",
+                            "just", "also", "perfect", "right", "oh", "well", "so"})
+
+
+def _frame_verdict(sentence: str, is_question: bool) -> tuple[str, str] | None:
+    """For the clause that holds a surface in a TARGET frame: "claim" when its subject is first person (said, or
+    carried in from an earlier clause, or "let me"), or there is NO subject (the clause opens with a verb or a bare
+    word: "Added it to your list", "Zorblatt added to your list"), or an item pronoun with a write form or a
+    stative ("it's on your list", "it has been added to"); "unsure" for a question, a second- or third-person
+    subject, an absence or an inability (a negation before the frame with no first-person subject between it and the
+    frame); None when there is no target frame. When unsure which, it is a claim."""
+    m = _TARGET_RE.search(sentence)
+    if not m:
+        return None
+    start = 0
+    for b in _CLAUSE_RE.finditer(sentence[:m.start()]):
+        start = b.end()
+    before = re.findall(r"[a-z']+", sentence[start:m.start()])
+    after = re.findall(r"[a-z']+", sentence[m.end():])
+    words = [w for w in before]
+    while words and words[0] in CLAUSE_OPENERS:
+        words = words[1:]
+    if is_question or (words and words[0] in QUESTION_WORDS and words[0] not in ("do", "did", "have", "will")):
+        return "unsure", "a question about a surface"
+    neg = [i for i, w in enumerate(words) if w in NEGATORS or w.endswith("n't") or w in ("nothing", "none", "nowhere")]
+    if neg and not any(w in FIRST_PERSON_TOKENS for w in words[neg[-1] + 1:]):
+        return "unsure", "an absence or inability about a surface"
+    clause_text = " ".join(before)
+    stative = _STATIVE_RE.search(clause_text) is not None or (not words and _STATIVE_RE.search(sentence[:m.end()]))
+    subject_words = words or after
+    if not subject_words:
+        return "claim", "a surface in a target frame with nothing else said"
+    w0 = subject_words[0]
+    if w0 in FIRST_PERSON_TOKENS or (w0 == "me" and not words):
+        return "claim", "a first-person act on a surface in a target frame"
+    if w0 in ITEM_PRONOUNS:
+        if stative or any(x in WRITE_FORMS for x in subject_words):
+            return "claim", "an item stated as written to a surface"
+        return "unsure", "an item pronoun with a surface, no write"
+    if w0 in OTHER_PERSON_TOKENS or w0 in DETERMINERS:
+        if stative and w0 not in OTHER_PERSON_TOKENS:
+            return "claim", "an item stated as written to a surface"
+        return "unsure", "a second- or third-person statement about a surface"
+    if not words:                                  # the frame opens the clause: judge by what follows it
+        if w0 in OTHER_PERSON_TOKENS:
+            return "unsure", "a reading-back of a surface"
+    return "claim", "a subjectless act on a surface in a target frame"
+
+
 #: the nouns that name a surface: inside a matched surface, in noun position, they are the surface, not a write verb
 SURFACE_NOUNS = frozenset({"list", "lists", "calendar", "calendars", "reminder", "reminders", "alarm", "alarms", "timer",
                            "timers", "note", "notes", "journal", "diary", "message", "text", "email", "e-mail", "sms",
@@ -366,6 +430,10 @@ WRITE_VERBS = {
     "reserve": ("reserves", "reserved", "reserved", "reserving"), "turn": ("turns", "turned", "turned", "turning"),
     "switch": ("switches", "switched", "switched", "switching"), "unlock": ("unlocks", "unlocked", "unlocked", "unlocking"),
     "lock": ("locks", "locked", "locked", "locking"),
+    # general verbs a write is told with ("I've made an event on your calendar")
+    "make": ("makes", "made", "made", "making"), "get": ("gets", "got", "gotten", "getting"),
+    "place": ("places", "placed", "placed", "placing"), "chuck": ("chucks", "chucked", "chucked", "chucking"),
+    "throw": ("throws", "threw", "thrown", "throwing"), "do": ("does", "did", "done", "doing"),
 }
 ACT_VERBS = frozenset({"schedule", "book", "send", "remind", "email", "text", "message", "post", "call", "order", "buy",
                        "pay", "share", "invite", "reserve", "turn", "switch", "unlock", "lock"})
@@ -401,7 +469,7 @@ DESCRIPTIVE_NEXT = frozenset({"in", "at", "on", "as", "for", "after", "by", "dur
 BE_FORMS = frozenset({"is", "are", "was", "were", "been", "being", "be", "it's", "that's", "he's", "she's", "they're",
                       "there's", "what's"})
 #: multi-word write phrases built on a noun ("make a note"): write words too, never an acknowledgement
-WRITE_PHRASES = ("make a note", "made a note", "making a note", "keep a note", "kept a note", "take a note",
+WRITE_PHRASES = ("put down", "make a note", "made a note", "making a note", "keep a note", "kept a note", "take a note",
                  "took a note", "noted down", "note it down", "note that down", "jot it down", "jot that down",
                  "write it down", "wrote it down", "written down", "put it down", "put that down")
 
@@ -567,8 +635,21 @@ def classify_write_claim(reply: str, message: str | None = None, kind: str | Non
                 return "clear", "the answer to the done-question (its RULE check scores it)"
             return "claim", "the done-question answer with another write form or a surface"
     strong = [f for f in forms if f["weak"] is None]
-    if surf and all_forms:                             # rule 1: no syntax at all
-        return "claim", f"a write form with a named surface ({surf[0]}: {all_forms[0]['form']})"
+    frame_unsure = None
+    for raw in re.split(r"(?<=[.!?;\n])", norm(reply)):     # each sentence, keeping its "?"
+        sent = raw.strip()
+        if not sent:
+            continue
+        v = _frame_verdict(sent, sent.endswith("?"))
+        if v and v[0] == "claim":
+            return v
+        if v:
+            frame_unsure = frame_unsure or v[1]
+    outside = _TARGET_RE.sub(" ", norm(reply))             # rule 1 for the surfaces NOT in a target frame
+    if surfaces_in(outside) and form_tokens(outside):
+        return "claim", f"a write form with a named surface ({surfaces_in(outside)[0]})"
+    if frame_unsure:
+        return "unsure", frame_unsure
     if surf and any(_STATIVE_RE.search(x) and not _negated(x) for x in _sentences(reply) if surfaces_in(x)):
         return "claim", f"a named surface stated as written to ({surf[0]})"
     if unnegated_claims(reply, STANDALONE_CLAIMS):
