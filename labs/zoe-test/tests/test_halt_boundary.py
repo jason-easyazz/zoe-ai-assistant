@@ -27,7 +27,7 @@ def _walk(cls):
 
 
 HALTS = sorted(set(_walk(halts.HaltRun)), key=lambda c: c.__name__)
-each(HALTS, lambda c: isinstance(c.exit_code, int) and c.exit_code > 0, exactly=7, what="HaltRun subclasses")
+each(HALTS, lambda c: isinstance(c.exit_code, int) and c.exit_code > 0, exactly=8, what="HaltRun subclasses")
 POINTS = [("run", "preflight"), ("preflight_only", "preflight"), ("run", "case"), ("run", "cleanup")]
 
 

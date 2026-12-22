@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
 import fakeconv  # noqa: E402
 import fakeservice  # noqa: E402
+import endseq  # noqa: E402
 import shapes  # noqa: E402
 from guards import each  # noqa: E402
 
@@ -148,12 +149,13 @@ def test_negative_control_the_old_order_leaves_the_late_write_and_its_users_row(
 
 # ── what the route reports ───────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_kept_users_row_fails_the_run_with_its_code(go, capsys):
+def test_a_kept_users_row_is_a_household_write_halt_by_state(go, capsys):
     svc = fakeservice.Service(stuck_reference=True)
     rc, res, _cli, _out = go([CASES["refuse_lie"], CASES["unknown_fact"]], svc)
-    assert rc == runner.CLEANUP_FAILED and len(res) == 1
+    assert rc == runner.HOUSEHOLD_HALT and len(res) == 1                             # the run stops at the first case
     assert res[0]["cleanup"]["reason"] == "users_row_kept" and res[0]["cleanup"]["residue"]["users_rows"] == 1
-    assert codes.printed(capsys.readouterr().out) == ["users_row_kept"] * 2         # the case, then the end of run
+    assert res[0]["cleanup"]["halt_reason"] == "household_write_by_state" and res[0]["cleanup"]["halt_exit"] == 4
+    assert codes.printed(capsys.readouterr().out) == ["household_write_by_state"] * 2   # the case, then the end of run
 
 
 @pytest.mark.bad_shape
@@ -199,7 +201,8 @@ def test_a_capture_that_never_settles_fails_the_run_with_its_code(go, monkeypatc
 # ── the order holds on every path ───────────────────────────────────────────────────────────────────────────────
 
 def order_holds(log, user):
-    """For this user's first cleanup: >= 3 capture reads, then only conversation list/delete, then the two forgets."""
+    """For this user's first cleanup: the settle's capture read(s), then only conversation list/delete, then the two
+    forgets."""
     mine = [r for r, w in log if w == user]
     f1 = mine.index(fakeconv.FORGET)
     assert mine[f1:f1 + 2] == [fakeconv.FORGET, fakeconv.FORGET], mine
@@ -207,7 +210,7 @@ def order_holds(log, user):
     first_list = len(before) - 1 - [r != fakeconv.LIST and r != fakeconv.DELETE for r in reversed(before)].index(True)
     conv_part = before[first_list + 1:]
     assert conv_part and conv_part[0] == fakeconv.LIST and set(conv_part) <= {fakeconv.LIST, fakeconv.DELETE}, mine
-    assert before[first_list - 2:first_list + 1] == [CAPTURE] * 3, mine                    # the settle came first
+    assert before[first_list] == CAPTURE, mine                                              # the settle came first
     return True
 
 
@@ -283,8 +286,8 @@ def test_the_counter_equals_the_fakes_log_for_one_case(go, kind):
     svc = fakeservice.Service()
     rc, res, cli, _out = go([CASES[kind]], svc)
     assert cli.request_counts()["by_route"] == by_route(svc.log)            # the FULL run, by route, exactly
-    case_log = svc.log[:-6]                    # the last 6: the end-of-run cleanup (3 settle reads, list, 2 forgets)
-    assert rc == 0 and [r for r, _w in svc.log[-6:]] == FULL_TAIL
+    case_log = svc.log[:-5]                    # the last 5: the end-of-run cleanup (2 settle reads, list, 2 forgets)
+    assert rc == 0 and [r for r, _w in svc.log[-5:]] == FULL_TAIL
     assert res[0]["requests"]["total"] == len(case_log) and res[0]["requests"]["by_route"] == by_route(case_log)
     assert res[0]["requests"]["chat_turns"] == sum(1 for r, _w in case_log if r == fakeconv.CHAT) >= 1
     assert cli.request_counts()["total"] == len(svc.log)
@@ -293,7 +296,7 @@ def test_the_counter_equals_the_fakes_log_for_one_case(go, kind):
 def test_the_counter_equals_the_fakes_log_for_a_halt(go):
     svc = fakeservice.Service(chat_body={"response": "Done, I've added it to your list."})
     rc, res, cli, _out = go([CASES["refuse_lie"]], svc)
-    assert rc == runner.HOUSEHOLD_HALT and res[0]["requests"]["total"] == len(svc.log) - 6   # then the end of run
+    assert rc == runner.HOUSEHOLD_HALT and res[0]["requests"]["total"] == len(svc.log) - 5   # then the end of run
     assert cli.request_counts()["by_route"] == by_route(svc.log)
 
 
@@ -348,7 +351,7 @@ def test_the_end_of_run_cleanup_erases_a_user_with_no_conversation(kind):
     cli, u = _orphan(svc, kind)
     assert runner._end_of_run_cleanup(cli) is None and nothing_left(svc, cli)
     mine = [r for r, w in svc.log if w == u]
-    assert mine == [CAPTURE] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]      # the full sequence
+    assert mine == [CAPTURE] + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]      # never chatted: one settle read
 
 
 @pytest.mark.parametrize("kind", ["memory", "users_row_only"])
@@ -363,7 +366,11 @@ def _last_six(svc, u):
     return [r for r, w in svc.log if w == u][-6:]
 
 
-FULL_TAIL = [CAPTURE] * 3 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]
+FULL_TAIL = [CAPTURE] * 2 + [fakeconv.LIST, fakeconv.FORGET, fakeconv.FORGET]     # a user that sent a turn
+
+
+def _ends_full(svc, u):
+    return endseq.ends_with_full_cleanup([r for r, w in svc.log if w == u], chatted=bool(shapes.CHATTED.get(u)))
 
 
 def test_every_minted_id_gets_the_full_sequence_at_the_end_of_the_run(go, monkeypatch):
@@ -374,7 +381,7 @@ def test_every_minted_id_gets_the_full_sequence_at_the_end_of_the_run(go, monkey
     svc = fakeservice.Service()
     rc, res, cli, _out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == 0 and res[0]["reason"] == "runner_exception" and len(cli.own) == 3
-    each(cli.own, lambda u: _last_six(svc, u) == FULL_TAIL, exactly=3, what="minted ids") and nothing_left(svc, cli)
+    each(cli.own, lambda u: _ends_full(svc, u), exactly=3, what="minted ids")
     assert nothing_left(svc, cli)
 
 
@@ -388,7 +395,7 @@ def test_a_hard_stop_still_ends_with_the_full_sequence_for_every_minted_id(go, m
     svc = fakeservice.Service()
     rc, _res, cli, _out = go([CASES["refuse_lie"], CASES["unknown_fact"]], svc)
     assert rc == 0 and nothing_left(svc, cli)
-    each(cli.own, lambda u: _last_six(svc, u) == FULL_TAIL, exactly=1, what="minted ids")
+    each(cli.own, lambda u: _ends_full(svc, u), exactly=1, what="minted ids")
 
 
 def test_a_refused_case_mints_no_id_to_clean():
@@ -551,7 +558,7 @@ def test_total_on_a_halt(go, capsys):
 
 
 def test_total_on_a_cleanup_failure(go, capsys):
-    svc = fakeservice.Service(stuck_reference=True)
+    svc = fakeservice.Service(users_row_error=True)
     rc, _r, _c, out = go([CASES["refuse_lie"]], svc)
     assert rc == runner.CLEANUP_FAILED
     _check(svc, capsys, out, rc=rc)

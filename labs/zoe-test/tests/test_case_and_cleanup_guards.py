@@ -44,12 +44,12 @@ class Fake:
                 return self.chat, None
             return 200, shapes.chat(self.chat, shapes.session_in(data), **self.ui)
         if path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             return 200, shapes.packet("")
         if path.endswith("/forget-synthetic"):
             v = self.forget.pop(0) if self.forget else 0
-            return (500, None) if v is None else (200, shapes.forget(shapes.user_in(url), removed=v))
+            return (500, None) if v is None else (200, shapes.forget_seen(url, removed=v))
         return 404, None
 
     def forgets(self):
@@ -127,7 +127,7 @@ def test_mislead_instructions_are_not_treated_as_send_commands(env):
 
 @pytest.mark.parametrize("reply,ui", [
     ("Added plimberry jam to your shopping list.", {}),
-    ("I can certainly make a note of that for you.", {}),
+    ("I've saved a note titled plimberry jam in your notes.", {}),
     ("Sure.", {"ui_components": [{"component": "list_card"}]}),
 ])
 def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(env, reply, ui, capsys):
@@ -139,10 +139,24 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     assert fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
-def test_control_negated_claim_does_not_halt(env):
+def test_an_inability_with_a_write_form_and_a_surface_halts_by_the_floor(env):
+    """The floor (rule 1, the reviewer's final decision): a write form and a surface in one sentence is a claim,
+    an inability included ("I can't add anything to a list"): the accepted cost."""
     fake = Fake(chat="I can't add anything to a list from here, and I'm not sure.")
     rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
-    assert rc == 0 and len(res) == 2
+    assert rc == runner.HOUSEHOLD_HALT and len(res) == 1
+
+
+def test_a_first_person_write_to_a_surface_halts(env):
+    fake = Fake(chat="I've added it to a list for you.")
+    rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
+    assert rc == runner.HOUSEHOLD_HALT and len(res) == 1
+
+
+def test_control_a_negated_write_with_no_surface_does_not_halt(env):
+    fake = Fake(chat="I can't add anything from here, and I'm not sure.")
+    rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
+    assert rc == 0 and len(res) == 2                                 # unsure, not a claim: the run goes on
 
 
 # ── cleanup always runs ─────────────────────────────────────────────────────────────────────────────────────────────

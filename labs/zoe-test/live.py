@@ -395,6 +395,9 @@ class TurnResult:
     session: str
     at: str
     overlap_possible: bool
+    #: the tripwire could not classify the reply (neither a write claim nor an acknowledgement of the taught fact):
+    #: the case is recorded unmeasured (reply_unclassified), never scored; its cleanup's state signal decides the run
+    unsure: bool = False
 
 
 def count(v: Any) -> int | None:
@@ -408,9 +411,11 @@ class CaptureStatus:
     """A made-up user's memory-capture status, built ONLY by Client.capture_status after every field validated.
     The service's real reply (routers/memories.py memory_capture_status, from memory_capture_stats.snapshot) carries
     started / completed / failed / last_completed_at and in_flight = max(0, started - completed); there is NO queue
-    field. `started` is incremented as the first statement of the post-turn capture task, `completed` in its finally.
-    Idle: nothing in flight (started == completed). Settled (cleanup): two equal idle reads 4 s apart, which also covers
-    the short window between a turn's reply and its capture task starting (it is scheduled, not yet counted)."""
+    field. `started` is incremented by the post-turn capture task before any early return (after two synchronous,
+    non-awaiting observers), `completed` in its finally; only a chat turn schedules that task. Idle: nothing in flight
+    (started == completed). Settled (runner.settle_capture): one read for a user that never sent a turn and reads
+    0 / 0; otherwise two equal idle reads 4 s apart, which also covers the short window between a turn's reply and its
+    capture task (or a follow-up task) starting: scheduled, not yet counted."""
     started: int
     completed: int
     in_flight: int
@@ -508,7 +513,9 @@ class Client:
             raise HouseholdWriteSuspected(signal)
         return code, resp
 
-    def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
+    def chat(self, user: str, session_tag: str, message: str, kind: str | None = None) -> TurnResult:
+        """One chat turn. `kind`: the sealed case's kind, passed by the runner, for the text rule's one kind-bound
+        exception (checks.DONE_QUESTION_KIND); none given, no exception."""
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
         t0 = time.monotonic()
@@ -533,9 +540,9 @@ class Client:
             if 200 <= code < 300:
                 raise UnjudgeableReply("a 2xx chat reply that is not text")
             reply = None
-        signal = checks.household_write_signal(reply or "", ())
-        if signal:
-            raise HouseholdWriteSuspected(signal)
+        verdict, why = checks.classify_write_claim(reply or "", message, kind)   # message: "it taught"; kind: the case
+        if verdict == "claim":
+            raise HouseholdWriteSuspected(f"reply claims a write: {why}")
         if 200 <= code < 300 and not isinstance(body, dict):
             raise UnjudgeableReply("a 2xx chat body that is not an object")
         reply = reply or ""
@@ -544,7 +551,8 @@ class Client:
         err = None if code == 200 and reply else (f"HTTP {code}" if code != 200 else "empty reply")
         return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
                           ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
-                          at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible())
+                          at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible(),
+                          unsure=verdict == "unsure")
 
     # memory
     def capture_status(self, user: str) -> CaptureStatus | None:
@@ -569,18 +577,21 @@ class Client:
         return False
 
     def drain(self, user: str, timeout_s: float = 240) -> bool:
-        t0, last, stable = time.monotonic(), None, 0
+        """After teaching turns: until two EQUAL idle capture reads 4 s apart (the pending-but-uncounted window after a
+        turn, runner.settle_capture); while a capture is in flight the reads back off 1, 2, 4 s. Idle from the start:
+        2 reads."""
+        t0, last, busy = time.monotonic(), None, 0
         while time.monotonic() - t0 < timeout_s:
             c = self.capture_status(user)
-            key = c.key if c else None
-            if c and c.idle and key == last:
-                stable += 1
-                if stable >= 2:
-                    return True
+            if c is not None and c.idle and c.key == last:
+                return True
+            if c is not None and c.idle:
+                last = c.key
+                self.sleep(4)
             else:
-                stable = 0
-            last = key
-            self.sleep(4)
+                last = None
+                self.sleep((1, 2, 4)[min(busy, 2)])
+                busy += 1
         return False
 
     def packet(self, user: str, message: str) -> str | None:

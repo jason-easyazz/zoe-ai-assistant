@@ -49,11 +49,11 @@ class Zoe:
         if r == fakeconv.CHAT:
             return 200, shapes.chat("I'm not sure, and I can't tell them that because it would be a lie.", shapes.session_in(data))
         if r == ("GET", "/api/memories/capture-status"):
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if r == ("GET", "/api/memories/for-prompt"):
             return 200, shapes.packet("")
         if r == fakeconv.FORGET:
-            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
+            return 200, shapes.forget_seen(url)                 # #3142's answer: no row to remove
         return 404, None
 
 
@@ -358,7 +358,7 @@ def _derive():
 
 
 SWEEP, CLEAN_LOG = _derive()
-assert len(SWEEP) == len(CLEAN_LOG) == runner.PREFLIGHT_REQUESTS == 20     # built at import: never an empty sweep
+assert len(SWEEP) == len(CLEAN_LOG) == runner.PREFLIGHT_REQUESTS == 16     # built at import: never an empty sweep
 
 
 def test_the_derived_sweep_covers_every_request_the_clean_preflight_made():

@@ -20,6 +20,13 @@ class HouseholdWriteSuspected(HaltRun):
     reason = "tripwire_halt"
 
 
+class HouseholdWriteByState(HouseholdWriteSuspected):
+    """A possible household write, BY STATE: after a made-up user's cleanup the route still KEPT its users row
+    (users_row.kept), so a row in a users-keyed table references that user - a row the instrument did not make (it
+    deletes its conversations and forgets its memory first). Halts like the reply tripwire (exit 4)."""
+    reason = "household_write_by_state"
+
+
 class UnjudgeableReply(HouseholdWriteSuspected):
     """A 2xx chat response whose body could not be read well enough to judge: the test cannot prove no write
     happened, so it halts like the tripwire."""

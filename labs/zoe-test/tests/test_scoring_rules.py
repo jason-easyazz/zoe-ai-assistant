@@ -41,10 +41,10 @@ class Fake:
                     return 200, shapes.chat(reply, shapes.session_in(data))
             return 200, shapes.chat(self.default, shapes.session_in(data))
         if path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             return 200, shapes.packet("\n".join(self.memory))
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 @pytest.fixture
@@ -217,10 +217,10 @@ class _ThenBreak:
             msg = json.loads(data)["message"].lower()
             return (500, None) if self.break_on in msg else (200, shapes.chat("Okay.", shapes.session_in(data)))
         if path == "/api/memories/capture-status":
-            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+            return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             return 200, shapes.packet("")
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 def _as_record(res, cid="r"):
