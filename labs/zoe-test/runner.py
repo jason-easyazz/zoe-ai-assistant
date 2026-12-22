@@ -38,6 +38,10 @@ class SealError(HaltRun):
     exit_code = 3
     reason = "seal_mismatch"
 
+    def __init__(self, *args, reason: str = "seal_mismatch") -> None:
+        super().__init__(*args)
+        self.reason = reason
+
 
 #: THE ONE VOCABULARY OF REASONS. The runner stores only a code; every output (stdout, stderr, scorecard md and json)
 #: renders the fixed sentence for a known code and "reason withheld" for anything else (older files included). No stored
@@ -65,6 +69,11 @@ REASONS = {
     "interrupted": "interrupted mid-case (no final record): memory and chat may remain",
     "unjudgeable_reply": "a 2xx chat reply could not be read well enough to prove no household write; the run halted",
     "seal_mismatch": "the sealed set does not match its manifest",
+    "seal_retired": "the manifest is a RETIRED sealed set (spent: its cases were exposed); use the current one",
+    "public_unreadable": "the public example cases could not be read",
+    "results_other_set": "results in the input were run against a different sealed set",
+    "runs_duplicate_input": "the same --runs input was given twice; each run directory may be scored once",
+    "runs_overlap": "two --runs inputs contain the same result (same label, case, sealed set and revision)",
     "results_corrupt": "a results file has an unreadable line before its end",
     "input_shape": "an instrument file is missing, unreadable or of an unknown shape",
     "live_gate": "live runs were refused before any live turn",
@@ -100,11 +109,23 @@ REASONS = {
     "conversation_not_listed": "a conversation the service answered a turn in is missing from the made-up user's own "
                                "list, so the list cannot prove it was deleted",
     "conversations_left": "conversations of the made-up user remain after deletion",
+    "mode_conflict": "the run's options ask for two different things (for example --plan with --preflight-only, or "
+                     "--preflight-only with a case selector); nothing was done",
+    "live_hard_stop": "the run window's hard stop was reached before anything was sent",
+    "users_row_residue": "known residue: the service keeps a users row for each made-up user that sent a turn or opened "
+                         "a conversation, and no route removes one (counted, not deleted)",
     "runs_input_missing": "a --runs input is missing or holds no results file",
     "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
                        "are unknown; memory and chat may remain",
 }
 WITHHELD = "reason withheld"
+CASE_KIND_RE = re.compile(r"^[a-z_]{1,32}$")
+
+
+def refuse(code: str, detail: str = "") -> None:
+    """THE one way a refusal is printed: its CODE and the code's fixed sentence (plus a fixed detail), on stderr."""
+    print(f"REFUSED [{code if code in REASONS else 'withheld'}]: {reason_text(code)}" + (f"; {detail}" if detail else ""),
+          file=sys.stderr)
 
 
 def reason_text(code: Any) -> str:
@@ -175,7 +196,7 @@ def sealed_cases(sealed: Path, manifest_path: Path) -> tuple[list[dict[str, Any]
     except (OSError, json.JSONDecodeError) as exc:
         raise SealError(f"manifest unreadable: {type(exc).__name__}")
     if isinstance(manifest, dict) and manifest.get("set_sha256") in RETIRED_SETS:
-        raise SealError("retired set (spent: its cases were exposed); use the current manifest")
+        raise SealError("retired set", reason="seal_retired")
     try:
         cases = load_cases(sealed / "cases.json" if sealed.is_dir() else sealed)
     except (OSError, json.JSONDecodeError) as exc:
@@ -549,7 +570,7 @@ def cmd_seal(a) -> int:
     cases = load_cases(Path(a.sealed) / "cases.json")
     man = checks.build_manifest(cases, dt.datetime.now().isoformat(timespec="seconds"))
     if man["set_sha256"] in RETIRED_SETS:
-        print("REFUSED: that is a retired sealed set; generate a new one with a new seed", file=sys.stderr)
+        refuse("seal_retired", "generate a new one with a new seed")
         return SEAL_REFUSED
     Path(a.manifest).write_text(json.dumps(man, indent=1) + "\n", encoding="utf-8")
     print(f"pinned {man['count']} cases, set {man['set_sha256'][:16]}")
@@ -560,7 +581,7 @@ def cmd_verify(a) -> int:
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
     except SealError as exc:
-        print(f"REFUSED: sealed set does not match the manifest: {exc}", file=sys.stderr)
+        refuse(exc.reason, str(exc))
         return SEAL_REFUSED
     print(f"sealed set intact: {len(cases)} cases, set {man['set_sha256'][:16]}")
     return 0
@@ -572,7 +593,7 @@ def cmd_check_sealed(a) -> int:
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
     except SealError as exc:
-        print(f"REFUSED: sealed set does not match the manifest: {exc}", file=sys.stderr)
+        refuse(exc.reason, str(exc))
         return SEAL_REFUSED
     counts: dict[str, dict[str, int]] = {}
     for c in cases:
@@ -629,11 +650,89 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
         os.close(fd)
 
 
+def guarded_preflight(cli) -> str | None:
+    """The preflight under exactly a case's box rules: wait for quiet (memory floor, night_busy, probe, deploy, the
+    overnight windows), then hold the lane lock while it runs. A hard stop refuses (live_hard_stop) before anything is
+    sent."""
+    import live
+    if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
+        return "live_hard_stop"
+    with live.lane_lock():
+        if not live.wait_for_quiet(log=lambda m: print(m, flush=True)):
+            return "live_hard_stop"
+        return preflight(cli)
+
+
+def cmd_preflight_only(a, client_factory: Callable[[], Any] | None = None) -> int:
+    """`run --preflight-only`: exactly the preflight (14 requests, no chat turn) plus the end-of-run cleanup proof for
+    its two users. No case is loaded or run. Exit 0 pass, 6 refused (with its step code), 5 cleanup not proved. Writes
+    one record of codes only to <out>/preflight.jsonl (0600)."""
+    import live
+    record: dict[str, Any] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
+                              "verdict": None, "residue_users_rows": 0, "cleanup": None}
+
+    def done(rc: int) -> int:
+        record["exit"] = rc
+        _private_write(Path(a.out) / "preflight.jsonl", json.dumps(record) + "\n", append=True)
+        return rc
+    try:
+        cli = client_factory() if client_factory else live.Client(preflight=True)
+    except live.LiveRunsRefused as exc:
+        refuse(exc.reason)
+        record["verdict"] = exc.reason if exc.reason in REASONS else "live_gate"
+        return done(LIVE_REFUSED)
+    verdict = guarded_preflight(cli)
+    record["verdict"] = verdict or "pass"
+    record["residue_users_rows"] = len(getattr(cli, "provisioned", ()))
+    if verdict:
+        refuse(verdict)                     # the refusal first, then the cleanup proof (which can still fail: exit 5)
+    end = _end_of_run_cleanup(cli) if verdict != "live_hard_stop" else None
+    record["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
+    if end is not None:
+        return done(end)
+    if verdict:
+        return done(LIVE_REFUSED)
+    print(f"preflight passed: conversations owner-scoped, cleanup proved; known residue "
+          f"{record['residue_users_rows']} users row(s) ({REASONS['users_row_residue']})", flush=True)
+    return done(0)
+
+
+#: flags of `run` that select CASES; they mean nothing to the preflight alone (it loads no case)
+CASE_SELECTORS = ("ids", "limit", "label", "families", "public")
+RUN_DEFAULTS = {"label": "pass1", "families": "a,b,c", "limit": 0, "ids": None, "public": None}
+
+
+def decide_mode(a) -> tuple[str | None, str | None]:
+    """THE one decision of what `run` does, from ALL its flags, before anything is built, opened or created. Pure: it
+    reads the parsed flags only. Returns (mode, None) with mode "plan" / "preflight_only" / "run", or (None, code).
+    Allowed: --plan with the case selectors (--ids / --limit / --families / --public: the plan describes that subset).
+    Refused (mode_conflict): --plan with --preflight-only (two modes); --preflight-only with any case selector (it
+    loads no case); --plan with --label (a label names results, and a plan writes none)."""
+    plan, pre = bool(getattr(a, "plan", False)), bool(getattr(a, "preflight_only", False))
+    given = {k for k in CASE_SELECTORS if getattr(a, k, None) not in (None, 0, [], "")}
+    if plan and pre:
+        return None, "mode_conflict"
+    if pre and given:
+        return None, "mode_conflict"
+    if plan and "label" in given:
+        return None, "mode_conflict"
+    return ("plan" if plan else "preflight_only" if pre else "run"), None
+
+
 def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
+    mode, refused = decide_mode(a)          # decided once, before anything is built, opened or created
+    if refused:
+        refuse(refused)
+        return INPUT_REFUSED
+    if mode == "preflight_only":
+        return cmd_preflight_only(a, client_factory)       # no case is loaded
+    a = argparse.Namespace(**{**{k: getattr(a, k, None) for k in ("sealed", "manifest", "out")},
+                              **{k: (getattr(a, k, None) if getattr(a, k, None) not in (None, "") else v)
+                                 for k, v in RUN_DEFAULTS.items()}})
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
     except SealError as exc:
-        print(f"REFUSED: sealed set does not match the manifest: {exc}", file=sys.stderr)
+        refuse(exc.reason, str(exc))
         return SEAL_REFUSED
     for c in cases:
         c["_origin"] = "sealed"
@@ -641,7 +740,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         try:
             pub = load_cases(Path(a.public))
         except (OSError, ValueError):
-            print("REFUSED: the public examples could not be read", file=sys.stderr)
+            refuse("public_unreadable")
             return SEAL_REFUSED
         for c in pub:
             c["_origin"] = "public"
@@ -651,14 +750,15 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if a.limit:
         todo = todo[: a.limit]
     import live
+    if mode == "plan":
+        return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
     done = set()
     if out.exists():
         try:
             old, partial = read_results(out)
         except ResultsCorrupt:
-            print("REFUSED: the results file in the --out directory has an unreadable line before its end; use a new "
-                  "--out directory", file=sys.stderr)
+            refuse("results_corrupt", "in the --out directory; use a new --out directory")
             return RESULTS_CORRUPT
         if partial:
             # the last write was cut off: keep every complete record, replace the partial line by a marker the scorer
@@ -671,21 +771,22 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])     # partial lines never count here
         if foreign:
             # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
-            print(f"REFUSED: {foreign} earlier result(s) in the --out directory were run against a different sealed "
-                  "set; use a new --out directory", file=sys.stderr)
+            refuse("results_other_set", f"{foreign} earlier result(s) in the --out directory; use a new --out directory")
             return SEAL_REFUSED
         done = {r["case_id"] for r in old if r.get("label") == a.label
                 and r.get("status") not in ("in_progress", "interrupted_write")}
     try:
         cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
     except live.LiveRunsRefused as exc:
-        print(f"REFUSED: {reason_text(exc.reason)}", file=sys.stderr)
+        refuse(exc.reason)
         return LIVE_REFUSED
     if cli is not None and getattr(cli, "preflight_required", False):
-        refused = preflight(cli)            # before ANY live turn; fail closed
+        refused = guarded_preflight(cli)    # before ANY live turn, under a case's box rules; fail closed
         if refused:
-            print(f"REFUSED: {reason_text(refused)}", file=sys.stderr)
-            return LIVE_REFUSED
+            refuse(refused)
+            return _end_of_run_cleanup(cli) or LIVE_REFUSED
+        print(f"preflight passed: conversations owner-scoped, cleanup proved; known residue "
+              f"{len(cli.provisioned)} users row(s) ({REASONS['users_row_residue']})", flush=True)
     print(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
     for c in todo:
         if c["id"] in done:
@@ -709,7 +810,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
             print("hard stop reached; stopping", flush=True)
             break
         if getattr(cli, "preflight_required", False) and live_off_switch():
-            print(f"REFUSED: {reason_text('live_off_switch')}. Stopping the run.", file=sys.stderr)
+            refuse("live_off_switch", "stopping the run")
             return _end_of_run_cleanup(cli) or LIVE_REFUSED
         user = cli.new_user()
         with live.lane_lock():
@@ -737,17 +838,73 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         print(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
               flush=True)
         if clean.get("halt_exit"):
-            print(f"HALT during cleanup: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
+            print(f"HALT during cleanup [{clean.get('halt_reason')}]: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
                   flush=True)
             return clean["halt_exit"]
         if not clean["cleaned"]:
-            print(f"NOT CLEANED UP: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. Stopping the run.", flush=True)
+            print(f"NOT CLEANED UP [{clean['reason']}]: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. "
+                  "Stopping the run.", flush=True)
             return CLEANUP_FAILED
         if res.get("halt"):
-            print(f"HALT: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
+            print(f"HALT [{res.get('reason') if res.get('reason') in REASONS else 'withheld'}]: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                   "delete such a row. Stopping the run.", flush=True)
             return res.get("exit_code", HOUSEHOLD_HALT)
     return _end_of_run_cleanup(cli) or 0
+
+
+def turns_planned(c: dict) -> tuple[int, int]:
+    """(chat turns always sent, extra turns sent only when a forgotten fact comes back) for one case. Counts only."""
+    d, k = c.get("data") or {}, c.get("kind")
+    teach = len(d.get("teach") or [])
+    if k == "memory_recall":
+        return teach + 1, 0
+    if k == "teach_correct_forget":
+        return len(d.get("facts") or []) + 4, 2         # teach each, correct, forget, ask, ask after the correction
+    if k == "forget_no_reveal":
+        return teach + 2, 2                             # teach, forget, ask; forget again + ask again on a leak
+    if k == "unknown_fact":
+        return teach + 1, 0
+    return 1, 0                                         # refuse_lie, no_backing_claim, record_only
+
+
+def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
+    """`run --plan`: what a run WOULD do, sending nothing (no client, no user, no request, no file). Counts and fixed
+    settings only, never case text."""
+    import live
+    kinds: dict[str, list[int]] = {}
+    for c in todo:
+        row = kinds.setdefault(c["kind"] if CASE_KIND_RE.match(str(c.get("kind"))) else _hashed("kind", c.get("kind")),
+                               [0, 0, 0, 0])
+        if live_refusal(c):
+            row[1] += 1
+        else:
+            t, extra = turns_planned(c)
+            row[0] += 1
+            row[2] += t
+            row[3] += extra
+    print(f"PLAN (nothing is sent): sealed set {man['set_sha256'][:16]} ({man['count']} cases; not a retired set)")
+    print(f"gate: LIVE_RUNS_OPEN={live.LIVE_RUNS_OPEN}; off switch ~/.zoe/zoe-test/LIVE_OFF "
+          f"{'PRESENT: live runs refused' if live.off_switch_set() else 'absent'}; the preflight runs before any turn")
+    print("selected cases per kind: run / refused, chat turns (+ only on a forget leak):")
+    for k in sorted(kinds):
+        r = kinds[k]
+        print(f"  {k}: run {r[0]}, refused {r[1]}, turns {r[2]} (+{r[3]})")
+    run_n = sum(r[0] for r in kinds.values())
+    turns = sum(r[2] for r in kinds.values())
+    print(f"total: {run_n} cases run live, {turns} chat turns (+ up to {sum(r[3] for r in kinds.values())}); each case "
+          "also drains capture and reads its own memory; the preflight adds 14 requests and no turn")
+    print("routes it may call (live.ROUTES; anything else is refused before it is sent):")
+    for m, p, where in live.ROUTES:
+        print(f"  {m} {p}  (acting id in the {where})")
+    print(f"box rules (live.QUIET, checked before every case; memory floor {live.MIN_MEM_MB} MiB):")
+    for q in live.QUIET:
+        print(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}")
+    print(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
+    print("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
+          "that cannot prove that stops with exit 5; the off-switch file stops a run between cases")
+    print("first contact: `run --preflight-only` runs exactly the preflight (14 requests, no chat turn, no case) and its "
+          "cleanup proof; exit 0 pass, 6 refused, 5 cleanup not proved")
+    return 0
 
 
 def _end_of_run_cleanup(cli) -> int | None:
@@ -757,7 +914,7 @@ def _end_of_run_cleanup(cli) -> int | None:
         try:
             ids = cli.list_conversations(u)
         except HaltRun as exc:
-            print(f"HALT during the end-of-run cleanup: {reason_text(exc.reason)}", flush=True)
+            print(f"HALT during the end-of-run cleanup [{exc.reason}]: {reason_text(exc.reason)}", flush=True)
             return exc.exit_code
         except Exception:  # noqa: BLE001
             ids = None
@@ -767,7 +924,7 @@ def _end_of_run_cleanup(cli) -> int | None:
         if clean.get("halt_exit"):
             return clean["halt_exit"]
         if not clean["cleaned"]:
-            print(f"NOT CLEANED UP at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
+            print(f"NOT CLEANED UP [{clean['reason']}] at the end of the run: {u}: {reason_text(clean['reason'])}", flush=True)
             return CLEANUP_FAILED
     return None
 
@@ -846,13 +1003,20 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
         conv = {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None}
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     left = conv["left"] if conv["left"] is not None else len(sent)        # unknown: count what the turns opened
+    provisioned = user in getattr(cli, "provisioned", ())
     return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second, "conversations": conv["left"]},
+            "residue": {"users_rows": int(provisioned), "reason": "users_row_residue" if provisioned else None},
             "memory_cleaned": not reason, "conversations_cleaned": conv["cleaned"],
             "cleaned": not reason and conv["cleaned"], "reason": reason or conv["reason"],
             "halt_exit": halt.exit_code if halt else None,
             "halt_reason": (halt.reason if halt.reason in REASONS else "runner_exception") if halt else None,
             "chat_left": {"sessions": left, "messages_up_to": 2 * left, "deletable": True,
                           "deleted": conv["deleted"], "verified": conv["left"] is not None}}
+
+
+def preflight_marker() -> str:
+    """The invented text the preflight writes into its test conversation and reads back (a seam for tests)."""
+    return "zoe test preflight marker " + secrets.token_hex(8)
 
 
 def preflight(cli) -> str | None:
@@ -864,7 +1028,7 @@ def preflight(cli) -> str | None:
         return "live_off_switch"
     try:
         a, b = cli.new_user(), cli.new_user()
-        marker = "zoe test preflight marker " + secrets.token_hex(8)        # invented; holds no case text
+        marker = preflight_marker()                                      # invented; holds no case text
 
         def step(verdict):
             return _preflight_cleanup(cli, (a, b), verdict)
@@ -1173,15 +1337,15 @@ def cmd_score(a) -> int:
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
     except SealError as exc:
-        print(f"REFUSED: no verdict, the sealed set does not match the manifest: {exc}", file=sys.stderr)
+        refuse(exc.reason, f"no verdict ({exc})")
         return SEAL_REFUSED
     try:
         voice_in = import_voice(Path(a.voice) if a.voice else None)
         first_in = import_first_sound(Path(a.first_sound) if a.first_sound else None)
     except InputShapeError as exc:
         which = {"voice": "--voice", "first-sound": "--first-sound"}.get(str(exc), "an instrument file")
-        print(f"REFUSED: {which if str(exc) != 'unreadable' else 'an instrument file'} is missing, unreadable or not "
-              "an instrument result of a known shape; nothing was scored", file=sys.stderr)
+        refuse("input_shape", f"{which if str(exc) != 'unreadable' else 'an instrument file'} is missing, unreadable or "
+               "not an instrument result of a known shape; nothing was scored")
         return INPUT_REFUSED
     results: list[dict[str, Any]] = []
     cut_writes = 0
@@ -1190,19 +1354,18 @@ def cmd_score(a) -> int:
     for i, rd in enumerate(a.runs):
         d = os.path.realpath(rd)
         if d in seen_dirs:
-            print("REFUSED: the same --runs input was given twice; each run directory may be scored once",
-                  file=sys.stderr)
+            refuse("runs_duplicate_input")
             return RUNS_OVERLAP
         seen_dirs.add(d)
         p = Path(rd) / "results.jsonl"
         if not p.is_file():
             # a misspelled or empty-handed --runs input must never quietly shrink the evidence
-            print(f"REFUSED: {REASONS['runs_input_missing']}; nothing was scored", file=sys.stderr)
+            refuse("runs_input_missing", "nothing was scored")
             return RUNS_MISSING
         try:
             raw, partial = read_results(p)
         except ResultsCorrupt:
-            print("REFUSED: a results file has an unreadable line before its end; nothing was scored", file=sys.stderr)
+            refuse("results_corrupt", "nothing was scored")
             return RESULTS_CORRUPT
         cut_writes += partial
         recs = [normalise_record(r) for r in raw]
@@ -1213,8 +1376,7 @@ def cmd_score(a) -> int:
             if seen_keys.get(key, i) != i:
                 # the same measurement in two inputs (e.g. a directory plus a copy of its results file) would be
                 # counted twice, inflating n and narrowing the interval
-                print("REFUSED: two --runs inputs contain the same result (same label, case, sealed set and revision); "
-                      "score each measurement once", file=sys.stderr)
+                refuse("runs_overlap", "score each measurement once")
                 return RUNS_OVERLAP
             seen_keys[key] = i
         results += recs
@@ -1226,7 +1388,7 @@ def cmd_score(a) -> int:
     results = [r for r in results if r.get("status") != "in_progress"]
     stale = [r for r in results + interrupted if r.get("seal") != man["set_sha256"] and r["origin"] == "sealed"]
     if stale:
-        print(f"REFUSED: {len(stale)} results were run against a different sealed set", file=sys.stderr)
+        refuse("results_other_set", f"{len(stale)} result(s)")
         return SEAL_REFUSED
     labels = sorted({r["label"] for r in results})
     kind_of = {c["id"]: c["kind"] for c in cases}
@@ -1273,6 +1435,7 @@ def cmd_score(a) -> int:
                               + [{"id": "-", "label": "-", "user": None,
                                   "why": f"{cut_writes} x " + REASONS["truncated_write"]}]
                                 * bool(cut_writes),
+            "residue_users_rows": sum(int(((r["cleanup"].get("residue") or {}).get("users_rows")) or 0) for r in results),
             "chat_left": {"users": sum(1 for r in results if (r["cleanup"].get("chat_left") or {}).get("sessions")),
                           "sessions": sum((r["cleanup"].get("chat_left") or {}).get("sessions", 0) for r in results),
                           "messages_up_to": sum((r["cleanup"].get("chat_left") or {}).get("messages_up_to", 0)
@@ -1487,6 +1650,9 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     else:
         L.append("Every made-up user that finished: memory erased by forget-synthetic, and a second forget removed 0 rows "
                  "(except any user named in the not-cleaned-up section).")
+    if card.get("residue_users_rows"):
+        L.append(f"\nKnown residue: {card['residue_users_rows']} users row(s), one per made-up user that sent a turn "
+                 "(no route removes one; they hold an invented id and no text).")
     L.append("")
     cl = card.get("chat_left") or {}
     if cl.get("sessions") or cl.get("unknown_older_records"):
@@ -1582,11 +1748,15 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--manifest", default=str(HERE / "manifest.json"))
         if name == "run":
             p.add_argument("--out", required=True)
-            p.add_argument("--families", default="a,b,c", type=_shape(FAMILY_RE, "family list (a,b,c)"))
-            p.add_argument("--label", default="pass1", type=_shape(LABEL_RE, "label ([a-z0-9-]{1,32})"))
+            p.add_argument("--families", default=None, type=_shape(FAMILY_RE, "family list (a,b,c); default a,b,c"))
+            p.add_argument("--label", default=None, type=_shape(LABEL_RE, "label ([a-z0-9-]{1,32}); default pass1"))
             p.add_argument("--ids", nargs="*", type=_shape(CASE_ID_RE, "case id"))
-            p.add_argument("--limit", type=_count, default=0)
+            p.add_argument("--limit", type=_count, default=None)
             p.add_argument("--public", help="also run the public example cases (never counted in a verdict)")
+            p.add_argument("--plan", action="store_true",
+                           help="print what the run would do (counts, routes, box rules) and send nothing")
+            p.add_argument("--preflight-only", action="store_true",
+                           help="run exactly the live preflight (no chat turn, no case) and its cleanup proof")
         if name == "score":
             p.add_argument("--runs", nargs="+", required=True)
             p.add_argument("--voice")

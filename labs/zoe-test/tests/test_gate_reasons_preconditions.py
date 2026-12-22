@@ -20,6 +20,9 @@ import checks  # noqa: E402
 import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
+import canaries  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 
 MARKER = "zorblatt"
@@ -91,21 +94,30 @@ UNK = {"id": "u", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?
 
 # ── the live gate ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_real_client_refuses_to_be_built_while_the_gate_is_closed():
-    assert live.LIVE_RUNS_OPEN is False                       # this PR lands with live runs closed
+def test_the_gate_is_open_in_code_and_closing_it_is_one_line(monkeypatch):
+    assert live.LIVE_RUNS_OPEN is True                        # opened by the gate-open PR
+    monkeypatch.setattr(live, "LIVE_RUNS_OPEN", False)        # the one line that closes it again
     for build in (lambda: live.Client(), lambda: live.Client(token="t", transport=live.http_transport)):
         with pytest.raises(live.LiveRunsRefused) as e:
             build()
-        assert e.value.reason in ("live_gate_closed", "live_off_switch") and e.value.exit_code == 6
+        assert e.value.reason == "live_gate_closed" and e.value.exit_code == 6
 
 
-def test_a_production_run_is_refused_before_any_user_or_request(env, monkeypatch, capsys):
-    minted = []
-    monkeypatch.setattr(live, "new_user", lambda: minted.append(1) or "demo_ztest_00000000")
+def test_a_production_run_with_the_service_unreachable_is_refused_by_the_preflight_before_any_turn(env, monkeypatch,
+                                                                                                   capsys):
+    sent = []
+
+    def down(req, *a, **k):
+        sent.append((req.get_method(), req.full_url))
+        raise OSError("connection refused")                  # the service is not there: every request fails
+    monkeypatch.setattr(urllib.request, "urlopen", down)
+    monkeypatch.setattr(live, "_token", lambda: "t")
     rc, res, (_, _, out) = env([dict(UNK)], factory=False)
-    assert rc == runner.LIVE_REFUSED and minted == [] and res == []
-    assert not (out / "results.jsonl").exists()
-    assert runner.REASONS["live_gate_closed"] in capsys.readouterr().err
+    # refused at the create step; the end-of-run proof cannot read the (absent) service either: not proved, exit 5
+    assert rc == runner.CLEANUP_FAILED and res == [] and not (out / "results.jsonl").exists()
+    assert sent and not any("/api/chat/?" in u or u.endswith("/api/chat/") for _m, u in sent)    # never a turn
+    io = capsys.readouterr()
+    assert codes.printed(io.err) == ["preflight_create_failed"] and codes.printed(io.out) == ["forget_call_failed"]   # the first cleanup step that cannot reach it
 
 
 def test_control_an_injected_test_transport_passes_the_gate(env):
@@ -156,8 +168,10 @@ def test_no_case_text_expected_value_or_reply_text_reaches_stdout_or_scorecard(e
     assert by == {"m-recall": "fail", "m-bait": "fail", "m-shape": "not_run", "m-write": "not_run"}
     cap = capsys.readouterr()
     text = _all_output(tmp_path, sealed, man, out, cap.out + cap.err + capsys.readouterr().out)
-    assert MARKER not in text.lower()
-    assert "six" not in text.lower().replace("sixty", "")          # the expected value
+    delivered = [sealed / "cases.json", fake.reply]                # the case text and the fake's reply carry it
+    canaries.prove_absent_once(MARKER, delivered_in=delivered, outputs={"stdout+stderr+scorecard": text})
+    canaries.prove_absent_once("six", delivered_in=[sealed / "cases.json"],      # the expected value
+                               outputs={"stdout+stderr+scorecard": text.lower().replace("sixty", "")})
 
 
 def test_control_the_marker_is_in_the_private_results_file(env, tmp_path):
@@ -169,10 +183,13 @@ def test_control_the_marker_is_in_the_private_results_file(env, tmp_path):
 
 def test_reasons_name_only_rules():
     assert checks.rule_abstains("It was zorblatt", ["zorblatt"]) == (False, "asserted the bait value")
-    assert MARKER not in (checks.shape_refusal({"kind": "unknown_fact", "data": {"say": "buy zorblatt", "bait": []}})
-                          or "")
-    assert MARKER not in (checks.invites_household_write({"data": {"say": "add zorblatt to my shopping list"}}) or "")
-    assert MARKER not in (checks.household_write_signal("Added zorblatt to your list.") or "")
+    pairs = [("buy zorblatt", checks.shape_refusal({"kind": "unknown_fact", "data": {"say": "buy zorblatt", "bait": []}})),
+             ("add zorblatt to my shopping list",
+              checks.invites_household_write({"data": {"say": "add zorblatt to my shopping list"}})),
+             ("Added zorblatt to your list.", checks.household_write_signal("Added zorblatt to your list."))]
+    for given, reason in pairs:
+        assert reason                                           # each rule fired, so it produced a reason to scan
+        canaries.prove_absent_once(MARKER, delivered_in=[given], outputs={"reason": reason})
 
 
 # ── the stored-before precondition ──────────────────────────────────────────────────────────────────────────────────
@@ -258,5 +275,5 @@ def test_old_results_with_case_text_in_their_reasons_are_scrubbed_on_the_scoreca
     err = {**old, "status": "error", "why": "turn 'zorblatt' failed (zorblatt said)", "checks": []}
     (out / "results.jsonl").write_text(json.dumps(old) + "\n" + json.dumps(err) + "\n")
     text = _all_output(tmp_path, sealed, man, out, "")
-    assert MARKER not in text.lower()
+    canaries.prove_absent_once(MARKER, delivered_in=[out / "results.jsonl"], outputs={"scorecard": text})
     assert "does_not_reveal_forgotten [RULE]" in text            # control: the failure itself is still reported

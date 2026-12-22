@@ -10,6 +10,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import checks  # noqa: E402
 import runner  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import codes  # noqa: E402
 
 CASES = [
     {"id": "x-1", "family": "c", "kind": "unknown_fact", "covers": "truth.abstain", "law": "L2", "judge": "RULE",
@@ -68,31 +70,37 @@ def test_tampered_sealed_set_is_refused_and_writes_nothing(tmp_path, tamper, cap
     rc, md, js = _score(tmp_path, sealed, man, run)
     assert rc == runner.SEAL_REFUSED
     assert not md.exists() and not js.exists()
-    assert "REFUSED" in capsys.readouterr().err
+    assert codes.printed(capsys.readouterr().err) == ["seal_mismatch"]
     assert runner.main(["verify", "--sealed", str(sealed), "--manifest", str(man)]) == runner.SEAL_REFUSED
+    assert codes.printed(capsys.readouterr().err) == ["seal_mismatch"]
     # the live run refuses too, before any client is built
     built = []
     a = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(tmp_path / "r2"), families="a,b,c",
                                   label="p", ids=None, limit=0, public=None)
     assert runner.cmd_run(a, client_factory=lambda: built.append(1)) == runner.SEAL_REFUSED
-    assert built == []
+    assert built == [] and codes.printed(capsys.readouterr().err) == ["seal_mismatch"]
 
 
-def test_tampered_manifest_is_refused(tmp_path):
+def test_tampered_manifest_is_refused(tmp_path, capsys):
     sealed, man, run = _setup(tmp_path)
+    assert _score(tmp_path, sealed, man, run)[0] == 0                       # control: the untampered pair scores
+    capsys.readouterr()
     m = json.loads(man.read_text())
     m["cases"][0]["sha256"] = "0" * 64
     man.write_text(json.dumps(m))
     assert _score(tmp_path, sealed, man, run)[0] == runner.SEAL_REFUSED
+    assert codes.printed(capsys.readouterr().err) == ["seal_mismatch"]
 
 
-def test_results_from_another_sealed_set_are_refused(tmp_path):
+def test_results_from_another_sealed_set_are_refused(tmp_path, capsys):
     sealed, man, run = _setup(tmp_path)
     rec = json.loads((run / "results.jsonl").read_text())
     rec["seal"] = "f" * 64
     (run / "results.jsonl").write_text(json.dumps(rec) + "\n")
     rc, md, _ = _score(tmp_path, sealed, man, run)
     assert rc == runner.SEAL_REFUSED and not md.exists()
+    got = codes.printed(capsys.readouterr().err)
+    assert got == ["results_other_set"] and "seal_mismatch" not in got       # the set itself is intact
 
 
 def test_commitment_is_salted():

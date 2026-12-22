@@ -6,7 +6,9 @@ the old, unscoped service). Not a test file.
 Every request is classified by the CLIENT'S OWN route matcher (`live.match_route`), so a route here is exactly a
 `live.ROUTES` entry, (method, template), never a path prefix. Every knob that makes something fail names its route that
 way and COUNTS each time it fired (`fired`), so a test can assert it was reached:
-  * inject={(method, template): k}  - HTTP 500 on the k-th request to that route (k = "all": every one);
+  * inject={(method, template): k}  - HTTP `error_status` (default 500) with `error_body` on the k-th request to
+                                       that route (k = "all": every one);
+  * new_sid / title / error_body     - what the fake puts in its own answers (tests plant canaries there);
   * delete_refused                   - every DELETE answers "Session not found" (the row stays);
   * delete_lies                      - every DELETE answers ok but the row stays;
   * hide={conversation id, ...}      - the list route never shows those ids."""
@@ -37,8 +39,13 @@ def route(method, url):
 
 
 class Conversations:
-    def __init__(self, inner, *, scoped=True, inject=None, delete_refused=False, delete_lies=False, hide=()):
+    def __init__(self, inner, *, scoped=True, inject=None, delete_refused=False, delete_lies=False, hide=(),
+                 new_sid=None, title="t", error_body=None, error_status=500):
         self.inner, self.scoped = inner, scoped
+        #: what the fake puts in its own answers (tests plant canaries here): new conversation ids, titles, error bodies
+        self.new_sid = new_sid or (lambda: "web_" + secrets.token_hex(4))
+        self.title, self.error_body = title, error_body if error_body is not None else {"detail": "injected"}
+        self.error_status = error_status
         self.inject = dict(inject or {})
         for r in self.inject:
             assert r in T, ("not a live.ROUTES entry", r)
@@ -67,7 +74,7 @@ class Conversations:
             k = self.inject.get(r)
             if k == "all" or k == self.seen[r]:
                 self._fire(r)
-                return 500, {"detail": "injected"}
+                return self.error_status, self.error_body
         sid = found[1].groupdict().get("sid") if found else None
         if r == CHAT:
             code, body = self.inner(method, url, headers, data, timeout)
@@ -81,11 +88,11 @@ class Conversations:
             shown = [s for s in ids if s not in self.hide]
             if len(shown) < len(ids):
                 self._fire("hide")
-            return 200, {"sessions": [{"id": s, "title": "t"} for s in shown], "count": len(shown)}
+            return 200, {"sessions": [{"id": s, "title": self.title} for s in shown], "count": len(shown)}
         if r == CREATE:
-            sid = "web_" + secrets.token_hex(4)
+            sid = self.new_sid()
             self.rows[sid] = {"owner": who, "messages": []}
-            return 200, {"session_id": sid, "title": "t", "created_at": "now"}
+            return 200, {"session_id": sid, "title": self.title, "created_at": "now"}
         if r == READ:
             msgs = self.rows[sid]["messages"] if self._mine(sid, who) else []
             return 200, {"messages": msgs, "count": len(msgs)}

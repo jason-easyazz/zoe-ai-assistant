@@ -4,14 +4,16 @@
 still Zoe, and is she better? This lab answers it with numbers Zoe cannot influence. It is an instrument: nothing in Zoe
 changes when it runs, apart from the made-up users it creates and then erases.
 
-## Live runs: gated, and CLOSED in code
+## Live runs: gated, and OPEN in code
 
 `run` against the live system goes through three checks, in order, before any live turn:
 
-1. **Closed in code.** `live.LIVE_RUNS_OPEN = False` makes the REAL HTTP client refuse to be built (exit 6, "live runs
-   are closed in code"). **Opening it is one line:** `LIVE_RUNS_OPEN = True` in `labs/zoe-test/live.py`, landed in its
-   own reviewed PR. Only an injected test transport can build a client while it is closed; that is how the offline
-   tests drive `cmd_run`.
+1. **Open in code.** `live.LIVE_RUNS_OPEN = True` since 2026-12-22, once the conversation routes were owner-scoped
+   (#3126), reached through a verified handle (#3136) and provisioned the caller's row (#3138), and the preflight passed
+   against the REAL routes on scratch PostgreSQL (`services/zoe-data/tests/test_zoe_test_preflight_postgres.py`).
+   **Closing it again is one line:** `LIVE_RUNS_OPEN = False` in `labs/zoe-test/live.py`; the real HTTP client then
+   refuses to be built (exit 6, "live runs are closed in code"). The lab tests can never reach the real box either way
+   (`tests/conftest.py` makes a real request or a token read raise).
 2. **The manual off switch.** While the file `~/.zoe/zoe-test/LIVE_OFF` exists, live runs are refused, whatever the
    constant says. It is checked when the client is built, by the preflight, and again before every case (a run stops
    between cases, after the end-of-run cleanup).
@@ -24,6 +26,35 @@ changes when it runs, apart from the made-up users it creates and then erases.
    `preflight_own_list_failed`, `preflight_own_not_listed`, `preflight_own_read_failed`, `preflight_own_marker_missing`,
    `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
    `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
+
+**Box conditions are one registry.** `live.QUIET` lists every condition a case waits on, in check order: `hard_stop`
+(04:15-07:00 local: the run stops, `live_hard_stop`), `overnight_overlap` (02:25-03:15 local), `dreaming`,
+`night_busy_voice`, `night_busy_test`, `voice_probe`, `deploy_lock`, `memory_floor` (30 s pauses; the others 60 s).
+`wait_for_quiet` iterates exactly that list on the box's local clock (`live.local_now`, never UTC), `run --plan`
+prints it, and `tests/test_quiet_waits.py` drives the real `wait_for_quiet` with an injected clock and probes, one test
+per registered condition (a condition without one fails the suite), boundary times, pairs, and a negative control
+per condition.
+
+`run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
+and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
+
+`run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (14
+requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
+and overnight waits, the lane lock), then the end-of-run cleanup proof for its two users. Exit 0 pass (with the residue
+count), 6 refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
+`<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
+
+`run` decides its mode once, from all its flags, before anything is built, opened or created
+(`runner.decide_mode`, pure). Allowed: `--plan` alone or with the case selectors `--ids`, `--limit`, `--families`,
+`--public` (the plan describes that subset); `--preflight-only` alone; an ordinary run with any selectors and
+`--label`. Refused with `mode_conflict` (exit 2, nothing done): `--plan` with `--preflight-only`; `--preflight-only`
+with any case selector or `--label` (it loads no case and writes no results); `--plan` with `--label` (a label names
+results, and a plan writes none). `tests/test_mode_decision.py` generates all 128 combinations of the seven flags.
+
+**Known residue.** The service keeps a `users` row for each made-up user that sent a turn or opened a conversation
+(the chat and create routes provision it), and no route removes one. The runner does not invent one: each such user is
+counted in its cleanup record (`residue.users_rows`, reason `users_row_residue`), and the scorecard prints the total.
+A row holds an invented id and no text. The preflight leaves one (its creator; the second user only lists and reads).
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -350,6 +381,14 @@ text is never rendered. Detail for debugging goes to the private 0600 `run.log` 
 A failed case is shown as the names of its failed checks; a seal mismatch is reported as counts (changed, added,
 missing ...), never case ids. Pinned by `tests/test_reason_codes.py`.
 
+Every refusal is printed by one helper (`runner.refuse`) as `REFUSED [<code>]: <the code's sentence>`, every cleanup
+failure as `NOT CLEANED UP [<code>] ...` and every halt as `HALT [<code>] ...`. Several causes share an exit code
+(2: `results_corrupt`, `runs_duplicate_input`, `runs_overlap`, `runs_input_missing`, `input_shape`; 3: `seal_mismatch`,
+`seal_retired`, `results_other_set`; 6: every gate and preflight code), so the code is what says which one. The lab
+tests assert the code, and where causes share an exit code, that only the one under test was printed
+(`tests/codes.py` reads them back). When a run's preflight refuses, its refusal is printed first and the end-of-run
+cleanup proof still runs; if that proof cannot be made (for example, the service is unreachable), the exit is 5.
+
 ## One choke point for every response
 
 A response cannot be held before the household-write tripwire has judged it. Every place a response is produced or
@@ -422,4 +461,16 @@ runner cannot act as an id it did not mint or send a request off its route list;
 switch wins; the preflight refuses an unscoped service, a list that cannot see its own and a failed cleanup self-test,
 and, for a sweep DERIVED from a clean preflight's own request log (each request classified by the client's route
 matcher, one single-shot HTTP 500 per occurrence), each injected failure is reached exactly once and refuses with the
-code of its step; the retired sealed set is refused; each with a control and negative control).
+code of its step; the retired sealed set is refused; each with a control and negative control). Every ABSENCE assertion ("X never reaches the output") goes through `tests/canaries.py`: X is a planted canary that the
+run must actually receive (a fake counts it when sent or returned, or it is in a file or argument the run reads), and
+the helper refuses to pass for a canary never delivered. `tests/test_preflight_only.py` carries the negative controls
+(the marker or a service body written into the record, an error body echoed to stderr, an undelivered canary).
+`tests/conftest.py` makes every lab test unable to reach the real
+box (a real HTTP request or a read of the service token raises a BaseException nothing can swallow).
+
+Against the REAL routes (opt-in, scratch PostgreSQL, the zoe-data suite's own rig and store-isolation conftest):
+`services/zoe-data/tests/test_zoe_test_preflight_postgres.py` runs `runner.preflight` and one full case through the
+real `routers.chat` in process, as two freshly minted users with no `users` row. The preflight passes and leaves 0
+conversations and exactly one `users` row (its creator); with create-session's provisioning removed it refuses with
+`preflight_create_failed`; the case's turn is filed under the made-up id with the runner's session id, and cleanup
+deletes it. The brain is a stub at its far edge; the memory routes are faked there (not under test).
