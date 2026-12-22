@@ -4265,14 +4265,17 @@ async def voice_command(
     # name and their own conversation space be read and kept. Bound for every turn (None resets it), never from the payload alone.
     import named_guests as _named_guests
 
-    _named_guests.bind_turn(await _named_guests.accept(payload, caller, member_identified=bool(identified_user_id)))
+    # A member claim the model gate refused is an unplaced voice, nothing more: no named guest may place it either (the guest
+    # match would label the clip as that guest and override the member's own fresh sign-in), and nothing is learnt from it.
+    _named_guests.bind_turn(None if _unproven_member else
+                            await _named_guests.accept(payload, caller, member_identified=bool(identified_user_id)))
     # ZOE_GUEST_VOICE_LEARN (flag-dark, named_guest_learning.py): a scored voice no member and no named guest matched keeps its
     # EMBEDDING (never audio) under an unknown voice; once Zoe is sure it is one person she asks its name, and the answer makes it a
     # named guest. Off = no work at all.
     import named_guest_learning as _ng_learn
 
     _ng_learn.bind_ask(False)
-    if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id
+    if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id and not _unproven_member
             and _SPLIT_PART_N.get() in (None, 1)      # one voice, one observation per utterance
             and _speaker_verified is False):
         _learned = await _ng_learn.observe(payload, caller, session_id=str((payload or {}).get("session_id") or panel_id),

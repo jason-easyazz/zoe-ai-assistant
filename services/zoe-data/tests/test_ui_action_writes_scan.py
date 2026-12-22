@@ -17,10 +17,14 @@ import pytest
 pytestmark = pytest.mark.ci_safe
 
 ROOT = Path(__file__).resolve().parents[1]
-_WRITE = re.compile(r"\b(?:UPDATE|DELETE\s+FROM)\s+ui_actions\b", re.I)
+_WRITE = re.compile(r"\b(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+ui_actions\b", re.I)
 
 # (file, function) -> why it may hold an UPDATE / DELETE on ui_actions itself. Only the helper.
-ALLOWED = {("ui_orchestrator.py", "update_ui_actions"): "THE owner-partitioned UPDATE builder"}
+ALLOWED = {
+    ("ui_orchestrator.py", "update_ui_actions"): "THE owner-partitioned UPDATE builder",
+    ("ui_orchestrator.py", "enqueue_ui_action"): "THE one INSERT: every route funnels through it, so its reserved-marker strip "
+                                                 "cannot be bypassed by a new entry point",
+}
 _FIX = ("Change ui_actions rows only through ui_orchestrator.update_ui_actions(db, set_sql, ..., owner=<the rows' owner>, "
         "row_id=<a row from an owner-checked read>): never a statement keyed by panel alone.")
 
@@ -135,3 +139,14 @@ def test_negative_control_a_panel_keyed_update_is_flagged():
     assert scan([("routers/voice_tts.py", _PLANTED)]) == {("routers/voice_tts.py", "_supersede_newer")}
     assert scan([("routers/ui_actions.py", _RESTORED)]) == {("routers/ui_actions.py", "get_pending_ui_actions")}
     assert scan([("x.py", 'X = f"DELETE FROM ui_actions WHERE panel_id = {p}"')]) == {("x.py", "<module>")}
+
+
+
+def test_only_the_voice_path_files_a_panel_delivery():
+    """``voice_panel_delivery=True`` (the server-set panel mark) is passed from routers/voice_tts.py and nowhere else."""
+    sites = []
+    for rel, src in _sources():
+        for node, fn in _walk(ast.parse(src)):
+            if isinstance(node, ast.Call) and any(k.arg == "voice_panel_delivery" for k in node.keywords):
+                sites.append((rel, fn))
+    assert sites and {r for r, _f in sites} == {"routers/voice_tts.py"}, sites

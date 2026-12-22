@@ -18,6 +18,7 @@ on (the turn's scope fell to nobody); every other case passed either way.
 from __future__ import annotations
 
 import asyncio
+import types
 
 import pytest
 
@@ -633,13 +634,22 @@ def _everything(rec, store, seen, ddb, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("guest_match", [False, True])
 @pytest.mark.parametrize("pin", [ALICE, None])
-async def test_a_refused_claim_leaves_the_claimed_member_in_no_sink(monkeypatch, caplog, pin):
+async def test_a_refused_claim_leaves_the_claimed_member_in_no_sink(monkeypatch, caplog, pin, guest_match):
     import logging
+
+    import named_guests
 
     store, seen = _rig(monkeypatch, vs_on=True, pin=pin)
     ddb, _frames = _real_deliveries(monkeypatch, store)
     rec = _sinks(monkeypatch)
+    if guest_match:                                                      # the voice would also match a named guest
+        async def accept(payload, caller, *, member_identified):
+            rec["guest_accept"].append(((), {"member_identified": member_identified}))
+            return types.SimpleNamespace(person_id="guest-pat", owner_user_id=ALICE, child=False, name="Pat")
+
+        monkeypatch.setattr(named_guests, "accept", accept)
     _gate(monkeypatch, False)
     with caplog.at_level(logging.DEBUG):
         await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
@@ -647,11 +657,12 @@ async def test_a_refused_claim_leaves_the_claimed_member_in_no_sink(monkeypatch,
             await asyncio.sleep(0)
     assert rec["clip"] == [], rec["clip"]                                  # unlabelled: no verdict that places the voice
     assert len(rec["home"]) == 1 and rec["home"][0][0][1] is None          # the home door: no speaker
-    assert rec["guest_accept"] == [((), {"member_identified": False})]
+    assert rec["guest_accept"] == []                                       # no named guest may place a refused claim
     assert len(rec["day_review"]) == 1 and rec["day_review"][0][1]["claimed"] is None
     assert len(ddb.rows) == 2 and len(seen["skybridge_user"]) == 1         # the turn ran and delivered (presence) ...
     assert seen["saved_users"] == []                                       # (a guest turn's transcript is not kept)
-    assert BOB not in _everything(rec, store, seen, ddb, caplog)           # ... and nowhere is the claimed member
+    everything = _everything(rec, store, seen, ddb, caplog)
+    assert BOB not in everything and "guest-pat" not in everything        # ... and nowhere is the claimed member (or a guest)
     assert store.session_reads == [(PANEL, BOB)]                           # the one read: keyed by the claimed member
 
 
@@ -681,3 +692,61 @@ async def test_a_refused_claim_reads_only_the_claimed_members_own_row(monkeypatc
     _gate(monkeypatch, False)
     await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
     assert reads == [(BOB, None)] and store.session_reads == [(PANEL, BOB)]   # keyed by the claimed member; the holder's row unread
+
+
+
+# -- a refused member claim is an unplaced voice: no named guest may place it --------------------------------------------------
+
+def _guest_matches(monkeypatch):
+    """A named guest the voice would match (named_guests.accept answers with one), recorded."""
+    import named_guest_learning
+    import named_guests
+
+    guest = types.SimpleNamespace(person_id="guest-pat", owner_user_id=ALICE, child=False, name="Pat")
+    calls = {"accept": 0, "observe": 0}
+
+    async def accept(payload, caller, *, member_identified):
+        calls["accept"] += 1
+        return guest
+
+    async def observe(*_a, **_k):
+        calls["observe"] += 1
+        return {}
+
+    monkeypatch.setattr(named_guests, "accept", accept)
+    monkeypatch.setattr(named_guest_learning, "observe", observe)
+    return guest, calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pin,expect", [(BOB, BOB), (None, "guest")])
+async def test_a_refused_member_claim_is_not_placed_by_a_named_guest_match(monkeypatch, pin, expect):
+    """The claimed member's OWN fresh sign-in governs (pin=BOB: the turn is BOB's via the PIN path); otherwise a plain guest -
+    never the NAMED guest. The clip is unlabelled and nothing is learnt."""
+    import named_guests
+    import voice_clips
+
+    store, seen = _rig(monkeypatch, vs_on=True, pin=pin)
+    guest, calls = _guest_matches(monkeypatch)
+    clips = []
+    monkeypatch.setattr(voice_clips, "record", lambda *a, **k: clips.append(a) or True)
+    _gate(monkeypatch, False)
+    await _say(monkeypatch, seen, voice_user_id=BOB, voice_score=0.99)
+    got = _acted_as(seen)
+    assert clips == [] and calls == {"accept": 0, "observe": 0}, (clips, calls)   # unlabelled; no guest match, nothing learnt
+    assert named_guests.current() is None
+    _scope_is_attribution(got, expect)
+    assert got["counts"]["skybridge_user"] == 1
+
+
+@pytest.mark.asyncio
+async def test_control_a_genuine_named_guest_turn_still_labels_and_overrides(monkeypatch):
+    import voice_clips
+
+    store, seen = _rig(monkeypatch, vs_on=True, pin=ALICE)
+    guest, calls = _guest_matches(monkeypatch)
+    clips = []
+    monkeypatch.setattr(voice_clips, "record", lambda *a, **k: clips.append(a) or True)
+    await _say(monkeypatch, seen)                                           # no member claim at all
+    assert calls["accept"] == 1 and clips == [("guest", "guest-pat")], (calls, clips)
+    _scope_is_attribution(_acted_as(seen), "guest")                         # the named guest is a guest, over ALICE's PIN

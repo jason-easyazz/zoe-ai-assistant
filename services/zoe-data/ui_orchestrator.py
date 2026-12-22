@@ -9,6 +9,29 @@ ACTION_STATES = {"queued", "running", "success", "failed", "blocked", "skipped"}
 # filed under (routers/ui_actions.get_pending_ui_actions). Nothing else may set it.
 VOICE_PANEL_KEY = "_voice_panel"
 
+# SERVER-ONLY markers, in one place. No inbound payload may carry them: ``enqueue_ui_action`` - the ONE writer of ui_actions rows
+# (tests/test_ui_action_writes_scan.py pins that no other INSERT exists) - strips every key that normalises to one of these, at
+# any depth, from EVERY payload before storage, and only the voice path then sets the marker itself. ``requested_by="voice"`` is
+# reserved the same way. The poll also honours the marker only on a row the voice path produced (``served_to_poll_sql``).
+RESERVED_PAYLOAD_KEYS = frozenset({VOICE_PANEL_KEY})
+RESERVED_REQUESTED_BY = frozenset({"voice"})
+#: the action types a voice delivery produces (the only rows the panel mark is honoured on)
+VOICE_PANEL_ACTION_TYPES = ("panel_navigate", "show_card", "panel_show_action_form", "panel_request_auth")
+
+
+def _norm_key(key) -> str:
+    return "".join(str(key).split()).lower()
+
+
+def strip_reserved(value):
+    """``value`` with every RESERVED_PAYLOAD_KEYS key removed, at any depth (dicts in lists too), spelling-insensitively."""
+    reserved = {_norm_key(k) for k in RESERVED_PAYLOAD_KEYS}
+    if isinstance(value, dict):
+        return {k: strip_reserved(v) for k, v in value.items() if _norm_key(k) not in reserved}
+    if isinstance(value, list):
+        return [strip_reserved(v) for v in value]
+    return value
+
 # A voice delivery filed under SOMEONE ELSE is served to a panel's poll only for this long after it was made: the deferred copy of
 # what was just pushed live to that same screen (the reloaded page's card). Past it, only its owner's own mailbox sees it.
 VOICE_PANEL_SERVE_S = 120
@@ -20,8 +43,9 @@ def served_to_poll_sql() -> str:
     delivery marked for this panel (``VOICE_PANEL_KEY``) within ``VOICE_PANEL_SERVE_S`` of being made; never anyone else's older
     row. Nothing about the card's CONTENT (confirm, edit, undo, act) rides on this: that stays with the card's owner. Params:
     ``served_to_poll_params``. Postgres (the service's only engine)."""
-    return ("panel_id = ? AND (user_id = ? OR (payload::jsonb->>'" + VOICE_PANEL_KEY + "' = ? AND created_at::timestamptz "
-            ">= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))")
+    types = ", ".join("'" + t + "'" for t in VOICE_PANEL_ACTION_TYPES)
+    return ("panel_id = ? AND (user_id = ? OR (requested_by = 'voice' AND action_type IN (" + types + ") AND payload::jsonb->>'"
+            + VOICE_PANEL_KEY + "' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))")
 
 
 def served_to_poll_params(panel_id: str, mailbox: str) -> tuple:
@@ -132,6 +156,10 @@ async def enqueue_ui_action(
     if action_type not in ALLOWED_ACTION_TYPES:
         raise ValueError(f"Unsupported action type: {action_type}")
 
+    # EVERY inbound payload loses the server-only markers before anything else sees it; only the voice path re-adds its own
+    payload = strip_reserved(payload or {})
+    if str(requested_by or "").strip().lower() in RESERVED_REQUESTED_BY and not voice_panel_delivery:
+        requested_by = "api"              # only the voice path's own deliveries are "voice"
     if voice_panel_delivery:
         if not panel_id:
             raise ValueError("a voice panel delivery names its panel")

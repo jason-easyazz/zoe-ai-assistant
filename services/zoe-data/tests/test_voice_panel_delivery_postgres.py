@@ -529,3 +529,59 @@ def test_twelve_peoples_cards_with_a_limit_of_five_drain_newest_first_and_none_s
         assert w.ack(ids[0], _device(P1, HOLDER), P1)["status"] == "ok"
     assert served == [b_card] + others[::-1], served                     # B, then each other member's, newest to oldest
     assert {r["status"] for r in w.fetch("SELECT status FROM ui_actions")} == {"success"}   # all twelve shown, none skipped
+
+
+# -- the panel mark cannot be forged through the public action route ----------------------------------------------------------
+
+_FORGED = [
+    {"_voice_panel": P2},
+    {" _VOICE_PANEL ": P2},
+    {"_Voice_Panel": P2, "data": {"_voice_panel": P2}},
+    {"cards": [{"_voice_panel": P2}], "source": "voice:skybridge"},
+]
+
+
+def _create(w, payload, requested_by="voice"):
+    async def go():
+        async def allow(*_a, **_k):
+            return True
+
+        ui_actions.can_use_ui_action, real = allow, ui_actions.can_use_ui_action
+        try:
+            async with w.ctx() as db:
+                return await ui_actions.create_ui_action(
+                    {"action_type": "show_card", "panel_id": P2, "payload": payload, "requested_by": requested_by},
+                    user=_device(P2, CHILD), db=db)
+        finally:
+            ui_actions.can_use_ui_action = real
+    return w.run(go())
+
+
+def _has_mark(value) -> bool:
+    if isinstance(value, dict):
+        return any("".join(str(k).split()).lower() == "_voice_panel" or _has_mark(v) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_mark(v) for v in value)
+    return False
+
+
+@pytest.mark.parametrize("payload", _FORGED)
+def test_a_public_action_carrying_the_mark_is_stored_without_it_and_never_served_cross_owner(world, payload):
+    import json
+
+    w = world
+    rid = _create(w, payload)["action"]["action_id"]
+    row = _row(w, rid)
+    assert row["user_id"] == CHILD and row["requested_by"] == "api"          # P2 has no sign-in: filed under the caller
+    assert not _has_mark(json.loads(row["payload"])), row["payload"]          # every spelling, at every depth, stripped
+    assert w.poll(P2, GUEST)["actions"] == []                                 # a guest polling P2 is not served it ...
+    assert w.ack(rid, GUEST, P2) == {"status": "already_acked", "action_id": rid}   # ... nor may it ack it
+    assert _row(w, rid)["status"] == "queued"
+
+
+def test_control_a_real_voice_delivery_to_that_panel_is_still_served(world):
+    w = world
+    w.deliver(P2, CHILD, "real")
+    served = w.poll(P2, GUEST)["actions"]
+    assert [a["action_type"] for a in served] == ["show_card"], served       # the server-set mark: served, and ackable
+    assert w.ack(served[0]["id"], GUEST, P2)["status"] == "ok"
