@@ -254,6 +254,14 @@ text is never rendered. Detail for debugging goes to the private 0600 `run.log` 
 A failed case is shown as the names of its failed checks; a seal mismatch is reported as counts (changed, added,
 missing ...), never case ids. Pinned by `tests/test_reason_codes.py`.
 
+## Halting exceptions
+
+Every exception that must stop a run has one base class, `halts.HaltRun`, with its own exit code and reason code:
+`HouseholdWriteSuspected` (4, the reply tripwire), `SealError` (3), `ResultsCorrupt` (2), `InputShapeError` (2) and
+`live.LiveRunsRefused` (6, the live gate). Every generic `except Exception` in the runner and the live client handles
+`HaltRun` first, so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup.
+Pinned by `tests/test_halts.py` (each halting exception raised at each generic-catch site).
+
 ## What reasons and scorecards may contain
 
 Failure, refusal and halt reasons carry only the case id, kind, check name and the rule that fired: never case text,

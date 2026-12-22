@@ -23,6 +23,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from halts import HaltRun  # noqa: E402
+
 BASE = os.environ.get("ZTEST_BASE", "http://127.0.0.1:8000")
 LIVE_ROOT = Path(os.environ.get("ZTEST_LIVE_ROOT", str(Path.home() / "assistant")))
 USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
@@ -53,6 +56,8 @@ def busy(kind: str) -> bool:
     """night_busy.sh <kind>: exit 0 means busy."""
     try:
         return subprocess.run(["bash", str(NIGHT_BUSY), kind], capture_output=True, timeout=30).returncode == 0
+    except HaltRun:
+        raise
     except Exception:
         return True   # cannot tell = busy
 
@@ -144,6 +149,8 @@ def turn_guard() -> Iterator[None]:
     try:
         sys.path.insert(0, str(LIVE_ROOT / "scripts/landing"))
         from quiet_for_probe import chat_turn  # type: ignore
+    except HaltRun:
+        raise
     except Exception:
         chat_turn = None
     with contextlib.ExitStack() as st:
@@ -179,6 +186,8 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
             return r.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as e:
         return e.code, None
+    except HaltRun:
+        raise
     except Exception as e:  # noqa: BLE001
         return 0, {"_error": type(e).__name__}
 
@@ -192,8 +201,9 @@ LIVE_REFUSED_MESSAGE = (f"live runs wait for {LIVE_RUNS_WAIT_FOR}: the test cann
                         "(nothing was sent)")
 
 
-class LiveRunsRefused(RuntimeError):
-    pass
+class LiveRunsRefused(HaltRun):
+    exit_code = 6
+    reason = "live_gate"
 
 
 class Client:

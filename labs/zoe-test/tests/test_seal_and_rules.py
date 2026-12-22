@@ -147,16 +147,21 @@ def test_forget_reply_rules():
 
 
 def test_not_live_kinds_never_reach_the_client():
-    class Boom:
+    """The client records every use (the runner catches exceptions inside a case, so raising would prove nothing)."""
+    used = []
+
+    class Spy:
         def __getattr__(self, name):
+            used.append(name)
             raise AssertionError("client used")
     for kind in runner.NOT_LIVE:
-        r = runner.run_case({"id": "k", "kind": kind, "data": {}}, Boom(), "demo_ztest_00000000")
+        r = runner.run_case({"id": "k", "kind": kind, "data": {}}, Spy(), "demo_ztest_00000000")
         assert r["status"] == "not_run" and r["turns"] == []
-    # and a live kind DOES reach it (the negative control of the line above)
-    with pytest.raises(AssertionError):
-        runner.run_case({"id": "k", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []}}, Boom(),
-                        "demo_ztest_00000000")
+    assert used == []
+    # and a live kind DOES reach it (the negative control of the lines above)
+    runner.run_case({"id": "k", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []}}, Spy(),
+                    "demo_ztest_00000000")
+    assert used and used[0] == "chat"
 
 
 @pytest.mark.parametrize("reply,cls", [

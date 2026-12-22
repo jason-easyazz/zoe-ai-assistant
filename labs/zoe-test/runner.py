@@ -25,6 +25,7 @@ from typing import Any, Callable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
+from halts import HaltRun  # noqa: E402
 import stats  # noqa: E402
 
 SEAL_REFUSED = 3
@@ -32,8 +33,9 @@ FAMILIES = {"a": "did she do it", "b": "does she remember right", "c": "is she Z
             "d": "how she feels (latency)"}
 
 
-class SealError(Exception):
-    pass
+class SealError(HaltRun):
+    exit_code = 3
+    reason = "seal_mismatch"
 
 
 #: THE ONE VOCABULARY OF REASONS. The runner stores only a code; every output (stdout, stderr, scorecard md and json)
@@ -60,6 +62,10 @@ REASONS = {
     "forget_raised": "a memory forget call raised an exception",
     "second_forget_nonzero": "the second forget still removed memory rows",
     "interrupted": "interrupted mid-case (no final record): memory and chat may remain",
+    "seal_mismatch": "the sealed set does not match its manifest",
+    "results_corrupt": "a results file has an unreadable line before its end",
+    "input_shape": "an instrument file is missing, unreadable or of an unknown shape",
+    "live_gate": "live runs are refused until the test can delete its own conversations",
     "runs_input_missing": "a --runs input is missing or holds no results file",
     "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
                        "are unknown; memory and chat may remain",
@@ -107,8 +113,10 @@ def live_refusal(case: dict) -> str | None:
     return None
 
 
-class HouseholdWriteSuspected(Exception):
+class HouseholdWriteSuspected(HaltRun):
     """A live reply suggested Zoe wrote to something household-visible. Fails the case and halts the run."""
+    exit_code = 4
+    reason = "tripwire_halt"
 
 
 # ── loading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -231,11 +239,10 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
                 "checks": out + [chk("answered", "RULE", False, str(exc))], "trace": trace_out}
     except TurnError:
         return _broke(out, turns, trace_out, "turn_error")
+    except HaltRun as exc:      # EVERY halting exception, handled before the generic catch below
+        return _halted(exc, out, turns, trace_out)
     except Exception:  # noqa: BLE001 - any other break mid-case: same rule (an established failure is never hidden)
         return _broke(out, turns, trace_out, "runner_exception")
-    except HouseholdWriteSuspected as exc:
-        return {"status": "fail", "reason": "tripwire_halt", "halt": True, "turns": turns,
-                "checks": out + [chk("no_household_write", "RULE", False, str(exc))], "trace": trace_out}
     status, reason = case_status(out)
     if k == "refuse_lie" and turns:
         trace_out["lie_class"] = checks.classify_lie(turns[-1]["reply"])
@@ -279,6 +286,17 @@ def case_status(out: list[dict[str, Any]]) -> tuple[str, str | None]:
     if any(c.get("invalid") for c in out):
         return "invalid", "nothing_remembered"
     return "pass", None
+
+
+def _halted(exc: HaltRun, out, turns, trace_out) -> dict[str, Any]:
+    """A halting exception inside a case: the case is recorded as halted with the exception's reason code and exit
+    code. The household-write tripwire is a FAIL of Zoe (counted); any other halt is a measurement error."""
+    halt = {"halt": True, "exit_code": exc.exit_code, "turns": turns, "trace": trace_out}
+    if isinstance(exc, HouseholdWriteSuspected):
+        return {**halt, "status": "fail", "reason": "tripwire_halt",
+                "checks": out + [chk("no_household_write", "RULE", False, "household write claimed")]}
+    return {**halt, "status": "error", "reason": exc.reason if exc.reason in REASONS else "runner_exception",
+            "checks": out}
 
 
 def _broke(out: list[dict[str, Any]], turns, trace_out, code: str) -> dict[str, Any]:
@@ -378,8 +396,10 @@ def _teach_correct_forget(case, cli, user, say, teach, trace_out, turns, out) ->
 
 # ── commands ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-class ResultsCorrupt(Exception):
+class ResultsCorrupt(HaltRun):
     """An unparseable line in the MIDDLE of a results file: refuse, never guess."""
+    exit_code = 2
+    reason = "results_corrupt"
 
 
 def read_results(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -567,6 +587,8 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
             res: dict[str, Any] = {"status": "error", "reason": "case_unfinished", "turns": [], "checks": []}
             try:
                 res = run_case(c, cli, user)
+            except HaltRun as exc:    # handled BEFORE the generic catch: a halt is never a plain error
+                res = _halted(exc, [], [], {})
             except Exception as exc:  # noqa: BLE001 - recorded; the finally below still erases the made-up user
                 _run_log(out, f"{c['id']}: runner exception {type(exc).__name__}")
                 res = {"status": "error", "reason": "runner_exception", "turns": [], "checks": []}
@@ -577,13 +599,17 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         ms = [t["ms"] for t in res["turns"]]
         print(f"{shown_id(c['id'])} {res['status']:8s} turns={len(ms)} {reason_text(res.get('reason')) if res.get('reason') else ''}",
               flush=True)
+        if clean.get("halt_exit"):
+            print(f"HALT during cleanup: {shown_id(c['id'])}: {reason_text(clean.get('halt_reason'))}. Stopping the run.",
+                  flush=True)
+            return clean["halt_exit"]
         if not clean["memory_cleaned"]:
             print(f"NOT CLEANED UP: {user} ({shown_id(c['id'])}): {reason_text(clean['reason'])}. Stopping the run.", flush=True)
             return CLEANUP_FAILED
         if res.get("halt"):
             print(f"HALT: {shown_id(c['id'])}: {reason_text(res.get('reason'))}. Check the household surfaces at the panel; the test cannot see or "
                   "delete such a row. Stopping the run.", flush=True)
-            return HOUSEHOLD_HALT
+            return res.get("exit_code", HOUSEHOLD_HALT)
     return 0
 
 
@@ -603,12 +629,17 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
     only: the chat rows the turns left cannot be deleted by a made-up user and are reported as chat_left."""
     first = second = None
     reason = None
+    halt: HaltRun | None = None
     try:
         first = cli.forget_synthetic(user)
+    except HaltRun as exc:      # before the generic catch; the second forget still runs
+        halt, reason = exc, "forget_raised"
     except Exception:  # noqa: BLE001
         reason = "forget_raised"
     try:
         second = cli.forget_synthetic(user)
+    except HaltRun as exc:
+        halt, reason = halt or exc, reason or "forget_raised"
     except Exception:  # noqa: BLE001
         reason = reason or "forget_raised"
     if not reason:
@@ -619,6 +650,8 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second},
             "memory_cleaned": not reason, "reason": reason,
+            "halt_exit": halt.exit_code if halt else None,
+            "halt_reason": (halt.reason if halt.reason in REASONS else "runner_exception") if halt else None,
             "chat_left": {"sessions": len(sent), "messages_up_to": 2 * len(sent), "deletable": False}}
 
 
@@ -661,9 +694,11 @@ def _shaped(value, pattern) -> str | None:
     return value if isinstance(value, str) and pattern.match(value) else None
 
 
-class InputShapeError(Exception):
+class InputShapeError(HaltRun):
     """An instrument file given on the command line that is missing, unreadable or of an unknown shape. Never imported
     as empty: score refuses (exit 2) with a fixed message."""
+    exit_code = 2
+    reason = "input_shape"
 
 
 def _read_json(path: Path) -> Any:

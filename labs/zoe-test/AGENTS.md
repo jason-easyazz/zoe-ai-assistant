@@ -81,6 +81,11 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 
 ## Work Guidance
 
+- Every push to this lab runs EVERY file under `labs/zoe-test/tests` through the test lane, one file per run; never a
+  chosen subset (a subset missed a regression once). A file the lane could not run is reported NOT RUN, not pushed past.
+- A new exception that must stop a run subclasses `halts.HaltRun`; a new generic `except Exception` handles `HaltRun`
+  first.
+
 - Do not add word patterns to `checks.py` to make a case pass or fail. The RULE checks are deliberately coarse (gross
   failures only; README "RULE checks are coarse"); a new fine-grained need goes to the model judge (ticket 3114), which
   must not be the brain under test.
