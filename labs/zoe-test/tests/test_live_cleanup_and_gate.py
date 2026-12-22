@@ -235,16 +235,17 @@ def test_the_tripwire_still_judges_a_conversation_route_response():
 
 # ── 3. the live gate ───────────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_gate_is_closed_in_code_and_the_off_switch_wins(tmp_path, monkeypatch):
+def test_the_gate_is_open_in_code_and_the_off_switch_wins(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "OFF_SWITCH", tmp_path / "LIVE_OFF")
-    assert live.LIVE_RUNS_OPEN is False and live.gate_refusal() == "live_gate_closed"
+    assert live.LIVE_RUNS_OPEN is True and live.gate_refusal() is None
     (tmp_path / "LIVE_OFF").write_text("")
-    assert live.gate_refusal() == "live_off_switch"
-    monkeypatch.setattr(live, "LIVE_RUNS_OPEN", True)
     assert live.gate_refusal() == "live_off_switch"                  # open in code, switched off by hand
     with pytest.raises(live.LiveRunsRefused) as e:
         live.Client(token="t")
     assert e.value.reason == "live_off_switch"
+    monkeypatch.setattr(live, "LIVE_RUNS_OPEN", False)
+    (tmp_path / "LIVE_OFF").unlink()
+    assert live.gate_refusal() == "live_gate_closed"                 # closing again is the one line
 
 
 def test_control_the_one_line_opener_builds_a_real_client_that_must_preflight(tmp_path, monkeypatch):
@@ -422,3 +423,73 @@ def test_seal_refuses_to_pin_a_retired_set(tmp_path, monkeypatch):
     out = tmp_path / "m.json"
     assert runner.main(["seal", "--sealed", str(sealed), "--manifest", str(out)]) == runner.SEAL_REFUSED
     assert not out.exists()
+
+
+# ── 5. the gate-open PR: residue, plan mode, deploy lock ───────────────────────────────────────────────────────
+
+def test_the_users_row_residue_is_counted_for_every_user_that_sent_a_turn(env):
+    conv = fakeconv.Conversations(Zoe())
+    rc, res, cli = env([dict(UNK), dict(LIE)], conv)
+    assert rc == 0 and [r["cleanup"]["residue"] for r in res] == [{"users_rows": 1, "reason": "users_row_residue"}] * 2
+    assert cli.provisioned == {r["user"] for r in res}
+
+
+def test_control_a_user_that_sent_nothing_leaves_no_counted_residue():
+    conv = fakeconv.Conversations(Zoe())
+    cli = live.Client(token="t", transport=conv, sleep=lambda s: None)
+    u = cli.new_user()
+    assert runner.cleanup_user(cli, u)["residue"] == {"users_rows": 0, "reason": None}
+
+
+def test_the_preflight_counts_its_creator_as_residue(tmp_path, monkeypatch):
+    conv = fakeconv.Conversations(Zoe())
+    verdict, cli = _preflight(conv, tmp_path, monkeypatch)
+    creator = next(w for r, w in conv.log if r == fakeconv.CREATE)
+    assert verdict is None and cli.provisioned == {creator}            # B lists and reads only: no row for it
+
+
+def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, capsys):
+    built = []
+    monkeypatch.setattr(live, "Client", lambda *a, **k: built.append(1))
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    cases = [dict(UNK, salt="3" * 32), dict(LIE, salt="4" * 32),
+             {"id": "x-1", "family": "a", "kind": "list_add", "data": {"say": "add jam to my personal list"},
+              "salt": "5" * 32}]
+    (sealed / "cases.json").write_text(json.dumps(cases))
+    man = tmp_path / "m.json"
+    man.write_text(json.dumps(checks.build_manifest(cases, "t")))
+    out = tmp_path / "out"
+    rc = runner.main(["run", "--plan", "--sealed", str(sealed), "--manifest", str(man), "--out", str(out)])
+    text = capsys.readouterr().out
+    assert rc == 0 and built == [] and not out.exists()                # no client, no user, no file
+    digest = checks.build_manifest(cases, "t")["set_sha256"][:16]
+    assert digest in text and "unknown_fact: run 1, refused 0, turns 1" in text and "list_add: run 0, refused 1" in text
+    assert all(f"{m} {p}" in text for m, p, _w in live.ROUTES) and f"{live.MIN_MEM_MB} MiB" in text
+    assert "who founded" not in text and "Bram" not in text and "jam" not in text        # never case text
+
+
+def test_plan_mode_still_refuses_a_retired_set(tmp_path, capsys):
+    sealed = tmp_path / "s"
+    sealed.mkdir()
+    (sealed / "cases.json").write_text(json.dumps([dict(UNK, salt="6" * 32)]))
+    man = tmp_path / "m.json"
+    m = checks.build_manifest([dict(UNK, salt="6" * 32)], "t")
+    man.write_text(json.dumps({**m, "set_sha256": sorted(runner.RETIRED_SETS)[0]}))
+    assert runner.main(["run", "--plan", "--sealed", str(sealed), "--manifest", str(man), "--out",
+                        str(tmp_path / "o")]) == runner.SEAL_REFUSED
+
+
+def test_a_held_deploy_lock_makes_the_run_wait(tmp_path, monkeypatch):
+    import fcntl
+    lock = tmp_path / "deploy.lock"
+    monkeypatch.setattr(live, "DEPLOY_LOCK", str(lock))
+    assert live.deploy_running() is False                              # control: nobody holds it
+    with open(lock, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)                               # a deploy is moving the live tree
+        assert live.deploy_running() is True
+    assert live.deploy_running() is False
+
+
+def test_the_overnight_overlap_is_a_pause_as_a_whole():
+    assert live.PAUSE_FROM <= live.OVERLAP[0] and live.RESUME_EARLIEST >= live.OVERLAP[1]

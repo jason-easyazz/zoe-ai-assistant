@@ -31,7 +31,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   `RequestRefused`, exit 7). After each case, in a `finally`, the user's MEMORY is erased (forget-synthetic) and its
   CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left; the end of the run lists
   every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
-- **The live gate.** `live.LIVE_RUNS_OPEN` (False) makes the real HTTP client refuse to be built (exit 6); the file
+- **The live gate.** `live.LIVE_RUNS_OPEN` is True (opened 2026-12-22; False makes the real HTTP client refuse to be
+  built, exit 6); the file
   `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every
   case); when open, `runner.preflight` must pass before any live turn (owner-scoped conversations probed between two
   made-up users, then the cleanup self-test; any error refuses). Only an injected test transport skips the build check.
@@ -51,9 +52,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   stays invisible (README, per-store table). Each case's two forgets run in a `finally`; a failed cleanup is listed and
   the run exits non-zero. Pinned by `tests/test_no_household_reach.py` (the runner's own requests) and
   `tests/test_case_and_cleanup_guards.py`.
-- **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, low memory, the overnight
-  backup/export/dreaming window (02:25 until `zoe-dreaming.service` is inactive) and stops at 04:15; it holds
-  `/tmp/zoe-test-lane.lock` per case and the voice-harness lock per turn.
+- **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
+  `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
+  until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case
+  and the voice-harness lock per turn. `run --plan` prints these and sends nothing.
 
 ## Forbidden
 
@@ -64,8 +66,8 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - No sealed case content in any public artefact (repository, PR, issue, comment, log).
 - Never write to anything household-visible: no shared list, the family calendar, notes, reminders, timers, alarms,
   devices, audio or messages. List / calendar / note / reminder cases wait for the private test household.
-- Never open the live gate (`live.LIVE_RUNS_OPEN = True`) except in its own reviewed one-line PR; never make it a
-  setting; never bypass the off switch or `runner.preflight`, and never let a preflight error pass.
+- Never change the live gate (`live.LIVE_RUNS_OPEN`) except in its own reviewed PR; never make it a setting; never
+  let a lab test reach the real box (`tests/conftest.py`); never bypass the off switch or `runner.preflight`, and never let a preflight error pass.
 - Never call a route that is not in `live.ROUTES`, never act as an id the client did not mint, and never delete a
   conversation that the acting made-up user's own listing did not return. Never work around the conversation routes
   with SQL or a new endpoint here.

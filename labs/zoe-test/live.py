@@ -33,6 +33,7 @@ BASE = os.environ.get("ZTEST_BASE", "http://127.0.0.1:8000")
 LIVE_ROOT = Path(os.environ.get("ZTEST_LIVE_ROOT", str(Path.home() / "assistant")))
 USER_RE = re.compile(r"^demo_ztest_[0-9a-f]{8}$")
 LANE_LOCK = "/tmp/zoe-test-lane.lock"
+DEPLOY_LOCK = "/tmp/zoe-deploy.lock"          # held by deploy_live.sh and the CD runner while they move the live tree
 HARNESS_LOCK = "/tmp/zoe-voice-harness.lock"
 NIGHT_BUSY = Path.home() / "assistant/scripts/landing/night_busy.sh"
 
@@ -65,6 +66,21 @@ def busy(kind: str) -> bool:
         return True   # cannot tell = busy
 
 
+def deploy_running() -> bool:
+    """True while a deploy holds /tmp/zoe-deploy.lock (a shared try-lock that fails while it is held exclusively). An
+    unreadable lock counts as running (fail closed). Never blocks, never creates a lock a deploy would wait on long."""
+    try:
+        with open(DEPLOY_LOCK, "a") as lf:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return True
+
+
 def mem_available_mb() -> int:
     for line in open("/proc/meminfo"):
         if line.startswith("MemAvailable"):
@@ -87,7 +103,7 @@ def _min_mem_mb() -> int:
 MIN_MEM_MB = _min_mem_mb()
 HARD_STOP = dt.time(4, 15)
 PAUSE_FROM = dt.time(2, 25)
-RESUME_EARLIEST = dt.time(2, 31)
+RESUME_EARLIEST = dt.time(3, 15)   # the whole backup / export / dreaming overlap (OVERLAP below), not just its start
 OVERLAP = (dt.time(2, 25), dt.time(3, 15))   # backup 02:30, export 02:40, dreaming 02:30 on the live brain
 
 
@@ -121,6 +137,10 @@ def wait_for_quiet(log=print) -> bool:
             continue
         if busy("voice") or busy("test"):
             log("box busy (night_busy voice/test); waiting 60s")
+            time.sleep(60)
+            continue
+        if deploy_running():
+            log("a deploy holds the deploy lock; waiting 60s")
             time.sleep(60)
             continue
         if subprocess.run(["pgrep", "-f", r"[v]oice_regression_probe\.py|[m]easure_voice\.py|[m]easure_tts\.py"],
@@ -213,9 +233,11 @@ def http_transport(method: str, url: str, headers: dict, data: bytes | None, tim
 
 
 #: THE ONE LINE THAT OPENS LIVE RUNS. While False the real HTTP client refuses to be built (`run` exits 6 before any
-#: user or request). Opening it is a deliberate one-line change in its own reviewed PR. Even when open, every run must
-#: first pass `preflight` (conversations owner-scoped, self-cleanup proved) and the manual off switch must be absent.
-LIVE_RUNS_OPEN = False
+#: user or request). Opened 2026-12-22, once the conversation routes were owner-scoped (#3126), reached only through a
+#: verified handle (#3136) and provisioned the caller's row (#3138), and the preflight passed against the REAL routes
+#: (services/zoe-data/tests/test_zoe_test_preflight_postgres.py). Every run still needs the manual off switch absent and
+#: a passing `preflight` before any live turn. Closing again is this one line.
+LIVE_RUNS_OPEN = True
 #: The manual off switch: while this file exists, live runs are refused, whatever LIVE_RUNS_OPEN says. It is checked
 #: when the client is built, by the preflight, and again before every case.
 OFF_SWITCH = Path.home() / ".zoe/zoe-test/LIVE_OFF"
@@ -347,6 +369,9 @@ class Client:
         self.sent_sessions: dict[str, set[str]] = {}    # conversation ids of turns sent, per user
         self.answered_sessions: dict[str, set[str]] = {}  # ... of turns the service answered (they must be listed)
         self.known_conversations: dict[str, set[str]] = {}  # conversation ids this user's own listing (or create) gave
+        #: ids the service may have given a `users` row (a turn sent, a conversation create sent): no route removes one,
+        #: so each is a known, counted residue (reason users_row_residue)
+        self.provisioned: set[str] = set()
         self.fallback_markers = fallback_markers()
 
     def new_user(self) -> str:
@@ -406,6 +431,7 @@ class Client:
     def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
+        self.provisioned.add(user)
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()
@@ -509,6 +535,7 @@ class Client:
         return code == 200 and isinstance(body, dict) and body.get("status") == "ok"
 
     def create_conversation(self, user: str, title: str) -> str | None:
+        self.provisioned.add(self._own(user))
         code, body = self._req("POST", "/api/chat/sessions/", user, {"title": title})
         sid = body.get("session_id") if code == 200 and isinstance(body, dict) else None
         if not isinstance(sid, str) or not re.fullmatch(SID, sid):

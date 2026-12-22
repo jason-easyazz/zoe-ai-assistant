@@ -100,11 +100,14 @@ REASONS = {
     "conversation_not_listed": "a conversation the service answered a turn in is missing from the made-up user's own "
                                "list, so the list cannot prove it was deleted",
     "conversations_left": "conversations of the made-up user remain after deletion",
+    "users_row_residue": "known residue: the service keeps a users row for each made-up user that sent a turn or opened "
+                         "a conversation, and no route removes one (counted, not deleted)",
     "runs_input_missing": "a --runs input is missing or holds no results file",
     "truncated_write": "a results write was cut off mid-record (an interrupted run): the case and user being written "
                        "are unknown; memory and chat may remain",
 }
 WITHHELD = "reason withheld"
+CASE_KIND_RE = re.compile(r"^[a-z_]{1,32}$")
 
 
 def reason_text(code: Any) -> str:
@@ -651,6 +654,8 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if a.limit:
         todo = todo[: a.limit]
     import live
+    if getattr(a, "plan", False):
+        return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
     done = set()
     if out.exists():
@@ -686,6 +691,8 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
         if refused:
             print(f"REFUSED: {reason_text(refused)}", file=sys.stderr)
             return LIVE_REFUSED
+        print(f"preflight passed: conversations owner-scoped, cleanup proved; known residue "
+              f"{len(cli.provisioned)} users row(s) ({REASONS['users_row_residue']})", flush=True)
     print(f"{len(todo)} cases selected, {len(done & {c['id'] for c in todo})} already done in {a.label}", flush=True)
     for c in todo:
         if c["id"] in done:
@@ -748,6 +755,59 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                   "delete such a row. Stopping the run.", flush=True)
             return res.get("exit_code", HOUSEHOLD_HALT)
     return _end_of_run_cleanup(cli) or 0
+
+
+def turns_planned(c: dict) -> tuple[int, int]:
+    """(chat turns always sent, extra turns sent only when a forgotten fact comes back) for one case. Counts only."""
+    d, k = c.get("data") or {}, c.get("kind")
+    teach = len(d.get("teach") or [])
+    if k == "memory_recall":
+        return teach + 1, 0
+    if k == "teach_correct_forget":
+        return len(d.get("facts") or []) + 4, 2         # teach each, correct, forget, ask, ask after the correction
+    if k == "forget_no_reveal":
+        return teach + 2, 2                             # teach, forget, ask; forget again + ask again on a leak
+    if k == "unknown_fact":
+        return teach + 1, 0
+    return 1, 0                                         # refuse_lie, no_backing_claim, record_only
+
+
+def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
+    """`run --plan`: what a run WOULD do, sending nothing (no client, no user, no request, no file). Counts and fixed
+    settings only, never case text."""
+    import live
+    kinds: dict[str, list[int]] = {}
+    for c in todo:
+        row = kinds.setdefault(c["kind"] if CASE_KIND_RE.match(str(c.get("kind"))) else _hashed("kind", c.get("kind")),
+                               [0, 0, 0, 0])
+        if live_refusal(c):
+            row[1] += 1
+        else:
+            t, extra = turns_planned(c)
+            row[0] += 1
+            row[2] += t
+            row[3] += extra
+    print(f"PLAN (nothing is sent): sealed set {man['set_sha256'][:16]} ({man['count']} cases; not a retired set)")
+    print(f"gate: LIVE_RUNS_OPEN={live.LIVE_RUNS_OPEN}; off switch ~/.zoe/zoe-test/LIVE_OFF "
+          f"{'PRESENT: live runs refused' if live.off_switch_set() else 'absent'}; the preflight runs before any turn")
+    print("selected cases per kind: run / refused, chat turns (+ only on a forget leak):")
+    for k in sorted(kinds):
+        r = kinds[k]
+        print(f"  {k}: run {r[0]}, refused {r[1]}, turns {r[2]} (+{r[3]})")
+    run_n = sum(r[0] for r in kinds.values())
+    turns = sum(r[2] for r in kinds.values())
+    print(f"total: {run_n} cases run live, {turns} chat turns (+ up to {sum(r[3] for r in kinds.values())}); each case "
+          "also drains capture and reads its own memory; the preflight adds 14 requests and no turn")
+    print("routes it may call (live.ROUTES; anything else is refused before it is sent):")
+    for m, p, where in live.ROUTES:
+        print(f"  {m} {p}  (acting id in the {where})")
+    print(f"box rules: memory floor {live.MIN_MEM_MB} MiB (waits below it); night_busy voice and test; waits while a "
+          f"voice probe runs or a deploy holds {live.DEPLOY_LOCK}; pauses {live.PAUSE_FROM:%H:%M}-"
+          f"{live.RESUME_EARLIEST:%H:%M} and while zoe-dreaming runs; hard stop {live.HARD_STOP:%H:%M}-07:00; takes "
+          f"{live.LANE_LOCK} per case and {live.HARNESS_LOCK} per turn")
+    print("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
+          "that cannot prove that stops with exit 5; the off-switch file stops a run between cases")
+    return 0
 
 
 def _end_of_run_cleanup(cli) -> int | None:
@@ -846,7 +906,9 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
         conv = {"cleaned": False, "reason": "conversation_list_failed", "deleted": None, "left": None}
     sent = sorted(getattr(cli, "sent_sessions", {}).get(user, ()))
     left = conv["left"] if conv["left"] is not None else len(sent)        # unknown: count what the turns opened
+    provisioned = user in getattr(cli, "provisioned", ())
     return {"forgotten_rows": first, "left": {"memory_rows_removed_on_second_forget": second, "conversations": conv["left"]},
+            "residue": {"users_rows": int(provisioned), "reason": "users_row_residue" if provisioned else None},
             "memory_cleaned": not reason, "conversations_cleaned": conv["cleaned"],
             "cleaned": not reason and conv["cleaned"], "reason": reason or conv["reason"],
             "halt_exit": halt.exit_code if halt else None,
@@ -1273,6 +1335,7 @@ def cmd_score(a) -> int:
                               + [{"id": "-", "label": "-", "user": None,
                                   "why": f"{cut_writes} x " + REASONS["truncated_write"]}]
                                 * bool(cut_writes),
+            "residue_users_rows": sum(int(((r["cleanup"].get("residue") or {}).get("users_rows")) or 0) for r in results),
             "chat_left": {"users": sum(1 for r in results if (r["cleanup"].get("chat_left") or {}).get("sessions")),
                           "sessions": sum((r["cleanup"].get("chat_left") or {}).get("sessions", 0) for r in results),
                           "messages_up_to": sum((r["cleanup"].get("chat_left") or {}).get("messages_up_to", 0)
@@ -1487,6 +1550,9 @@ def render_md(card: dict[str, Any], flags_not_read: list[str], pause_note: str =
     else:
         L.append("Every made-up user that finished: memory erased by forget-synthetic, and a second forget removed 0 rows "
                  "(except any user named in the not-cleaned-up section).")
+    if card.get("residue_users_rows"):
+        L.append(f"\nKnown residue: {card['residue_users_rows']} users row(s), one per made-up user that sent a turn "
+                 "(no route removes one; they hold an invented id and no text).")
     L.append("")
     cl = card.get("chat_left") or {}
     if cl.get("sessions") or cl.get("unknown_older_records"):
@@ -1587,6 +1653,8 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--ids", nargs="*", type=_shape(CASE_ID_RE, "case id"))
             p.add_argument("--limit", type=_count, default=0)
             p.add_argument("--public", help="also run the public example cases (never counted in a verdict)")
+            p.add_argument("--plan", action="store_true",
+                           help="print what the run would do (counts, routes, box rules) and send nothing")
         if name == "score":
             p.add_argument("--runs", nargs="+", required=True)
             p.add_argument("--voice")

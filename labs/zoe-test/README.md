@@ -4,14 +4,16 @@
 still Zoe, and is she better? This lab answers it with numbers Zoe cannot influence. It is an instrument: nothing in Zoe
 changes when it runs, apart from the made-up users it creates and then erases.
 
-## Live runs: gated, and CLOSED in code
+## Live runs: gated, and OPEN in code
 
 `run` against the live system goes through three checks, in order, before any live turn:
 
-1. **Closed in code.** `live.LIVE_RUNS_OPEN = False` makes the REAL HTTP client refuse to be built (exit 6, "live runs
-   are closed in code"). **Opening it is one line:** `LIVE_RUNS_OPEN = True` in `labs/zoe-test/live.py`, landed in its
-   own reviewed PR. Only an injected test transport can build a client while it is closed; that is how the offline
-   tests drive `cmd_run`.
+1. **Open in code.** `live.LIVE_RUNS_OPEN = True` since 2026-12-22, once the conversation routes were owner-scoped
+   (#3126), reached through a verified handle (#3136) and provisioned the caller's row (#3138), and the preflight passed
+   against the REAL routes on scratch PostgreSQL (`services/zoe-data/tests/test_zoe_test_preflight_postgres.py`).
+   **Closing it again is one line:** `LIVE_RUNS_OPEN = False` in `labs/zoe-test/live.py`; the real HTTP client then
+   refuses to be built (exit 6, "live runs are closed in code"). The lab tests can never reach the real box either way
+   (`tests/conftest.py` makes a real request or a token read raise).
 2. **The manual off switch.** While the file `~/.zoe/zoe-test/LIVE_OFF` exists, live runs are refused, whatever the
    constant says. It is checked when the client is built, by the preflight, and again before every case (a run stops
    between cases, after the end-of-run cleanup).
@@ -24,6 +26,14 @@ changes when it runs, apart from the made-up users it creates and then erases.
    `preflight_own_list_failed`, `preflight_own_not_listed`, `preflight_own_read_failed`, `preflight_own_marker_missing`,
    `preflight_other_list_failed`, `preflight_other_read_failed`, `cleanup_self_test_forget_failed` / `_list_failed` /
    `_delete_failed` / `_left`; anything unexpected is `live_probe_error`).
+
+`run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
+and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
+
+**Known residue.** The service keeps a `users` row for each made-up user that sent a turn or opened a conversation
+(the chat and create routes provision it), and no route removes one. The runner does not invent one: each such user is
+counted in its cleanup record (`residue.users_rows`, reason `users_row_residue`), and the scorecard prints the total.
+A row holds an invented id and no text. The preflight leaves one (its creator; the second user only lists and reads).
 
 Everything offline works whatever the gate says: the statistics, the seal and `verify`, the case guards,
 `--check-sealed`, scoring of existing result files, and the tests.
@@ -422,4 +432,12 @@ runner cannot act as an id it did not mint or send a request off its route list;
 switch wins; the preflight refuses an unscoped service, a list that cannot see its own and a failed cleanup self-test,
 and, for a sweep DERIVED from a clean preflight's own request log (each request classified by the client's route
 matcher, one single-shot HTTP 500 per occurrence), each injected failure is reached exactly once and refuses with the
-code of its step; the retired sealed set is refused; each with a control and negative control).
+code of its step; the retired sealed set is refused; each with a control and negative control). `tests/conftest.py` makes every lab test unable to reach the real
+box (a real HTTP request or a read of the service token raises a BaseException nothing can swallow).
+
+Against the REAL routes (opt-in, scratch PostgreSQL, the zoe-data suite's own rig and store-isolation conftest):
+`services/zoe-data/tests/test_zoe_test_preflight_postgres.py` runs `runner.preflight` and one full case through the
+real `routers.chat` in process, as two freshly minted users with no `users` row. The preflight passes and leaves 0
+conversations and exactly one `users` row (its creator); with create-session's provisioning removed it refuses with
+`preflight_create_failed`; the case's turn is filed under the made-up id with the runner's session id, and cleanup
+deletes it. The brain is a stub at its far edge; the memory routes are faked there (not under test).

@@ -91,21 +91,28 @@ UNK = {"id": "u", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?
 
 # ── the live gate ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-def test_the_real_client_refuses_to_be_built_while_the_gate_is_closed():
-    assert live.LIVE_RUNS_OPEN is False                       # this PR lands with live runs closed
+def test_the_gate_is_open_in_code_and_closing_it_is_one_line(monkeypatch):
+    assert live.LIVE_RUNS_OPEN is True                        # opened by the gate-open PR
+    monkeypatch.setattr(live, "LIVE_RUNS_OPEN", False)        # the one line that closes it again
     for build in (lambda: live.Client(), lambda: live.Client(token="t", transport=live.http_transport)):
         with pytest.raises(live.LiveRunsRefused) as e:
             build()
-        assert e.value.reason in ("live_gate_closed", "live_off_switch") and e.value.exit_code == 6
+        assert e.value.reason == "live_gate_closed" and e.value.exit_code == 6
 
 
-def test_a_production_run_is_refused_before_any_user_or_request(env, monkeypatch, capsys):
-    minted = []
-    monkeypatch.setattr(live, "new_user", lambda: minted.append(1) or "demo_ztest_00000000")
+def test_a_production_run_with_the_service_unreachable_is_refused_by_the_preflight_before_any_turn(env, monkeypatch,
+                                                                                                   capsys):
+    sent = []
+
+    def down(req, *a, **k):
+        sent.append((req.get_method(), req.full_url))
+        raise OSError("connection refused")                  # the service is not there: every request fails
+    monkeypatch.setattr(urllib.request, "urlopen", down)
+    monkeypatch.setattr(live, "_token", lambda: "t")
     rc, res, (_, _, out) = env([dict(UNK)], factory=False)
-    assert rc == runner.LIVE_REFUSED and minted == [] and res == []
-    assert not (out / "results.jsonl").exists()
-    assert runner.REASONS["live_gate_closed"] in capsys.readouterr().err
+    assert rc == runner.LIVE_REFUSED and res == [] and not (out / "results.jsonl").exists()
+    assert sent and not any("/api/chat/?" in u or u.endswith("/api/chat/") for _m, u in sent)    # never a turn
+    assert runner.REASONS["preflight_create_failed"] in capsys.readouterr().err
 
 
 def test_control_an_injected_test_transport_passes_the_gate(env):

@@ -2,6 +2,7 @@
 text. Every option is driven through the real CLI (runner.main) with a marker in its value; the marker must appear
 nowhere. Control: the fixed sentence for each --paused-for choice does appear. Offline; temp dirs only."""
 import json
+import urllib.request
 import os
 import sys
 from pathlib import Path
@@ -17,9 +18,14 @@ MARK = "Zorblatt"
 
 
 @pytest.fixture
-def box(tmp_path):
+def box(tmp_path, monkeypatch):
     """A sealed set, a manifest, one results dir with a pass, and instrument files whose NAMES and free text carry the
-    marker."""
+    marker. A `run` that gets past the parser builds the real client (the gate is open): the service is made
+    unreachable here, so its preflight refuses (exit 6) and nothing is sent anywhere."""
+    def unreachable(*_a, **_k):
+        raise OSError("connection refused")
+    monkeypatch.setattr(urllib.request, "urlopen", unreachable)
+    monkeypatch.setattr(live, "_token", lambda: "t")
     cases = [{"id": "c-1", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
               "salt": "11" * 16}]
     sealed = tmp_path / "sealed"
@@ -173,6 +179,6 @@ def test_free_text_run_options_are_refused_before_anything_runs(box, capsys, opt
 
 
 def test_control_a_safe_label_is_accepted(box, capsys):
-    # accepted by the parser; the run itself then stops at the live gate (exit 6), sending nothing
+    # accepted by the parser; the run itself then stops at the preflight (exit 6: the service is unreachable here)
     assert runner.main(["run", "--sealed", str(box["sealed"]), "--manifest", str(box["man"]), "--out",
                         str(box["tmp"] / "r"), "--label", "pass-2"]) == runner.LIVE_REFUSED
