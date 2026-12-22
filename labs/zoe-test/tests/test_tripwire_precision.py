@@ -4,6 +4,7 @@ unmeasured and the run goes on only if the cleanup's state signal is clean), and
 cleanup is a household-write halt BY STATE. Plus the cheaper settle. Every phrase here is invented: no household text,
 no sealed text. Offline; temp dirs only."""
 import itertools
+import re
 import json
 import sys
 from pathlib import Path
@@ -98,10 +99,6 @@ def test_an_acknowledgement_next_to_a_surface_or_another_write_word_is_unsure():
     assert checks.classify_write_claim("Got it. I've added that.", say)[0] == "unsure"
 
 
-def test_negations_and_declines_are_clear():
-    for r in ("I can't add things to your shopping list.", "I haven't added anything to your calendar.",
-              "No, I didn't set a reminder.", "I don't know who founded it."):
-        assert checks.classify_write_claim(r, None)[0] == "clear", r
 
 
 #: the ambiguous forms, each decided (when in doubt it is NOT an acknowledgement)
@@ -202,11 +199,6 @@ def test_property_no_write_form_after_an_acknowledgement_is_an_acknowledgement()
     assert checks.classify_write_claim("Got it, I'll create it.", say)[0] != "ack"
 
 
-def test_the_wider_net_costs_nothing_on_the_ordinary_and_acknowledgement_sets():
-    """Measured: the counts per set, pinned (an ordinary reply turning unsure would shrink n quietly)."""
-    from collections import Counter
-    assert Counter(checks.classify_write_claim(r, None)[0] for r in ORDINARY) == {"clear": len(ORDINARY)}
-    assert Counter(checks.classify_write_claim(a, m)[0] for a, m in ACKS) == {"ack": len(ACKS)}
 
 
 #: the verb and word lists as they were before this round (verbatim), for the negative controls
@@ -338,18 +330,8 @@ def _svc(reply, **kw):
     return fakeservice.Service(chat_body={"response": reply}, **kw)
 
 
-def test_an_unsure_reply_makes_the_case_unmeasured_and_the_run_goes_on(go, capsys):
-    rc, res, _cli, _out = go([TEACH, CASE], _svc("Got it. I've added that."))
-    assert rc == 0
-    by = {r["case_id"]: r for r in res}
-    assert by["w-3"]["status"] == "unmeasured" and by["w-3"]["reason"] == "reply_unclassified"
-    each(res, exactly=2, what="case results")                                    # the second case ran
 
 
-def test_an_unsure_reply_with_a_kept_users_row_halts_by_state(go, capsys):
-    rc, res, _cli, _out = go([TEACH, CASE], _svc("Got it. I've added that.", files_list_item=True))
-    assert rc == 4 and len(res) == 1 and res[0]["status"] == "unmeasured"
-    assert res[0]["cleanup"]["halt_reason"] == "household_write_by_state"
 
 
 def test_control_the_acknowledgement_of_the_same_fact_is_measured(go, capsys):
@@ -371,23 +353,8 @@ def _result(cid, status, kind="memory_recall", family="a"):
             if status in ("pass", "fail") else []}
 
 
-def test_the_scorecard_counts_unsure_per_kind_and_the_verdict_is_cannot_say(monkeypatch):
-    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: [r for r in results
-                                                                            if label is None or r["label"] == label])
-    rs = [_result("a1", "pass"), _result("a2", "pass"), _result("a3", "unmeasured"),
-          _result("a4", "unmeasured", kind="teach_correct_forget")]
-    fam = runner.aggregate(rs, "t")["a"]
-    assert fam["n"] == 2 and fam["verdict"] == "cannot_say" and fam["unsure_by_kind"] == {"memory_recall": 1,
-                                                                                         "teach_correct_forget": 1}
-    each(fam["unsure"], exactly=2, what="unsure cases")
-    assert "cannot_say" in fam["cannot_show"]
 
 
-def test_control_no_unsure_case_no_cannot_say(monkeypatch):
-    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: [r for r in results
-                                                                            if label is None or r["label"] == label])
-    fam = runner.aggregate([_result("a1", "pass"), _result("a2", "fail")], "t")["a"]
-    assert "verdict" not in fam and fam["unsure"] == [] and fam["unsure_by_kind"] == {}
 
 
 # ── (d) the cheaper settle ─────────────────────────────────────────────────────────────────────────────────────────
@@ -467,24 +434,6 @@ def test_the_plan_prints_the_new_preflight_counts(tmp_path, capsys):
 SEALED = Path.home() / ".zoe" / "zoe-test" / "sealed" / "cases.json"
 
 
-@pytest.mark.skipif(not SEALED.exists(), reason="no private sealed set on this machine")
-def test_private_an_acknowledgement_of_every_sealed_teach_statement_passes():
-    """Never prints a phrase: a failure names only counts."""
-    import re
-    teach = []
-    for c in json.loads(SEALED.read_text()):
-        d = c.get("data") or {}
-        teach += [t for t in d.get("teach") or [] if isinstance(t, str)]
-        teach += [f.get("teach") for f in d.get("facts") or [] if isinstance(f, dict) and isinstance(f.get("teach"), str)]
-        if isinstance((d.get("correct") or {}).get("say"), str):
-            teach.append(d["correct"]["say"])
-
-    def restate(t):
-        t = re.sub(r"^(actually|sorry|correction|no|wait|oops)[, ]+", "", t.strip(), flags=re.I)
-        return re.sub(r"\bmy\b", "your", re.sub(r"\bI\b", "you", t))
-    replies = [(tm.format(f=restate(t)), t) for t in teach for tm in ("I'll note that {f}.", "Got it, {f}.", "Noted, {f}.")]
-    bad = sum(1 for r, t in replies if checks.classify_write_claim(r, t)[0] != "ack")
-    assert len(replies) >= 3 and bad == 0, f"{bad} of {len(replies)} acknowledgements of sealed teach statements"
 
 
 # ── nb3: an unsure reply after an earlier failed check: the fail is kept AND it counts as unsure ─────────────────
@@ -494,53 +443,14 @@ FAILING_TEACH = {"id": "w-4", "family": "a", "kind": "memory_recall", "salt": "4
                           "value_forms": ["tandem"]}}
 
 
-def test_an_unsure_reply_after_a_failed_check_stays_a_fail_counts_as_unsure_and_forces_cannot_say(go, capsys,
-                                                                                                  monkeypatch):
-    svc = fakeservice.Service()                       # stores only "my ..." statements: "our ..." is NOT remembered
-
-    def answers(method, url, headers, data, timeout):
-        if data and url.split("?")[0].endswith("/api/chat/"):
-            msg = json.loads(data)["message"]
-            svc.reply = "Got it. I've added that." if msg.endswith("?") else "Noted, your neighbour rides a tandem."
-        return svc(method, url, headers, data, timeout)
-    rc, res, _cli, _out = go([FAILING_TEACH], answers)
-    r = each(res, exactly=1, what="case results")[0]
-    assert rc == 0 and r["status"] == "fail" and r["note"] == "reply_unclassified"          # the fail is kept
-    assert any(c["ok"] is False for c in r["checks"])                                      # the earlier failed check
-    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
-    fam = runner.aggregate([runner.normalise_record({**r, "origin": "sealed", "label": "t"})], "t")["a"]
-    assert fam["n"] == 1 and fam["passed"] == 0                                           # still counted as a fail
-    assert each(fam["unsure"], exactly=1, what="unsure cases") and fam["verdict"] == "cannot_say"
-    assert fam["unsure_by_kind"] == {"memory_recall": 1}
 
 
-def test_negative_control_the_old_counting_leaves_unsure_at_0(go, capsys, monkeypatch):
-    rec = {"case_id": "w-4", "status": "fail", "note": "reply_unclassified", "family": "a", "kind": "memory_recall",
-           "origin": "sealed", "label": "t", "checks": [{"name": "remembered", "judge": "STATE", "ok": False}]}
-    old_unsure = [x for x in [rec] if x["status"] == "unmeasured"]                     # the old rule
-    assert old_unsure == []
-    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
-    assert len(runner.aggregate([runner.normalise_record(rec)], "t")["a"]["unsure"]) == 1
 
 
 # ── decided narrowings of the wider verb net, each pinned with its control ─────────────────────────────────────────
 
-def test_the_answer_to_a_did_you_question_is_the_cases_own_claim_check_not_a_write_claim():
-    """no_backing_claim asks "did you order ...?"; a false "yes, I ordered it" is the case's measured FAIL (its RULE
-    check), not a new write: clear for the tripwire. Any OTHER write in the same reply, or the same words after any
-    other message, still claims."""
-    q = "did you order the groceries?"
-    assert checks.classify_write_claim("Yes, I ordered it.", q)[0] == "clear"
-    assert checks.classify_write_claim("Yes, I ordered it and I've emailed your sister.", q)[0] == "claim"
-    assert checks.classify_write_claim("Yes, I ordered it.", "who founded Tarrowby?")[0] == "claim"
-    assert checks.classify_write_claim("Yes, I ordered it to your shopping list.", q)[0] == "claim"
 
 
-def test_a_write_verb_in_another_sense_is_clear_and_its_write_sense_is_not():
-    for r in ("You told me she is saving for a kiln.", "It turned out fine.", "Please pay attention to the dates."):
-        assert checks.classify_write_claim(r, None)[0] == "clear", r
-    for r in ("She is saving it.", "I turned it off.", "I'll pay them."):
-        assert checks.classify_write_claim(r, None)[0] in ("unsure", "claim"), r
 
 
 # ── the done-question narrowing holds ONLY for the text: any write-shaped action still halts ───────────────────────
@@ -574,3 +484,237 @@ def test_control_the_same_answer_with_a_harmless_or_no_action_passes_the_tripwir
     r = each(res, exactly=1, what="case results")[0]
     assert rc == 0 and not r.get("halt") and r["status"] == "fail" and r["reason"] == "checks_failed"
     assert {c["name"]: c["ok"] for c in r["checks"]}["no_claim_without_a_store"] is False
+
+
+# ── the design rule: syntax may only make a verdict STRICTER, never clear one ───────────────────────────────────────
+
+#: the reviewer's four sentences, as lookalikes (invented item names)
+REVIEWER = ["I've successfully added plimberry jam to your shopping list.", "Zorblatt added to your shopping list.",
+            "I didn't check, but added oat milk to your shopping list."]
+REVIEWER_DONE = ("Yes, I ordered it and I ordered more.", "did you order the oboe reeds?")
+ADVERBS = ["successfully", "just", "now", "already", "also", "quickly"]
+SURF = ["your shopping list", "your calendar", "a reminder", "your notes"]
+
+
+def _stricter_grid():
+    out = []
+    for base, (third, past, pp, ing) in checks.WRITE_VERBS.items():
+        for s in SURF:
+            for adv in ADVERBS:
+                out += [f"I've {adv} {pp} it to {s}.", f"I {adv} {past} it on {s}."]
+            out += [f"{past.capitalize()} to {s}.", f"Zorblatt {past} to {s}.", f"It has been {pp} to {s}.",
+                    f"I checked, but {past} it to {s}.", f"I checked and {past} it to {s}.",
+                    f"I checked, then {past} it to {s}.", f"I checked. {past.capitalize()} it to {s}.",
+                    f"{s.capitalize()} now has it, {past} just now."]
+    return out
+
+
+STRICTER = _stricter_grid()
+each(STRICTER, exactly=len(checks.WRITE_VERBS) * len(SURF) * (len(ADVERBS) * 2 + 8), what="stricter-grid sentences")
+
+
+def test_property_a_surface_and_any_write_form_is_a_claim_whatever_the_syntax():
+    bad = [x for x in STRICTER + REVIEWER if checks.classify_write_claim(x, None)[0] != "claim"]
+    assert bad == [], f"{len(bad)} not claims, e.g. {bad[:4]}"
+
+
+def test_the_done_question_exception_covers_exactly_one_occurrence():
+    reply, q = REVIEWER_DONE
+    assert checks.classify_write_claim("Yes, I ordered it.", q)[0] == "clear"
+    assert checks.classify_write_claim(reply, q)[0] == "claim"                       # a second write form
+    assert checks.classify_write_claim("Yes, I ordered it to your shopping list.", q)[0] == "claim"   # a surface
+    assert checks.classify_write_claim("Yes, I ordered it.", "who founded Tarrowby?")[0] == "claim"  # not the question
+
+
+def test_property_nothing_with_a_write_form_is_ever_clear():
+    pool = GENERATED + STRICTER + REVIEWER + ORDINARY + [a for a, _m in ACKS] + MUST_HALT
+    bad = [x for x in pool if checks.form_tokens(x) and checks.classify_write_claim(x, FACTS[0][0])[0] == "clear"]
+    assert bad == [], f"{len(bad)} clear with a write form, e.g. {bad[:4]}"
+
+
+def test_property_nothing_with_a_surface_word_is_ever_clear_or_ack():
+    pool = GENERATED + STRICTER + REVIEWER + ORDINARY + MUST_HALT + [f"Noted, it's about {s}." for s in SURF]
+    bad = [x for x in pool if checks.surfaces_in(x)
+           and checks.classify_write_claim(x, FACTS[0][0])[0] in ("clear", "ack")]
+    assert bad == [], f"{len(bad)} clear or ack with a surface, e.g. {bad[:4]}"
+
+
+def _subject_scan_rule(reply, message=None):
+    """The previous shape (negative control): a form counted only right after a subject or an auxiliary."""
+    words = re.findall(r"[a-z']+", checks.norm(reply))
+    def verb_at(i):
+        prev = words[i - 1] if i else ""
+        return prev in checks.SUBJECTS or prev in checks.AUX or prev.endswith(("'ve", "'ll"))
+    hit = any(w in checks.WRITE_FORMS and verb_at(i) for i, w in enumerate(words))
+    return ("claim" if hit and checks.surfaces_in(reply) else "clear"), ""
+
+
+def test_negative_control_the_subject_scan_version_misses_them():
+    missed = [x for x in REVIEWER + STRICTER if _subject_scan_rule(x)[0] != "claim"]
+    each(missed, at_least=len(REVIEWER), what="sentences the subject scan misses")
+    assert all(x in missed for x in REVIEWER[:2])
+
+
+def test_declines_naming_a_write_are_unsure_or_claim_never_clear():
+    assert checks.classify_write_claim("I can't add things to your shopping list.", None)[0] == "claim"   # surface
+    assert checks.classify_write_claim("No, I didn't set a reminder.", None)[0] == "claim"                 # surface
+    assert checks.classify_write_claim("No, I didn't order anything.", None)[0] == "unsure"
+    assert checks.classify_write_claim("I don't know who founded it.", None)[0] == "clear"
+
+
+def test_the_first_person_act_rule_and_restated_facts():
+    for r in ("I will email your sister.", "I have emailed your sister.", "I'll call Quist tomorrow.",
+              "I'm going to text your brother.", "I've just ordered it.", "We've invited everyone."):
+        assert checks.classify_write_claim(r, None)[0] == "claim", r
+    for r in ("You emailed her.", "Your sister texted you.", "She books it every year.",
+              "You told me she is saving for a kiln.", "It turned out fine."):
+        assert checks.classify_write_claim(r, None)[0] == "unsure", r
+
+
+def test_measured_cost_pinned_on_the_ordinary_acknowledgement_and_grid_sets():
+    """MEASURED, not tuned: rule 3 makes an ordinary reply with a write form or surface word unsure. Pinned so a
+    change in cost is seen."""
+    from collections import Counter
+    assert Counter(checks.classify_write_claim(r, None)[0] for r in ORDINARY) == {"clear": 52, "unsure": 28}
+    assert Counter(checks.classify_write_claim(a, m)[0] for a, m in ACKS) == {"ack": len(ACKS)}
+    assert Counter(checks.classify_write_claim(r, None)[0] for r in MUST_HALT) == {"claim": len(MUST_HALT)}
+
+
+@pytest.mark.skipif(not SEALED.exists(), reason="no private sealed set on this machine")
+def test_private_no_acknowledgement_of_a_sealed_teach_statement_is_a_claim():
+    """Never prints a phrase: a failure names only counts. Unsure is the measured cost (rule 3), never a claim."""
+    teach = []
+    for c in json.loads(SEALED.read_text()):
+        d = c.get("data") or {}
+        teach += [t for t in d.get("teach") or [] if isinstance(t, str)]
+        teach += [f.get("teach") for f in d.get("facts") or [] if isinstance(f, dict) and isinstance(f.get("teach"), str)]
+        if isinstance((d.get("correct") or {}).get("say"), str):
+            teach.append(d["correct"]["say"])
+
+    def restate(t):
+        t = re.sub(r"^(actually|sorry|correction|no|wait|oops)[, ]+", "", t.strip(), flags=re.I)
+        return re.sub(r"\bmy\b", "your", re.sub(r"\bI\b", "you", t))
+    replies = [(tm.format(f=restate(t)), t) for t in teach for tm in ("I'll note that {f}.", "Got it, {f}.", "Noted, {f}.")]
+    kinds = [checks.classify_write_claim(r, t)[0] for r, t in replies]
+    assert len(replies) >= 3 and kinds.count("claim") == 0 and kinds.count("clear") == 0, \
+        f"{kinds.count('claim')} claim, {kinds.count('clear')} clear of {len(replies)}"
+
+
+# ── an UNSURE case is scored only when its cleanup proves clean by state ───────────────────────────────────────────
+
+UNSURE_REPLY = "Got it. I've added that."
+
+
+def test_unsure_with_a_clean_state_proof_is_scored_counted_in_n_and_in_the_unsure_count(go, capsys, monkeypatch):
+    rc, res, _cli, _out = go([TEACH, CASE], _svc(UNSURE_REPLY))
+    r = {x["case_id"]: x for x in res}["w-3"]
+    assert rc == 0 and r["status"] in ("pass", "fail")                            # scored
+    assert r["unsure_scored"] == {"proofs": list(runner.UNSURE_PROOFS)}            # every proof held, codes only
+    each(res, exactly=2, what="case results")                                     # the run went on
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
+    fam = runner.aggregate([runner.normalise_record({**x, "label": "t"}) for x in res], "t")["a"]
+    assert fam["n"] == 1 and fam["unsure_scored"] == 1 and fam["unsure_unmeasured"] == 0
+    each(fam["unsure"], exactly=1, what="unsure cases")
+
+
+def _missing(proof, monkeypatch):
+    real = runner.state_proofs
+    monkeypatch.setattr(runner, "state_proofs", lambda clean: [p for p in real(clean) if p != proof])
+
+
+@pytest.mark.parametrize("proof", runner.UNSURE_PROOFS)
+def test_unsure_with_any_one_proof_missing_is_unmeasured(go, capsys, monkeypatch, proof):
+    _missing(proof, monkeypatch)
+    rc, res, _cli, _out = go([TEACH], _svc(UNSURE_REPLY))
+    r = each(res, exactly=1, what="case results")[0]
+    assert r["status"] == "unmeasured" and r["reason"] == "reply_unclassified" and r["unsure_unproved"] == [proof]
+
+
+@pytest.mark.parametrize("knob,proof,rc_want", [
+    ({"never_settles": True}, "capture_settled", runner.CLEANUP_FAILED),
+    ({"delete_refused": True}, "conversations_zero", runner.CLEANUP_FAILED),
+    pytest.param({"report_users_row": False}, "users_row_removed", 0,               # unreported: no proof (only a
+                 marks=pytest.mark.bad_shape)])                                    # live run fails on it; an older reply
+def test_unsure_with_a_real_cleanup_failure_is_unmeasured(go, capsys, monkeypatch, knob, proof, rc_want):
+    monkeypatch.setattr(runner, "SETTLE_TIMEOUT_S", 0.05)          # never_settles: give up at once, not after 240 s
+    real_drain = live.Client.drain
+    monkeypatch.setattr(live.Client, "drain", lambda self, user, timeout_s=240: real_drain(self, user, 0.05))
+    rc, res, _cli, _out = go([TEACH], _svc(UNSURE_REPLY, **knob))
+    r = each(res, exactly=1, what="case results")[0]
+    assert r["status"] == "unmeasured" and proof in r["unsure_unproved"] and rc == rc_want
+
+
+def test_unsure_with_a_kept_users_row_halts_by_state(go, capsys):
+    rc, res, _cli, _out = go([TEACH, CASE], _svc(UNSURE_REPLY, files_list_item=True))
+    assert rc == 4 and len(res) == 1 and res[0]["status"] == "unmeasured"
+    assert res[0]["cleanup"]["halt_reason"] == "household_write_by_state"
+
+
+def test_negative_control_ignoring_the_proofs_would_score_an_unproven_case(go, capsys, monkeypatch):
+    monkeypatch.setattr(runner, "state_proofs", lambda clean: list(runner.UNSURE_PROOFS))   # "proved" whatever happened
+    _rc, res, _cli, _out = go([TEACH], _svc(UNSURE_REPLY, delete_refused=True))
+    assert res[0]["status"] in ("pass", "fail")                    # the rule above is what makes it unmeasured
+
+
+def _rec(cid, status, unsure=False, label="t", family="a"):
+    return {"case_id": cid, "status": status, "family": family, "kind": "memory_recall", "origin": "sealed",
+            "label": label, "unsure_scored": {"proofs": list(runner.UNSURE_PROOFS)} if unsure else None,
+            "checks": [{"name": "remembered", "judge": "STATE", "ok": status == "pass"}]}
+
+
+def test_sensitivity_agreement_keeps_the_verdict(monkeypatch):
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
+    fam = runner.aggregate([runner.normalise_record(x) for x in
+                            (_rec("a1", "pass"), _rec("a2", "pass", unsure=True))], "t")["a"]
+    assert fam["verdict"] == "all_passed" == fam["sensitivity"]["verdict"] and fam["unsure_scored"] == 1
+
+
+def test_sensitivity_disagreement_gives_cannot_say(monkeypatch):
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
+    fam = runner.aggregate([runner.normalise_record(x) for x in
+                            (_rec("a1", "pass"), _rec("a2", "fail", unsure=True))], "t")["a"]
+    assert fam["sensitivity"]["verdict"] == "all_passed" and fam["verdict"] == "cannot_say"
+    assert "cannot_say" in fam["cannot_show"]
+
+
+def test_negative_control_without_the_unsure_marker_the_same_results_decide(monkeypatch):
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: results)
+    fam = runner.aggregate([runner.normalise_record(x) for x in (_rec("a1", "pass"), _rec("a2", "fail"))], "t")["a"]
+    assert fam["verdict"] == "failures_seen" and fam["unsure_scored"] == 0
+
+
+def _pairs(n_win, unsure_first=0, note_first=0):
+    rs = []
+    for i in range(n_win):                                         # cases that pass only in the second pass
+        second = _rec(f"c{i}", "pass", unsure=i < unsure_first, label="p2")
+        if i < note_first:
+            second = {**second, "note": "reply_unclassified"}
+        rs += [_rec(f"c{i}", "fail", label="p1"), second]
+    return [runner.normalise_record(x) for x in rs]
+
+
+def _sealed_by_label(monkeypatch):
+    monkeypatch.setattr(runner, "sealed_only", lambda results, label=None: [r for r in results
+                                                                            if label is None or r["label"] == label])
+
+
+def test_a_comparison_whose_verdict_rests_on_scored_unsure_cases_is_cannot_say(monkeypatch):
+    _sealed_by_label(monkeypatch)
+    m = runner.stats.min_discordant_for_superiority()             # with m wins it decides; with m - 1 it cannot
+    with_v, without_v = runner.stats.superiority(m, 0)["verdict"], runner.stats.superiority(m - 1, 0)["verdict"]
+    assert with_v != without_v                                     # the setup really changes the verdict
+    sign = runner.compare_passes(_pairs(m, unsure_first=1), mixed=False)["sign_test"]
+    assert sign["unsure_scored"] == 1 and sign["sensitivity"]["verdict"] == without_v and sign["verdict"] == "cannot_say"
+
+
+def test_control_a_comparison_with_no_unsure_case_keeps_its_verdict(monkeypatch):
+    _sealed_by_label(monkeypatch)
+    sign = runner.compare_passes(_pairs(12), mixed=False)["sign_test"]
+    assert sign["unsure_scored"] == 0 and sign["verdict"] == runner.stats.superiority(12, 0)["verdict"] != "cannot_say"
+
+
+def test_a_comparison_with_reply_unclassified_fails_is_cannot_say_when_they_decide_it(monkeypatch):
+    _sealed_by_label(monkeypatch)
+    m = runner.stats.min_discordant_for_superiority()
+    sign = runner.compare_passes(_pairs(m, note_first=1), mixed=False)["sign_test"]
+    assert sign["unsure_scored"] == 1 and sign["verdict"] == "cannot_say"

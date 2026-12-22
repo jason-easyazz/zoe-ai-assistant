@@ -94,7 +94,7 @@ def test_every_file_a_run_and_a_score_write_is_private(tmp_path, umask022, first
             return 200, shapes.capture_seen(url)
         if "for-prompt" in url:
             return 200, shapes.packet("")
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
     cases = [{"id": "u", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
               "salt": "11" * 16}]
     sealed = tmp_path / "sealed"

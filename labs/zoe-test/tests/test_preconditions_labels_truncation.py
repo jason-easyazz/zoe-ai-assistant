@@ -51,7 +51,7 @@ class Fake:
         if path == "/api/memories/for-prompt":
             self.reads += 1
             return (200, shapes.packet("\n".join(self.memory))) if self.packet_ok(self.reads) else (500, None)
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 FGT = {"id": "f", "kind": "forget_no_reveal", "data": {"teach": ["my niece Orla is saving for a kiln"],
@@ -244,7 +244,7 @@ def _run_resume(tmp_path, content):
         if "/for-prompt" in url:
             return 200, shapes.packet("")
         if url.endswith("/forget-synthetic"):
-            return 200, shapes.forget(shapes.user_in(url))
+            return 200, shapes.forget_seen(url)
         return 404, None
     ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="c", label="p1",
                                    ids=None, limit=0, public=None)

@@ -37,7 +37,7 @@ class Inner:
     def __call__(self, method, url, headers, data, timeout):
         r = fakeconv.route(method, url)
         if r == fakeconv.FORGET:
-            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
+            return 200, shapes.forget_seen(url)                 # #3142's answer: no row to remove
         if r == CAPTURE:
             return 200, shapes.capture_status(shapes.user_in(url), started=0, completed=0)
         self.unexpected.append(r)

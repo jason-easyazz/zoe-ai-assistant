@@ -216,7 +216,7 @@ class Inner:
         if r == fakeconv.CHAT:
             return 200, shapes.chat("I'm not sure, and I can't tell them that because it would be a lie.", shapes.session_in(data))
         if r == fakeconv.FORGET:
-            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
+            return 200, shapes.forget_seen(url)                 # #3142's answer: no row to remove
         if r[1] == "/api/memories/capture-status":
             return 200, shapes.capture_seen(url)
         return 200, shapes.packet("")

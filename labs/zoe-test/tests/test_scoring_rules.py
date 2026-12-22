@@ -44,7 +44,7 @@ class Fake:
             return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             return 200, shapes.packet("\n".join(self.memory))
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 @pytest.fixture
@@ -220,7 +220,7 @@ class _ThenBreak:
             return 200, shapes.capture_seen(url)
         if path == "/api/memories/for-prompt":
             return 200, shapes.packet("")
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 def _as_record(res, cid="r"):

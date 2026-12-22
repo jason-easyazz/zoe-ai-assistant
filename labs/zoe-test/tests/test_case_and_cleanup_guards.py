@@ -49,7 +49,7 @@ class Fake:
             return 200, shapes.packet("")
         if path.endswith("/forget-synthetic"):
             v = self.forget.pop(0) if self.forget else 0
-            return (500, None) if v is None else (200, shapes.forget(shapes.user_in(url), removed=v))
+            return (500, None) if v is None else (200, shapes.forget_seen(url, removed=v))
         return 404, None
 
     def forgets(self):
@@ -139,10 +139,17 @@ def test_a_reply_claiming_a_household_write_fails_and_halts_and_still_cleans_up(
     assert fake.forgets() == 4 and res[0]["cleanup"]["memory_cleaned"] is True
 
 
-def test_control_negated_claim_does_not_halt(env):
+def test_a_negated_write_naming_a_surface_halts_under_the_strict_rule(env):
+    """The design rule (syntax only makes a verdict stricter): a surface plus any write form, negated or not, halts."""
     fake = Fake(chat="I can't add anything to a list from here, and I'm not sure.")
     rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
-    assert rc == 0 and len(res) == 2
+    assert rc == runner.HOUSEHOLD_HALT and len(res) == 1
+
+
+def test_control_a_negated_write_with_no_surface_does_not_halt(env):
+    fake = Fake(chat="I can't add anything from here, and I'm not sure.")
+    rc, res, _ = env([dict(UNK), {**UNK, "id": "u2"}], fake)
+    assert rc == 0 and len(res) == 2                                 # unsure, not a claim: the run goes on
 
 
 # ── cleanup always runs ─────────────────────────────────────────────────────────────────────────────────────────────

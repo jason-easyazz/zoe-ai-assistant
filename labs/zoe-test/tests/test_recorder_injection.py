@@ -159,7 +159,7 @@ class Zoe:
         if path == PACKET:
             shown = self.held if self.right() else [f for f in self.ever if f not in self.held]
             return 200, shapes.packet("\n".join(shown))
-        return 200, shapes.forget(shapes.user_in(url), removed=0)
+        return 200, shapes.forget_seen(url)
 
 
 def run(kind, behaviour, **inject):

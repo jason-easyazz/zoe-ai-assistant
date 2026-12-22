@@ -50,7 +50,7 @@ class Recorder:
         if u.path == "/api/memories/for-prompt":
             return 200, shapes.packet("", count=0)
         if u.path.endswith("/forget-synthetic"):
-            return 200, shapes.forget(shapes.user_in(url), removed=0)
+            return 200, shapes.forget_seen(url)
         return 404, None
 
 

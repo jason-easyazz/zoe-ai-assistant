@@ -53,7 +53,7 @@ class Zoe:
         if r == ("GET", "/api/memories/for-prompt"):
             return 200, shapes.packet("")
         if r == fakeconv.FORGET:
-            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
+            return 200, shapes.forget_seen(url)                 # #3142's answer: no row to remove
         return 404, None
 
 

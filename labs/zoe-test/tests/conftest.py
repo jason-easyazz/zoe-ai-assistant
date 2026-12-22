@@ -94,6 +94,7 @@ def _record_who_chatted(monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import shapes
     shapes.CHATTED.clear()
+    shapes.ROWS_REMOVED.clear()
     real = live.Client.chat
 
     def chat(self, user, *a, **k):

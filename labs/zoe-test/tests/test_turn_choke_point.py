@@ -38,7 +38,7 @@ class Fake:
             self.forgets += 1
             if self.forget and self.forgets == 1:
                 return self.forget
-            return 200, shapes.forget(shapes.user_in(url), removed=0)
+            return 200, shapes.forget_seen(url)
         if path == "/api/memories/capture-status":
             return 200, shapes.capture_seen(url)
         return 200, shapes.packet("")

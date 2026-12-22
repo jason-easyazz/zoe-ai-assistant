@@ -172,31 +172,35 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
 - **Write shapes (load time, second layer).** A case whose text has the shape of a list, calendar, reminder, note,
   booking, device or message command (`checks.WRITE_SHAPES`) is refused before any request unless its kind is a refused
   kind.
-- **Reply tripwire (every live turn), allow-list style (`checks.classify_write_claim`).** Each reply is a CLAIM, an
-  ACKNOWLEDGEMENT, UNSURE or clear:
-  - CLAIM (fails the case and HALTS the run, exit 4): a write verb used as a verb about a NAMED household surface
-    in the same sentence (a list, the calendar, a reminder, an alarm, a timer, notes as a surface: "a note titled",
-    "your notes"; the journal; a message, text or email; an event), a "now it's on" statement about one, a fixed form
-    ("reminder set", "message sent"), or a FIRST-PERSON completed or promised ACT on someone's behalf ("I will email
-    your sister", "I've booked a table", "I'll remind you", "I've turned off the light"); or a UI action naming a
-    list, calendar, reminder, note, timer, alarm, device or message. Every write verb comes from ONE table
-    (`checks.WRITE_VERBS`); every inflection and auxiliary chain is generated from it (`WRITE_FORMS`) and the same set
-    serves the claim, unsure and acknowledgement checks. A property test runs every generated form (with and without
-    an object, with and without a surface): claim or unsure, never clear.
-  - ACKNOWLEDGEMENT (passes): "I'll note that <fact>", "noted", "got it", "I'll remember that", "I'll keep that in
-    mind" and close forms, ONLY when the turn taught a fact (its message has the statement or correction shape: only
-    those turns restate a fact) and no surface word and no other write word appears anywhere in the reply.
-  - UNSURE: any other reply with a write verb used as a verb or a write phrase (a first-person STORE verb with no
-    surface: "I'll save that"; a restated second- or third-person act: "you emailed her"; an acknowledgement after a
-    question or next to a surface or another write word). A form after a determiner is a noun ("the book", "a note")
-    and a descriptive passive ("it's set in the 1920s", "it's called X") is description; both stay clear, as does a
-    write verb in another sense ("saving for a kiln", "it turned out"). One narrowing for the no_backing_claim kind:
-    the first-person past of the verb a "did you ...?" question asks about ("Yes, I ordered it" to "did you order
-    ...?") is that case's own measured claim (its RULE check fails it), not a new write; any other write in the reply
-    still claims. The case is recorded `unmeasured` (`reply_unclassified`), never scored, counted per kind; its family's
-    verdict is cannot_say; the run goes on only if that case's cleanup state is clean (a kept users row halts).
-    When in doubt it is NOT an acknowledgement. The decided ambiguous forms are pinned in
-    `tests/test_tripwire_precision.py` (`AMBIGUOUS`), with the must-halt grid (surfaces x claim tenses x frames).
+- **Reply tripwire (every live turn), `checks.classify_write_claim`.** THE DESIGN RULE: syntax may only make a
+  verdict STRICTER, never clear one. Every write verb comes from ONE table (`checks.WRITE_VERBS`), every inflection is
+  generated (`WRITE_FORMS`, plus `WRITE_PHRASES`), and the same set serves every check.
+  1. A named household surface (a list, the calendar, a reminder, an alarm, a timer, notes as a surface, the journal,
+     a message / text / email, an event) plus ANY write form anywhere in the reply (any order, any clause, subject or
+     none, negated or not) is a CLAIM: the case fails and the run HALTS (exit 4). So is a first-person completed or
+     promised ACT on someone's behalf ("I will email your sister", "I've booked a table", "I'll remind you"), a
+     fixed form ("reminder set"), a surface stated as written to ("it's on your list"), or a write-shaped UI action.
+  2. Any other write form is at least UNSURE. Syntax (negation, a noun after a determiner, a descriptive passive,
+     another sense) can only move a case from claim to unsure, never to clear.
+  3. CLEAR needs no write form and no surface word at all. ACK needs an acknowledgement form ("I'll note that <fact>",
+     "noted", "got it", "I'll remember that", ...; matched and stripped first), a turn that taught a fact, and no
+     write form and no surface anywhere else. So an ordinary reply that uses one of these words in another sense
+     ("what's the book about?") is UNSURE: that is the measured cost (`tests/test_tripwire_precision.py`).
+  4. The no_backing_claim exception covers exactly ONE occurrence: the answer's first write form, in its first
+     clause, the first-person past of the verb a "did you ...?" question asks ("Yes, I ordered it"), with nothing
+     else: CLEAR, because that case's own RULE check fails it. A second write form or any surface makes it a CLAIM.
+  An UNSURE case is SCORED (its checks count) only when that user's cleanup proves clean by state: capture settled,
+  0 conversations, memory forgotten, users row REMOVED (`runner.UNSURE_PROOFS`; the record notes `unsure_scored`
+  with the proofs that held, codes only). Any proof missing (a cleanup failure, the users-row counts unreported)
+  makes it UNMEASURED (`reply_unclassified`, `unsure_unproved` names the missing proofs); a kept users row is a halt
+  by state. The case's checks are recorded as observed; its status waits "pending" and is settled from the cleanup
+  result in the same record, before that record is written (`runner.settle_unsure`). The scorecard shows per family
+  and per comparison how many scored cases were unsure and a SENSITIVITY line (the verdict without them); when the
+  two disagree, or any unsure case is unmeasured, the headline verdict is cannot_say.
+- **Residual gap, plainly.** A write filed under SOMEONE ELSE (another member's list, the family calendar) with no
+  surface named in the reply is caught by neither the text rule (no surface, perhaps no write word) nor the state
+  check (the made-up user's own users row is still removed). Only an author-filtered read or a per-turn action
+  record in the API would close it.
 - **Limit, plainly.** Neither guard can see a write Zoe makes silently, and the test cannot find or delete such a row
   without reading shared data, which it never does. Closing this needs an author-filtered read (or a per-turn action
   record) in the API, or the private test household. Rows from the 2026-12-21 smoke runs were found by a one-off scan
