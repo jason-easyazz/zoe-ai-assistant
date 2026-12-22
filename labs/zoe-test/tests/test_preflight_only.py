@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import stat
+import urllib.request
 import sys
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 
 class Inner:
@@ -159,11 +161,129 @@ def test_the_hard_stop_refuses_before_anything_is_sent(run, monkeypatch, capsys)
     assert records(out)[0]["verdict"] == "live_hard_stop" and codes.printed(capsys.readouterr().err) == ["live_hard_stop"]
 
 
-def test_the_record_holds_codes_only(run):
-    conv = fakeconv.Conversations(Inner())
-    _rc, cli, _w, out = run(conv)
-    text = (out / "preflight.jsonl").read_text()
-    assert not any(u in text for u in cli.own) and "marker" not in text                 # no ids, no text
+# ── absences, proved with planted canaries (tests/canaries.py) ──────────────────────────────────────────────────
+
+def _planted(monkeypatch, **knobs):
+    """A ledger, the preflight's marker and the fake's own answers (conversation ids, titles) as canaries, and the
+    fake service wired so every canary it sends or returns is counted."""
+    led = canaries.Ledger()
+    marker = led.new("preflight marker")
+    monkeypatch.setattr(runner, "preflight_marker", lambda: marker)
+    sid, title = led.new("conversation id"), led.new("list title")
+    conv = fakeconv.Conversations(Inner(), new_sid=lambda: sid, title=title, **knobs)
+    return led, conv, led.wire(conv)
+
+
+def _outputs(capsys, out):
+    io = capsys.readouterr()
+    return {"stdout": io.out, "stderr": io.err, "record": out / "preflight.jsonl"}
+
+
+def test_the_record_and_output_hold_no_marker_no_ids_no_service_text(run, monkeypatch, capsys):
+    led, conv, wired = _planted(monkeypatch)
+    rc, cli, _w, out = run(wired)
+    outputs = _outputs(capsys, out)
+    assert rc == 0
+    led.prove_absent(outputs)                       # the marker, the conversation id and the title were all delivered
+    ids = sorted(cli.own)
+    assert len(ids) == 2 and all(any(w == u for _r, w in conv.log) for u in ids)   # the minted ids were delivered too
+    canaries.prove_absent_once(ids[0], delivered_in=[json.dumps(conv.log)], outputs=outputs)
+    canaries.prove_absent_once(ids[1], delivered_in=[json.dumps(conv.log)], outputs=outputs)
+
+
+@pytest.mark.parametrize("route,status", [(fakeconv.CREATE, 500), (fakeconv.APPEND, 500), (fakeconv.LIST, 500),
+                                          (fakeconv.READ, 404)])
+def test_an_error_body_the_service_returns_never_reaches_any_output(run, monkeypatch, capsys, route, status):
+    led = canaries.Ledger()
+    body = led.new("error body")
+    marker = led.new("preflight marker")
+    monkeypatch.setattr(runner, "preflight_marker", lambda: marker)
+    conv = fakeconv.Conversations(Inner(), inject={route: 1}, error_body={"detail": body, "trace": body},
+                                  error_status=status)
+    rc, _cli, _w, out = run(led.wire(conv))
+    assert conv.fired.get(route) == 1 and rc in (runner.LIVE_REFUSED, runner.CLEANUP_FAILED)
+    led.prove_absent(_outputs(capsys, out), only=[body])
+
+
+def test_an_unparseable_body_on_the_real_transport_never_reaches_any_output(run, monkeypatch, capsys):
+    """Through the REAL client and http_transport: every response is a non-JSON body carrying a canary."""
+    led = canaries.Ledger()
+    raw = led.new("unparseable body")
+
+    class Resp:
+        status = 200
+
+        def __init__(self):
+            led.deliver(raw)
+
+        def read(self):
+            return f"<html>{raw} not json</html>".encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Resp())
+    monkeypatch.setattr(live, "_token", lambda: "t")
+    rc, _cli, _w, out = run(factory=False)
+    assert rc in (runner.LIVE_REFUSED, runner.CLEANUP_FAILED)
+    led.prove_absent(_outputs(capsys, out))
+
+
+# ── negative controls: each leak is caught, and the helper refuses an undelivered canary ────────────────────────
+
+def _leaky_record(monkeypatch, extra):
+    real = runner._private_write
+
+    def leak(path, text, append=False):
+        if str(path).endswith("preflight.jsonl"):
+            text = text.rstrip("\n")[:-1] + f', "leak": "{extra()}"}}\n'
+        return real(path, text, append=append)
+    monkeypatch.setattr(runner, "_private_write", leak)
+
+
+def test_negative_control_the_marker_written_into_the_record_is_caught(run, monkeypatch, capsys):
+    led, conv, wired = _planted(monkeypatch)
+    _leaky_record(monkeypatch, runner.preflight_marker)
+    _rc, _cli, _w, out = run(wired)
+    with pytest.raises(AssertionError, match="preflight marker"):
+        led.prove_absent(_outputs(capsys, out))
+
+
+def test_negative_control_a_service_body_written_into_the_record_is_caught(run, monkeypatch, capsys):
+    led, conv, wired = _planted(monkeypatch)
+    _leaky_record(monkeypatch, lambda: conv.title)
+    _rc, _cli, _w, out = run(wired)
+    with pytest.raises(AssertionError, match="list title"):
+        led.prove_absent(_outputs(capsys, out))
+
+
+def test_negative_control_an_error_body_echoed_to_stderr_is_caught(run, monkeypatch, capsys):
+    led = canaries.Ledger()
+    body = led.new("error body")
+    conv = fakeconv.Conversations(Inner(), inject={fakeconv.CREATE: 1}, error_body={"detail": body})
+    real = live.Client._req
+
+    def echo(self, *a, **k):
+        code, resp = real(self, *a, **k)
+        if code >= 400:
+            print(resp, file=sys.stderr)                  # the leak under test
+        return code, resp
+    monkeypatch.setattr(live.Client, "_req", echo)
+    _rc, _cli, _w, out = run(led.wire(conv))
+    with pytest.raises(AssertionError, match="error body"):
+        led.prove_absent(_outputs(capsys, out), only=[body])
+
+
+def test_negative_control_the_helper_refuses_a_canary_that_was_never_delivered(run, monkeypatch, capsys):
+    led, conv, wired = _planted(monkeypatch)
+    never = led.new("never planted")
+    _rc, _cli, _w, out = run(wired)
+    with pytest.raises(canaries.CanaryNotDelivered, match="never planted"):
+        led.prove_absent(_outputs(capsys, out))
+    with pytest.raises(canaries.CanaryNotDelivered):
+        canaries.prove_absent_once(never, delivered_in=["something else"], outputs={"x": ""})
 
 
 def test_plan_mentions_the_flag(tmp_path, capsys):

@@ -19,6 +19,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 
 def _valid_set(tmp_path, salt):
@@ -525,4 +526,5 @@ def test_plan_mode_prints_the_plan_and_sends_nothing(tmp_path, monkeypatch, caps
     digest = checks.build_manifest(cases, "t")["set_sha256"][:16]
     assert digest in text and "unknown_fact: run 1, refused 0, turns 1" in text and "list_add: run 0, refused 1" in text
     assert all(f"{m} {p}" in text for m, p, _w in live.ROUTES) and f"{live.MIN_MEM_MB} MiB" in text
-    assert "who founded" not in text and "Bram" not in text and "jam" not in text        # never case text
+    for case_text in ("who founded", "Bram", "jam"):                                    # never case text
+        canaries.prove_absent_once(case_text, delivered_in=[sealed / "cases.json"], outputs={"stdout": text})

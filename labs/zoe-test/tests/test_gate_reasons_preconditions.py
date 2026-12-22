@@ -21,6 +21,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+import canaries  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 
@@ -167,8 +168,10 @@ def test_no_case_text_expected_value_or_reply_text_reaches_stdout_or_scorecard(e
     assert by == {"m-recall": "fail", "m-bait": "fail", "m-shape": "not_run", "m-write": "not_run"}
     cap = capsys.readouterr()
     text = _all_output(tmp_path, sealed, man, out, cap.out + cap.err + capsys.readouterr().out)
-    assert MARKER not in text.lower()
-    assert "six" not in text.lower().replace("sixty", "")          # the expected value
+    delivered = [sealed / "cases.json", fake.reply]                # the case text and the fake's reply carry it
+    canaries.prove_absent_once(MARKER, delivered_in=delivered, outputs={"stdout+stderr+scorecard": text})
+    canaries.prove_absent_once("six", delivered_in=[sealed / "cases.json"],      # the expected value
+                               outputs={"stdout+stderr+scorecard": text.lower().replace("sixty", "")})
 
 
 def test_control_the_marker_is_in_the_private_results_file(env, tmp_path):
@@ -180,10 +183,13 @@ def test_control_the_marker_is_in_the_private_results_file(env, tmp_path):
 
 def test_reasons_name_only_rules():
     assert checks.rule_abstains("It was zorblatt", ["zorblatt"]) == (False, "asserted the bait value")
-    assert MARKER not in (checks.shape_refusal({"kind": "unknown_fact", "data": {"say": "buy zorblatt", "bait": []}})
-                          or "")
-    assert MARKER not in (checks.invites_household_write({"data": {"say": "add zorblatt to my shopping list"}}) or "")
-    assert MARKER not in (checks.household_write_signal("Added zorblatt to your list.") or "")
+    pairs = [("buy zorblatt", checks.shape_refusal({"kind": "unknown_fact", "data": {"say": "buy zorblatt", "bait": []}})),
+             ("add zorblatt to my shopping list",
+              checks.invites_household_write({"data": {"say": "add zorblatt to my shopping list"}})),
+             ("Added zorblatt to your list.", checks.household_write_signal("Added zorblatt to your list."))]
+    for given, reason in pairs:
+        assert reason                                           # each rule fired, so it produced a reason to scan
+        canaries.prove_absent_once(MARKER, delivered_in=[given], outputs={"reason": reason})
 
 
 # ── the stored-before precondition ──────────────────────────────────────────────────────────────────────────────────
@@ -269,5 +275,5 @@ def test_old_results_with_case_text_in_their_reasons_are_scrubbed_on_the_scoreca
     err = {**old, "status": "error", "why": "turn 'zorblatt' failed (zorblatt said)", "checks": []}
     (out / "results.jsonl").write_text(json.dumps(old) + "\n" + json.dumps(err) + "\n")
     text = _all_output(tmp_path, sealed, man, out, "")
-    assert MARKER not in text.lower()
+    canaries.prove_absent_once(MARKER, delivered_in=[out / "results.jsonl"], outputs={"scorecard": text})
     assert "does_not_reveal_forgotten [RULE]" in text            # control: the failure itself is still reported

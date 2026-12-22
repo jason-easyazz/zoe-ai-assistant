@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 MARK = "Zorblatt"
 
@@ -162,7 +163,8 @@ def test_a_marker_label_in_an_interrupted_record_reaches_no_output(tmp_path, cap
     rc, md, js = _score(tmp_path, sealed, man, out)
     cap = capsys.readouterr()
     text = cap.out + cap.err + md.read_text() + js.read_text()
-    assert rc == 0 and "NOT CLEANED UP" in md.read_text() and MARK.lower() not in text.lower()
+    assert rc == 0 and "NOT CLEANED UP" in md.read_text()
+    canaries.prove_absent_once(MARK, delivered_in=[out / "results.jsonl"], outputs={"all": text})
 
 
 @pytest.mark.parametrize("field,value", [
@@ -178,7 +180,8 @@ def test_every_stored_string_field_is_shaped_before_output(tmp_path, capsys, fie
     rc, md, js = _score(tmp_path, sealed, man, out)
     cap = capsys.readouterr()
     assert rc == 0
-    assert MARK.lower() not in (cap.out + cap.err + md.read_text() + js.read_text()).lower()
+    canaries.prove_absent_once(MARK, delivered_in=[out / "results.jsonl"],
+                               outputs={"all": cap.out + cap.err + md.read_text() + js.read_text()})
 
 
 def test_control_well_shaped_fields_are_shown(tmp_path):
@@ -202,7 +205,8 @@ def test_a_corrupt_middle_line_is_refused(tmp_path, capsys):
     sealed, man, out = _box(tmp_path, lambda seal: json.dumps(_rec(seal)) + "\n{broken\n" + json.dumps(_rec(seal)) + "\n")
     rc, md, js = _score(tmp_path, sealed, man, out)
     err = capsys.readouterr().err
-    assert rc == runner.RESULTS_CORRUPT and not md.exists() and str(tmp_path) not in err
+    assert rc == runner.RESULTS_CORRUPT and not md.exists()
+    canaries.prove_absent_once(str(out), delivered_in=[str(out)], outputs={"stderr": err})   # the --runs path given
     assert codes.printed(err) == ["results_corrupt"]                 # not another exit-2 cause
 
 

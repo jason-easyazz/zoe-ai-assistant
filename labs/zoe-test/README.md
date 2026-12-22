@@ -461,7 +461,11 @@ runner cannot act as an id it did not mint or send a request off its route list;
 switch wins; the preflight refuses an unscoped service, a list that cannot see its own and a failed cleanup self-test,
 and, for a sweep DERIVED from a clean preflight's own request log (each request classified by the client's route
 matcher, one single-shot HTTP 500 per occurrence), each injected failure is reached exactly once and refuses with the
-code of its step; the retired sealed set is refused; each with a control and negative control). `tests/conftest.py` makes every lab test unable to reach the real
+code of its step; the retired sealed set is refused; each with a control and negative control). Every ABSENCE assertion ("X never reaches the output") goes through `tests/canaries.py`: X is a planted canary that the
+run must actually receive (a fake counts it when sent or returned, or it is in a file or argument the run reads), and
+the helper refuses to pass for a canary never delivered. `tests/test_preflight_only.py` carries the negative controls
+(the marker or a service body written into the record, an error body echoed to stderr, an undelivered canary).
+`tests/conftest.py` makes every lab test unable to reach the real
 box (a real HTTP request or a read of the service token raises a BaseException nothing can swallow).
 
 Against the REAL routes (opt-in, scratch PostgreSQL, the zoe-data suite's own rig and store-isolation conftest):

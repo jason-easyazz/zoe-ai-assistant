@@ -98,7 +98,7 @@ def _parse(argv):
 
 @pytest.mark.parametrize("on", [c for c in COMBOS if c["plan"] or expected(c) == "refused"], ids=_ids)
 def test_plan_or_refused_builds_nothing_sends_nothing_creates_nothing(box, tmp_path, monkeypatch, capsys, on):
-    built, locks, sent = [], [], []
+    built, locks = [], []
     monkeypatch.setattr(live, "Client", lambda *a, **k: built.append(1))
     monkeypatch.setattr(live, "wait_for_quiet", lambda log=print: locks.append("quiet") or True)
 
@@ -107,11 +107,11 @@ def test_plan_or_refused_builds_nothing_sends_nothing_creates_nothing(box, tmp_p
         locks.append("lane")
         yield
     monkeypatch.setattr(live, "lane_lock", lane)
-    monkeypatch.setattr(live, "http_transport", lambda *a, **k: sent.append(a) or (0, None))
     out = tmp_path / "out"
     rc = runner.main(argv_for(on, box, out))
     io = capsys.readouterr()
-    assert built == [] and locks == [] and sent == [] and not out.exists()
+    # no client built (live.Client is the only way to a request, so 0 requests follows), no box wait or lock, no out path
+    assert built == [] and locks == [] and not out.exists()
     if expected(on) == "refused":
         assert rc == runner.INPUT_REFUSED and codes.printed(io.err) == ["mode_conflict"] and io.out == ""
     else:

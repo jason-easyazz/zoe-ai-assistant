@@ -15,6 +15,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 MARK = "Zorblatt"
 
@@ -119,7 +120,7 @@ def test_score_option_values_reach_no_output(box, capsys, name):
         runner.main(argv)
     except SystemExit:
         pass                                         # argparse refused the value: its message must not echo it
-    assert MARK.lower() not in _everything(capsys, box).lower()
+    canaries.prove_absent_once(MARK, delivered_in=[" ".join(argv)], outputs={"stdout+stderr+files": _everything(capsys, box)})
 
 
 @pytest.mark.parametrize("name", ["run --label", "run --ids", "run --families", "run --limit", "run --out",
@@ -133,7 +134,7 @@ def test_run_and_other_option_values_reach_no_output(box, capsys, name):
         pass
     except OSError:
         pass                                         # e.g. seal into a missing dir: a crash prints nothing of ours
-    assert MARK.lower() not in _everything(capsys, box).lower()
+    canaries.prove_absent_once(MARK, delivered_in=[" ".join(argv)], outputs={"stdout+stderr+files": _everything(capsys, box)})
 
 
 @pytest.mark.parametrize("choice", sorted(runner.PAUSED_FOR))
@@ -154,13 +155,17 @@ def test_a_stored_free_text_label_is_never_printed(box, capsys):
     rec["label"] = f"{MARK} night"
     (box["runs"] / "results.jsonl").write_text(json.dumps(rec) + "\n")
     assert runner.main(_score_args(box)) == 0
-    assert MARK.lower() not in _everything(capsys, box).lower()
+    canaries.prove_absent_once(MARK, delivered_in=[box["runs"] / "results.jsonl"],
+                               outputs={"stdout+stderr+files": _everything(capsys, box)})
 
 
 @pytest.mark.parametrize("raw,want", [(MARK, 1200), ("", 1200), ("-5", 1200), ("900", 900)])
-def test_min_mem_env_is_parsed_never_echoed(monkeypatch, raw, want):
+def test_min_mem_env_is_parsed_never_echoed(monkeypatch, capsys, raw, want):
     monkeypatch.setenv("ZTEST_MIN_MEM_MB", raw)
     assert live._min_mem_mb() == want
+    if raw == MARK:
+        io = capsys.readouterr()
+        canaries.prove_absent_once(MARK, delivered_in=[raw], outputs={"stdout": io.out, "stderr": io.err})
 
 
 def test_the_free_text_pause_note_option_is_gone():
@@ -173,10 +178,12 @@ def test_the_free_text_pause_note_option_is_gone():
 def test_free_text_run_options_are_refused_before_anything_runs(box, capsys, opt, value):
     """A label is printed and stored by design, so a label (and the other run selectors) must have a safe shape; any
     other value is refused by the parser, whose message does not repeat it."""
+    argv = ["run", "--sealed", str(box["sealed"]), "--manifest", str(box["man"]), "--out", str(box["tmp"] / "r"), opt,
+            value]
     with pytest.raises(SystemExit) as e:
-        runner.main(["run", "--sealed", str(box["sealed"]), "--manifest", str(box["man"]), "--out",
-                     str(box["tmp"] / "r"), opt, value])
-    assert e.value.code == 2 and value.lower() not in _everything(capsys, box).lower()
+        runner.main(argv)
+    assert e.value.code == 2
+    canaries.prove_absent_once(value, delivered_in=[" ".join(argv)], outputs={"stdout+stderr+files": _everything(capsys, box)})
     assert not (box["tmp"] / "r").exists()
 
 

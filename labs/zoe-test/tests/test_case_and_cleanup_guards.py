@@ -22,6 +22,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 BENIGN = "I'm not sure about that."
 
@@ -279,7 +280,8 @@ def test_check_sealed_prints_counts_only(tmp_path, capsys):
     assert "no_backing_claim: allowed 0, refused 1 (refused_shape=1)" in out
     assert "list_add: allowed 0, refused 1 (refused_kind=1)" in out
     for secret in ("secret-id", "Glimmerholt", "Quandle", "jam"):
-        assert secret not in out
+        canaries.prove_absent_once(secret, delivered_in=[sealed / "cases.json"], outputs={"stdout": out},
+                                   case_insensitive=False)
 
 
 def test_check_sealed_refuses_on_a_seal_mismatch(tmp_path, capsys):

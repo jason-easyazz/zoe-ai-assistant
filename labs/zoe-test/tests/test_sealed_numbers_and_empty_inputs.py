@@ -11,6 +11,7 @@ import checks  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 CASES = [{"id": f"s{i}", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
           "salt": f"{i + 1:032x}"} for i in range(2)]
@@ -80,7 +81,8 @@ def test_an_stt_empty_fail_counts_and_is_listed_by_hash(tmp_path):
     v = card["voice_replay"]
     assert (v["passed"], v["n"], v["empty"], v["clips"]) == (1, 2, 1, 3)
     assert [f["id"] for f in v["failures"]] == ["bbbbbb222222"]
-    assert "**1 / 2**" in md and "bbbbbb222222 (stt-empty)" in md and "cccccc333333" not in md
+    assert "**1 / 2**" in md and "bbbbbb222222 (stt-empty)" in md
+    canaries.prove_absent_once("cccccc333333", delivered_in=[json.dumps(VOICE)], outputs={"scorecard": md})  # unscored
 
 
 def test_control_unscored_silence_clips_are_still_dropped(tmp_path):
@@ -173,7 +175,8 @@ def test_an_unknown_shape_is_refused_never_imported_as_empty(tmp_path, capsys, o
                       opt, str(f), "--md", str(tmp_path / "c.md"), "--json", str(tmp_path / "c.json")])
     assert rc == runner.INPUT_REFUSED and not (tmp_path / "c.md").exists()
     err = capsys.readouterr().err
-    assert codes.printed(err) == ["input_shape"] and str(tmp_path) not in err
+    assert codes.printed(err) == ["input_shape"]
+    canaries.prove_absent_once(str(f), delivered_in=[str(f)], outputs={"stderr": err})          # the path given
 
 
 @pytest.mark.parametrize("opt", ["--voice", "--first-sound"])
@@ -228,7 +231,8 @@ def test_a_missing_runs_input_is_refused_before_any_scorecard(tmp_path, capsys, 
     cap = capsys.readouterr()
     assert rc == runner.RUNS_MISSING == 2 and not md.exists() and not js.exists()
     assert runner.REASONS["runs_input_missing"] in cap.err and codes.printed(cap.err) == ["runs_input_missing"]
-    assert str(tmp_path) not in cap.out + cap.err and "zorblatt" not in (cap.out + cap.err).lower()
+    for given in (str(runs), "zorblatt"):                              # the --runs path, and the word inside it
+        canaries.prove_absent_once(given, delivered_in=[str(runs)], outputs={"stdout": cap.out, "stderr": cap.err})
 
 
 def test_control_an_existing_empty_results_file_is_accepted(tmp_path):

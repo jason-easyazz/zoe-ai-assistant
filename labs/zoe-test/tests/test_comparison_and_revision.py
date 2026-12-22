@@ -13,6 +13,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+import canaries  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 
@@ -108,7 +109,9 @@ def test_scorecard_names_the_recorded_revision_not_the_checkout_at_scoring(tmp_p
     later = _fake_checkout(tmp_path / "later", "c" * 40)          # the checkout moved on after the run
     text, card = _score(tmp_path / "x", BASE, live_root=later)
     assert card["tested_revisions"] == ["a" * 40] and "a" * 40 in text
-    assert "c" * 40 not in text and "MIXED REVISIONS" not in text
+    canaries.prove_absent_once("c" * 40, delivered_in=[later / ".git" / "refs" / "heads" / "main"],
+                               outputs={"scorecard": text})                # the checkout at scoring time
+    assert "MIXED REVISIONS" not in text           # a heading, shown when revisions ARE mixed (the test below)
 
 
 def test_mixed_revisions_are_flagged_and_not_compared(tmp_path):
@@ -149,7 +152,8 @@ def test_the_same_run_directory_twice_is_refused(tmp_path, capsys):
     rc, md, js = _two_inputs(tmp_path, lambda o, m: [o])
     assert rc == runner.RUNS_OVERLAP and not md.exists() and not js.exists()
     err = capsys.readouterr().err
-    assert str(tmp_path) not in err and codes.printed(err) == ["runs_duplicate_input"]
+    canaries.prove_absent_once(str(tmp_path), delivered_in=[str(tmp_path / "o")], outputs={"stderr": err})
+    assert codes.printed(err) == ["runs_duplicate_input"]
 
 
 def test_the_same_directory_by_another_path_is_refused(tmp_path, capsys):
@@ -166,7 +170,8 @@ def test_a_copy_of_a_results_file_in_another_directory_is_refused(tmp_path, caps
     rc, md, _ = _two_inputs(tmp_path, copy)
     assert rc == runner.RUNS_OVERLAP and not md.exists()
     err = capsys.readouterr().err
-    assert str(tmp_path) not in err and codes.printed(err) == ["runs_overlap"]      # not the duplicate-input refusal
+    canaries.prove_absent_once(str(tmp_path), delivered_in=[str(tmp_path / "o")], outputs={"stderr": err})
+    assert codes.printed(err) == ["runs_overlap"]      # not the duplicate-input refusal
 
 
 def test_control_two_distinct_runs_are_accepted_and_counted_once_each(tmp_path):

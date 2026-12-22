@@ -1014,6 +1014,11 @@ def cleanup_user(cli, user: str) -> dict[str, Any]:
                           "deleted": conv["deleted"], "verified": conv["left"] is not None}}
 
 
+def preflight_marker() -> str:
+    """The invented text the preflight writes into its test conversation and reads back (a seam for tests)."""
+    return "zoe test preflight marker " + secrets.token_hex(8)
+
+
 def preflight(cli) -> str | None:
     """The live gate's behaviour probe, run before ANY live turn; fail closed (any error refuses). Returns a reason code
     naming the step that refused, or None. As made-up user A: create a conversation and put a marker in it, see it in
@@ -1023,7 +1028,7 @@ def preflight(cli) -> str | None:
         return "live_off_switch"
     try:
         a, b = cli.new_user(), cli.new_user()
-        marker = "zoe test preflight marker " + secrets.token_hex(8)        # invented; holds no case text
+        marker = preflight_marker()                                      # invented; holds no case text
 
         def step(verdict):
             return _preflight_cleanup(cli, (a, b), verdict)

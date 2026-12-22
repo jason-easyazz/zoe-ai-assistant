@@ -16,6 +16,7 @@ import checks  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
+import canaries  # noqa: E402
 
 MARK = "Zorblatt"
 CASES = [{"id": f"c-{i}", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
@@ -74,7 +75,8 @@ def _all(capsys, md, js):
 def test_no_stored_reason_text_reaches_any_output(tmp_path, capsys, fmt):
     rc, md, js = _score(tmp_path, lambda seal: _records(seal, fmt), tail='{"case_id": "c-9", "why": "' + MARK)
     text = _all(capsys, md, js)
-    assert rc == 0 and MARK.lower() not in text.lower()
+    assert rc == 0
+    canaries.prove_absent_once(MARK, delivered_in=[p for p in tmp_path.rglob("results.jsonl")], outputs={"all": text})
     assert runner.WITHHELD in text                                   # unknown reasons are withheld, not dropped
     assert "NOT CLEANED UP" in md.read_text()
 
@@ -140,5 +142,6 @@ def test_a_seal_mismatch_message_carries_counts_not_case_ids(tmp_path, capsys):
     man.write_text(json.dumps(checks.build_manifest(CASES[:1], "t")))
     assert runner.main(["verify", "--sealed", str(sealed), "--manifest", str(man)]) == runner.SEAL_REFUSED
     err = capsys.readouterr().err
-    assert MARK.lower() not in err.lower() and "1 added" in err and "1 missing" in err
+    assert "1 added" in err and "1 missing" in err
+    canaries.prove_absent_once(MARK, delivered_in=[sealed / "cases.json"], outputs={"stderr": err})
     assert codes.printed(err) == ["seal_mismatch"]
