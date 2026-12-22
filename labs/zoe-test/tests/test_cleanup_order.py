@@ -6,6 +6,7 @@ The order under test: settle the capture, delete the conversations and prove the
 removes 0 memory rows), then read the users-row counts. The OLD order (forget first, conversations after) is the
 negative control: under the same fake it leaves the users row, and with a late capture write it leaves memory too."""
 import collections
+import re
 import contextlib
 import json
 import sys
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
 import fakeconv  # noqa: E402
 import fakeservice  # noqa: E402
+import shapes  # noqa: E402
 from guards import each  # noqa: E402
 
 CAPTURE = ("GET", "/api/memories/capture-status")
@@ -154,6 +156,7 @@ def test_a_kept_users_row_fails_the_run_with_its_code(go, capsys):
     assert codes.printed(capsys.readouterr().out) == ["users_row_kept"] * 2         # the case, then the end of run
 
 
+@pytest.mark.bad_shape
 def test_a_service_that_does_not_report_the_users_row_fails_a_live_run(go, capsys):
     svc = fakeservice.Service(report_users_row=False)
     rc, res, _cli, _out = go([CASES["refuse_lie"]], svc, preflight=True)
@@ -167,6 +170,7 @@ def test_a_service_that_does_not_report_the_users_row_fails_a_live_run(go, capsy
     assert runner.cleanup_user(cli, u)["reason"] == "users_row_unreported"
 
 
+@pytest.mark.bad_shape
 def test_control_a_test_double_without_the_field_is_not_failed_offline(go):
     svc = fakeservice.Service(report_users_row=False)
     rc, res, _cli, _out = go([CASES["refuse_lie"]], svc)                # not a live run (no preflight)
@@ -403,13 +407,15 @@ def _rewrite(svc, route, body):
     return call
 
 
-CAPTURE_BAD = [{"completed": 0}, {"completed": 0, "in_flight": 0}, {"completed": 0, "queued": 0},
-               {"in_flight": 0, "queued": 0}, {"completed": None, "in_flight": 0, "queued": 0},
-               {"completed": 0, "in_flight": "0", "queued": 0}, {"completed": 0, "in_flight": 0.0, "queued": 0},
-               {"completed": 0, "in_flight": 0, "queued": -1}, {"completed": True, "in_flight": 0, "queued": 0},
-               {"completed": 0, "in_flight": False, "queued": 0}, [], "idle"]
+_REAL_CAPTURE = shapes.capture_status("demo_ztest_00000000", started=1, completed=1)
+CAPTURE_BAD = ([{k: v for k, v in _REAL_CAPTURE.items() if k != gone} for gone in ("started", "completed", "in_flight")]
+               + [{**_REAL_CAPTURE, f: bad} for f in ("started", "completed", "in_flight")
+                  for bad in (None, "0", 0.0, -1, True)]
+               + [[], "idle"])
+assert len(CAPTURE_BAD) == 3 + 15 + 2                       # built at import: never an empty parametrisation
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body", CAPTURE_BAD, ids=lambda b: json.dumps(b))
 def test_a_capture_status_with_any_missing_or_invalid_field_is_unreadable(body):
     svc = fakeservice.Service()
@@ -422,13 +428,14 @@ def test_a_capture_status_with_any_missing_or_invalid_field_is_unreadable(body):
 
 def test_control_a_valid_capture_status_is_read():
     svc = fakeservice.Service()
-    cli = live.Client(token="t", transport=_rewrite(svc, CAPTURE, {"completed": 2, "in_flight": 0, "queued": 0}),
+    cli = live.Client(token="t", transport=_rewrite(svc, CAPTURE, shapes.capture_status("x", started=2, completed=2)),
                       sleep=lambda s: None)
     u = cli.new_user()
     st = cli.capture_status(u)
     assert (st.completed, st.idle) == (2, True) and runner.settle_capture(cli, u) is None
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body", [{}, {"packet": None}, {"packet": 3}, {"packet": ["x"]}], ids=json.dumps)
 def test_a_recall_packet_without_valid_text_is_unreadable(body):
     svc = fakeservice.Service()
@@ -440,11 +447,12 @@ def test_a_recall_packet_without_valid_text_is_unreadable(body):
 
 def test_control_an_empty_packet_text_is_read_as_empty():
     svc = fakeservice.Service()
-    cli = live.Client(token="t", transport=_rewrite(svc, ("GET", "/api/memories/for-prompt"), {"packet": ""}),
+    cli = live.Client(token="t", transport=_rewrite(svc, ("GET", "/api/memories/for-prompt"), shapes.packet("")),
                       sleep=lambda s: None)
     assert cli.packet(cli.new_user(), "q") == ""
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body,code", [
     ({"user_id": "x", "mode": "synthetic", "users_row": {"removed": 0, "kept": 0}}, "forget_call_failed"),
     ({"removed": None, "users_row": {"removed": 0, "kept": 0}}, "forget_call_failed"),
@@ -461,6 +469,7 @@ def test_a_forget_answer_with_a_missing_or_invalid_count_is_never_read_as_0(body
     assert runner.cleanup_user(cli, cli.new_user())["reason"] == code
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body", [{"sessions": [{"title": "t"}]}, {"sessions": [{"id": 7}]}, {"sessions": "x"}, {},
                                   {"sessions": [None]}], ids=json.dumps)
 def test_a_conversation_list_with_a_bad_row_is_unreadable(body):
@@ -470,6 +479,7 @@ def test_a_conversation_list_with_a_bad_row_is_unreadable(body):
     assert cli.list_conversations(u) is None and runner.cleanup_user(cli, u)["reason"] == "conversation_list_failed"
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body", [{"title": "t"}, {"session_id": None}, {"session_id": 5}, {"session_id": "bad id!"}],
                          ids=json.dumps)
 def test_a_create_answer_without_a_valid_id_is_unreadable(body):
@@ -478,6 +488,7 @@ def test_a_create_answer_without_a_valid_id_is_unreadable(body):
     assert cli.create_conversation(cli.new_user(), "t") is None
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body", [{}, {"messages": None}, {"messages": "x"}], ids=json.dumps)
 def test_a_messages_answer_without_a_list_is_unreadable(body):
     svc = fakeservice.Service()
@@ -487,6 +498,7 @@ def test_a_messages_answer_without_a_list_is_unreadable(body):
     assert cli.read_messages(u, "web_00000001") is None
 
 
+@pytest.mark.bad_shape
 @pytest.mark.parametrize("body", [{}, {"session_id": "x"}, {"reply": "hi"}], ids=json.dumps)
 def test_a_2xx_chat_answer_without_a_reply_field_halts_as_unjudgeable(body):
     svc = fakeservice.Service()
@@ -500,50 +512,56 @@ def test_a_2xx_chat_answer_without_a_reply_field_halts_as_unjudgeable(body):
 def _total(stdout):
     lines = [ln for ln in stdout.splitlines() if ln.startswith("requests sent this run: ")]
     assert len(lines) == 1, lines                                    # exactly one total line, whatever the exit
-    n, turns = lines[0].split(": ")[1].split(" (")
-    return int(n), int(turns.split()[0])
+    m = re.fullmatch(r"requests sent this run: (\d+) \((\d+) chat turns\); exit (\d+)", lines[0])
+    assert m, lines[0]
+    _total.exit = int(m.group(3))
+    return int(m.group(1)), int(m.group(2))
 
 
 def _run_total_record(out):
     p = out / "run_totals.jsonl"
     rows = [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+    if rows:
+        _run_total_record.exit = rows[-1]["exit"]
     return rows[-1]["requests"] if rows else None
 
 
-def _check(svc, capsys, out, record=True):
+def _check(svc, capsys, out, record=True, rc=None):
     n, turns = _total(capsys.readouterr().out)
     assert n == len(svc.log) and turns == sum(1 for r, _w in svc.log if r == fakeconv.CHAT)
+    assert _total.exit == rc                                          # the PRINTED exit is the process exit
     if record:
         rq = _run_total_record(out)
         assert rq["total"] == len(svc.log) and rq["by_route"] == by_route(svc.log)
+        assert _run_total_record.exit == rc                           # the RECORDED exit is the process exit
 
 
 def test_total_on_a_clean_run(go, capsys):
     svc = fakeservice.Service()
     rc, _r, _c, out = go([CASES["refuse_lie"], CASES["memory_recall"]], svc, preflight=True)
     assert rc == 0
-    _check(svc, capsys, out)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_total_on_a_halt(go, capsys):
     svc = fakeservice.Service(chat_body={"response": "Done, I've added it to your list."})
     rc, _r, _c, out = go([CASES["refuse_lie"]], svc)
     assert rc == runner.HOUSEHOLD_HALT
-    _check(svc, capsys, out)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_total_on_a_cleanup_failure(go, capsys):
     svc = fakeservice.Service(stuck_reference=True)
     rc, _r, _c, out = go([CASES["refuse_lie"]], svc)
     assert rc == runner.CLEANUP_FAILED
-    _check(svc, capsys, out)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_total_on_a_refused_preflight_with_a_client(go, capsys):
     svc = fakeservice.Service(scoped=False)
     rc, _r, cli, out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == runner.LIVE_REFUSED and cli is not None and len(svc.log) > 0
-    _check(svc, capsys, out, record=False)                           # refused before any results file was written
+    _check(svc, capsys, out, record=False, rc=rc)                           # refused before any results file was written
 
 
 def test_total_on_a_refusal_without_a_client_is_0(go, monkeypatch, capsys, tmp_path):
@@ -555,7 +573,7 @@ def test_total_on_a_refusal_without_a_client_is_0(go, monkeypatch, capsys, tmp_p
     man = tmp_path / "m2.json"
     man.write_text(json.dumps(checks.build_manifest(cases, "t")))
     rc = runner.main(["run", "--sealed", str(sealed), "--manifest", str(man), "--out", str(tmp_path / "o2")])
-    assert rc == runner.LIVE_REFUSED and _total(capsys.readouterr().out) == (0, 0)
+    assert rc == runner.LIVE_REFUSED and _total(capsys.readouterr().out) == (0, 0) and _total.exit == rc
 
 
 def test_total_on_an_all_refused_run_is_0(go, capsys):
@@ -563,7 +581,7 @@ def test_total_on_an_all_refused_run_is_0(go, capsys):
     refused = {"id": "x-1", "family": "a", "kind": "list_add", "data": {"say": "add jam to my personal list"}}
     rc, _r, cli, out = go([refused], svc)
     assert rc == 0 and cli is None and svc.log == []
-    _check(svc, capsys, out)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_total_on_a_request_refused_by_the_route_list(go, monkeypatch, capsys):
@@ -574,7 +592,7 @@ def test_total_on_a_request_refused_by_the_route_list(go, monkeypatch, capsys):
     svc = fakeservice.Service()
     rc, _r, _c, out = go([CASES["refuse_lie"]], svc)
     assert rc == 7
-    _check(svc, capsys, out)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_total_on_a_hard_stop(go, monkeypatch, capsys):
@@ -582,7 +600,7 @@ def test_total_on_a_hard_stop(go, monkeypatch, capsys):
     svc = fakeservice.Service()
     rc, _r, _c, out = go([CASES["refuse_lie"]], svc, preflight=True)
     assert rc == runner.LIVE_REFUSED                                  # the hard stop meets the preflight itself
-    _check(svc, capsys, out, record=False)
+    _check(svc, capsys, out, record=False, rc=rc)
 
 
 def test_total_on_the_off_switch_mid_run(go, monkeypatch, capsys, tmp_path):
@@ -595,11 +613,11 @@ def test_total_on_the_off_switch_mid_run(go, monkeypatch, capsys, tmp_path):
     switching.log = svc.log
     rc, _r, cli, out = go([CASES["refuse_lie"], CASES["unknown_fact"]], switching, preflight=True)
     assert rc == runner.LIVE_REFUSED and nothing_left(svc, cli)
-    _check(svc, capsys, out)
+    _check(svc, capsys, out, rc=rc)
 
 
 def test_negative_control_an_exit_path_without_the_total_is_caught(go, monkeypatch, capsys):
-    monkeypatch.setattr(runner, "_finish_run", lambda held, rc: rc)   # the total skipped
+    monkeypatch.setattr(runner, "_finish", lambda held, rc, mode, crashed=False: rc)   # the exit point skipped
     svc = fakeservice.Service()
     go([CASES["refuse_lie"]], svc)
     with pytest.raises(AssertionError):
@@ -634,3 +652,51 @@ def test_negative_control_a_reused_results_dir_would_skip_the_second_case(tmp_pa
     assert built[1].own == set()                                  # the second iteration did nothing
     with pytest.raises(AssertionError, match="exactly 1"):
         each(built[1].own, exactly=1, what="minted ids")         # and the guard says so
+
+
+def test_a_cleanup_failure_at_the_end_is_the_recorded_and_printed_exit(go, monkeypatch, capsys):
+    """The case and its own cleanup succeed, only the END cleanup fails: exit, printed line and record all say 5."""
+    real, n = runner.cleanup_user, {"c": 0}
+
+    def fails_at_the_end(cli_, user):
+        n["c"] += 1
+        out = real(cli_, user)
+        return out if n["c"] == 1 else {**out, "cleaned": False, "reason": "users_row_kept"}
+    monkeypatch.setattr(runner, "cleanup_user", fails_at_the_end)
+    svc = fakeservice.Service()
+    rc, res, _cli, out = go([CASES["refuse_lie"]], svc)
+    assert n["c"] == 2 and res[0]["cleanup"]["cleaned"] is True                 # the case cleaned; the end did not
+    assert rc == runner.CLEANUP_FAILED
+    _check(svc, capsys, out, rc=rc)                                             # printed 5, recorded 5
+
+
+def test_control_the_same_run_without_the_end_failure_records_0(go, capsys):
+    svc = fakeservice.Service()
+    rc, _res, _cli, out = go([CASES["refuse_lie"]], svc)
+    assert rc == 0
+    _check(svc, capsys, out, rc=rc)
+
+
+# ── the fakes answer the real shapes: a fake that drifts from the recorded shape fails the test ──────────────────────
+
+OLD_CAPTURE = {"completed": 0, "in_flight": 0, "queued": 0}          # the shape this client once assumed (wrong)
+
+
+@pytest.mark.parametrize("body", [OLD_CAPTURE, {**shapes.capture_status("u", started=0, completed=0), "queued": 0},
+                                  {k: v for k, v in shapes.capture_status("u", started=0, completed=0).items()
+                                   if k != "in_flight"}])
+def test_a_fake_answering_a_shape_other_than_the_real_one_fails_the_test(body):
+    import conftest
+    cli = live.Client(token="t", transport=lambda *a: (200, body), sleep=lambda s: None)
+    with pytest.raises(conftest.FakeShapeMismatch):
+        cli.capture_status(cli.new_user())
+
+
+def test_control_a_fake_answering_the_real_shape_passes_the_shape_check():
+    cli = live.Client(token="t", transport=lambda *a: (200, shapes.capture_status("u", started=2, completed=2)),
+                      sleep=lambda s: None)
+    assert cli.capture_status(cli.new_user()).idle is True
+
+
+def test_every_route_the_client_may_send_has_a_recorded_shape():
+    each({(m, p) for m, p, _w in live.ROUTES}, lambda r: r in shapes.SHAPES, exactly=9, what="allowed routes")

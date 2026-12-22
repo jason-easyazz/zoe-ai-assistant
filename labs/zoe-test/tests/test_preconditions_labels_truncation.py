@@ -17,6 +17,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codes  # noqa: E402
 import canaries  # noqa: E402
@@ -39,18 +40,18 @@ class Fake:
             msg = json.loads(data)["message"].lower()
             if "forget" in msg:
                 self.memory = [m for m in self.memory if "dorvel" not in m and "orla" not in m]
-                return 200, {"response": 'Done — I forgot: "that".'}
+                return 200, shapes.chat('Done — I forgot: "that".', shapes.session_in(data))
             if self.stores and msg.startswith("my "):
                 self.memory.append(msg)
             if "how many geese" in msg:
-                return 200, {"response": "Pellow keeps seven geese."}
-            return 200, {"response": self.reply}
+                return 200, shapes.chat("Pellow keeps seven geese.", shapes.session_in(data))
+            return 200, shapes.chat(self.reply, shapes.session_in(data))
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if path == "/api/memories/for-prompt":
             self.reads += 1
-            return (200, {"packet": "\n".join(self.memory)}) if self.packet_ok(self.reads) else (500, None)
-        return 200, {"removed": 0}
+            return (200, shapes.packet("\n".join(self.memory))) if self.packet_ok(self.reads) else (500, None)
+        return 200, shapes.forget(shapes.user_in(url), removed=0)
 
 
 FGT = {"id": "f", "kind": "forget_no_reveal", "data": {"teach": ["my niece Orla is saving for a kiln"],
@@ -112,7 +113,7 @@ class _AbsentTarget(Fake):
         if urllib.parse.urlsplit(url).path.startswith("/api/chat/"):
             msg = json.loads(data)["message"].lower()
             if ("dorvel" in msg or "orla" in msg) and msg.startswith("my "):
-                return 200, {"response": "Okay."}
+                return 200, shapes.chat("Okay.", shapes.session_in(data))
         return super().__call__(method, url, headers, data, timeout)
 
 
@@ -237,8 +238,14 @@ def _run_resume(tmp_path, content):
     def transport(method, url, headers, data, timeout):
         calls.append(url)
         if "/api/chat/" in url:
-            return 200, {"response": "I'm not sure."}
-        return 200, {"completed": 1, "in_flight": 0, "queued": 0, "packet": "", "removed": 0}
+            return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
+        if "/capture-status" in url:
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+        if "/for-prompt" in url:
+            return 200, shapes.packet("")
+        if url.endswith("/forget-synthetic"):
+            return 200, shapes.forget(shapes.user_in(url))
+        return 404, None
     ns = runner.argparse.Namespace(sealed=str(sealed), manifest=str(man), out=str(out), families="c", label="p1",
                                    ids=None, limit=0, public=None)
     rc = runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=fakeconv.Conversations(transport), sleep=lambda s: None))

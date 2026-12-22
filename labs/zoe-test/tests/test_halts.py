@@ -19,6 +19,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 
 def _all_subclasses(cls):
@@ -50,15 +51,15 @@ class Fake:
         if path.startswith("/api/chat/"):
             if self.at == "chat":
                 raise self.exc("raised inside the case")
-            return 200, {"response": "I'm not sure."}
+            return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
         if path.endswith("/forget-synthetic"):
             self.forgets += 1
             if self.at == "forget" and self.forgets == 1:
                 raise self.exc("raised inside cleanup")
-            return 200, {"removed": 0}
+            return 200, shapes.forget(shapes.user_in(url), removed=0)
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
-        return 200, {"packet": ""}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
+        return 200, shapes.packet("")
 
 
 @pytest.fixture

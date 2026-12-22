@@ -22,6 +22,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -41,14 +42,14 @@ class Fake:
         if path.startswith("/api/chat/"):
             if isinstance(self.chat, int):
                 return self.chat, None
-            return 200, {"response": self.chat, **self.ui}
+            return 200, shapes.chat(self.chat, shapes.session_in(data), **self.ui)
         if path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0, "failed": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if path == "/api/memories/for-prompt":
-            return 200, {"packet": ""}
+            return 200, shapes.packet("")
         if path.endswith("/forget-synthetic"):
             v = self.forget.pop(0) if self.forget else 0
-            return (500, None) if v is None else (200, {"removed": v})
+            return (500, None) if v is None else (200, shapes.forget(shapes.user_in(url), removed=v))
         return 404, None
 
     def forgets(self):

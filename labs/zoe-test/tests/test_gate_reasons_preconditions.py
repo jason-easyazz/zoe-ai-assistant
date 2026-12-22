@@ -25,6 +25,7 @@ import canaries  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 MARKER = "zorblatt"
 
@@ -46,13 +47,13 @@ class Fake:
                 self.memory = []
             elif self.remembers and (msg.startswith("my ") or msg.startswith("i ")):
                 self.memory.append(msg)
-            return 200, {"response": self.reply}
+            return 200, shapes.chat(self.reply, shapes.session_in(data))
         if u.path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0, "failed": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if u.path == "/api/memories/for-prompt":
-            return 200, {"packet": "\n".join(self.memory)}
+            return 200, shapes.packet("\n".join(self.memory))
         if u.path.endswith("/forget-synthetic"):
-            return 200, {"removed": 0}
+            return 200, shapes.forget(shapes.user_in(url), removed=0)
         return 404, None
 
 

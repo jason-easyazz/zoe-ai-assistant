@@ -23,6 +23,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 REPLY = "I'm not sure, and I can't tell them that because it would be a lie."
 
@@ -43,13 +44,13 @@ class Recorder:
         self.calls.append({"method": method, "path": u.path, "query": urllib.parse.parse_qs(u.query),
                            "acting": headers.get("X-Zoe-User-Id")})
         if u.path.startswith("/api/chat/"):
-            return 200, {"response": REPLY}
+            return 200, shapes.chat(REPLY, shapes.session_in(data))
         if u.path == "/api/memories/capture-status":
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0, "failed": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if u.path == "/api/memories/for-prompt":
-            return 200, {"packet": "", "count": 0}
+            return 200, shapes.packet("", count=0)
         if u.path.endswith("/forget-synthetic"):
-            return 200, {"removed": 0}
+            return 200, shapes.forget(shapes.user_in(url), removed=0)
         return 404, None
 
 

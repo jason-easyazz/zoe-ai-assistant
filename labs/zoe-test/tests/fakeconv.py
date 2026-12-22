@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import live  # noqa: E402
+import shapes  # noqa: E402  (every answer below is a recorded real shape)
 
 T = {(m, p) for m, p, _w in live.ROUTES}
 CHAT = ("POST", "/api/chat/")
@@ -90,29 +91,29 @@ class Conversations:
             shown = [s for s in ids if s not in self.hide]
             if len(shown) < len(ids):
                 self._fire("hide")
-            return 200, {"sessions": [{"id": s, "title": self.title} for s in shown], "count": len(shown)}
+            return 200, shapes.sessions(shown, title=self.title)
         if r == CREATE:
             sid = self.new_sid()
             self.rows[sid] = {"owner": who, "messages": []}
             self.ever.add(who)
-            return 200, {"session_id": sid, "title": self.title, "created_at": "now"}
+            return 200, shapes.created(sid, title=self.title)
         if r == READ:
             msgs = self.rows[sid]["messages"] if self._mine(sid, who) else []
-            return 200, {"messages": msgs, "count": len(msgs)}
+            return 200, shapes.messages(msgs)
         if r == APPEND:
             if not self._mine(sid, who):
-                return 200, {"status": "error", "message": "Session not found"}
+                return 200, shapes.not_found()
             self.rows[sid]["messages"].append(json.loads(data))
-            return 200, {"status": "ok", "id": "m"}
+            return 200, shapes.appended()
         if r == DELETE:
             if self.delete_refused:
                 self._fire("delete_refused")
-                return 200, {"status": "error", "message": "Session not found"}
+                return 200, shapes.not_found()
             if not self._mine(sid, who):
-                return 200, {"status": "error", "message": "Session not found"}
+                return 200, shapes.not_found()
             if self.delete_lies:
                 self._fire("delete_lies")
             else:
                 del self.rows[sid]
-            return 200, {"status": "ok"}
+            return 200, shapes.deleted()
         return self.inner(method, url, headers, data, timeout)

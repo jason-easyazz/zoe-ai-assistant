@@ -684,43 +684,27 @@ def guarded_preflight(cli) -> str | None:
         return preflight(cli)
 
 
-def cmd_preflight_only(a, client_factory: Callable[[], Any] | None = None) -> int:
-    """`run --preflight-only`: exactly the preflight (14 requests, no chat turn) plus the end-of-run cleanup proof for
-    its two users. No case is loaded or run. Exit 0 pass, 6 refused (with its step code), 5 cleanup not proved. Writes
-    one record of codes only to <out>/preflight.jsonl (0600)."""
+def _preflight_only(a, client_factory, held: dict) -> int:
+    """`run --preflight-only`'s own work: build the real client, run exactly the preflight (no chat turn, no case).
+    Returns its exit code; the end-of-run cleanup, the record and the total are the one exit point's (_finish)."""
     import live
-    record: dict[str, Any] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
-                              "verdict": None, "residue_users_rows": None, "cleanup": None, "requests": None}
-
-    def done(rc: int) -> int:
-        record["exit"] = rc
-        rq = record.get("requests") or {"total": 0, "chat_turns": 0}
-        print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns)", flush=True)
-        _private_write(Path(a.out) / "preflight.jsonl", json.dumps(record) + "\n", append=True)
-        return rc
+    held["record"] = {"kind": "preflight_only", "at": dt.datetime.now().isoformat(timespec="seconds"),
+                      "verdict": None, "residue_users_rows": None, "cleanup": None, "requests": None}
+    held["record_path"] = Path(a.out) / "preflight.jsonl"
     try:
         cli = client_factory() if client_factory else live.Client(preflight=True)
+        held["cli"] = cli
     except live.LiveRunsRefused as exc:
         refuse(exc.reason)
-        record["verdict"] = exc.reason if exc.reason in REASONS else "live_gate"
-        return done(LIVE_REFUSED)
+        held["record"]["verdict"] = exc.reason if exc.reason in REASONS else "live_gate"
+        return LIVE_REFUSED
     verdict = guarded_preflight(cli)
-    record["verdict"] = verdict or "pass"
-    record["residue_users_rows"] = getattr(cli, "preflight_users_rows_left", None)      # expected 0
+    held["record"]["verdict"] = verdict or "pass"
+    held["record"]["residue_users_rows"] = getattr(cli, "preflight_users_rows_left", None)      # expected 0
     if verdict:
-        refuse(verdict)                     # the refusal first, then the cleanup proof (which can still fail: exit 5)
-    end = _end_of_run_cleanup(cli)          # every minted id, every path (none were minted on a hard stop)
-    record["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
-    record["requests"] = cli.request_counts() if hasattr(cli, "request_counts") else None
-    if end is not None:
-        return done(end)
-    if verdict:
-        return done(LIVE_REFUSED)
-    rq = record["requests"] or {}
-    print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
-          f"{record['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected {PREFLIGHT_ONLY_REQUESTS}), "
-          f"{rq.get('chat_turns')} chat turns (expected 0)", flush=True)
-    return done(0)
+        refuse(verdict)                     # the refusal first; the cleanup and the total follow at the exit point
+        return LIVE_REFUSED
+    return 0
 
 
 #: flags of `run` that select CASES; they mean nothing to the preflight alone (it loads no case)
@@ -750,33 +734,44 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if refused:
         refuse(refused)
         return INPUT_REFUSED
-    if mode == "preflight_only":
-        return cmd_preflight_only(a, client_factory)       # no case is loaded
-    held: dict[str, Any] = {"cli": None, "out": None}
+    if mode == "plan":
+        return _run_cases(a, mode, client_factory, {"cli": None, "out": None})   # builds nothing, sends nothing
+    held: dict[str, Any] = {"cli": None, "out": None, "record": None, "record_path": None}
+    body = _preflight_only if mode == "preflight_only" else (lambda a_, f_, h_: _run_cases(a_, mode, f_, h_))
     try:
-        rc = _run_cases(a, mode, client_factory, held)
+        rc = body(a, client_factory, held)
     except BaseException:
-        if mode == "run":
-            _finish_run(held, None)          # even on an exception: every minted id erased, the total printed
+        _finish(held, None, mode, crashed=True)   # even on an exception: every minted id erased, the total printed
         raise
-    return _finish_run(held, rc) if mode == "run" else rc
+    return _finish(held, rc, mode)
 
 
-def _finish_run(held: dict, rc: int | None) -> int:
-    """THE one exit point of a `run`: the end-of-run cleanup of EVERY minted id, then the run's request total (from
-    the client's counter: preflight, cases and this cleanup, by route and chat turns), printed and, when the run has a
-    results file, recorded. With two exit codes the worse one wins (EXIT_RANK)."""
+def _finish(held: dict, rc: int | None, mode: str, crashed: bool = False) -> int:
+    """THE one exit point of every mode that builds a client (`run`, `run --preflight-only`): the end-of-run cleanup
+    of EVERY minted id; then the FINAL exit code, computed ONCE (the worse of the body's and the cleanup's, EXIT_RANK;
+    1 on an exception, as Python exits); then that same code is printed with the request total and recorded. So no
+    record can say 0 while the process exits 5."""
     cli = held.get("cli")
     end = _end_of_run_cleanup(cli) if cli is not None else None
+    final = 1 if crashed else worst(rc, end)
     rq = cli.request_counts() if cli is not None and hasattr(cli, "request_counts") else \
         {"total": 0, "by_route": {}, "chat_turns": 0}
-    print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns)", flush=True)
+    rec = held.get("record")
+    if rec is not None:                          # --preflight-only: its one record
+        rec["cleanup"] = "proved" if end is None else ("halt" if end != CLEANUP_FAILED else "cleanup_failed")
+        rec["requests"], rec["exit"] = rq, final
+        if final == 0:
+            print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
+                  f"{rec['residue_users_rows']} (expected 0); {rq.get('total')} requests (expected "
+                  f"{PREFLIGHT_ONLY_REQUESTS}), {rq.get('chat_turns')} chat turns (expected 0)", flush=True)
+        _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
+    print(f"requests sent this run: {rq['total']} ({rq['chat_turns']} chat turns); exit {final}", flush=True)
     out = held.get("out")
     if out is not None and Path(out).exists():           # beside results.jsonl, only when the run wrote results
         _private_write(Path(out).parent / "run_totals.jsonl",
-                       json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": rc,
+                       json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"), "exit": final,
                                    "requests": rq}) + "\n", append=True)
-    return worst(rc, end)
+    return final
 
 
 #: which exit outranks which when a run ends with two: a possible household write or a route-list breach first, then
@@ -849,7 +844,7 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         refused = guarded_preflight(cli)    # before ANY live turn, under a case's box rules; fail closed
         if refused:
             refuse(refused)
-            return LIVE_REFUSED                 # the end-of-run cleanup and the total follow (_finish_run)
+            return LIVE_REFUSED                 # the end-of-run cleanup and the total follow (_finish)
         rq = cli.request_counts() if hasattr(cli, "request_counts") else {}
         print(f"preflight passed: conversations owner-scoped, cleanup proved; users rows left "
               f"{getattr(cli, 'preflight_users_rows_left', None)} (expected 0); {rq.get('total')} requests "

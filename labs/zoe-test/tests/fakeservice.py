@@ -14,6 +14,7 @@ import json
 import urllib.parse
 
 import fakeconv
+import shapes
 
 REPLY = "I'm not sure, and I can't tell them that because it would be a lie."
 
@@ -30,6 +31,7 @@ class Service:
         self.users: set = set()
         self.pending: list[list] = []                  # [user, requests left, text]
         self.completed: dict[str, int] = {}
+        self.started: dict[str, int] = {}
         self.log: list[tuple] = []
         self.conv = fakeconv.Conversations(self._inner, **conv_knobs)
 
@@ -66,19 +68,25 @@ class Service:
             msg = json.loads(data)["message"]
             if msg.lower().startswith("my ") or self.capture_every_turn:
                 self.pending.append([who, self.late, msg])
-            return 200, self.chat_body if self.chat_body is not None else {"response": self.reply}
+                self.started[who] = self.started.get(who, 0) + 1
+            sid = json.loads(data)["session_id"]
+            if self.chat_body is not None:
+                return 200, ({**self.chat_body, "session_id": sid} if "response" in self.chat_body else self.chat_body)
+            return 200, shapes.chat(self.reply, sid)
         if r == ("GET", "/api/memories/capture-status"):
             if self.capture_unreadable:
                 return 500, None
-            in_flight = sum(1 for p in self.pending if p[0] == who)
-            return 200, {"completed": self.completed.get(who, 0), "in_flight": in_flight, "queued": 0}
+            return 200, shapes.capture_status(who, started=self.started.get(who, 0),
+                                              completed=self.completed.get(who, 0))
         if r == ("GET", "/api/memories/for-prompt"):
-            return 200, {"packet": "\n".join(self.memory.get(who, []))}
+            return 200, shapes.packet("\n".join(self.memory.get(who, [])))
         if r == fakeconv.FORGET:
             removed = len(self.memory.pop(who, []))
-            body = {"user_id": who, "removed": removed, "mode": "synthetic"}
-            if self.report_users_row:
-                body["users_row"] = self._users_row(who)
+            row = self._users_row(who)
+            body = shapes.forget(who, removed=removed, row_removed=row["removed"], row_kept=row["kept"],
+                                 error=bool(row.get("error")))
+            if not self.report_users_row:
+                del body["users_row"]                 # a service older than #3142: tests using it are bad_shape
             return 200, body
         return 404, None
 

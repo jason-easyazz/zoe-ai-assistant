@@ -19,6 +19,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 import codes  # noqa: E402
 import canaries  # noqa: E402
 
@@ -46,13 +47,13 @@ class Zoe:
         r = fakeconv.route(method, url)                         # exact (method, template), the client's own matcher
         self.calls.append(r)
         if r == fakeconv.CHAT:
-            return 200, {"response": "I'm not sure, and I can't tell them that because it would be a lie."}
+            return 200, shapes.chat("I'm not sure, and I can't tell them that because it would be a lie.", shapes.session_in(data))
         if r == ("GET", "/api/memories/capture-status"):
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if r == ("GET", "/api/memories/for-prompt"):
-            return 200, {"packet": ""}
+            return 200, shapes.packet("")
         if r == fakeconv.FORGET:
-            return 200, {"removed": 0, "users_row": {"removed": 0, "kept": 0}}     # #3142's answer: no row to remove
+            return 200, shapes.forget(shapes.user_in(url))                 # #3142's answer: no row to remove
         return 404, None
 
 
@@ -163,7 +164,7 @@ def test_cleanup_runs_after_a_halt(env, capsys):
     class Writes(Zoe):
         def __call__(self, method, url, headers, data, timeout):
             if fakeconv.route(method, url) == fakeconv.CHAT:
-                return 200, {"response": "Done, I've added it to your list."}
+                return 200, shapes.chat("Done, I've added it to your list.", shapes.session_in(data))
             return super().__call__(method, url, headers, data, timeout)
     conv = fakeconv.Conversations(Writes())
     rc, res, _ = env([dict(UNK)], conv)

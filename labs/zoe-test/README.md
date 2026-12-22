@@ -42,8 +42,9 @@ and chat turns per kind, the routes it may call, the memory floor, the pauses an
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
 and overnight waits, the lane lock), then the end-of-run cleanup: the FULL sequence again for each of its two users
 (3 settle reads, list, 2 forgets): 32 requests in all. Exit 0 pass (printing the users rows left, expected 0, and the request counts against the expected ones), 6
-refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
-`<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
+refused (with its step code), 5 cleanup not proved, 1 on an exception. It goes through the SAME one exit point as a
+run (below), so an exception after a user is minted still runs the end-of-run cleanup and the total. It appends one
+record of codes only to `<out>/preflight.jsonl` (0600), whose `exit` is the process exit. The preflight of an ordinary `run` now runs under the same box rules too.
 
 `run` decides its mode once, from all its flags, before anything is built, opened or created
 (`runner.decide_mode`, pure). Allowed: `--plan` alone or with the case selectors `--ids`, `--limit`, `--families`,
@@ -60,9 +61,12 @@ scorecard and the preflight's pass line print the total, and a kept row is a fai
 **The request counter.** The client counts every request it actually sends, at its one choke point, by route template
 and chat turns (`Client.request_counts`). The preflight record and pass line carry it (expected: 20 requests for the
 preflight, 32 for `--preflight-only`, 0 chat turns; `--plan` prints the same numbers) and each case's results record
-carries its own counts. Every `run` ends through ONE exit point (`runner._finish_run`, also on an exception): the
-end-of-run cleanup, then one total for the whole run (preflight, cases, cleanup) printed as `requests sent this run: N
-(M chat turns)` and recorded in `<out>/run_totals.jsonl` (0600) with the by-route counts; the scorecard header shows
+carries its own counts. Every `run` and `run --preflight-only` ends through ONE exit point (`runner._finish`, also
+on an exception): the end-of-run cleanup, then the FINAL exit code computed once (the worse of the body's and the
+cleanup's; 1 on an exception, as Python exits), then that same code printed with one total for the whole run
+(preflight, cases, cleanup) as `requests sent this run: N (M chat turns); exit E` and recorded in
+`<out>/run_totals.jsonl` (0600) with the by-route counts (and in the preflight-only record): no record can say 0 while
+the process exits 5; the scorecard header shows
 those totals. A run refused before any client is built prints 0. With two exit codes the worse one wins
 (`runner.EXIT_RANK`: a halt, then something left behind, then a refusal).
 
@@ -135,10 +139,19 @@ and the end-of-run proof, the made-up user is erased in THIS order:
 1. **settle the capture:** wait until the user's memory capture is idle and stable (3 capture-status reads when it
    already is), so no late capture write can land after the forget (`capture_never_settled` after 240 s;
    `capture_unreadable` on an unreadable read). A capture status is read only as a typed, validated
-   `live.CaptureStatus`: a missing, null, non-integer, negative or boolean `completed`, `in_flight` or `queued` is
-   unreadable, never 0. The same holds for every service reply the runner reads: counts go through `live.count`, a
+   `live.CaptureStatus`, from the fields the real reply has (`routers/memories.py` capture-status:
+   `{"user_id", **memory_capture_stats.snapshot()}` = `started`, `completed`, `failed`, `last_completed_at`,
+   `in_flight`; there is no queue field): a missing, null, non-integer, negative or boolean `started`, `completed` or
+   `in_flight` is unreadable, never 0. Idle is `in_flight == 0` (so `started == completed`); settled is two equal idle
+   reads 4 s apart. What could hide a pending write: a turn's capture is scheduled after its reply, and `started` is
+   counted only when that task begins, so for a moment a capture is pending yet counted nowhere; the two stable reads
+   4 s apart cover that window. Other background writers (the night jobs) are not in these counters. The same holds for every service reply the runner reads: counts go through `live.count`, a
    recall packet must be text, a forget's `removed` and `users_row` counts must be valid counts (a malformed
-   `users_row` is a failed step), a 2xx chat reply without a `response` field halts as unjudgeable;
+   `users_row` is a failed step); a 2xx chat reply with `error` and no `response` (the route refuses that way with HTTP
+   200) is a turn error; one with neither halts as unjudgeable. Every parsed reply's shape is read from the service's
+   own code and recorded in `tests/shapes.py`; the fakes answer only those shapes (`tests/conftest.py` fails a test
+   whose fake drifts) and `services/zoe-data/tests/test_zoe_test_reply_contract.py` plus the scratch-Postgres file
+   build the REAL replies with the service's code and check they match and parse;
 2. **conversations:** list the user's own conversations through the owner-scoped route, delete each, list again; 0 must
    remain. Every conversation the service answered a turn in must appear in that first list, or the list cannot prove
    anything (`conversation_not_listed`). A conversation references the users row, so it must be gone before the forget;

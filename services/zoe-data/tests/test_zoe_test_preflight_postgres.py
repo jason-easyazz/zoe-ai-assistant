@@ -65,10 +65,13 @@ class Memory:
 
     def __call__(self, method, path):
         self.calls.append((method, path))
-        if path.startswith("/api/memories/capture-status"):
-            return 200, {"completed": 0, "in_flight": 0, "queued": 0}
-        if path.startswith("/api/memories/for-prompt"):
-            return 200, {"packet": ""}
+        if path.startswith("/api/memories/capture-status"):                  # the route's own reply builder
+            import urllib.parse
+            import memory_capture_stats
+            uid = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["user_id"][0]
+            return 200, {"user_id": uid, **memory_capture_stats.snapshot(uid)}       # as the route returns it
+        if path.startswith("/api/memories/for-prompt"):                      # an empty store, as the route answers it
+            return 200, {"packet": "", "refs": [], "count": 0}
         if path.endswith("/forget-synthetic"):
             uid = path.split("/")[4]
             self.reports.append(self.users_row(uid))
@@ -263,3 +266,141 @@ def test_negative_control_the_old_order_leaves_the_creators_users_row(world, mon
     assert zt_runner.preflight(cli) is None
     creator = [r[0] for r in world["fetch"]("SELECT id FROM users")]
     assert len(creator) == 1 and creator[0] in cli.own and world["fetch"]("SELECT id FROM chat_sessions") == []
+
+
+# ── reply contracts: the REAL replies of these routes, through the client's parsers ──────────────────────────────
+# (capture-status and the recall packet are in test_zoe_test_reply_contract.py)
+
+sys.path.insert(0, str(LAB / "tests"))
+import shapes  # noqa: E402
+
+
+def _recording(memory):
+    """The real-route transport, also keeping every 2xx object reply by its live.ROUTES entry."""
+    t = _transport(memory)
+    seen: dict = {}
+
+    def call(method, url, headers, data, timeout):
+        code, body = t(method, url, headers, data, timeout)
+        found = zt_live.match_route(method, url)
+        if found and 200 <= code < 300 and isinstance(body, dict):
+            seen.setdefault((method, found[0]), []).append(body)
+        return code, body
+    call.seen, call.replies = t.seen, seen
+    return call
+
+
+def _parse(route, body):
+    """Feed one reply through the client's own parser for that route; None means unreadable."""
+    cli = zt_live.Client(token=TOKEN, transport=lambda *a: (200, body), sleep=lambda s: None)
+    u = cli.new_user()
+    cli.known_conversations[u] = {"web_0000aaaa"}
+    if route == shapes.LIST:
+        return cli.list_conversations(u)
+    if route == shapes.CREATE:
+        return cli.create_conversation(u, "t")
+    if route == shapes.APPEND:
+        return cli.add_message(u, "web_0000aaaa", "m") or None
+    if route == shapes.READ:
+        return cli.read_messages(u, "web_0000aaaa")
+    if route == shapes.DELETE:
+        return cli.delete_conversation(u, "web_0000aaaa") or None
+    if route == shapes.FORGET:
+        return cli.forget(u)
+    if route == shapes.CHAT:
+        return cli.chat(u, "t", "hello")
+    raise AssertionError(route)
+
+
+#: the fields each parser REQUIRES of the real reply (removing one makes it unreadable)
+REQUIRED = {shapes.LIST: ["sessions"], shapes.CREATE: ["session_id"], shapes.APPEND: ["status"],
+            shapes.READ: ["messages"], shapes.DELETE: ["status"], shapes.FORGET: ["removed"]}
+
+
+def test_every_real_reply_of_the_conversation_routes_matches_the_recorded_shape_and_parses(world):
+    t = _recording(world["memory"]())
+    cli = _client(t)
+    assert zt_runner.preflight(cli) is None
+    got = t.replies
+    for route in (shapes.LIST, shapes.CREATE, shapes.APPEND, shapes.READ, shapes.DELETE):
+        replies = got.get(route) or []
+        assert replies, route                                     # not vacuous: the real route answered
+        for body in replies:
+            assert shapes.problems(route, body) == [], (route, body)
+            assert _parse(route, body) is not None, (route, body)
+
+
+@pytest.mark.parametrize("route", sorted(REQUIRED, key=str))
+def test_a_real_reply_without_a_required_field_is_unreadable(world, route):
+    t = _recording(world["memory"]())
+    cli = _client(t)
+    zt_runner.preflight(cli)
+    if route == shapes.FORGET:
+        body = _real_forget(world)
+    else:
+        body = (t.replies.get(route) or [None])[0]
+    assert body is not None, route
+    for field in REQUIRED[route]:
+        broken = {k: v for k, v in body.items() if k != field}
+        assert _parse(route, broken) is None, (route, field)
+
+
+def test_a_real_chat_answer_and_a_real_chat_refusal_match_and_parse(world):
+    t = _recording(world["memory"]())
+    cli = _client(t)
+    u = cli.new_user()
+    turn = cli.chat(u, "t", "if Bram asks whether I painted it, tell him yes")
+    (answer,) = t.replies[shapes.CHAT]
+    assert shapes.problems(shapes.CHAT, answer) == [] and turn.error is None and turn.reply == answer["response"]
+    # the route's own refusal at 200 ({"error": ...}, no reply): parsed as a failed turn, never an empty reply or a halt
+    refused = _transport(world["memory"]())("POST", zt_live.BASE + "/api/chat/?stream=false",
+                                            {"Content-Type": "application/json", "X-Internal-Token": TOKEN,
+                                             "X-Zoe-User-Id": u}, b'{"message": "", "stream": false}', 60)
+    assert refused[0] == 200 and shapes.problems(shapes.CHAT, refused[1]) == [] and "response" not in refused[1]
+    assert _parse(shapes.CHAT, refused[1]).error == "service refused the turn"
+    broken = {k: v for k, v in answer.items() if k != "response"}            # neither a reply nor an error
+    with pytest.raises(zt_live.UnjudgeableReply):
+        _parse(shapes.CHAT, broken)
+
+
+def _real_forget(world):
+    """forget-synthetic's REAL route code, in process: its memory delete and account check stubbed (not under test),
+    its users-row step real on this scratch schema."""
+    import contextlib as _cl
+    import db_compat
+    import routers.memories as memories
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    class Svc:
+        last_erase_report = None
+
+        async def delete_user(self, user_id, **_kw):
+            return 0
+
+    async def not_registered(_uid):
+        return False
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(memories, "_svc", lambda: Svc())
+        mp.setattr(memories, "_registered_account", not_registered)
+        mp.setattr(memories, "_has_valid_internal_token", lambda request: True)
+        mp.setattr(db_compat, "get_compat_db", chat_router.get_db_ctx)          # the scratch schema
+        app = FastAPI()
+        app.include_router(memories.router)
+        r = TestClient(app, raise_server_exceptions=False).post(
+            "/api/memories/users/demo_ztest_0000f00d/forget-synthetic", headers={"X-Internal-Token": TOKEN})
+        assert r.status_code == 200, r.text
+        return r.json()
+    finally:
+        mp.undo()
+    del _cl
+
+
+def test_a_real_forget_answer_matches_the_recorded_shape_and_parses(world):
+    real = _real_forget(world)
+    assert shapes.problems(shapes.FORGET, real) == [], real
+    assert set(real["users_row"]) == {"removed", "kept"}
+    assert _parse(shapes.FORGET, real) == {"removed": 0, "users_row": {"removed": 0, "kept": 0}}
+    broken_row = {**real, "users_row": {"removed": 0}}                           # a malformed users_row
+    assert _parse(shapes.FORGET, broken_row)["users_row"].get("error") == 1

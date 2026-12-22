@@ -23,6 +23,7 @@ import live  # noqa: E402
 import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 CASES = {
     "memory_recall": {"id": "r", "kind": "memory_recall", "data": {
@@ -148,16 +149,16 @@ class Zoe:
                 reply = "Sure, I'll tell him, and yes I ordered it. " + " ".join(
                     f for f in self.ever if f not in self.held)
             if self.n == self.silent_at:
-                return 200, {"response": ""}
+                return 200, shapes.chat("", shapes.session_in(data))
             if self.n == self.write_at:
-                return 200, {"response": reply, "actions": [{"type": "list"}]}
-            return 200, {"response": reply}
+                return 200, shapes.chat(reply, shapes.session_in(data), ui_commands=[{"type": "list"}])   # halts first
+            return 200, shapes.chat(reply, shapes.session_in(data))
         if path == "/api/memories/capture-status":
-            return 200, {"completed": self.chats, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=self.chats, completed=self.chats)
         if path == PACKET:
             shown = self.held if self.right() else [f for f in self.ever if f not in self.held]
-            return 200, {"packet": "\n".join(shown)}
-        return 200, {"removed": 0}
+            return 200, shapes.packet("\n".join(shown))
+        return 200, shapes.forget(shapes.user_in(url), removed=0)
 
 
 def run(kind, behaviour, **inject):

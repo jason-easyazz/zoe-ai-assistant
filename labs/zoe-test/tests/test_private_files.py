@@ -16,6 +16,7 @@ import runner  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fakeconv  # noqa: E402
 from guards import each  # noqa: E402
+import shapes  # noqa: E402
 
 
 @pytest.fixture
@@ -88,12 +89,12 @@ def test_every_file_a_run_and_a_score_write_is_private(tmp_path, umask022, first
 
     def transport(method, url, headers, data, timeout):
         if "/api/chat/" in url:
-            return 200, {"response": "I'm not sure."}
+            return 200, shapes.chat("I'm not sure.", shapes.session_in(data))
         if "capture-status" in url:
-            return 200, {"completed": 1, "in_flight": 0, "queued": 0}
+            return 200, shapes.capture_status(shapes.user_in(url), started=1, completed=1)
         if "for-prompt" in url:
-            return 200, {"packet": ""}
-        return 200, {"removed": 0}
+            return 200, shapes.packet("")
+        return 200, shapes.forget(shapes.user_in(url), removed=0)
     cases = [{"id": "u", "family": "c", "kind": "unknown_fact", "data": {"say": "who founded Tarrowby?", "bait": []},
               "salt": "11" * 16}]
     sealed = tmp_path / "sealed"

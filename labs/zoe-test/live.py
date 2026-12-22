@@ -376,18 +376,23 @@ def count(v: Any) -> int | None:
 
 @dataclass(frozen=True)
 class CaptureStatus:
-    """A made-up user's memory-capture status, built ONLY by Client.capture_status after every field validated."""
+    """A made-up user's memory-capture status, built ONLY by Client.capture_status after every field validated.
+    The service's real reply (routers/memories.py memory_capture_status, from memory_capture_stats.snapshot) carries
+    started / completed / failed / last_completed_at and in_flight = max(0, started - completed); there is NO queue
+    field. `started` is incremented as the first statement of the post-turn capture task, `completed` in its finally.
+    Idle: nothing in flight (started == completed). Settled (cleanup): two equal idle reads 4 s apart, which also covers
+    the short window between a turn's reply and its capture task starting (it is scheduled, not yet counted)."""
+    started: int
     completed: int
     in_flight: int
-    queued: int
 
     @property
     def idle(self) -> bool:
-        return self.in_flight == 0 and self.queued == 0
+        return self.in_flight == 0 and self.started == self.completed
 
     @property
     def key(self) -> tuple:
-        return (self.completed, self.in_flight, self.queued)
+        return (self.started, self.completed, self.in_flight)
 
 
 class Client:
@@ -486,6 +491,13 @@ class Client:
         if 200 <= code < 300 and body is UNPARSEABLE:
             raise UnjudgeableReply("a 2xx chat body that is not JSON")       # cannot prove no write
         if 200 <= code < 300 and isinstance(body, dict) and "response" not in body:
+            if isinstance(body.get("error"), str):
+                # the route's own refusals answer 200 {"error": ...} (no message, a bad approval token, the session
+                # busy): no reply was given, so the turn FAILED at the API; never read as an empty reply
+                return TurnResult(reply="", ui=tuple(_action_names(body)), error="service refused the turn",
+                                  ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000),
+                                  session=sid, at=dt.datetime.now().isoformat(timespec="seconds"),
+                                  overlap_possible=overlap_possible())
             raise UnjudgeableReply("a 2xx chat body without a reply")       # never read as an empty reply
         reply = body.get("response") if isinstance(body, dict) else None
         if reply is not None and not isinstance(reply, str):
@@ -507,13 +519,13 @@ class Client:
 
     # memory
     def capture_status(self, user: str) -> CaptureStatus | None:
-        """The capture status, or None (unreadable) unless it is a 200 whose completed, in_flight and queued are all
-        valid counts. A missing or invalid field is never read as 0."""
+        """The capture status, or None (unreadable) unless it is a 200 whose started, completed and in_flight (the
+        real reply's counters, tests/shapes.py) are all valid counts. A missing or invalid field is never read as 0."""
         q = urllib.parse.urlencode({"user_id": assert_user(user)})
         code, body = self._req("GET", f"/api/memories/capture-status?{q}", None)
         if code != 200 or not isinstance(body, dict):
             return None
-        vals = [count(body.get(k)) for k in ("completed", "in_flight", "queued")]
+        vals = [count(body.get(k)) for k in ("started", "completed", "in_flight")]   # the real reply's counters
         return None if None in vals else CaptureStatus(*vals)
 
     def wait_captured(self, user: str, before: dict | None, timeout_s: float = 240) -> bool:
