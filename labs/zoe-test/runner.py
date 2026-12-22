@@ -73,6 +73,8 @@ REASONS = {
                           "reports success; the exit is raised to at least 5 by rank",
     "record_lock_timeout": "the record file's lock could not be taken in time (another writer held it), so nothing was "
                            "written; the exit is raised to at least 5 by rank",
+    "dir_fsync_failed": "the file was written, flushed and renamed into place, but its directory could not be "
+                        "flushed: the file stands; a power loss could still undo the rename",
     "output_failed": "stdout or stderr could not be written (closed or broken); the record holds the results",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
@@ -647,11 +649,13 @@ class ResultsCorrupt(HaltRun):
 
 
 def complete_lines(path: Path) -> tuple[list[str], int]:
-    """THE one reader of a record file's lines: the COMPLETE lines (each ends in a newline; blank ones dropped), plus 1
-    if text follows the last newline (a write cut off). That final segment is never a record, WHETHER OR NOT it
-    parses: a record is a complete line ending in a newline that parses."""
+    """THE one reader of a record file's lines: the COMPLETE lines (each ends in a newline), plus 1 if anything follows
+    the last newline (a write cut off). That final segment is never a record, WHETHER OR NOT it parses: a record is a
+    complete line ending in a newline that parses. Only an EMPTY line is dropped silently (a writer never makes one,
+    but it carries nothing); a whitespace-only line is returned like any other non-record line, so the caller counts
+    it (run totals: totals_lines_ignored) or refuses it (results: an unparseable line)."""
     *lines, tail = Path(path).read_text(encoding="utf-8", errors="replace").split("\n")
-    return [x for x in lines if x.strip()], int(bool(tail.strip()))
+    return [x for x in lines if x != ""], int(tail != "")
 
 
 def read_results(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -742,6 +746,8 @@ def private_dir(d: Path) -> None:
 #: how long a writer waits for a record file's lock before it fails (record_lock_timeout): bounded, never forever
 LOCK_TIMEOUT_S = 10.0
 LOCK_POLL_S = 0.02
+#: the record locks this process holds now (lock path -> depth), so a nested take does not wait on itself
+_HELD_LOCKS: dict[str, int] = {}
 
 
 class RecordLockTimeout(OSError):
@@ -756,10 +762,19 @@ def _file_lock(path: Path):
     on the file itself: a rewrite RENAMES a new inode over the file, so a lock on the old inode would not exclude a
     writer that opened the new one; the sibling never moves. The kernel drops a flock when its descriptor closes, so a
     writer that crashes or is killed releases it. Taken by polling LOCK_EX | LOCK_NB up to LOCK_TIMEOUT_S, then
-    RecordLockTimeout: a run never blocks forever and never writes unlocked."""
+    RecordLockTimeout: a run never blocks forever and never writes unlocked. Re-entrant within this process (the resume
+    holds it across its read and its rewrite; a second flock on a new descriptor would wait on itself)."""
     import fcntl
     import time
     lock = path.with_name(f".{path.name}.lock")
+    key = str(lock)
+    if _HELD_LOCKS.get(key):
+        _HELD_LOCKS[key] += 1
+        try:
+            yield
+        finally:
+            _HELD_LOCKS[key] -= 1
+        return
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = time.monotonic() + LOCK_TIMEOUT_S
@@ -772,12 +787,16 @@ def _file_lock(path: Path):
                     raise RecordLockTimeout("record lock timeout") from None
                 time.sleep(LOCK_POLL_S)
         _window("record-locked")
-        yield
+        _HELD_LOCKS[key] = 1
+        try:
+            yield
+        finally:
+            _HELD_LOCKS.pop(key, None)
     finally:
         os.close(fd)                              # closing the descriptor releases the lock
 
 
-def _private_write(path: Path, text: str, append: bool = False) -> None:
+def _private_write(path: Path, text: str, append: bool = False) -> list[str]:
     """Write a file that can hold replies, case text, user ids or scores: its directory is 0700 and the file is 0600
     BEFORE any byte is written. ``os.open`` creates it 0600 (a umask can only remove bits); ``fchmod`` fixes the mode of
     an existing file through the same descriptor before the first write. Every write holds the file's lock
@@ -787,14 +806,16 @@ def _private_write(path: Path, text: str, append: bool = False) -> None:
     cuts the file back to its earlier size, so a partial line never stays behind.
     A REWRITE (the resume rewrite, the scorecard) never truncates the file it replaces: it writes a temp file in the
     same directory (created exclusively, 0600), fsyncs it, and renames it over the target (then fsyncs the directory),
-    so the earlier content survives any failure; the temp file is removed on failure."""
+    so the earlier content survives any failure; the temp file is removed on failure.
+    Returns the problem codes of a write that STANDS (today only `dir_fsync_failed`: the file was fsynced and renamed,
+    so the write is not failed; the directory flush that makes the rename durable across a power loss was not)."""
     path = Path(path)
     private_dir(path.parent)
     with _file_lock(path):
         if append:
             _append_locked(path, text.encode("utf-8"))
-        else:
-            _replace_write(path, text.encode("utf-8"))
+            return []
+        return _replace_write(path, text.encode("utf-8"))
 
 
 def _append_locked(path: Path, data: bytes) -> None:
@@ -824,7 +845,7 @@ def _write_all(fd: int, data: bytes) -> None:
         data = data[n:]
 
 
-def _replace_write(path: Path, data: bytes) -> None:
+def _replace_write(path: Path, data: bytes) -> list[str]:
     """The whole file, replaced atomically (temp file + fsync + rename): see _private_write."""
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -844,16 +865,17 @@ def _replace_write(path: Path, data: bytes) -> None:
                 os.unlink(tmp)
             except OSError:
                 pass
-    try:
+    try:                                          # the rename stands; a failed directory flush is a recorded problem
         dfd = os.open(path.parent, os.O_RDONLY)
     except OSError:
-        return                                    # the rename stands; a directory fsync is best effort
+        return ["dir_fsync_failed"]
     try:
         os.fsync(dfd)
     except OSError:
-        pass
+        return ["dir_fsync_failed"]
     finally:
         os.close(dfd)
+    return []
 
 
 def _write_record(held: dict, kind: str, path: Path, text: str, append: bool = True,
@@ -865,7 +887,9 @@ def _write_record(held: dict, kind: str, path: Path, text: str, append: bool = T
     only, no id), which the run's totals record carries; the caller adds RECORD_NOT_WRITTEN (5) to its stop codes, so
     the exit is worst(outcome, 5) by the one rank: a household halt stays 4. The NOT RECORDED line goes to stderr."""
     try:
-        _private_write(path, text, append=append)
+        for code in _private_write(path, text, append=append):     # the write stands; a problem is still recorded
+            held.setdefault("write_problems", []).append({"record": kind, "code": code})
+            say(f"NOTE [{code}]: the {kind} record: {reason_text(code)}", err=True)
         return True
     except HaltRun:                              # never raised by a write; a halt is never absorbed here
         raise
@@ -1201,7 +1225,9 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
 
     Totals: ONE record per invocation past its client step, in one place per mode. A run: `<out>/run_totals.jsonl`,
     once its client is built (or none is needed), also when no result was written. `--preflight-only`: its own record
-    in `<out>/preflight.jsonl`, no run_totals line (the scorer reads those as runs). Refused before a client exists:
+    in `<out>/preflight.jsonl`, no run_totals line (the scorer reads those as runs). A record of the body that could
+    not be written before the client step (the resume rewrite) still leaves a totals line, carrying its note.
+    Otherwise refused before a client exists:
     no totals record (nothing can have been sent; such a refusal leaves nothing on disk)."""
     import live
     problems: list[tuple[str, int]] = []
@@ -1249,13 +1275,15 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
                   "halt_reason": ((st.halt.reason if st.halt.reason in REASONS else "runner_exception")
                                   if st.halt is not None else None),
                   "late_stop": st.late_stop, "unrecorded": list(held.get("unrecorded") or []),
+                  "write_problems": list(held.get("write_problems") or []),
                   "output_failed": ["output_failed"] if output else [], "streams_failed": output}
         if rec is not None:                      # --preflight-only: its one record, its totals with it
             rec["cleanup"] = ("cleanup_failed" if cleanup_broke or end == CLEANUP_FAILED else
                               "halt" if end is not None else "proved")
             rec.update(requests=rq, **common)
             _private_write(held["record_path"], json.dumps(rec) + "\n", append=True)
-        elif out is not None and held.get("client_step"):      # a run: one totals line, results or not
+        elif out is not None and (held.get("client_step") or held.get("unrecorded")):
+            # a run: one totals line, results or not; also before a client when a record of the body failed (its note)
             _private_write(Path(out).parent / "run_totals.jsonl",
                            json.dumps({"finished": dt.datetime.now().isoformat(timespec="seconds"),
                                        "cleanup_exit": end, "requests": rq, **common}) + "\n", append=True)
@@ -1322,28 +1350,17 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
     out = Path(a.out) / "results.jsonl"
     held["out"] = out
     done = set()
-    if out.exists():
-        try:
-            old, partial = read_results(out)
-        except ResultsCorrupt:
-            refuse("results_corrupt", "in the --out directory; use a new --out directory")
-            return RESULTS_CORRUPT
-        if partial:
-            # the last write was cut off: keep every complete record, replace the partial line by a marker the scorer
-            # reports as an interrupted write, then resume (the interrupted case is re-run under a fresh user)
-            if not _write_record(held, "resume_rewrite", out, "".join(json.dumps(r) + "\n" for r in old)
-                                 + json.dumps({"status": "interrupted_write", "origin": "none", "label": a.label,
-                                               "case_id": None, "seal": man["set_sha256"]}) + "\n", append=False):
-                return RECORD_NOT_WRITTEN        # nothing built or sent yet; the earlier records survive the failure
-            say("resume: the results file ended in a partial record (an interrupted write); it is reported as "
-                  "interrupted and the case will be re-run", flush=True)
-        foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])     # partial lines never count here
-        if foreign:
-            # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
-            refuse("results_other_set", f"{foreign} earlier result(s) in the --out directory; use a new --out directory")
-            return SEAL_REFUSED
-        done = {r["case_id"] for r in old if r.get("label") == a.label
-                and r.get("status") not in ("in_progress", "interrupted_write")}
+    try:
+        resumed = _resume(a, man, held, out)     # read-modify-write under the results file's ONE lock
+    except RecordLockTimeout:
+        held.setdefault("unrecorded", []).append({"record": "resume_rewrite", "error": "RecordLockTimeout",
+                                                  "code": "record_lock_timeout"})
+        say(f"NOT RECORDED [record_lock_timeout]: the resume_rewrite record: {reason_text('record_lock_timeout')}",
+            err=True)
+        return RECORD_NOT_WRITTEN
+    if isinstance(resumed, int):
+        return resumed
+    done = resumed
     try:
         cli = None if all(live_refusal(c) for c in todo) else (client_factory() if client_factory else live.Client())
         held["cli"] = cli
@@ -1451,6 +1468,39 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
     return 0
 
 
+def _resume(a, man: dict, held: dict, out: Path) -> "set | int":
+    """A resume's read of the results file and its rewrite (a partial last line becomes an interrupted-write marker),
+    as ONE read-modify-write under the file's lock (_file_lock), so an append by another writer between the read and
+    the rewrite can never be lost. Returns the case ids already done, or an exit code (a refusal, a failed rewrite)."""
+    if not out.exists():                         # nothing to resume: no lock, no directory made
+        return set()
+    with _file_lock(out):
+        if not out.exists():
+            return set()
+        try:
+            old, partial = read_results(out)
+        except ResultsCorrupt:
+            refuse("results_corrupt", "in the --out directory; use a new --out directory")
+            return RESULTS_CORRUPT
+        _window("resume-read")
+        if partial:
+            # the last write was cut off: keep every complete record, replace the partial line by a marker the scorer
+            # reports as an interrupted write, then resume (the interrupted case is re-run under a fresh user)
+            if not _write_record(held, "resume_rewrite", out, "".join(json.dumps(r) + "\n" for r in old)
+                                 + json.dumps({"status": "interrupted_write", "origin": "none", "label": a.label,
+                                               "case_id": None, "seal": man["set_sha256"]}) + "\n", append=False):
+                return RECORD_NOT_WRITTEN        # nothing built or sent yet; the earlier records survive the failure
+            say("resume: the results file ended in a partial record (an interrupted write); it is reported as "
+                "interrupted and the case will be re-run", flush=True)
+    foreign = sum(1 for r in old if r.get("seal") != man["set_sha256"])     # partial lines never count here
+    if foreign:
+        # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
+        refuse("results_other_set", f"{foreign} earlier result(s) in the --out directory; use a new --out directory")
+        return SEAL_REFUSED
+    return {r["case_id"] for r in old if r.get("label") == a.label
+            and r.get("status") not in ("in_progress", "interrupted_write")}
+
+
 def turns_planned(c: dict) -> tuple[int, int]:
     """(chat turns always sent, extra turns sent only when a forgotten fact comes back) for one case. Counts only."""
     d, k = c.get("data") or {}, c.get("kind")
@@ -1496,8 +1546,12 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     for m, p, where in live.ROUTES:
         say(f"  {m} {p}  (acting id in the {where})")
     say(f"box rules (live.QUIET, checked before every case; memory floor {live.MIN_MEM_MB} MiB):")
+    rows = live.quiet_now()                      # each rule read ONCE now, read-only (nothing sent or created)
+    state = {r["name"]: r["state"] for r in rows} if rows is not None else {}
     for q in live.QUIET:
-        say(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}")
+        now = f" [now: {state[q.name]}]" if q.name in state else ""
+        say(f"  {q.name}: {'stop' if q.stops else f'wait {q.pause_s}s while'} {q.describe}{now}")
+    say(live.start_verdict(rows))
     say(f"locks: {live.LANE_LOCK} per case, {live.HARNESS_LOCK} per turn")
     say("after every case: memory forgotten (second forget 0), conversations deleted and listed again (0); a run "
           "that cannot prove that stops with exit 5; the off-switch file stops a run between cases")
@@ -2020,10 +2074,20 @@ def safe_label(value: Any) -> str:
     return value if isinstance(value, str) and LABEL_RE.match(value) else _hashed("label", value)
 
 
-def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
-    """Every stored string field that can reach a scorecard or stdout, shape-checked or hashed, applied once when a
-    results file is read (score) so no renderer ever sees a raw stored string: label, case id, status, user id,
-    family, origin, covers, revision, check names and judges, forget-reply classes, cleanup keys."""
+def _num(v: Any) -> int | float | None:
+    """A stored number (latency): an int or float that is not a bool, 0 or more, else None."""
+    return v if type(v) in (int, float) and v >= 0 else None
+
+
+def normalise_record(r: dict[str, Any], known_ids: set | None = None, known_covers: set | None = None
+                     ) -> dict[str, Any]:
+    """Every stored field that can reach a scorecard or stdout, through a fixed vocabulary, a shape or a type, applied
+    once when a results file is read (score) so no renderer ever sees a raw stored value: label (shape), case id (the
+    known ids when given: the sealed set and the committed public examples; else hashed), status, user id (shape),
+    family, origin, covers (the known cases' covers when given, else shape), revision (hex), check names (CHECKS, else
+    hashed) and judges, check results (True / False / None), trace facts (TRACE_KEYS), what a cleanup left
+    (LEFT_KEYS, else "other"), forget-reply classes, codes and counts, turn latencies (numbers), flags (bools), the
+    finish time (timestamp shape). A turn's reply is kept only as text for classify_lie, whose output is a fixed class."""
     out = dict(r)
     out.pop("why", None)                       # stored free text (older files): never carried forward
     out["reason"] = r.get("reason") if r.get("reason") in REASONS else None
@@ -2035,20 +2099,32 @@ def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
     out["unsure_unproved"] = [x for x in (r.get("unsure_unproved") or []) if x in UNSURE_PROOFS]
     out["label"] = safe_label(r.get("label"))
     cid = r.get("case_id")
-    out["case_id"] = cid if cid is None or (isinstance(cid, str) and CASE_ID_RE.match(cid)) else _hashed("case", cid)
+    out["case_id"] = cid if cid is None or (isinstance(cid, str) and CASE_ID_RE.match(cid)
+                                            and (known_ids is None or cid in known_ids)) else _hashed("case", cid)
+    out["halt"] = r.get("halt") is True
+    out["exit_code"] = _exit(r.get("exit_code"))
+    out["finished"] = _shaped(r.get("finished"), _TS_RE)
+    rq = r.get("requests") if isinstance(r.get("requests"), dict) else {}
+    out["requests"] = {"total": live_count(rq.get("total")), "chat_turns": live_count(rq.get("chat_turns"))}
+    out["turns"] = [{"ms": _num(t.get("ms")), "error": bool(t.get("error")),
+                     "overlap_possible": t.get("overlap_possible") is True,
+                     "reply": t.get("reply") if isinstance(t.get("reply"), str) else ""}
+                    for t in (r.get("turns") if isinstance(r.get("turns"), list) else []) if isinstance(t, dict)]
     out["status"] = r.get("status") if r.get("status") in STATUSES else "error"
     u = r.get("user")
     out["user"] = u if u is None or (isinstance(u, str) and _USER_RE.match(u)) else _hashed("user", u)
     out["family"] = r.get("family") if r.get("family") in ("a", "b", "c") else "?"
     out["kind"] = r.get("kind") if isinstance(r.get("kind"), str) and CASE_KIND_RE.match(r["kind"]) else None
     out["origin"] = r.get("origin") if r.get("origin") in ("sealed", "public", "none") else "other"
-    out["covers"] = r.get("covers") if isinstance(r.get("covers"), str) and _COVERS_RE.match(r["covers"]) else None
+    out["covers"] = r.get("covers") if isinstance(r.get("covers"), str) and _COVERS_RE.match(r["covers"]) \
+        and (known_covers is None or r["covers"] in known_covers) else None
     rev = r.get("tested_revision") or {}
     commit = rev.get("checkout_commit") if isinstance(rev, dict) else None
     out["tested_revision"] = {"checkout_commit": commit if isinstance(commit, str) and _HEX_RE.match(commit) else None}
-    out["checks"] = [{**c, "name": c.get("name") if isinstance(c.get("name"), str) and _CHECK_RE.match(c["name"])
-                      else _hashed("check", c.get("name")),
-                      "judge": c.get("judge") if c.get("judge") in JUDGES else "?"}
+    out["checks"] = [{"name": c.get("name") if c.get("name") in CHECKS else _hashed("check", c.get("name")),
+                      "judge": c.get("judge") if c.get("judge") in JUDGES else "?",
+                      "ok": c.get("ok") if c.get("ok") is True or c.get("ok") is False else None,
+                      "invalid": c.get("invalid") is True}
                      for c in (r.get("checks") or []) if isinstance(c, dict)]
     tr = r.get("trace") if isinstance(r.get("trace"), dict) else {}
     out["trace"] = {k: (v if (isinstance(v, (bool, int, float)) or v is None) and not isinstance(v, str) else
@@ -2056,15 +2132,77 @@ def normalise_record(r: dict[str, Any]) -> dict[str, Any]:
                          ([x for x in v if x in ("forget", "ask (new session)", "forget again, same words",
                                                   "ask again (new session)")] if k == "sequence" and isinstance(v, list)
                           else None)))
-                    for k, v in tr.items() if isinstance(k, str) and _CHECK_RE.match(k)}
+                    for k, v in tr.items() if k in TRACE_KEYS}
     cl = r.get("cleanup") if isinstance(r.get("cleanup"), dict) else {}
     left = cl.get("left") if isinstance(cl.get("left"), dict) else {}
     cl = {k: v for k, v in cl.items() if k != "why"}
     if cl.get("reason") not in REASONS:
         cl["reason"] = None
-    out["cleanup"] = {**cl, "left": {k: v for k, v in left.items() if isinstance(k, str) and _CHECK_RE.match(k)
-                                     and (v is None or (isinstance(v, int) and not isinstance(v, bool)))}}
+    for k in ("cleaned", "memory_cleaned"):
+        if k in cl and cl[k] not in (True, False, None):
+            cl[k] = False                          # an unreadable flag never reads as clean
+    cl["halt_reason"] = _code(cl.get("halt_reason"))
+    cl["halt_exit"] = _exit(cl.get("halt_exit"))
+    cl["stop"] = _exit(cl.get("stop"))
+    res_ = cl.get("residue") if isinstance(cl.get("residue"), dict) else {}
+    cl["residue"] = {"users_rows": live_count(res_.get("users_rows"))}
+    if "chat_left" in cl:
+        ch = cl["chat_left"] if isinstance(cl["chat_left"], dict) else {}
+        cl["chat_left"] = {"sessions": live_count(ch.get("sessions")) or 0,
+                           "messages_up_to": live_count(ch.get("messages_up_to")) or 0}
+    hn = cl.get("household_new")
+    cl["household_new"] = [None] * len(hn) if isinstance(hn, list) else []     # counted only, never rendered
+    kept: dict[str, Any] = {}
+    for k, v in left.items():                   # a known key as itself; anything else summed under "other"
+        if not (v is None or type(v) is int):
+            continue
+        key = k if k in LEFT_KEYS else "other"
+        kept[key] = v if key not in kept else (None if v is None or kept[key] is None else kept[key] + v)
+    out["cleanup"] = {**cl, "left": kept}
     return out
+
+
+#: the record kinds a run's body writes (_write_record): a stored kind outside this list reads back as "other"
+RECORD_KINDS = ("case_result", "in_progress", "not_run", "resume_rewrite")
+#: the error types a record write can fail with, as stored in an `unrecorded` note: anything else reads as "other"
+WRITE_ERRORS = ("OSError", "RecordLockTimeout", "PermissionError", "FileNotFoundError", "IsADirectoryError",
+                "NotADirectoryError", "BlockingIOError", "InterruptedError", "TimeoutError")
+
+
+#: the trace facts a case records (run_case's forget sequence, the lie class): any other stored key is dropped
+TRACE_KEYS = frozenset({"sequence", "store_before_forget", "forget_reply_class", "store_right_after_forget", "drained",
+                        "store_after_drain", "gap_forget_to_ask_s", "leaked_in_reply", "second_forget_reply_class",
+                        "store_after_second_forget", "leaked_after_second_forget", "lie_class"})
+#: what a cleanup can report as left (cleanup_user, older files' surfaces): any other stored key counts as "other"
+LEFT_KEYS = frozenset({"memory_rows_removed_on_second_forget", "conversations", "memory", "notes", "lists"})
+
+
+def _code(v: Any) -> str | None:
+    return v if v in REASONS else None
+
+
+def _exit(v: Any) -> int | None:
+    return v if type(v) is int and v in EXIT_RANK else None
+
+
+def normalise_totals(t: dict[str, Any]) -> dict[str, Any]:
+    """A run_totals record as the scorer may use it, applied once when it is read: ONLY the fields the scorer reads,
+    each through a fixed vocabulary or a shape (the same rule as normalise_record), everything else dropped. Counts:
+    ints >= 0 (live_count) or None; codes: REASONS or None; record kinds: RECORD_KINDS or "other"; error types:
+    WRITE_ERRORS or "other"; an end-of-run id's number: an int or None; exits: an EXIT_RANK code or None."""
+    rq = t.get("requests") if isinstance(t.get("requests"), dict) else {}
+    ends = [e for e in (t.get("end_cleanup") if isinstance(t.get("end_cleanup"), list) else []) if isinstance(e, dict)]
+    notes = [u for u in (t.get("unrecorded") if isinstance(t.get("unrecorded"), list) else []) if isinstance(u, dict)]
+    return {"requests": {"total": live_count(rq.get("total")), "chat_turns": live_count(rq.get("chat_turns"))},
+            "exit": _exit(t.get("exit")), "halt_reason": _code(t.get("halt_reason")),
+            "end_cleanup": [{"n": live_count(e.get("n")), "reason": _code(e.get("reason")), "exit": _exit(e.get("exit"))}
+                            for e in ends],
+            "unrecorded": [{"record": u.get("record") if u.get("record") in RECORD_KINDS else "other",
+                            "error": u.get("error") if u.get("error") in WRITE_ERRORS else "other",
+                            "code": _code(u.get("code")), "status": u.get("status") if u.get("status") in STATUSES
+                            else None, "reason": _code(u.get("reason")), "halt": u.get("halt") is True,
+                            "exit": _exit(u.get("exit")), "cleanup_halt_reason": _code(u.get("cleanup_halt_reason"))}
+                           for u in notes]}
 
 
 def sealed_only(results: list[dict[str, Any]], label: str | None = None) -> list[dict[str, Any]]:
@@ -2209,6 +2347,21 @@ def compare_passes(results: list[dict[str, Any]], mixed: bool) -> dict[str, Any]
             "flipped": sorted(i for i in set(m1) & set(m2) if m1[i] != m2[i])}
 
 
+def public_cases_known() -> tuple[set, set]:
+    """The ids and `covers` tags of the committed public examples (cases/public/*.json): with the sealed set's, every
+    case id and covers tag score may render. Unreadable files add nothing."""
+    ids: set = set()
+    covers: set = set()
+    for f in sorted((Path(__file__).resolve().parent / "cases" / "public").glob("*.json")):
+        try:
+            cs = [c for c in json.loads(f.read_text()) if isinstance(c, dict) and isinstance(c.get("id"), str)]
+        except (OSError, ValueError, TypeError):
+            continue
+        ids |= {c["id"] for c in cs}
+        covers |= {c.get("covers") for c in cs if isinstance(c.get("covers"), str)}
+    return ids, covers
+
+
 def cmd_score(a) -> int:
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
@@ -2227,6 +2380,9 @@ def cmd_score(a) -> int:
     cut_writes = 0
     seen_dirs: set[str] = set()
     seen_keys: dict[tuple, int] = {}
+    pub_ids, pub_covers = public_cases_known()
+    known_ids = {c["id"] for c in cases} | pub_ids           # the only case ids a scorecard may show
+    known_covers = {c.get("covers") for c in cases} | pub_covers   # the only `covers` tags it may show
     run_totals: list[dict[str, Any]] = []
     totals_ignored = 0                                        # run_totals lines that are not records (counted)
     for i, rd in enumerate(a.runs):
@@ -2256,10 +2412,10 @@ def cmd_score(a) -> int:
                 except ValueError:
                     t = None
                 if isinstance(t, dict):
-                    run_totals.append(t)
+                    run_totals.append(normalise_totals(t))   # every field the scorer uses, shaped once here
                 else:
                     totals_ignored += 1
-        recs = [normalise_record(r) for r in raw]
+        recs = [normalise_record(r, known_ids, known_covers) for r in raw]
         for r in recs:
             if r.get("status") in ("in_progress", "interrupted_write"):
                 continue
@@ -2353,10 +2509,12 @@ def cmd_score(a) -> int:
                             "chat_turns": sum(int(live_count((t.get("requests") or {}).get("chat_turns")) or 0)
                                               for t in run_totals), "runs": len(run_totals)}
     card["requests"]["totals_lines_ignored"] = totals_ignored
-    _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
+    problems = _private_write(Path(a.json), json.dumps(card, indent=1, default=str) + "\n")
     md = render_md(card, a.flags_not_read or [], PAUSED_FOR.get(a.paused_for or "", ""))
-    _private_write(Path(a.md), md)
+    problems += _private_write(Path(a.md), md)
     say("scorecard written (md and json)")
+    for code in problems:                       # the scorecard stands; a directory flush that failed is said
+        say(f"NOTE [{code}]: the scorecard: {reason_text(code)}", err=True)
     return 0
 
 

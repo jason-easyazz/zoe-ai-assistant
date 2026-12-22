@@ -16,6 +16,7 @@
 --old-reraise  (a negative control only) the old rule: a stop returned by cleanup_user is raised at once.
 --window-gate NAME  a gate at the named masked window (runner._window: top-halt, case-halt, freeze, finish-start),
              once (`window-*`).
+--no-lock    (a negative control only) runner._file_lock does nothing: no record file is locked.
 --no-mask    (a negative control only) runner._block / runner._release do nothing: today's unmasked behaviour.
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
 --inject     `halt:<HaltRun subclass>:<preflight|case|cleanup|preflight_cleanup>` raises that halt there (the
@@ -82,6 +83,8 @@ def main(mode: str, d: Path, opts: list[str]) -> int:
                 fired.append(1)
                 gate(d, "window")
         runner._window = window
+    if "--no-lock" in opts:
+        runner._file_lock = lambda path: contextlib.nullcontext()
     if "--no-mask" in opts:
         runner._block = lambda st: None
         runner._release = lambda st: None

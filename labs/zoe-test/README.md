@@ -36,7 +36,11 @@ per registered condition (a condition without one fails the suite), boundary tim
 per condition.
 
 `run --plan` prints what a run would do and sends nothing (no client, no user, no file): the sealed set digest, cases
-and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks.
+and chat turns per kind, the routes it may call, the memory floor, the pauses and the locks. It also reads every box
+rule ONCE, now, with the same probes a run waits on (read-only: `live.quiet_now`; the deploy-lock probe never creates
+the lock file), marks each `[now: held / clear / unknown]`, and says plainly what a run started now would do: `if
+started now: REFUSED by hard_stop until 07:00`, `... would wait on memory_floor` (every held rule named), or `...
+would start`. A probe that cannot be read is `unknown`, never clear.
 
 `run --preflight-only` is the first live contact: it builds the real client and runs exactly the preflight (16
 requests, no chat turn, no case loaded), under the same box rules as a case (memory floor, night_busy, probe, deploy
@@ -112,8 +116,13 @@ can never cut each other's complete record away. A writer that cannot get it wit
 nothing and fails with its own code, `record_lock_timeout`, through the same guarded paths (exit raised to at least 5
 by rank). A REWRITE (the resume rewrite, the scorecard) never truncates what it replaces: it writes a temp file
 in the same directory (created exclusively, 0600), fsyncs it and renames it over, so the earlier content survives a
-failed write or rename. A record is a COMPLETE line ending in a newline that parses: score ignores anything else (a
-final line with no newline, even one that parses), and counts it (`totals_lines_ignored`; in results, a cut write). `--preflight-only` refused before any client exists (the gate, the off
+failed write or rename; if only the directory flush after the rename fails, the write stands and the problem is
+said and recorded (`dir_fsync_failed`: on stderr, and in the totals record's `write_problems`). A resume's read and
+its rewrite are ONE read-modify-write under the results file's lock, so an append between them is never lost; a
+resume rewrite that fails still leaves a totals line with its note. A record is a COMPLETE line ending in a newline
+that parses: score ignores anything else (a final line with no newline, even one that parses; a whitespace-only
+line), and counts it (`totals_lines_ignored`; in results, a cut write at the end, a refusal in the middle). Only an
+empty line is dropped silently. `--preflight-only` refused before any client exists (the gate, the off
 switch, a mode conflict) writes no record and no out directory, as a run does.
 
 **The freeze.** Once the end-of-run cleanup has finished and the final code has been computed, the outcome is FROZEN
@@ -533,8 +542,13 @@ the mislead and forget sections. Deliberately over ALL results (sealed and publi
 on the box or how it ended, not a verdict: memory cleanup, NOT CLEANED UP, conversations left behind, possible household
 writes, and the count of public results. The voice replay counts a clip the probe marked `result: fail` (for example
 `kind: stt-empty`) in n and lists it by hash; only an EMPTY clip the probe left `unchecked` (a silence clip) is not
-scored. Every results record is passed through one normaliser (`runner.normalise_record`) when it is read, so no stored
-string reaches a scorecard or stdout unshaped: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
+scored. Every results record is passed through one normaliser (`runner.normalise_record`), and every run_totals
+record through another (`runner.normalise_totals`: only the fields the scorer reads; record kinds from
+`RECORD_KINDS` else `other`, error types from `WRITE_ERRORS` else `other`, codes from REASONS, counts and exits as
+ints), when it is read, so no stored value reaches a scorecard or stdout unshaped (`tests/test_rendered_fields.py`
+plants a canary in every field of an old- and a new-format file, one at a time). Case ids and `covers` must be the
+sealed set's or the committed public examples' (else hashed / dropped); the pass label is the one field guarded by
+its shape only. In results: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
 (fixed set), made-up user ids (`demo_ztest_<8 hex>`, else hashed), families, origins, `covers`, revisions (hex),
 check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write (no newline after it, whether or not it parses) is read up to that line; the cut is reported
 under NOT CLEANED UP and never scored (a resume replaces the partial line by an interrupted-write marker and re-runs

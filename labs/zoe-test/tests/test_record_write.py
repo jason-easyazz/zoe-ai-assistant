@@ -266,3 +266,68 @@ def test_negative_control_splitlines_would_count_the_unended_line(tmp_path, caps
     p.write_text(p.read_text() + p.read_text().rstrip("\n"))
     each([json.loads(x) for x in p.read_text().splitlines()], exactly=2, what="lines the old reader took as records")
     assert len(runner.complete_lines(p)[0]) == 1 and runner.complete_lines(p)[1] == 1
+
+
+
+# ── blank lines: an EMPTY line is dropped silently; a whitespace-only line is a non-record, counted ─────────────────
+
+def test_an_empty_line_is_silent_and_a_whitespace_only_line_is_counted(tmp_path, capsys):
+    assert _run(tmp_path) == 0
+    p = tmp_path / "o" / "run_totals.jsonl"
+    good = p.read_text()
+    p.write_text(good + "\n" + "   \n" + "\t\n")                  # one empty line, two whitespace-only lines
+    card, md = _score(tmp_path)
+    assert card["requests"]["runs"] == 1 and card["requests"]["totals_lines_ignored"] == 2
+
+
+def test_a_whitespace_only_line_inside_results_refuses(tmp_path, capsys):
+    assert _run(tmp_path) == 0
+    p = tmp_path / "o" / "results.jsonl"
+    lines = p.read_text().splitlines()
+    p.write_text(lines[0] + "\n \n" + "\n".join(lines[1:]) + "\n")
+    with pytest.raises(runner.ResultsCorrupt):
+        runner.read_results(p)
+    p.write_text(lines[0] + "\n\n" + "\n".join(lines[1:]) + "\n")   # control: an empty line is silent
+    assert runner.read_results(p) == ([json.loads(x) for x in lines], 0)
+
+
+# ── a directory fsync that fails: the rewrite STANDS, and the failure is a recorded problem code ─────────────────
+
+def _dir_fsync_fails():
+    real = os
+
+    def fsync(fd):
+        if __import__("stat").S_ISDIR(real.fstat(fd).st_mode):
+            raise OSError("directory fsync failed")
+        return real.fsync(fd)
+    ns = types.SimpleNamespace(**{k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+    ns.fsync = fsync
+    return ns
+
+
+def test_a_failed_directory_fsync_keeps_the_write_and_records_the_problem(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "d" / "card.md"
+    runner._private_write(f, "earlier\n")
+    monkeypatch.setattr(runner, "os", _dir_fsync_fails())
+    assert runner._private_write(f, "new\n") == ["dir_fsync_failed"]
+    held: dict = {}
+    assert runner._write_record(held, "resume_rewrite", f, "newer\n", append=False) is True
+    monkeypatch.undo()
+    assert f.read_text() == "newer\n"                             # the write stands
+    assert held["write_problems"] == [{"record": "resume_rewrite", "code": "dir_fsync_failed"}]
+    assert "NOTE [dir_fsync_failed]: the resume_rewrite record" in capsys.readouterr().err
+
+
+def test_control_a_working_directory_fsync_records_nothing(tmp_path):
+    f = tmp_path / "d" / "card.md"
+    assert runner._private_write(f, "new\n") == [] and runner._private_write(f, "x\n", append=True) == []
+
+
+def test_the_scorecard_says_a_failed_directory_fsync(tmp_path, monkeypatch, capsys):
+    assert _run(tmp_path) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(runner, "os", _dir_fsync_fails())
+    card, _md = _score(tmp_path)
+    monkeypatch.undo()
+    err = capsys.readouterr().err
+    assert err.count("NOTE [dir_fsync_failed]: the scorecard") == 2 and card["requests"]["runs"] == 1

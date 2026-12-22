@@ -6,6 +6,8 @@ there before plus B's record. Two appenders that both succeed: both records, no 
 releases the lock. A writer that cannot get the lock in time fails with its own code (record_lock_timeout) through
 the guarded writer, writes nothing, never blocks forever. Negative control: without the lock, A's rollback cuts B's
 record away. Offline; temp dirs only."""
+import contextlib
+import fcntl
 import json
 import os
 import signal
@@ -22,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from guards import each  # noqa: E402
 
 HELPER = Path(__file__).resolve().parent / "lockwriter.py"
+RUNNER = Path(__file__).resolve().parent / "stoprun.py"
 BEFORE = json.dumps({"status": "pass", "case_id": "x-0", "pad": "e" * 64}) + "\n"
 
 
@@ -139,11 +142,23 @@ def test_a_writer_that_cannot_get_the_lock_fails_in_bounded_time_and_writes_noth
 
 # ── through the guarded writer and a whole run: its own reason code, exit raised to 5 ────────────────────────────
 
+@contextlib.contextmanager
+def _held_elsewhere(path: Path):
+    """The record's lock held through a descriptor of the test's own, as another writer would hold it (the runner's
+    re-entrance does not know it)."""
+    fd = os.open(path.with_name(f".{path.name}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def test_the_guarded_writer_reports_a_lock_timeout_by_its_own_code(tmp_path, monkeypatch, capsys):
     t = _target(tmp_path)
     monkeypatch.setattr(runner, "LOCK_TIMEOUT_S", 0.2)
     held: dict = {}
-    with runner._file_lock(t):                                    # another descriptor: flock excludes it too
+    with _held_elsewhere(t):                                      # another descriptor: flock excludes it
         assert runner._write_record(held, "case_result", t, _rec("c-1")) is False
     note = each(held["unrecorded"], exactly=1, what="unrecorded notes")[0]
     assert note["code"] == "record_lock_timeout" and note["error"] == "RecordLockTimeout"
@@ -176,9 +191,61 @@ def test_a_run_whose_totals_lock_is_held_exits_5_with_the_lock_code(tmp_path, mo
     t = tmp_path / "bad" / "o" / "run_totals.jsonl"
     runner.private_dir(t.parent)
     monkeypatch.setattr(runner, "LOCK_TIMEOUT_S", 0.2)
-    with runner._file_lock(t):
+    with _held_elsewhere(t):
         rc = whole_run(tmp_path / "bad")
     io = capsys.readouterr()
     assert rc == 5 and io.out.rstrip().splitlines()[-1].endswith("; exit 5")
     assert f"NOT RECORDED [record_lock_timeout]: {runner.reason_text('record_lock_timeout')}; exit 5" in io.err
     assert not t.exists() or t.read_text() == ""
+
+
+# ── the resume: its read and its rewrite are ONE read-modify-write under the lock ──────────────────────────────────
+
+def _resume_run(tmp_path, *opts):
+    """A REAL run (tests/stoprun.py) resuming a results file whose last line is cut off, gated after its read."""
+    d = tmp_path / "w"
+    (d / "out").mkdir(parents=True, mode=0o700)
+    t = d / "out" / "results.jsonl"
+    t.write_text('{"status": "pa')
+    os.chmod(t, 0o600)
+    p = subprocess.Popen([sys.executable, str(RUNNER), "run", str(d), "--window-gate", "resume-read", *opts],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(d))
+    deadline = time.monotonic() + 60
+    while not (d / "window-ready").exists():
+        assert p.poll() is None, p.communicate()
+        assert time.monotonic() < deadline, "the resume never reached its read"
+        time.sleep(0.005)
+    return d, t, p
+
+
+def _finish(d, p):
+    out, err = p.communicate(timeout=120)
+    assert "Traceback" not in err, err[-400:]
+    return p.returncode
+
+
+def test_an_append_during_a_resume_is_kept(tmp_path):
+    d, t, p = _resume_run(tmp_path)
+    b = Writer(tmp_path, "b", t, _rec("b-1"), "--append")
+    assert _blocked(b)                                            # B waits: the resume holds the read-modify-write
+    (d / "window-go").write_text("")
+    assert _finish(d, p) == 0 and b.result() == "ok"
+    rows = each([json.loads(x) for x in t.read_text().splitlines()], at_least=3, what="records that parse")
+    assert rows[0]["status"] == "interrupted_write"               # the rewrite first; B's record after it, whole
+    each([r for r in rows if r.get("case_id") == "b-1"], exactly=1, what="B's records")
+
+
+def test_negative_control_without_the_lock_the_resume_rewrite_loses_the_append(tmp_path):
+    d, t, p = _resume_run(tmp_path, "--no-lock")
+    b = Writer(tmp_path, "b", t, _rec("b-1"), "--append", "--no-lock")
+    assert b.result() == "ok" and "b-1" in t.read_text()          # B appended after the resume's read
+    (d / "window-go").write_text("")
+    _finish(d, p)
+    assert "b-1" not in t.read_text()                             # the rewrite from the stale read dropped it
+
+
+def test_the_lock_is_re_entrant_within_one_process(tmp_path):
+    t = _target(tmp_path)
+    with runner._file_lock(t):
+        runner._private_write(t, _rec("r-1"), append=True)        # a nested take does not wait on itself
+    assert t.read_text() == BEFORE + _rec("r-1") and runner._HELD_LOCKS == {}

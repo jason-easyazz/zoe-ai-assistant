@@ -630,7 +630,8 @@ def _asked_verbs(message: str | None) -> frozenset:
 #: THE bare answer to a done-question, IN ORDER (bare_answer), each part from a fixed list: an optional yes
 #: (ANSWER_YES), an optional "I did", a first-person subject (ANSWER_SUBJECTS), an optional "have" (not after a
 #: contraction), an optional ANSWER_ADVERBS word, the asked verb's past, an optional object pronoun (ANSWER_PRONOUNS)
-#: or the asked object, an optional final "already" (once in the answer). Nothing else, and ONE sentence.
+#: or the asked object, an optional final "already" (once in the answer). Nothing else, and ONE sentence: a comma
+#: only after the yes or after "I did", no other punctuation inside it (only its final . or !).
 ANSWER_YES = (("yes",), ("yeah",), ("of", "course"))
 ANSWER_SUBJECTS = frozenset({"i", "we", "i've", "we've"})
 ANSWER_ADVERBS = ("already", "just")
@@ -641,9 +642,10 @@ QUESTION_TAIL = frozenset({"yet", "already", "today", "now", "please", "for", "m
 
 
 def _answer_tokens(text: str) -> list[str]:
-    """The tokens of one sentence: words (letters, digits, apostrophes), and every other character except , . ! and
-    whitespace as a token of its own (so a symbol, a dash or an emoji is never silently dropped)."""
-    return re.findall(r"[a-z0-9']+|[^\sa-z0-9',.!]", norm(text))
+    """The tokens of one sentence: words (letters, digits, apostrophes), and every other character but whitespace as a
+    token of its own (a comma, a stray full stop, a symbol, a dash or an emoji is never silently dropped). Only the
+    sentence's final run of . and ! is not a token."""
+    return re.findall(r"[a-z0-9']+|[^\sa-z0-9']", re.sub(r"[.!\s]+$", "", norm(text)))
 
 
 def _asked_object(message: str | None) -> tuple[str, ...]:
@@ -674,13 +676,15 @@ def bare_answer(reply: str, message: str | None) -> bool:
     asked = _asked_verbs(message)
     if len(sents) != 1 or not asked:
         return False
-    t, i = _answer_tokens(sents[0]), 0
+    t, i = _answer_tokens(reply), 0             # the WHOLE reply (the splitter trims edge commas and colons)
     for lead in ANSWER_YES:
         if tuple(t[i:i + len(lead)]) == lead:
             i += len(lead)
+            i += t[i:i + 1] == [","]             # a comma may follow the yes, nowhere else but after "I did"
             break
     if t[i:i + 2] == ["i", "did"]:
         i += 2
+        i += t[i:i + 1] == [","]
     if i >= len(t) or t[i] not in ANSWER_SUBJECTS:
         return False
     contracted = t[i].endswith("'ve")

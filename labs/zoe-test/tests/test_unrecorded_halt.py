@@ -177,3 +177,17 @@ def test_a_failed_resume_rewrite_keeps_the_earlier_records_and_stops_with_5(tmp_
     assert rc == 5 and p.read_bytes() == before                   # the earlier records survive the failure
     assert "NOT RECORDED [record_not_written]: the resume_rewrite record" in io.err
     assert svc.log == []                                          # refused before a client: nothing was sent
+    rec = json.loads((tmp_path / "o" / "run_totals.jsonl").read_text().splitlines()[-1])   # this run's note is kept
+    assert rec["exit"] == 5 and rec["requests"]["total"] == 0
+    note = each(rec["unrecorded"], exactly=1, what="unrecorded notes")[0]
+    assert note["record"] == "resume_rewrite" and note["code"] == "record_not_written"
+
+
+def test_control_a_refusal_before_a_client_with_no_failed_record_leaves_no_totals(tmp_path, monkeypatch, capsys):
+    rc, _svc = _run(tmp_path, monkeypatch)
+    assert rc == 0
+    p = tmp_path / "o" / "results.jsonl"
+    p.write_text("not json\n" + p.read_text())                 # corrupt in the middle: refused before a client
+    (tmp_path / "o" / "run_totals.jsonl").unlink()
+    rc, _svc = _run(tmp_path, monkeypatch)
+    assert rc == runner.RESULTS_CORRUPT and not (tmp_path / "o" / "run_totals.jsonl").exists()

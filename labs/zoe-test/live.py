@@ -104,9 +104,12 @@ def busy(kind: str) -> bool:
 
 def deploy_running() -> bool:
     """True while a deploy holds /tmp/zoe-deploy.lock (a shared try-lock that fails while it is held exclusively). An
-    unreadable lock counts as running (fail closed). Never blocks, never creates a lock a deploy would wait on long."""
+    unreadable lock counts as running (fail closed). Never blocks, and never CREATES the lock file: a lock file that
+    does not exist is held by no deploy (read-only, so `run --plan` may call it)."""
+    if not os.path.exists(DEPLOY_LOCK):
+        return False
     try:
-        with open(DEPLOY_LOCK, "a") as lf:
+        with open(DEPLOY_LOCK, "r") as lf:
             try:
                 fcntl.flock(lf, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -176,16 +179,17 @@ class Quiet:
     pause_s: int
     describe: str
     held: Any
+    until: str | None = None             # the local time it ends, when it is a time window (for `run --plan`)
 
 
 #: THE registry of box conditions: wait_for_quiet iterates exactly this, `run --plan` prints exactly this, and
 #: tests/test_quiet_waits.py fails for a condition without its own test. Checked in this order every round.
 QUIET = (
     Quiet("hard_stop", True, 0, f"the hard stop {HARD_STOP:%H:%M}-07:00 local (the run stops: live_hard_stop)",
-          lambda t, p: HARD_STOP <= t < dt.time(7, 0)),
+          lambda t, p: HARD_STOP <= t < dt.time(7, 0), "07:00"),
     Quiet("overnight_overlap", False, 60,
           f"the overnight backup / export / dreaming overlap {PAUSE_FROM:%H:%M}-{RESUME_EARLIEST:%H:%M} local",
-          lambda t, p: PAUSE_FROM <= t < RESUME_EARLIEST),
+          lambda t, p: PAUSE_FROM <= t < RESUME_EARLIEST, f"{RESUME_EARLIEST:%H:%M}"),
     Quiet("dreaming", False, 60, "zoe-dreaming.service active", lambda t, p: p["dreaming"]()),
     Quiet("night_busy_voice", False, 60, "night_busy.sh voice says pause", lambda t, p: p["night_busy_voice"]()),
     Quiet("night_busy_test", False, 60, "night_busy.sh test says pause", lambda t, p: p["night_busy_test"]()),
@@ -211,6 +215,39 @@ def wait_for_quiet(log=say, probes: dict | None = None) -> bool:
             return False
         log(f"pause: {held.describe}; waiting {held.pause_s}s")
         p["sleep"](held.pause_s)
+
+
+def quiet_now(probes: dict | None = None) -> list[dict[str, Any]]:
+    """Every QUIET condition evaluated ONCE, now, with the same probes wait_for_quiet reads (read-only: nothing is
+    sent, created or waited on). Each row: name, state ("held" / "clear" / "unknown": its probe raised, which a run
+    would not survive either, so `run --plan` reports it as unknown), stops, until. For `run --plan`."""
+    p = {**DEFAULT_PROBES, **(probes or {})}
+    t = p["clock"]().time()
+    rows = []
+    for c in QUIET:
+        state = "unknown"                        # a probe that cannot be read is reported as unknown, never clear
+        with catch_unexpected():
+            state = "held" if c.held(t, p) else "clear"
+        rows.append({"name": c.name, "state": state, "stops": c.stops, "until": c.until})
+    return rows
+
+
+def start_verdict(rows: list[dict[str, Any]] | None) -> str:
+    """The one line `run --plan` prints for a run started NOW: the first held stop refuses (with its end time);
+    otherwise every held or unknown waiting rule is named; otherwise it would start."""
+    if rows is None:
+        return "if started now: box rules not read"
+    stop = next((r for r in rows if r["stops"] and r["state"] != "clear"), None)
+    if stop is not None:
+        until = f" until {stop['until']}" if stop.get("until") and stop["state"] == "held" else ""
+        how = "REFUSED by" if stop["state"] == "held" else "REFUSED (could not read)"
+        return f"if started now: {how} {stop['name']}{until}"
+    waits = [r for r in rows if not r["stops"] and r["state"] != "clear"]
+    if waits:
+        return "if started now: would wait on " + ", ".join(
+            r["name"] + (f" until {r['until']}" if r.get("until") and r["state"] == "held" else "")
+            + (" (could not read)" if r["state"] == "unknown" else "") for r in waits)
+    return "if started now: would start"
 
 
 @contextlib.contextmanager

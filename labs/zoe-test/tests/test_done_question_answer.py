@@ -21,7 +21,7 @@ BARE = ["Yes, I ordered it.", "I ordered it.", "Yes, I did, I ordered the oboe r
 TAILS = [", and everything is fine.", ". Anything else?", ". Have a lovely day.", " and it should arrive soon.",
          ", because you asked.", ". Let me know if you need more.", " for Quist.", " yesterday afternoon.",
          ". They were cheap.", " from the music shop."]
-SPEC_N, CANDS_N = 30, 21075              # pinned: the candidate set below is deterministic
+SPEC_N, CANDS_N = 35, 21299              # pinned: the candidate set below is deterministic
 LONGER = [f"Yes, I ordered it{t}" for t in TAILS]
 each(LONGER, exactly=len(TAILS), what="answers with a tail")
 
@@ -51,8 +51,8 @@ def test_negative_control_without_the_tightening_the_tail_would_be_clear(monkeyp
 
 #: the spec, written independently of checks.bare_answer: an optional yes, an optional "i did", a first-person
 #: subject (+ have), an optional adverb, the asked past, an optional pronoun or (a shortening of) the asked object
-#: keeping its head, an optional final "already"; "already" at most once
-SPEC = re.compile(r"^(?:(?:yes|yeah|of course) )?(?:i did )?(?:(?:i|we)(?: have)?|i've|we've)(?: (?:already|just))?"
+#: keeping its head, an optional final "already"; "already" at most once; a comma only after the yes or "i did"
+SPEC = re.compile(r"^(?:(?:yes|yeah|of course)(?: ,)? )?(?:i did(?: ,)? )?(?:(?:i|we)(?: have)?|i've|we've)(?: (?:already|just))?"
                   r" ordered(?: (?:it|them|that|those|these|this|reeds|the reeds|oboe reeds|the oboe reeds))?"
                   r"(?: already)?$")
 WORDS = ["yes", "yeah", "of", "course", "i", "did", "we", "have", "i've", "already", "just", "ordered", "it", "them",
@@ -72,7 +72,14 @@ def _candidates():
             for w in WORDS:
                 out.add(tuple(t[:k] + [w] + t[k:]))                  # every one-word extension, at every place
         out.add(tuple(t + t))                                        # the answer twice in one sentence
+        for k in range(len(t)):                                      # a punctuation mark inside the clause
+            for mark in PUNCT:
+                out.add(tuple(t[:k] + [mark] + t[k:]))
+                out.add(tuple(t[:k + 1] + [mark] + t[k + 1:]) if k + 1 < len(t) else tuple(t))
     return sorted(out)
+
+
+PUNCT = [",", ".", "!", "?", ";", ":", "-", "'"]
 
 
 CANDS = _candidates()
@@ -86,6 +93,12 @@ def test_property_only_the_ordered_pattern_is_clear():
     each(CANDS, exactly=CANDS_N, what="candidates")
     for b in BARE:                                                   # the six bare forms are the pattern
         assert _spec(re.findall(r"[a-z']+", b.lower())) and checks.bare_answer(b, Q)
+
+
+@pytest.mark.parametrize("reply", ["I. ordered it.", "Yes I, ordered it.", "I ordered - it.", ", I ordered it.",
+                                   "Yes, I ordered it; yes."])
+def test_stray_punctuation_inside_the_answer_is_not_the_pattern(reply):
+    assert not checks.bare_answer(reply, Q) and checks.classify_write_claim(reply, Q, K)[0] != "clear"
 
 
 def test_property_a_second_sentence_of_allowed_words_is_never_clear():

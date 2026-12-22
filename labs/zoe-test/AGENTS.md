@@ -85,7 +85,13 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   `.<name>.lock`, released on crash) across snapshot, write, close and rollback; no lock in `LOCK_TIMEOUT_S` =
   `record_lock_timeout`, nothing written, never an unlocked write. A rewrite is temp file + fsync + rename, never an
   in-place truncate. Score reads only
-  complete, newline-ended lines (`runner.complete_lines`) and counts what it ignores. Two pending stops: SIGINT is
+  complete, newline-ended lines (`runner.complete_lines`) and counts what it ignores (only an empty line is silent).
+  A resume reads and rewrites under one lock. A failed directory fsync after a rename is a recorded problem
+  (`dir_fsync_failed`), not a failed write.
+- **Every stored field is shaped before it is rendered.** Results through `runner.normalise_record`, run totals
+  through `runner.normalise_totals`: a fixed vocabulary (codes, statuses, record kinds, error types, the known case
+  ids and covers), a type (counts, exits, flags, latencies) or, for the pass label only, a shape. A new field the
+  scorer reads gets its guard in the normaliser, and `tests/test_rendered_fields.py` proves it with a canary. Two pending stops: SIGINT is
   reported (`runner.PENDING_ORDER`; the arrival order cannot be observed).
 - **A stop is data, never thrown over a pending record.** A stop inside a cleanup step is returned with the result
   (`stop`), the interrupted step is run once more, the caller writes its result (with any halt) first, and the rank
@@ -102,7 +108,7 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - **Box rules.** Each case waits for `night_busy.sh voice` / `test`, a running voice probe, a deploy holding
   `/tmp/zoe-deploy.lock`, low memory (1200 MiB floor), the overnight backup/export/dreaming window (02:25-03:15, and
   until `zoe-dreaming.service` is inactive) and stops at 04:15 (until 07:00); it holds `/tmp/zoe-test-lane.lock` per case
-  and the voice-harness lock per turn. `run --plan` prints these and sends nothing.
+  and the voice-harness lock per turn. `run --plan` prints these, reads each one once now (read-only) and says whether a run started now would be refused, would wait (and on what) or would start; it sends and creates nothing.
 
 ## Forbidden
 
