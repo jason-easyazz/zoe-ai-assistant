@@ -254,10 +254,30 @@ text is never rendered. Detail for debugging goes to the private 0600 `run.log` 
 A failed case is shown as the names of its failed checks; a seal mismatch is reported as counts (changed, added,
 missing ...), never case ids. Pinned by `tests/test_reason_codes.py`.
 
+## One choke point for every response
+
+A response cannot be held before the household-write tripwire has judged it. Every place a response is produced or
+judged:
+
+| where | what it does |
+|---|---|
+| `live.http_transport` | the real HTTP edge: returns (status, parsed body), `UNPARSEABLE` for a body that is not JSON, or None for no body (an HTTP error that carries a body returns it) |
+| `live.Client._req` (private) | THE choke point and the only caller of the (private) transport: judges every action field (`ui_commands`, `ui_components`, `actions`, `tool_calls`, `tools`, `ui`) of every response of every endpoint and status, BEFORE any caller reads it |
+| `live.Client.chat` | the only producer of a `TurnResult`: after `_req`, judges the reply text, and refuses a 2xx body it cannot judge, all before any empty, error or status check |
+| `capture_status`, `packet`, `memory_texts`, `drain`, `wait_captured` | memory reads, all through `_req` |
+| `forget_synthetic` (cleanup's two forgets) | through `_req`; a halt there still lets the second forget run |
+| `runner` `say()` (every chat turn of every case kind: teach, correct, forget, ask) | receives only a `TurnResult`, never a raw body |
+| streaming | none: the runner only calls the non-streaming chat route |
+
+**Bodies that cannot be judged.** A 2xx chat response whose body is not JSON, not an object, or whose reply is not text
+cannot prove that no write happened, so it HALTS like the tripwire (exit 4, reason `unjudgeable_reply`). A transport
+failure with no body is an ordinary `turn_error` (nothing came back, so nothing can have been claimed). For memory
+reads an unreadable body is a failed read, never data. Pinned by `tests/test_turn_choke_point.py`.
+
 ## Halting exceptions
 
 Every exception that must stop a run has one base class, `halts.HaltRun`, with its own exit code and reason code:
-`HouseholdWriteSuspected` (4, the reply tripwire), `SealError` (3), `ResultsCorrupt` (2), `InputShapeError` (2) and
+`HouseholdWriteSuspected` (4, the reply tripwire), `UnjudgeableReply` (4), `SealError` (3), `ResultsCorrupt` (2), `InputShapeError` (2) and
 `live.LiveRunsRefused` (6, the live gate). Every generic `except Exception` in the runner and the live client handles
 `HaltRun` first, so a halt can never become a plain error; a halt inside a case still runs the made-up user's cleanup.
 Pinned by `tests/test_halts.py` (each halting exception raised at each generic-catch site).

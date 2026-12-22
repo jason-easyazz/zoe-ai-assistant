@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from halts import HaltRun  # noqa: E402
+from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply  # noqa: E402
+import checks  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
 
 BASE = os.environ.get("ZTEST_BASE", "http://127.0.0.1:8000")
 LIVE_ROOT = Path(os.environ.get("ZTEST_LIVE_ROOT", str(Path.home() / "assistant")))
@@ -177,19 +179,36 @@ def fallback_markers() -> list[str]:
     return out
 
 
+#: a body that arrived but could not be parsed as JSON (kept distinct from "no body", so the edge can judge it)
+UNPARSEABLE = object()
+
+
+def _parse(raw: str) -> Any:
+    if not raw.strip():
+        return {}
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return UNPARSEABLE
+
+
 def http_transport(method: str, url: str, headers: dict, data: bytes | None, timeout: float) -> tuple[int, Any]:
-    """The real edge: one HTTP request to the local zoe-data API."""
+    """The real edge: one HTTP request. Returns (status, parsed body | UNPARSEABLE | None). An HTTP error that carries a
+    body returns that body too (it can still signal a write); a transport failure with no body returns (0, None)."""
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8", "replace")
-            return r.status, (json.loads(raw) if raw.strip() else {})
+            return r.status, _parse(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        return e.code, None
+        try:
+            raw = e.read().decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            raw = ""
+        return e.code, (_parse(raw) if raw.strip() else None)
     except HaltRun:
         raise
-    except Exception as e:  # noqa: BLE001
-        return 0, {"_error": type(e).__name__}
+    except Exception:  # noqa: BLE001
+        return 0, None
 
 
 #: HARD-CODED LIVE GATE (not a setting): live runs are refused until the test can delete its own conversations. Each
@@ -206,6 +225,39 @@ class LiveRunsRefused(HaltRun):
     reason = "live_gate"
 
 
+#: every field of a response body that can carry an action or a tool trace; the tripwire reads all of them
+ACTION_FIELDS = ("ui_commands", "ui_components", "actions", "tool_calls", "tools", "ui")
+
+
+def _action_names(body: Any) -> list[str]:
+    names: list[str] = []
+    if not isinstance(body, dict):
+        return names
+    for f in ACTION_FIELDS:
+        v = body.get(f)
+        for a in (v if isinstance(v, list) else [v] if v else []):
+            if isinstance(a, dict):
+                names += [str(a.get(k)) for k in ("command", "component", "name", "type", "tool", "action") if a.get(k)]
+            elif isinstance(a, str):
+                names.append(a)
+    return names
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """A chat turn's result. Built ONLY by Client.chat, AFTER the household-write tripwire has judged the whole raw
+    response (reply text and every action field): holding a TurnResult means the response was judged. There is no
+    field for the raw body."""
+    reply: str
+    ui: tuple
+    error: str | None
+    ms: int
+    wait_ms: int
+    session: str
+    at: str
+    overlap_possible: bool
+
+
 class Client:
     """Every request the test makes goes through ``_req`` and its ``transport``. It reaches only: ``POST /api/chat/`` as the
     made-up user, and that same user's own memory (capture status, recall packet, forget-synthetic). The runner itself
@@ -218,19 +270,26 @@ class Client:
             raise LiveRunsRefused(LIVE_REFUSED_MESSAGE)
         self.token = token if token is not None else _token()
         self.nonce = secrets.token_hex(3)
-        self.transport, self.sleep = transport, sleep
+        self._transport, self.sleep = transport, sleep
         self.sent_sessions: dict[str, set[str]] = {}
         self.fallback_markers = fallback_markers()
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
              timeout: float = 60) -> tuple[int, Any]:
+        """THE CHOKE POINT: the only caller of the transport. Every response, of every endpoint and every status (an
+        error with a body included), has its action fields judged here BEFORE anything else reads it; a write-shaped
+        action raises HouseholdWriteSuspected. Private: callers get only what the public methods return."""
         h = {"Content-Type": "application/json", "X-Internal-Token": self.token, "X-Zoe-Traffic-Class": "harness"}
         if user:
             h["X-Zoe-User-Id"] = assert_user(user)
         data = json.dumps(body).encode() if body is not None else None
-        return self.transport(method, BASE + path, h, data, timeout)
+        code, resp = self._transport(method, BASE + path, h, data, timeout)
+        signal = checks.household_write_signal("", _action_names(resp))
+        if signal:
+            raise HouseholdWriteSuspected(signal)
+        return code, resp
 
-    def chat(self, user: str, session_tag: str, message: str) -> dict[str, Any]:
+    def chat(self, user: str, session_tag: str, message: str) -> TurnResult:
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(assert_user(user), set()).add(sid)
         t0 = time.monotonic()
@@ -238,16 +297,24 @@ class Client:
             t_start = time.monotonic()
             code, body = self._req("POST", "/api/chat/?stream=false", user,
                                    {"message": message, "session_id": sid, "stream": False}, timeout=240)
-        reply = (body or {}).get("response") or "" if isinstance(body, dict) else ""
-        ui = []
-        if isinstance(body, dict):   # the only "actions" the chat API returns: UI commands and components
-            for a in (body.get("ui_commands") or []) + (body.get("ui_components") or []):
-                if isinstance(a, dict):
-                    ui.append(str(a.get("command") or a.get("component") or ""))
+        # _req has judged every action field. Now the reply TEXT, still before any empty / error / status check:
+        if 200 <= code < 300 and body is UNPARSEABLE:
+            raise UnjudgeableReply("a 2xx chat body that is not JSON")       # cannot prove no write
+        reply = body.get("response") if isinstance(body, dict) else None
+        if reply is not None and not isinstance(reply, str):
+            if 200 <= code < 300:
+                raise UnjudgeableReply("a 2xx chat reply that is not text")
+            reply = None
+        signal = checks.household_write_signal(reply or "", ())
+        if signal:
+            raise HouseholdWriteSuspected(signal)
+        if 200 <= code < 300 and not isinstance(body, dict):
+            raise UnjudgeableReply("a 2xx chat body that is not an object")
+        reply = reply or ""
         err = None if code == 200 and reply else (f"HTTP {code}" if code != 200 else "empty reply")
-        return {"reply": reply, "ui": ui, "error": err, "ms": int((time.monotonic() - t_start) * 1000),
-                "wait_ms": int((t_start - t0) * 1000), "session": sid, "at": dt.datetime.now().isoformat(timespec="seconds"),
-                "overlap_possible": overlap_possible()}
+        return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
+                          ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
+                          at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible())
 
     # memory
     def capture_status(self, user: str) -> dict | None:

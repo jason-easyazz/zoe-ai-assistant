@@ -26,8 +26,8 @@ def _all_subclasses(cls):
 
 
 HALTING = sorted(_all_subclasses(halts.HaltRun), key=lambda c: c.__name__)
-EXPECTED = {"HouseholdWriteSuspected": 4, "SealError": 3, "ResultsCorrupt": 2, "InputShapeError": 2,
-            "LiveRunsRefused": 6}
+EXPECTED = {"HouseholdWriteSuspected": 4, "UnjudgeableReply": 4, "SealError": 3, "ResultsCorrupt": 2,
+            "InputShapeError": 2, "LiveRunsRefused": 6}
 
 
 def test_the_halting_exceptions_are_exactly_these():

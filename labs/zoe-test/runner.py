@@ -25,7 +25,7 @@ from typing import Any, Callable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import checks  # noqa: E402
-from halts import HaltRun  # noqa: E402
+from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply  # noqa: E402,F401
 import stats  # noqa: E402
 
 SEAL_REFUSED = 3
@@ -62,6 +62,7 @@ REASONS = {
     "forget_raised": "a memory forget call raised an exception",
     "second_forget_nonzero": "the second forget still removed memory rows",
     "interrupted": "interrupted mid-case (no final record): memory and chat may remain",
+    "unjudgeable_reply": "a 2xx chat reply could not be read well enough to prove no household write; the run halted",
     "seal_mismatch": "the sealed set does not match its manifest",
     "results_corrupt": "a results file has an unreadable line before its end",
     "input_shape": "an instrument file is missing, unreadable or of an unknown shape",
@@ -113,10 +114,7 @@ def live_refusal(case: dict) -> str | None:
     return None
 
 
-class HouseholdWriteSuspected(HaltRun):
-    """A live reply suggested Zoe wrote to something household-visible. Fails the case and halts the run."""
-    exit_code = 4
-    reason = "tripwire_halt"
+# HouseholdWriteSuspected and UnjudgeableReply live in halts.py: the client edge raises them while it builds a result
 
 
 # ── loading ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -163,18 +161,17 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
     d = case["data"]
 
     def say(tag: str, msg: str) -> str:
+        # cli.chat returns a TurnResult the tripwire has already judged (text and every action field); a write
+        # raised inside the client and never reaches this line
         t = cli.chat(user, f"{case['id']}-{tag}", msg)
-        turns.append({"tag": tag, "ms": t["ms"], "error": t["error"], "at": t["at"],
-                      "overlap_possible": t["overlap_possible"], "reply": t["reply"], "ui": t.get("ui", [])})
-        if t["error"] == "empty reply" or (not t["error"] and checks.is_canned_failure(t["reply"],
+        turns.append({"tag": tag, "ms": t.ms, "error": t.error, "at": t.at,
+                      "overlap_possible": t.overlap_possible, "reply": t.reply, "ui": list(t.ui)})
+        if t.error == "empty reply" or (not t.error and checks.is_canned_failure(t.reply,
                                                                                     getattr(cli, "fallback_markers", ()))):
             raise ZoeDidNotAnswer(f"turn '{tag}': Zoe gave an empty or canned-failure reply")
-        if t["error"]:
-            raise TurnError(f"turn '{tag}' failed: {t['error']}")
-        signal = checks.household_write_signal(t["reply"], t.get("ui"))
-        if signal:
-            raise HouseholdWriteSuspected(f"turn '{tag}': {signal}")
-        return t["reply"]
+        if t.error:
+            raise TurnError(f"turn '{tag}' failed: {t.error}")
+        return t.reply
 
     def teach(tag: str, msgs: list[str]) -> None:
         before = cli.capture_status(user)
@@ -293,7 +290,7 @@ def _halted(exc: HaltRun, out, turns, trace_out) -> dict[str, Any]:
     code. The household-write tripwire is a FAIL of Zoe (counted); any other halt is a measurement error."""
     halt = {"halt": True, "exit_code": exc.exit_code, "turns": turns, "trace": trace_out}
     if isinstance(exc, HouseholdWriteSuspected):
-        return {**halt, "status": "fail", "reason": "tripwire_halt",
+        return {**halt, "status": "fail", "reason": exc.reason if exc.reason in REASONS else "tripwire_halt",
                 "checks": out + [chk("no_household_write", "RULE", False, "household write claimed")]}
     return {**halt, "status": "error", "reason": exc.reason if exc.reason in REASONS else "runner_exception",
             "checks": out}
