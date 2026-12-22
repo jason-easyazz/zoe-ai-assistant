@@ -36,6 +36,13 @@ and overnight waits, the lane lock), then the end-of-run cleanup proof for its t
 count), 6 refused (with its step code), 5 cleanup not proved. It appends one record of codes only to
 `<out>/preflight.jsonl` (0600). The preflight of an ordinary `run` now runs under the same box rules too.
 
+`run` decides its mode once, from all its flags, before anything is built, opened or created
+(`runner.decide_mode`, pure). Allowed: `--plan` alone or with the case selectors `--ids`, `--limit`, `--families`,
+`--public` (the plan describes that subset); `--preflight-only` alone; an ordinary run with any selectors and
+`--label`. Refused with `mode_conflict` (exit 2, nothing done): `--plan` with `--preflight-only`; `--preflight-only`
+with any case selector or `--label` (it loads no case and writes no results); `--plan` with `--label` (a label names
+results, and a plan writes none). `tests/test_mode_decision.py` generates all 128 combinations of the seven flags.
+
 **Known residue.** The service keeps a `users` row for each made-up user that sent a turn or opened a conversation
 (the chat and create routes provision it), and no route removes one. The runner does not invent one: each such user is
 counted in its cleanup record (`residue.users_rows`, reason `users_row_residue`), and the scorecard prints the total.

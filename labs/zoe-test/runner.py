@@ -109,6 +109,8 @@ REASONS = {
     "conversation_not_listed": "a conversation the service answered a turn in is missing from the made-up user's own "
                                "list, so the list cannot prove it was deleted",
     "conversations_left": "conversations of the made-up user remain after deletion",
+    "mode_conflict": "the run's options ask for two different things (for example --plan with --preflight-only, or "
+                     "--preflight-only with a case selector); nothing was done",
     "live_hard_stop": "the run window's hard stop was reached before anything was sent",
     "users_row_residue": "known residue: the service keeps a users row for each made-up user that sent a turn or opened "
                          "a conversation, and no route removes one (counted, not deleted)",
@@ -695,9 +697,38 @@ def cmd_preflight_only(a, client_factory: Callable[[], Any] | None = None) -> in
     return done(0)
 
 
+#: flags of `run` that select CASES; they mean nothing to the preflight alone (it loads no case)
+CASE_SELECTORS = ("ids", "limit", "label", "families", "public")
+RUN_DEFAULTS = {"label": "pass1", "families": "a,b,c", "limit": 0, "ids": None, "public": None}
+
+
+def decide_mode(a) -> tuple[str | None, str | None]:
+    """THE one decision of what `run` does, from ALL its flags, before anything is built, opened or created. Pure: it
+    reads the parsed flags only. Returns (mode, None) with mode "plan" / "preflight_only" / "run", or (None, code).
+    Allowed: --plan with the case selectors (--ids / --limit / --families / --public: the plan describes that subset).
+    Refused (mode_conflict): --plan with --preflight-only (two modes); --preflight-only with any case selector (it
+    loads no case); --plan with --label (a label names results, and a plan writes none)."""
+    plan, pre = bool(getattr(a, "plan", False)), bool(getattr(a, "preflight_only", False))
+    given = {k for k in CASE_SELECTORS if getattr(a, k, None) not in (None, 0, [], "")}
+    if plan and pre:
+        return None, "mode_conflict"
+    if pre and given:
+        return None, "mode_conflict"
+    if plan and "label" in given:
+        return None, "mode_conflict"
+    return ("plan" if plan else "preflight_only" if pre else "run"), None
+
+
 def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
-    if getattr(a, "preflight_only", False):
+    mode, refused = decide_mode(a)          # decided once, before anything is built, opened or created
+    if refused:
+        refuse(refused)
+        return INPUT_REFUSED
+    if mode == "preflight_only":
         return cmd_preflight_only(a, client_factory)       # no case is loaded
+    a = argparse.Namespace(**{**{k: getattr(a, k, None) for k in ("sealed", "manifest", "out")},
+                              **{k: (getattr(a, k, None) if getattr(a, k, None) not in (None, "") else v)
+                                 for k, v in RUN_DEFAULTS.items()}})
     try:
         cases, man = sealed_cases(Path(a.sealed), Path(a.manifest))
     except SealError as exc:
@@ -719,7 +750,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
     if a.limit:
         todo = todo[: a.limit]
     import live
-    if getattr(a, "plan", False):
+    if mode == "plan":
         return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
     done = set()
@@ -1712,10 +1743,10 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--manifest", default=str(HERE / "manifest.json"))
         if name == "run":
             p.add_argument("--out", required=True)
-            p.add_argument("--families", default="a,b,c", type=_shape(FAMILY_RE, "family list (a,b,c)"))
-            p.add_argument("--label", default="pass1", type=_shape(LABEL_RE, "label ([a-z0-9-]{1,32})"))
+            p.add_argument("--families", default=None, type=_shape(FAMILY_RE, "family list (a,b,c); default a,b,c"))
+            p.add_argument("--label", default=None, type=_shape(LABEL_RE, "label ([a-z0-9-]{1,32}); default pass1"))
             p.add_argument("--ids", nargs="*", type=_shape(CASE_ID_RE, "case id"))
-            p.add_argument("--limit", type=_count, default=0)
+            p.add_argument("--limit", type=_count, default=None)
             p.add_argument("--public", help="also run the public example cases (never counted in a verdict)")
             p.add_argument("--plan", action="store_true",
                            help="print what the run would do (counts, routes, box rules) and send nothing")
