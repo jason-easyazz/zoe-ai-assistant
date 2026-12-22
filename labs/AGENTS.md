@@ -650,3 +650,17 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
 - [speed-loop/AGENTS.md](speed-loop/AGENTS.md) — unwired single-knob response-speed
   search with a numeric ledger, declared windows, safe surface loader, fake backend
   and refusing replay stub. Local net: `test_speed_loop.py` (no ci_safe marker).
+- [zoe-test/AGENTS.md](zoe-test/AGENTS.md) — **Zoe's test v1** (lane 10 of `docs/research/zoe-evolution-2026-12-21`): an
+  independent instrument for "is she still Zoe, and is she better?". `runner.py` drives made-up users (`demo_ztest_*`)
+  through the live API, judges only by STATE / RULE / OWNER / INSTRUMENT (never the brain under test), imports the voice
+  replay and first-sound result files, and writes a private scorecard; `stats.py` (Wilson, zero-failure bound, exact sign
+  test, non-inferiority). The deciding cases are SEALED off-repo under `~/.zoe/zoe-test/sealed/`; `manifest.json` holds
+  their salted hashes and the runner refuses to run or score on a mismatch. It never writes to or reads anything
+  household-visible or another member's: only memory / question / refusal kinds run live, every other kind is refused
+  before any request (hard-coded deny list; list / calendar / note / reminder cases wait for a private test household an
+  admin creates once). Hand-run only; local net `tests/test_stats.py` + `tests/test_seal_and_rules.py` +
+  `tests/test_no_household_reach.py` + `tests/test_case_and_cleanup_guards.py` (no ci_safe marker). Each safe kind
+  accepts only allowed text shapes (any action verb refused) plus a write-shape second layer, a reply claiming a
+  household write halts the run, cleanup runs in a `finally`, and `runner.py --check-sealed` prints counts only.
+  **Live runs are OFF until #3125** (hard-coded gate on the real HTTP client: the test cannot yet delete its own
+  conversations); everything offline works. Local net also `tests/test_gate_reasons_preconditions.py`.
