@@ -75,8 +75,10 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   signal handler reads, so a stop lands either before both or after both. The total line is printed LAST, so the last
   one printed always equals the process exit; a failure writing that final line can only be reported on stderr (best
   effort), and if stderr is gone too nothing more can be said: the exit code and the record stand.
-- **After the freeze nothing changes the code.** A report or record failure after the freeze is recorded as a problem
-  (or, when the record itself failed, noted on stderr) and never changes the exit.
+- **After the freeze nothing changes the code, with ONE exception.** A report failure after the freeze is recorded as
+  a problem and never changes the exit. A RECORD that could not be written (or closed) is the single exception: it may
+  only RAISE the exit, to `worst(frozen, 5)` by rank (`record_not_written`), never lowering it, so a run with no
+  trustworthy record never reports success; the NOT RECORDED line and the last total line carry that exit.
 - **A stop is data, never thrown over a pending record.** A stop inside a cleanup step is returned with the result
   (`stop`), the interrupted step is run once more, the caller writes its result (with any halt) first, and the rank
   decides: 4 beats 130 / 143. The same in the preflight's cleanup and at the end of the run. Only a test's own

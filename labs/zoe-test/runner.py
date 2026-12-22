@@ -69,6 +69,8 @@ REASONS = {
     "finish_count_failed": "the request counter could not be read at the end of the run",
     "finish_print_failed": "the end-of-run total could not be printed",
     "finish_record_failed": "the end-of-run record could not be written",
+    "record_not_written": "the run's record could not be written (or closed): no trustworthy record, so the run never "
+                          "reports success; the exit is raised to at least 5 by rank",
     "output_failed": "stdout or stderr could not be written (closed or broken); the record holds the results",
     "case_unfinished": "the case did not finish",
     "forget_call_failed": "a memory forget call failed",
@@ -1024,6 +1026,8 @@ def os_exit_code(code: Any) -> int:
     return 1
 
 
+#: the exit a failed RECORD write raises a run to (by rank, never lowering): the freeze's one exception
+RECORD_NOT_WRITTEN = 5
 #: a finish step that raised (anything, BaseException included): its reason code and the exit it adds by rank BEFORE
 #: the freeze (cleanup, count); after it (report, record) a failure is recorded but never changes the code
 FINISH_STEPS = {"cleanup": ("finish_cleanup_failed", 5), "count": ("finish_count_failed", 1),
@@ -1061,7 +1065,8 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
     record's text is not yet composed, and on stderr;
     3. the report: the deferred refusals, the halt / stop / exception line, the pass line;
     4. the record, in its own guard (a record that cannot be written prints a fixed-code line with the exit);
-       after the freeze a failure of 3. or 4. is recorded (or noted on stderr) and NEVER changes the code;
+       after the freeze a failure of 3. is recorded and NEVER changes the code; a failure of 4. (the record) is the
+       freeze's ONE exception: it may only RAISE the exit, to worst(frozen, 5) (record_not_written);
     5. LAST the total line, so the last total line printed always carries the process exit.
     All output goes through the one writer (never raises); a stream that could not be written is recorded
     (`output_failed`), not an exit change.
@@ -1128,8 +1133,9 @@ def _finish(held: dict, mode: str, st: RunState) -> int:
                                        "cleanup_exit": end, "requests": rq, **common}) + "\n", append=True)
     n = len(problems)
     _finish_step("record", write, problems, st)
-    if len(problems) > n:                        # noted on stderr; the frozen code stands
-        say(f"NOT RECORDED [finish_record_failed]: {reason_text('finish_record_failed')}; exit {final}", err=True)
+    if len(problems) > n:                        # THE ONE EXCEPTION to the freeze: it may only RAISE the exit
+        final = worst(final, RECORD_NOT_WRITTEN)  # a run with no trustworthy record never reports success
+        say(f"NOT RECORDED [record_not_written]: {reason_text('record_not_written')}; exit {final}", err=True)
     if st.late_stop:
         say("a stop arrived after the run concluded (cleanup done, exit computed): the exit is unchanged", err=True)
     # LAST, so the last total line printed always carries the process exit (also after a failed record). A failure

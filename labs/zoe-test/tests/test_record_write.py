@@ -1,6 +1,7 @@
 """A record counts as written only when every byte is written AND the file is closed. A write or a close that fails
-leaves NO partial line (the file is cut back), prints the NOT RECORDED line with the code, and keeps the frozen exit
-(the freeze rule); a truncated last line already in a file is never read back by score as a record. Offline."""
+leaves NO partial line (the file is cut back), prints the NOT RECORDED line, and is the freeze's ONE exception: it may
+only RAISE the exit, to worst(frozen, 5) by rank. A truncated last line already in a file is never read back by score
+as a record. Offline."""
 import json
 import os
 import sys
@@ -66,8 +67,9 @@ def test_a_record_whose_write_or_close_fails_leaves_no_partial_line(tmp_path, mo
     monkeypatch.setattr(runner, "os", _failing_os("run_totals.jsonl", how))
     rc = _run(tmp_path, "o")
     io = capsys.readouterr()
-    assert rc == 0                                                                # the frozen exit stands
-    assert "NOT RECORDED [finish_record_failed]: " in io.err and io.err.rstrip().endswith("exit 0")
+    assert rc == 5                                         # the freeze's one exception: never success without a record
+    assert "NOT RECORDED [record_not_written]: " in io.err and io.err.rstrip().endswith("exit 5")
+    assert io.out.rstrip().splitlines()[-1].endswith("; exit 5")                 # the total line, last, the real exit
     assert p.read_bytes() == before                                              # cut back: no partial line
     monkeypatch.undo()
     assert _run(tmp_path, "o") == 0                                               # the next record appends cleanly
@@ -101,3 +103,54 @@ def test_negative_control_without_the_cut_back_a_partial_line_would_stay(tmp_pat
     monkeypatch.setattr(runner, "os", _failing_os("run_totals.jsonl", "write"))
     _run(tmp_path, "o")
     assert p.read_bytes() != before                                              # half a line was left behind
+
+
+# ── the freeze's one exception, by rank: worst(frozen, 5), never lowering ─────────────────────────────────────────
+
+def _run_with(tmp, monkeypatch, svc, mode="run", body=None, fail=True):
+    (tmp / "s").mkdir(parents=True, exist_ok=True)
+    (tmp / "s" / "cases.json").write_text(json.dumps([CASE]))
+    (tmp / "m.json").write_text(json.dumps(checks.build_manifest([CASE], "t")))
+    common = {"sealed": str(tmp / "s"), "manifest": str(tmp / "m.json"), "out": str(tmp / "o")}
+    ns = runner.argparse.Namespace(**common, preflight_only=True) if mode == "preflight_only" else \
+        runner.argparse.Namespace(**common, families="c", label="t", ids=None, limit=0, public=None)
+    if body:
+        monkeypatch.setattr(runner, "run_case", body)
+    if fail:
+        name = "preflight.jsonl" if mode == "preflight_only" else "run_totals.jsonl"
+        monkeypatch.setattr(runner, "os", _failing_os(name, "write"))
+    try:
+        return runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=svc, sleep=lambda s: None,
+                                                                    preflight=True))
+    finally:
+        monkeypatch.setattr(runner, "os", os)
+
+
+def _interrupted(case, cli, user):
+    raise KeyboardInterrupt
+
+
+ROWS = [  # (mode, frozen, service knobs, a case body, the exit by rank)
+    ("run", 0, {}, None, 5), ("preflight_only", 0, {}, None, 5),                 # success never stands without it
+    ("run", 4, {"chat_body": {"response": "I've added it to your shopping list."}}, None, 4),   # higher rank stays
+    ("run", 6, {"scoped": False}, None, 5), ("preflight_only", 6, {"scoped": False}, None, 5),  # a refusal: to 5
+    ("run", 130, {}, _interrupted, 5),                                            # a stop ranks below 5: to 5
+]
+
+
+@pytest.mark.parametrize("mode,frozen,svc_kw,body,want", ROWS, ids=[f"{r[0]}-{r[1]}" for r in ROWS])
+def test_a_failed_record_raises_the_exit_by_rank_and_never_lowers_it(tmp_path, monkeypatch, capsys, mode, frozen,
+                                                                      svc_kw, body, want):
+    assert runner.worst(frozen, runner.RECORD_NOT_WRITTEN) == want                # what the rank gives, pinned
+    assert _run_with(tmp_path / "ok", monkeypatch, fakeservice.Service(**svc_kw), mode, body, fail=False) == frozen
+    capsys.readouterr()
+    rc = _run_with(tmp_path / "bad", monkeypatch, fakeservice.Service(**svc_kw), mode, body)
+    io = capsys.readouterr()
+    assert rc == want and io.out.rstrip().splitlines()[-1].endswith(f"; exit {want}")
+    assert f"NOT RECORDED [record_not_written]: {runner.reason_text('record_not_written')}; exit {want}" in io.err
+
+
+@pytest.mark.parametrize("mode", ["run", "preflight_only"])
+def test_negative_control_without_the_failure_the_same_run_exits_0(tmp_path, monkeypatch, capsys, mode):
+    assert _run_with(tmp_path, monkeypatch, fakeservice.Service(), mode, fail=False) == 0
+    assert "NOT RECORDED" not in capsys.readouterr().err

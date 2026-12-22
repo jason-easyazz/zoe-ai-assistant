@@ -69,9 +69,12 @@ MODES = ["run", "preflight_only"]
 
 def _want(step, kind):
     """By the one rank rule BEFORE the freeze (cleanup, count): the step's own code, and a KeyboardInterrupt is also a
-    stop (130). AFTER the freeze (report, record): the frozen code (0 here), whatever failed; it is only recorded."""
-    if step in ("report", "record"):
+    stop (130). AFTER the freeze: a report failure keeps the frozen code (0 here); a RECORD failure is the freeze's one
+    exception and raises it to worst(frozen, 5)."""
+    if step == "report":
         return 0
+    if step == "record":
+        return runner.worst(0, runner.RECORD_NOT_WRITTEN)
     return runner.worst(runner.FINISH_STEPS[step][1], 130 if kind == "keyboard_interrupt" else None)
 
 
@@ -89,8 +92,8 @@ def test_anything_raised_in_each_finish_step_is_recorded_and_every_later_step_st
                   what="total lines")
     assert io.out.rstrip().splitlines()[-1] == totals[0] and totals[0].endswith(f"; exit {rc}")   # last, the real exit
     if step == "record":                                              # it cannot record itself: a fixed-code line
-        assert recs == [] and f"NOT RECORDED [finish_record_failed]: {runner.reason_text('finish_record_failed')}; " \
-            f"exit {rc}" in io.err
+        assert recs == [] and f"NOT RECORDED [record_not_written]: {runner.reason_text('record_not_written')}; " \
+            f"exit {rc}" in io.err and rc == 5
     else:
         rec = each(recs, exactly=1, what="records")[0]
         assert rec["exit"] == rc and rec["finish_problems"] == [runner.FINISH_STEPS[step][0]]
