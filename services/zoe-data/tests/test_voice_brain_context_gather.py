@@ -28,6 +28,9 @@ import time
 import pytest
 
 import routers.voice_tts as vt
+import conversation_handle
+
+ROOM = conversation_handle.room("sess")   # what a voice turn hands its readers: the room conversation's handle
 
 pytestmark = pytest.mark.ci_safe
 
@@ -63,7 +66,7 @@ async def test_the_three_loaders_run_concurrently(monkeypatch):
     _install_slow_loaders(monkeypatch, events)
     t0 = time.monotonic()
     history, db_memory, portrait, domain, timings = await vt._voice_brain_context(
-        "sess", "jason", "what's on my list", {"domain": "lists"}
+        ROOM, "jason", "what's on my list", {"domain": "lists"}
     )
     wall = time.monotonic() - t0
 
@@ -82,7 +85,7 @@ async def test_serial_chain_fails_overlap(monkeypatch):
     """NEGATIVE CONTROL: the pre-fix serial awaits fail the overlap assertion."""
     events: list = []
     _install_slow_loaders(monkeypatch, events)
-    await vt._load_voice_history("sess", limit=3)
+    await vt._load_voice_history(ROOM, limit=3)
     await vt._voice_brain_memory("jason", "hi")
     await vt._voice_domain_context({"domain": "lists"}, "jason")
     with pytest.raises(AssertionError):
@@ -103,7 +106,7 @@ async def test_one_failing_loader_degrades_only_itself(monkeypatch, caplog, fail
     _install_slow_loaders(monkeypatch, events, fail=failing)
     with caplog.at_level(logging.WARNING, logger=vt.logger.name):
         history, db_memory, portrait, domain, timings = await vt._voice_brain_context(
-            "sess", "jason", "hello", {"domain": "lists"}
+            ROOM, "jason", "hello", {"domain": "lists"}
         )
     assert history == expect["history"]
     assert db_memory == expect["db_memory"]
@@ -128,7 +131,7 @@ async def test_cancellation_is_never_swallowed(monkeypatch):
     monkeypatch.setattr(vt, "_voice_brain_memory", lambda *_a, **_k: _ok())
     monkeypatch.setattr(vt, "_voice_domain_context", _ok)
     with pytest.raises(asyncio.CancelledError):
-        await vt._voice_brain_context("sess", "jason", "hi", None)
+        await vt._voice_brain_context(ROOM, "jason", "hi", None)
 
 
 def _stage_count(stage: str) -> float:

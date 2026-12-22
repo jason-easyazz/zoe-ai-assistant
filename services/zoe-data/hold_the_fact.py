@@ -40,6 +40,7 @@ fact must have been answered in the SAME session's recent history; English only.
 """
 from __future__ import annotations
 
+import conversation_handle as _conv_handle
 import memory_actor
 import logging
 import re
@@ -458,8 +459,14 @@ class Plan:
     reason: str = ""
 
 
-async def _history(session_id: str) -> list:
-    """``[(role, content)]`` newest first for this session, or []. Never raises."""
+@_conv_handle.accessor
+async def _history(session_id) -> list:
+    """``[(role, content)]`` newest first for this session, or []. Never raises. ``session_id``: a verified
+    ``conversation_handle`` (a bare id reads nothing)."""
+    import conversation_handle as _conv
+
+    if not _conv.is_verified(session_id, "hold_the_fact._history"):
+        return []
     sid = (session_id or "").strip()
     if not sid:
         return []

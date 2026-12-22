@@ -179,7 +179,9 @@ def test_the_transcript_lookup_is_scoped_to_the_current_session(monkeypatch):
 
     import database
     monkeypatch.setattr(database, "get_db_ctx", ctx)
-    prev, _age = asyncio.run(intent_router._previous_assistant_turn("u", "yes 2:45", "sess-B"))
+    import conversation_handle
+
+    prev, _age = asyncio.run(intent_router._previous_assistant_turn("u", "yes 2:45", conversation_handle.verified("sess-B", "u", "owner")))
     assert "m.session_id = ?" in seen["sql"] and seen["params"] == ("u", "sess-B") and prev == OFFER
     asyncio.run(intent_router._previous_assistant_turn("u", "yes 2:45"))
     assert "m.session_id" not in seen["sql"].split("WHERE", 1)[1] and seen["params"] == ("u",)   # control: no session id = as before

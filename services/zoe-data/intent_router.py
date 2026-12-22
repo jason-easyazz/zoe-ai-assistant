@@ -9,6 +9,7 @@ Pattern priority: domain-specific (calendar, reminder, contact, note) checked
 BEFORE generic list patterns to avoid collisions like "what's on my calendar"
 matching as list_show.
 """
+import conversation_handle as _conv_handle
 import memory_actor
 import asyncio
 import hashlib
@@ -2510,6 +2511,7 @@ def bind_reminder_offer_reply(text: str, previous: Optional[str], age_s: Optiona
     return f"remind me {conn} {title} at {when}{(' ' + mer) if mer else ''}"
 
 
+@_conv_handle.accessor
 async def _previous_assistant_turn(user_id: str, current_text: str = "",
                                    session_id: Optional[str] = None) -> tuple[Optional[str], Optional[float]]:
     """(content, age in seconds) of Zoe's reply ONLY when it is the message immediately before this turn; (None, None) when
@@ -2521,6 +2523,10 @@ async def _previous_assistant_turn(user_id: str, current_text: str = "",
 
         if is_unidentified(user_id) and not session_id:
             return None, None
+        import conversation_handle as _conv
+
+        if session_id and not _conv.is_verified(session_id, "intent_router._previous_assistant_turn"):
+            return None, None          # a conversation is read only by its verified handle
         from datetime import datetime, timezone
 
         from database import get_db_ctx
