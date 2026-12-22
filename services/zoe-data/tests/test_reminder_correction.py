@@ -367,7 +367,8 @@ def test_the_voice_fallback_for_no_answer_says_not_saved():
     text = open(src, encoding="utf-8").read()
     assert '"I set that reminder."' not in text and '_rem_spoken["create_not_saved"]' in text
     after = text[text.index('_rem_spoken["create_not_saved"]'):][:400]      # the card stays durable, as on main
-    assert "_broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True)" in after
+    assert ("_broadcast_reminder_ui(panel_id=panel_id, summary=reply_text, turn_key=_turn_key, durable=True, "
+            "deliver_to=_deliver_to)") in after
 
 
 def test_a_failed_correction_says_so_and_leaves_the_row(pick, monkeypatch):

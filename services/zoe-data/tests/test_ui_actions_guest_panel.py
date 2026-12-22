@@ -298,7 +298,7 @@ async def test_guest_pending_never_serves_stale_owner_queue(monkeypatch):
     ]
     assert ui_action_writes, "expected the pending-path cleanup UPDATEs to run"
     for _sql, params in ui_action_writes:
-        assert params[0] == "guest"
+        assert params[1] == "guest"                  # (panel, the poller's mailbox, the panel's voice mark, ...)
         assert "jason" not in params
 
 

@@ -76,13 +76,14 @@ def test_the_spoken_tier_needs_a_verified_adult_member(env, monkeypatch):
     assert say(OWNER, True).intent == "named_guest_learn" and queued == [(OWNER, "Quinn", PANEL)]
     import biometric_scope
 
-    async def no_pin(panel):
+    async def no_pin(panel, only_user=None):
         return None
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", no_pin)
     assert "not sure who's asking" in say(OWNER, None).reply and len(queued) == 1      # no verdict and no PIN: refused
 
-    async def pin(panel):
-        return OWNER if panel == PANEL else None
+    async def pin(panel, only_user=None):
+        who = OWNER if panel == PANEL else None
+        return who if only_user in (None, who) else None      # a keyed read matches only that member's row
     monkeypatch.setattr(biometric_scope, "_fresh_panel_member", pin)
     assert say(OWNER, None).intent == "named_guest_learn" and len(queued) == 2        # this member's fresh PIN here
     assert "not sure who's asking" in say(OTHER, None).reply and len(queued) == 2     # someone else's PIN is not theirs

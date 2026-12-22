@@ -147,6 +147,7 @@ async def test_request_auth_ui_includes_skybridge_card_metadata(monkeypatch):
         panel_id="panel-auth",
         challenge_id="challenge-123",
         reason="Private list request",
+        deliver_to=None,
     )
 
     assert delivered is True
@@ -314,7 +315,7 @@ async def test_broadcast_weather_ui_supersedes_stale_rows_after_deduped_enqueue(
         types.SimpleNamespace(broadcaster=Broadcaster()),
     )
 
-    await _broadcast_weather_ui("panel-1", summary="Rain later", turn_key="turn-1")
+    await _broadcast_weather_ui("panel-1", summary="Rain later", turn_key="turn-1", deliver_to="panel-user")
 
     assert [call["idempotency_key"] for call in enqueue_calls] == [
         "voice_weather_nav_panel-1_turn-1",
@@ -386,7 +387,7 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
         "cards": [card],
     }
 
-    await _broadcast_skybridge_ui("panel-1", result, utterance="show weather", turn_key="turn-1")
+    await _broadcast_skybridge_ui("panel-1", result, utterance="show weather", turn_key="turn-1", deliver_to="panel-user")
 
     assert [call["action_type"] for call in enqueue_calls] == ["panel_navigate", "show_card"]
     # Voice lands on the ESTATE home with display-only params — the estate
@@ -399,9 +400,10 @@ async def test_broadcast_skybridge_ui_opens_skybridge_with_card_payload(monkeypa
     cleanup_selects = [
         params
         for sql, params in db.executed
-        if "FROM ui_actions" in sql and "user_id = ?" in sql
+        if "FROM ui_actions" in sql and "requested_by = 'voice'" in sql and "status IN ('queued', 'running')" in sql
     ]
-    assert cleanup_selects == [("panel-1", "panel-user")]
+    # the panel's voice cards are state replacement for THAT panel, whoever each was filed under (the turn's own speaker)
+    assert cleanup_selects == [("panel-1",)]
     assert enqueue_calls[1]["payload"]["type"] == "skybridge"
     assert enqueue_calls[1]["payload"]["card"] == card
     assert enqueue_calls[1]["payload"]["result"] == result
@@ -470,6 +472,7 @@ async def test_broadcast_skybridge_ui_skips_supersession_when_card_id_missing(mo
         {"handled": True, "spoken_summary": "Showing it.", "cards": []},
         utterance="show weather",
         turn_key="turn-no-card-id",
+        deliver_to="panel-user",
     )
 
     assert [call["action_type"] for call in enqueue_calls] == ["panel_navigate", "show_card"]
@@ -515,7 +518,7 @@ async def test_voice_command_uses_skybridge_fast_path(monkeypatch, utterance, re
             ],
         }
 
-    async def broadcast_skybridge_ui(panel_id, result, *, utterance="", turn_key=None):
+    async def broadcast_skybridge_ui(panel_id, result, *, utterance="", turn_key=None, deliver_to):
         calls["broadcast_skybridge_ui"] = {
             "panel_id": panel_id,
             "result": result,
@@ -851,6 +854,7 @@ async def test_voice_identity_challenge_survives_tts_failure(monkeypatch) -> Non
         text="show my calendar",
         session_id="session-auth",
         caller={"user_id": "guest"},
+        deliver_to=None,
     )
 
     assert response["status"] == "awaiting_pin"

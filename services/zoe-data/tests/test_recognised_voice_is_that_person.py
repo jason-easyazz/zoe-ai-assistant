@@ -28,6 +28,11 @@ from test_voice_identity_freshness import (
 
 pytestmark = pytest.mark.ci_safe
 
+# the REAL panel deliveries, captured before any rig replaces them
+_REAL_DELIVERY = {name: getattr(voice_tts, name) for name in (
+    "_broadcast_skybridge_ui", "_broadcast_calendar_ui", "_broadcast_weather_ui", "_broadcast_reminder_ui",
+    "_broadcast_action_form_panel", "_open_contacts_screen", "_request_auth_ui", "_queue_scoped_write_ui")}
+
 CHILD = "kid-cy"
 
 
@@ -363,3 +368,210 @@ async def test_every_earlier_case_has_one_identity(monkeypatch, vs_on):
         _store, seen = _rig(monkeypatch, vs_on=vs_on, pin=pin)
         await _say(monkeypatch, seen, **claim)
         _scope_is_attribution(_acted_as(seen), who)
+
+
+# --------------------------------------------------------------------------- #
+# Panel DELIVERIES go to the turn's own identity, through the real delivery path
+# --------------------------------------------------------------------------- #
+# Only the outermost transport is faked: the push socket (records frames) and the database the queue writes to (records rows;
+# its ui_panel_sessions reads go to the rig's panel store, so EVERY read of the sign-in in the turn - before, during and after
+# the reply, the turn's spawned tasks drained - is counted there). The real `_broadcast_skybridge_ui`, the real
+# `ui_orchestrator.enqueue_ui_action`. A handled Skybridge result that is NOT a scoped read (a list add) is what reaches the queue.
+#
+# Negative control (run by hand when written): with the panel lookup restored in `_broadcast_skybridge_ui` (an unkeyed
+# ui_panel_sessions read, its rows filed under the result), all 9 turn-delivery cases fail (the recognised other voices on the
+# read and on the holder's mailbox; the controls on the delivery's own read, which they pin at 0), and the scan in
+# test_panel_session_reads_scan.py flags the site (2 of its 4 fail).
+
+class _DeliveryDb:
+    def __init__(self, store):
+        self.store, self.rows, self.ledger, self.panel_reads = store, [], [], 0
+
+    async def execute(self, sql, params=()):
+        u = " ".join(sql.split()).upper()
+        if "UI_PANEL_SESSIONS" in u:
+            self.panel_reads += 1
+            return await self.store.execute(sql, params)
+        if u.startswith("INSERT INTO UI_ACTIONS"):
+            import json
+
+            self.rows.append({"user_id": params[1], "panel_id": params[2], "action_type": params[5],
+                              "payload": json.loads(params[6])})
+        elif u.startswith("INSERT INTO UI_ACTION_LEDGER"):
+            self.ledger.append(params[2])
+        return _Rows()
+
+    async def commit(self):
+        return None
+
+    def transaction(self):
+        db = self
+
+        class _Tx:
+            async def __aenter__(self):
+                return db
+
+            async def __aexit__(self, *_a):
+                return False
+
+        return _Tx()
+
+
+class _Rows:
+    rowcount = 0
+
+    async def fetchone(self):
+        return None
+
+    async def fetchall(self):
+        return []
+
+
+def _real_deliveries(monkeypatch, store, *, domain="lists", action="add"):
+    import sys
+    import types
+
+    for name, fn in _REAL_DELIVERY.items():
+        monkeypatch.setattr(voice_tts, name, fn)
+    ddb = _DeliveryDb(store)
+
+    async def get_db():
+        yield ddb
+
+    monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db=get_db))
+    frames: list = []
+
+    class _Bc:
+        async def broadcast(self, channel, event, data):
+            frames.append((channel, event, data))
+            return True
+
+        async def broadcast_to_panel(self, panel, event, data):
+            frames.append((panel, event, data))
+            return True
+
+        def note_panel_ack(self, *_a):
+            return None
+
+    bc = _Bc()
+    monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=bc))
+    import ui_orchestrator
+
+    monkeypatch.setattr(ui_orchestrator, "broadcaster", bc)
+    sky = sys.modules["skybridge_service"]
+    recorder = sky.resolve_skybridge_request
+
+    async def resolve(text, user_id, *, context=None, db=None, **_kw):
+        await recorder(text, user_id, context=context, db=db)                          # the rig's recorder
+        return {"handled": True, "spoken_summary": "Added.", "intent": {"domain": domain, "action": action},
+                "skybridge_context": {"domain": domain}, "cards": [{"type": "list", "title": "Shopping"}]}
+
+    monkeypatch.setattr(sky, "resolve_skybridge_request", resolve)
+    return ddb, frames
+
+
+def _unkeyed_reads(store):
+    return [p for p in store.session_reads if len(p) == 1]
+
+
+def _mailboxes(ddb):
+    """Whose mailbox each queued delivery row is filed under, and that every one is marked for THIS panel's screen."""
+    import ui_orchestrator
+
+    assert ddb.rows and all(r["panel_id"] == PANEL and r["payload"].get(ui_orchestrator.VOICE_PANEL_KEY) == PANEL
+                            for r in ddb.rows), ddb.rows
+    return {r["user_id"] for r in ddb.rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vs_on", [False, True])
+@pytest.mark.parametrize("who", [CHILD, BOB])
+async def test_a_recognised_other_voices_panel_delivery_is_theirs_and_reads_no_sign_in(monkeypatch, vs_on, who):
+    import copy
+
+    store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
+    ddb, frames = _real_deliveries(monkeypatch, store)
+    before = copy.deepcopy(store.session)
+    await _say(monkeypatch, seen, voice_user_id=who, voice_score=0.99)
+    for _ in range(3):                                   # the turn's post-turn tasks too
+        await asyncio.sleep(0)
+    _all_as(_acted_as(seen), who)
+    assert _unkeyed_reads(store) == [] and ddb.panel_reads == 0, (store.session_reads, ddb.panel_reads)
+    assert len(ddb.rows) == 2 and _mailboxes(ddb) == {who}, ddb.rows           # the screen's nav + card: filed under them
+    assert ALICE not in set(ddb.ledger), ddb.ledger
+    assert frames and all(PANEL in str(ch) for ch, _e, _d in frames), frames  # the frames go to THIS panel's screen
+    assert store.session == before and store.heartbeats == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vs_on", [False, True])
+async def test_control_the_holders_own_voice_delivers_to_the_holder(monkeypatch, vs_on):
+    store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
+    ddb, _frames = _real_deliveries(monkeypatch, store)
+    await _say(monkeypatch, seen, voice_user_id=ALICE, voice_score=0.99)
+    assert _unkeyed_reads(store) == [] and ddb.panel_reads == 0, store.session_reads
+    assert len(ddb.rows) == 2 and _mailboxes(ddb) == {ALICE}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vs_on", [False, True])
+async def test_control_an_unplaced_voice_delivers_as_today(monkeypatch, vs_on):
+    store, seen = _rig(monkeypatch, vs_on=vs_on, pin=ALICE)
+    ddb, _frames = _real_deliveries(monkeypatch, store)
+    await _say(monkeypatch, seen)
+    assert _unkeyed_reads(store) == [(PANEL,)] and ddb.panel_reads == 0, store.session_reads   # the ONE unplaced read
+    assert len(ddb.rows) == 2 and _mailboxes(ddb) == {ALICE}                  # the fresh PIN sign-in's, decided by the turn
+
+
+@pytest.mark.asyncio
+async def test_control_an_unplaced_voice_with_no_sign_in_delivers_to_the_panel_as_a_device(monkeypatch):
+    store, seen = _rig(monkeypatch, vs_on=False, pin=None)
+    ddb, _frames = _real_deliveries(monkeypatch, store)
+    await _say(monkeypatch, seen)
+    assert _unkeyed_reads(store) == [(PANEL,)] and ddb.panel_reads == 0
+    if ddb.rows:                                                               # (a guest turn may stop before the list add)
+        assert _mailboxes(ddb) == {"guest"}
+
+
+# Every OTHER panel delivery a voice turn can make, called exactly as voice_command calls it (deliver_to = the turn's identity),
+# through the real helper and the real queue: none reads the sign-in, every row is filed under the turn's identity.
+_OTHER_DELIVERIES = {
+    "weather": lambda: voice_tts._broadcast_weather_ui(PANEL, "Sunny.", turn_key="t1", deliver_to=_WHO[0]),
+    "calendar_write": lambda: voice_tts._broadcast_calendar_ui(PANEL, "Added.", turn_key="t1", durable=True, deliver_to=_WHO[0]),
+    "reminder_write": lambda: voice_tts._broadcast_reminder_ui(panel_id=PANEL, summary="Set.", turn_key="t1", durable=True,
+                                                               deliver_to=_WHO[0]),
+    "action_form": lambda: voice_tts._broadcast_action_form_panel(panel_id=PANEL, panel_type="shopping_list", data={},
+                                                                 title="List", turn_key="t1", owner_user_id=_WHO[0],
+                                                                 deliver_to=_WHO[0]),
+    "auth_request": lambda: voice_tts._request_auth_ui(PANEL, "chal1", "step up", deliver_to=_WHO[0]),
+}
+_WHO: list = [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", sorted(_OTHER_DELIVERIES))
+@pytest.mark.parametrize("who,expect", [(CHILD, CHILD), (BOB, BOB), (ALICE, ALICE), (None, "guest")])
+async def test_every_other_panel_delivery_is_filed_under_the_turns_identity(monkeypatch, kind, who, expect):
+    store, _seen = _rig(monkeypatch, vs_on=True, pin=ALICE)
+    ddb, frames = _real_deliveries(monkeypatch, store)
+    monkeypatch.setattr(voice_tts, "_skybridge_only", lambda: False)
+    _WHO[0] = who
+    await _OTHER_DELIVERIES[kind]()
+    assert store.session_reads == [] and ddb.panel_reads == 0, (kind, store.session_reads)
+    assert _mailboxes(ddb) == {expect}, (kind, ddb.rows)
+    assert frames, kind
+
+
+def test_voice_command_passes_the_turns_identity_to_every_delivery():
+    """Structural: inside voice_command every delivery call passes deliver_to=_deliver_to (the one settled identity)."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(voice_tts))
+    helpers = set(_REAL_DELIVERY) | {"_request_voice_identity_challenge"}
+    vc = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "voice_command")
+    calls = [n for n in ast.walk(vc) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in helpers]
+    assert len(calls) >= 15, len(calls)
+    for c in calls:
+        kw = {k.arg: k.value for k in c.keywords}
+        assert isinstance(kw.get("deliver_to"), ast.Name) and kw["deliver_to"].id == "_deliver_to", (c.func.id, c.lineno)

@@ -5,6 +5,10 @@ from typing import Any, Dict, Optional
 from push import broadcaster
 
 ACTION_STATES = {"queued", "running", "success", "failed", "blocked", "skipped"}
+# A voice turn's delivery to a panel's screen carries this payload key (the panel id): that panel's poll serves it whoever it is
+# filed under (routers/ui_actions.get_pending_ui_actions). Nothing else may set it.
+VOICE_PANEL_KEY = "_voice_panel"
+
 ALLOWED_ACTION_TYPES = {
     "navigate",
     "open_panel",
@@ -81,11 +85,19 @@ async def enqueue_ui_action(
     confirmation_token: Optional[str] = None,
     commit: bool = True,
     broadcast: bool = True,
+    voice_panel_delivery: bool = False,
 ) -> Dict[str, Any]:
+    """``voice_panel_delivery``: a voice turn's delivery to ``panel_id``'s SCREEN, filed under ``user_id`` exactly as given (the
+    turn's own settled identity, ``routers.voice_tts._voice_mailbox``) - never rewritten to whoever is signed in at the panel.
+    The row is marked (payload ``VOICE_PANEL_KEY``) so that panel's poll serves it whoever it is filed under."""
     if action_type not in ALLOWED_ACTION_TYPES:
         raise ValueError(f"Unsupported action type: {action_type}")
 
-    if not panel_id:
+    if voice_panel_delivery:
+        if not panel_id:
+            raise ValueError("a voice panel delivery names its panel")
+        payload = {**(payload or {}), VOICE_PANEL_KEY: str(panel_id)}
+    elif not panel_id:
         # No panel specified — find the requester's foreground panel.
         cursor = await db.execute(
             """SELECT panel_id
@@ -98,7 +110,7 @@ async def enqueue_ui_action(
         row = await cursor.fetchone()
         panel_id = row["panel_id"] if row else None
 
-    if panel_id:
+    if panel_id and not voice_panel_delivery:
         # Resolve the user that owns this panel (who will poll for its actions).
         # This ensures actions are stored under the panel's user, not the requester's
         # user — so the kiosk can always find its own actions regardless of who queued them.
@@ -207,4 +219,4 @@ async def enqueue_ui_action(
 
 
 #: payload keys kept in the queued row for the server's own delivery checks, never sent to a screen
-_ROW_ONLY_PAYLOAD_KEYS = frozenset({"scope_member", "guest_safe_message"})
+_ROW_ONLY_PAYLOAD_KEYS = frozenset({"scope_member", "guest_safe_message", VOICE_PANEL_KEY})

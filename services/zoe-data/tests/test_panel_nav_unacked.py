@@ -203,7 +203,7 @@ async def _run_broadcast(monkeypatch, db, delivered):
     monkeypatch.setitem(sys.modules, "ui_orchestrator", types.SimpleNamespace(enqueue_ui_action=enqueue_ui_action))
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_Broadcaster()))
     result = {"handled": True, "spoken_summary": "Here it is.", "intent": {"domain": "weather", "action": "current"}, "cards": []}
-    await voice_tts._broadcast_skybridge_ui("panel-x", result, utterance="show it", turn_key="turn-9")
+    await voice_tts._broadcast_skybridge_ui("panel-x", result, utterance="show it", turn_key="turn-9", deliver_to=None)
     return sent
 
 

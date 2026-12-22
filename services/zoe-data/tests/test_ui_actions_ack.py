@@ -197,7 +197,8 @@ async def test_pending_actions_skips_superseded_skybridge_voice_cards(monkeypatc
         if "Superseded by newer Skybridge voice card" in sql
     )
     assert "payload::jsonb->>'source' = 'voice:skybridge'" in cleanup_sql
-    assert cleanup_params == ("guest", "zoe-touch-pi", "guest", "zoe-touch-pi")
+    # panel first; the poller's own mailbox, or a voice delivery marked for this panel (whoever it is filed under)
+    assert cleanup_params == ("zoe-touch-pi", "guest", "zoe-touch-pi", "zoe-touch-pi", "guest", "zoe-touch-pi")
     assert result["count"] == 1
     assert result["actions"][0]["id"] == "new-card"
     assert db.commits == 2

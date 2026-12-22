@@ -251,7 +251,9 @@ async def get_pending_ui_actions(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="read")
     await _authorize_panel(db, user, panel_id)
-    # Resolve the panel's registered user_id from ui_panel_sessions.
+    # Resolve the panel's registered user_id from ui_panel_sessions. A VOICE turn's delivery to this panel's screen is filed under
+    # the turn's own speaker (or ``guest``), never under whoever is signed in here, and is served by its ``_voice_panel`` mark
+    # below (ui_orchestrator.VOICE_PANEL_KEY): what someone said at this panel shows on this panel, tagged as theirs.
     # Actions are stored under the panel's user (who polls for them), which may differ
     # from the caller's user_id when actions are queued by OpenClaw/API on behalf of the panel.
     panel_cursor = await db.execute(
@@ -280,9 +282,9 @@ async def get_pending_ui_actions(
            SET status = 'failed', error_code = 'stale',
                error_message = 'Auto-expired: queued >1 hour without ack',
                updated_at = NOW()
-           WHERE user_id = ? AND panel_id = ? AND status = 'queued'
+           WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?) AND status = 'queued'
              AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'""",
-        (panel_user_id, panel_id),
+        (panel_id, panel_user_id, panel_id),
     )
     await db.commit()
 
@@ -294,7 +296,7 @@ async def get_pending_ui_actions(
            SET status = 'skipped', error_code = 'superseded',
                error_message = 'Superseded by newer Skybridge voice card',
                updated_at = NOW()
-           WHERE user_id = ? AND panel_id = ?
+           WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?)
              AND requested_by = 'voice'
              AND action_type = 'show_card'
              AND status IN ('queued', 'running')
@@ -302,13 +304,13 @@ async def get_pending_ui_actions(
              AND created_at::timestamptz < (
                  SELECT MAX(created_at::timestamptz)
                  FROM ui_actions
-                 WHERE user_id = ? AND panel_id = ?
+                 WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?)
                    AND requested_by = 'voice'
                    AND action_type = 'show_card'
                    AND status IN ('queued', 'running')
                    AND payload::jsonb->>'source' = 'voice:skybridge'
              )""",
-        (panel_user_id, panel_id, panel_user_id, panel_id),
+        (panel_id, panel_user_id, panel_id, panel_id, panel_user_id, panel_id),
     )
     await db.commit()
 
@@ -316,16 +318,19 @@ async def get_pending_ui_actions(
         """SELECT id, panel_id, chat_session_id, action_type, payload, status, requires_confirmation,
                   confirmation_token, retry_count, max_retries, created_at, updated_at
            FROM ui_actions
-           WHERE user_id = ? AND panel_id = ? AND status IN ('queued', 'running')
+           WHERE panel_id = ? AND (user_id = ? OR payload::jsonb->>'_voice_panel' = ?)
+             AND status IN ('queued', 'running')
            ORDER BY created_at ASC
            LIMIT ?""",
-        (panel_user_id, panel_id, limit),
+        (panel_id, panel_user_id, panel_id, limit),
     )
     rows = await cursor.fetchall()
     actions = []
     for r in rows:
         item = dict(r)
         item["payload"] = json.loads(item["payload"] or "{}")
+        if isinstance(item["payload"], dict):
+            item["payload"].pop("_voice_panel", None)   # the poll's own routing key, not the page's
         item["requires_confirmation"] = bool(item.get("requires_confirmation", 0))
         if item.get("action_type") == "panel_announce" and not await _scoped_announce_ok(db, item, panel_id):
             continue
