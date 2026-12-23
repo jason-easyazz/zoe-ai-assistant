@@ -1235,8 +1235,9 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
         return
     truth = _truth_floor_check(message)      # the child floor let an adult through: the truth floor (lowest) may still answer
     if truth is not None:
-        yield _truth_floor_reply(truth)
-        _release_probe(route[1])
+        reply = _truth_floor_reply(truth)
+        _release_probe(route[1])   # BEFORE the yield: a consumer that closes the stream after this chunk never reaches past it
+        yield reply
         return
     inner = _brain_streaming_lanes(message, session_id, user_id, _route_=route, **kwargs)
     try:

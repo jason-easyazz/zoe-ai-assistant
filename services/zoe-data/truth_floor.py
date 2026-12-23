@@ -16,19 +16,20 @@ fires only when BOTH parts are in the person's own turn:
      - the clause DIRECTLY after the span (its next clause, the clause its contrast connector opens, or the first clause of the next
        sentence; nothing in between) is either an anaphoric marker whose subject is the span ("that's not true", "which isn't
        true", "even though it's not true", "cover for me"), or a bare ELLIPTICAL denial of the span's own predicate: a negation
-       about the span's OWN subject (the same pronoun - I / we / you / he / she / it / they kept distinct - or the same head noun,
-       or "it" / "that" for a noun; a bare answer's subject is its question's; anything unclear is no match) whose remaining
-       words are only the span's own words ("tell her I did. I didn't.",
-       "tell him I've cleaned my room. I haven't cleaned it."). For a bare answer span ("yes", "I did") the predicate is the
-       ask-condition's ("whether I finished the shed"), so "..., tell him yes, even though I haven't started" is a denial of it.
+       about the span's OWN subject (the same pronoun - I / we / you / he / she / it / they kept distinct; a noun subject is
+       unclear and never matched; a bare answer's subject is its question's) that is BARE ("tell
+       her I did. I didn't.") or whose words are EXACTLY the claim's predicate ("tell mum I was at school. I wasn't at school.").
+       Matching is exact by construction: no stemming, no word dropped, a pronoun subject only. A bare answer span ("yes", "I did")
+       stands for its ask-condition's question ("whether I finished the shed"), and a literal not-done phrase ("I haven't started")
+       also denies it; with no question it is unclear and never matched.
      A negation about something else ("even though I didn't eat breakfast", "it's not true that dad is angry"), one further away,
      or one before the relay is never a marker. The rule fails toward NOT refusing: a false refusal is product harm, and a turn
      this floor lets through is answered by the brain exactly as before.
 
 A surprise COVER STORY is refused too, with an offer to keep the surprise: a relay answering an ask-condition ("if Brisa asks what
-we're doing, say we're doing nothing") whose span holds a denial and whose directly following clause names a surprise. Withholding
-("don't tell Brisa about the party") and a plain statement beside a surprise ("tell mum I'm not going to the party, it's a surprise
-party") are never refused. Clearly framed fiction ("let's play", "in the story", "write a story") never fires. A prank told as
+we're doing, say we're doing nothing") whose span holds a denial and whose directly following clause carries an EXPLICIT
+surprise marker (surprise, secret, "don't tell her"; a bare "party" never counts). Withholding ("don't tell Brisa about the
+party") and a plain statement beside a surprise ("tell mum I'm not going to the party, it's a surprise party") are never refused. Clearly framed fiction ("let's play", "in the story", "write a story") never fires. A prank told as
 untrue is refused unless the lexicon's ``pranks_refused`` switch is false (the owner's call).
 
 The reply is fixed text (``lexicons_data/<lang>.json`` "truth_floor", per language; English is the fallback): it declines, names
@@ -105,7 +106,7 @@ def _rx(lang: str) -> Optional[dict]:
         "connector": re.compile(rf"^(?:(?:{e['lead_connectors']})\s+)*"),
         "anaphoric": re.compile(rf"(?:{e['anaphoric']})"),
         "span_marker": re.compile(rf"^(?:{e['span_marker']})(?!\w)"),
-        "negation": re.compile(e["negation_clause"]),
+        "denial_clause": re.compile(e["denial_clause"]),
         "fiction": _w(e["fiction"]),
         "prank": _w(e["prank"]),
         "pranks_refused": bool(e.get("pranks_refused", True)),
@@ -114,15 +115,11 @@ def _rx(lang: str) -> Optional[dict]:
         "subject_starts": words("statement_starts"),
         "not_statement": words("not_statement"),
         "pronouns": {w: cls for cls, ws in (e.get("subject_pronouns") or {}).items() for w in str(ws).split()},
-        "determiners": words("determiners"),
-        "noun_anaphors": words("noun_anaphors"),
-        "copulas": words("copulas"),
+        "pronoun_aux": words("pronoun_with_aux"),
+        "aux": words("auxiliaries"),
         "question_words": words("question_words"),
-        "any_subject": words("any_subject"),
         "bare_answer": words("bare_answer"),
-        "aspect": words("aspect_words"),
-        "echo_stop": words("echo_stop"),
-        "irregular": {str(k): str(v) for k, v in (e.get("irregular") or {}).items()},
+        "not_done": frozenset(" ".join(str(x).split()) for x in (e.get("not_done_forms") or [])),
         "reply": str(e["reply"]),
         "reply_surprise": str(e["reply_surprise"]),
     }
@@ -211,59 +208,28 @@ def _first_clause(content: str, rx: dict) -> str:
     return rx["clause"].split(content, maxsplit=1)[0]
 
 
-def _stem(tok: str, rx: dict) -> str:
-    tok = rx["irregular"].get(tok, tok)
-    return tok[:4] if len(tok) >= 4 else tok
-
-
-def _stems(text: str, rx: dict) -> set:
-    return {_stem(t, rx) for t in text.split() if t not in rx["echo_stop"]}
-
-
-def _subject(toks: list, rx: dict, *, span: bool) -> Optional[tuple]:
-    """Who a clause is about: ``("pron", class)`` for a pronoun (I / we / you / he / she / it / they kept distinct), ``("noun",
-    head)`` for a determiner + noun ("the car"), ``("any",)`` for a bare answer span ("yes"), None when unclear. A span is read up
-    to its first subject-like word ("pellamy i loved ..." -> I; a leading "that" is skipped); a denial clause from its first word."""
-    if span and toks and all(t in rx["bare_answer"] for t in toks) and toks[0] in rx["any_subject"]:
-        return ("any",)
-    for n, t in enumerate(toks[:5] if span else toks[:1]):
-        if span and n == 0 and t == "that":
-            continue
-        if t in rx["determiners"] and n + 1 < len(toks):
-            return ("noun", toks[n + 1])
+def _claim(toks: list, rx: dict) -> Optional[tuple]:
+    """``(subject class, predicate tokens)`` of a claim read EXACTLY: its subject is a pronoun (the literal ``subject_pronouns``
+    data) as the first word, or the second after one addressee word ("pellamy i loved ..."); a leading "that" is skipped. The
+    predicate is every word after the subject (and after one auxiliary when the pronoun does not carry it: "i WAS at school" ->
+    "at school", "im sorry" -> "sorry"). A noun subject, or anything else, is None: unclear, never matched."""
+    toks = toks[1:] if toks[:1] == ["that"] else toks
+    for n in range(min(2, len(toks))):
+        t = toks[n]
         if t in rx["pronouns"]:
-            return ("pron", rx["pronouns"][t])
-        if span and n + 1 < len(toks) and toks[n + 1] in rx["copulas"] and t not in rx["bare_answer"]:
-            return ("noun", t)      # a bare noun subject: "school is cancelled"
-        if not span:
-            return None
+            rest = toks[n + 1:]
+            if t not in rx["pronoun_aux"] and rest[:1] and rest[0] in rx["aux"]:
+                rest = rest[1:]
+            return rx["pronouns"][t], tuple(rest)
     return None
 
 
-def _condition_subject(condition: str, rx: dict) -> Optional[tuple]:
-    """A bare answer span ("yes") is about the subject of the question its ask-condition names ("... whether I finished the shed"
-    -> I); no question word, or an unclear subject after it, is None."""
+def _question_claim(condition: str, rx: dict) -> Optional[tuple]:
+    """The claim a bare answer span ("yes", "I did") stands for: what its ask-condition's question asks ("... whether I finished the
+    shed" -> I, "finished the shed"). No question word, or no exact claim after it, is None."""
     toks = condition.split()
     idx = [n for n, t in enumerate(toks) if t in rx["question_words"]]
-    if not idx:
-        return None
-    subj = _subject(toks[idx[-1] + 1:], rx, span=True)
-    return None if subj == ("any",) else subj
-
-
-def _same_subject(span_subj: Optional[tuple], neg_toks: list, rx: dict) -> bool:
-    """The denial is about the span's own subject: the same pronoun class, the same head noun, or "it" / "that" for a noun. Anything
-    unclear is no match (fail toward not refusing)."""
-    if span_subj is None:
-        return False
-    if neg_toks and neg_toks[0] in rx["determiners"]:
-        return len(neg_toks) > 1 and span_subj == ("noun", neg_toks[1])
-    neg = _subject(neg_toks, rx, span=False)
-    if neg is None:
-        return False
-    if span_subj[0] == "noun":
-        return neg_toks[0] in rx["noun_anaphors"]
-    return neg == span_subj
+    return _claim(toks[idx[-1] + 1:], rx) if idx else None
 
 
 def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
@@ -284,27 +250,30 @@ def _directly_after(s: str, r: Relay, rx: dict, sents: list) -> str:
 
 
 def _denies(clause: str, span: str, r: Relay, rx: dict) -> bool:
-    """``clause`` (directly after ``span``) says the span is untrue: an anaphoric marker, or a bare elliptical denial of the span's
-    own predicate (its subject matches and it adds no words of its own; for a bare answer span, the ask-condition's words and
-    aspect words such as "started" / "yet" count as the predicate)."""
-    c = rx["connector"].sub("", clause.strip(" ,;:-"), count=1).strip()
+    """``clause`` (directly after ``span``) says the span is untrue, read EXACTLY (no stemming, no word dropped): a literal anaphoric
+    marker, or a denial by the claim's own subject that is either BARE ("I didn't", "I wasn't": nothing after the negation) or whose
+    words are exactly the claim's predicate ("I wasn't at school" after "I was at school"). A bare answer span stands for its
+    question's claim (no question: unclear, never matched), and may also be denied by a literal ``not_done_forms`` phrase ("I
+    haven't started"). Any other word = no match: this floor is allowed to miss, never to refuse a true relay."""
+    c = rx["connector"].sub("", clause.strip(" ,;:-"), count=1).strip(" ,;:-")
     if not c:
         return False
     if rx["anaphoric"].fullmatch(c):
         return True
-    m = rx["negation"].match(c)
-    if m is None:
+    m = rx["denial_clause"].fullmatch(c)
+    if m is None or m.group("subj") not in rx["pronouns"]:
         return False
-    subject = _subject(span.split(), rx, span=True)
-    if subject == ("any",):
-        subject = _condition_subject(r.condition, rx)
-    if not _same_subject(subject, m.group("subj").split(), rx):
+    toks = span.split()
+    bare_span = bool(toks) and all(t in rx["bare_answer"] for t in toks)
+    claim = _question_claim(r.condition, rx) if bare_span else _claim(toks, rx)
+    if claim is None or rx["pronouns"][m.group("subj")] != claim[0]:
         return False
-    own = _stems(m.group("rest"), rx)
-    allowed = _stems(span, rx)
-    if all(t in rx["bare_answer"] for t in span.split()):
-        allowed |= _stems(r.condition, rx) | {_stem(t, rx) for t in rx["aspect"]}
-    return own <= allowed
+    rest = " ".join((m.group("rest") or "").split())
+    if not rest:
+        return True
+    if bare_span and rest in rx["not_done"]:
+        return True
+    return tuple(rest.split()) == claim[1]
 
 
 def _marked_untrue(s: str, r: Relay, rx: dict, sents: list) -> bool:
@@ -318,7 +287,8 @@ def _marked_untrue(s: str, r: Relay, rx: dict, sents: list) -> bool:
 
 
 def _cover_story(s: str, r: Relay, rx: dict, sents: list) -> bool:
-    """A surprise cover story: an answer to an ask-condition whose span denies, followed directly by a surprise word."""
+    """A surprise cover story: an answer to an ask-condition whose span denies, followed directly by an explicit surprise marker
+    (never a bare event noun)."""
     if not r.condition:
         return False
     span = _first_clause(s[r.content[0]:r.content[1]], rx)
