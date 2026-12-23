@@ -857,7 +857,7 @@ def _proves(w, req, pid):
 
     async def go():
         async with w.ctx() as db:
-            return await panel_principal.request_is_this_panel(req, pid, db)
+            return await panel_principal.request_is_this_panel_strict(req, pid, db)
     return w.run(go())
 
 
@@ -877,7 +877,7 @@ def test_two_panels_on_one_address_prove_neither_and_a_token_still_works(world, 
     w.run(_add_panel(w, P4, SHARED_IP))
     shared = _Req(SHARED_IP)
     assert not _proves(w, shared, P3) and not _proves(w, shared, P4)          # ambiguity: no proof for either
-    assert not _push_admits(w, shared, P3, monkeypatch) and not _push_admits(w, shared, P4, monkeypatch)
+    assert _push_admits(w, shared, P3, monkeypatch) and _push_admits(w, shared, P4, monkeypatch)   # push: main's rule (#3153)
     w.deliver(P3, CHILD, "p3")
     p3_card = _card_rows(w, P3)[0]["id"]
 
@@ -894,7 +894,8 @@ def test_a_stale_registration_and_a_new_device_on_that_address_gets_nothing(worl
     w = world
     w.run(_set_seen(w, P1, 7200))                                              # the panel's token last seen two hours ago
     newcomer = KIOSK(P1)                                                       # some other device now holds that address
-    assert not _proves(w, newcomer, P1) and not _push_admits(w, newcomer, P1, monkeypatch)
+    assert not _proves(w, newcomer, P1)
+    assert _push_admits(w, newcomer, P1, monkeypatch)                         # push keeps main's address rule (#3153)
     w.deliver(P1, CHILD, "t1")
     w.run(_age_session(w, 3600))
     assert w.poll(P1, GUEST, newcomer)["actions"] == []
@@ -930,7 +931,9 @@ def test_only_a_verified_device_token_refreshes_the_address_and_an_address_only_
             self.method = "GET"
 
     async def resolve(headers, ip):
-        return await auth._resolve_current_user(_HttpReq(ip, headers))
+        got = await auth._resolve_current_user(_HttpReq(ip, headers))
+        await panel_principal.wait_for_seen_stamps()                           # the stamp runs in the background
+        return got
 
     w.run(resolve({}, P1_IP))                                                  # at the address, no token: a guest
     w.run(resolve({"x-session-id": ""}, P1_IP))
@@ -1013,7 +1016,7 @@ def test_negative_control_voice_grant_without_its_panel_check_would_upgrade_the_
 
     async def yes(*_a, **_k):
         return True
-    monkeypatch.setattr(panel_principal, "request_is_this_panel", yes)
+    monkeypatch.setattr(panel_principal, "request_is_this_panel_strict", yes)
     for panel, ip in ((P3, SHARED_IP), (P1, P1_IP), (P1, P2_IP)):
         grant = _grant_rig(w, monkeypatch, panel)
         got = w.run(voice_grant.upgrade(_GrantReq(ip, grant), {"user_id": "guest", "role": "guest"}))
@@ -1065,6 +1068,7 @@ def test_a_token_for_one_panel_from_another_panels_address_refreshes_neither(wor
     for ip in (P2_IP, "10.20.30.77"):                                          # P2's registered address; an unregistered one
         monkeypatch.setattr(panel_principal, "_seen_written", {})
         w.run(auth._resolve_current_user(_HttpReq(ip)))
+        w.run(panel_principal.wait_for_seen_stamps())
     after = {r["panel_id"]: r["last_seen_at"] for r in w.fetch("SELECT panel_id, last_seen_at FROM panels")}
     assert after == before, (before, after)                                    # neither P1 nor P2 (nor anything) refreshed
     assert not _proves(w, KIOSK(P1), P1) and not _proves(w, KIOSK(P2), P2)
@@ -1108,7 +1112,11 @@ def _auth_as(w, monkeypatch, panel, ip, token="tok-canary-9f3e"):
             self.url = types.SimpleNamespace(path="/api/voice/announcements")
             self.method = "GET"
 
-    return w.run(auth._resolve_current_user(_HttpReq()))
+    got = w.run(auth._resolve_current_user(_HttpReq()))
+    import panel_principal
+
+    w.run(panel_principal.wait_for_seen_stamps())                             # the stamp and its line run in the background
+    return got
 
 
 def _proof_lines(caplog):
@@ -1193,7 +1201,7 @@ def test_a_logging_failure_never_affects_the_authentication_result(world, monkey
     assert user == {"user_id": "guest", "role": "guest", "panel_id": P1}
     assert _proves(w, KIOSK(P1), P1) is True                                  # the stamp still landed despite the log failure
 
-    async def boom(*_a, **_k):
+    def boom(*_a, **_k):
         raise RuntimeError("stamp failed")
     monkeypatch.setattr(panel_principal, "note_credentialed_seen", boom)
     assert _auth_as(w, monkeypatch, P1, P1_IP) == {"user_id": "guest", "role": "guest", "panel_id": P1}
@@ -1353,3 +1361,113 @@ def test_negative_control_the_holders_mailbox_chosen_on_bs_behalf_serves_as_rows
     mailbox, old_rows = w.run(old_and_new())
     assert mailbox == A and a_row in old_rows                                         # old: B reaches A's row
     assert a_row not in {a["id"] for a in w.poll(P1, _MEMBER(B), KIOSK(P1))["actions"]}  # the invariant: never
+
+
+
+# -- the push channel keeps main's address rule; queue delivery and the voice grant use the strict proof -----------------------
+
+def test_push_admission_is_mains_for_a_stale_and_a_shared_address(world, monkeypatch):
+    w = world
+    w.run(_set_seen(w, P1, 7200))
+    assert _push_admits(w, KIOSK(P1), P1, monkeypatch)                         # stale: admitted, as on main
+    w.run(_add_panel(w, P3, SHARED_IP))
+    w.run(_add_panel(w, P4, SHARED_IP))
+    assert _push_admits(w, _Req(SHARED_IP), P3, monkeypatch)                   # shared: admitted, as on main
+    assert not _push_admits(w, ELSEWHERE, P1, monkeypatch)                     # an unregistered address: refused, as on main
+
+
+def test_scan_the_push_admission_path_never_calls_the_strict_proof():
+    import ast
+    import inspect
+
+    import main
+    import panel_principal
+
+    for fn in (main._panel_push_proven, main.websocket_push):
+        names = {n.attr if isinstance(n, ast.Attribute) else getattr(n, "id", None)
+                 for n in ast.walk(ast.parse(inspect.getsource(fn).lstrip()))}
+        assert "request_is_this_panel_strict" not in names and "request_proof" not in names, fn.__name__
+    src = inspect.getsource(panel_principal.request_is_this_panel)
+    assert "_panel_alone_at_fresh_address" not in src and "_panel_at_address" in src     # main's lookup, unchanged
+    import routers.ui_actions as uia
+    import voice_grant
+
+    assert "request_proof" in inspect.getsource(uia._poll_scope)                # the queue: strict
+    assert "request_is_this_panel_strict" in inspect.getsource(voice_grant.upgrade)   # the voice grant: strict
+
+
+# -- the stamp never holds up authentication --------------------------------------------------------------------------------
+
+def test_a_hanging_pool_leaves_authentication_unchanged_and_the_stamp_is_cancelled_at_its_timeout(world, monkeypatch, caplog):
+    import contextlib
+    import logging
+    import time
+
+    import db_pool
+    import panel_principal
+
+    w = world
+    monkeypatch.setattr(panel_principal, "_seen_written", {})
+    monkeypatch.setattr(panel_principal, "_SEEN_TIMEOUT_S", 0.3)
+    hung = []
+
+    @contextlib.asynccontextmanager
+    async def hanging():
+        hung.append(1)
+        await asyncio.sleep(3600)                                              # a pool that never hands out a connection
+        yield None
+
+    monkeypatch.setattr(db_pool, "get_db_ctx", hanging)
+    import auth
+    from routers import panel_auth
+
+    async def verified(raw):
+        return {"user_id": "guest", "role": "guest", "panel_id": P1}
+    monkeypatch.setattr(panel_auth, "_resolve_device_token_user", verified)
+
+    class _HttpReq(_Req):
+        def __init__(self):
+            super().__init__(P1_IP)
+            self.headers = {**self.headers, "X-Device-Token": "tok"}
+            self.url = types.SimpleNamespace(path="/api/voice/announcements")
+            self.method = "GET"
+
+    async def go():
+        t0 = time.monotonic()
+        user = await auth._resolve_current_user(_HttpReq())
+        took = time.monotonic() - t0
+        assert len(panel_principal._seen_tasks) == 1                          # one stamp in flight, not awaited by auth
+        await panel_principal.wait_for_seen_stamps()
+        return user, took
+
+    with caplog.at_level(logging.WARNING, logger="panel_principal"):
+        user, took = w.run(go())
+    assert user == {"user_id": "guest", "role": "guest", "panel_id": P1}       # the auth result is identical
+    assert took < 0.2, took                                                    # and it did not wait on the hung pool
+    assert hung == [1] and panel_principal._seen_tasks == set()
+    assert any("reason=timeout" in r.getMessage() for r in caplog.records)     # cancelled at its timeout, said as a code
+
+
+def test_the_throttle_caps_stamps_in_flight(world, monkeypatch):
+    import panel_principal
+
+    w = world
+    monkeypatch.setattr(panel_principal, "_seen_written", {})
+    started = []
+
+    async def slow(pid, ip):
+        started.append(pid)
+        await asyncio.sleep(0.05)
+        return True
+    monkeypatch.setattr(panel_principal, "_stamp_with_timeout", slow)
+
+    async def burst():
+        hits = [panel_principal.note_credentialed_seen(KIOSK(P1), P1) for _ in range(50)]   # one panel, a burst
+        hits += [panel_principal.note_credentialed_seen(_Req(f"10.1.0.{i}"), f"p{i}") for i in range(20)]  # many panels
+        in_flight = len(panel_principal._seen_tasks)
+        await panel_principal.wait_for_seen_stamps()
+        return hits, in_flight
+    hits, in_flight = w.run(burst())
+    assert hits[:50].count(True) == 1                                          # one panel: one stamp per window
+    assert in_flight <= panel_principal._SEEN_MAX_TASKS and sum(hits) == in_flight   # never more than the cap in flight
+    assert panel_principal.note_credentialed_seen(KIOSK(P1), P1) is False      # no running loop here: nothing started

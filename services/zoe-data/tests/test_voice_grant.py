@@ -53,6 +53,7 @@ def _env(monkeypatch):
     import manner_block
 
     monkeypatch.setattr(panel_principal, "request_is_this_panel", _this_panel)
+    monkeypatch.setattr(panel_principal, "request_is_this_panel_strict", _this_panel)   # what voice_grant asks (the strict proof)
     monkeypatch.setattr(manner_block, "is_adult", _adult)
     monkeypatch.setattr(relay_ingress, "is_relay", lambda request: False)
     yield {"now": now, "at": at}

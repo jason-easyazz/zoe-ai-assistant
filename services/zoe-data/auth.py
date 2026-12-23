@@ -231,7 +231,7 @@ async def _resolve_current_user(request: Request) -> dict:
                 try:
                     import panel_principal as _pp_seen
 
-                    await _pp_seen.note_credentialed_seen(request, _resolved.get("panel_id"))
+                    _pp_seen.note_credentialed_seen(request, _resolved.get("panel_id"))   # background; never awaited
                 except Exception:  # noqa: BLE001
                     pass
                 return _resolved
