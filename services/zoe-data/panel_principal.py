@@ -321,10 +321,9 @@ _seen_written: dict = {}
 def address_fresh_s() -> int:
     """``ZOE_PANEL_ADDRESS_FRESH_S`` (default 600 = 10 min): how recently the panel's own device token must have been seen at
     its registered address for that address to prove the panel. Read per call; a bad value is the default; floor 60 s."""
-    try:
-        return max(60, int(os.environ.get("ZOE_PANEL_ADDRESS_FRESH_S", str(ADDRESS_FRESH_S_DEFAULT))))
-    except ValueError:
-        return ADDRESS_FRESH_S_DEFAULT
+    from typed_env import env_int
+
+    return max(60, env_int("ZOE_PANEL_ADDRESS_FRESH_S", ADDRESS_FRESH_S_DEFAULT))
 
 
 def _parse_seen(raw: Any):

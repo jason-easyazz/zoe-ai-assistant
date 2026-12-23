@@ -38,6 +38,7 @@ else:
 pytestmark = pytest.mark.skipif(not URL, reason="no scratch PostgreSQL (ZOE_TEST_PG_URL)")
 
 import db_pool  # noqa: E402
+import main  # noqa: E402,F401 - imported before any fixture replaces ``database`` (the push admission lives in main)
 import panel_sessions  # noqa: E402
 import routers.ui_actions as ui_actions  # noqa: E402
 import routers.voice_tts as voice_tts  # noqa: E402
