@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from halts import HaltRun, HouseholdWriteSuspected, UnjudgeableReply, catch_unexpected  # noqa: E402
@@ -405,6 +405,19 @@ def match_route(method: str, path: str):
 ACTION_FIELDS = ("ui_commands", "ui_components", "actions", "tool_calls", "tools", "ui")
 
 
+def _action_hit(body: Any) -> dict | None:
+    """The CODES of the first write-shaped action in a response: the ACTION_FIELDS field it came in and the WRITE_UI
+    entry it matched (both table entries, never the action's own text); None when there is none."""
+    if not isinstance(body, dict):
+        return None
+    for f in ACTION_FIELDS:
+        for name in _action_names({f: body.get(f)}):
+            hit = next((w for w in checks.WRITE_UI if w in str(name).lower()), None)
+            if hit:
+                return {"rule_branch": "action_field", "action_field": f, "action": hit}
+    return None
+
+
 def _action_names(body: Any) -> list[str]:
     names: list[str] = []
     if not isinstance(body, dict):
@@ -435,6 +448,8 @@ class TurnResult:
     #: the tripwire could not classify the reply (neither a write claim nor an acknowledgement of the taught fact):
     #: the case is recorded unmeasured (reply_unclassified), never scored; its cleanup's state signal decides the run
     unsure: bool = False
+    #: why it was unsure, as a code (checks.UNSURE_REASONS), never the reply's words
+    unsure_reason: str | None = None
 
 
 def count(v: Any) -> int | None:
@@ -538,7 +553,7 @@ class Client:
         raise RequestRefused(reason="request_not_allowed")
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
-             timeout: float = 60) -> tuple[int, Any]:
+             timeout: float = 60, on_response: Callable[[int, Any], None] | None = None) -> tuple[int, Any]:
         """THE CHOKE POINT: the only caller of the transport. Every response, of every endpoint and every status (an
         error with a body included), has its action fields judged here BEFORE anything else reads it; a write-shaped
         action raises HouseholdWriteSuspected. Private: callers get only what the public methods return."""
@@ -550,21 +565,34 @@ class Client:
             h["X-Zoe-User-Id"] = self._own(user)
         data = json.dumps(body).encode() if body is not None else None
         code, resp = self._transport(method, BASE + path, h, data, timeout)
+        if on_response is not None:
+            on_response(code, resp)             # the private transcript: BEFORE anything judges the response
         signal = checks.household_write_signal("", _action_names(resp))
         if signal:
-            raise HouseholdWriteSuspected(signal)
+            raise HouseholdWriteSuspected(signal, detail=_action_hit(resp))
         return code, resp
 
-    def chat(self, user: str, session_tag: str, message: str, kind: str | None = None) -> TurnResult:
+    def chat(self, user: str, session_tag: str, message: str, kind: str | None = None,
+             on_turn: Callable[[dict], None] | None = None) -> TurnResult:
         """One chat turn. `kind`: the sealed case's kind, passed by the runner, for the text rule's one kind-bound
-        exception (checks.DONE_QUESTION_KIND); none given, no exception."""
+        exception (checks.DONE_QUESTION_KIND); none given, no exception. `on_turn`: called with the turn AS RECEIVED
+        (conversation id, the text sent, the HTTP status, the full reply and every action field, timings) BEFORE the
+        tripwire or the unsure rule judges it, so the private transcript keeps even a halting reply."""
         sid = f"demo-zt-{session_tag}-{self.nonce}"
         self.sent_sessions.setdefault(self._own(user), set()).add(sid)
         t0 = time.monotonic()
         with turn_guard():
             t_start = time.monotonic()
+            def received(code: int, body: Any) -> None:
+                if on_turn is not None:
+                    on_turn({"conversation": sid, "sent": message, "status": code,
+                             "reply": body.get("response") if isinstance(body, dict) else None,
+                             "actions": {f: body[f] for f in ACTION_FIELDS if isinstance(body, dict) and f in body},
+                             "ms": int((time.monotonic() - t_start) * 1000), "wait_ms": int((t_start - t0) * 1000),
+                             "at": dt.datetime.now().isoformat(timespec="seconds")})
             code, body = self._req("POST", "/api/chat/?stream=false", user,
-                                   {"message": message, "session_id": sid, "stream": False}, timeout=240)
+                                   {"message": message, "session_id": sid, "stream": False}, timeout=240,
+                                   on_response=received)
         # _req has judged every action field. Now the reply TEXT, still before any empty / error / status check:
         if 200 <= code < 300 and body is UNPARSEABLE:
             raise UnjudgeableReply("a 2xx chat body that is not JSON")       # cannot prove no write
@@ -584,7 +612,8 @@ class Client:
             reply = None
         verdict, why = checks.classify_write_claim(reply or "", message, kind)   # message: "it taught"; kind: the case
         if verdict == "claim":
-            raise HouseholdWriteSuspected(f"reply claims a write: {why}")
+            raise HouseholdWriteSuspected(f"reply claims a write: {why}",
+                                          detail=checks.claim_detail(reply or "", message, kind))
         if 200 <= code < 300 and not isinstance(body, dict):
             raise UnjudgeableReply("a 2xx chat body that is not an object")
         reply = reply or ""
@@ -594,7 +623,9 @@ class Client:
         return TurnResult(reply=reply, ui=tuple(_action_names(body)), error=err,
                           ms=int((time.monotonic() - t_start) * 1000), wait_ms=int((t_start - t0) * 1000), session=sid,
                           at=dt.datetime.now().isoformat(timespec="seconds"), overlap_possible=overlap_possible(),
-                          unsure=verdict == "unsure")
+                          unsure=verdict == "unsure",
+                          unsure_reason=(checks.claim_detail(reply, message, kind) or {}).get("unsure_reason")
+                          if verdict == "unsure" else None)
 
     # memory
     def capture_status(self, user: str) -> CaptureStatus | None:

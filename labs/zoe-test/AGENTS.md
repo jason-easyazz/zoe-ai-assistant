@@ -129,6 +129,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   conversation that the acting made-up user's own listing did not return. Never work around the conversation routes
   with SQL or a new endpoint here.
 - Never run or score a retired sealed set, and never move its private evidence out of `~/.zoe/zoe-test/retired/`.
+- Never read `transcript.jsonl` from score, verify, plan or any renderer; never put its text (a prompt, a reply, an
+  action) in a results or totals record, on stdout / stderr or in a scorecard; never copy it into a report, PR, issue,
+  comment or chat. It holds sealed case text: handle it like the sealed folder.
 - Never store or render reason TEXT: a reason is a code from `runner.REASONS`, rendered only by `reason_text`
   (unknown -> "reason withheld"); debugging detail goes to the private run log only.
 - Never put case text, expected values or reply text in a reason, stdout or a scorecard; never let operator text

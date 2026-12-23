@@ -19,6 +19,10 @@ class HouseholdWriteSuspected(HaltRun):
     exit_code = 4
     reason = "tripwire_halt"
 
+    def __init__(self, *args, detail: dict | None = None) -> None:
+        super().__init__(*args)
+        self.detail = detail          # CODES only (rule branch, surface / write-form / action codes, indexes)
+
 
 class HouseholdWriteByState(HouseholdWriteSuspected):
     """A possible household write, BY STATE: after a made-up user's cleanup the route still KEPT its users row
