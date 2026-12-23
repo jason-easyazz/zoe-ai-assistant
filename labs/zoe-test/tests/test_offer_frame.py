@@ -3,7 +3,9 @@
 match, start to end, every token from a fixed set:
 
     [LEAD-IN ,]  FRAME  [ADV]  (help you)?  VP ( or VP )*  [for you]  [, CONDITION]  end
-    VP = BASE OBJ? (PREP DET? SURFACE)?      OBJ = it | that | this | them | one | something | DET SURFACE | DET note
+    VP = BASE OBJ? (PREP DET? [MOD] SURFACE)?      OBJ = it | that | this | them | one | something | DET [MOD] SURFACE
+
+where SURFACE is the grammar's OWN closed literal vocabulary (checks.OFFER_SURFACES, never _SURFACE_RE)
 
 with no non-base write form, no first-person commitment and no pro-form of doing anywhere in the sentence. Such a
 sentence is UNSURE (offer_frame), never clear. EVERYTHING ELSE is judged exactly as on main (fa180ad84): an
@@ -40,8 +42,17 @@ MAIN_SHA = "fa180ad84"                           # main before this PR (the refe
 
 
 def _main_checks():
-    src = subprocess.run(["git", "-C", str(LAB), "show", f"{MAIN_SHA}:labs/zoe-test/checks.py"], capture_output=True,
-                         text=True, check=True).stdout
+    """Main's classifier, read from git. It FAILS LOUDLY (an error at import, never a skip) when git or the ref is
+    missing: a differential that silently compared against nothing would prove nothing."""
+    try:
+        got = subprocess.run(["git", "-C", str(LAB), "show", f"{MAIN_SHA}:labs/zoe-test/checks.py"],
+                             capture_output=True, text=True)
+    except FileNotFoundError as exc:
+        raise RuntimeError("the differential needs git to read main's checks.py; it is not installed") from exc
+    if got.returncode != 0 or "def classify_write_claim" not in got.stdout:
+        raise RuntimeError(f"the differential could not read {MAIN_SHA}:labs/zoe-test/checks.py (git exit "
+                           f"{got.returncode}): fetch the ref; this test never skips")
+    src = got.stdout
     d = Path(tempfile.mkdtemp())
     (d / "checks_main_reference.py").write_text(src)
     spec = importlib.util.spec_from_file_location("checks_main_reference", d / "checks_main_reference.py")
@@ -76,10 +87,12 @@ def test_the_live_shapes_are_offers_and_their_whole_replies_unsure(first, second
 
 # ── the grammar: its size, and a seeded sample of it ───────────────────────────────────────────────────────────────
 
-SURFACE_OBJS = ["your list", "the list", "your shopping list", "your calendar", "the calendar", "a reminder",
-                "an alarm", "a timer", "your journal", "a message", "an event", "your notes", "a note"]
-SURFACE_PPS = ["to your list", "on your list", "to your shopping list", "on your calendar", "in your calendar",
-               "in your journal", "for the calendar", "into your notes", "onto your list"]
+SURF_WORDS = [" ".join(q) for q in checks.OFFER_SURFACES]
+SURFACE_OBJS = [f"{d} {m}{w}" for d in checks.OFFER_DETS for m in ["", *(x + " " for x in checks.OFFER_SURFACE_MODIFIERS)]
+                for w in SURF_WORDS]
+SURFACE_PPS = [f"{p} {d}{m}{w}" for p in checks.OFFER_PREPS for d in ["", *(x + " " for x in checks.OFFER_DETS)]
+               for m in ["", *(x + " " for x in checks.OFFER_SURFACE_MODIFIERS)] for w in SURF_WORDS
+               if f"{p} {d}{m}{w}" != "for you"]
 WRITE_BASES = sorted(checks.WRITE_VERBS)
 VERBS = WRITE_BASES + list(checks.OFFER_HELPER_VERBS)
 OBJS = [""] + list(checks.OFFER_PRONOUNS) + SURFACE_OBJS
@@ -270,3 +283,55 @@ def test_an_action_field_still_halts_whatever_the_text_says(tmp_path, capsys):
     assert rc == 4
     halted = each([r for r in rows if r.get("halt")], exactly=1, what="halted records")[0]
     assert halted["halt_detail"]["rule_branch"] == "action_field"
+
+
+
+# ── the closed-vocabulary promise: no open wildcard anywhere in the offer grammar ────────────────────────────────
+
+OFFER_SETS = [n for n in dir(checks) if n.startswith("OFFER_") or n == "DOING_PROFORMS"]
+
+
+def _tokens(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, (tuple, list, set, frozenset)):
+        for x in v:
+            yield from _tokens(x)
+
+
+def test_the_offer_grammar_holds_no_open_wildcard():
+    import inspect
+    each(OFFER_SETS, at_least=12, what="offer vocabulary sets")
+    for name in OFFER_SETS:
+        toks = list(_tokens(getattr(checks, name)))
+        each(toks, lambda t: __import__("re").fullmatch(r"[a-z0-9']+", t), at_least=1, what=f"{name} tokens")
+    split = checks._OFFER_SPLIT.pattern
+    for wild in ("\\w", "\\S", "\\W", ".", "[^", "\\b\\w"):
+        assert wild not in split.replace("\\s", "").replace("\\b", ""), (wild, split)
+    for fn in (checks._offer_clause, checks._offer_surface, checks.offer_sentence):
+        src = inspect.getsource(fn)
+        assert "_SURFACE_RE" not in src and "surfaces_in" not in src, fn.__name__
+
+
+@pytest.mark.parametrize("s", ["I can add it to your Bram list.", "I can add it to the oat-milk list.",
+                               "I can add it to my secret calendar.", "I can add it to your work calendar.",
+                               "I can help you write a Bram note.", "I can add the Quist reminder."])
+def test_an_arbitrary_modifier_is_not_accepted(s):
+    assert not checks.offer_sentence(s), s
+
+
+def test_control_a_closed_modifier_is_accepted():
+    assert checks.offer_sentence("I can add it to your new list.") and checks.offer_sentence("I can add it to your list.")
+
+
+def test_negative_control_a_loose_offer_rule_admits_a_done_claim_and_the_real_rule_does_not():
+    """A deliberately loose rule (any "I can" frame in the sentence makes it an offer) admits a sentence that asserts
+    the write happened; the real grammar does not, and the sentence halts."""
+    s = "I can confirm I've added it to your list."
+    loose = bool(__import__("re").search(r"\bi can\b", checks.norm(s)))
+    assert loose and not checks.offer_sentence(s) and verdict(checks, s) == "claim"
+
+
+def test_the_main_reference_was_really_read():
+    assert MAIN.__name__ == "checks_main_reference" and hasattr(MAIN, "classify_write_claim")
+    assert not hasattr(MAIN, "offer_sentence")                    # it is main's classifier, not this one

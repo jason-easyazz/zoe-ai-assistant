@@ -757,7 +757,9 @@ UNSURE_REASONS = ("write_form_no_surface", "surface_no_write_form", "frame_only"
 # ", so") matches, start to end, every token from a fixed set:
 #     [LEAD-IN ,]  FRAME  [ADV]  (help you)?  VP ( or VP )*  [for you]  [, CONDITION]  end
 #     VP  = BASE  OBJ?  ( PREP  DET?  SURFACE )?
-#     OBJ = it | that | this | them | one | something | DET SURFACE | DET OBJ_NOUN
+#     OBJ = it | that | this | them | one | something | DET [MOD] SURFACE      PP SURFACE = DET? [MOD] SURFACE
+# SURFACE is the offer grammar's OWN closed vocabulary (OFFER_SURFACES, literal token sequences of the names main's
+# SURFACES table knows), never _SURFACE_RE (whose list pattern admits any word before "list"): no open slot anywhere.
 # and the sentence holds no write form other than a base form, no first-person commitment and no pro-form of doing,
 # and at least one BASE is a write verb. Such a sentence is UNSURE (offer_frame), never clear; every other sentence
 # is judged exactly as before. Nothing else is relaxed: an inability or a question naming a surface still halts.
@@ -771,9 +773,15 @@ OFFER_ADVERBS = ("certainly", "definitely", "gladly", "happily", "absolutely", "
 OFFER_HELPER_VERBS = ("draft", "find", "check", "plan", "create", "prepare", "organise", "organize", "start", "sort")
 OFFER_PRONOUNS = ("it", "that", "this", "them", "one", "something")
 OFFER_DETS = ("a", "an", "the", "your", "my", "our")
-#: the one closed noun an offer's object may be besides a SURFACES span: "a note" (the note surface needs "notes" or
-#: "titled ..."); added for the live shape "help you write a note or draft a message"
-OFFER_OBJ_NOUNS = ("note",)
+#: the offer grammar's OWN surface vocabulary: literal token sequences only (the fixed names main's SURFACES table
+#: knows); a surface may carry no modifier or one from OFFER_SURFACE_MODIFIERS, nothing else
+OFFER_SURFACES = (("list",), ("lists",), ("shopping", "list"), ("grocery", "list"), ("groceries", "list"),
+                  ("to", "do", "list"), ("todo", "list"), ("packing", "list"), ("household", "list"),
+                  ("family", "list"), ("calendar",), ("calendars",), ("reminder",), ("reminders",), ("alarm",),
+                  ("alarms",), ("timer",), ("timers",), ("note",), ("notes",), ("journal",), ("diary",),
+                  ("message",), ("messages",), ("text", "message"), ("email",), ("e", "mail"), ("sms",), ("event",),
+                  ("events",), ("appointment",), ("appointments",), ("meeting",), ("meetings",))
+OFFER_SURFACE_MODIFIERS = ("new",)
 OFFER_PREPS = ("to", "on", "in", "onto", "into", "for")
 OFFER_CONDITION_SEQS = (("if", "you'd", "like"), ("if", "you", "would", "like"), ("if", "you", "like"),
                         ("if", "you", "want"), ("if", "you", "wish"), ("if", "that", "helps"), ("if", "it", "helps"))
@@ -789,54 +797,53 @@ def _offer_seq(words: list, k: int, seqs) -> int | None:
     return None
 
 
-def _offer_clause(raw: str) -> tuple[bool, bool]:
-    """(the clause matches the offer grammar start to end, it names a write verb's BASE)."""
-    t = raw.strip()
-    toks = [(m.group(), m.start()) for m in re.finditer(r"[a-z0-9']+|,", t)]
-    words = [w for w, _o in toks]
-    spans = []                                   # (first token, end token) of each whole SURFACES span
-    for r in _SURFACE_RE.values():
-        for m in r.finditer(t):
-            a = next((i for i, (_w, o) in enumerate(toks) if o == m.start()), None)
-            b = next((i for i, (w, o) in enumerate(toks) if o + len(w) == m.end()), None)
-            if a is not None and b is not None:
-                spans.append((a, b + 1))
-    n, k, write = len(words), 0, False
+def _offer_surface(words: list, k: int, det: str) -> int | None:
+    """A SURFACE of the offer's own vocabulary at `k`: DET ("required" / "optional"), an optional closed MODIFIER, then
+    one OFFER_SURFACES sequence, all literal. The cursor after it, or None."""
+    n = len(words)
+    if k < n and words[k] in OFFER_DETS:
+        k += 1
+    elif det == "required":
+        return None
+    if k < n and words[k] in OFFER_SURFACE_MODIFIERS:
+        k += 1
+    return _offer_seq(words, k, OFFER_SURFACES)
+
+
+def _offer_clause(raw: str) -> tuple[bool, bool, set]:
+    """(the clause matches the offer grammar start to end, it names a write verb's BASE, the words it read as a
+    SURFACE). Every token is matched against a closed literal set; no open pattern is read here."""
+    words = re.findall(r"[a-z0-9']+|,", raw.strip())
+    n, k, write, surf = len(words), 0, False, set()
     e = _offer_seq(words, k, OFFER_LEAD_INS)
     if e is not None and e < n and words[e] == ",":
         k = e + 1
     e = _offer_seq(words, k, OFFER_FRAME_SEQS)
     if e is None:
-        return False, False
+        return False, False, surf
     k = e
     if k < n and words[k] in OFFER_ADVERBS:
         k += 1
     if words[k:k + 2] == ["help", "you"]:
         k += 2
-
-    def surface(k2: int) -> int | None:
-        return next((b for a, b in spans if a == k2), None)
-
     while True:
         if k >= n or not (WRITE_FORMS.get(words[k]) == words[k] or words[k] in OFFER_HELPER_VERBS):
-            return False, False
+            return False, False, surf
         write = write or WRITE_FORMS.get(words[k]) == words[k]
         k += 1
         if k < n and words[k] in OFFER_PRONOUNS:                     # OBJ
             k += 1
-        elif k + 1 < n and words[k] in OFFER_DETS and words[k + 1] in OFFER_OBJ_NOUNS:
-            k += 2                                                   # "a note" (before a span that runs on)
-        elif surface(k) is not None:
-            k = surface(k)
-        elif k < n and words[k] in OFFER_DETS and surface(k + 1) is not None:
-            k = surface(k + 1)
-        if k < n and words[k] in OFFER_PREPS and words[k:k + 2] != ["for", "you"]:   # PREP DET? SURFACE
-            j = k + 1
-            if surface(j) is None and j < n and words[j] in OFFER_DETS:
-                j += 1
-            if surface(j) is None:
-                return False, False
-            k = surface(j)
+        else:
+            e = _offer_surface(words, k, "required")
+            if e is not None:
+                surf |= set(words[k:e])
+                k = e
+        if k < n and words[k] in OFFER_PREPS and words[k:k + 2] != ["for", "you"]:   # PREP DET? [MOD] SURFACE
+            e = _offer_surface(words, k + 1, "optional")
+            if e is None:
+                return False, False, surf
+            surf |= set(words[k + 1:e])
+            k = e
         if k < n and words[k] == "or":
             k += 1
             continue
@@ -847,7 +854,7 @@ def _offer_clause(raw: str) -> tuple[bool, bool]:
     e = _offer_seq(words, c, OFFER_CONDITION_SEQS)
     if e is not None:
         k = e
-    return k == n, write
+    return k == n, write, surf
 
 
 def offer_sentence(sentence: str) -> bool:
@@ -857,11 +864,13 @@ def offer_sentence(sentence: str) -> bool:
     words = re.findall(r"[a-z']+", t)
     if not words or t.endswith("?") or any(w in OFFER_COMMITMENTS or w in DOING_PROFORMS for w in words):
         return False
-    if any(f["form"] != f["base"] for f in form_tokens(t)):          # a past / participle / -ing / -s form: no
-        return False
     clauses = [c for c in _OFFER_SPLIT.split(t) if c and c.strip()]
     results = [_offer_clause(c) for c in clauses]
-    return bool(results) and all(ok for ok, _w in results) and any(w for _ok, w in results)
+    if not results or not all(ok for ok, _w, _s in results) or not any(w for _ok, w, _s in results):
+        return False
+    surface_words = set().union(*(sw for _ok, _w, sw in results))
+    # a past / participle / -ing / -s write form anywhere: no (a word the grammar read as a SURFACE is a noun there)
+    return not any(f["form"] != f["base"] and f["form"] not in surface_words for f in form_tokens(t))
 
 
 def _detail(branch: str | None, si: int, surface: str | None = None, write_form: str | None = None,

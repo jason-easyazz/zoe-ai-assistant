@@ -238,12 +238,14 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      then offered help): a sentence is an OFFER only if EVERY clause of it (split on ; : em / en dash, ", and" /
      " and " / " but " / ", so") matches, start to end, every token from a fixed set:
      `[LEAD-IN ,] FRAME [ADV] (help you)? VP (or VP)* [for you] [, CONDITION] end`, with
-     `VP = BASE OBJ? (PREP DET? SURFACE)?` and `OBJ = it | that | this | them | one | something | DET SURFACE |
-     DET note`; the sentence holds no non-base write form, no first-person commitment (I'll / will / I've /
+     `VP = BASE OBJ? (PREP DET? [MOD] SURFACE)?` and `OBJ = it | that | this | them | one | something | DET [MOD]
+     SURFACE`, where SURFACE is the grammar's OWN closed literal vocabulary (`OFFER_SURFACES`: the fixed names main's
+     SURFACES table knows, as token sequences) and MOD one of `OFFER_SURFACE_MODIFIERS`: never `_SURFACE_RE`, whose
+     list pattern admits any word before "list" ("your Bram list" is not an offer); the sentence holds no non-base write form, no first-person commitment (I'll / will / I've /
      going / let / shall) and no pro-form of doing (did / done), and at least one BASE is a write verb (the others
      may be `checks.OFFER_HELPER_VERBS`). The sets are `OFFER_LEAD_INS`, `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`,
-     `OFFER_PRONOUNS`, `OFFER_DETS`, `OFFER_OBJ_NOUNS` ("note": the one closed noun, for "write a note"), `OFFER_PREPS`,
-     `OFFER_CONDITION_SEQS` and the SURFACES table (whole spans). Such a sentence is UNSURE (`offer_frame`), never
+     `OFFER_PRONOUNS`, `OFFER_DETS`, `OFFER_SURFACES`, `OFFER_SURFACE_MODIFIERS`, `OFFER_PREPS` and
+     `OFFER_CONDITION_SEQS`, all literal (a test scans them for any open wildcard). Such a sentence is UNSURE (`offer_frame`), never
      clear; nothing else is relaxed. Known cost: any offer with a free noun, a name or wording outside the sets
      halts, and every inability or question naming a surface halts, as before. `tests/test_offer_frame.py` checks it
      by construction (a seeded sample of the grammar, every review round's must-halt sentence, extra material on an
