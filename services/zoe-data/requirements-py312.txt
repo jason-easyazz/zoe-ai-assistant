@@ -145,7 +145,7 @@ livekit-protocol==1.1.27
 # aiortc 1.15.0 (latest release) declares av>=14,<18, so av 18/19 is BLOCKED by aiortc, not by Python
 # (re-checked 2026-10-29 against the 1.15.0 pyproject; Dependabot #2214 av 19.0.2 would break resolution).
 aiortc==1.16.0
-av==17.1.0
+av==19.1.0
 
 # ── A2A federation + skill discovery + web search ─────────────────────────
 ddgs==9.16.1
