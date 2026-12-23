@@ -277,12 +277,12 @@ async def _poll_mailbox(db, user: dict, panel_id: str) -> str:
 
 
 async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
-    """THE decision for one poll or ack of ``panel_id``: ``(mailbox, cross_owner)``. ``mailbox`` is whose rows it drains
-    (``_poll_mailbox``); ``cross_owner`` is True only when the caller PROVES it is that panel - its device token (a caller
-    carrying ``panel_id``), or ``panel_principal.request_is_this_panel`` (its kiosk credential or its registered address) - never
-    for an identity that merely names the panel id. Only then may it be served, and acknowledge, another owner's voice delivery
-    marked for this panel (``ui_orchestrator.served_to_poll_sql``); otherwise its own mailbox's rows only, as always."""
-    mailbox = await _poll_mailbox(db, user, panel_id)
+    """THE decision for every read or acknowledgement of ``panel_id``'s queued actions: ``(owner, proven)`` for
+    ``ui_orchestrator.served_to_poll_sql``. ``proven`` is True only when the caller PROVES it is that panel - its device token
+    scoped to it (a caller carrying ``panel_id``), or ``panel_principal.request_is_this_panel`` (its kiosk credential or its
+    registered address); never for an identity that merely names the panel id. Proven: ``owner`` is the panel's mailbox (the
+    panel-session rule, ``_poll_mailbox``). Not proven: ``owner`` is the caller's OWN authenticated identity - never the panel
+    session's user chosen on its behalf, never the shared guest mailbox - so a bare guest gets nothing."""
     proven = False
     try:
         if str((user or {}).get("panel_id") or "").strip() == str(panel_id):
@@ -291,9 +291,12 @@ async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
             import panel_principal
 
             proven = await panel_principal.request_is_this_panel(request, panel_id, db)
-    except Exception:  # noqa: BLE001 - fail closed: own mailbox only
+    except Exception:  # noqa: BLE001 - fail closed: the caller's own rows only
         proven = False
-    return mailbox, bool(proven)
+    if proven:
+        return await _poll_mailbox(db, user, panel_id), True
+    own = "" if (is_guest_user(user) or (user or {}).get("auth_degraded")) else str((user or {}).get("user_id") or "")
+    return own, False
 
 
 @router.get("/actions/pending")
@@ -306,7 +309,9 @@ async def get_pending_ui_actions(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="read")
     await _authorize_panel(db, user, panel_id)
-    panel_user_id, cross_owner = await _poll_scope(db, user, panel_id, request)
+    panel_user_id, proven = await _poll_scope(db, user, panel_id, request)
+    # the owners whose OWN rows this poll may tidy (expire / supersede): exactly the owners it may read
+    _tidy = ([panel_user_id] if panel_user_id else []) + (["guest"] if proven and panel_user_id != "guest" else [])
 
     # Auto-expire queued actions older than 1 hour — these are stale (e.g. ack
     # was lost during page navigation) and should not be re-delivered on boot.
@@ -315,38 +320,40 @@ async def get_pending_ui_actions(
     # Cast created_at to timestamptz for comparison (column may be TEXT).
     # Every write here is partitioned by OWNER (ui_orchestrator.update_ui_actions): it changes only the polled mailbox's OWN
     # rows, never another person's row - even one this poll is served (a voice card marked for this panel).
-    await update_ui_actions(
-        db, "status = 'failed', error_code = 'stale', error_message = 'Auto-expired: queued >1 hour without ack', "
-            "updated_at = NOW()",
-        owner=panel_user_id,
-        where_sql="panel_id = ? AND status = 'queued' AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'",
-        where_params=(panel_id,),
-    )
+    for _owner in _tidy:
+        await update_ui_actions(
+            db, "status = 'failed', error_code = 'stale', error_message = 'Auto-expired: queued >1 hour without ack', "
+                "updated_at = NOW()",
+            owner=_owner,
+            where_sql="panel_id = ? AND status = 'queued' AND created_at::timestamptz < CURRENT_TIMESTAMP - INTERVAL '1 hour'",
+            where_params=(panel_id,),
+        )
     await db.commit()
 
     # Skybridge voice cards are state replacement, not a backlog. If a page reload or lost ack leaves older cards queued, the
     # mailbox's OWN older cards are skipped (its own newest wins); another person's card is never written to. Which card the
     # screen shows when several are served is decided below, at serve time, without touching anyone's row.
-    await update_ui_actions(
-        db, "status = 'skipped', error_code = 'superseded', error_message = 'Superseded by newer Skybridge voice card', "
-            "updated_at = NOW()",
-        owner=panel_user_id,
-        where_sql="""panel_id = ?
-             AND requested_by = 'voice'
-             AND action_type = 'show_card'
-             AND status IN ('queued', 'running')
-             AND payload::jsonb->>'source' = 'voice:skybridge'
-             AND created_at::timestamptz < (
-                 SELECT MAX(created_at::timestamptz)
-                 FROM ui_actions
-                 WHERE user_id = ? AND panel_id = ?
-                   AND requested_by = 'voice'
-                   AND action_type = 'show_card'
-                   AND status IN ('queued', 'running')
-                   AND payload::jsonb->>'source' = 'voice:skybridge'
-             )""",
-        where_params=(panel_id, panel_user_id, panel_id),
-    )
+    for _owner in _tidy:
+        await update_ui_actions(
+            db, "status = 'skipped', error_code = 'superseded', error_message = 'Superseded by newer Skybridge voice card', "
+                "updated_at = NOW()",
+            owner=_owner,
+            where_sql="""panel_id = ?
+                 AND requested_by = 'voice'
+                 AND action_type = 'show_card'
+                 AND status IN ('queued', 'running')
+                 AND payload::jsonb->>'source' = 'voice:skybridge'
+                 AND created_at::timestamptz < (
+                     SELECT MAX(created_at::timestamptz)
+                     FROM ui_actions
+                     WHERE user_id = ? AND panel_id = ?
+                       AND requested_by = 'voice'
+                       AND action_type = 'show_card'
+                       AND status IN ('queued', 'running')
+                       AND payload::jsonb->>'source' = 'voice:skybridge'
+                 )""",
+            where_params=(panel_id, _owner, panel_id),
+        )
     await db.commit()
 
     # "Newest wins" is decided IN SQL over the WHOLE servable set, before the limit: per newest-wins kind (a voice Skybridge /
@@ -360,7 +367,7 @@ async def get_pending_ui_actions(
                       confirmation_token, retry_count, max_retries, created_at, updated_at,
                       """ + _NEWEST_WINS_KIND_SQL + """ AS nw_kind
                FROM ui_actions
-               WHERE """ + served_to_poll_sql(cross_owner) + """
+               WHERE """ + served_to_poll_sql(proven) + """
                  AND status IN ('queued', 'running')
            ), ranked AS (
                SELECT served.*,
@@ -375,7 +382,7 @@ async def get_pending_ui_actions(
            WHERE nw_rank = 1
            ORDER BY created_at ASC, id ASC
            LIMIT ?""",
-        (*served_to_poll_params(panel_id, panel_user_id, cross_owner), limit),
+        (*served_to_poll_params(panel_id, panel_user_id, proven), limit),
     )
     rows = await cursor.fetchall()
     actions = []
@@ -454,23 +461,26 @@ async def ack_ui_action(
     # the row's owner may ack it at any time; a panel's poller may ack exactly the rows that poll may be SERVED
     # (ui_orchestrator.served_to_poll_sql - the one rule the poll's select / expire / supersede use), never anyone else's.
     # Nothing about a card's content (confirm, edit, undo, act) is decided here: those routes keep the card owner's rule.
-    cursor = await db.execute(
-        """SELECT id, user_id, panel_id, status FROM ui_actions
-           WHERE (id = ? OR idempotency_key = ?) AND user_id = ?""",
-        (action_id, action_id, user_id),
-    )
-    existing = await cursor.fetchone()
+    # the row's OWNER: a real authenticated identity only - "guest" is the shared mailbox, nobody's own (a bare guest owns nothing)
+    existing = None
+    if not is_guest_user(user) and not user.get("auth_degraded") and user_id:
+        cursor = await db.execute(
+            """SELECT id, user_id, panel_id, status FROM ui_actions
+               WHERE (id = ? OR idempotency_key = ?) AND user_id = ?""",
+            (action_id, action_id, user_id),
+        )
+        existing = await cursor.fetchone()
     if not existing and panel_id:
         try:
             await _authorize_panel(db, user, panel_id)
-            mailbox, cross_owner = await _poll_scope(db, user, panel_id, request)
+            owner, proven = await _poll_scope(db, user, panel_id, request)
         except HTTPException:
-            mailbox, cross_owner = None, False      # not this panel's poller: nothing to acknowledge here
-        if mailbox is not None:
+            owner, proven = None, False             # not this panel's poller: nothing to acknowledge here
+        if owner is not None:
             cursor = await db.execute(
                 """SELECT id, user_id, panel_id, status FROM ui_actions
-                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(cross_owner),
-                (action_id, action_id, *served_to_poll_params(panel_id, mailbox, cross_owner)),
+                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(proven),
+                (action_id, action_id, *served_to_poll_params(panel_id, owner, proven)),
             )
             existing = await cursor.fetchone()
     if not existing:
@@ -631,6 +641,8 @@ async def retry_ui_action(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="retry")
     user_id = user["user_id"]
+    if is_guest_user(user):
+        raise HTTPException(status_code=404, detail="Action not found")   # "guest" is the shared mailbox: nobody's own rows
     cursor = await db.execute(
         """SELECT id, panel_id, status, retry_count, max_retries
            FROM ui_actions
@@ -676,6 +688,8 @@ async def requeue_stale_actions(
 ):
     await require_feature_access(db, user, feature="ui_actions", action="requeue")
     user_id = user["user_id"]
+    if is_guest_user(user):
+        return {"status": "ok", "requeued": 0, "action_ids": []}          # "guest" owns no rows to requeue
     cursor = await db.execute(
         """SELECT id, panel_id, retry_count, max_retries
            FROM ui_actions

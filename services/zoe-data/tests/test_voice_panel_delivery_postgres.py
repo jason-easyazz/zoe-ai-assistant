@@ -91,11 +91,13 @@ def world(monkeypatch):
         admin = await asyncpg.connect(URL)
         await admin.execute(f'CREATE SCHEMA "{schema}"')
         c = await asyncpg.connect(URL, server_settings={"search_path": schema})
-        for table in ("ui_panel_sessions", "ui_actions", "ui_action_ledger", "panels"):
+        for table in ("ui_panel_sessions", "ui_actions", "ui_action_ledger", "panels", "panel_user_bindings"):
             await c.execute(_create_sql(table))
         for pid, ip in ((P1, P1_IP), (P2, P2_IP)):                     # the registered panels (the kiosk's address proof)
             await c.execute("INSERT INTO panels (panel_id, name, ip_address, is_active, allow_guest) VALUES ($1, $1, $2, 1, 1)",
                             pid, ip)
+        for uid in (HOLDER, CHILD):                                    # both members are bound to P1 (allowed to use it)
+            await c.execute("INSERT INTO panel_user_bindings (panel_id, user_id) VALUES ($1, $2)", P1, uid)
         # a fresh sign-in. last_seen_at is written with a 6-digit fraction: NOW()::TEXT drops trailing zeros, which the
         # service's python (3.12) parses but this lane's 3.10 fromisoformat does not (a 1-in-10 flake, not the code under test)
         await c.execute("INSERT INTO ui_panel_sessions (panel_id, user_id, last_seen_at) VALUES ($1, $2, " + _TS + ")", P1, HOLDER)
@@ -638,3 +640,101 @@ def test_the_real_panel_gets_the_row_inside_the_window_and_not_outside(world):
     w.run(_age_rows(w, 600))
     assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []
     assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "already_acked", "action_id": card}
+
+
+
+# -- THE truth table: who may read / acknowledge which of a panel's queued rows -----------------------------------------------
+# Panel P1's signed-in member is HOLDER (fresh, or stale so a guest may poll at all); HOLDER and CHILD are bound to P1; OTHER is
+# a member with no binding. Rows: HOLDER's own ordinary row; CHILD's ordinary row; CHILD's voice card marked for P1 inside the
+# window and another outside it; a guest row for P1; a guest row for P2. Every (caller, row) cell is asserted for poll and ack.
+# The floor is main's ack rule: nothing that could not ack before may ack now, except the proven panel for rows addressed to it.
+
+OTHER = "member-other"
+_ROWS = ("own", "other_plain", "marked_in", "marked_out", "guest_p1", "guest_p2")
+_MEMBER = lambda uid: {"user_id": uid, "role": "member"}               # noqa: E731 - a member's own session (their phone)
+
+#            caller            -> (user, request, owner_state, rows it may READ, rows it may ACK)
+_MATRIX = {
+    "panel_device_token":   (lambda: _device(P1, HOLDER), None, "fresh", {"own", "marked_in", "guest_p1"},
+                             {"own", "marked_in", "guest_p1"}),
+    "panel_kiosk_member":   (lambda: _MEMBER(HOLDER), lambda: KIOSK(P1), "fresh", {"own", "marked_in", "guest_p1"},
+                             {"own", "marked_in", "guest_p1"}),
+    "panel_kiosk_guest":    (lambda: GUEST, lambda: KIOSK(P1), "stale", {"marked_in", "guest_p1"}, {"marked_in", "guest_p1"}),
+    "member_owner_phone":   (lambda: _MEMBER(HOLDER), lambda: ELSEWHERE, "fresh", {"own"}, {"own"}),
+    "other_bound_member":   (lambda: _MEMBER(CHILD), lambda: ELSEWHERE, "fresh", {"other_plain", "marked_in", "marked_out"},
+                             {"other_plain", "marked_in", "marked_out"}),
+    "member_elsewhere":     (lambda: _MEMBER(OTHER), lambda: ELSEWHERE, "fresh", set(), set()),
+    "bare_guest":           (lambda: GUEST, lambda: None, "stale", set(), set()),
+    "guest_other_address":  (lambda: GUEST, lambda: ELSEWHERE, "stale", set(), set()),
+}
+
+
+def _seed_matrix(w):
+    ids = {
+        "own": w.run(_raw_plain(w, HOLDER, P1, "own")),
+        "other_plain": w.run(_raw_plain(w, CHILD, P1, "other-plain")),
+        "marked_in": w.run(_raw(w, CHILD, "skybridge", "marked-in", 5, marked=True)),
+        "marked_out": w.run(_raw(w, CHILD, "weather", "marked-out", 600, marked=True)),
+        "guest_p1": w.run(_raw_plain(w, "guest", P1, "guest-p1")),
+        "guest_p2": w.run(_raw_plain(w, "guest", P2, "guest-p2")),
+    }
+    return ids
+
+
+async def _raw_plain(w, user, panel, key):
+    """An ordinary (non-voice) queued row filed under ``user`` for ``panel`` (stored directly: the public enqueue would refile it
+    under the panel's signed-in member)."""
+    import json
+
+    rid = uuid.uuid4().hex[:16]
+    async with w.ctx() as db:
+        await db.execute(
+            "INSERT INTO ui_actions (id, user_id, panel_id, idempotency_key, action_type, payload, status, requested_by)"
+            " VALUES (?, ?, ?, ?, 'panel_announce', ?, 'queued', 'api')", (rid, user, panel, key, json.dumps({"message": key})))
+        await db.commit()
+    return rid
+
+
+def _read(w, user, req):
+    from fastapi import HTTPException
+
+    try:
+        return {a["id"] for a in w.poll(P1, user, req)["actions"]}
+    except HTTPException:
+        return set()                                                   # not allowed to poll this panel at all
+
+
+@pytest.mark.parametrize("caller", sorted(_MATRIX))
+def test_the_read_and_ack_truth_table(world, caller):
+    w = world
+    user_f, req_f, owner_state, may_read, may_ack = _MATRIX[caller]
+    if owner_state == "stale":
+        w.run(_age_session(w, 3600))
+    ids = _seed_matrix(w)
+    name = {v: k for k, v in ids.items()}
+    user, req = user_f(), req_f() if req_f else None
+    assert {name[i] for i in _read(w, user, req) if i in name} == may_read          # every READ cell
+    acked = set()
+    for row in _ROWS:                                                              # every ACK cell
+        if w.ack(ids[row], user, P1, req).get("status") == "ok":
+            acked.add(row)
+    assert acked == may_ack, (caller, acked)
+    untouched = {r for r in _ROWS if r not in may_ack}
+    assert all(_row(w, ids[r])["status"] == "queued" for r in untouched)            # what it may not ack is not changed
+
+
+def test_named_a_bound_member_cannot_read_or_ack_the_signed_in_members_row(world):
+    w = world
+    ids = _seed_matrix(w)
+    assert ids["own"] not in _read(w, _MEMBER(CHILD), ELSEWHERE)                      # CHILD bound, HOLDER signed in
+    assert w.ack(ids["own"], _MEMBER(CHILD), P1, ELSEWHERE)["status"] == "already_acked"
+    assert _row(w, ids["own"])["status"] == "queued"
+
+
+def test_named_a_guest_elsewhere_gets_no_guest_row_and_the_real_panel_gets_both(world):
+    w = world
+    w.run(_age_session(w, 3600))
+    ids = _seed_matrix(w)
+    assert _read(w, GUEST, ELSEWHERE) == set()
+    assert w.ack(ids["guest_p1"], GUEST, P1, ELSEWHERE)["status"] == "already_acked"
+    assert {ids["guest_p1"], ids["marked_in"]} <= _read(w, GUEST, KIOSK(P1))          # the panel itself: both

@@ -292,14 +292,13 @@ async def test_guest_pending_never_serves_stale_owner_queue(monkeypatch):
     )
 
     assert result == {"actions": [], "count": 0}
-    # Every ui_actions cleanup query is scoped to user_id='guest', not 'jason'.
-    ui_action_writes = [
-        (sql, params) for sql, params in db.writes if "ui_actions" in sql
-    ]
-    assert ui_action_writes, "expected the pending-path cleanup UPDATEs to run"
-    for _sql, params in ui_action_writes:
-        assert params[0] == "guest"                  # update_ui_actions: the owner (the poller's mailbox) leads the WHERE
-        assert "jason" not in params
+    # A bare guest that does not PROVE it is the panel reads nothing and changes nothing - not the owner's queue, and not the
+    # shared guest mailbox either (ui_actions._poll_scope; the proven panel's reads are pinned on PostgreSQL in
+    # test_voice_panel_delivery_postgres.py's truth table).
+    ui_action_writes = [(sql, params) for sql, params in db.writes if "ui_actions" in sql]
+    assert ui_action_writes == []
+    selects = [p for sql, p in db.selects if "FROM ui_actions" in sql] if hasattr(db, "selects") else []
+    assert all("jason" not in p for p in selects)
 
 
 # ── enqueue protections (POST /actions) ───────────────────────────────────────
@@ -376,9 +375,9 @@ class _Broadcaster:
 
 
 @pytest.mark.asyncio
-async def test_guest_can_ack_own_guest_owned_action(monkeypatch):
-    """Poll → ack: a guest acks an action stored under user_id='guest' for its
-    own panel. The SQL's ``user_id = ?`` branch matches, so the ack lands."""
+async def test_an_unproven_guest_cannot_ack_a_guest_row(monkeypatch):
+    """"guest" is the shared mailbox, nobody's own: a guest that does not PROVE it is the panel acks nothing, not even a row
+    filed under ``guest`` for that panel (only the proven panel may - pinned on PostgreSQL in the truth table)."""
     monkeypatch.setattr(ui_actions, "require_feature_access", _allow)
     monkeypatch.setattr(ui_actions, "broadcaster", _Broadcaster())
 
@@ -396,12 +395,8 @@ async def test_guest_can_ack_own_guest_owned_action(monkeypatch):
         db=db,
     )
 
-    assert result == {"status": "ok", "action_id": "act-1", "state": "success"}
-    assert len(db.updated) == 1
-    # The UPDATE is scoped to the action's own user_id ('guest').
-    assert db.updated[0][1][-2:] == ("guest", "act-1")      # update_ui_actions: (..., owner, id)
-    assert len(db.ledger) == 1
-    assert db.commits == 1
+    assert result == {"status": "already_acked", "action_id": "act-1"}
+    assert db.updated == [] and db.ledger == [] and db.commits == 0
 
 
 @pytest.mark.asyncio
