@@ -93,6 +93,28 @@ def drop_synthetic_users(
     return kept
 
 
+def is_real_member_row(user_id: str | None, role: str | None = None, *, keep_guests: bool = False) -> bool:
+    """True when a ``users`` row (``user_id`` and, when the reader has it, ``role``) is a real household member to SHOW, OFFER or
+    HAND to anything: not an unidentified principal (:func:`is_unidentified`), not a synthetic / test id (:func:`is_synthetic_user`,
+    which honours ``ZOE_SYNTHETIC_USER_ALLOWLIST``), and not a ``guest`` role. The ONE rule every bulk reader of ``users`` applies
+    after its fetch (``real_member_rows``); a reader keyed to one id (the asker's own row) does not need it.
+
+    ``keep_guests``: a reader that has always included guest rows (a name-collision check, a list of known ids) keeps them and
+    drops only synthetic ids - the guest sentinels and ``guest-<id>`` principals are not test data."""
+    uid = (user_id or "").strip()
+    if keep_guests:
+        return not (is_synthetic_user(uid) and uid not in GUEST_USERS)
+    if is_unidentified(uid) or is_synthetic_user(uid):
+        return False
+    return str(role or "").strip().lower() != "guest"
+
+
+def real_member_rows(rows: Iterable, *, id_of=lambda r: r[0], role_of=None, keep_guests: bool = False) -> list:
+    """``rows`` (as fetched, order kept) whose id / role pass :func:`is_real_member_row`. ``id_of`` / ``role_of`` read a row;
+    without ``role_of`` the role is not judged (the reader selected none)."""
+    return [r for r in rows if is_real_member_row(id_of(r), role_of(r) if role_of else None, keep_guests=keep_guests)]
+
+
 # The ONLY ids an internal (non-admin) caller may hard-forget through
 # ``POST /api/memories/users/{id}/forget-synthetic``: the exact shapes the
 # harnesses MINT — ``demo``/``test``, a family tag, then a lowercase hex nonce
@@ -129,12 +151,27 @@ def synthetic_forget_refusal(user_id: str | None) -> str | None:
 
 
 def message_owner_expr() -> str:
-    """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row.
+    """SQL expression for the owner of a ``chat_messages cm JOIN chat_sessions cs`` row: the SERVER-recorded owner.
 
-    The per-turn ``metadata.user_id`` wins (a kiosk session is ``guest``-owned but
-    each turn names the identified speaker); the session owner is the fallback;
-    guest sentinels resolve to NULL.
+    The owner is the conversation's owner (``chat_sessions.user_id``, written by the server from the authenticated caller);
+    a conversation of a caller without an account (a guest sentinel or a ``guest-<id>`` principal, :func:`is_unidentified`)
+    resolves to NULL, so no memory pass, context reader or recipient list takes it. A per-turn ``metadata.user_id`` is
+    never trusted here: a client can write one into a row it saves.
     """
+    guests = ", ".join("'" + user.replace("'", "''") + "'" for user in GUEST_USERS)
+    owner = "LOWER(TRIM(COALESCE(cs.user_id, '')))"
+    return (
+        "CASE "
+        f"WHEN {owner} NOT IN ({guests}) AND {owner} NOT LIKE '{GUEST_PREFIX}%' "
+        "THEN cs.user_id "
+        "ELSE NULL END"
+    )
+
+
+def _per_turn_owner_expr() -> str:
+    """The pre-2026-12-22 per-turn rule (a row's own ``metadata.user_id`` first, the session owner as fallback; guest sentinels
+    NULL). PRIVATE: no reader may attribute a row by it; it exists only so a forget never reaches less than it used to
+    (:func:`message_forget_match_sql`)."""
     guests = ", ".join("'" + user.replace("'", "''") + "'" for user in GUEST_USERS)
     # chat_messages.metadata is TEXT and legacy rows may contain non-JSON.
     # Extract the simple {"user_id": "..."} field without a jsonb cast so one
@@ -152,3 +189,12 @@ def message_owner_expr() -> str:
         "THEN cs.user_id "
         "ELSE NULL END"
     )
+
+
+def message_forget_match_sql() -> str:
+    """WHERE predicate for the rows a member's FORGET / erase reaches, with TWO placeholders (both the member's id).
+
+    Built FROM :func:`message_owner_expr`, so a forget reaches every row any reader attributes to the member (the rule: nothing a
+    reader serves as theirs survives their forget), plus every row the per-turn rule gave them before (a forget never reaches
+    less than it used to). Readers stay on :func:`message_owner_expr` alone. Postgres (the per-turn part uses its regexes)."""
+    return f"(({message_owner_expr()}) = ? OR ({_per_turn_owner_expr()}) = ?)"

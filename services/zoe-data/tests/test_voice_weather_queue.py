@@ -737,7 +737,9 @@ async def test_voice_skybridge_private_request_challenges_guest_before_cards(mon
     assert calls["resolver"]["user_id"] == "guest"
     assert calls["challenge_called"] is True
     assert calls["challenge"]["text"] == "what's on my shopping list"
-    assert calls["challenge"]["session_id"] == "session-auth"
+    # a guest's client-supplied conversation id is never taken: the challenge rides the panel's own room conversation
+    assert calls["challenge"]["session_id"] != "session-auth"
+    assert str(calls["challenge"]["session_id"]).startswith("voice-panel-panel-auth-")
     assert calls["broadcast_called"] is False
 
 

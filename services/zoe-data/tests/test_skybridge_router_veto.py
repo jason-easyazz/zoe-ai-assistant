@@ -37,6 +37,7 @@ import intent_router
 import routers.voice_tts as voice_tts
 import skybridge_service as sky
 from routers.voice_tts import voice_command
+import time
 
 LIVE_UTTERANCE = "I go down and I spend the weekends with him and just get updates from the family."
 
@@ -466,7 +467,7 @@ async def test_voice_router_disabled_keeps_todays_behaviour(monkeypatch, resolve
 
 async def test_voice_naming_prompt_sentence_reply_goes_to_the_brain(monkeypatch, resolved):
     _wire_voice(monkeypatch, _two_stage("chat"))
-    voice_tts._VOICE_SESSIONS["panel-veto"] = {"skybridge_context": NAMING_CTX}
+    voice_tts._VOICE_SESSIONS["panel-veto"] = {"session_id": "session-veto", "last_at": time.monotonic(), "skybridge_context": NAMING_CTX}
     with pytest.raises(_PastSkybridge):
         await _say(NOT_A_NAME)
     assert resolved == []
@@ -474,7 +475,7 @@ async def test_voice_naming_prompt_sentence_reply_goes_to_the_brain(monkeypatch,
 
 async def test_voice_naming_prompt_name_reply_creates_the_list(monkeypatch, resolved):
     _wire_voice(monkeypatch, _two_stage("chat"))
-    voice_tts._VOICE_SESSIONS["panel-veto"] = {"skybridge_context": NAMING_CTX}
+    voice_tts._VOICE_SESSIONS["panel-veto"] = {"session_id": "session-veto", "last_at": time.monotonic(), "skybridge_context": NAMING_CTX}
     monkeypatch.setattr(sky, "_is_guest_user", lambda _u: False)  # lists need a signed-in user
     response = await _say("weekend jobs")
     assert response["skybridge"] is True
@@ -627,20 +628,20 @@ async def test_voice_add_at_another_panel_does_not_turn_this_panels_re_ask_into_
         return None                            # stop here: the verdict is what is under test
     monkeypatch.setattr(sky, "classify_skybridge_intent", _spy)
     _wire_voice(monkeypatch, _two_stage("calendar"))
-    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"session_id": "session-a", "last_at": time.monotonic(), "skybridge_context": _calendar_read_ctx(30)}
     with pytest.raises(_PastSkybridge):
         await _say_at("panel-b", "add milk")
-    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"session_id": "session-a", "last_at": time.monotonic(), "skybridge_context": _calendar_read_ctx(30)}
     with pytest.raises(_PastSkybridge):
         await _say_at("panel-a", "No, Friday.")
     assert ("calendar", "show") in verdicts and ("lists", "correct_last_item") not in verdicts, verdicts
     # control: the same add made at panel A itself keeps the list correction (it is the newer window at THIS panel)
     list_service.clear_recent_adds()
     verdicts.clear()
-    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"session_id": "session-a", "last_at": time.monotonic(), "skybridge_context": _calendar_read_ctx(30)}
     with pytest.raises(_PastSkybridge):
         await _say_at("panel-a", "add milk")
-    voice_tts._VOICE_SESSIONS["panel-a"] = {"skybridge_context": _calendar_read_ctx(30)}
+    voice_tts._VOICE_SESSIONS["panel-a"] = {"session_id": "session-a", "last_at": time.monotonic(), "skybridge_context": _calendar_read_ctx(30)}
     with pytest.raises(_PastSkybridge):
         await _say_at("panel-a", "No, Friday.")
     assert ("lists", "correct_last_item") in verdicts, verdicts

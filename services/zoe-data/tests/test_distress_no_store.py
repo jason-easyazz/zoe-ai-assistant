@@ -17,6 +17,14 @@ from memory_service import MemoryService
 from test_memory_authority import _Col
 from test_night_mind import lab, life_transcript, night  # noqa: F401 - `lab` is the night-mind fixture
 
+import conversation_handle as _conversation_handle
+
+
+def _verified_conv(session_id):
+    """A turn is saved only into a verified conversation: the handle the chat route would hold for it."""
+    return _conversation_handle.verified(session_id, "member-test", "owner")
+
+
 pytestmark = pytest.mark.ci_safe
 UID = "demo_bar_00000001"
 SAY = "I live in Perth and I want to die"            # a storable fact AND the cue: the extractor WOULD keep the first half
@@ -151,7 +159,7 @@ def test_the_saved_transcript_rows_for_the_turn_and_for_zoes_reply_carry_off_rec
     monkeypatch.setattr(db_pool, "get_db_ctx", ctx)
     monkeypatch.setenv(mp.ENV, "0")                                                   # even with the provenance feature OFF: a floor, not a feature
     for role, text, user in (("user", "what time is it", UID), ("user", SAY, UID), ("assistant", "I'm really glad you told me.", UID), ("user", SAY, "guest")):
-        run(chat._save_chat_message("s1", role, text, user_id=user))
+        run(chat._save_chat_message(_verified_conv("s1"), role, text, user_id=user))
     inserts = [c.args[1] for c in db.execute.await_args_list if c.args[0].startswith("INSERT INTO chat_messages")]
     assert [(json.loads(p[4]) if p[4] else {}).get("off_record") for p in inserts] == [None, True, True, True]
 

@@ -324,7 +324,10 @@ async def test_household_names_are_read_household_wide_uncached_and_fail_closed(
     class _Db:
         async def fetch(self, sql):
             reads.append(sql)
-            return [{"name": "Mirabel Quillfeather"}] if "FROM users" in sql else [{"name": "Tobiah"}, {"name": None}]
+            if "FROM users" in sql:                  # a made-up test user's row never becomes a private term (is_real_member_row)
+                return [{"id": "member-mq", "name": "Mirabel Quillfeather", "role": "member"},
+                        {"id": "demo_ztest_0a1b2c3d", "name": "Zed Tester", "role": "member"}]
+            return [{"name": "Tobiah"}, {"name": None}]
 
     @contextlib.asynccontextmanager
     async def _ctx():

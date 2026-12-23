@@ -36,6 +36,7 @@ from forgotten_support import (  # noqa: F401 - fixtures
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "perf"))
 from zmb import life as lifemod  # noqa: E402
 from zmb import scorers_cap as cap  # noqa: E402
+import conversation_handle as _conversation_handle
 
 pytestmark = pytest.mark.ci_safe
 
@@ -613,9 +614,9 @@ async def test_the_voice_lane_persists_the_speaker_rejection_with_the_row(monkey
     import db_pool
     monkeypatch.setattr(db_pool, "get_db_ctx", ctx)
     monkeypatch.setattr(chat_mod, "_touch_chat_session", touch)
-    assert await chat_mod._save_chat_message("s1", "user", "I told Dana the gate is green", user_id=USER, speaker_verified=False)
-    assert await chat_mod._save_chat_message("s1", "user", "I told Dana the gate is blue", user_id=USER, speaker_verified=True)
-    assert await chat_mod._save_chat_message("s1", "user", "I told Dana the gate is red", user_id=USER)
+    assert await chat_mod._save_chat_message(_conversation_handle.verified("s1", "member-test", "owner"), "user", "I told Dana the gate is green", user_id=USER, speaker_verified=False)
+    assert await chat_mod._save_chat_message(_conversation_handle.verified("s1", "member-test", "owner"), "user", "I told Dana the gate is blue", user_id=USER, speaker_verified=True)
+    assert await chat_mod._save_chat_message(_conversation_handle.verified("s1", "member-test", "owner"), "user", "I told Dana the gate is red", user_id=USER)
     metas = [json.loads(p[4]) for p in seen]
     assert metas[0] == {"user_id": USER, "speaker_verified": False, "traffic_class": "household"}
     assert metas[1] == {"user_id": USER, "traffic_class": "household"} == metas[2]     # only a rejection is recorded
