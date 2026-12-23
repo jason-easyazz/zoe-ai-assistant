@@ -20,9 +20,9 @@
 #
 # Floors are pinned by tests/unit/test_ha_bridge_requirements_pinned.py. The image must be
 # REBUILT for any change here to take effect (the code is volume-mounted; deps are not).
-fastapi==0.168.0
-starlette==1.10.0
-uvicorn==0.56.0
+fastapi==0.168.3
+starlette==1.11.1
+uvicorn==0.58.0
 pydantic==2.14.4
 pydantic-core==2.50.5
 httpx==0.29.0
