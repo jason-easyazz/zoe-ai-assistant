@@ -179,8 +179,15 @@ row past its near bar (squared L2 about 0.93), so the reply was "I don't have an
 stayed served. Now: (1) every "nothing saved" reply of the chat forget first asks `forget_topic.nothing_saved_floor`; a
 not-forgotten row of the member's own, or a recent turn of theirs, naming the leading part of the words gets one fixed sentence
 (could not tell which memory, nothing removed, the Memories page), never "nothing saved". (2) A non-possessive name followed by
-content words forgets the ONE approved row naming that person and holding one of those words (inflection-stemmed; particles like
-"up" never count) through the row forget (`memory_space.forget_row`); zero or several such rows remove nothing. Said but not filed
+content words forgets the ONE approved, NOT SHARED row naming that person and holding one of those words (inflection-stemmed;
+particles like "up" never count) through the row forget (`memory_space.forget_row` with `keep_shared` and `twin_ok`); zero or
+several such rows remove nothing. On this path a shared row (family-visible, the `shared` scope, or a `shared_with` list) is never
+taken, as target, twin or earlier version: a member's forget takes theirs unless shared. Every twin (`provenance_answers.twins_of`:
+the same saved turn or excerpt) must meet the same rule on its own or it stays; the supersede chain of a taken row (`supersedes_id` /
+`superseded_by_id` / `duplicate_of` links, `memory_space._walk`) still goes, as forgotten means forever. The member's verbatim words
+of the turn the taken row came from are erased with it, as every row forget does. The screen, card and voice "forget it" pass
+neither option: there the member chose the row, so their own shared row and its twins go as before. The "nothing saved" sentences
+have one producer, `forget_topic.nothing_saved_reply`, which asks the floor first. Said but not filed
 yet: a 300 s tombstone on the person's name walls the late capture; its cost is that any other write naming that person in those
 300 s is dropped too (the bare-name wall, without the durable ledger entry). Still open: the topic forget's every-word rule ("my
 neighbour saving up" misses honestly), and a capture slower than 300 s. Pinned by `tests/test_forget_nothing_saved_floor.py` and

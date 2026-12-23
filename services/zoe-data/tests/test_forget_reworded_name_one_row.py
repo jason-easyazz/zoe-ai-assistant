@@ -185,3 +185,69 @@ def test_the_same_ingest_lands_without_the_forget_which_is_its_control(svc):
 
     out = asyncio.run(svc.ingest(STORED, acting=memory_actor.AUTOMATIC, user_id=A, source="chat_extractor", source_excerpt=SAID))
     assert out is not None and any("wooden boat" in t for t, _m in svc._col.rows.values())
+
+
+# ── nothing shared is taken; every twin meets the rule on its own; the versions of a taken row still go (review of f6a755abc) ────
+
+FAMILY_TWIN = "User's neighbour Orlith is secretly saving for a boat"          # same breath, same words, family-visible
+OTHER_TWIN = "User's neighbour Orlith is secretly building a wooden boat"     # same breath, ANOTHER claim: names Orlith, no "saving"
+OLD_VERSION = "User's neighbour Orlith wants a canoe"                          # an earlier value the taken row superseded
+
+
+def _turn(**kw):
+    return dict(user_turn_id="ut-fx-orlith-1", source_excerpt=SAID, **kw)
+
+
+def test_a_family_visible_row_owned_by_the_requester_survives(svc):
+    _seed(svc, "r-fam", STORED, dist=FAR, visibility="family", source_excerpt=SAID)
+    reply = _say(ASK)
+    assert reply.startswith(forget_topic.CANT_TELL_REPLY), reply          # the only row naming Orlith is shared: nothing removed
+    assert _status(svc, "r-fam") == "approved"
+
+
+def test_a_shared_scope_row_is_never_taken_either(svc):
+    _seed(svc, "r-shared", STORED, dist=FAR, scope="shared", source_excerpt=SAID)
+    assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
+    assert _status(svc, "r-shared") == "approved"
+
+
+def test_the_private_twin_goes_and_the_family_twin_stays(svc):
+    _seed(svc, "r-priv", STORED, dist=FAR, **_turn())
+    _seed(svc, "r-fam", FAMILY_TWIN, dist=FAR, visibility="family", **_turn())
+    reply = _say(ASK)
+    assert reply.startswith("Okay — I've forgotten 1 thing about Orlith saving up."), reply
+    assert _status(svc, "r-priv") in GONE and _status(svc, "r-fam") == "approved"
+
+
+def test_the_plain_row_forget_takes_the_family_twin_which_is_the_control(svc):
+    import memory_space
+
+    _seed(svc, "r-priv", STORED, dist=FAR, **_turn())
+    _seed(svc, "r-fam", FAMILY_TWIN, dist=FAR, visibility="family", **_turn())
+    assert asyncio.run(memory_space.forget_row(A, "r-priv", svc=svc)) == "forgotten"
+    assert _status(svc, "r-fam") in GONE                                     # the screen's own forget: the member chose that row
+
+
+def test_a_twin_about_another_fact_stays_and_the_matching_row_goes(svc):
+    _seed(svc, "r-boat", STORED, dist=FAR, **_turn())
+    _seed(svc, "r-build", OTHER_TWIN, dist=FAR, **_turn())
+    reply = _say(ASK)
+    assert reply.startswith("Okay — I've forgotten 1 thing about Orlith saving up."), reply
+    assert _status(svc, "r-boat") in GONE and _status(svc, "r-build") == "approved"
+
+
+def test_the_plain_cascade_takes_that_twin_which_is_the_control(svc):
+    import memory_space
+
+    _seed(svc, "r-boat", STORED, dist=FAR, **_turn())
+    _seed(svc, "r-build", OTHER_TWIN, dist=FAR, **_turn())
+    assert asyncio.run(memory_space.forget_row(A, "r-boat", svc=svc)) == "forgotten"
+    assert _status(svc, "r-build") in GONE                                   # twins_of calls it the same utterance's twin
+
+
+def test_an_earlier_version_of_the_taken_row_goes_with_it(svc):
+    _seed(svc, "r-boat", STORED, dist=FAR, supersedes_id="r-old", **_turn())
+    _seed(svc, "r-old", OLD_VERSION, dist=FAR, status="superseded", superseded_by_id="r-boat")
+    reply = _say(ASK)
+    assert reply.startswith("Okay — I've forgotten 1 thing about Orlith saving up."), reply
+    assert _status(svc, "r-boat") in GONE and _status(svc, "r-old") in GONE   # forgotten means forever: the history goes

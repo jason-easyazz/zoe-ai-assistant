@@ -1093,6 +1093,23 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, rows: Optio
     return ""
 
 
+#: the topic forget's "nothing saved": said ONLY by ``nothing_saved_reply`` (pinned: no other reference, no other such literal)
+NOTHING_FOUND_REPLY = "I couldn't find anything saved about that, so nothing was changed."
+#: the entity forget's "nothing saved" (``{name}``): said ONLY by ``nothing_saved_reply``
+ENTITY_NOTHING_REPLY = "I don't have anything saved about {name}."
+
+
+async def nothing_saved_reply(svc: Any, user_id: str, words: str, *, entity: bool = False, rows: Optional[list] = None) -> tuple:
+    """THE one producer of a chat forget's "nothing saved": the floor's answer (``nothing_saved_floor``) when it has one, else the
+    sentence (``ENTITY_NOTHING_REPLY`` naming ``words`` with ``entity``, else ``NOTHING_FOUND_REPLY``). Call it only once the forget
+    found and changed nothing and the recall read-back found nothing near. ``(reply, nothing)``: ``nothing`` is True only when the
+    reply IS the "nothing saved" sentence. Never raises."""
+    floor = await nothing_saved_floor(svc, user_id, words, rows=rows)
+    if floor:
+        return floor, False
+    return (ENTITY_NOTHING_REPLY.format(name=words) if entity else NOTHING_FOUND_REPLY), True
+
+
 # -- a name plus other words: the ONE row it can only mean (#3156) ------------------------------------------------------------------
 # "forget what I said about Orlith saving" routes as an ENTITY forget of the whole phrase, which no row holds. When the phrase splits
 # into a leading NAME and other content words, and exactly ONE of the member's own approved, not-forgotten rows names that person
@@ -1150,12 +1167,19 @@ def split_reworded(name: str) -> Optional[tuple]:
 
 
 def reworded_candidates(user_id: str, lead: str, stems: frozenset, rows: list) -> list:
-    """The member's own APPROVED rows naming ``lead`` (``rows_naming``) whose text, own words or retired quote also hold one of
-    ``stems``. Pure."""
+    """The member's own APPROVED, NOT SHARED rows (``memory_space.is_shared_row``: a member's forget takes theirs unless shared)
+    naming ``lead`` (``rows_naming``) whose OWN claim - its text or its retired quote - also holds one of ``stems``. The member's
+    words the row was made from (``source_excerpt``) are not used here: every twin of one utterance carries the same words, so they
+    cannot tell one claim from another (a twin about another fact would always qualify). Pure."""
+    import memory_space
+
     out = []
     for r in rows_naming(user_id, lead, rows, statuses=("approved",)):
+        if memory_space.is_shared_row(getattr(r, "metadata", {}) or {}):
+            continue
+        md = getattr(r, "metadata", {}) or {}
         have: set = set()
-        for s in _row_texts(r):
+        for s in (getattr(r, "text", "") or "", str(md.get("retire_quote") or "")):
             have |= _content_stems(s)
         if have & stems:
             out.append(r)
@@ -1197,7 +1221,11 @@ async def forget_reworded_name(svc: Any, user_id: str, name: str, rows: list, *,
     try:
         import memory_space
 
-        outcome = await memory_space.forget_row(user_id, cands[0].id, svc=svc, acting=acting)
+        # every twin meets the same rule on its own (names the person AND holds one of the words): a twin from the same utterance
+        # about another fact stays; the versions of a taken row (its supersede chain) still go; nothing shared is taken
+        outcome = await memory_space.forget_row(
+            user_id, cands[0].id, svc=svc, acting=acting, keep_shared=True,
+            twin_ok=lambda tw: bool(reworded_candidates(user_id, lead, stems, [tw])))
     except Exception as exc:  # noqa: BLE001 - half done: the parked plan finishes it, the reply never says "forgotten"
         logger.warning("forget_topic: reworded name forget failed (%s)", type(exc).__name__)
         return UNFINISHED_REPLY
@@ -1206,7 +1234,7 @@ async def forget_reworded_name(svc: Any, user_id: str, name: str, rows: list, *,
 
         return memories_voice.CURATED_REPLY
     if outcome != "forgotten":
-        return None
+        return None        # "gone" / "shared": nothing changed, the caller's floor answers
     if turns:
         memory_tombstones.add(user_id, lead)        # the turn it came from may still be filing a twin: walled like a bare name
     logger.info("forget_topic: user=%s reworded_name forgotten=1", user_id)
@@ -1230,7 +1258,7 @@ def reply(res: Result, topic: str) -> str:
             # ``walk_incomplete`` without ``store_down``: the last attempt of a resumed forget, whose earlier attempts archived (and
             # this one may have erased) its rows: something WAS changed, never "nothing was changed"
             return "Done — I've forgotten what you told me about that, so it won't be kept. Nothing else was changed."
-        return "I couldn't find anything saved about that, so nothing was changed."
+        return ""      # nothing found: never said from here - the caller asks ``nothing_saved_reply`` (#3156)
     if res.failed and not res.forgotten:
         return ("I found it but couldn't remove it just now, so it's still saved. "
                 "Say it again in a minute and I'll finish.")
@@ -1278,10 +1306,8 @@ async def _general(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.
         back = await read_back(svc, user_id, topic)
         if back:
             return back + tail, False
-        floor = await nothing_saved_floor(svc, user_id, topic)      # something saved names it: never "nothing saved" (#3156)
-        if floor:
-            return floor + tail, False
-        return reply(res, topic) + tail, not tail
+        said, nothing = await nothing_saved_reply(svc, user_id, topic)       # something saved names it: never "nothing saved" (#3156)
+        return said + tail, nothing and not tail
     return reply(res, topic) + tail, False
 
 

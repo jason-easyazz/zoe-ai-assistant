@@ -166,56 +166,121 @@ def test_the_leading_part(words, lead):
     assert forget_topic.lead_words(words) == lead
 
 
-# ── the inventory: every "nothing saved" reply of the chat forget goes through the floor ──────────────────────────────────────────
+# ── ONE producer: every "nothing saved" of the chat forget is said by nothing_saved_reply, after the floor ───────────────────────
 
 _NOTHING_RE = re.compile(r"\b(?:anything|nothing)\s+(?:is\s+|was\s+)?(?:saved|stored)\b|\bnothing\s+to\s+forget\b", re.IGNORECASE)
 _HERE = pathlib.Path(__file__).resolve().parent.parent
-#: (module, enclosing function) of every reply literal saying nothing is saved, and the function that must ask the floor before it
-#: can be said. ``<module>`` RECALL_UNREADABLE is "I can't say nothing is saved": not a claim, never floored.
-_INVENTORY = {("intent_router", "execute_intent"): "execute_intent", ("forget_topic", "reply"): "_general",
-              ("forget_topic", "<module>"): None}
+_SENTENCES = ("NOTHING_FOUND_REPLY", "ENTITY_NOTHING_REPLY")
+#: the module-level constants that may hold such words: the two sentences, and "I can't say nothing is saved" (not a claim)
+_CONSTANTS = {"NOTHING_FOUND_REPLY", "ENTITY_NOTHING_REPLY", "RECALL_UNREADABLE"}
+_PRODUCER = "nothing_saved_reply"
 
 
-def _nothing_literals(source: str) -> set:
-    """``{enclosing function}`` of every non-docstring string literal in ``source`` saying nothing is saved. Pure."""
-    tree = ast.parse(source)
-    docs = {id(n.body[0].value) for n in ast.walk(tree)
+def _docstrings(tree) -> set:
+    return {id(n.body[0].value) for n in ast.walk(tree)
             if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.body
             and isinstance(n.body[0], ast.Expr) and isinstance(getattr(n.body[0], "value", None), ast.Constant)}
-    found: set = set()
 
-    def visit(node, fn):
+
+def _walk_scoped(tree):
+    """``(node, enclosing function name or None, module-level assignment target or None)`` for every node. Pure."""
+    def visit(node, fn, target):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             fn = node.name
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs and _NOTHING_RE.search(node.value):
-            found.add(fn)
+        if fn is None and isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target = node.targets[0].id
+        yield node, fn, target
         for child in ast.iter_child_nodes(node):
-            visit(child, fn)
+            yield from visit(child, fn, target)
 
-    visit(tree, "<module>")
-    return found
-
-
-def _calls_floor(source: str, fn: str) -> bool:
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == fn:
-            return any(isinstance(c, ast.Call) and getattr(c.func, "attr", getattr(c.func, "id", "")) == "nothing_saved_floor"
-                       for c in ast.walk(node))
-    return False
+    yield from visit(tree, None, None)
 
 
-def test_every_nothing_saved_reply_is_in_the_inventory_and_asks_the_floor():
+def _stray_literals(source: str) -> set:
+    """Where a non-docstring literal saying nothing is saved sits OUTSIDE the allowed module constants: ``{function or target}``."""
+    tree = ast.parse(source)
+    docs = _docstrings(tree)
+    out = set()
+    for node, fn, target in _walk_scoped(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs and _NOTHING_RE.search(node.value):
+            if fn is not None or target not in _CONSTANTS:
+                out.add(fn or target or "<module>")
+    return out
+
+
+def _sentence_refs(source: str) -> set:
+    """The functions (or ``<module>``) that READ one of the two sentence constants (a name or an attribute). Pure."""
+    out = set()
+    for node, fn, _t in _walk_scoped(ast.parse(source)):
+        if (isinstance(node, ast.Name) and node.id in _SENTENCES and isinstance(node.ctx, ast.Load)) or \
+                (isinstance(node, ast.Attribute) and node.attr in _SENTENCES):
+            out.add(fn or "<module>")
+    return out
+
+
+def _floor_dominates(source: str) -> bool:
+    """In ``nothing_saved_reply``: ``x = await nothing_saved_floor(...)``, then ``if x: return ...``, and only AFTER that statement any
+    return that reads a sentence. Pure."""
+    fn = next((n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.AsyncFunctionDef) and n.name == _PRODUCER), None)
+    if fn is None:
+        return False
+    floor_name, guard_at = None, None
+    for i, stmt in enumerate(fn.body):
+        if floor_name is None and isinstance(stmt, ast.Assign) and any(
+                isinstance(c, ast.Call) and getattr(c.func, "id", getattr(c.func, "attr", "")) == "nothing_saved_floor"
+                for c in ast.walk(stmt.value)):
+            floor_name = stmt.targets[0].id if isinstance(stmt.targets[0], ast.Name) else None
+        elif floor_name and guard_at is None and isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) \
+                and stmt.test.id == floor_name and any(isinstance(b, ast.Return) for b in stmt.body):
+            guard_at = i
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.Return) and node.value is not None and any(
+                    (isinstance(x, ast.Name) and x.id in _SENTENCES) or (isinstance(x, ast.Attribute) and x.attr in _SENTENCES)
+                    for x in ast.walk(node.value)):
+                if guard_at is None or i <= guard_at:
+                    return False
+    return guard_at is not None
+
+
+def _service_modules():
+    return [p for p in _HERE.rglob("*.py") if "tests" not in p.relative_to(_HERE).parts]
+
+
+def test_the_sentences_have_one_producer_and_it_asks_the_floor_first():
     for mod in ("intent_router", "forget_topic"):
         src = (_HERE / f"{mod}.py").read_text()
-        for fn in _nothing_literals(src):
-            assert (mod, fn) in _INVENTORY, (f"{mod}.{fn} says nothing is saved without the floor: ask "
-                                             "forget_topic.nothing_saved_floor first and add it to _INVENTORY")
-            guard = _INVENTORY[(mod, fn)]
-            assert guard is None or _calls_floor(src, guard), (mod, fn, guard)
+        assert _stray_literals(src) == set(), (f"{mod}: a 'nothing saved' sentence outside forget_topic's constants; say it "
+                                               "through forget_topic.nothing_saved_reply")
+    for path in _service_modules():
+        refs = _sentence_refs(path.read_text())
+        allowed = {_PRODUCER} if path.name == "forget_topic.py" else set()
+        assert refs <= allowed, (str(path.relative_to(_HERE)), refs)
+    assert _floor_dominates((_HERE / "forget_topic.py").read_text())
 
 
-def test_the_inventory_scan_flags_a_new_reply_which_is_its_control():
-    planted = ("async def new_forget(user_id):\n    \"\"\"Nothing saved here is a docstring.\"\"\"\n"
-               "    return \"I don't have anything saved about that.\"\n")
-    assert _nothing_literals(planted) == {"new_forget"}
-    assert ("forget_topic", "new_forget") not in _INVENTORY and not _calls_floor(planted, "new_forget")
+def _plant_in_execute_intent(source: str, statement: str) -> str:
+    tree = ast.parse(source)
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "execute_intent")
+    fn.body.insert(1, ast.parse(statement).body[0])
+    return ast.unparse(tree)
+
+
+def test_an_early_unguarded_return_inside_execute_intent_fails_the_scan():
+    """The planted controls, on the REAL ``execute_intent``: an early return of the sentence, as a literal or through the constant."""
+    real = (_HERE / "intent_router.py").read_text()
+    assert _stray_literals(real) == set() and _sentence_refs(real) == set()                 # the real module is clean
+    literal = _plant_in_execute_intent(real, "return \"I don't have anything saved about \" + str(intent.slots.get('name'))")
+    assert "execute_intent" in _stray_literals(literal)
+    via_constant = _plant_in_execute_intent(real, "return forget_topic.ENTITY_NOTHING_REPLY.format(name='x')")
+    assert "execute_intent" in _sentence_refs(via_constant)
+
+
+def test_a_sentence_returned_before_the_floor_fails_the_dominance_check():
+    real = (_HERE / "forget_topic.py").read_text()
+    assert _floor_dominates(real)
+    early = real.replace("    floor = await nothing_saved_floor(svc, user_id, words, rows=rows)\n",
+                         "    if entity:\n        return ENTITY_NOTHING_REPLY.format(name=words)\n"
+                         "    floor = await nothing_saved_floor(svc, user_id, words, rows=rows)\n", 1)
+    assert early != real and not _floor_dominates(early)
+    no_guard = real.replace("    if floor:\n        return floor, False\n", "", 1)
+    assert no_guard != real and not _floor_dominates(no_guard)

@@ -645,7 +645,15 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any, index: Optional[tuple] =
     return [r for rid, r in seen.items() if rid != ref.id]
 
 
-async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
+def is_shared_row(meta: Any) -> bool:
+    """Is a memory row SHARED (household-visible, ``visibility = family``; stored with the ``shared`` scope; or carrying a
+    ``shared_with`` list)? The owner rule a reworded chat forget keeps: a member's forget takes theirs unless shared. Pure."""
+    md = meta or {}
+    return (str(md.get("visibility") or "").strip().lower() == "family" or str(md.get("scope") or "").strip().lower() == "shared"
+            or bool(md.get("shared_with")))
+
+
+async def history_of(user_id: str, ref: Any, *, svc: Any, twin_ok: Any = None) -> tuple:
     """``(twins, chain)``: everything a forget of ``ref`` must take, to a FIXED POINT - ``ref``'s history (:func:`chain_of`'s
     walk), the twins one utterance left (``pa.twins_of`` over EVERY approved row of the owner, expired included - the complete
     strict listing :func:`_retired_index` already read, not the newest page) of ``ref`` and of EVERY row found WHATEVER ITS
@@ -653,7 +661,11 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
     too), and each twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`,
     with ONE :data:`CHAIN_WALK_LIMIT` over the whole set and ONE :data:`TWIN_WORK_LIMIT` over the twin comparisons, all before
     anything changes. The index of the whole listing (:func:`_retired_index`) and the twin scans hold the event loop for at most
-    ONE ``pa.TWIN_INLINE_WORK`` allowance over the whole forget; the rest runs in worker threads."""
+    ONE ``pa.TWIN_INLINE_WORK`` allowance over the whole forget; the rest runs in worker threads.
+
+    ``twin_ok`` (a predicate on a row): a twin is taken only when it holds; one that does not is NOT admitted - neither it nor its
+    own history is walked. None (every existing caller): every twin, as before. The supersede walk itself (``_walk``: the versions
+    of a row the walk admitted) is never filtered by it."""
     # ONE on-loop allowance for this forget's CPU over the store - the index of the whole listing and every twin scan: past
     # pa.TWIN_INLINE_WORK rows in total, each runs in a worker thread - each a yield - so the loop is held for at most that much
     # however large the listing or long the history. (The walk itself is bounded by the reachable set: CHAIN_WALK_LIMIT.)
@@ -680,7 +692,7 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
                 raise ChainIncomplete(
                     f"the twins could not all be read ({type(exc).__name__}), so the forget did not start") from exc
             for tw in found_twins:
-                if tw.id not in seen and pa._owns(tw.metadata or {}, user_id):
+                if tw.id not in seen and pa._owns(tw.metadata or {}, user_id) and (twin_ok is None or twin_ok(tw)):
                     _admit(seen, tw)
                     twins[tw.id] = tw
                     found.append(tw)
@@ -711,7 +723,8 @@ async def _read_target(svc: Any, rid: str) -> Any:
         raise ChainIncomplete(f"the row could not be read ({type(exc).__name__}), so the forget did not start") from exc
 
 
-async def forget_row(user_id: str, row_id: str, *, svc: Any = None, acting: "Optional[memory_actor.Acting]" = None) -> str:
+async def forget_row(user_id: str, row_id: str, *, svc: Any = None, acting: "Optional[memory_actor.Acting]" = None,
+                     twin_ok: Any = None, keep_shared: bool = False) -> str:
     """Forget ONE of the caller's rows: ``'forgotten'`` | ``'gone'`` (absent, someone else's, or already forgotten - one answer)
     | ``'protected'`` (a curated row a child may not remove, :func:`curated_locked`).
 
@@ -721,6 +734,10 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None, acting: "Opt
     be hidden): calling again redoes EVERY remaining step - a row that is already rejected is finished the same way, twins and
     erase included - so the caller must not report a forget that did not hold.
     ``acting``: the request's snapshot when the caller already holds one (the chat forget); else it is taken here.
+    ``twin_ok`` / ``keep_shared`` (the reworded chat forget, ``forget_topic.forget_reworded_name``, which picked the row by words
+    and not by the member's own choice on a screen): a twin is taken only when ``twin_ok`` holds for it (``history_of``), and with
+    ``keep_shared`` a shared row (:func:`is_shared_row`) is never taken - the target answers ``'shared'`` (nothing changed), shared
+    twins and shared earlier versions are left. Every other caller passes neither: the member chose that row, shared or not.
     """
     if acting is None:
         acting = memory_actor.member(user_id)
@@ -733,13 +750,21 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None, acting: "Opt
         return "forgotten" if await _finish_marked(svc, user_id, rid, actor=user_id, acting=acting) else "gone"
     if not pa._owns(ref.metadata or {}, user_id):
         return "gone"
+    if keep_shared and is_shared_row(ref.metadata):
+        return "shared"
     status = str((ref.metadata or {}).get("status") or "approved").lower()
     if status not in ("approved", "rejected", *RETIRED_STATUSES):
         return "gone"          # pending / disputed rows are not on the screen: nothing here to forget
     if await curated_locked(user_id, ref.metadata):     # a retired version gets the same ownership + protection checks
         return "protected"
+    take = twin_ok
+    if keep_shared:
+        def take(tw: Any) -> bool:
+            return not is_shared_row(tw.metadata) and (twin_ok is None or bool(twin_ok(tw)))
     # the WHOLE history and every twin's history, read before anything changes (raises: retryable, nothing changed)
-    twins, chain = await history_of(user_id, ref, svc=svc)
+    twins, chain = await history_of(user_id, ref, svc=svc, twin_ok=take)
+    if keep_shared:
+        chain = [c for c in chain if not is_shared_row(c.metadata)]
     import os_shadow
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
