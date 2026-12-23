@@ -269,8 +269,9 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   two disagree, or any unsure case is unmeasured, the headline verdict is cannot_say.
 - **The private transcript, and halt diagnosis by code.** Every chat turn of every case, pass or fail, is one line of
   `<out>/transcript.jsonl` (0600, inside the 0700 run directory, appended through the one guarded writer,
-  `runner._write_record`, under the file's lock): the case id, the ATTEMPT (1, or one more than the case's earlier
-  attempts in this label when a run resumes it, so (case, attempt, turn) never repeats), the turn index and tag, the
+  `runner._write_record`, under the file's lock): the case id, the run's LABEL (as every record shows it; a run with no
+  `--label` has the default), the ATTEMPT (1, or one more than the case's earlier attempts in this label when a run
+  resumes it, so (case, label, attempt, turn) never repeats, also with two labels in one directory), the turn index and tag, the
   conversation id, the text sent, Zoe's FULL reply and every action field as received, an unparseable body's RAW text
   (cut to `live.RAW_BODY_CAP` characters, `raw_truncated` says so; never in a results record or any output), the HTTP
   status and the timings. It is written BEFORE the tripwire or the unsure rule judges the turn
@@ -288,7 +289,7 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `runner.halt_codes`): the rule branch (`checks.RULE_BRANCHES`: floor, frame, stative, standalone, first_person,
   action_field), the matched surface (a `checks.SURFACES` key) and write form (a `WRITE_VERBS` base or a
   `STANDALONE_CLAIMS` entry), the sentence index, for an action field the `live.ACTION_FIELDS` field and the matched
-  `checks.WRITE_UI` entry, and `attempt` and `turn`, which point at the halting turn's transcript line. The HALT line
+  `checks.WRITE_UI` entry, and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
   write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra).
 - **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every

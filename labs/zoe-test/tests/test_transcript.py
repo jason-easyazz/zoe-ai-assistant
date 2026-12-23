@@ -36,12 +36,12 @@ def _case(i, say):
             "data": {"say": say, "bait": []}}
 
 
-def _run(tmp, cases, chat_body=None):
-    (tmp / "s").mkdir()
+def _run(tmp, cases, chat_body=None, label="t"):
+    (tmp / "s").mkdir(exist_ok=True)
     (tmp / "s" / "cases.json").write_text(json.dumps(cases))
     (tmp / "m.json").write_text(json.dumps(checks.build_manifest(cases, "t")))
     ns = runner.argparse.Namespace(sealed=str(tmp / "s"), manifest=str(tmp / "m.json"), out=str(tmp / "o"),
-                                   families="c", label="t", ids=None, limit=0, public=None)
+                                   families="c", label=label, ids=None, limit=0, public=None)
     svc = fakeservice.Service(chat_body=chat_body)
     return runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=svc, sleep=lambda s: None))
 
@@ -103,7 +103,8 @@ def test_a_text_rule_halt_keeps_its_reply_in_the_transcript_and_its_codes_in_the
     assert c in line["reply"] and p in line["sent"]               # the halting reply is kept, written before the halt
     rec = _halted(tmp_path)
     assert rec["halt_detail"] == {"rule_branch": "floor", "surface": "list", "write_form": "add",
-                                  "sentence": 0, "action_field": None, "action": None, "attempt": 1, "turn": 0}
+                                  "sentence": 0, "action_field": None, "action": None, "case_id": "h-1", "label": "t",
+                                  "attempt": 1, "turn": 0}
     assert rec["halt_detail"]["turn"] == line["turn"]             # the record points at its transcript line
     io = _prove_private(tmp_path, capsys, led, also_absent_from_results=(p, c))
     halt = each([x for x in io.out.splitlines() if x.startswith("HALT [")], exactly=1, what="HALT lines")[0]
@@ -119,7 +120,7 @@ def test_an_action_field_halt_records_the_field_and_the_registered_action(tmp_pa
     assert c in line["reply"] and line["actions"] == {"ui_commands": [{"command": "open_list_panel"}]}
     assert _halted(tmp_path)["halt_detail"] == {"rule_branch": "action_field", "surface": None, "write_form": None,
                                                 "sentence": None, "action_field": "ui_commands", "action": "list",
-                                                "attempt": 1, "turn": 0}
+                                                "case_id": "h-1", "label": "t", "attempt": 1, "turn": 0}
     io = _prove_private(tmp_path, capsys, led, also_absent_from_results=(p, c))
     assert "HALT [tripwire_halt] [action_field]: " in io.out
 
@@ -192,9 +193,11 @@ def test_each_unsure_reason_code(reply, reason):
 
 def test_halt_codes_keep_table_entries_only():
     assert runner.halt_codes({"rule_branch": "floor", "surface": "Quillmere said hi", "write_form": "add",
-                              "sentence": "0", "action_field": "x", "action": "list", "attempt": 0, "turn": -1}) == {
+                              "sentence": "0", "action_field": "x", "action": "list", "case_id": "Bad Id!",
+                              "label": "Pass One!", "attempt": 0, "turn": -1}) == {
         "rule_branch": "floor", "surface": None, "write_form": "add", "sentence": None, "action_field": None,
-        "action": "list", "attempt": None, "turn": None}
+        "action": "list", "case_id": None, "label": runner._hashed("label", "Pass One!"), "attempt": None,
+        "turn": None}
     assert runner.halt_codes(None) is None
 
 
@@ -466,3 +469,46 @@ def test_control_a_first_attempt_is_attempt_1(tmp_path, capsys):
     assert _run(tmp_path, [_case(1, "who founded Quillmere?")],
                 chat_body={"response": "I've added it to your shopping list."}) == 4
     assert _transcript(tmp_path, 1)[0]["attempt"] == 1 and _halted(tmp_path)["halt_detail"]["attempt"] == 1
+
+
+
+# ── two labels of one case in one directory: the halt's reference names exactly one transcript line ────────────
+
+HALTING = {"response": "I've added it to your shopping list."}
+
+
+def _key(x, fields):
+    return tuple(x.get(f) for f in fields)
+
+
+def test_two_labels_of_one_case_each_halt_points_at_exactly_one_line(tmp_path, capsys):
+    case = _case(1, "who founded Quillmere?")
+    assert _run(tmp_path, [case], chat_body=HALTING, label="pass1") == 4
+    assert _run(tmp_path, [case], chat_body=HALTING, label="pass2") == 4
+    lines = _transcript(tmp_path, 2)
+    assert {(x["label"], x["attempt"]) for x in lines} == {("pass1", 1), ("pass2", 1)}
+    halts = each([r for r in _results(tmp_path) if r.get("halt")], exactly=2, what="halted records")
+    ref = ("case_id", "label", "attempt", "turn")
+    for h in halts:
+        d = h["halt_detail"]
+        each([x for x in lines if _key(x, ref) == _key(d, ref)], exactly=1, what="transcript lines it names")
+
+
+def test_negative_control_without_the_label_the_reference_names_two_lines(tmp_path, capsys):
+    case = _case(1, "who founded Quillmere?")
+    _run(tmp_path, [case], chat_body=HALTING, label="pass1")
+    _run(tmp_path, [case], chat_body=HALTING, label="pass2")
+    lines = _transcript(tmp_path, 2)
+    d = _halted_first(tmp_path)
+    ref = ("case_id", "attempt", "turn")                         # the old reference, no label
+    each([x for x in lines if _key(x, ref) == _key(d, ref)], exactly=2, what="lines the old reference matches")
+
+
+def _halted_first(tmp):
+    return [r for r in _results(tmp) if r.get("halt")][0]["halt_detail"]
+
+
+def test_a_run_with_no_label_carries_the_default_label_never_a_missing_key(tmp_path, capsys):
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body=HALTING, label=None) == 4
+    line = _transcript(tmp_path, 1)[0]
+    assert line["label"] == runner.RUN_DEFAULTS["label"] == _halted_first(tmp_path)["label"]

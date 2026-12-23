@@ -330,7 +330,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
         except HouseholdWriteSuspected as exc:        # the halting turn: pointed at by its index, never its text
             _block_at_halt(_RUN)                      # FIRST, as at every halt: no stop may land before it is kept
             _window("halt-annotate")
-            exc.detail = {**(exc.detail or {}), "attempt": _TRANSCRIPT["attempt"], "turn": n}   # its transcript line
+            exc.detail = {**(exc.detail or {}), "case_id": case["id"], "label": _TRANSCRIPT["label"],
+                          "attempt": _TRANSCRIPT["attempt"], "turn": n}      # (case, label, attempt, turn): its line
             raise
         turns.append({"tag": tag, "ms": t.ms, "error": t.error, "at": t.at,
                       "overlap_possible": t.overlap_possible, "reply": t.reply, "ui": list(t.ui),
@@ -515,6 +516,9 @@ def halt_codes(detail: Any) -> dict[str, Any] | None:
             "sentence": si if type(si) is int and si >= 0 else None,
             "action_field": detail.get("action_field") if detail.get("action_field") in live.ACTION_FIELDS else None,
             "action": detail.get("action") if detail.get("action") in checks.WRITE_UI else None,
+            "case_id": detail.get("case_id") if isinstance(detail.get("case_id"), str)
+            and CASE_ID_RE.match(detail["case_id"]) else None,
+            "label": safe_label(detail["label"]) if detail.get("label") is not None else None,
             "attempt": detail.get("attempt") if type(detail.get("attempt")) is int and detail["attempt"] >= 1 else None,
             "turn": detail.get("turn") if type(detail.get("turn")) is int and detail["turn"] >= 0 else None}
 
@@ -522,7 +526,7 @@ def halt_codes(detail: Any) -> dict[str, Any] | None:
 #: the private transcript's file name, in the run directory: written by `transcript` ONLY, read by NOTHING here
 TRANSCRIPT = "transcript.jsonl"
 #: where this process's transcript goes (the run's results file, its held notes), and whether a line failed this case
-_TRANSCRIPT: dict[str, Any] = {"out": None, "held": None, "failed": False, "attempt": 1}
+_TRANSCRIPT: dict[str, Any] = {"out": None, "held": None, "failed": False, "attempt": 1, "label": None}
 
 
 def transcript(case_id: Any, turn: int, tag: str, received: dict) -> None:
@@ -538,7 +542,8 @@ def transcript(case_id: Any, turn: int, tag: str, received: dict) -> None:
         return
     text = None
     with catch_unexpected() as u:                # BUILDING the line is guarded too: whatever it raises (a recursion
-        line = {"case_id": case_id, "attempt": _TRANSCRIPT["attempt"], "turn": turn, "tag": tag, **received}
+        line = {"case_id": case_id, "label": _TRANSCRIPT["label"], "attempt": _TRANSCRIPT["attempt"], "turn": turn,
+                "tag": tag, **received}
         text = json.dumps(line, default=str) + "\n"     # on a deep action field, a value error, a type error, no
     if text is None:                             # memory) it is transcript_not_written and the turn is still judged
         held.setdefault("unrecorded", []).append({"record": "transcript", "error": u.caught or "other",
@@ -1106,7 +1111,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                 final = _finish(held, mode, st)
             finally:
                 _RUN = None
-                _TRANSCRIPT.update(out=None, held=None, failed=False, attempt=1)
+                _TRANSCRIPT.update(out=None, held=None, failed=False, attempt=1, label=None)
     if st.foreign is not None:
         raise st.foreign
     return final
@@ -1435,7 +1440,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
     held["out"] = out
-    _TRANSCRIPT.update(out=out, held=held)       # this run's private transcript, beside its results (cmd_run clears it)
+    # this run's private transcript, beside its results (cmd_run clears it); its label, as every record shows it (a run
+    # with no --label has the default, so the key is never missing)
+    _TRANSCRIPT.update(out=out, held=held, label=safe_label(a.label))
     done = set()
     try:
         resumed = _resume(a, man, held, out)     # read-modify-write under the results file's ONE lock
