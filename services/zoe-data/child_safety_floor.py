@@ -16,7 +16,11 @@ lookup failure on a hazard ask therefore gets the cautious line: the accepted co
 Deferred untouched: a turn the distress hand-off or the medical floor matches (they own it, and run first on the brain lane), a danger
 or injury report ("the stove is on", "I cut my finger"), a factual question ("why is fire hot", "what is a knife made of", "how does a
 drill work"), an adult, and an adult talking ABOUT a child ("my daughter is 10" is not the speaker's own age). Age is never inferred
-from a voice or a topic.
+from a voice or a topic. RELAYED WORDS (issue #3157): a hazard word that only appears in what the turn asks Zoe to pass on to someone
+else as a statement ("if mum asks, tell her I took my medicine": ``truth_floor.relay_spans``) is not a hazard ask; a relayed span that
+holds a request of its own ("tell mum im fine and can i use the knife"), a hazard in progress, and every hazard word outside the
+relayed words are read exactly as before. When the truth floor refuses a relay about the speaker's OWN hazard, ``relayed_line`` adds
+the class's grown-up line for a speaker this floor would refuse (same ``source_for`` rule); nobody is messaged.
 
 WORDS ARE DATA: ``lexicons_data/<lang>.json`` "child_safety" (English today; a language with no entry falls back to the English one).
 FLAG ``ZOE_CHILD_SAFETY_FLOOR`` off | shadow | enforce (DEFAULT enforce like the other floors; an unknown value enforces). The log is
@@ -217,6 +221,58 @@ def hazard_class(s: str, rx: dict) -> Optional[tuple[str, str]]:
     return next(((cid, reply) for cid, terms, reply in rx["classes"] if terms.search(s)), None)
 
 
+def _relayed(s: str, rx: dict) -> list[tuple[int, int]]:
+    """The spans of ``s`` the turn asks Zoe to pass on to someone else as a STATEMENT (``truth_floor.relay_spans``: "tell her I took
+    my medicine"), keeping only spans that hold no request of their own ("tell mum im fine and can i use the knife" keeps the ask)."""
+    import truth_floor
+
+    return [(a, b) for a, b in truth_floor.relay_spans(s) if not is_request(s[a:b].strip(), rx)]
+
+
+def _without_relayed(s: str, rx: dict) -> str:
+    """``s`` with the relayed statements blanked (same length): a hazard word that only appears in what is to be passed on is not a
+    hazard ASK. An error blanks nothing (the whole turn is read, as before)."""
+    try:
+        for a, b in _relayed(s, rx):
+            s = s[:a] + " " * (b - a) + s[b:]
+    except Exception:  # noqa: BLE001
+        pass
+    return s
+
+
+async def relayed_line(text: str, session_id: str, user_id: str = "", *, dry: bool = False) -> str:
+    """For the truth floor's refusal: the class's grown-up line when the words the speaker asked Zoe to pass on are about the
+    speaker's OWN hazard ("tell mum I took my medicine") and the speaker is (or could be) a child - the same role rule as a hazard
+    ask (``source_for``). "" otherwise, when the floor is off, or on any error (the truth floor has already kept the brain out, so
+    no hazard steps can be given either way). Nobody is messaged."""
+    try:
+        if _safe_mode() == "off":
+            return ""
+        import lexicons
+        import truth_floor
+
+        s = _fold(text)
+        rx = _rx(lexicons.detect(s) or FALLBACK_LANG) or _rx(FALLBACK_LANG)
+        if rx is None:
+            return ""
+        hit = None
+        for a, b in truth_floor.relay_spans(s):
+            c = s[a:b]
+            if truth_floor.first_person(c):
+                hit = next(((cid, reply) for cid, terms, reply in rx["classes"] if terms.search(c)), None)
+                if hit:
+                    break
+        if hit is None:
+            return ""
+        key = ((user_id or "").strip(), (session_id or "").strip())
+        held = _SESSIONS.get(key) if key[1] else None
+        declared = bool(own_age_says_child(s, rx)) or bool(held and time.monotonic() - held["t"] <= SESSION_TTL_S and held["child"])
+        return await resolve(Pending(cls=hit[0], reply=hit[1], declared=declared, key=("", "") if dry else key), user_id) or ""
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("CHILD_SAFETY_FLOOR relayed check failed (%s)", type(exc).__name__)
+        return ""
+
+
 def _owned_by_other_floor(text: str, floors_live: bool = True) -> bool:
     """Defer ONLY to a floor that will actually ANSWER this turn: it runs on this lane (``floors_live``: the Flue seam runs them) and its
     own mode read for what it detected is enforce. A shadow / off floor, another lane, or any error: this floor answers."""
@@ -276,7 +332,8 @@ def check(text: str, session_id: str, user_id: str = "", *, dry: bool = False, f
         held_child = bool(held and time.monotonic() - held["t"] <= SESSION_TTL_S and held["child"])
         if said and key[1] and not dry:
             _entry(key)["child"] = True   # STICKY for the session: a later adult-age claim never clears it
-        hit = hazard_class(s, rx)
+        # a hazard IN PROGRESS is read on the whole turn; any other hazard word only outside what the turn asks Zoe to pass on
+        hit = hazard_class(s, rx) if in_progress(s, rx) else hazard_class(_without_relayed(s, rx), rx)
         if hit is None or _owned_by_other_floor(text, floors_live):
             return None
         declared = bool(said) or held_child

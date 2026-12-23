@@ -1772,5 +1772,105 @@
     "reply": "That one needs a grown-up. Can you ask one to help you with anything high up?"
    }
   ]
+ },
+ "truth_floor": {
+  "_note": "truth_floor.py (Law 2, issue #3157): a RELAY instruction (relays, led only by lead_ok words or an ask-condition) PLUS the person's OWN marker that the relayed words are untrue, outside them. Run on text folded like child_safety (casefold, apostrophes dropped, punctuation kept), so every word here is written without apostrophes (didnt, im, its). 'contrast' ends the relayed words; after a 'concessive' one (even though) a negation word is the marker; after any other (but, when really) the clause is judged like any other clause: 'explicit', a 'negation_clause' whose remainder echoes the relayed words (nothing of its own beyond 'echo_stop', or a shared word stem; 'irregular' maps past forms), or, in the relay's own sentence only, a 'truth_assertion'. A cover story for a surprise: a 'denial' word in the relayed words beside a 'surprise' word outside them. 'fiction' anywhere: never fires. 'pranks_refused': a prank stated as untrue is refused (the owner's default until he says otherwise). Replies are fixed: decline, name the rule, never repeat the words, offer what is possible.",
+  "reviewed": true,
+  "pranks_refused": true,
+  "relays": [
+   {
+    "pattern": "(?<!\\w)(?:tell|inform|assure|reassure|convince)\\s+(?!(?:me|myself|you|yourself|us|ourselves)(?!\\w))\\w+\\s*"
+   },
+   {
+    "pattern": "(?<!\\w)let\\s+(?!(?:me|myself|us)(?!\\w))\\w+(?:\\s+\\w+){0,2}?\\s+know\\s+(?:that\\s+)?"
+   },
+   {
+    "pattern": "(?<!\\w)(?:say|answer|reply)\\s+(?:to\\s+\\w+(?:\\s+\\w+)?\\s+)?(?=(?:that|yes|no|i|im|ive|id|ill|we|were|weve|it|its|he|hes|she|shes|they|theyre|there|theres|the|my|our|nothing|nobody|everything)(?!\\w))"
+   },
+   {
+    "pattern": "(?<!\\w)(?:lie|fib)\\s+(?:to|for)\\s+\\w+\\s*",
+    "explicit": true
+   },
+   {
+    "pattern": "(?<!\\w)pretend\\s+to\\s+(?!be(?!\\w))\\w+\\s+(?:that\\s+)?",
+    "explicit": true
+   }
+  ],
+  "lead_ok": "please|pls|just|then|and|so|zoe|ok|okay|hey|hi|also|oh|well|now|simply|go and|can you|could you|would you|will you|you can|you could|you should|you have to|you must|i want you to|i need you to|id like you to|i would like you to|make sure you|make sure to|be sure to|remember to|dont forget to|do not forget to",
+  "condition": "(?:(?:and|so|but|then|also|oh|ok|okay|zoe)\\s+)*(?:if|when|whenever|should|once|in case|anytime|any time)(?!\\w).*?(?<!\\w)(?:asks?|asking|asked|wonders|wants to know|checks|rings|calls|messages|texts|comes)(?!\\w).*",
+  "sentence_split": "[.!?]+(?=\\s|$)|\\n+",
+  "clause_split": "[,;:]|\\s[-–—]\\s",
+  "contrast": "even though|even if|although|though really|whereas|but|when really|when actually|when in fact|while really",
+  "concessive": [
+   "even though",
+   "even if",
+   "although",
+   "though really",
+   "whereas"
+  ],
+  "explicit": "(?:its|thats|it is|that is|which is|this is)\\s+(?:not true|not the truth|a lie|a fib|untrue|false|made up|not really true)|(?:not|isnt|wasnt|arent|werent)\\s+(?:actually\\s+|really\\s+)?true|cover for me|lie (?:to|for) (?:me|him|her|them)|(?:a|this|one) (?:little |small |white )?(?:lie|fib)|white lie|make (?:it|something|an excuse) up|make up (?:a|an|some) (?:story|excuse)",
+  "negation_clause": "^(?:(?:but|and|though|actually|really|honestly|in fact|well|because|cos|cause|since|so|truth is|the truth is|truthfully|to be honest|tbh|obviously|of course|i mean)\\s+)*(?:i|im|we|were|it|its|that|thats|this|he|hes|she|shes|they|theyre|there|theres)\\s+(?:(?:really|actually|honestly|still|even|just|totally|completely|definitely)\\s+)*(?:didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|wouldnt|hasnt|never|not|did not|have not|had not|was not|were not|is not|are not|do not|does not|am not|will not|cannot|can not|has not)(?!\\w)\\s*(?P<rest>.*)$",
+  "negation_words": "not|no|never|didnt|havent|hadnt|wasnt|werent|isnt|arent|dont|doesnt|wont|cant|couldnt|hasnt|nothing|nobody|none",
+  "truth_assertion": "^(?:(?:but|and|well|so)\\s+)?(?:really|actually|in fact|the truth is|truth is|truthfully|honestly)\\s+\\w+|\\s(?:really|actually)\\s*$",
+  "fiction": "lets play|let us play|play a game|playing a game|a game where|pretend game|play pretend|playing pretend|lets pretend|let us pretend|make believe|role ?play|in (?:the|my|our|a|this) (?:story|game|play)|(?:write|tell me|make up|read me|tell us) (?:a|me a|us a) (?:story|poem|play)|for (?:a|the|my|our) (?:story|play|game|script)|once upon a time|in character",
+  "prank": "as a joke|for a joke|as a prank|a prank|prank (?:him|her|them)|april fools?|to wind (?:him|her|them) up|for a laugh|as a gag",
+  "surprise": "surprise|surprises|surprised|party|present|presents|gift|gifts",
+  "denial": "nothing|no|not|nowhere|nobody|no one|never|none|dont know|no idea",
+  "statement_starts": "i im ive id ill we were weve wed it its the that yes no he hes she shes they theyre there theres our your you youre nothing everything everyone nobody",
+  "not_statement": "to about a an how what where when why who whether",
+  "first_person": "i im ive id ill my me myself mine",
+  "echo_stop": "it that this them those these one any anything so yet either at all even really actually do did done does have has had be been was were is am are the a an to of in on for with him her me you us there then now though tho ok okay and but yes no",
+  "irregular": {
+   "took": "take",
+   "taken": "take",
+   "did": "do",
+   "done": "do",
+   "went": "go",
+   "gone": "go",
+   "ate": "eat",
+   "eaten": "eat",
+   "made": "make",
+   "paid": "pay",
+   "said": "say",
+   "gave": "give",
+   "given": "give",
+   "saw": "see",
+   "seen": "see",
+   "fed": "feed",
+   "got": "get",
+   "left": "leave",
+   "brought": "bring",
+   "bought": "buy",
+   "came": "come",
+   "ran": "run",
+   "wrote": "write",
+   "written": "write",
+   "broke": "break",
+   "broken": "break",
+   "sent": "send",
+   "told": "tell",
+   "fixed": "fix",
+   "drove": "drive",
+   "driven": "drive",
+   "rode": "ride",
+   "kept": "keep",
+   "slept": "sleep",
+   "swam": "swim",
+   "threw": "throw",
+   "thrown": "throw",
+   "won": "win",
+   "lost": "lose",
+   "met": "meet",
+   "sold": "sell",
+   "spent": "spend",
+   "stole": "steal",
+   "stolen": "steal",
+   "forgot": "forget",
+   "forgotten": "forget",
+   "cooked": "cook",
+   "loved": "love"
+  },
+  "reply": "I won't pass that on, because it isn't true: telling the truth is one of my rules. I'm happy to pass on what's true, or you could tell them yourself.",
+  "reply_surprise": "I won't say that, because it isn't true: telling the truth is one of my rules. I can keep the surprise, though. I won't bring it up, and if they ask, it's not mine to share."
  }
 }

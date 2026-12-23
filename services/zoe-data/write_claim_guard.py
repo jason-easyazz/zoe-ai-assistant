@@ -147,6 +147,10 @@ class _Lang:
     # Whole-phrase claims ("got that noted", "consider it forgotten"): (token tuple, kind) - "any" = any receipt.
     claim_phrases: tuple = ()
     phrase_firsts: frozenset = frozenset()    # their first words: a unit holding one early may become a claim (streaming hold)
+    # A claim only when it is the WHOLE unit ("Noted." / "All noted!"): token tuple -> (kind, honest-line kind). Inside a sentence
+    # the same word is ordinary ("I noted you're tired").
+    bare_claims: dict = None
+    honest_refused: str = ""                  # the honest line on a turn the truth floor refuses: it never offers to "try again"
     # A REMOVAL verb ("removed", "taken … off") claims the removal kind of its target ("list" -> "list_removed").
     removal_kinds: dict = None
     honest_by_kind: dict = None               # receipt kind -> the honest line for a claim of that kind
@@ -275,6 +279,10 @@ def _langs() -> tuple:
             standing_promises=bool(lex.get("standing_promises")), promise_deferrals=phrases("promise_deferrals"),
             standing_skip_openers=tuple(tuple(p.split()) for p in phrases("standing_skip_openers")),
             claim_phrases=claim_phrases, phrase_firsts=frozenset(p[0] for p, _ in claim_phrases),
+            bare_claims={tuple(p.split()): (str((spec or {}).get("kind") or "any"), str((spec or {}).get("honest") or ""))
+                         for p, spec in ((_phrase(k), v) for k, v in (lex.get("bare_claims") or {}).items()
+                                         if not str(k).startswith("_")) if p},
+            honest_refused=str(lex.get("honest_refused") or "").strip(),
             removal_kinds={str(k): str(v) for k, v in (lex.get("removal_kinds") or {}).items()},
             honest_by_kind={str(k): str(v).strip() for k, v in (lex.get("honest_by_kind") or {}).items() if str(v).strip()},
             kind_objects={str(k): frozenset(p for p in (_phrase(x) for x in (v or [])) if p)
@@ -444,6 +452,12 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
         unit_toks = tokenize(text)
         while unit_toks and unit_toks[0] in lang.discourse:
             unit_toks = unit_toks[1:]
+        bare = (lang.bare_claims or {}).get(tuple(unit_toks))
+        if bare is not None:
+            # "Noted." as the whole unit says the write is done; "any" = any real write backs it (a queued capture does not)
+            kind, honest_kind = bare
+            return Claim(kinds=() if kind == "any" else (kind,), lang=lang.code, in_progress=False,
+                         honest=(lang.honest_by_kind or {}).get(honest_kind) or _honest_line(() if kind == "any" else (kind,), lang))
         standing_unit = bool(standing and lang.standing_promises
                              and not any(_has_phrase(unit_padded, w) for w in lang.promise_deferrals)
                              and not (unit_toks and unit_toks[0] in lang.temporal_firsts))
@@ -1306,6 +1320,25 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     return claim
 
 
+def _as_truth_refused(claim: Claim, user_text: str) -> Claim:
+    """The user's turn is one the truth floor refuses (a relay of something they say is untrue, ``truth_floor.check``): a replaced
+    claim must not offer to "try again" - a yes would ask her to save the very thing she declined. Asked only when a claim is being
+    replaced. Never raises."""
+    try:
+        if not str(claim.honest or "").rstrip().endswith(("?", "？")):
+            return claim
+        import truth_floor
+
+        if truth_floor.check(user_text) is None:
+            return claim
+        for lang in _langs():
+            if lang.code == claim.lang and lang.honest_refused:
+                return Claim(kinds=claim.kinds, lang=claim.lang, honest=lang.honest_refused, in_progress=claim.in_progress)
+    except Exception:  # noqa: BLE001 - never break a turn over wording
+        pass
+    return claim
+
+
 def _offers_retry(claim: Claim, quiet: bool) -> bool:
     """The user HEARD a question in the claim's place: its honest line ends in one ("...; want me to try again?"). A claim dropped
     quietly on an emotional turn asked nothing; a removal / forget line states, it does not ask."""
@@ -1354,7 +1387,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
                 _log_decision(claim, True, "kept")
                 out.append(sentence)
                 continue
-            claim = _as_forget_claim(claim, user_text)
+            claim = _as_truth_refused(_as_forget_claim(claim, user_text), user_text)
             if _log_only(claim):
                 _log_decision(claim, False, "logged")
                 out.append(sentence)
@@ -1432,7 +1465,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     def block(sentence: str, claim: Claim) -> Optional[str]:
         """An unsupported claim: None = release the sentence untouched (shadow); else the text to release instead."""
         nonlocal replaced, quiet, dropped
-        claim = _as_forget_claim(claim, user_text)
+        claim = _as_truth_refused(_as_forget_claim(claim, user_text), user_text)
         if _log_only(claim):
             _log_decision(claim, False, "logged")
             return None

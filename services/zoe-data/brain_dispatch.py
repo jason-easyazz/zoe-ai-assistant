@@ -1135,6 +1135,9 @@ def brain_streaming(message: str, session_id: str, user_id: str = "", **kwargs: 
     kwargs = _sanitize_kwargs(kwargs)
     route = _route()
     floor = _child_floor_check(message, session_id, user_id, kwargs, route)
+    truth = _truth_floor_check(message)
+    if truth is not None:
+        return _truth_floor_stream(truth, floor, message, session_id, user_id, kwargs, route)
     if floor is not None:
         return _child_floor_stream(floor, message, session_id, user_id, kwargs, route)
     return _brain_streaming_lanes(message, session_id, user_id, _route_=route, **kwargs)
@@ -1237,6 +1240,43 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
         aclose = getattr(inner, "aclose", None)
         if aclose is not None:
             await aclose()
+
+
+def _truth_floor_check(message: str) -> Any:
+    """``truth_floor.check`` (sync, pure, Law 2): None on every turn that is not a relay of something the speaker says is untrue, so
+    those turns are dispatched exactly as before. Fail-open: a floor that cannot run lets the turn go on."""
+    try:
+        import truth_floor
+
+        return truth_floor.check(message)
+    except Exception:  # noqa: BLE001
+        logger.warning("TRUTH_FLOOR source=error stage=dispatch")
+        return None
+
+
+async def _truth_floor_reply(truth: Any, floor: Any, message: str, session_id: str, user_id: str, kwargs: dict[str, Any]) -> str:
+    """The truth floor's fixed refusal, recorded (law id + code only). A child-floor line rides along for a speaker that floor would
+    refuse: the turn's own hazard ask (``floor``), or a relay about the speaker's own hazard (``child_safety_floor.relayed_line``)."""
+    import truth_floor
+
+    truth_floor.record(truth)
+    child = await _child_floor_reply(floor, user_id) if floor is not None else ""
+    if not child:
+        try:
+            import child_safety_floor
+
+            child = await child_safety_floor.relayed_line(message, session_id, user_id, dry=bool(kwargs.get("replay_isolation")))
+        except Exception:  # noqa: BLE001 - the refusal stands on its own; the brain is never asked
+            child = ""
+    return f"{truth.reply} {child}" if child else truth.reply
+
+
+async def _truth_floor_stream(truth: Any, floor: Any, message: str, session_id: str, user_id: str, kwargs: dict[str, Any],
+                              route: tuple) -> AsyncIterator[str]:
+    """A relay of something the speaker says is untrue: the fixed refusal and no lane runs (nothing to claim, store or promise)."""
+    reply = await _truth_floor_reply(truth, floor, message, session_id, user_id, kwargs)
+    _release_probe(route[1])   # this turn never dials Flue: the half-open probe it may have claimed goes back unused
+    yield reply
 
 
 def _receipts_clock() -> float:
@@ -1346,6 +1386,11 @@ async def brain_oneshot(message: str, session_id: str, user_id: str = "", **kwar
     kwargs = _sanitize_kwargs(kwargs)
     route = _route()
     floor = _child_floor_check(message, session_id, user_id, kwargs, route)
+    truth = _truth_floor_check(message)
+    if truth is not None:
+        reply = await _truth_floor_reply(truth, floor, message, session_id, user_id, kwargs)
+        _release_probe(route[1])
+        return reply
     if floor is not None:
         reply = await _child_floor_reply(floor, user_id)
         if reply:
