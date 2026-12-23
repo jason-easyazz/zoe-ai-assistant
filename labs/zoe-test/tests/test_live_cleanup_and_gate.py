@@ -178,11 +178,13 @@ def test_the_end_of_run_cleanup_erases_any_own_user_left_and_fails_if_it_cannot(
     cli = live.Client(token="t", transport=conv, sleep=lambda s: None)
     u = cli.new_user()
     conv.rows["web_00000001"] = {"owner": u, "messages": []}        # a conversation its case never cleaned
+    cli.sent_by_user[u] += 1                                         # (made by a request the client sent for it)
     assert runner._end_of_run_cleanup(cli) is None and conv.rows == {}
     conv2 = fakeconv.Conversations(Zoe(), delete_lies=True)
     cli2 = live.Client(token="t", transport=conv2, sleep=lambda s: None)
     u2 = cli2.new_user()
     conv2.rows["web_00000002"] = {"owner": u2, "messages": []}
+    cli2.sent_by_user[u2] += 1
     capsys.readouterr()
     assert runner._end_of_run_cleanup(cli2) == runner.CLEANUP_FAILED and conv2.fired.get("delete_lies", 0) >= 1
     assert codes.printed(capsys.readouterr().out) == ["conversations_left"]

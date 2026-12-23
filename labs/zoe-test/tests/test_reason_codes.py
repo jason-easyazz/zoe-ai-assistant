@@ -101,7 +101,7 @@ def test_control_a_known_code_renders_its_fixed_sentence(tmp_path, capsys):
 
 def test_negative_control_rendering_the_raw_field_would_fail(tmp_path, capsys, monkeypatch):
     """If the renderer printed the stored field (as safe_reason-style code used to), the marker check catches it."""
-    monkeypatch.setattr(runner, "normalise_record", lambda r: dict(r))   # keep the stored field as written
+    monkeypatch.setattr(runner, "normalise_record", lambda r, *known: dict(r))   # keep the stored field as written
     monkeypatch.setattr(runner, "reason_text", lambda code: str(code))     # and render it raw
     rc, md, js = _score(tmp_path, lambda seal: _records(seal, "new"))
     assert MARK.lower() in _all(capsys, md, js).lower()

@@ -254,6 +254,7 @@ def test_the_order_holds_after_a_hard_stop_and_in_the_end_of_run_proof(go, monke
     u = cli2.new_user()
     svc2.conv.rows["web_00000009"] = {"owner": u, "messages": []}
     svc2.users.add(u)
+    cli2.sent_by_user[u] += 1                         # state exists only for an id that was sent a request
     assert runner._end_of_run_cleanup(cli2) is None and order_holds(svc2.log, u) and nothing_left(svc2, cli2)
 
 
@@ -340,6 +341,7 @@ def _orphan(svc, kind):
     cli = live.Client(token="t", transport=svc, sleep=lambda s: None)
     u = cli.new_user()
     svc.users.add(u)                                  # it has a users row (a turn once provisioned it) ...
+    cli.sent_by_user[u] += 1                          # ... so the client counted a request for it
     if kind == "memory":
         svc.memory[u] = ["my invented fact"]          # ... and memory, but no conversation
     return cli, u
