@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
+import conversation_handle as _conv
 import kernel_door
 import local_text_logs
 import lookup_door
@@ -361,7 +362,8 @@ from brain_dispatch import (
     brain_streaming as _brain_streaming,
     brain_oneshot as _brain_oneshot,
 )
-from auth import get_current_user, resolve_acting_user
+from auth import resolve_chat_caller
+from user_rows import ensure_user_row
 from database import get_db
 from db_pool import get_db_ctx
 from ui_orchestrator import enqueue_ui_action
@@ -1007,11 +1009,14 @@ def _get_session_lock(session_id: str) -> asyncio.Lock:
         _SESSION_LOCKS[session_id] = asyncio.Lock()
     return _SESSION_LOCKS[session_id]
 
+@_conv.accessor
 async def _persist_ag_ui_run(session_id: str, run_id: str, events: list) -> None:
-    """Best-effort persistence of the wire-format event list for debugging / future resume."""
+    """Best-effort persistence of the wire-format event list for debugging / future resume. ``session_id``: a verified
+    ``conversation_handle`` (a bare id writes nothing)."""
     if not events:
         return
     try:
+        session_id = _conv.require(session_id)
         # get_db_ctx, not `async for db in get_db()`: exiting the generator
         # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
         async with get_db_ctx() as db:
@@ -1315,31 +1320,116 @@ async def _tracked_suggestions(user_id: str, coro) -> None:
         memory_capture_stats.completed(user_id, ok=ok)
 
 
-async def _ensure_user_and_chat_session(session_id: str, user_id: str) -> None:
-    """Create users row and chat_sessions row if missing (UI sends client session ids before POST /sessions/)."""
+def _sitting_kw(user: dict) -> dict:
+    """``{"sitting": ...}`` for an accountless caller (``auth.resolve_chat_caller``), else ``{}`` (a signed-in account's call is
+    exactly main's)."""
+    return {"sitting": user.get("chat_sitting") or ""} if user.get("chat_accountless") else {}
+
+
+# A refused conversation says which kind of refusal it is, and nothing about the conversation itself: a fixed code a client can
+# act on (an expired sitting: drop the stored id and start afresh), never its owner, title or history.
+CONVERSATION_EXPIRED = "conversation_expired"
+NOT_YOUR_CONVERSATION = "Not your chat session"
+
+
+def _sitting_verdict(row, sitting: str) -> str | None:
+    """None when the stored conversation belongs to THIS accountless sitting and is still live; ``CONVERSATION_EXPIRED`` when it is
+    this sitting's but its last activity is outside the sitting window (``session_continuity.window``); otherwise
+    ``NOT_YOUR_CONVERSATION``. Anything unreadable is not this sitting's (fail closed)."""
+    import hmac
+    from datetime import datetime, timezone
+
+    from session_continuity import parse_ts, window
+
+    try:
+        meta = json.loads(row["metadata"] or "{}")
+    except (TypeError, ValueError, KeyError, IndexError):
+        return NOT_YOUR_CONVERSATION
+    bound = meta.get("sitting") if isinstance(meta, dict) else None
+    if not (isinstance(bound, str) and bound and sitting and hmac.compare_digest(bound, sitting)):
+        return NOT_YOUR_CONVERSATION
+    ts = parse_ts(row["updated_at"])
+    return None if ts is not None and datetime.now(timezone.utc) - ts <= window() else CONVERSATION_EXPIRED
+
+
+def _conversation_verdict(row, user_id: str, sitting: str | None) -> str | None:
+    """None when ``row`` (a ``chat_sessions`` row, read AFTER any insert) is this caller's to continue, else the refusal.
+
+    A caller without an account (``user_filters.is_unidentified``: every accountless principal is filed under one) must prove
+    its sitting: an omitted or empty ``sitting`` is a refusal, never "any". Only an account continues on owner alone."""
+    from user_filters import is_unidentified
+
+    if not row or row["user_id"] != user_id:
+        return NOT_YOUR_CONVERSATION
+    if sitting is None and is_unidentified(user_id):
+        return NOT_YOUR_CONVERSATION
+    return None if sitting is None else _sitting_verdict(row, sitting)
+
+
+async def _ensure_user_and_chat_session(session_id: str, user_id: str, *, sitting: str | None = None) -> "_conv.ConversationHandle":
+    """THE way a turn obtains its conversation: get or create, then VERIFY - every route that creates or resumes one goes through
+    here (the chat send and stream, the voice lane, the A2A stream through ``locked_chat_stream``).
+
+    The row is created if missing (``INSERT ... ON CONFLICT DO NOTHING``; the UI sends client session ids before
+    ``POST /sessions/``) and is then ALWAYS read back and checked, whichever branch ran: a concurrent request may have created the
+    same id first, so "I just inserted it" is never trusted. It must be the caller's (``user_id``) and, for an accountless caller
+    (``sitting``, ``_sitting_kw``), bound to its sitting (server-written ``chat_sessions.metadata.sitting``) and still live.
+    Otherwise 403 with a fixed code (``CONVERSATION_EXPIRED`` for this sitting's own expired conversation,
+    ``NOT_YOUR_CONVERSATION`` for anything else), before anything is read or written in it. A caller without an account with no
+    ``sitting`` is always refused. Returns the verified ``conversation_handle`` - the only thing the history readers and turn
+    writers accept."""
     from fastapi import HTTPException
 
+    select = "SELECT user_id, updated_at, metadata FROM chat_sessions WHERE id = ?"
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
     async with get_db_ctx() as db:
-        existing = await (
-            await db.execute(
-                "SELECT user_id FROM chat_sessions WHERE id = ?", (session_id,)
-            )
-        ).fetchone()
-        if existing and existing["user_id"] != user_id:
-            raise HTTPException(status_code=403, detail="Not your chat session")
-        await db.execute(
-            "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (user_id, user_id, "member"),
-        )
-        await db.execute(
-            "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (session_id, user_id, "New Chat"),
-        )
+        row = await (await db.execute(select, (session_id,))).fetchone()
+        if not row:
+            await ensure_user_row(db, user_id)
+            if sitting is None:
+                await db.execute(
+                    "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                    (session_id, user_id, "New Chat"),
+                )
+            else:
+                await db.execute(
+                    "INSERT INTO chat_sessions (id, user_id, title, metadata) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                    (session_id, user_id, "New Chat", json.dumps({"sitting": sitting})),
+                )
+            await db.commit()
+            row = await (await db.execute(select, (session_id,))).fetchone()      # whoever won the insert
+        verdict = _conversation_verdict(row, user_id, sitting)
+        if verdict:
+            raise HTTPException(status_code=403, detail=verdict)
+        await ensure_user_row(db, user_id)
         await db.commit()
+    return _conv.verified(session_id, user_id, "owner" if sitting is None else "owner+sitting")
 
 
+def _turn_conversation(conv, session_id: str):
+    """The turn's conversation after ``_ensure_user_and_chat_session``: its verified handle. (A test double of that function may
+    return nothing; the bare id it leaves is refused by every guarded reader and writer.)"""
+    return conv if isinstance(conv, _conv.ConversationHandle) else session_id
+
+
+@_conv.accessor
+async def _load_chat_history(session_id, limit: int = 12) -> list[dict]:
+    """The conversation's last ``limit`` turns, oldest first, for a chat turn's brain context. ``session_id``: a verified
+    ``conversation_handle``; a bare id is refused (``UnverifiedConversation``) before any read."""
+    session_id = _conv.require(session_id)
+    # get_db_ctx, not `async for db in get_db()`: exiting the generator
+    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
+    async with get_db_ctx() as db:
+        rows = await db.execute(
+            "SELECT role, content FROM chat_messages WHERE session_id = ? ORDER BY created_at DESC LIMIT ?",
+            (session_id, int(limit)),
+        )
+        rows = await rows.fetchall()
+    return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+
+
+@_conv.accessor
 async def _save_chat_message(
     session_id: str, role: str, content: str, user_id: str | None = None,
     *, truncated: bool = False, speaker_verified: bool | None = None, count_turn: bool = True, message_id: str | None = None,
@@ -1363,6 +1453,11 @@ async def _save_chat_message(
     """
     clean_content = (content or "").strip()
     if not clean_content:
+        return False
+    try:
+        session_id = _conv.require(session_id)       # a turn is written only into a verified conversation
+    except _conv.UnverifiedConversation:
+        logger.warning("CHAT_SAVE_REFUSED unverified conversation role=%s", role)
         return False
     meta: dict = {}
     if user_id and user_id not in ("guest", "voice-daemon", ""):
@@ -1436,8 +1531,10 @@ async def _save_chat_message(
         return False
 
 
+@_conv.accessor
 async def _touch_chat_session(db, *, session_id: str, content: str, user_id: str | None = None) -> None:
-    """Refresh session recency and promote weak titles from the saved turn."""
+    """Refresh session recency and promote weak titles from the saved turn. ``session_id``: a verified ``conversation_handle``."""
+    session_id = _conv.require(session_id)
     where = "id = ? AND user_id = ?" if user_id else "id = ?"
     params = (session_id, user_id) if user_id else (session_id,)
     title_row = await db.execute_fetchall(
@@ -1669,7 +1766,7 @@ async def chat_stream_generator(
     user_id = user["user_id"]
     _bind_reminder_turn(user_id, session_id, client_msg_id)
     _bind_device_turn(user_id, session_id)      # "it" = the device last controlled for this person in THIS chat (#3035)
-    await _ensure_user_and_chat_session(session_id, user_id)
+    session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user)), session_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     _mark_turn_at()
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -2175,16 +2272,7 @@ async def chat_stream_generator(
                 # Load recent conversation history so Zoe Agent has context for follow-ups ("yes", etc.)
                 prior_history: list[dict] = []
                 try:
-                    # get_db_ctx, not `async for db in get_db()`: exiting the generator
-                    # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
-                    async with get_db_ctx() as db:
-                        rows = await db.execute(
-                            "SELECT role, content FROM chat_messages "
-                            "WHERE session_id = ? ORDER BY created_at DESC LIMIT 12",
-                            (session_id,),
-                        )
-                        rows = await rows.fetchall()
-                        prior_history = [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+                    prior_history = await _load_chat_history(session_id, limit=12)
                     # A write-claim guard replacement line ("I didn't manage to add that…") in the history teaches a brain
                     # "tools fail": the neutral marker instead (claim_correction, ZOE_WRITE_CLAIM_CORRECTION; off = unchanged).
                     import claim_correction as _cc
@@ -2555,7 +2643,7 @@ def _resolve_channel(body: dict) -> str:
 
 
 @router.post("/")
-async def chat(request: Request, user: dict = Depends(resolve_acting_user), stream: bool = True):
+async def chat(request: Request, user: dict = Depends(resolve_chat_caller), stream: bool = True):
     body = await request.json()
     # The turn's erase epoch, read where typed words enter this process - or the one a messaging bridge carries back from the
     # transcription of a voice note (``erase_token``; any other value only makes the turn's writes refuse). Every erasable write
@@ -2582,11 +2670,14 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
     # user's last ask_ session within ZOE_STICKY_SESSION_MINUTES continues (never a web_
     # desktop session, never one whose turn is in flight), else a fresh ask_<8hex> —
     # session_continuity (ZOE_STICKY_SESSION, default ON).
+    # An accountless caller never inherits a stored conversation by stickiness ("" is a shared identity: always a fresh id);
+    # it carries on only by resending its own sitting's id, which _ensure_user_and_chat_session checks.
     session_id = await resolve_session_id(
-        body, user_id, channel=req_channel, busy=lambda sid: _get_session_lock(sid).locked()
+        body, "" if user.get("chat_accountless") else user_id, channel=req_channel,
+        busy=lambda sid: _get_session_lock(sid).locked(),
     )
     traffic_class.refine_for_session(session_id)   # a QA/demo-minted session is not household traffic (only ever demotes)
-    await _ensure_user_and_chat_session(session_id, user_id)
+    session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user)), session_id)
 
     # an id the client minted ONCE for this message and resends on a retry: a retried reminder create is then the same request
     _client_msg_id = body.get("client_msg_id") if isinstance(body.get("client_msg_id"), str) else None
@@ -2621,7 +2712,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
         lock = _get_session_lock(session_id)
         if lock.locked() and session_id != body.get("session_id"):
             session_id = mint_session_id()
-            await _ensure_user_and_chat_session(session_id, user_id)
+            session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id, **_sitting_kw(user)),
+                                            session_id)
             lock = _get_session_lock(session_id)
         try:
             await asyncio.wait_for(lock.acquire(), timeout=_SESSION_LOCK_TIMEOUT_S)
@@ -2861,8 +2953,38 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             lock.release()
 
 
+# A caller without an account (auth.resolve_chat_caller) owns no listable or readable conversation: the only one it may reach is
+# the one its sitting is in right now, and only by carrying on through POST /api/chat/ (_ensure_user_and_chat_session).
+_ACCOUNTLESS_REFUSAL = "Sign in to see or change saved conversations"
+
+# Fields a client may put in a saved row's metadata that name WHO spoke. Only the server records that (the conversation's owner),
+# so they are dropped from every client-saved row.
+_CLIENT_IDENTITY_KEYS = frozenset({
+    "user_id", "speaker", "speaker_id", "speaker_verified", "author", "author_id", "author_user_id", "owner", "owner_id",
+    "member_id", "wing", "acting_user", "on_behalf_of",
+})
+
+
+def _without_identity(value):
+    """``value`` with every :data:`_CLIENT_IDENTITY_KEYS` key removed at ANY depth (dicts inside dicts or lists)."""
+    if isinstance(value, dict):
+        return {k: _without_identity(v) for k, v in value.items() if str(k).strip().lower() not in _CLIENT_IDENTITY_KEYS}
+    if isinstance(value, list):
+        return [_without_identity(v) for v in value]
+    return value
+
+
+def _refuse_accountless(user: dict) -> None:
+    if user.get("chat_accountless"):
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=403, detail=_ACCOUNTLESS_REFUSAL)
+
+
 @router.get("/sessions/")
-async def list_sessions(user: dict = Depends(get_current_user)):
+async def list_sessions(user: dict = Depends(resolve_chat_caller)):
+    if user.get("chat_accountless"):
+        return {"sessions": [], "count": 0}
     user_id = user["user_id"]
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
@@ -2878,12 +3000,14 @@ async def list_sessions(user: dict = Depends(get_current_user)):
 
 
 @router.post("/sessions/")
-async def create_session(request: Request, user: dict = Depends(get_current_user)):
+async def create_session(request: Request, user: dict = Depends(resolve_chat_caller)):
+    _refuse_accountless(user)
     body = await request.json()
     session_id = f"web_{uuid.uuid4().hex[:8]}"
     user_id = user["user_id"]
     title = body.get("title", "New Chat")
     async for db in get_db():
+        await ensure_user_row(db, user_id)      # chat_sessions.user_id references users(id): a caller's first conversation
         await db.execute(
             "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?)",
             (session_id, user_id, title),
@@ -2893,7 +3017,8 @@ async def create_session(request: Request, user: dict = Depends(get_current_user
 
 
 @router.get("/sessions/{session_id}/messages/")
-async def get_session_messages(session_id: str, user: dict = Depends(get_current_user)):
+async def get_session_messages(session_id: str, user: dict = Depends(resolve_chat_caller)):
+    _refuse_accountless(user)
     user_id = user["user_id"]
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
@@ -2912,7 +3037,8 @@ async def get_session_messages(session_id: str, user: dict = Depends(get_current
 
 
 @router.post("/sessions/{session_id}/messages/")
-async def save_message(session_id: str, request: Request, user: dict = Depends(get_current_user)):
+async def save_message(session_id: str, request: Request, user: dict = Depends(resolve_chat_caller)):
+    _refuse_accountless(user)
     user_id = user["user_id"]
     body = await request.json()
     msg_id = uuid.uuid4().hex[:12]
@@ -2922,33 +3048,26 @@ async def save_message(session_id: str, request: Request, user: dict = Depends(g
     # The traffic class is the SERVER's (traffic_class.py): every row carries it and a client cannot claim one
     # (a harness-minted session id only ever demotes it). A dict keeps its keys (its own traffic_class overwritten); any other shape is kept under "client".
     if isinstance(client_meta, dict):
-        meta = dict(client_meta)
+        # who wrote the row is the server's to record (the conversation's owner), never the client's
+        meta = _without_identity(client_meta)
     elif client_meta in (None, "", [], {}):
         meta = {}
     else:
-        meta = {"client": client_meta}
+        meta = {"client": _without_identity(client_meta)}
     meta["traffic_class"] = traffic_class.refine_for_session(session_id)
     metadata = json.dumps(meta)
+    from fastapi import HTTPException
+
+    try:   # the one get-or-create-then-verify (a member's refusal keeps main's answer shape)
+        session_id = _turn_conversation(await _ensure_user_and_chat_session(session_id, user_id), session_id)
+    except HTTPException:
+        return {"status": "error", "message": "Session not found"}
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
     async with get_db_ctx() as db:
         await db.execute(
-            "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (user_id, user_id, "member"),
-        )
-        await db.execute(
-            "INSERT INTO chat_sessions (id, user_id, title) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
-            (session_id, user_id, "New Chat"),
-        )
-        owner = await db.execute_fetchall(
-            "SELECT id FROM chat_sessions WHERE id = ? AND user_id = ?", (session_id, user_id)
-        )
-        if not owner:
-            await db.commit()
-            return {"status": "error", "message": "Session not found"}
-        await db.execute(
             "INSERT INTO chat_messages (id, session_id, role, content, metadata) VALUES (?, ?, ?, ?, ?)",
-            (msg_id, session_id, role, content, metadata),
+            (msg_id, _conv.require(session_id), role, content, metadata),
         )
 
         await _touch_chat_session(db, session_id=session_id, user_id=user_id, content=content)
@@ -2957,7 +3076,8 @@ async def save_message(session_id: str, request: Request, user: dict = Depends(g
 
 
 @router.delete("/sessions/{session_id}")
-async def delete_session(session_id: str, user: dict = Depends(get_current_user)):
+async def delete_session(session_id: str, user: dict = Depends(resolve_chat_caller)):
+    _refuse_accountless(user)
     user_id = user["user_id"]
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
@@ -2974,7 +3094,7 @@ async def delete_session(session_id: str, user: dict = Depends(get_current_user)
 
 
 @router.get("/capabilities")
-async def chat_capabilities(user: dict = Depends(get_current_user)):
+async def chat_capabilities(user: dict = Depends(resolve_chat_caller)):
     try:
         caps_text = __import__("agent_sync").read_capabilities_snapshot()
     except Exception:
@@ -2983,7 +3103,9 @@ async def chat_capabilities(user: dict = Depends(get_current_user)):
 
 
 @router.get("/approvals/pending")
-async def pending_approvals(limit: int = 20, user: dict = Depends(get_current_user)):
+async def pending_approvals(limit: int = 20, user: dict = Depends(resolve_chat_caller)):
+    if user.get("chat_accountless"):
+        return {"items": [], "count": 0}
     user_id = user["user_id"]
     # get_db_ctx, not `async for db in get_db()`: exiting the generator
     # early leaks the pooled connection (#953 / the 2026-07-03 pool drain).
@@ -3000,7 +3122,7 @@ async def pending_approvals(limit: int = 20, user: dict = Depends(get_current_us
 
 
 @router.post("/feedback/{interaction_id}")
-async def submit_feedback(interaction_id: str, request: Request, feedback_type: str = "thumbs_up", user: dict = Depends(get_current_user)):
+async def submit_feedback(interaction_id: str, request: Request, feedback_type: str = "thumbs_up", user: dict = Depends(resolve_chat_caller)):
     user_id = user["user_id"]
     body = {}
     try:
@@ -3034,8 +3156,10 @@ async def submit_feedback(interaction_id: str, request: Request, feedback_type: 
 # ── Background task results (read side only; there is no executor) ───────────
 
 @router.get("/tasks/pending")
-async def get_pending_tasks(user: dict = Depends(get_current_user)):
+async def get_pending_tasks(user: dict = Depends(resolve_chat_caller)):
     """Return completed background tasks not yet shown to the user."""
+    if user.get("chat_accountless"):
+        return {"tasks": [], "user_name": ""}
     from background_runner import get_pending_tasks as _get
     user_id = user["user_id"]
     # Inject display name from user dict for personalised "Hey Jason!" message

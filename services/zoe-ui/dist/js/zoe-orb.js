@@ -36,6 +36,37 @@ function _getOrbSessionId() {
     return orbSessionId;
 }
 
+// A refused stored conversation (its sitting expired, or it is not this caller's) is dropped and the message is sent ONCE more
+// without it: a fresh conversation, and the old one's history is never restored. The server answers 403 with a fixed code.
+var ORB_REFUSED_CONVERSATION = ['conversation_expired', 'Not your chat session'];
+
+function orbConversationRefused(errOrResp) {
+    if (!errOrResp) return false;
+    var d = errOrResp.detail !== undefined ? errOrResp.detail : errOrResp.message;
+    return ORB_REFUSED_CONVERSATION.indexOf(String(d || '')) !== -1;
+}
+
+function forgetOrbConversation() {
+    try { localStorage.removeItem(getOrbStorageKey()); localStorage.removeItem('orbSessionId'); } catch (_) {}
+    orbSessionId = null;
+}
+
+async function orbPostChat(payload, post) {
+    var refused = false;
+    try {
+        var first = await post(payload);
+        if (!(payload.session_id && orbConversationRefused(first))) return first;
+        refused = true;
+    } catch (e) {
+        if (!(payload.session_id && orbConversationRefused(e))) throw e;
+        refused = true;
+    }
+    if (refused) forgetOrbConversation();
+    var fresh = Object.assign({}, payload);
+    delete fresh.session_id;
+    return post(fresh);
+}
+
 // Clear orb history when the user logs out.
 document.addEventListener('zoe:logout', function(e) {
     try {
@@ -190,14 +221,14 @@ async function sendOrbMessage() {
         };
         if (_getOrbSessionId()) chatPayload.session_id = _getOrbSessionId();
 
-        var response;
-        if (typeof apiRequest === 'function') {
-            response = await apiRequest('/api/chat/?stream=false', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(chatPayload)
-            });
-        } else {
+        var response = await orbPostChat(chatPayload, async function (payload) {
+            if (typeof apiRequest === 'function') {
+                return apiRequest('/api/chat/?stream=false', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+            }
             var session = window.zoeAuth ? window.zoeAuth.getCurrentSession() : null;
             var res = await fetch('/api/chat/?stream=false', {
                 method: 'POST',
@@ -205,10 +236,10 @@ async function sendOrbMessage() {
                     'Content-Type': 'application/json',
                     ...(session ? { 'X-Session-ID': session.session_id } : {})
                 },
-                body: JSON.stringify(chatPayload)
+                body: JSON.stringify(payload)
             });
-            response = await res.json();
-        }
+            return res.json();
+        });
 
         hideOrbTyping();
 

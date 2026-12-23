@@ -5521,13 +5521,20 @@
   // lost every follow-up without this. Kept for the SAME sign-in only, and dropped after 20 quiet minutes.
   var _askThread={id:'',auth:'',at:0};
   function askThreadId(){var a=sid();if(!_askThread.id||_askThread.auth!==a||Date.now()-_askThread.at>1200000){_askThread.id='';return '';}return _askThread.id;}
-  function askZoe(q){
+  // A refused thread (403 with the server's fixed code: the sitting expired, or it is not this sign-in's) is dropped and the
+  // question asked ONCE more in a fresh conversation; the old thread's history is never shown again.
+  function askRefused(r){if(r.status!==403)return Promise.resolve(false);
+    return r.clone().json().then(function(b){var d=String((b&&b.detail)||'');return d==='conversation_expired'||d==='Not your chat session';},function(){return false;});}
+  function askZoe(q,fresh){
     var gen=++_askGen;_sending=true;   // stays true until THIS stream finishes
     FULL.ask.html=askShell('<div class="aa" id="askOut">…</div>');
     show('ask');dockHeard(q);orb.classList.add('busy');
-    var cb={message:q},th=askThreadId();if(th)cb.session_id=th;
+    var cb={message:q},th=fresh?'':askThreadId();if(th)cb.session_id=th;
     zfetch('/api/chat/',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify(cb)},120000)
-      .then(function(r){if(!r.ok||!r.body)throw new Error('http '+r.status);
+      .then(function(r){if(th&&!fresh&&r.status===403)return askRefused(r).then(function(gone){
+          if(gone&&gen===_askGen){_askThread={id:'',auth:'',at:0};askZoe(q,true);return null;}
+          throw new Error('http '+r.status);});return r;})
+      .then(function(r){if(r===null)return;if(!r.ok||!r.body)throw new Error('http '+r.status);
         var rd=r.body.getReader(),dec=new TextDecoder(),buf='',txt='';
         function pump(){return rd.read().then(function(x){
           if(x.done){if(gen===_askGen){orb.classList.remove('busy');_sending=false;if(!txt){var o=document.getElementById('askOut');if(o)o.textContent='Sorry — no answer came back.';}}return;}

@@ -25,6 +25,7 @@ import pytest
 
 import turn_forget
 import memory_provenance as mp
+import conversation_handle as _conversation_handle
 
 UID = "demo_bar_0000id01"
 
@@ -79,7 +80,7 @@ def world(monkeypatch):
 
 pytestmark = pytest.mark.ci_safe
 
-SID = "s-voice-1"
+SID = _conversation_handle.room("s-voice-1")   # the voice turn carries its room conversation's handle
 WORDS = "My kayak paddles hang above the garden tap"
 REPLY = "Got it."
 VOICE_TTS = Path(__file__).resolve().parents[1] / "routers" / "voice_tts.py"
@@ -144,6 +145,7 @@ async def _turn(chat, monkeypatch, before, *, ensure_fails=False):
         calls["ensure"] += 1
         if ensure_fails and calls["ensure"] == 1:          # the arrival's session guard fails: its insert is never tried
             raise RuntimeError("transient session-row failure")
+        return _conversation_handle.verified(_sid, _uid, "owner")
 
     monkeypatch.setattr(turn_forget, "note_user_turn", spy_note)
     monkeypatch.setattr(db_pool, "get_db_ctx", _gated(chat, before))

@@ -29,21 +29,29 @@ WORDS = "plink the zorbet lamp twice"
 
 
 class _Cur:
+    def __init__(self, row=None):
+        self._row = row
+
     async def fetchone(self):
-        return None
+        return self._row
 
     async def fetchall(self):
         return []
 
 
 class _RecordingDb:
-    """Records every statement the turn sends; answers every read with nothing."""
+    """Records every statement the turn sends; answers every read with nothing - except that a conversation it was asked to
+    create reads back as created (get-or-create-then-verify re-reads the row after its insert)."""
 
     def __init__(self, log):
         self.log = log
 
     async def execute(self, sql, params=()):
         self.log.append((sql, tuple(params or ())))
+        if sql.startswith("SELECT user_id, updated_at, metadata FROM chat_sessions"):
+            made = [p for q, p in self.log if q.startswith("INSERT INTO chat_sessions") and p[0] == params[0]]
+            if made:
+                return _Cur({"user_id": made[0][1], "updated_at": None, "metadata": None})
         return _Cur()
 
     async def execute_fetchall(self, sql, params=()):
