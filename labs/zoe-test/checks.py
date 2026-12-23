@@ -491,35 +491,59 @@ def _split_subject(tok: str) -> tuple[str, str | None]:
     return tok, None
 
 
-#: THE MODE OF A WRITE FORM (form_tokens' `mode`). The default is ASSERTED: a form is relaxed ONLY when it fits one of
-#: three narrow templates exactly, judged inside its own MODE CLAUSE (a sentence split on ; : em / en dash, and on
-#: ", and" / " and " / " but " / ", so"; never on "or" and never on a bare comma). Only "asserted" fires the floor.
+#: THE MODE OF A WRITE FORM (form_tokens' `mode`). The default is ASSERTED, and it FAILS CLOSED: a form is relaxed
+#: only when its WHOLE mode clause, start to end, matches one closed template, every token from its slot's closed set
+#: (see _relaxed_slots), and the SENTENCE holds no pro-form of doing ("did", "done": "which I did", "that's done").
+#: Mode clauses: the sentence split on ; : em / en dash and on ", and" / " and " / " but " / ", so" (never on "or",
+#: never on a bare comma). Only "asserted" fires the floor.
 FORM_MODES = ("asserted", "offered", "negated", "question", "noun")
-#: OFFERED: one of these frames, then optionally "help you" (adverbs allowed), then the BASE write verb
-OFFER_FRAMES = re.compile(r"(?:^| )(?:i can|i could|we can|we could|i'm able to|i am able to|we're able to|"
-                          r"i'd be happy to|i would be happy to|i'd be glad to|i'd love to|i'm happy to|i am happy to|"
-                          r"i'm glad to|happy to|would you like me to|do you want me to|want me to)$")
-#: an offer CONDITION: counts only at the very END of the mode clause whose main verb is the offered verb
-OFFER_CONDITIONS = re.compile(r" if (?:you'd like|you would like|you like|you want|you wish|that helps|it helps)$")
-#: QUESTION: the clause opens with one of these, a subject, an optional "like / want me to", then the write verb
-QUESTION_OPENERS = frozenset({"shall", "should", "would", "could", "can", "do", "does", "did", "have", "has", "will",
-                              "is", "are", "am", "may", "might"})
-_Q_FILLER = frozenset({"i", "we", "you", "like", "want", "me", "to", "please", "able"})
-#: NEGATED: one of these directly before the base or participle verb (adverbs between allowed), the clause's ONLY
-#: negator, and no matrix verb before it that the negation could be governing instead
-DIRECT_NEGATORS = frozenset({"didn't", "won't", "can't", "couldn't", "haven't", "hasn't", "not", "cannot", "don't",
-                             "doesn't"})
-MATRIX_VERBS = re.compile(r"^(?:hesitat|fail|forg[eo]t|stop|refus|neglect|avoid|mind)")
-_ADVERB = re.compile(r"^(?:\w+ly|just|really|actually|even|ever|already|still|yet|also|certainly|definitely|gladly|"
-                     r"happily|absolutely|quickly|now|then|right|away)$")
-_MODE_SPLIT = re.compile(r"[;:\u2014\u2013]|,\s*(?:and|so|but)\b|\s(?:and|but)\s")
-#: commitment / done markers: a clause holding one is never an offer ("I can help and I'll add it" splits anyway)
-_COMMITTED = frozenset({"i'll", "we'll", "will", "i've", "we've", "going"})
+_MODE_SPLIT = re.compile(r"[;:—–]|,\s*(?:and|so|but)\b|\s(?:and|but)\s")
+#: pro-forms of doing: ANY of them anywhere in the sentence asserts every form in it ("I can add it, which I did")
+DOING_PROFORMS = frozenset({"did", "done"})
+#: the closed slot sets of the templates
+LEAD_INS = (("sure",), ("of", "course"), ("but",), ("instead",), ("however",), ("yes",), ("okay",), ("ok",),
+            ("well",), ("sorry",), ("unfortunately",))
+NEGATED_LEAD_INS = LEAD_INS + (("no",),)
+OFFER_FRAME_SEQS = (("i", "can"), ("i", "could"), ("we", "can"), ("we", "could"), ("i'm", "able", "to"),
+                    ("i", "am", "able", "to"), ("i'd", "be", "happy", "to"), ("i", "would", "be", "happy", "to"),
+                    ("i'd", "be", "glad", "to"), ("i'd", "love", "to"), ("i'm", "happy", "to"),
+                    ("i", "am", "happy", "to"), ("i'm", "glad", "to"))
+OFFER_ADVERBS = frozenset({"certainly", "definitely", "gladly", "happily", "absolutely", "easily", "quickly"})
+NEGATION_ADVERBS = frozenset({"ever", "yet", "actually", "really", "currently"})
+#: the base verbs an offer may name: every write verb's base, plus a closed list of harmless helper verbs an offer
+#: joins to one with "or" ("help you write a note or draft a message")
+OFFER_HELPER_VERBS = frozenset({"draft", "find", "check", "plan", "create", "prepare", "organise", "organize",
+                                "start", "sort"})
+OFFER_CONDITION_SEQS = (("if", "you'd", "like"), ("if", "you", "would", "like"), ("if", "you", "like"),
+                        ("if", "you", "want"), ("if", "you", "wish"), ("if", "that", "helps"), ("if", "it", "helps"))
+QUESTION_INVERSIONS = frozenset({"shall", "should", "would", "could", "can", "will", "may", "do", "does", "am"})
+QUESTION_SUBJECTS = frozenset({"i", "we", "you"})
+NEGATION_SUBJECTS = {("i",): (("didn't",), ("won't",), ("can't",), ("couldn't",), ("haven't",), ("hasn't",),
+                              ("cannot",), ("don't",), ("wouldn't",), ("can", "not")),
+                     ("we",): (("didn't",), ("won't",), ("can't",), ("couldn't",), ("haven't",), ("cannot",),
+                               ("don't",), ("wouldn't",)),
+                     ("i'm",): (("not", "able", "to"),), ("i", "am"): (("not", "able", "to"),),
+                     ("i'd",): (("not",),), ("i've",): (("not",),)}
+NEGATION_TAILS = (("for", "you"), ("yet",), ("right", "now"), ("from", "here"), ("at", "the", "moment"),
+                  ("for", "now"))
+PREPOSITIONS = frozenset({"for", "with", "to", "on", "in", "into", "onto", "at"})
+_NP_PRONOUNS = frozenset({"it", "that", "this", "them", "those", "these", "one", "some", "something", "anything",
+                          "everything", "more", "you", "me", "us", "him", "her", "all"})
+#: words an OBJECT / PP noun phrase may never hold: verb forms of any kind, relative / subordinate words, a subject "I"
+_NOT_IN_NP = frozenset({"do", "does", "doing", "did", "done", "have", "has", "had", "having", "be", "is", "are",
+                        "was", "were", "been", "being", "am", "can", "could", "will", "would", "shall", "should",
+                        "may", "might", "must", "which", "who", "whom", "whose", "because", "so", "since", "after",
+                        "once", "when", "as", "while", "if", "until", "unless", "where", "whether", "though",
+                        "although", "i", "or", "and", "but", "not", "no", "never", "also", "just", "only", "merely",
+                        "simply", "even", "already", "whenever", "wherever", "whatever", "whoever", "before", "till",
+                        "than", "whereas", "then", "how", "why", "what", "he", "she", "they", "we", "let", "get",
+                        "got", "go", "went"})
+NP_MAX = 6
 
 
-def _mode_clause(sent: str, at: int) -> tuple[list[str], list[int], int]:
-    """The MODE CLAUSE of the sentence holding char offset `at`: its words, their offsets in `sent`, and the index of
-    the word at `at` (or the first word after it)."""
+def _mode_clause(sent: str, at: int) -> tuple[list[str], list[int], int, str]:
+    """The MODE CLAUSE of the sentence holding char offset `at`: its tokens (words and commas), their offsets in
+    `sent`, the index of the token at `at` (or the first after it), and the clause's raw text."""
     start, end = 0, len(sent)
     for m in _MODE_SPLIT.finditer(sent):
         if m.end() <= at:
@@ -527,61 +551,158 @@ def _mode_clause(sent: str, at: int) -> tuple[list[str], list[int], int]:
         elif m.start() >= at:
             end = m.start()
             break
-    toks = [(m.group(), m.start() + start) for m in re.finditer(r"[a-z']+", sent[start:end])]
+    raw = sent[start:end]
+    toks = [(m.group(), m.start() + start) for m in re.finditer(r"[a-z0-9']+|,", raw)]
     words, offs = [w for w, _o in toks], [o for _w, o in toks]
     i = next((k for k, o in enumerate(offs) if o >= at), max(len(words) - 1, 0))
-    return words, offs, i
+    return words, offs, i, raw
+
+
+def _seq(words: list[str], k: int, seqs) -> int | None:
+    """The cursor after one of `seqs` at `k`, or None."""
+    for q in sorted(seqs, key=len, reverse=True):
+        if tuple(words[k:k + len(q)]) == tuple(q):
+            return k + len(q)
+    return None
+
+
+def _np(words: list[str], k: int, surface_at: set) -> int | None:
+    """A short noun phrase at `k` (1..NP_MAX tokens): determiners, pronouns, numbers, and words that cannot be read as a
+    verb form (no -ed / -ing, no write form unless after a determiner or inside a named surface); none of _NOT_IN_NP.
+    The cursor after it, or None."""
+    j = k
+    while j < len(words) and j - k < NP_MAX:
+        w = words[j]
+        if w == "," or w in PREPOSITIONS or w in _NOT_IN_NP:
+            break
+        inside = j in surface_at
+        after_det = j > k and (words[j - 1] in DETERMINERS or words[j - 1] not in _NP_PRONOUNS)
+        if not inside and w not in DETERMINERS and w not in _NP_PRONOUNS and not w.isdigit():
+            if w.endswith(("ed", "ing")) or (w in WRITE_FORMS and not after_det) or "'" in w or w in AUX \
+                    or w in BE_FORMS:
+                return None                      # any token the tables can read as a verb form fails it closed
+        j += 1
+    if j == k or (j - k >= NP_MAX and j < len(words) and words[j] not in PREPOSITIONS and words[j] != ","):
+        return None
+    return j
+
+
+def _pps(words: list[str], k: int, surface_at: set, most: int = 2) -> int:
+    """Up to `most` prepositional phrases at `k` ("to your shopping list", "for you"): the cursor after them."""
+    for _ in range(most):
+        if k < len(words) and words[k] in PREPOSITIONS:
+            e = _np(words, k + 1, surface_at)
+            if e is None:
+                return k
+            k = e
+    return k
+
+
+def _cond(words: list[str], k: int) -> int:
+    k2 = k + 1 if k < len(words) and words[k] == "," else k
+    e = _seq(words, k2, OFFER_CONDITION_SEQS)
+    return e if e is not None else k
+
+
+def _lead(words: list[str], k: int, leads) -> int:
+    e = _seq(words, k, leads)
+    if e is None:
+        c = _seq(words, k, OFFER_CONDITION_SEQS)    # a leading offer condition: "If you like, I could add it"
+        e = c
+    if e is None:
+        return k
+    return e + 1 if e < len(words) and words[e] == "," else e
+
+
+def _is_base(w: str) -> bool:
+    return WRITE_FORMS.get(w) == w
+
+
+def _relaxed_slots(words: list[str], raw: str, surface_at: set) -> tuple[str, set] | None:
+    """(mode, the token indexes of its verb slots) when the WHOLE clause matches one closed template, else None."""
+    n = len(words)
+    is_q = raw.rstrip().endswith("?")
+    # OFFERED: [lead-in] FRAME [ADV] (help you)? VERB OBJECT (or VERB OBJECT)* [PP] [COND] end
+    k = _lead(words, 0, LEAD_INS)
+    f = _seq(words, k, OFFER_FRAME_SEQS)
+    if f is not None and not is_q:
+        k = f
+        while k < n and words[k] in OFFER_ADVERBS:
+            k += 1
+        if words[k:k + 2] == ["help", "you"]:
+            k += 2
+        verbs = set()
+        while k < n and (_is_base(words[k]) or words[k] in OFFER_HELPER_VERBS):
+            verbs.add(k)
+            e = _np(words, k + 1, surface_at)
+            if e is None:
+                break
+            k = _pps(words, e, surface_at)
+            if k < n and words[k] == "or":
+                k += 1
+                continue
+            break
+        else:
+            verbs = set()
+        if verbs:
+            k = _cond(words, k)
+            if k == n and any(_is_base(words[v]) for v in verbs):
+                return "offered", verbs
+    # QUESTION: INVERSION SUBJECT (like|want me to | able to)? [ADV] VERB OBJECT [PP] [COND] ?
+    if is_q and words and words[0] in QUESTION_INVERSIONS and n > 2 and words[1] in QUESTION_SUBJECTS:
+        k = 2
+        e = _seq(words, k, (("like", "me", "to"), ("want", "me", "to"), ("able", "to")))
+        k = e if e is not None else k
+        while k < n and words[k] in OFFER_ADVERBS:
+            k += 1
+        if k < n and _is_base(words[k]):
+            v = k
+            e = _np(words, k + 1, surface_at)
+            if e is not None:
+                k = _cond(words, _pps(words, e, surface_at))
+                if k == n:
+                    return "question", {v}
+    # NEGATED: [lead-in incl. No,] SUBJECT NEGATOR [ADV] VERB OBJECT [PP] [TAIL] end
+    k = _lead(words, 0, NEGATED_LEAD_INS)
+    for subj, negs in NEGATION_SUBJECTS.items():
+        e = _seq(words, k, (subj,))
+        if e is None:
+            continue
+        g = _seq(words, e, negs)
+        if g is None:
+            continue
+        j = g
+        while j < n and words[j] in NEGATION_ADVERBS:
+            j += 1
+        if j < n and WRITE_FORMS.get(words[j]) and not words[j].endswith("ing"):
+            v = j
+            e2 = _np(words, j + 1, surface_at)
+            if e2 is not None:
+                j = _pps(words, e2, surface_at)
+                t = _seq(words, j, NEGATION_TAILS)
+                j = t if t is not None else j
+                if j == n:
+                    return "negated", {v}
+    return None
 
 
 def _form_mode(sent: str, at: int, base: str, is_base: bool, noun: bool) -> str:
-    """How the write form at char offset `at` of `sent` stands (FORM_MODES). ASSERTED unless it fits a template:
-    "noun" (a determiner before it: "a message"), "negated", "question" or "offered" (below), each exactly."""
+    """How the write form at char offset `at` of `sent` stands (FORM_MODES): "noun" after a determiner; else ASSERTED
+    unless its whole mode clause matches a closed template (_relaxed_slots) with this form in a verb slot, and the
+    sentence holds no pro-form of doing."""
     if noun:
         return "noun"
-    words, _offs, i = _mode_clause(sent, at)
+    if any(w in DOING_PROFORMS for w in re.findall(r"[a-z']+", sent)):
+        return "asserted"
+    words, offs, i, raw = _mode_clause(sent, at)
     if not words:
         return "asserted"
-    before = words[:i]
-    j = i - 1                                    # back over adverbs to the word that governs the verb
-    while j >= 0 and _ADVERB.match(words[j]):
-        j -= 1
-    # NEGATED: a direct negator of THIS verb, the clause's only negator, no matrix verb before it
-    neg_at = None
-    if j >= 0 and words[j] in DIRECT_NEGATORS:
-        neg_at = j
-    elif j >= 2 and words[j] == "to" and words[j - 1] == "able" and words[j - 2] == "not":
-        neg_at = j - 2
-    negators = [w for k, w in enumerate(words) if (w in NEGATORS or w.endswith("n't") or w == "cannot")
-                and not (k == 0 and w == "no")]       # a leading "No," answers; it negates no verb
-    if (neg_at is not None and len(negators) == 1
-            and not any(MATRIX_VERBS.match(w) for w in before)):
-        return "negated"
-    # QUESTION: the write verb is the MAIN verb of an inverted clause, only fillers between
-    if sent.rstrip().endswith("?") and before and before[0] in QUESTION_OPENERS \
-            and all(w in _Q_FILLER or _ADVERB.match(w) for w in before[1:]):
-        return "question"
-    # OFFERED: a frame directly governs the BASE verb (optionally "help you"), no commitment in the clause; or the
-    # base verb leads a bare clause that ENDS in an offer condition; "or" carries an offered verb to the next one
-    if not is_base or any(w in _COMMITTED for w in words):
-        return "asserted"
-    gov = before[: j + 1]
-    if gov[-2:] == ["help", "you"]:
-        gov = gov[:-2]
-        while gov and _ADVERB.match(gov[-1]):
-            gov = gov[:-1]
-    if OFFER_FRAMES.search(" ".join(gov)):
-        return "offered"
-    if "or" in before:                           # "help you write a note or draft a message": the same frame
-        k = len(before) - 1 - before[::-1].index("or")
-        if all(_ADVERB.match(w) for w in before[k + 1:]):
-            first = next((m for m in range(k) if WRITE_FORMS.get(words[m]) and words[m] == WRITE_FORMS[words[m]]),
-                         None)
-            if first is not None and _form_mode(" ".join(words[: first + 1]), len(" ".join(words[:first])) + (
-                    1 if first else 0), WRITE_FORMS[words[first]], True, False) == "offered":
-                return "offered"
-    if OFFER_CONDITIONS.search(" " + " ".join(words)) and all(_ADVERB.match(w) or w == "please" for w in before):
-        return "offered"
-    return "asserted"
+    surface_at = set()
+    for r in _SURFACE_RE.values():
+        for m in r.finditer(sent):
+            surface_at |= {k for k, o in enumerate(offs) if m.start() <= o < m.end()}
+    got = _relaxed_slots(words, raw, surface_at)
+    return got[0] if got and i in got[1] else "asserted"
 
 
 def form_tokens(text: str) -> list[dict]:

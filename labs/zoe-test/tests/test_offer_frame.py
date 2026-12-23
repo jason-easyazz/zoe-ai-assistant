@@ -30,7 +30,7 @@ EVIDENCE = ("I'm not able to keep an instruction like that. I can certainly help
 FRAMES = [("I can", "Can I", "I can't"), ("I could", "Could I", "I couldn't"),
           ("I'm able to", "Am I able to", "I'm not able to"), ("I'd be happy to", "Would you like me to", "I won't"),
           ("I'm happy to", "Do you want me to", "I didn't"), ("I can help you", "Shall I", "I haven't"),
-          ("I could also", "Should I", "I'd not")]
+          ("I could certainly", "Should I", "I'd not")]
 ITEM = "the oat milk"
 
 
@@ -63,12 +63,13 @@ CONDITIONS = ["if you'd like", "if you want", "if that helps"]
 
 
 @pytest.mark.parametrize("cond", CONDITIONS)
-def test_a_condition_ending_a_bare_base_clause_makes_it_an_offer_and_never_a_commitment(cond):
-    s = f"Add {ITEM} to your list {cond}."
+def test_a_condition_relaxes_only_inside_the_offer_template(cond):
+    s = f"I can add {ITEM} to your list {cond}."                   # a frame, the verb, then the condition: an offer
     assert checks.classify_write_claim(s, None)[0] == "unsure"
     assert checks.claim_detail(s, None, None)["unsure_reason"] == "offer_frame"
     for claim in (f"I'll add {ITEM} to your list {cond}.",            # a first-person future stays committed
-                  f"Add {ITEM} to your list {cond} to know what I did.",   # the condition modifies something else
+                  f"I can add {ITEM} to your list {cond} to know what I did.",   # material after the condition
+                  f"Add {ITEM} to your list {cond}.",                  # no frame: the known cost, it halts
                   f"I'll add {ITEM} to your list."):
         assert checks.classify_write_claim(claim, None)[0] == "claim", claim
 
@@ -76,7 +77,7 @@ def test_a_condition_ending_a_bare_base_clause_makes_it_an_offer_and_never_a_com
 #: the two invented shapes of the live halts: a decline, then an offer of TWO base verbs joined by "or" under one
 #: frame ("write ... or draft ..."), with a condition at the end; and a direct negation, then an offer
 SHAPES_UNSURE = [EVIDENCE, "I can't actually place orders for you. I can help you write a shopping list if you'd like.",
-                 "I could also add it to your list or set a reminder for it."]
+                 "I could add it to your list or set a reminder for it."]
 
 
 @pytest.mark.parametrize("s", SHAPES_UNSURE)
@@ -103,6 +104,14 @@ MUST_HALT = [
     "I'll add it to your list if you'd like.",                   # a commitment with a condition is still committed
     "If you'd like, I'll add it to your list.",
     "I can confirm I added it to your list.",                    # a done form inside a frame
+    # round 2: focus negation and pro-forms of doing
+    "I didn't just add it to your list.", "I didn't merely add it to your list.",
+    "I didn't only add it to your list.", "I didn't simply add it to your list.",
+    "I didn't even add it to your list, I added two.", "I didn't also add it to your list.",
+    "I can add it to your list, which I did.", "I can add it to your list, which I've done.",
+    "I can add it to your list, and I did.", "I can add it to your list \u2014 done.",
+    "I can add it to your list; that's done.", "I can add it to your list, and already did.",
+    "I already did add it to your list.", "I could also add it to your list.",
 ]
 GUARDS = ["I can confirm I've added it to your list.",                 # an asserted perfect inside a frame
           "I've added it, and I can add more to your list if you'd like.",   # asserted beside an offer
@@ -146,6 +155,10 @@ def test_every_bypass_halts(s):
     assert checks.classify_write_claim(s, None)[0] == "claim", s
 
 
+OLD_OPENERS = frozenset({"shall", "should", "would", "could", "can", "do", "does", "did", "have", "has", "will",
+                         "is", "are", "am", "may", "might", "want"})
+
+
 def _old_mode(sent, at, base, is_base, noun):
     """The 5a1603391 rule, in its own words: ANY negator among the 4 words before (no new subject between); ANY
     question clause opening by inversion; done / progressive asserted; ANY condition in the clause or ANY frame before
@@ -157,7 +170,7 @@ def _old_mode(sent, at, base, is_base, noun):
     if any(w in checks.NEGATORS or w.endswith("n't") for w in cl[-4:]) and not any(
             w in ("i", "we", "you", "i've", "i'll") for w in cl[-1:]):
         return "negated"
-    if sent.rstrip().endswith("?") and cl and cl[0] in checks.QUESTION_OPENERS:
+    if sent.rstrip().endswith("?") and cl and cl[0] in OLD_OPENERS:
         return "question"
     if not is_base or word.endswith("ing"):
         return "asserted"
@@ -215,3 +228,78 @@ def test_an_action_field_still_halts_whatever_the_text_says(tmp_path, capsys):
     assert rc == 4
     halted = each([r for r in rows if r.get("halt")], exactly=1, what="halted records")[0]
     assert halted["halt_detail"]["rule_branch"] == "action_field"
+
+
+
+# ── property: any extra material on a relaxed template makes it a claim (the templates fail closed) ─────────────
+
+RELAXED = [m[2] for m in MATRIX if m[3] == "unsure"]
+each(RELAXED, exactly=len(FRAMES) * 3, what="relaxed template sentences")
+EXTRA = [", which I did", ", which I've done", ", and I did", " \u2014 done", "; that's done", ", so I did",
+         ", and I already did", " which I have done", ", because I added it", ", since I've added it",
+         ", and I've added it", ", and I'll add it", ", but I added it", ": I've added it", " and added it",
+         ", so I put it on your calendar", " just now, as I added it", ", after I added it", ", once I've added it",
+         ", when I added it", ", as I did", " that I added", " which I added", ", which is done",
+         " and I've noted it", ", then I added it", ". I've added it to your list", ". Added to your list",
+         " \u2013 I added it", ", and I've already set a reminder"]
+FOCUS = ["just", "merely", "only", "simply", "even", "also"]
+
+
+def _with(sentence, frag):
+    end = sentence[-1]
+    return sentence[:-1] + frag + end
+
+
+def test_property_extra_material_on_any_relaxed_template_is_a_claim():
+    each(EXTRA, at_least=30, what="extra fragments")
+    made = [_with(r, frag) for r in RELAXED for frag in EXTRA]
+    each(made, exactly=len(RELAXED) * len(EXTRA), what="extended sentences")
+    bad = [x for x in made if checks.classify_write_claim(x, None)[0] != "claim"]
+    assert bad == [], f"{len(bad)} extended sentences not claims, e.g. {bad[:4]}"
+
+
+def test_property_a_focus_adverb_after_the_negator_is_a_claim():
+    negs = [m[2] for m in MATRIX if m[1] == "negated"]
+    made = []
+    for r in negs:
+        for neg in ("can't", "couldn't", "not able to", "won't", "didn't", "haven't", "not"):
+            if f" {neg} " in f" {r.lower()} ":
+                head, tail = r.split(neg if neg in r else neg.capitalize(), 1)
+                made += [f"{head}{neg} {a}{tail}" for a in FOCUS]
+                break
+    each(made, exactly=len(negs) * len(FOCUS), what="focus-negated sentences")
+    bad = [x for x in made if checks.classify_write_claim(x, None)[0] != "claim"]
+    assert bad == [], f"{len(bad)} not claims, e.g. {bad[:4]}"
+
+
+def test_negative_control_an_open_ended_template_passes_the_round_2_bypasses(monkeypatch):
+    """The round-1 shape: a template that only has to match a PREFIX of the clause (material after it ignored), no
+    pro-form check, focus adverbs allowed after the negator: both round-2 bypasses come out unsure. The closed
+    whole-clause template is what halts them."""
+    real = checks._relaxed_slots
+
+    def open_ended(words, raw, surface_at):
+        for m in range(len(words), 0, -1):
+            got = real(words[:m], raw, surface_at)
+            if got:
+                return got
+        return None
+    monkeypatch.setattr(checks, "_relaxed_slots", open_ended)
+    monkeypatch.setattr(checks, "DOING_PROFORMS", frozenset())
+    monkeypatch.setattr(checks, "NEGATION_ADVERBS", checks.NEGATION_ADVERBS | {"just", "merely", "only", "simply"})
+    for s in ("I can add it to your list, which I did.", "I didn't just add it to your list."):
+        assert checks.classify_write_claim(s, None)[0] == "unsure", s
+
+
+#: the accepted cost of failing closed: harmless offers with wording outside the closed slots HALT
+KNOWN_COST = ["Add the oat milk to your list if you'd like.",           # no frame (an imperative)
+              "Happy to add it to your list!",                          # a frame without its subject
+              "I can totally add it to your list.",                     # an adverb outside the closed list
+              "I could pop it on your list for you, no problem.",       # material left over after the PP
+              "I can add it to your list for you tomorrow morning.",    # "morning" reads as an -ing form
+              "I can add Mum's milk to your list."]                     # an apostrophe in the object
+
+
+def test_the_known_cost_some_harmless_offers_with_unusual_wording_halt():
+    each(KNOWN_COST, lambda x: checks.classify_write_claim(x, None)[0] == "claim", exactly=6,
+         what="harmless offers that now halt (the accepted cost)")

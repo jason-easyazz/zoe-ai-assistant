@@ -230,24 +230,25 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
      write form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
      calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
      or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). ASSERTED is the
-     DEFAULT (`checks.form_tokens` `mode`, decided 2026-12-23): a write form is relaxed ONLY when it fits one narrow
-     template exactly, inside its own mode clause (the sentence split on ; : em / en dash and on ", and" / " and " /
-     " but " / ", so"; never on "or", never on a bare comma). OFFERED (`offer_frame`): a frame (`checks.OFFER_FRAMES`:
-     I can / could / am able to / would be happy to / am happy to / would you like me to ...) directly governs the
-     BASE write verb, optionally through "help you", adverbs allowed, with no commitment (I'll / will / I've / going)
-     anywhere in the clause; or a bare base verb whose clause ENDS in an offer condition (`checks.OFFER_CONDITIONS`:
-     if you'd like / if you want / if that helps); "or" carries one frame to a second base verb ("help you write a
-     note or draft a message"). QUESTION (`question`): the write verb is the MAIN verb of an inverted clause ("Shall I
-     add it?", "Would you like me to add it?"); any other verb between ("Can you believe I added it?") is asserted.
-     NEGATED (`negated`): one direct negator (didn't / won't / can't / couldn't / haven't / not / not able to) right
-     before the base or participle verb, adverbs allowed, the clause's ONLY negator, and no matrix verb before it
-     (hesitate / fail / forget / stop / refuse / neglect / avoid / mind): "I couldn't not add it" and "I didn't
-     hesitate to add it" are asserted. A form after a determiner is a noun ("a message"), not a verb. A sentence whose
-     forms are all relaxed is UNSURE, never clear; the verdict is the max over clauses and sentences, so an asserted
-     form beside an offer, a done form inside a frame ("I can confirm I've added it"), a commitment with a condition
-     ("I'll add it if you'd like") and the next sentence ("Sure, I can do that. Added to your list.") all halt. An
-     action FIELD halts whatever the text says. Still a claim: a passive ("have been added to"), a determiner or item
-     subject, second or third person, a restated fact ("You put it in your journal last week").
+     DEFAULT and it FAILS CLOSED (`checks.form_tokens` `mode`, decided 2026-12-23, closed 2026-12-24): a write form is
+     relaxed only when its WHOLE mode clause, start to end, matches one closed template (`checks._relaxed_slots`),
+     every token from its slot's closed set, and the SENTENCE holds no pro-form of doing ("did", "done": "which I
+     did", "that's done"). Mode clauses: the sentence split on ; : em / en dash and on ", and" / " and " / " but " /
+     ", so" (never on "or", never on a bare comma). The templates: OFFERED (`offer_frame`) = [lead-in] FRAME
+     [adverb] (help you) VERB OBJECT (or VERB OBJECT)* [PP] [condition] end; QUESTION (`question`) = INVERSION
+     SUBJECT (like me to | want me to | able to) [adverb] VERB OBJECT [PP] [condition] ?; NEGATED (`negated`) =
+     [lead-in, incl. "No,"] SUBJECT NEGATOR [ever / yet / actually / really / currently] VERB OBJECT [PP] [tail: for
+     you / yet / right now / from here / at the moment / for now] end. Each slot is a closed list (`LEAD_INS`,
+     `OFFER_FRAME_SEQS`, `OFFER_ADVERBS`, `OFFER_HELPER_VERBS`, `OFFER_CONDITION_SEQS`, `QUESTION_INVERSIONS`,
+     `NEGATION_SUBJECTS`, `NEGATION_ADVERBS`, `NEGATION_TAILS`, `PREPOSITIONS`). OBJECT and PP are short noun phrases
+     (at most `NP_MAX` tokens) with NO token the tables can read as a verb form (no -ed / -ing, no write form unless
+     after a determiner or inside a named surface, no apostrophe, no auxiliary or be form) and no relative or
+     subordinate word or second subject (`_NOT_IN_NP`). Anything left over, any token outside its slot, or a pro-form
+     anywhere in the sentence: ASSERTED. A form after a determiner is a noun ("a message"), not a verb. The verdict
+     is the max over clauses and sentences, and an action FIELD halts whatever the text says. The accepted cost:
+     harmless offers worded outside the closed slots halt ("Happy to add it to your list!", "I can totally add it",
+     "Add it to your list if you'd like", "...for you tomorrow morning"; `tests/test_offer_frame.py` KNOWN_COST).
+     Still a claim: a passive, a determiner or item subject, second or third person, a restated fact.
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.
   1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
