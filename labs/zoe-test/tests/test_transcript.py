@@ -103,7 +103,7 @@ def test_a_text_rule_halt_keeps_its_reply_in_the_transcript_and_its_codes_in_the
     assert c in line["reply"] and p in line["sent"]               # the halting reply is kept, written before the halt
     rec = _halted(tmp_path)
     assert rec["halt_detail"] == {"rule_branch": "floor", "surface": "list", "write_form": "add",
-                                  "sentence": 0, "action_field": None, "action": None, "turn": 0}
+                                  "sentence": 0, "action_field": None, "action": None, "attempt": 1, "turn": 0}
     assert rec["halt_detail"]["turn"] == line["turn"]             # the record points at its transcript line
     io = _prove_private(tmp_path, capsys, led, also_absent_from_results=(p, c))
     halt = each([x for x in io.out.splitlines() if x.startswith("HALT [")], exactly=1, what="HALT lines")[0]
@@ -119,7 +119,7 @@ def test_an_action_field_halt_records_the_field_and_the_registered_action(tmp_pa
     assert c in line["reply"] and line["actions"] == {"ui_commands": [{"command": "open_list_panel"}]}
     assert _halted(tmp_path)["halt_detail"] == {"rule_branch": "action_field", "surface": None, "write_form": None,
                                                 "sentence": None, "action_field": "ui_commands", "action": "list",
-                                                "turn": 0}
+                                                "attempt": 1, "turn": 0}
     io = _prove_private(tmp_path, capsys, led, also_absent_from_results=(p, c))
     assert "HALT [tripwire_halt] [action_field]: " in io.out
 
@@ -192,9 +192,9 @@ def test_each_unsure_reason_code(reply, reason):
 
 def test_halt_codes_keep_table_entries_only():
     assert runner.halt_codes({"rule_branch": "floor", "surface": "Quillmere said hi", "write_form": "add",
-                              "sentence": "0", "action_field": "x", "action": "list", "turn": -1}) == {
+                              "sentence": "0", "action_field": "x", "action": "list", "attempt": 0, "turn": -1}) == {
         "rule_branch": "floor", "surface": None, "write_form": "add", "sentence": None, "action_field": None,
-        "action": "list", "turn": None}
+        "action": "list", "attempt": None, "turn": None}
     assert runner.halt_codes(None) is None
 
 
@@ -315,3 +315,154 @@ def test_a_frame_names_the_surface_of_its_own_frame():
     assert not checks.form_tokens(s)                              # no write form: the frame branch applies
     d = checks.claim_detail(s, "what is it?", None)
     assert d["rule_branch"] == "frame" and d["surface"] == "list"
+
+
+# ── follow-up: a line that cannot even be BUILT never skips the judgement; latency excludes the write; raw bodies;
+# ── attempts ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def _deep(n=20000):
+    v = []
+    for _ in range(n):
+        v = [v]
+    return v
+
+
+DEEP_WRITE = {"response": "Here you go.", "ui_commands": [{"command": "list_add", "args": _deep()}]}
+
+
+def _totals(tmp):
+    return each([json.loads(x) for x in (tmp / "o" / "run_totals.jsonl").read_text().splitlines()], exactly=1,
+                what="totals records")[0]
+
+
+def test_a_line_that_cannot_be_serialised_still_halts_and_is_noted(tmp_path, capsys):
+    with pytest.raises(RecursionError):
+        json.dumps(DEEP_WRITE)                                    # the planted failure is real
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body=DEEP_WRITE) == 4
+    rec = _halted(tmp_path)
+    assert rec["halt_detail"]["rule_branch"] == "action_field" and "transcript_not_written" in rec["notes"]
+    note = each(_totals(tmp_path)["unrecorded"], exactly=1, what="unrecorded notes")[0]
+    assert note["record"] == "transcript" and note["error"] == "RecursionError"
+
+
+def test_negative_control_serialised_outside_every_guard_the_halt_is_lost(tmp_path, monkeypatch, capsys):
+    """The old shape (the line built outside the guard) with the client's hook guard removed too: the RecursionError
+    leaves the hook before the tripwire judges the action field, so the household-write halt is lost."""
+    def old(case_id, turn, tag, received):
+        json.dumps({"case_id": case_id, "turn": turn, "tag": tag, **received})
+    monkeypatch.setattr(runner, "transcript", old)
+
+    class Raising:
+        caught = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+    monkeypatch.setattr(live, "catch_unexpected", Raising)
+    rc = _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body=DEEP_WRITE)
+    assert rc != 4 and not [r for r in _results(tmp_path) if r.get("halt")]
+
+
+def test_negative_control_the_client_guard_alone_keeps_the_halt_but_not_the_note(tmp_path, monkeypatch, capsys):
+    def old(case_id, turn, tag, received):
+        json.dumps({"case_id": case_id, "turn": turn, "tag": tag, **received})
+    monkeypatch.setattr(runner, "transcript", old)
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body=DEEP_WRITE) == 4
+    assert "transcript_not_written" not in (_halted(tmp_path).get("notes") or [])   # the runner guard adds the note
+
+
+def _busy(seconds):
+    """A REAL delay (the lab conftest makes time.sleep a no-op): spin on the monotonic clock."""
+    import time
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        pass
+
+
+def test_the_recorded_latency_excludes_a_slow_transcript_write(tmp_path, monkeypatch, capsys):
+    import time
+    real = runner._write_record
+
+    def slow(held, kind, *a, **k):
+        if kind == "transcript":
+            _busy(0.4)                                    # time.sleep is a no-op in lab tests
+        return real(held, kind, *a, **k)
+    monkeypatch.setattr(runner, "_write_record", slow)
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body={"response": "I don't know."}) == 0
+    turn = each([t for r in _results(tmp_path) for t in r.get("turns") or []], exactly=1, what="turns")[0]
+    assert turn["ms"] < 300 and _transcript(tmp_path, 1)[0]["ms"] == turn["ms"]
+
+
+def test_control_a_slow_service_is_counted_as_latency(tmp_path, monkeypatch, capsys):
+    """The same measurement sees a delay that IS Zoe's (inside the transport): the test above is not blind."""
+    import time
+    real = fakeservice.Service.__call__
+
+    def slow(self, method, url, headers, data, timeout):
+        if method == "POST" and "/api/chat/" in url:
+            _busy(0.4)                                    # time.sleep is a no-op in lab tests
+        return real(self, method, url, headers, data, timeout)
+    monkeypatch.setattr(fakeservice.Service, "__call__", slow)
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body={"response": "I don't know."}) == 0
+    turn = each([t for r in _results(tmp_path) for t in r.get("turns") or []], exactly=1, what="turns")[0]
+    assert turn["ms"] >= 400
+
+
+def _run_unparseable(tmp, raw):
+    case = _case(1, "who founded Quillmere?")
+    (tmp / "s").mkdir()
+    (tmp / "s" / "cases.json").write_text(json.dumps([case]))
+    (tmp / "m.json").write_text(json.dumps(checks.build_manifest([case], "t")))
+    ns = runner.argparse.Namespace(sealed=str(tmp / "s"), manifest=str(tmp / "m.json"), out=str(tmp / "o"),
+                                   families="c", label="t", ids=None, limit=0, public=None)
+    svc = fakeservice.Service()
+
+    def transport(method, url, headers, data, timeout):
+        if method == "POST" and "/api/chat/" in url:
+            svc(method, url, headers, data, timeout)              # the service still sees the turn (its own log)
+            return 200, live.Unparseable(raw)
+        return svc(method, url, headers, data, timeout)
+    return runner.cmd_run(ns, client_factory=lambda: live.Client(token="t", transport=transport, sleep=lambda s: None))
+
+
+def test_an_unparseable_body_is_kept_raw_in_the_transcript_only(tmp_path, capsys):
+    led = canaries.Ledger()
+    c = led.new("raw body")
+    assert _run_unparseable(tmp_path, f"<html>{c} not json") == 4    # unjudgeable: the halt, as before
+    line = _transcript(tmp_path, 1)[0]
+    assert line["reply"] is None and c in line["raw_body"] and line["raw_truncated"] is False
+    _prove_private(tmp_path, capsys, led, also_absent_from_results=(c,))
+
+
+def test_a_long_unparseable_body_is_cut_to_the_cap(tmp_path, capsys):
+    assert _run_unparseable(tmp_path, "x" * (live.RAW_BODY_CAP + 50)) == 4
+    line = _transcript(tmp_path, 1)[0]
+    assert len(line["raw_body"]) == live.RAW_BODY_CAP and line["raw_truncated"] is True
+
+
+def test_control_a_parsed_body_has_no_raw_text(tmp_path, capsys):
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")], chat_body={"response": "I don't know."}) == 0
+    line = _transcript(tmp_path, 1)[0]
+    assert line["raw_body"] is None and line["raw_truncated"] is False
+
+
+def test_a_resumed_case_writes_its_next_attempt_and_the_halt_points_at_it(tmp_path, capsys):
+    case = _case(1, "who founded Quillmere?")
+    seal = checks.build_manifest([case], "t")["set_sha256"]
+    (tmp_path / "o").mkdir(mode=0o700)
+    marker = {"case_id": "h-1", "origin": "sealed", "family": "c", "label": "t", "seal": seal,
+              "user": "demo_ztest_0000abcd", "status": "in_progress", "turns": [], "checks": [], "cleanup": {}}
+    runner._private_write(tmp_path / "o" / "results.jsonl", json.dumps(marker) + "\n", append=True)
+    assert _run(tmp_path, [case], chat_body={"response": "I've added it to your shopping list."}) == 4
+    line = _transcript(tmp_path, 1)[0]
+    assert (line["case_id"], line["attempt"], line["turn"]) == ("h-1", 2, 0)
+    d = _halted(tmp_path)["halt_detail"]
+    assert (d["attempt"], d["turn"]) == (2, 0)
+
+
+def test_control_a_first_attempt_is_attempt_1(tmp_path, capsys):
+    assert _run(tmp_path, [_case(1, "who founded Quillmere?")],
+                chat_body={"response": "I've added it to your shopping list."}) == 4
+    assert _transcript(tmp_path, 1)[0]["attempt"] == 1 and _halted(tmp_path)["halt_detail"]["attempt"] == 1
