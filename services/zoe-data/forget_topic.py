@@ -1093,6 +1093,125 @@ async def nothing_saved_floor(svc: Any, user_id: str, words: str, *, rows: Optio
     return ""
 
 
+# -- a name plus other words: the ONE row it can only mean (#3156) ------------------------------------------------------------------
+# "forget what I said about Orlith saving" routes as an ENTITY forget of the whole phrase, which no row holds. When the phrase splits
+# into a leading NAME and other content words, and exactly ONE of the member's own approved, not-forgotten rows names that person
+# AND says one of those words (by inflection: saving = saves = saved), that row is what they mean: it goes through the one row forget
+# every screen uses (``memory_space.forget_row``). Zero or two-plus such rows, or no content word left: nothing is deleted and the
+# truth floor above answers. A wrong delete is worse than a miss: when in doubt it misses honestly.
+
+#: words after a name that never make it match a row by themselves: verb particles ("saving UP") on top of the topic stop words
+_PARTICLES = frozenset("up out down off on in over away back around along through into onto".split())
+
+
+def _inflect(word: str) -> str:
+    """The forget code's inflectional stem (``memories_voice._stem``: plan/plans/planned, save/saves/saved/saving). Pure."""
+    from memories_voice import _stem as voice_stem
+
+    return voice_stem(word)
+
+
+def _content_stems(text: str) -> set:
+    out = set()
+    for w in re.findall(r"[a-z][a-z'-]*", (text or "").lower().replace("’", "'")):
+        w = re.sub(r"'s?$", "", w)
+        if len(w) >= 3 and w not in _STOP and w not in _PARTICLES and _stem(w) not in _STOP:
+            out.add(_inflect(w))
+    return out
+
+
+def split_reworded(name: str) -> Optional[tuple]:
+    """An entity-forget name that is a NAME followed by other words, split into ``(lead, content stems)``: ``("Orlith", {"sav"})`` of
+    "Orlith saving up". The lead is the run of capitalised words it starts with and passes as a name on its own
+    (``person_extractor._looks_like_person_name``); the rest keeps only content words (stop words and particles never count). None for
+    a possessive ("Marlo's savings": ``forget_reworded``'s), a bare or all-capitalised name, a lower-case phrase (no lead can be told
+    apart) or a rest of stop words and particles only. Pure."""
+    if is_possessive_thing(name):
+        return None
+    toks = _WORD_RE.findall((name or "").replace("’", "'"))
+    run = []
+    for t in toks:
+        if not t[0].isupper() or _stem(t) in _STOP or "'" in t:
+            break
+        run.append(t)
+    rest = toks[len(run):]
+    if not run or not rest:
+        return None
+    lead = " ".join(run)
+    try:
+        from person_extractor import _looks_like_person_name
+
+        if not _looks_like_person_name(lead):
+            return None
+    except Exception:  # noqa: BLE001 - the validator unavailable: never guess a name
+        return None
+    stems = _content_stems(" ".join(rest))
+    return (lead, frozenset(stems)) if stems else None
+
+
+def reworded_candidates(user_id: str, lead: str, stems: frozenset, rows: list) -> list:
+    """The member's own APPROVED rows naming ``lead`` (``rows_naming``) whose text, own words or retired quote also hold one of
+    ``stems``. Pure."""
+    out = []
+    for r in rows_naming(user_id, lead, rows, statuses=("approved",)):
+        have: set = set()
+        for s in _row_texts(r):
+            have |= _content_stems(s)
+        if have & stems:
+            out.append(r)
+    return out
+
+
+async def forget_reworded_name(svc: Any, user_id: str, name: str, rows: list) -> Optional[str]:
+    """The entity forget of ``name`` matched no row by the whole phrase (``rows``: the listing it read). When ``split_reworded`` splits
+    it and exactly ONE candidate row (``reworded_candidates``, not forgotten) is left, that row is forgotten through
+    ``memory_space.forget_row`` and the confirmed reply is returned; a forget that did not finish says so (``UNFINISHED_REPLY``), a
+    curated row is left (``memories_voice.CURATED_REPLY``). No stored candidate but exactly ONE recent turn of the member's that names
+    the lead and says one of the words (said, not filed yet): its late capture is walled by the entity forget's own 300 s tombstone on
+    the LEAD, and the reply is ``CANT_TELL_REPLY`` (nothing was removed). None otherwise: nothing changed, the caller's floor answers.
+    Never raises."""
+    split = split_reworded(name)
+    if split is None:
+        return None
+    lead, stems = split
+    try:
+        import memory_tombstones
+        import provenance_answers as pa
+
+        cands = await _spend(None, len(rows), reworded_candidates, user_id, lead, stems, list(rows))
+        cands = await pa._drop_forgotten(user_id, cands, pa._row_words) if cands else []
+        turns = [t for t in _turns_naming(user_id, lead) if stems & _content_stems(t.text)]
+        turns = await pa._drop_forgotten(user_id, turns, lambda t: t.text) if turns else []
+    except Exception as exc:  # noqa: BLE001 - nothing is deleted on a read that failed; the floor then says it could not check
+        logger.info("forget_topic: reworded name unreadable (%s)", type(exc).__name__)
+        return None
+    if len(cands) != 1:
+        if not cands and len(turns) == 1:
+            memory_tombstones.add(user_id, lead)
+            logger.info("forget_topic: user=%s reworded_name turn_walled=1", user_id)
+            return CANT_TELL_REPLY
+        if cands:
+            logger.info("forget_topic: user=%s reworded_name candidates=%d (nothing removed)", user_id, len(cands))
+        return None
+    try:
+        import memory_space
+
+        outcome = await memory_space.forget_row(user_id, cands[0].id, svc=svc)
+    except Exception as exc:  # noqa: BLE001 - half done: the parked plan finishes it, the reply never says "forgotten"
+        logger.warning("forget_topic: reworded name forget failed (%s)", type(exc).__name__)
+        return UNFINISHED_REPLY
+    if outcome == "protected":
+        import memories_voice
+
+        return memories_voice.CURATED_REPLY
+    if outcome != "forgotten":
+        return None
+    if turns:
+        memory_tombstones.add(user_id, lead)        # the turn it came from may still be filing a twin: walled like a bare name
+    logger.info("forget_topic: user=%s reworded_name forgotten=1", user_id)
+    return f"Okay — I've forgotten 1 thing about {name}."
+
+
 def reply(res: Result, topic: str) -> str:
     """The honest sentence for a ``Result``."""
     if res.store_down and getattr(res, "walk_incomplete", False):

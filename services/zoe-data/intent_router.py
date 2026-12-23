@@ -5521,6 +5521,12 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 if _as_topic is not None:
                     return _as_topic + _cascade + _forget_permanence_note()
             else:
+                # a name followed by other words ("Orlith saving up", #3156): the ONE row of the member's naming that person and
+                # saying one of those words goes through the row forget; zero or several: nothing removed, the floor below answers
+                _one = await forget_topic.forget_reworded_name(svc, user_id, name, rows)
+                if _one is not None:
+                    return (_one + _cascade + _forget_permanence_note()
+                            + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))
                 # a TRUE name: the erasure above is main's, unchanged; only the reply is checked against recall - what it serves
                 # the member about that name in other words is read back (never erased), and "nothing saved" only when it serves nothing
                 _back = await forget_topic.read_back(svc, user_id, name)

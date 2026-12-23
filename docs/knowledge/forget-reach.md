@@ -171,6 +171,21 @@ word-match sweep also removes their reworded siblings (with their history and so
 read as "nothing served" (the forget path searches with `strict=True`). A true name keeps the strict entity forget; when it
 matches nothing its reply is checked against recall the same way, and so is the voice "forget that I ..." (`memories_voice`). Pinned by `services/zoe-data/tests/test_forget_reworded_entity.py`.
 
+## A name plus other words, and the truth floor (2026-12-23, #3156)
+
+What happened, by shape (invented wording): "my neighbour Orlith is secretly saving for a wooden boat" was stored in Zoe's words;
+"forget what I said about Orlith saving up" routed as an ENTITY forget of the whole phrase, which no row holds, and recall ranked the
+row past its near bar (squared L2 about 0.93), so the reply was "I don't have anything saved about Orlith saving up" while the row
+stayed served. Now: (1) every "nothing saved" reply of the chat forget first asks `forget_topic.nothing_saved_floor`; a
+not-forgotten row of the member's own, or a recent turn of theirs, naming the leading part of the words gets one fixed sentence
+(could not tell which memory, nothing removed, the Memories page), never "nothing saved". (2) A non-possessive name followed by
+content words forgets the ONE approved row naming that person and holding one of those words (inflection-stemmed; particles like
+"up" never count) through the row forget (`memory_space.forget_row`); zero or several such rows remove nothing. Said but not filed
+yet: a 300 s tombstone on the person's name walls the late capture; its cost is that any other write naming that person in those
+300 s is dropped too (the bare-name wall, without the durable ledger entry). Still open: the topic forget's every-word rule ("my
+neighbour saving up" misses honestly), and a capture slower than 300 s. Pinned by `tests/test_forget_nothing_saved_floor.py` and
+`tests/test_forget_reworded_name_one_row.py`.
+
 ## Calendar events (2026-12-13)
 
 - **Member erase** (`calendar_forget.forget_user`): the member's events that are theirs alone are deleted with their attendees and

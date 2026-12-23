@@ -36,6 +36,8 @@ A = "member-fx-reworded-a"
 B = "member-fx-reworded-b"
 SAID = "my neighbour Orlith is secretly saving for a wooden boat"
 STORED = "User's neighbour Orlith is secretly saving for a wooden boat"
+#: names Orlith and shares no other word with the forget: the one-row forget (test_forget_reworded_name_one_row) never takes it
+BEES = "User's neighbour Orlith keeps bees on the shed roof"
 ASK = "forget what I said about Orlith saving up"
 ENTITY_NOTHING = "I don't have anything saved about Orlith saving up."
 TOPIC_NOTHING = "I couldn't find anything saved about that, so nothing was changed."
@@ -49,13 +51,13 @@ def _say(text: str, user: str = A) -> str:
 
 
 def _quotes_nothing(reply: str) -> bool:
-    return not any(w in reply.lower() for w in ("boat", "wooden", "secretly", "library"))
+    return not any(w in reply.lower() for w in ("boat", "wooden", "secretly", "library", "bees", "shed"))
 
 
 # ── the reproduction: the entity path ─────────────────────────────────────────────────────────────────────────────────────────────
 
 def test_the_reworded_entity_forget_says_it_cannot_tell_and_removes_nothing(svc):
-    _seed(svc, "r-boat", STORED, dist=FAR, source_excerpt=SAID)
+    _seed(svc, "r-boat", BEES, dist=FAR)
     reply = _say(ASK)
     assert reply.startswith(forget_topic.CANT_TELL_REPLY), reply
     assert "anything saved" not in reply and _quotes_nothing(reply), reply
@@ -94,20 +96,20 @@ def test_another_members_row_never_counts(svc):
 
 def test_the_members_own_row_is_the_control_for_owner_scope(svc):
     _seed(svc, "r-b-boat", STORED, owner=B, dist=FAR, visibility="family")
-    _seed(svc, "r-a-boat", STORED, owner=A, dist=FAR)
+    _seed(svc, "r-a-boat", BEES, owner=A, dist=FAR)
     assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
 
 
 def test_a_row_naming_something_already_forgotten_never_counts(svc, monkeypatch):
     monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)
     asyncio.run(memory_forgotten.add(A, "Orlith"))                     # forgotten earlier; this row was left behind
-    _seed(svc, "r-left", STORED, dist=FAR)
+    _seed(svc, "r-left", BEES, dist=FAR)
     assert _say(ASK).startswith(ENTITY_NOTHING)
 
 
 def test_the_same_row_without_the_ledger_entry_is_the_control(svc, monkeypatch):
     monkeypatch.setenv(memory_forgotten.SALT_ENV, LEDGER_SALT)
-    _seed(svc, "r-left", STORED, dist=FAR)
+    _seed(svc, "r-left", BEES, dist=FAR)
     assert _say(ASK).startswith(forget_topic.CANT_TELL_REPLY)
 
 
