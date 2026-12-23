@@ -14,6 +14,7 @@ No verdict, and no scorecard, is produced when the sealed set does not match the
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import datetime as dt
 import json
@@ -329,7 +330,8 @@ def run_case(case: dict[str, Any], cli, user: str) -> dict[str, Any]:
         except HouseholdWriteSuspected as exc:        # the halting turn: pointed at by its index, never its text
             _block_at_halt(_RUN)                      # FIRST, as at every halt: no stop may land before it is kept
             _window("halt-annotate")
-            exc.detail = {**(exc.detail or {}), "turn": n}
+            exc.detail = {**(exc.detail or {}), "case_id": case["id"], "label": _TRANSCRIPT["label"],
+                          "attempt": _TRANSCRIPT["attempt"], "turn": n}      # (case, label, attempt, turn): its line
             raise
         turns.append({"tag": tag, "ms": t.ms, "error": t.error, "at": t.at,
                       "overlap_possible": t.overlap_possible, "reply": t.reply, "ui": list(t.ui),
@@ -514,13 +516,17 @@ def halt_codes(detail: Any) -> dict[str, Any] | None:
             "sentence": si if type(si) is int and si >= 0 else None,
             "action_field": detail.get("action_field") if detail.get("action_field") in live.ACTION_FIELDS else None,
             "action": detail.get("action") if detail.get("action") in checks.WRITE_UI else None,
+            "case_id": detail.get("case_id") if isinstance(detail.get("case_id"), str)
+            and CASE_ID_RE.match(detail["case_id"]) else None,
+            "label": safe_label(detail["label"]) if detail.get("label") is not None else None,
+            "attempt": detail.get("attempt") if type(detail.get("attempt")) is int and detail["attempt"] >= 1 else None,
             "turn": detail.get("turn") if type(detail.get("turn")) is int and detail["turn"] >= 0 else None}
 
 
 #: the private transcript's file name, in the run directory: written by `transcript` ONLY, read by NOTHING here
 TRANSCRIPT = "transcript.jsonl"
 #: where this process's transcript goes (the run's results file, its held notes), and whether a line failed this case
-_TRANSCRIPT: dict[str, Any] = {"out": None, "held": None, "failed": False}
+_TRANSCRIPT: dict[str, Any] = {"out": None, "held": None, "failed": False, "attempt": 1, "label": None}
 
 
 def transcript(case_id: Any, turn: int, tag: str, received: dict) -> None:
@@ -534,8 +540,17 @@ def transcript(case_id: Any, turn: int, tag: str, received: dict) -> None:
     out, held = _TRANSCRIPT["out"], _TRANSCRIPT["held"]
     if out is None or held is None:
         return
-    line = {"case_id": case_id, "turn": turn, "tag": tag, **received}
-    if not _write_record(held, "transcript", Path(out).parent / TRANSCRIPT, json.dumps(line, default=str) + "\n"):
+    text = None
+    with catch_unexpected() as u:                # BUILDING the line is guarded too: whatever it raises (a recursion
+        line = {"case_id": case_id, "label": _TRANSCRIPT["label"], "attempt": _TRANSCRIPT["attempt"], "turn": turn,
+                "tag": tag, **received}
+        text = json.dumps(line, default=str) + "\n"     # on a deep action field, a value error, a type error, no
+    if text is None:                             # memory) it is transcript_not_written and the turn is still judged
+        held.setdefault("unrecorded", []).append({"record": "transcript", "error": u.caught or "other",
+                                                  "code": "record_not_written"})
+        say(f"NOT RECORDED [record_not_written]: the transcript record: {reason_text('record_not_written')}", err=True)
+        _TRANSCRIPT["failed"] = True
+    elif not _write_record(held, "transcript", Path(out).parent / TRANSCRIPT, text):
         _TRANSCRIPT["failed"] = True
 
 
@@ -1096,7 +1111,7 @@ def cmd_run(a, client_factory: Callable[[], Any] | None = None) -> int:
                 final = _finish(held, mode, st)
             finally:
                 _RUN = None
-                _TRANSCRIPT.update(out=None, held=None, failed=False)
+                _TRANSCRIPT.update(out=None, held=None, failed=False, attempt=1, label=None)
     if st.foreign is not None:
         raise st.foreign
     return final
@@ -1425,7 +1440,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
         return cmd_plan(todo, man)
     out = Path(a.out) / "results.jsonl"
     held["out"] = out
-    _TRANSCRIPT.update(out=out, held=held)       # this run's private transcript, beside its results (cmd_run clears it)
+    # this run's private transcript, beside its results (cmd_run clears it); its label, as every record shows it (a run
+    # with no --label has the default, so the key is never missing)
+    _TRANSCRIPT.update(out=out, held=held, label=safe_label(a.label))
     done = set()
     try:
         resumed = _resume(a, man, held, out)     # read-modify-write under the results file's ONE lock
@@ -1484,7 +1501,9 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
             refuse("live_off_switch", "stopping the run")
             return LIVE_REFUSED
         before = dict(getattr(cli, "sent", {}))        # the request counter, for this case's own counts
-        _TRANSCRIPT["failed"] = False
+        # this case's attempt: 1 + its earlier attempts in this label (each wrote an in_progress marker), so a resumed
+        # case's transcript lines never repeat (case id, attempt, turn)
+        _TRANSCRIPT.update(failed=False, attempt=1 + held.get("attempts", {}).get(c["id"], 0))
         user = cli.new_user()
         with live.lane_lock():
             if not live.wait_for_quiet(log=say):
@@ -1583,6 +1602,9 @@ def _resume(a, man: dict, held: dict, out: Path) -> "set | int":
         # a resume must never mix results of two sealed sets against live Zoe: refuse before any user or request
         refuse("results_other_set", f"{foreign} earlier result(s) in the --out directory; use a new --out directory")
         return SEAL_REFUSED
+    shown = safe_label(a.label)                  # ONE normalisation: the key the transcript and halt_detail use
+    held["attempts"] = collections.Counter(r.get("case_id") for r in old if safe_label(r.get("label")) == shown
+                                           and r.get("status") == "in_progress")
     return {r["case_id"] for r in old if r.get("label") == a.label
             and r.get("status") not in ("in_progress", "interrupted_write")}
 
