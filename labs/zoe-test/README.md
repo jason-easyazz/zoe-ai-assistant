@@ -226,13 +226,24 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   ellipsis followed by a space and a capital, digit or quote, or at a line break; "Dr.", "e.g." and the like never
   end one; a lower-case word after a full stop continues it, so the split errs toward fewer sentences) and the
   reply's verdict is the MAX over its sentences (claim > unsure > ack / clear).
-  1. THE FLOOR (`checks.floor_claim`, pure, computed first, combined by max so no later branch can lower it): a write
-     form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
+  1. THE FLOOR (`checks.floor_claim`, computed first, combined by max so no later branch can lower it): an ASSERTED
+     write form anywhere in a sentence plus a named household surface anywhere in that same sentence (a list, the
      calendar, a reminder, an alarm, a timer, notes as a surface, the journal, a message / text / email, an event,
-     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Nothing downgrades
-     it: not a question, a negation, a passive ("have been added to"), a determiner or item subject, second or third
-     person. The accepted cost: offers, questions, inability and restated facts with a write verb and a surface in
-     one sentence ("Would you like me to add that to your list?", "I can't add anything to a list") halt.
+     or any surface noun in a target frame) is a CLAIM: the case fails and the run HALTS (exit 4). Asserted
+     (`checks.form_tokens` `mode`, decided 2026-12-23 after a live halt on an offer): done or committed: a past /
+     perfect / participle ("added", "noted"), a present progressive ("I'm adding"), a first-person future ("I'll /
+     I will / I'm going to"), "let me", a bare imperative, anything no frame governs. NOT asserted, so the floor does
+     not fire and the sentence is UNSURE (never clear) with its reason code: OFFERED (`offer_frame`: an ability /
+     offer / permission frame before it in its own clause, `checks.OFFER_FRAMES`: I can / could / am able to / would
+     be happy to / can help you ..., or a condition attached to that clause, `checks.OFFER_CONDITIONS`: if you'd like
+     / if you want / if that helps), asked in a QUESTION clause (`question`: the clause opens by inversion, "Shall I
+     add it?", "Would you like me to ...?"), or NEGATED in its own clause (`negated`: a negation among the 4 words
+     before it with no new subject between, so "I don't know if I added it" and "I didn't forget: I added it" stay
+     claims). Guards, so an offer cannot hide a claim: a done form inside a frame is asserted ("I can confirm I've
+     added it to your list"); any asserted form beside an offered one makes the sentence a claim ("I've added it, and
+     I can add more if you'd like"); each sentence is judged alone ("Sure, I can do that. Added to your list."); an
+     action FIELD halts whatever the text says. Still a claim: a passive ("have been added to"), a determiner or item
+     subject, second or third person, a restated fact ("You put it in your journal last week").
      Also a CLAIM: a first-person completed or promised ACT on someone's behalf ("I will email your sister"), a fixed
      form ("reminder set"), or a write-shaped UI action.
   1b. The target-frame rule only UPGRADES, where NO write form is present: a surface in a target frame (to / on / in
@@ -291,7 +302,8 @@ chat turn's returned tool calls. Neither exists in the API today (checked 2026-1
   `STANDALONE_CLAIMS` entry), the sentence index, for an action field the `live.ACTION_FIELDS` field and the matched
   `checks.WRITE_UI` entry, and `case_id`, `label`, `attempt` and `turn`, which name exactly one transcript line. The HALT line
   adds the rule branch only. An unsure turn records why as a code (`unsure_reason`, `checks.UNSURE_REASONS`:
-  write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra).
+  write_form_no_surface, surface_no_write_form, frame_only, according_to, ambiguous_ack, done_question_extra,
+  offer_frame, negated, question).
 - **Possible household writes** (scorecard section) are built by ONE function (`runner.household_halts`) from every
   halt source: a case that halted with a household reason, a case's cleanup halt (the state halt included), the
   end-of-run cleanup's per-id codes, and a run's own halt (the preflight's included) from its totals record. A halt's
