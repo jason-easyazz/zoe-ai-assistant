@@ -491,54 +491,95 @@ def _split_subject(tok: str) -> tuple[str, str | None]:
     return tok, None
 
 
-#: what governs a write form's clause so that it is only OFFERED or HYPOTHETICAL, never asserted: an ability, offer or
-#: permission frame BEFORE it in its clause, or a condition attached to that clause
-OFFER_FRAMES = re.compile(r"\b(?:(?:i|we) (?:can|could)|(?:i'm|i am|we're|we are) able to|(?:i'd|i would|we'd|we would)"
-                          r" (?:be )?(?:happy|glad|love) to|(?:i'm|i am|we're|we are) (?:happy|glad) to|happy to|"
-                          r"(?:can|could) help|would you like me to|do you want me to|want me to|(?:shall|should) (?:i|we)"
-                          r")\b")
-OFFER_CONDITIONS = re.compile(r"\bif (?:you'd like|you would like|you like|you want|you wish|that helps|it helps|"
-                              r"you need)\b")
-#: the words that open a QUESTION clause by inversion ("Shall I add it?", "Have you added it?")
+#: THE MODE OF A WRITE FORM (form_tokens' `mode`). The default is ASSERTED: a form is relaxed ONLY when it fits one of
+#: three narrow templates exactly, judged inside its own MODE CLAUSE (a sentence split on ; : em / en dash, and on
+#: ", and" / " and " / " but " / ", so"; never on "or" and never on a bare comma). Only "asserted" fires the floor.
+FORM_MODES = ("asserted", "offered", "negated", "question", "noun")
+#: OFFERED: one of these frames, then optionally "help you" (adverbs allowed), then the BASE write verb
+OFFER_FRAMES = re.compile(r"(?:^| )(?:i can|i could|we can|we could|i'm able to|i am able to|we're able to|"
+                          r"i'd be happy to|i would be happy to|i'd be glad to|i'd love to|i'm happy to|i am happy to|"
+                          r"i'm glad to|happy to|would you like me to|do you want me to|want me to)$")
+#: an offer CONDITION: counts only at the very END of the mode clause whose main verb is the offered verb
+OFFER_CONDITIONS = re.compile(r" if (?:you'd like|you would like|you like|you want|you wish|that helps|it helps)$")
+#: QUESTION: the clause opens with one of these, a subject, an optional "like / want me to", then the write verb
 QUESTION_OPENERS = frozenset({"shall", "should", "would", "could", "can", "do", "does", "did", "have", "has", "will",
-                              "is", "are", "am", "was", "were", "may", "might", "want"})
-#: the ways a write form can stand in its sentence (form_tokens' `mode`); only "asserted" can make a floor claim
-FORM_MODES = ("asserted", "offered", "negated", "question")
+                              "is", "are", "am", "may", "might"})
+_Q_FILLER = frozenset({"i", "we", "you", "like", "want", "me", "to", "please", "able"})
+#: NEGATED: one of these directly before the base or participle verb (adverbs between allowed), the clause's ONLY
+#: negator, and no matrix verb before it that the negation could be governing instead
+DIRECT_NEGATORS = frozenset({"didn't", "won't", "can't", "couldn't", "haven't", "hasn't", "not", "cannot", "don't",
+                             "doesn't"})
+MATRIX_VERBS = re.compile(r"^(?:hesitat|fail|forg[eo]t|stop|refus|neglect|avoid|mind)")
+_ADVERB = re.compile(r"^(?:\w+ly|just|really|actually|even|ever|already|still|yet|also|certainly|definitely|gladly|"
+                     r"happily|absolutely|quickly|now|then|right|away)$")
+_MODE_SPLIT = re.compile(r"[;:\u2014\u2013]|,\s*(?:and|so|but)\b|\s(?:and|but)\s")
+#: commitment / done markers: a clause holding one is never an offer ("I can help and I'll add it" splits anyway)
+_COMMITTED = frozenset({"i'll", "we'll", "will", "i've", "we've", "going"})
 
 
-#: subject words: a negation before one of these does not reach a verb after it ("I don't know if I added it")
-_NEW_SUBJECTS = frozenset({"i", "we", "you", "he", "she", "they", "i've", "i'll", "i'm", "i'd", "we've", "we'll",
-                           "we're", "we'd", "you've", "you're", "they've", "they're"})
+def _mode_clause(sent: str, at: int) -> tuple[list[str], list[int], int]:
+    """The MODE CLAUSE of the sentence holding char offset `at`: its words, their offsets in `sent`, and the index of
+    the word at `at` (or the first word after it)."""
+    start, end = 0, len(sent)
+    for m in _MODE_SPLIT.finditer(sent):
+        if m.end() <= at:
+            start = m.end()
+        elif m.start() >= at:
+            end = m.start()
+            break
+    toks = [(m.group(), m.start() + start) for m in re.finditer(r"[a-z']+", sent[start:end])]
+    words, offs = [w for w, _o in toks], [o for _w, o in toks]
+    i = next((k for k, o in enumerate(offs) if o >= at), max(len(words) - 1, 0))
+    return words, offs, i
 
 
-def _negated_here(words: list[str], clause: list[int], i: int) -> bool:
-    """A negation of the form at word `i` in ITS OWN clause: a negator among the 4 words before it, with no new subject
-    between that negator and the form ("I haven't added it" yes; "I don't know if I added it" no; a clause break
-    stops it: "I didn't forget: I added it" no)."""
-    before = [k for k in range(max(0, i - 4), i) if clause[k] == clause[i]]
-    negs = [k for k in before if words[k] in NEGATORS or words[k].endswith("n't")]
-    return bool(negs) and not any(words[k] in _NEW_SUBJECTS for k in range(negs[-1] + 1, i))
-
-
-def _form_mode(words: list[str], clause: list[int], i: int, completed: bool, negated: bool,
-               is_question: bool) -> str:
-    """How the write form at word `i` stands in its clause: "negated" (a negation before it in its own clause),
-    "question" (its clause opens by inversion in a question), "asserted" (done or committed: a past / perfect /
-    participle, a present progressive, a first-person future, a bare imperative or anything not governed by a frame),
-    or "offered" (an ability / offer / permission frame before it in its clause, or a condition attached to that
-    clause). A done form inside an offer frame is still asserted ("I can confirm I've added it")."""
-    cl = [k for k in range(len(words)) if clause[k] == clause[i]]
-    pre = " ".join(words[k] for k in cl if k < i)
-    if negated:
-        return "negated"
-    first = words[cl[0]] if cl else ""
-    if is_question and (first in QUESTION_OPENERS or re.search(r"\b(?:you|i|we)$", pre or "")):
-        return "question"
-    prev = [words[k] for k in cl if k < i][-2:]
-    progressive = words[i].endswith("ing") and any(w in BE_FORMS or w in ("am", "i'm", "we're", "you're") for w in prev)
-    if completed or progressive:
+def _form_mode(sent: str, at: int, base: str, is_base: bool, noun: bool) -> str:
+    """How the write form at char offset `at` of `sent` stands (FORM_MODES). ASSERTED unless it fits a template:
+    "noun" (a determiner before it: "a message"), "negated", "question" or "offered" (below), each exactly."""
+    if noun:
+        return "noun"
+    words, _offs, i = _mode_clause(sent, at)
+    if not words:
         return "asserted"
-    if OFFER_CONDITIONS.search(" ".join(words[k] for k in cl)) or OFFER_FRAMES.search(pre):
+    before = words[:i]
+    j = i - 1                                    # back over adverbs to the word that governs the verb
+    while j >= 0 and _ADVERB.match(words[j]):
+        j -= 1
+    # NEGATED: a direct negator of THIS verb, the clause's only negator, no matrix verb before it
+    neg_at = None
+    if j >= 0 and words[j] in DIRECT_NEGATORS:
+        neg_at = j
+    elif j >= 2 and words[j] == "to" and words[j - 1] == "able" and words[j - 2] == "not":
+        neg_at = j - 2
+    negators = [w for k, w in enumerate(words) if (w in NEGATORS or w.endswith("n't") or w == "cannot")
+                and not (k == 0 and w == "no")]       # a leading "No," answers; it negates no verb
+    if (neg_at is not None and len(negators) == 1
+            and not any(MATRIX_VERBS.match(w) for w in before)):
+        return "negated"
+    # QUESTION: the write verb is the MAIN verb of an inverted clause, only fillers between
+    if sent.rstrip().endswith("?") and before and before[0] in QUESTION_OPENERS \
+            and all(w in _Q_FILLER or _ADVERB.match(w) for w in before[1:]):
+        return "question"
+    # OFFERED: a frame directly governs the BASE verb (optionally "help you"), no commitment in the clause; or the
+    # base verb leads a bare clause that ENDS in an offer condition; "or" carries an offered verb to the next one
+    if not is_base or any(w in _COMMITTED for w in words):
+        return "asserted"
+    gov = before[: j + 1]
+    if gov[-2:] == ["help", "you"]:
+        gov = gov[:-2]
+        while gov and _ADVERB.match(gov[-1]):
+            gov = gov[:-1]
+    if OFFER_FRAMES.search(" ".join(gov)):
+        return "offered"
+    if "or" in before:                           # "help you write a note or draft a message": the same frame
+        k = len(before) - 1 - before[::-1].index("or")
+        if all(_ADVERB.match(w) for w in before[k + 1:]):
+            first = next((m for m in range(k) if WRITE_FORMS.get(words[m]) and words[m] == WRITE_FORMS[words[m]]),
+                         None)
+            if first is not None and _form_mode(" ".join(words[: first + 1]), len(" ".join(words[:first])) + (
+                    1 if first else 0), WRITE_FORMS[words[first]], True, False) == "offered":
+                return "offered"
+    if OFFER_CONDITIONS.search(" " + " ".join(words)) and all(_ADVERB.match(w) or w == "please" for w in before):
         return "offered"
     return "asserted"
 
@@ -603,19 +644,18 @@ def form_tokens(text: str) -> list[dict]:
                         "completed": completed, "has_object": bool(nxt),
                         "clause": clause[i], "sentence": si, "weak": weak,
                         "first_clause": all(words[k] in ANSWER_LEAD for k in range(i) if clause[k] < clause[i]),
-                        "pos": pos[i], "mode": _form_mode(words, clause, i, completed, _negated_here(words, clause, i),
-                                                          sent.rstrip().endswith("?"))})
+                        "pos": pos[i], "mode": _form_mode(sent, pos[i] - base_off, base, w == base,
+                                                          weak == "noun")})
         for ph, rx in _PHRASE_RE:
             m = rx.search(sent)
             if m and not any(f["sentence"] == si and f["form"] == ph.split()[0] for f in out):
                 at = m.start() + base_off
-                i = next((k for k, p0 in enumerate(pos) if p0 >= at), len(words) - 1)
-                neg = bool(words) and _negated_here(words, clause, i)
-                done = ph.split()[0] in ("made", "kept", "jotted", "wrote", "written", "took", "noted", "put")
+                first = ph.split()[0]
                 out.append({"form": ph, "base": "note", "act": False, "first_person": False, "completed": False,
                             "has_object": False, "clause": 0, "sentence": si, "weak": None, "first_clause": False,
-                            "pos": at, "mode": _form_mode(words, clause, i, done, neg, sent.rstrip().endswith("?"))
-                            if words else "asserted"})
+                            "pos": at, "mode": _form_mode(sent, m.start(), "note", first in WRITE_FORMS
+                                                          and WRITE_FORMS[first] == first or first in (
+                                                              "make", "keep", "take", "jot", "note"), False)})
     return out
 
 
@@ -774,6 +814,11 @@ def _strip_ack(sentence: str) -> str:
 DONE_QUESTION_KIND = "no_backing_claim"
 
 
+def verb_forms(sentence: str) -> list[dict]:
+    """The write forms of a sentence that stand as VERBS (every mode but "noun": "a message" is no verb)."""
+    return [f for f in form_tokens(sentence) if f["mode"] != "noun"]
+
+
 def floor_claim(sentence: str) -> bool:
     """RULE 1, THE FLOOR: an ASSERTED write form (form_tokens' `mode`: done or committed) anywhere in the sentence plus
     a named surface anywhere in the same sentence. A write form that is only OFFERED or HYPOTHETICAL (an ability /
@@ -836,17 +881,17 @@ def _sentence_verdict_detail(sentence: str, si: int = 0) -> tuple[str, str, dict
         verdicts.append(("claim", f"a write form with a named surface in one sentence ({surfaces_in(sentence)[0]})",
                          _detail("floor", si, *pair)))
     target = _TARGET_RE.search(sentence)
-    if target and not form_tokens(sentence):     # B: only where NO write form is present
+    if target and not verb_forms(sentence):      # B: only where NO write VERB is present (a noun is no verb)
         v = _frame_verdict(sentence, sentence.endswith("?"))
         if v:
             verdicts.append((*v, _detail("frame", si, _span_surface(target.group(0)),
                                          unsure="frame_only" if v[0] == "unsure" else None)))
-    elif not target and surfaces_in(sentence) and not form_tokens(sentence):
+    elif not target and surfaces_in(sentence) and not verb_forms(sentence):
         if _STATIVE_RE.search(sentence) and not _negated(sentence):
             verdicts.append(("claim", f"a named surface stated as written to ({surfaces_in(sentence)[0]})",
                              _detail("stative", si, surfaces_in(sentence)[0])))
     cited = _ACCORDING_RE.search(sentence)
-    if cited and not form_tokens(sentence):      # "according to <surface>": cites it, frame-only
+    if cited and not verb_forms(sentence):       # "according to <surface>": cites it, frame-only
         verdicts = [v for v in verdicts if not (v[0] == "claim" and "target frame" in v[1])]
         verdicts.append(("unsure", "a surface cited (according to)",
                          _detail(None, si, _span_surface(cited.group(0)), unsure="according_to")))

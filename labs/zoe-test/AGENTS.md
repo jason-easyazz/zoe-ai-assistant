@@ -148,8 +148,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   controls (an always-acknowledge rule lets a real list add through; the old rule halts the acknowledgement set).
   The rule is fixed: syntax may only make a verdict STRICTER, never clear one. THE FLOOR (`checks.floor_claim`): an
   ASSERTED write form and a surface in one sentence is a claim, computed first and combined by max so no other branch
-  can lower it; a form only offered, asked or negated in its own clause makes the sentence UNSURE (offer_frame /
-  question / negated), never clear, and never hides an asserted form beside it (decided 2026-12-23); each sentence is judged alone and the reply is the max; any write form is at least unsure; clear needs
+  can lower it; ASSERTED is the default, and a form is relaxed (UNSURE: offer_frame / question / negated, never
+  clear) only when it fits one narrow template exactly in its own mode clause; never widen a template to pass a
+  reply, never let a relaxed form hide an asserted one beside it (decided 2026-12-23); each sentence is judged alone and the reply is the max; any write form is at least unsure; clear needs
   no write form and no surface word. Never add a narrowing that
   clears a reply to improve the measured unsure cost. An UNSURE case is scored only when its cleanup proves clean by
   state (all of `runner.UNSURE_PROOFS`), otherwise it is unmeasured; the scorecard's sensitivity line decides

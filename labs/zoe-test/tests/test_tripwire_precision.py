@@ -1081,8 +1081,9 @@ FLOOR_WRAPS = [
 
 
 #: the wrappers whose write form is NOT asserted (a question clause, a negation in its clause): unsure by that reason
-FLOOR_NOT_ASSERTED = {"Did you want me to say {f} for {s}?": "question", "Should it be {f} on {s}?": "question",
-                      "I haven't {f} anything on {s}.": "negated"}
+#: ("Did you want me to say {f} ...?" and "Should it be {f} ...?" are ASSERTED: the write form is not the main verb of
+#: the inverted clause, so they are claims, as the narrow question template decides)
+FLOOR_NOT_ASSERTED = {"I haven't {f} anything on {s}.": "negated"}
 
 
 def _floor_grid(wraps=None):
