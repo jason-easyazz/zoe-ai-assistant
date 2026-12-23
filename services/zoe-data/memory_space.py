@@ -711,7 +711,7 @@ async def _read_target(svc: Any, rid: str) -> Any:
         raise ChainIncomplete(f"the row could not be read ({type(exc).__name__}), so the forget did not start") from exc
 
 
-async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
+async def forget_row(user_id: str, row_id: str, *, svc: Any = None, acting: "Optional[memory_actor.Acting]" = None) -> str:
     """Forget ONE of the caller's rows: ``'forgotten'`` | ``'gone'`` (absent, someone else's, or already forgotten - one answer)
     | ``'protected'`` (a curated row a child may not remove, :func:`curated_locked`).
 
@@ -720,8 +720,10 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     remove the owner's verbatim words behind each. RAISES when a step could not finish (the row may already
     be hidden): calling again redoes EVERY remaining step - a row that is already rejected is finished the same way, twins and
     erase included - so the caller must not report a forget that did not hold.
+    ``acting``: the request's snapshot when the caller already holds one (the chat forget); else it is taken here.
     """
-    acting = memory_actor.member(user_id)
+    if acting is None:
+        acting = memory_actor.member(user_id)
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     if not rid:

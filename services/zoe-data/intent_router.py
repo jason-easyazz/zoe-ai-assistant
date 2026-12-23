@@ -5523,7 +5523,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             else:
                 # a name followed by other words ("Orlith saving up", #3156): the ONE row of the member's naming that person and
                 # saying one of those words goes through the row forget; zero or several: nothing removed, the floor below answers
-                _one = await forget_topic.forget_reworded_name(svc, user_id, name, rows)
+                _one = await forget_topic.forget_reworded_name(svc, user_id, name, rows, acting=acting)
                 if _one is not None:
                     return (_one + _cascade + _forget_permanence_note()
                             + ("" if alias_confirmed else await _forget_alias_note(user_id, name, svc)))

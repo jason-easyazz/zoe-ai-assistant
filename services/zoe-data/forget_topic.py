@@ -1162,14 +1162,15 @@ def reworded_candidates(user_id: str, lead: str, stems: frozenset, rows: list) -
     return out
 
 
-async def forget_reworded_name(svc: Any, user_id: str, name: str, rows: list) -> Optional[str]:
+async def forget_reworded_name(svc: Any, user_id: str, name: str, rows: list, *,
+                               acting: "Optional[memory_actor.Acting]" = None) -> Optional[str]:
     """The entity forget of ``name`` matched no row by the whole phrase (``rows``: the listing it read). When ``split_reworded`` splits
     it and exactly ONE candidate row (``reworded_candidates``, not forgotten) is left, that row is forgotten through
     ``memory_space.forget_row`` and the confirmed reply is returned; a forget that did not finish says so (``UNFINISHED_REPLY``), a
     curated row is left (``memories_voice.CURATED_REPLY``). No stored candidate but exactly ONE recent turn of the member's that names
     the lead and says one of the words (said, not filed yet): its late capture is walled by the entity forget's own 300 s tombstone on
     the LEAD, and the reply is ``CANT_TELL_REPLY`` (nothing was removed). None otherwise: nothing changed, the caller's floor answers.
-    Never raises."""
+    ``acting``: the request's snapshot, handed to the row forget. Never raises."""
     split = split_reworded(name)
     if split is None:
         return None
@@ -1196,7 +1197,7 @@ async def forget_reworded_name(svc: Any, user_id: str, name: str, rows: list) ->
     try:
         import memory_space
 
-        outcome = await memory_space.forget_row(user_id, cands[0].id, svc=svc)
+        outcome = await memory_space.forget_row(user_id, cands[0].id, svc=svc, acting=acting)
     except Exception as exc:  # noqa: BLE001 - half done: the parked plan finishes it, the reply never says "forgotten"
         logger.warning("forget_topic: reworded name forget failed (%s)", type(exc).__name__)
         return UNFINISHED_REPLY
