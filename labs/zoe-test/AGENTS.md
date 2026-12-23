@@ -31,7 +31,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
   `RequestRefused`, exit 7). After each case, in a `finally`, in this order: its memory capture is settled, its
   CONVERSATIONS are deleted through the owner-scoped routes and listed again to prove 0 left, then its MEMORY is
   forgotten twice (the second removes 0) and the forget's users-row counts must show no row kept; the end of the run
-  lists every minted id again. A failure exits 5. A resume over results of another sealed set is refused (exit 3).
+  lists every minted id again (except an id never sent a single request, counted per id by the client: a case whose
+  marker cannot be written is sent nothing, cleanup included). A failure exits 5. A resume over results of another
+  sealed set is refused (exit 3).
 - **The live gate.** `live.LIVE_RUNS_OPEN` is True (opened 2026-12-22; False makes the real HTTP client refuse to be
   built, exit 6); the file
   `~/.zoe/zoe-test/LIVE_OFF` refuses whatever the constant says (checked at build, in the preflight and before every
@@ -91,7 +93,9 @@ under `~/.zoe/zoe-test/runs/`, scorecards under `~/.zoe/zoe-test/scorecards/`.
 - **Every stored field is shaped before it is rendered.** Results through `runner.normalise_record`, run totals
   through `runner.normalise_totals`: a fixed vocabulary (codes, statuses, record kinds, error types, the known case
   ids and covers), a type (counts, exits, flags, latencies) or, for the pass label only, a shape. A new field the
-  scorer reads gets its guard in the normaliser, and `tests/test_rendered_fields.py` proves it with a canary. Two pending stops: SIGINT is
+  scorer reads gets its guard in the normaliser, and `tests/test_rendered_fields.py` proves it with a canary. A field
+  is declared NOT rendered only when planting other values in it leaves every output and the exit identical (after
+  normalising the `generated` stamp only); never by searching for a token. Two pending stops: SIGINT is
   reported (`runner.PENDING_ORDER`; the arrival order cannot be observed).
 - **A stop is data, never thrown over a pending record.** A stop inside a cleanup step is returned with the result
   (`stop`), the interrupted step is run once more, the caller writes its result (with any halt) first, and the rank

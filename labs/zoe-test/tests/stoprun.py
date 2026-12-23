@@ -20,7 +20,7 @@
 --no-mask    (a negative control only) runner._block / runner._release do nothing: today's unmasked behaviour.
 --no-normalise  (a negative control only) replaces runner.os_exit_code by the identity.
 --inject     `halt:<HaltRun subclass>:<preflight|case|cleanup|preflight_cleanup>` raises that halt there (the
-             preflight's first create; the case's first chat turn; every forget after the first chat turn; the first
+             preflight's first create, once it was sent; the case's first chat turn; every forget after the first chat turn; the first
              forget of the preflight's own cleanup), or `sysexit:<json value>` raises
              SystemExit(value) where the preflight runs.
 At exit it writes `<dir>/fake.json`: every request (route, made-up user), the minted ids, what was left for them.
@@ -217,8 +217,11 @@ def _inject(inject: str, state: dict) -> None:
     name, _, where = rest.partition(":")
     cls = _halts()[name]
     if where == "preflight":
+        real_create = live.Client.create_conversation
+
         def create(self, *a, **k):
-            raise cls()
+            real_create(self, *a, **k)               # the halt follows a request the service answered, as a real one
+            raise cls()                              # does (an id never sent anything is sent no cleanup either)
         live.Client.create_conversation = create
     elif where == "case":
         real_chat, fired = live.Client.chat, []

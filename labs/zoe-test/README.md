@@ -108,7 +108,10 @@ guarded writer (`runner._write_record`): a write that raises never replaces an o
 keeps its code and reason, the failure is kept as an `unrecorded` note in the run's totals record (which record, the
 error's type, the decided status / reason / exit: codes only), and the run stops with `worst(outcome, 5)`: a
 household halt stays 4, and the scorer still lists it (source `unrecorded`). A case whose marker cannot be written is
-sent nothing. Every record write holds ONE per-file lock (`runner._file_lock`; re-entrant within one thread only, so another
+sent nothing: no turn, and no cleanup either (its cleanup would be the first request for an id the service never heard
+of), neither for the case nor at the end of the run. The client counts every request per acting id at the choke point
+(`live.Client.sent_by_user`); an id with none is skipped (`runner.sent_nothing`), so a run whose only case failed its
+marker write sends 0 requests. Every record write holds ONE per-file lock (`runner._file_lock`; re-entrant within one thread only, so another
 thread of the same process waits on its own flock like any other writer) from before its size snapshot until after its
 close or cut-back (and around a rewrite's temp write and rename): `flock` on a sibling `.<name>.lock` (0600), because a
 rewrite renames a new inode over the file and a lock on the file itself would not exclude a writer of the new one. The
@@ -152,7 +155,7 @@ own guard) is re-raised, after the record.
 (settle, conversations, each forget, users row): whatever one raises (an exception, SystemExit, a stop, a halt), the
 next step and the next id still run, and a stop is re-raised only after all of them. The record lists each id's code
 (`end_cleanup`: the id's place in the sorted mint order, reason, exit; codes only, never the id, which only the NOT
-CLEANED UP line names).
+CLEANED UP line names). The one id skipped is an id that was never sent a single request (above).
 The request the stop struck in flight is counted: the client counts what it sends.
 
 Totals are one record per invocation, in one place per mode: a `run` writes one line to `<out>/run_totals.jsonl`
@@ -554,7 +557,17 @@ spell a phrase (hex revisions and clip ids, `demo_ztest_<8 hex>` user ids, digit
 the pass label: it is OPERATOR INPUT (`--label`), rendered as given when it fits `[a-z0-9-]{1,32}` (else
 `label-<hash>`), so choose labels that say nothing private. `tests/test_rendered_fields.py` proves this field by field
 over a fixture matrix that reaches every section of the scorecard: each field first shows its known-good value
-rendering (or is declared not rendered), then a canary in it reaches no output. In results: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
+rendering, or is declared not rendered, then a canary in it reaches no output. A RENDERED field's proof: its
+known-good value changes the count of its token in the outputs, or (no token) changes the outputs or the exit. A
+field DECLARED not rendered is proved by IDENTICAL outputs, never by a token search: each value meaningfully
+different from the baseline for its type (a flipped flag, a count moved up and to or from 0, a value for None, None
+or another vocabulary member for a string), in every record that has the field at once and in each alone, with and
+without the run_totals file, must leave md, json, stdout, stderr and the exit byte for byte equal to the baseline's.
+Before comparing, exactly ONE thing is normalised: the scorecard's `generated` stamp (taken from the json output's
+own field and replaced wherever it occurs, and the date the md title takes from it), the only difference between
+two scorings of the same input (pinned by scoring the baseline at two clock readings). A field whose change moves
+anything (a line gone, a count, a verdict, the exit) is rendered; `results.seal`, `results.turns[].error` and
+`totals.unrecorded[].halt` are rendered on that rule. In results: labels (`[a-z0-9-]{1,32}`, else `label-<hash>`), case ids, statuses
 (fixed set), made-up user ids (`demo_ztest_<8 hex>`, else hashed), families, origins, `covers`, revisions (hex),
 check names and judges, forget-reply classes and cleanup keys. A results file whose FINAL line is a partial write (no newline after it, whether or not it parses) is read up to that line; the cut is reported
 under NOT CLEANED UP and never scored (a resume replaces the partial line by an interrupted-write marker and re-runs

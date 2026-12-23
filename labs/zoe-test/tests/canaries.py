@@ -10,7 +10,8 @@ this lab goes through `Ledger.prove_absent`:
     and fails if any delivered canary appears in the outputs named.
 `prove_absent_once(canary, delivered_in=..., outputs=...)` is the one-shot form for a fixed marker.
 A canary made for a FIELD (`new(channel, field=...)`) additionally needs that field PROVED rendering a known-good value
-first (`shown`), or declared not rendered (`not_shown`, which itself fails if the value does show); otherwise
+first (`shown`), or declared not rendered (`not_shown`, which fails if planting ANY value changes any output at all,
+after `normalise`); otherwise
 prove_absent raises FieldNeverShown, so "absent" is never asserted for a field that was never seen reaching output."""
 from __future__ import annotations
 
@@ -65,17 +66,21 @@ class Ledger:
 
     def shown(self, field, token, good_outputs: dict, baseline_outputs: dict) -> None:
         """RENDER PROOF: with the known-good value planted, the known-good `token` occurs a DIFFERENT number of times in
-        the outputs than in the baseline (it appears, or a rendered line it decides disappears); with `token` None, the
-        outputs themselves differ (the field visibly changes a number or a verdict). Raises FieldNeverShown if not."""
+        the NORMALISED outputs than in the baseline (it appears, or a rendered line it decides disappears); with `token`
+        None, the normalised outputs themselves differ (the field visibly changes a number, a verdict or the exit).
+        Raises FieldNeverShown if not."""
         if not _changed(token, good_outputs, baseline_outputs):
             raise FieldNeverShown(f"{field}: its known-good value never shows in the output ({token!r})")
         self.fields_shown.add(field)
 
-    def not_shown(self, field, token, good_outputs: dict, baseline_outputs: dict) -> None:
-        """A field DECLARED not rendered: planting its known-good value changes nothing the token (or, with None, the
-        outputs) can see (else FieldShown)."""
-        if _changed(token, good_outputs, baseline_outputs):
-            raise FieldShown(f"{field}: declared not rendered, but its known-good value shows ({token!r})")
+    def not_shown(self, field, planted_outputs: dict, baseline_outputs: dict) -> None:
+        """A field DECLARED not rendered: with a value planted in it, every output (and the exit) is IDENTICAL to the
+        baseline's after `normalise`, byte for byte. No token is searched for: a planted flag that only removes a line,
+        or changes a count or a verdict, is a change. Call it once per planted value; any change raises FieldShown."""
+        a, b = normalise(planted_outputs), normalise(baseline_outputs)
+        if a != b:
+            moved = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+            raise FieldShown(f"{field}: declared not rendered, but planting a value changes {moved}")
         self.not_rendered.add(field)
 
     def deliver(self, canary: str, n: int = 1) -> None:
@@ -115,12 +120,29 @@ class Ledger:
                 assert c not in text, f"canary for {self.channel[c]!r} leaked into {where}"
 
 
+def normalise(outs: dict) -> dict:
+    """The outputs with EXACTLY what differs between two scorings of identical input replaced: the scorecard's
+    `generated` stamp (read from the json output's own `generated` field, replaced wherever it occurs) and the date the
+    md title takes from it. Found by scoring the baseline twice at two clock readings (test_rendered_fields pins that
+    the normalised outputs are then equal and that nothing else differed). No other line is dropped."""
+    try:
+        g = json.loads(_text(outs.get("json", "")))["generated"]
+    except (ValueError, TypeError, KeyError):
+        g = None
+    out = {}
+    for k, v in outs.items():
+        t = _text(v)
+        if isinstance(g, str) and g:
+            t = t.replace(g, "<generated>").replace(f"scorecard {g[:10]} (v1)", "scorecard <date> (v1)")
+        out[k] = t
+    return out
+
+
 def _changed(token, good: dict, base: dict) -> bool:
-    def norm(outs):
-        return {k: "\n".join(x for x in _text(v).splitlines() if "generated" not in x) for k, v in outs.items()}
+    g, b = normalise(good), normalise(base)
     if token is None:
-        return norm(good) != norm(base)
-    return sum(_text(o).count(token) for o in good.values()) != sum(_text(o).count(token) for o in base.values())
+        return g != b
+    return sum(o.count(token) for o in g.values()) != sum(o.count(token) for o in b.values())
 
 
 def prove_absent_once(canary: str, *, delivered_in: list, outputs: dict, case_insensitive: bool = True) -> None:

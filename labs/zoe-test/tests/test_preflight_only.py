@@ -369,9 +369,13 @@ class PerUser:
 
 def _end_ok(t, minted):
     """Per minted id, did the run END with its full cleanup sequence (tests/endseq.py: the settle read(s), the list,
-    a delete and re-list if one was left, both forgets, and nothing for it after)."""
-    return [endseq.ends_with_full_cleanup([r for r, w in t.log if w == u], chatted=bool(shapes.CHATTED.get(u)))
-            for u in minted]
+    a delete and re-list if one was left, both forgets, and nothing for it after)? An id the service never received a
+    single request for is sent nothing at all (runner.sent_nothing): its log must stay empty. At least one id must
+    have been cleaned, or the check would hold for a run that cleaned nobody."""
+    logs = [[r for r, w in t.log if w == u] for u in minted]
+    assert any(logs), "no minted id reached the service: the end sequence check would be vacuous"
+    return [mine == [] or endseq.ends_with_full_cleanup(mine, chatted=bool(shapes.CHATTED.get(u)))
+            for u, mine in zip(minted, logs)]
 
 
 @pytest.mark.parametrize("point", POINTS)

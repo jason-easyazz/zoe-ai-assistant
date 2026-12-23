@@ -1444,7 +1444,10 @@ def _run_cases(a, mode: str, client_factory, held: dict) -> int:
                 _run_log(out, f"{c['id']}: runner exception {type(exc).__name__}")
                 res = {"status": "error", "reason": "runner_exception", "turns": [], "checks": []}
             finally:
-                clean = cleanup_user(cli, user, defer=foreign)
+                if not marked and sent_nothing(cli, user):
+                    clean = dict(NOTHING_SENT_CLEANUP)    # never sent anything: its cleanup would be its first request
+                else:
+                    clean = cleanup_user(cli, user, defer=foreign)
         res = settle_unsure(res, clean)          # pending -> scored or unmeasured, in the same record, before writing
         rec = {**base, "user": user, "finished": dt.datetime.now().isoformat(timespec="seconds"), "cleanup": clean, **res,
                "requests": _requests_since(cli, before)}
@@ -1575,6 +1578,18 @@ def cmd_plan(todo: list[dict[str, Any]], man: dict[str, Any]) -> int:
     return 0
 
 
+#: the cleanup result of an id that was never sent a request: nothing reached the service for it, so nothing is left
+NOTHING_SENT_CLEANUP = {"cleaned": True, "reason": None, "left": {}, "halt_exit": None}
+
+
+def sent_nothing(cli, user: str) -> bool:
+    """True only when the client counts requests PER ID (live.Client.sent_by_user, counted at the choke point before
+    the transport is called) and this id has none: a minted id the service never heard of. A client that does not
+    count per id is never assumed to have sent nothing (its ids are cleaned as before)."""
+    by = getattr(cli, "sent_by_user", None)
+    return isinstance(by, dict) and by.get(user, 0) == 0
+
+
 def _requests_since(cli, before: dict) -> dict:
     """Counts only: the requests the client sent since `before` (a snapshot of its counter), by route and chat turns."""
     now = dict(getattr(cli, "sent", {}))
@@ -1586,13 +1601,17 @@ def _end_of_run_cleanup(cli, per_id: list | None = None) -> int | None:
     """At the end of every run, on every exit path: EVERY id this client minted (by the preflight, a case, a case that
     broke before its first turn) goes through the FULL cleanup sequence again (settle, conversations, both forgets,
     users row), whatever its listing shows and whatever happened before. No shortcut on "nothing listed": a user with
-    only memory, or only a users row, is erased too. EACH id is guarded: whatever one raises, the next id is cleaned.
+    only memory, or only a users row, is erased too. The ONE skip: an id the client never sent a single request for
+    (`sent_nothing`, counted per id at the choke point) is sent nothing now either. EACH id is guarded: whatever one raises, the next id is cleaned.
     Per id, `per_id` gets {n, reason, exit}: codes only, the id by its place in the sorted mint order (n = 1, 2, ...),
     never the id itself (records hold no ids; the NOT CLEANED UP line names it). Returns the WORST code (EXIT_RANK); a stop (or other
     non-Exception) raised for any id is re-raised only after every id was attempted."""
     per_id = per_id if per_id is not None else []
     deferred: list[BaseException] = []
     for n, u in enumerate(sorted(getattr(cli, "own", ()) or ()), 1):
+        if sent_nothing(cli, u):                 # never sent a request (a case whose marker failed): send it nothing
+            per_id.append({"n": n, "reason": None, "exit": None, "stop": None})
+            continue
         try:
             clean = cleanup_user(cli, u, defer=deferred)
         except HaltRun as exc:                   # FIRST (cleanup_user returns halts; this is the belt to its braces)

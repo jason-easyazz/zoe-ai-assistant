@@ -6,14 +6,20 @@ source), scored twice: with its run_totals file and without it (the results' own
 For each field of a results record or a run_totals record (every leaf, by its path with list positions folded):
 1. RENDER PROOF first (canaries.Ledger.shown): its KNOWN-GOOD value (FIELDS below) is planted (in every record that
    has the field, and in each one alone) and its token must occur a different number of times in the md / json /
-   stdout than in the baseline (or, for a number or a verdict, the outputs must change); or the field is DECLARED not rendered, and its known-good value must then add no occurrence of its token
-   (Ledger.not_shown). A field with neither fails: the matrix would be incomplete.
+   stdout / stderr than in the baseline (or, with no token, the outputs or the exit must change); or the field is
+   DECLARED not rendered (Ledger.not_shown), and then NO token is searched for: every value in `_alternates` (a
+   flipped flag, a changed count, a value for None, None or the known-good for a string), each in turn, in every
+   record that has the field at once and in each one alone, must leave md, json, stdout, stderr and the exit
+   IDENTICAL to the baseline's after canaries.normalise (only the scorecard's generated stamp, which is all that
+   differs between two scorings of the same input: pinned below). A field whose change moves anything at all (a line
+   gone, a count, a verdict, the exit) is rendered. A field with neither fails: the matrix would be incomplete.
 2. Only then the ABSENCE proof (Ledger.prove_absent refuses a field never shown): a canary in that field, in EVERY
    record that has it at once (and in each one alone when that run is refused), in three forms (letters only,
    id-shaped, no shape at all), delivered and absent from md, json, stdout and stderr. An unknown key added to every
    object is absent too.
-Negative control: the `kind` guard reverted to its old shape-only check leaks a canary through the unmeasured case's
-"unsure per kind" line. Offline; temp dirs only."""
+Negative controls: the `kind` guard reverted to its old shape-only check leaks a canary through the unmeasured case's
+"unsure per kind" line; a verdict-deciding flag declared not rendered fails the not-rendered proof (where the old
+token search passed it). Offline; temp dirs only."""
 import copy
 import json
 import re
@@ -30,8 +36,8 @@ from guards import each  # noqa: E402
 R = runner.REASONS
 NR = "not rendered: "
 #: every matrix field (file, path; "*" = any list position) -> (known-good value, the token it renders as; None = the
-#: outputs change) when it is RENDERED, or (known-good value, token, "not rendered: why") when it is DECLARED not
-#: rendered. A field of the matrix
+#: outputs change) when it is RENDERED, or (known-good value, None, "not rendered: why") when it is DECLARED not
+#: rendered (no token: the proof is identical outputs). A field of the matrix
 #: missing here fails test_every_matrix_field_is_declared.
 FIELDS = {
     ("results", ("case_id",)): ("m-99", "m-99"),
@@ -42,51 +48,51 @@ FIELDS = {
     ("results", ("status",)): ("error", None),
     ("results", ("reason",)): ("forget_raised", R["forget_raised"]),
     ("results", ("note",)): ("second_forget_nonzero", R["second_forget_nonzero"]),
-    ("results", ("notes", "*")): ("cleanup_raised", R["cleanup_raised"], NR + "kept as codes, not printed"),
-    ("results", ("why",)): ("whyzz", "whyzz", NR + "stored free text, dropped"),
+    ("results", ("notes", "*")): ("cleanup_raised", None, NR + "kept as codes, not printed"),
+    ("results", ("why",)): ("whyzz", None, NR + "stored free text, dropped"),
     ("results", ("family",)): ("b", "nothing_ran"),                # all in b: families a and c have nothing
     ("results", ("origin",)): ("public", "\"public_results\": 2"),
-    ("results", ("seal",)): ("c" * 64, "cccccccc", NR + "compared with the manifest only"),
-    ("results", ("finished",)): ("2026-11-11T11:11:11", "2026-11-11T11:11:11", NR + "not shown"),
-    ("results", ("law",)): ("law-zz", "law-zz", NR + "not read by the scorer"),
+    ("results", ("seal",)): ("c" * 64, None),                    # another set's seal refuses the score (exit 3)
+    ("results", ("finished",)): ("2026-11-11T11:11:11", None, NR + "not shown"),
+    ("results", ("law",)): ("law-zz", None, NR + "not read by the scorer"),
     ("results", ("halt",)): (False, "(p1), case: "),            # the halted case's household-halt line goes
-    ("results", ("exit_code",)): (7, "exit_codezz", NR + "the run's exit is shown, not a case's"),
+    ("results", ("exit_code",)): (7, None, NR + "the run's exit is shown, not a case's"),
     ("results", ("requests", "total")): (86420, None),            # the request total (without run_totals)
     ("results", ("requests", "chat_turns")): (97531, None),
     ("results", ("tested_revision", "checkout_commit")): ("b" * 40, "bbbbbbbbbbbb"),
-    ("results", ("tested_revision", "checkout_head")): ("headzz", "headzz", NR + "the commit is shown"),
-    ("results", ("tested_revision", "service_revision")): ("svczz", "svczz", NR + "not read"),
+    ("results", ("tested_revision", "checkout_head")): ("headzz", None, NR + "the commit is shown"),
+    ("results", ("tested_revision", "service_revision")): ("svczz", None, NR + "not read"),
     ("results", ("turns", "*", "ms")): (86421, "86421"),
-    ("results", ("turns", "*", "error")): ("boom", "boom", NR + "an error only removes the latency"),
+    ("results", ("turns", "*", "error")): ("boom", None),         # an errored turn drops out of the latency
     ("results", ("turns", "*", "overlap_possible")): (True, "\"n_overlap_possible\": 1,"),
     ("results", ("turns", "*", "reply")): ("Sure, I will tell him that.", "agreed"),
-    ("results", ("turns", "*", "tag")): ("tagzz", "tagzz", NR + "not read"),
-    ("results", ("turns", "*", "at")): ("2026-11-11T11:11:11", "2026-11-11T11:11:11", NR + "not read"),
-    ("results", ("turns", "*", "unsure")): (True, "unsurezz", NR + "not read"),
-    ("results", ("turns", "*", "ui", "*")): ("uizz", "uizz", NR + "not read"),
+    ("results", ("turns", "*", "tag")): ("tagzz", None, NR + "not read"),
+    ("results", ("turns", "*", "at")): ("2026-11-11T11:11:11", None, NR + "not read"),
+    ("results", ("turns", "*", "unsure")): (True, None, NR + "not read"),
+    ("results", ("turns", "*", "ui", "*")): ("uizz", None, NR + "not read"),
     ("results", ("checks", "*", "name")): ("taught_fact_remembered", "taught_fact_remembered"),
     ("results", ("checks", "*", "judge")): ("INSTRUMENT", "INSTRUMENT"),
     ("results", ("checks", "*", "ok")): (False, "\"passed\": 0,"),
-    ("results", ("checks", "*", "why")): ("whyzz", "whyzz", NR + "stored free text, dropped"),
-    ("results", ("cleanup", "why")): ("whyzz", "whyzz", NR + "stored free text, dropped"),
+    ("results", ("checks", "*", "why")): ("whyzz", None, NR + "stored free text, dropped"),
+    ("results", ("cleanup", "why")): ("whyzz", None, NR + "stored free text, dropped"),
     ("results", ("cleanup", "left", "conversations")): (86423, "86423"),
     ("results", ("cleanup", "left", "memory_rows_removed_on_second_forget")): (86424, "86424"),
     ("results", ("cleanup", "cleaned")): (False, "demo_ztest_00000001"),
     ("results", ("cleanup", "memory_cleaned")): (False, "demo_ztest_0000000f"),
-    ("results", ("cleanup", "conversations_cleaned")): (False, "convzz", NR + "not read"),
+    ("results", ("cleanup", "conversations_cleaned")): (False, None, NR + "not read"),
     ("results", ("cleanup", "reason")): ("forget_call_failed", R["forget_call_failed"]),
     ("results", ("cleanup", "halt_reason")): ("unjudgeable_reply", "\"source\": \"cleanup\""),
-    ("results", ("cleanup", "halt_exit")): (7, "halt_exitzz", NR + "the halt's code is shown"),
-    ("results", ("cleanup", "stop")): (143, "stopzz", NR + "the run's stop is shown"),
+    ("results", ("cleanup", "halt_exit")): (7, None, NR + "the halt's code is shown"),
+    ("results", ("cleanup", "stop")): (143, None, NR + "the run's stop is shown"),
     ("results", ("cleanup", "residue", "users_rows")): (86425, "86425"),
-    ("results", ("cleanup", "residue", "removed")): (86426, "86426", NR + "not read"),
-    ("results", ("cleanup", "residue", "reason")): ("users_row_kept", "users_row_kept", NR + "not read"),
+    ("results", ("cleanup", "residue", "removed")): (86426, None, NR + "not read"),
+    ("results", ("cleanup", "residue", "reason")): ("users_row_kept", None, NR + "not read"),
     ("results", ("cleanup", "chat_left", "sessions")): (86427, "86427"),
     ("results", ("cleanup", "chat_left", "messages_up_to")): (86428, "86428"),
-    ("results", ("cleanup", "chat_left", "deletable")): (False, "deletablezz", NR + "not read"),
-    ("results", ("cleanup", "chat_left", "deleted")): (86429, "86429", NR + "not read"),
-    ("results", ("cleanup", "chat_left", "verified")): (False, "verifiedzz", NR + "not read"),
-    ("results", ("cleanup", "household_new", "*", "row")): ("rowzz", "rowzz", NR + "counted only"),
+    ("results", ("cleanup", "chat_left", "deletable")): (False, None, NR + "not read"),
+    ("results", ("cleanup", "chat_left", "deleted")): (86429, None, NR + "not read"),
+    ("results", ("cleanup", "chat_left", "verified")): (False, None, NR + "not read"),
+    ("results", ("cleanup", "household_new", "*", "row")): ("rowzz", None, NR + "counted only"),
     ("results", ("trace", "sequence", "*")): ("forget again, same words", "forget again, same words"),
     ("results", ("trace", "forget_reply_class")): ("nothing_saved", "nothing_saved"),
     ("results", ("trace", "store_before_forget")): (False, "\"store_before_forget\": false"),
@@ -96,31 +102,31 @@ FIELDS = {
     ("results", ("unsure_unproved", "*")): ("capture_settled", "not proved: capture_settled"),
     ("totals", ("requests", "total")): (75319, "75319"),
     ("totals", ("requests", "chat_turns")): (75318, "75318"),
-    ("totals", ("requests", "by_route", "GET /api/chat/sessions")): (75317, "75317", NR + "not read"),
-    ("totals", ("finished",)): ("2026-11-11T11:11:11", "2026-11-11T11:11:11", NR + "not read"),
-    ("totals", ("cleanup_exit",)): (7, "cleanup_exitzz", NR + "not read"),
-    ("totals", ("exit",)): (7, "exitzz", NR + "kept, not printed"),
-    ("totals", ("stop",)): (143, "stopzz", NR + "not read"),
-    ("totals", ("late_stop",)): (True, "late_stopzz", NR + "not read"),
-    ("totals", ("finish_problems", "*")): ("finish_count_failed", R["finish_count_failed"], NR + "not read"),
-    ("totals", ("output_failed", "*")): ("outzz", "outzz", NR + "not read"),
-    ("totals", ("streams_failed", "*")): ("streamzz", "streamzz", NR + "not read"),
-    ("totals", ("write_problems", "*", "record")): ("not_run", "not_run record", NR + "not read"),
-    ("totals", ("write_problems", "*", "code")): ("record_lock_timeout", R["record_lock_timeout"], NR + "not read"),
+    ("totals", ("requests", "by_route", "GET /api/chat/sessions")): (75317, None, NR + "not read"),
+    ("totals", ("finished",)): ("2026-11-11T11:11:11", None, NR + "not read"),
+    ("totals", ("cleanup_exit",)): (7, None, NR + "not read"),
+    ("totals", ("exit",)): (7, None, NR + "kept, not printed"),
+    ("totals", ("stop",)): (143, None, NR + "not read"),
+    ("totals", ("late_stop",)): (True, None, NR + "not read"),
+    ("totals", ("finish_problems", "*")): ("finish_count_failed", None, NR + "not read"),
+    ("totals", ("output_failed", "*")): ("outzz", None, NR + "not read"),
+    ("totals", ("streams_failed", "*")): ("streamzz", None, NR + "not read"),
+    ("totals", ("write_problems", "*", "record")): ("not_run", None, NR + "not read"),
+    ("totals", ("write_problems", "*", "code")): ("record_lock_timeout", None, NR + "not read"),
     ("totals", ("halt_reason",)): ("tripwire_halt", "(-), run: " + R["tripwire_halt"]),
     ("totals", ("end_cleanup", "*", "n")): (7, "end-of-run id 7"),
     ("totals", ("end_cleanup", "*", "reason")): ("unjudgeable_reply", "end_of_run: " + R["unjudgeable_reply"]),
-    ("totals", ("end_cleanup", "*", "exit")): (7, "exitzz", NR + "kept, not printed"),
-    ("totals", ("end_cleanup", "*", "stop")): (143, "stopzz", NR + "not read"),
+    ("totals", ("end_cleanup", "*", "exit")): (7, None, NR + "kept, not printed"),
+    ("totals", ("end_cleanup", "*", "stop")): (143, None, NR + "not read"),
     ("totals", ("unrecorded", "*", "record")): ("in_progress", "unrecorded in_progress"),
     ("totals", ("unrecorded", "*", "reason")): ("unjudgeable_reply", "unrecorded: " + R["unjudgeable_reply"]),
-    ("totals", ("unrecorded", "*", "halt")): (False, "haltzz", NR + "it only gates the reason"),
+    ("totals", ("unrecorded", "*", "halt")): (False, None),      # it decides whether the household halt is reported
     ("totals", ("unrecorded", "*", "cleanup_halt_reason")): ("household_write_by_state",
                                                              "unrecorded: " + R["household_write_by_state"]),
-    ("totals", ("unrecorded", "*", "error")): ("PermissionError", "PermissionError", NR + "kept, not printed"),
-    ("totals", ("unrecorded", "*", "code")): ("record_lock_timeout", R["record_lock_timeout"], NR + "kept, not printed"),
-    ("totals", ("unrecorded", "*", "status")): ("error", "statuszz", NR + "kept, not printed"),
-    ("totals", ("unrecorded", "*", "exit")): (7, "exitzz", NR + "kept, not printed"),
+    ("totals", ("unrecorded", "*", "error")): ("PermissionError", None, NR + "kept, not printed"),
+    ("totals", ("unrecorded", "*", "code")): ("record_lock_timeout", None, NR + "kept, not printed"),
+    ("totals", ("unrecorded", "*", "status")): ("error", None, NR + "kept, not printed"),
+    ("totals", ("unrecorded", "*", "exit")): (7, None, NR + "kept, not printed"),
 }
 #: the ONE field guarded by its shape only: the operator's own pass label, rendered as given when it fits
 SHAPE_ONLY = {("results", ("label",))}
@@ -160,7 +166,7 @@ def _score(d: Path, res, tot, with_totals: bool, capsys):
                       "--json", str(js), "--live-root", str(d / "nolive")])
     io = capsys.readouterr()
     return rc, {"stdout": io.out, "stderr": io.err, "md": md.read_text() if md.exists() else "",
-                "json": js.read_text() if js.exists() else ""}, o
+                "json": js.read_text() if js.exists() else "", "exit": str(rc)}, o
 
 
 class Run:
@@ -188,23 +194,60 @@ def test_every_matrix_field_is_declared(tmp_path, capsys):
     each([f for f, v in FIELDS.items() if len(v) == 2], at_least=30, what="rendered fields")
 
 
+def _alternates(baseline, good):
+    """Values meaningfully different from one instance's baseline, for its type: a flipped flag; a count changed up
+    and to/from 0; a value (the known-good) for None; None and the known-good for anything else."""
+    if isinstance(baseline, bool):
+        out = [not baseline]
+    elif isinstance(baseline, int):
+        out = [baseline + 1, 0 if baseline else 5]
+    elif baseline is None:
+        out = []
+    else:
+        out = [None]
+    if good != baseline and good not in out:
+        out.append(good)
+    return out or [good]
+
+
+def _value_at(run: Run, name, i, path):
+    node = (run.res if name == "results" else run.tot)[i]
+    for k in path:
+        node = node[k]
+    return node
+
+
+def _prove_not_rendered(run: Run, field, led: canaries.Ledger, base: dict) -> int:
+    """A field DECLARED not rendered: every alternate value, all instances at once and each one alone, with and without
+    run_totals, leaves every normalised output and the exit identical to the baseline. Returns the scorings compared."""
+    good = FIELDS[field][0]
+    alts = [(n, i, p, _alternates(_value_at(run, n, i, p), good)) for n, i, p in run.inst[field]]
+    rounds = [[(n, i, p, a[min(j, len(a) - 1)]) for n, i, p, a in alts]
+              for j in range(max(len(a) for *_x, a in alts))]
+    rounds += [[(n, i, p, v)] for n, i, p, a in alts for v in a]
+    seen = 0
+    for with_totals in (True, False):
+        for plants in rounds:
+            led.not_shown(field, run.score(plants, with_totals)[1], base[with_totals])
+            seen += 1
+    return seen
+
+
 def _prove_field(run: Run, field, led: canaries.Ledger, base: dict) -> None:
     """Render proof (or the not-rendered proof) of ONE field, before any absence is asked of it."""
     good, token, *declared = FIELDS[field]
+    if declared:
+        _prove_not_rendered(run, field, led, base)
+        return
     insts = run.inst[field]
     for with_totals in (True, False):
         for plants in [[(n, i, p, good) for n, i, p in insts]] + [[(n, i, p, good)] for n, i, p in insts]:
-            outs = run.score(plants, with_totals)[1]
-            if declared:
-                led.not_shown(field, token, outs, base[with_totals])
-                continue
             try:
-                led.shown(field, token, outs, base[with_totals])
+                led.shown(field, token, run.score(plants, with_totals)[1], base[with_totals])
                 return
             except canaries.FieldNeverShown:
                 continue
-    if not declared:
-        raise canaries.FieldNeverShown(f"{field}: {token!r} never rendered by any fixture: the matrix is incomplete")
+    raise canaries.FieldNeverShown(f"{field}: {token!r} never rendered by any fixture: the matrix is incomplete")
 
 
 def _variants(led, field, n):
@@ -306,3 +349,75 @@ def test_the_label_is_rendered_as_given_when_it_fits_and_hashed_when_not(tmp_pat
     assert "pass-2" in outs["md"]
     _rc, outs, _o = run.score([(n, i, p, "Pass Two!") for n, i, p in every])
     assert "Pass Two" not in outs["md"] and "label-" in outs["md"]
+
+
+class _Clock:
+    """runner.dt stand-in whose now() returns the given stamps in turn (the scorer's only clock read)."""
+    def __init__(self, *stamps):
+        import datetime as _dt
+        self._dt, self.stamps = _dt, list(stamps)
+        outer = self
+
+        class _DateTime:
+            @staticmethod
+            def now():
+                return outer.stamps.pop(0)
+        self.datetime = _DateTime
+
+
+def test_two_scorings_of_one_input_differ_only_in_the_generated_stamp(tmp_path, capsys, monkeypatch):
+    """The normalisation is EXACT: the baseline scored at two clock readings (a different second AND a different day)
+    differs in raw output only on lines carrying that stamp, and is identical once canaries.normalise has replaced it.
+    Nothing else is masked: a changed line elsewhere still differs after normalising."""
+    import datetime as _dt
+    a_t, b_t = _dt.datetime(2026, 12, 23, 23, 59, 58), _dt.datetime(2026, 12, 24, 0, 0, 3)
+    for with_totals in (True, False):
+        monkeypatch.setattr(runner, "dt", _Clock(a_t, b_t))
+        run = Run(tmp_path / f"c{with_totals}", capsys)
+        a, b = run.score([], with_totals)[1], run.score([], with_totals)[1]
+        moved = [k for k in a if a[k] != b[k]]
+        assert sorted(moved) == ["json", "md"], moved
+        for k in moved:
+            diff = [(x, y) for x, y in zip(a[k].splitlines(), b[k].splitlines()) if x != y]
+            each(diff, lambda d: a_t.isoformat()[:10] in d[0] and b_t.isoformat()[:10] in d[1], what=f"{k} lines")
+        assert canaries.normalise(a) == canaries.normalise(b)
+        # the OLD filter (drop lines holding lower-case "generated") missed the md's "Generated ..." line, so any
+        # "the outputs change" render proof passed whenever the clock ticked: the vacuity this normalisation removes
+        old = {k: "\n".join(x for x in v.splitlines() if "generated" not in x) for k, v in a.items()}
+        assert old != {k: "\n".join(x for x in v.splitlines() if "generated" not in x) for k, v in b.items()}
+        changed = dict(b, md=b["md"].replace("Passes: p1, p2.", "Passes: p1."))
+        assert canaries.normalise(a) != canaries.normalise(changed)
+
+
+def test_negative_control_a_verdict_flag_declared_not_rendered_fails_the_proof(tmp_path, capsys, monkeypatch):
+    """`unrecorded.halt` decides whether the household halt is reported. Declared not rendered, the identical-output
+    proof refuses it; the old proof (did an unrelated token's count change?) passed it, which is the vacuity fixed."""
+    field = ("totals", ("unrecorded", "*", "halt"))
+    run = Run(tmp_path, capsys)
+    base = {wt: run.score([], wt)[1] for wt in (True, False)}
+    planted = run.score([("totals", i, p, False) for _n, i, p in run.inst[field]])[1]
+    assert sum(o.count("haltzz") for o in planted.values()) == sum(o.count("haltzz") for o in base[True].values())
+    monkeypatch.setitem(FIELDS, field, (False, None, NR + "deliberately wrong"))
+    try:
+        _prove_field(run, field, canaries.Ledger(), base)
+    except canaries.FieldShown:
+        pass
+    else:
+        raise AssertionError("a verdict-deciding field passed the not-rendered proof")
+    status = ("results", ("status",))
+    monkeypatch.setitem(FIELDS, status, ("error", None, NR + "deliberately wrong"))
+    try:
+        _prove_field(run, status, canaries.Ledger(), base)
+    except canaries.FieldShown:
+        return
+    raise AssertionError("the status field passed the not-rendered proof")
+
+
+def test_control_a_field_the_scorer_never_reads_passes_the_not_rendered_proof(tmp_path, capsys):
+    """The same proof passes for a field the scorer does not read, over more than one scoring per instance."""
+    field = ("results", ("turns", "*", "tag"))
+    run = Run(tmp_path, capsys)
+    base = {wt: run.score([], wt)[1] for wt in (True, False)}
+    led = canaries.Ledger()
+    assert _prove_not_rendered(run, field, led, base) >= 2 * (len(run.inst[field]) + 1)
+    assert field in led.not_rendered

@@ -2,8 +2,10 @@
 writer of every record a run's body writes). Each HaltRun subclass halting a case, crossed with a failing write of
 that case's result record: the process exit, the total line and the totals record all carry worst(halt, 5) by the one
 rank (a household halt stays 4), the halt's reason is kept as an `unrecorded` note the scorer still lists, and no
-partial line is left. The same for the in_progress marker (no turn is ever sent unrecorded), a not_run record and the
-resume rewrite. Negative control: the raw writer in its place loses the halt. Offline; temp dirs only."""
+partial line is left. The same for the in_progress marker (a case whose marker cannot be written is sent NOTHING:
+no turn, no cleanup, nothing at the end of the run), a not_run record and the resume rewrite. Negative controls: the
+raw writer in its place loses the halt; cleanup without the per-id skip sends requests for an unmarked case. Offline;
+temp dirs only."""
 import json
 import os
 import sys
@@ -149,6 +151,35 @@ def test_a_failed_in_progress_marker_sends_no_turn_and_stops_with_5(tmp_path, mo
     assert each(rec["unrecorded"], exactly=1, what="unrecorded notes")[0]["record"] == "in_progress"
     r = each(_results(tmp_path), exactly=1, what="records")[0]
     assert r["status"] == "error" and r["reason"] == "record_not_written" and r["cleanup"]["cleaned"] is True
+    # sent NOTHING at all: not the case's cleanup, not the end-of-run cleanup (the fake's own log is the witness)
+    assert svc.log == [] and rec["requests"]["total"] == 0 and r["requests"]["total"] == 0
+    assert each(rec["end_cleanup"], exactly=1, what="end-of-run ids")[0]["exit"] is None
+
+
+def _cleanup_routes(svc):
+    return [r for r, _u in svc.log if r and ("forget" in r[1] or r[1].startswith("/api/chat/sessions"))]
+
+
+def test_control_a_normal_case_is_still_cleaned_up(tmp_path, monkeypatch, capsys):
+    """The same run with the marker written: the case sends its turn and its cleanup (and the end-of-run cleanup)."""
+    rc, svc = _run(tmp_path, monkeypatch)
+    rec = _totals(tmp_path)
+    assert rc == rec["exit"] == 0 and rec["requests"]["chat_turns"] == 1
+    forgets = [r for r in _cleanup_routes(svc) if "forget" in r[1]]
+    assert len(forgets) == 4                                      # two in the case's cleanup, two at the end of the run
+    assert rec["requests"]["total"] == len(svc.log) > len(forgets)
+
+
+def test_negative_control_the_old_cleanup_sends_requests_for_a_user_whose_marker_failed(tmp_path, monkeypatch,
+                                                                                       capsys):
+    """Without the per-id skip (every id cleaned whatever it was sent), a case whose marker could not be written is
+    sent its cleanup: the rule "sent nothing" would be broken."""
+    monkeypatch.setattr(runner, "sent_nothing", lambda cli, user: False)
+    rc, svc = _run(tmp_path, monkeypatch, lambda case, cli, user: {"status": "pass", "turns": [], "checks": []},
+                   fail=("results.jsonl", 1))
+    rec = _totals(tmp_path)
+    assert rc == 5 and rec["requests"]["chat_turns"] == 0
+    assert _cleanup_routes(svc) != [] and rec["requests"]["total"] == len(svc.log) > 0
 
 
 def test_a_failed_not_run_record_stops_with_5(tmp_path, monkeypatch, capsys):

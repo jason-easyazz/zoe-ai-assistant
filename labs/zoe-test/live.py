@@ -493,6 +493,9 @@ class Client:
         self.known_conversations: dict[str, set[str]] = {}  # conversation ids this user's own listing (or create) gave
         #: every request actually SENT, counted at the choke point by its ROUTES entry ("METHOD template"), retries included
         self.sent: Counter = Counter()
+        #: the same requests by the ONE id each acted as: an id with none here was never sent anything (its cleanup,
+        #: which would send requests, is skipped: runner.sent_nothing)
+        self.sent_by_user: Counter = Counter()
         self.fallback_markers = fallback_markers()
 
     def new_user(self) -> str:
@@ -506,8 +509,9 @@ class Client:
             raise RequestRefused(reason="not_own_user")
         return uid
 
-    def _allowed(self, method: str, path: str, user: str | None) -> None:
-        """Refuse, before anything is sent, any request that is not on ROUTES or does not act as one own id."""
+    def _allowed(self, method: str, path: str, user: str | None) -> str:
+        """Refuse, before anything is sent, any request that is not on ROUTES or does not act as one own id. Returns
+        that id."""
         u = urllib.parse.urlsplit(path)
         found = match_route(method, path)
         if found is not None:
@@ -530,7 +534,7 @@ class Client:
                 raise RequestRefused(reason="conversation_not_own")     # only a conversation an own listing / create gave
             if method == "DELETE" and sid not in self.known_conversations.get(acting[0], set()):
                 raise RequestRefused(reason="conversation_not_own")     # delete: only the acting user's own
-            return
+            return acting[0]
         raise RequestRefused(reason="request_not_allowed")
 
     def _req(self, method: str, path: str, user: str | None, body: dict | None = None,
@@ -538,8 +542,9 @@ class Client:
         """THE CHOKE POINT: the only caller of the transport. Every response, of every endpoint and every status (an
         error with a body included), has its action fields judged here BEFORE anything else reads it; a write-shaped
         action raises HouseholdWriteSuspected. Private: callers get only what the public methods return."""
-        self._allowed(method, path, user)       # the REQUEST allow-list, before anything is sent
+        acting = self._allowed(method, path, user)   # the REQUEST allow-list, before anything is sent
         self.sent[f"{method} {match_route(method, path)[0]}"] += 1    # counted here: every request that is sent
+        self.sent_by_user[acting] += 1
         h = {"Content-Type": "application/json", "X-Internal-Token": self.token, "X-Zoe-Traffic-Class": "harness"}
         if user:
             h["X-Zoe-User-Id"] = self._own(user)
