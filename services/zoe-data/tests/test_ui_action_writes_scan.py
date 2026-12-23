@@ -150,3 +150,21 @@ def test_only_the_voice_path_files_a_panel_delivery():
             if isinstance(node, ast.Call) and any(k.arg == "voice_panel_delivery" for k in node.keywords):
                 sites.append((rel, fn))
     assert sites and {r for r, _f in sites} == {"routers/voice_tts.py"}, sites
+
+
+def test_another_owners_rows_are_read_only_after_the_panel_proof():
+    """Who may be served (and ack) another owner's voice row is decided in ONE place, ``routers/ui_actions._poll_scope``: the
+    served-rows predicate is built only in functions that first ask it (the poll and the ack), always with its answer."""
+    readers = {}
+    for rel, src in _sources():
+        tree = ast.parse(src)
+        for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+            calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+            names = [(c.func.id if isinstance(c.func, ast.Name) else getattr(c.func, "attr", None)) for c in calls]
+            if "served_to_poll_sql" in names:
+                readers[(rel, fn.name)] = ("_poll_scope" in names, [c for c in calls if (
+                    c.func.id if isinstance(c.func, ast.Name) else getattr(c.func, "attr", None)) == "served_to_poll_sql"])
+    assert set(readers) == {("routers/ui_actions.py", "get_pending_ui_actions"), ("routers/ui_actions.py", "ack_ui_action")}, readers
+    for key, (asks, calls) in readers.items():
+        assert asks, f"{key} builds the served-rows predicate without asking _poll_scope"
+        assert all(len(c.args) == 1 and isinstance(c.args[0], ast.Name) and c.args[0].id == "cross_owner" for c in calls), key

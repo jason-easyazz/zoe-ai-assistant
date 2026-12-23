@@ -352,9 +352,11 @@ class _GuestAckDb:
             row = self._select_row
             if row is None:
                 return _Cursor(row=None)
-            if "_voice_panel" in u:                # served to this poll: (id, id, panel, mailbox, panel, window)
+            if "_voice_panel" in u:                # served to a PROVEN panel: (id, id, panel, mailbox, panel, window)
                 ok = row["panel_id"] == params[2] and (row["user_id"] == params[3] or row.get("marked_recent"))
                 return _Cursor(row=row if ok else None)
+            if len(params) == 4:                   # served to an unproven poller: its own mailbox only (id, id, panel, mailbox)
+                return _Cursor(row=row if row["panel_id"] == params[2] and row["user_id"] == params[3] else None)
             return _Cursor(row=row if row["user_id"] == params[2] else None)   # the row's owner
         if "UPDATE ui_actions" in sql:
             self.updated.append((sql, params))

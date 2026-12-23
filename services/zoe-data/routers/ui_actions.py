@@ -276,16 +276,37 @@ async def _poll_mailbox(db, user: dict, panel_id: str) -> str:
     return panel_user_id
 
 
+async def _poll_scope(db, user: dict, panel_id: str, request) -> tuple:
+    """THE decision for one poll or ack of ``panel_id``: ``(mailbox, cross_owner)``. ``mailbox`` is whose rows it drains
+    (``_poll_mailbox``); ``cross_owner`` is True only when the caller PROVES it is that panel - its device token (a caller
+    carrying ``panel_id``), or ``panel_principal.request_is_this_panel`` (its kiosk credential or its registered address) - never
+    for an identity that merely names the panel id. Only then may it be served, and acknowledge, another owner's voice delivery
+    marked for this panel (``ui_orchestrator.served_to_poll_sql``); otherwise its own mailbox's rows only, as always."""
+    mailbox = await _poll_mailbox(db, user, panel_id)
+    proven = False
+    try:
+        if str((user or {}).get("panel_id") or "").strip() == str(panel_id):
+            proven = True                      # an authenticated device token, scoped to exactly this panel (auth.py)
+        elif request is not None:
+            import panel_principal
+
+            proven = await panel_principal.request_is_this_panel(request, panel_id, db)
+    except Exception:  # noqa: BLE001 - fail closed: own mailbox only
+        proven = False
+    return mailbox, bool(proven)
+
+
 @router.get("/actions/pending")
 async def get_pending_ui_actions(
     panel_id: str = Query(...),
     limit: int = Query(20, ge=1, le=100),
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+    request: Request = None,
 ):
     await require_feature_access(db, user, feature="ui_actions", action="read")
     await _authorize_panel(db, user, panel_id)
-    panel_user_id = await _poll_mailbox(db, user, panel_id)
+    panel_user_id, cross_owner = await _poll_scope(db, user, panel_id, request)
 
     # Auto-expire queued actions older than 1 hour — these are stale (e.g. ack
     # was lost during page navigation) and should not be re-delivered on boot.
@@ -339,7 +360,7 @@ async def get_pending_ui_actions(
                       confirmation_token, retry_count, max_retries, created_at, updated_at,
                       """ + _NEWEST_WINS_KIND_SQL + """ AS nw_kind
                FROM ui_actions
-               WHERE """ + served_to_poll_sql() + """
+               WHERE """ + served_to_poll_sql(cross_owner) + """
                  AND status IN ('queued', 'running')
            ), ranked AS (
                SELECT served.*,
@@ -354,7 +375,7 @@ async def get_pending_ui_actions(
            WHERE nw_rank = 1
            ORDER BY created_at ASC, id ASC
            LIMIT ?""",
-        (*served_to_poll_params(panel_id, panel_user_id), limit),
+        (*served_to_poll_params(panel_id, panel_user_id, cross_owner), limit),
     )
     rows = await cursor.fetchall()
     actions = []
@@ -418,6 +439,7 @@ async def ack_ui_action(
     payload: dict,
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
+    request: Request = None,
 ):
     await require_feature_access(db, user, feature="ui_actions", action="ack")
     user_id = user["user_id"]
@@ -441,14 +463,14 @@ async def ack_ui_action(
     if not existing and panel_id:
         try:
             await _authorize_panel(db, user, panel_id)
-            mailbox = await _poll_mailbox(db, user, panel_id)
+            mailbox, cross_owner = await _poll_scope(db, user, panel_id, request)
         except HTTPException:
-            mailbox = None          # not this panel's poller: nothing to acknowledge here
+            mailbox, cross_owner = None, False      # not this panel's poller: nothing to acknowledge here
         if mailbox is not None:
             cursor = await db.execute(
                 """SELECT id, user_id, panel_id, status FROM ui_actions
-                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(),
-                (action_id, action_id, *served_to_poll_params(panel_id, mailbox)),
+                   WHERE (id = ? OR idempotency_key = ?) AND """ + served_to_poll_sql(cross_owner),
+                (action_id, action_id, *served_to_poll_params(panel_id, mailbox, cross_owner)),
             )
             existing = await cursor.fetchone()
     if not existing:

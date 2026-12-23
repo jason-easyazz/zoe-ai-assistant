@@ -45,6 +45,25 @@ import ui_orchestrator  # noqa: E402
 
 _INITIAL = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0001_initial_schema.py"
 P1, P2 = "panel-one", "panel-two"
+P1_IP, P2_IP = "10.20.30.41", "10.20.30.42"
+
+
+class _Req:
+    """A kiosk browser's request as zoe-data sees it behind nginx: the TCP peer is the proxy, X-Real-IP the browser's address."""
+
+    def __init__(self, ip):
+        self.client = types.SimpleNamespace(host="127.0.0.1")
+        self.headers = {"x-real-ip": ip}
+        self.cookies = {}
+
+
+def KIOSK(panel):
+    """THE panel's own kiosk: a guest-class request from that panel's registered address (panel_principal's address proof)."""
+    return _Req(P1_IP if panel == P1 else P2_IP)
+
+
+ELSEWHERE = _Req("10.20.30.99")      # a LAN caller that merely NAMES the panel id
+
 _TS = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"
 HOLDER, CHILD = "member-holder", "member-kid"
 
@@ -72,8 +91,11 @@ def world(monkeypatch):
         admin = await asyncpg.connect(URL)
         await admin.execute(f'CREATE SCHEMA "{schema}"')
         c = await asyncpg.connect(URL, server_settings={"search_path": schema})
-        for table in ("ui_panel_sessions", "ui_actions", "ui_action_ledger"):
+        for table in ("ui_panel_sessions", "ui_actions", "ui_action_ledger", "panels"):
             await c.execute(_create_sql(table))
+        for pid, ip in ((P1, P1_IP), (P2, P2_IP)):                     # the registered panels (the kiosk's address proof)
+            await c.execute("INSERT INTO panels (panel_id, name, ip_address, is_active, allow_guest) VALUES ($1, $1, $2, 1, 1)",
+                            pid, ip)
         # a fresh sign-in. last_seen_at is written with a 6-digit fraction: NOW()::TEXT drops trailing zeros, which the
         # service's python (3.12) parses but this lane's 3.10 fromisoformat does not (a 1-in-10 flake, not the code under test)
         await c.execute("INSERT INTO ui_panel_sessions (panel_id, user_id, last_seen_at) VALUES ($1, $2, " + _TS + ")", P1, HOLDER)
@@ -128,22 +150,23 @@ def world(monkeypatch):
         finally:
             await c.close()
 
-    async def poll(panel, user):
+    async def poll(panel, user, req=None):
         async with ctx() as db:
-            return await ui_actions.get_pending_ui_actions(panel_id=panel, limit=50, user=user, db=db)
+            return await ui_actions.get_pending_ui_actions(panel_id=panel, limit=50, user=user, db=db, request=req)
 
     async def deliver(panel, who, key, summary="Added."):
         result = {"handled": True, "spoken_summary": summary, "intent": {"domain": "lists", "action": "add"},
                   "cards": [{"type": "list", "title": "Shopping"}]}
         await voice_tts._broadcast_skybridge_ui(panel, result, utterance="add milk", turn_key=key, deliver_to=who)
 
-    async def ack(action_id, user, panel=None):
+    async def ack(action_id, user, panel=None, req=None):
         async with ctx() as db:
             body = {"status": "success", **({"panel_id": panel} if panel else {})}
-            return await ui_actions.ack_ui_action(action_id, body, user=user, db=db)
+            return await ui_actions.ack_ui_action(action_id, body, user=user, db=db, request=req)
 
     try:
-        yield types.SimpleNamespace(ack=lambda a, u, p=None: run(ack(a, u, p)), run=run, fetch=lambda sql, *a: run(fetch(sql, *a)), poll=lambda p, u: run(poll(p, u)),
+        yield types.SimpleNamespace(ack=lambda a, u, p=None, req=None: run(ack(a, u, p, req)), run=run,
+                                    fetch=lambda sql, *a: run(fetch(sql, *a)), poll=lambda p, u, req=None: run(poll(p, u, req)),
                                     deliver=lambda p, w, k, **kw: run(deliver(p, w, k, **kw)), ctx=ctx, frames=frames)
     finally:
         async def teardown():
@@ -301,10 +324,10 @@ def test_a_guest_at_the_panel_never_drains_a_members_backlog(world):
     w.deliver(P1, CHILD, "t1")                                           # a recognised child at the panel, just now
     w.run(_age_session(w, 3600))                                         # the holder's sign-in has gone stale
     guest = {"user_id": "guest", "role": "guest"}
-    got = w.poll(P1, guest)
+    got = w.poll(P1, guest, KIOSK(P1))
     assert [a["action_type"] for a in got["actions"]] == ["show_card"], got          # the child's card, not the holder's work
     w.run(_age_rows(w, 600))
-    assert w.poll(P1, guest)["actions"] == []                                        # past the window: nobody else's rows
+    assert w.poll(P1, guest, KIOSK(P1))["actions"] == []                             # past the window: nobody else's rows
 
 
 
@@ -320,12 +343,12 @@ def test_a_guest_poll_acks_the_speakers_card_and_it_is_gone_for_every_poller(wor
     w = world
     w.deliver(P1, CHILD, "t1")
     w.run(_age_session(w, 3600))                                         # the holder's sign-in is stale: the kiosk polls as guest
-    served = w.poll(P1, GUEST)["actions"]
+    served = w.poll(P1, GUEST, KIOSK(P1))["actions"]
     assert [a["action_type"] for a in served] == ["show_card"], served
     card = served[0]["id"]
-    assert w.ack(card, GUEST, P1) == {"status": "ok", "action_id": card, "state": "success"}
+    assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "ok", "action_id": card, "state": "success"}
     assert _status(w, card) == "success"
-    assert w.poll(P1, GUEST)["actions"] == [] and w.poll(P1, _device(P1, HOLDER))["actions"] == []
+    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == [] and w.poll(P1, _device(P1, HOLDER))["actions"] == []
     w.run(_sign_in(w, P1, CHILD))
     assert w.poll(P1, _device(P1, CHILD))["actions"] == []             # gone for its own owner too
 
@@ -336,8 +359,8 @@ def test_outside_the_window_a_guest_is_neither_served_nor_may_ack_but_the_owner_
     card = [r for r in _card_rows(w, P1)][0]["id"]
     w.run(_age_session(w, 3600))
     w.run(_age_rows(w, 600))
-    assert w.poll(P1, GUEST)["actions"] == []
-    assert w.ack(card, GUEST, P1) == {"status": "already_acked", "action_id": card}      # not served: not touched
+    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []
+    assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "already_acked", "action_id": card}      # not served: not touched
     assert _status(w, card) == "queued"
     assert w.ack(card, {"user_id": CHILD, "role": "member"}) == {"status": "ok", "action_id": card, "state": "success"}
     assert _status(w, card) == "success"                                                 # its owner, at any time
@@ -353,9 +376,9 @@ def test_a_guest_may_ack_the_delivery_but_may_not_act_on_the_cards_content(world
     w.run(voice_tts._broadcast_action_form_panel(panel_id=P1, panel_type="shopping_list", data={"items": ["milk"]},
                                                  title="List", turn_key="f1", owner_user_id=CHILD, deliver_to=CHILD))
     w.run(_age_session(w, 3600))
-    served = w.poll(P1, GUEST)["actions"]
+    served = w.poll(P1, GUEST, KIOSK(P1))["actions"]
     assert [a["action_type"] for a in served] == ["panel_show_action_form"], served
-    assert w.ack(served[0]["id"], GUEST, P1)["status"] == "ok"
+    assert w.ack(served[0]["id"], GUEST, P1, KIOSK(P1))["status"] == "ok"
 
     class _Req:
         async def json(self):
@@ -574,14 +597,44 @@ def test_a_public_action_carrying_the_mark_is_stored_without_it_and_never_served
     row = _row(w, rid)
     assert row["user_id"] == CHILD and row["requested_by"] == "api"          # P2 has no sign-in: filed under the caller
     assert not _has_mark(json.loads(row["payload"])), row["payload"]          # every spelling, at every depth, stripped
-    assert w.poll(P2, GUEST)["actions"] == []                                 # a guest polling P2 is not served it ...
-    assert w.ack(rid, GUEST, P2) == {"status": "already_acked", "action_id": rid}   # ... nor may it ack it
+    assert w.poll(P2, GUEST, KIOSK(P2))["actions"] == []                      # not even P2's own kiosk is served it ...
+    assert w.ack(rid, GUEST, P2, KIOSK(P2)) == {"status": "already_acked", "action_id": rid}   # ... nor may it ack it
     assert _row(w, rid)["status"] == "queued"
 
 
 def test_control_a_real_voice_delivery_to_that_panel_is_still_served(world):
     w = world
     w.deliver(P2, CHILD, "real")
-    served = w.poll(P2, GUEST)["actions"]
+    served = w.poll(P2, GUEST, KIOSK(P2))["actions"]
     assert [a["action_type"] for a in served] == ["show_card"], served       # the server-set mark: served, and ackable
-    assert w.ack(served[0]["id"], GUEST, P2)["status"] == "ok"
+    assert w.ack(served[0]["id"], GUEST, P2, KIOSK(P2))["status"] == "ok"
+
+
+
+# -- another owner's voice row needs a caller that PROVES it is that panel -----------------------------------------------------
+
+@pytest.mark.parametrize("req", [None, ELSEWHERE], ids=["bare", "another-address"])
+def test_a_guest_that_only_names_the_panel_gets_neither_the_row_nor_the_ack(world, req):
+    w = world
+    w.deliver(P1, CHILD, "t1")
+    card = _card_rows(w, P1)[0]["id"]
+    w.run(_age_session(w, 3600))                                         # stale holder: a guest may poll the panel at all
+    assert w.poll(P1, GUEST, req)["actions"] == []                       # inside the window: not served ...
+    assert w.ack(card, GUEST, P1, req) == {"status": "already_acked", "action_id": card}   # ... nor ackable
+    w.run(_age_rows(w, 600))
+    assert w.poll(P1, GUEST, req)["actions"] == []                       # outside the window: neither
+    assert w.ack(card, GUEST, P1, req) == {"status": "already_acked", "action_id": card}
+    assert _row(w, card)["status"] == "queued"
+
+
+def test_the_real_panel_gets_the_row_inside_the_window_and_not_outside(world):
+    w = world
+    w.deliver(P1, CHILD, "t1")
+    card = _card_rows(w, P1)[0]["id"]
+    w.run(_age_session(w, 3600))
+    assert [a["id"] for a in w.poll(P1, GUEST, KIOSK(P1))["actions"]] == [card]   # its registered address: the panel
+    assert [a["id"] for a in w.poll(P1, _device(P1, HOLDER))["actions"]] == [card]  # its device token: the panel
+    assert w.poll(P1, GUEST, KIOSK(P2))["actions"] == []                           # another panel's proof is not this one's
+    w.run(_age_rows(w, 600))
+    assert w.poll(P1, GUEST, KIOSK(P1))["actions"] == []
+    assert w.ack(card, GUEST, P1, KIOSK(P1)) == {"status": "already_acked", "action_id": card}

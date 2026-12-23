@@ -37,18 +37,23 @@ def strip_reserved(value):
 VOICE_PANEL_SERVE_S = 120
 
 
-def served_to_poll_sql() -> str:
+def served_to_poll_sql(cross_owner: bool) -> str:
     """THE rule for one panel's ``ui_actions`` rows: may the poll of that panel, draining ``mailbox``, be served this row - and so
-    acknowledge its DELIVERY ("the screen showed it"), expire it or supersede it? Yes for the mailbox's own rows; yes for a voice
-    delivery marked for this panel (``VOICE_PANEL_KEY``) within ``VOICE_PANEL_SERVE_S`` of being made; never anyone else's older
-    row. Nothing about the card's CONTENT (confirm, edit, undo, act) rides on this: that stays with the card's owner. Params:
-    ``served_to_poll_params``. Postgres (the service's only engine)."""
+    acknowledge its DELIVERY ("the screen showed it")? Always the mailbox's own rows. ANOTHER owner's row only when
+    ``cross_owner`` - the caller PROVED it is that panel (``routers/ui_actions._poll_scope``: its device token, its kiosk
+    credential, or its registered address; never an identity that merely names the panel id) - and only a voice delivery
+    marked for this panel within ``VOICE_PANEL_SERVE_S``. Nothing about a card's CONTENT rides on this. Params:
+    ``served_to_poll_params`` with the same ``cross_owner``. Postgres (the service's only engine for the poll)."""
+    if not cross_owner:
+        return "panel_id = ? AND user_id = ?"
     types = ", ".join("'" + t + "'" for t in VOICE_PANEL_ACTION_TYPES)
     return ("panel_id = ? AND (user_id = ? OR (requested_by = 'voice' AND action_type IN (" + types + ") AND payload::jsonb->>'"
             + VOICE_PANEL_KEY + "' = ? AND created_at::timestamptz >= CURRENT_TIMESTAMP - (?::int * INTERVAL '1 second')))")
 
 
-def served_to_poll_params(panel_id: str, mailbox: str) -> tuple:
+def served_to_poll_params(panel_id: str, mailbox: str, cross_owner: bool) -> tuple:
+    if not cross_owner:
+        return (panel_id, mailbox)
     return (panel_id, mailbox, panel_id, VOICE_PANEL_SERVE_S)
 
 
